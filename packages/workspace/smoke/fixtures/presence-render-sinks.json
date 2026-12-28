@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1334,
+    "total": 1329,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1084
+    "non-render/control": 1079
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -7008,28 +7008,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "    const probe = await resolveControlTarget(flags, \"control-caller-privileged\", on, { onRefusal: \"throw\" });\n    const pin = on ?? ",
-      "class": "non-render/control",
-      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
-      "kind": "derived-output",
-      "anchor": "refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice)",
-      "class": "non-render/control",
-      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
-      "kind": "derived-output",
-      "anchor": "managerSelection(values, pin, probe)",
-      "class": "non-render/control",
-      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
-      "kind": "derived-output",
-      "anchor": "askLaunchFolder(selection, flags, pin)",
+      "anchor": "launchFolder(values, flags, on, pinAdvice)",
       "class": "non-render/control",
       "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
     },
@@ -7113,7 +7092,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "settleHeldName(flags, start, (o) => \"value\" in o && !o.value.ok && o.value.nativeOutcome === \"not-executed\"\n      ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? \"\" }, values.name) : undefined, meshRelease(mesh))",
+      "anchor": "settleHeldName(flags, startOnce, (o) => \"value\" in o && !o.value.ok && o.value.nativeOutcome === \"not-executed\"\n      ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? \"\" }, values.name) : undefined, meshRelease(mesh))",
       "class": "non-render/control",
       "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
     },
@@ -7309,9 +7288,9 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`${result.name} joined, but ${startupNotice}`",
+      "anchor": "launchWarnings(result, target, notices)",
       "class": "non-render/control",
-      "rationale": "Spawn startup warning: names the launched seat and the manager's startup notice; the spawn reply is tainted only through the local `mesh` registry target, no peer presence is rendered."
+      "rationale": "Spawn warnings: the event, startup and terminal notices of the launched seat; the spawn reply is tainted only through the local `mesh` registry target, no peer presence is rendered."
     },
     {
       "path": "implementations/cli/src/lib/up-broker-address.ts",
@@ -9392,20 +9371,6 @@
       "path": "implementations/cli/src/commands/update-linux-package.ts",
       "kind": "derived-output",
       "anchor": "startFailedQuietly(rt, mode, names, startExit)",
-      "class": "non-render/control",
-      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
-    },
-    {
-      "path": "implementations/cli/src/commands/update-linux-package.ts",
-      "kind": "derived-output",
-      "anchor": "report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode), worker, rt.env)",
-      "class": "non-render/control",
-      "rationale": "Follows one Linux package update run and reports its result, not a presence state."
-    },
-    {
-      "path": "implementations/cli/src/commands/update-linux-package.ts",
-      "kind": "derived-output",
-      "anchor": "resultOf(reading, file, observed.pointers, runMode)",
       "class": "non-render/control",
       "rationale": "Follows one Linux package update run and reports its result, not a presence state."
     },

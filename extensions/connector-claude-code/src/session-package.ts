@@ -24,7 +24,7 @@ export function hasSessionPackage(reader: string): boolean {
   return found !== undefined && existsSync(join(found, "package.json"));
 }
 
-/** A fork begins with a copy of the conversation, which `reader` makes. The Manager asks before it sets up a seat for the fork. */
+/** A live snapshot is imported with the isolated SDK reader. Check before the Manager sets up its seat. */
 export function assertForkPackage(reader: string): void {
   if (!hasSessionPackage(reader)) throw new Error(`A fork of a Claude session needs ${NO_SESSION_PACKAGE}`);
 }

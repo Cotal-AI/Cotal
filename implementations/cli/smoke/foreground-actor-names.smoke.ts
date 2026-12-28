@@ -253,6 +253,16 @@ async function checkHostedStarter(): Promise<{ passed: number; failed: number }>
       !started && exit === 1 && worker.output.includes('subscribe "general" is not within allowSubscribe')
       && !worker.output.includes("Direct application") && [requests.length, redeemed.length].join() === before, worker.output);
   }
+  for (const [mesh, usesEnrollment] of [[space, false], [space, true], ["bootstrapped", true]] as const) {
+    const name = `nofiles_${requests.length}_${redeemed.length}`, before = [requests.length, redeemed.length].join();
+    const worker = launch([...(usesEnrollment ? withEnrollment(name, mesh) : launchArgs(name, mesh)), "--no-files"]);
+    const started = await worker.ready;
+    if (started) await stop(worker);
+    const exit = await worker.closed;
+    check(`--no-files is refused before the mesh is asked for the agent (${mesh}, ${usesEnrollment ? "enrollment" : "provisioning"})`,
+      !started && exit !== 0 && worker.output.includes("--no-files has no effect on this start") && worker.output.includes("--detach")
+      && [requests.length, redeemed.length].join() === before, worker.output);
+  }
   const preview = launch(["--file", config, "--name", "preview", "--space", "bootstrapped", "--enrollment-file", file, "--dry-run", "--allow-subscribe=", "--json"]);
   check("bootstrap dry-run also refuses the empty explicit read override", await preview.closed === 1
     && preview.output.includes('"code":"USAGE_INVALID"') && preview.output.includes("is not within allowSubscribe"), preview.output);

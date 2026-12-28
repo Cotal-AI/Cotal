@@ -20,7 +20,7 @@ import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picke
 import { assertForkPackage } from "./session-package.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
-import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
+import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, firstRunStructured, PERMISSION_MODE_ID } from "./structured-launch.js";
 import { applyPin } from "./session-state.js";
 import { reopenArgs } from "./session-reopen.js";
 
@@ -201,7 +201,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsSleep: process.platform !== "win32",
   sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
-  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const, supportsFileSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
@@ -221,11 +221,12 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   seatModes: claudeSeatModes,
   fixedOptions: [PERMISSION_MODE_ID],
   needsFullAccess: claudeNeedsFullAccess,
+  chooseClaudeSeatMode: opts => firstRunStructured(opts) ? "first-run-structured" : undefined,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     assertClaudeSavedSessionFork(opts);
     if (claudeSeatMode(opts) === "structured") {
       if (opts.model) assertServableModel(opts.model);
-      return buildStructuredLaunch(opts, STRUCTURED_ENTRY);
+      return { ...buildStructuredLaunch(opts, STRUCTURED_ENTRY), claudeSeatMode: opts.claudeSeatMode === "first-run-structured" ? "first-run-structured" : "structured" };
     }
     if (opts.fixedOptions && Object.keys(opts.fixedOptions).length) throw new Error("Claude Code permission-mode policy requires a structured seat.");
     if (opts.askPermissions && process.platform === "win32") throw new Error("Claude Code's terminal on Windows cannot send its permission requests to Cotal. Launch without seat-mode=interactive to be asked.");
@@ -362,8 +363,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const passthrough = connectorLaunchOptions("claude", opts.launchOptions).filter(([k]) => k !== "seat-mode").map(([k, v]) => [k, String(v)] as const);
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
-    const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
-    if (opts.resumeFromHandle === true) assertForkPackage(ISOLATED_SESSION_HELPER);
+    const approvedSnapshot = captureClaudeSavedSessionFork(opts);
+    if (opts.resumeSource?.snapshot !== undefined) assertForkPackage(ISOLATED_SESSION_HELPER);
     const retainedPath = reopenClaudePickerFork(opts, env);
     // Checked here, before the validate-only return, so a session that cannot be continued refuses
     // its whole batch before the Manager starts any seat of it.
@@ -404,7 +405,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       args.push(...chosen.args);
       Object.assign(env, chosen.env);
 
-      if (opts.resume && approvedSnapshot === undefined && retainedPath === undefined) args.push("--resume", opts.resume, "--fork-session");
+      if (opts.resume && opts.resumeFromHandle !== true && retainedPath === undefined) args.push("--resume", opts.resume, "--fork-session");
       args.push(...reopen);
       if (opts.carried) Object.assign(env, placeCarried(opts.carried.home, opts.carried.transcript, opts.resume, opts.carried.cwd, mcpServers[MCP_SERVER_NAME]!));
 
@@ -418,7 +419,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
         else args.push(`--${k}`, val);
       }
       // Publish only after launch setup has succeeded. Reopen the already-created native copy.
-      const fork = approvedSnapshot === undefined ? undefined : retainClaudePickerFork(opts, env, ISOLATED_SESSION_HELPER, approvedSnapshot);
+      const fork = opts.resumeFromHandle === true ? retainClaudePickerFork(opts, env, ISOLATED_SESSION_HELPER, approvedSnapshot) : undefined;
       const nativePath = fork?.path ?? retainedPath;
       const pin = applyPin(opts, nativePath, env);
       args.push(...pin.args);

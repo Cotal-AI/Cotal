@@ -574,6 +574,7 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         workspaceRoot: this.config.workspaceRoot,
         withReader: (fn) => this.parts.brokerTransport.withTransferReader(fn),
+        remoteReader: this.remoteAuthority !== undefined,
         log: (line) => console.error(line),
       });
       await this.transcripts.start();

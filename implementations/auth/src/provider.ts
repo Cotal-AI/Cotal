@@ -1,5 +1,6 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
+import { readKeptSignIns, signInKeys } from "./kept-sign-ins.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
 import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
@@ -33,6 +34,7 @@ import { checkRetainedExpiryRefusal, validateLocalRetainedAgent } from "./retain
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, idpTimeoutMs, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
+import { unsupportedEventReads } from "./managed-event-reads.js";
 import { userAuthTrustFingerprint } from "./continuity.js";
 import { serviceEndpointRenewal } from "./service-endpoint-renewal.js";
 import {
@@ -504,9 +506,9 @@ export const cotalAuthProvider: AuthProvider = {
     return { outcome: r.outcome, ...(typeof r.pending === "string" ? { pending: r.pending } : {}) };
   },
 
-  async managerServiceAuthority({ store, dir, request, starting }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest; starting?: boolean }): Promise<RemoteManagerAuthorityMaterial> {
+  async managerServiceAuthority({ store, dir, request, starting, signedInAs }: { store: SecretStore; dir: string; request: RemoteManagerAuthorityRequest; starting?: boolean; signedInAs?(account: string[] | undefined, server: string[]): void }): Promise<RemoteManagerAuthorityMaterial> {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "requesting manager-service authority");
-    const proof = starting ? await managerStartProof(idpUrl) : undefined;
+    const proof = starting ? await managerStartProof(idpUrl, signedInAs) : undefined;
     try {
       return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager-service authority", proof) as RemoteManagerAuthorityMaterial;
     } catch (error) {
@@ -797,6 +799,8 @@ export const cotalAuthProvider: AuthProvider = {
     };
   },
 
+  keptSignIns: readKeptSignIns,
+
   async confirmLogin({ dir, space }) {
     const idpUrl = loadPinnedIdp(dir)?.url ?? remoteUserAuthEntry(dir, space)?.idp.url;
     if (!idpUrl) throw new Error(`space "${space}" has no user-auth material on this machine`);
@@ -825,11 +829,11 @@ export const cotalAuthProvider: AuthProvider = {
     // ONE synchronous transaction: the `fresh` occupancy read, the token mint and the write are
     // decided under the same lock, so no other writer can land between the read and the upsert.
     // An earlier occupancy read by the caller authorizes nothing here; this one is authoritative.
-    const actorToken = withManagedGrantTransaction(dir, (tx) => {
+    return withManagedGrantTransaction(dir, (tx) => {
       if (fresh && tx.read(owner, actor) !== undefined)
         throw new AgentGrantConflictError(actor);
       const minted = newActorToken();
-      tx.grantManaged({
+      const row = tx.grantManaged({
         owner,
         actor,
         scope,
@@ -843,9 +847,13 @@ export const cotalAuthProvider: AuthProvider = {
         lifecycleUid,
         custody,
       }, enabled);
-      return minted.actorToken;
+      const activityOnlySubscribe = unsupportedEventReads(tx.read, row);
+      return {
+        actorToken: minted.actorToken,
+        sentinelCreds: callout.sentinelCreds,
+        ...(activityOnlySubscribe.length ? { activityOnlySubscribe } : {}),
+      };
     });
-    return { actorToken, sentinelCreds: callout.sentinelCreds };
   },
 
   async revokeAgent({ dir, owner, actor, lifecycleUid, actorToken, expectCustody, heldBy }) {
@@ -894,10 +902,10 @@ export const cotalAuthProvider: AuthProvider = {
     return row ? [...row.scope] : undefined;
   },
 
-  /** The same fresh unified read as {@link actorScope}, with the row's channel lists. */
+  /** The same fresh unified read as {@link actorScope}, with the row's channel lists and whose row it is. */
   async actorGrant({ dir, owner, actor }) {
     const row = findActorUnified(dir, owner, actor);
-    return row ? { scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
+    return row ? { kind: row.kind, scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
   },
 
   async trustFingerprint({ store, dir, space }) {
@@ -1090,8 +1098,10 @@ async function managerAuthorityEndpoint(
 /** The login proof for a request of a Manager's start. No person waits for it, and a start that gives up begins again
  *  from nothing, so an answer that is only slow is worth waiting for: on a bad path some took up to 39 s. With the 30 s
  *  the request itself may take, a start still reports progress within the 90 s its supervisor allows. */
-async function managerStartProof(idpUrl: string): Promise<string> {
-  return fetchIdpJwt(idpUrl, requireIdpSession(idpSessionDir(), idpUrl).token, undefined, false, idpTimeoutMs(50_000));
+async function managerStartProof(idpUrl: string, signedInAs?: (account: string[] | undefined, server: string[]) => void): Promise<string> {
+  const { token, sub } = requireIdpSession(idpSessionDir(), idpUrl);
+  signedInAs?.(sub ? signInKeys(idpUrl, sub) : undefined, signInKeys(idpUrl, undefined));
+  return fetchIdpJwt(idpUrl, token, undefined, false, idpTimeoutMs(50_000));
 }
 
 /** POST one typed manager-authority request with this machine's fresh login proof. Redirects are

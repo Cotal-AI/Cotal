@@ -6,7 +6,7 @@ import { freePort, withPrivateServe } from './private-serve.js';
 import { openCodeLocation } from './native-writes2.js';
 import { privateOpenCodeApi } from './opencode2-http.js';
 import { awaitOpenCode2Plugins, readSettledModels } from './settled-models.js';
-import { qualifiedOpenCode2Version } from './opencode-line.js';
+import { qualifiedOpenCode2Version, qualifiedSharedOpenCode2Version } from './opencode-line.js';
 import { seatStoreDir } from '@cotal-ai/core/seat-store';
 import { requirePrivateSeat } from './shared-store.js';
 import { hostPrincipal, sharedLaunch } from './shared-launch.js';
@@ -15,7 +15,7 @@ import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type La
 import { approvedForkLaunch } from "./approved-fork2.js";
 import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
-import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
+import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS, npmProgram } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
@@ -98,16 +98,24 @@ function parseModels(stdout: string): ModelInfo[] {
   return models;
 }
 
-async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
+/** The file a launch runs: the operator pin as it stands, then the path boot resolved, then the bare name. A later
+ *  PATH change cannot pick a different file. */
+function modelCatalogProgram(opts: Pick<ModelCatalogOpts, "envAllow" | "resolvedPath" | "resolvedBinaries">) {
   const env = seatProviderEnv(opts.envAllow, opts.resolvedPath);
-  // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
-  // PATH change cannot pick a different file.
-  const bin = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode";
+  return { bin: process.env.COTAL_OPENCODE_BIN?.trim() || npmProgram(opts.resolvedBinaries?.opencode || "opencode", env), env };
+}
+
+async function modelCatalogLine(bin: string, env: Record<string, string>) {
+  const version = (await runCatalogCommand(bin, ["--version"], env, CATALOG_VERSION_TIMEOUT_MS, 1024 * 1024)).trim();
+  return opencodeLine(version, "opencode");
+}
+
+async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
+  const { bin, env } = modelCatalogProgram(opts);
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
   // real catalog.
-  const versionRaw = (await runCatalogCommand(bin, ["--version"], env, CATALOG_VERSION_TIMEOUT_MS, 1024 * 1024)).trim();
-  const line = opencodeLine(versionRaw, "opencode");
+  const line = await modelCatalogLine(bin, env);
   if (line === 2) return listOpenCode2Models(bin, env);
   const args = ["models", "--pure", "--verbose"];
   if (opts.refresh) args.push("--refresh");
@@ -189,11 +197,20 @@ export const opencodeConnector: Connector = {
   // OpenCode can spend longer than the generic 30s window bootstrapping a cold server before
   // loading the plugin; readiness also checks that server's provider list before mesh presence.
   readinessTimeoutMs: OPENCODE_READINESS_TIMEOUT_MS,
+  // OpenCode 1 starts dependency installation even in a pure catalog read. The seat checks the
+  // model itself, so a model-only launch need not start a second installer immediately before it.
+  async deferModelOnlyPreflight(opts) {
+    const { bin, env } = modelCatalogProgram(opts);
+    return await modelCatalogLine(bin, env) === 1;
+  },
   // Both plugins wake the session for a run turn and hand a once task over at most once.
   supportsTurnRelay: true,
   listModels: listOpenCodeModels,
   // Seats of both lines run both, and both lines list them before launch (command-catalog.ts).
-  commands: { targets: ["command", "skill"], list: (o) => openCodeCommandCatalog(o, seatProviderEnv(o.envAllow, o.resolvedPath)) },
+  commands: { targets: ["command", "skill"], list: (o) => {
+    const { bin, env } = modelCatalogProgram(o);
+    return openCodeCommandCatalog(o, env, bin);
+  } },
   // DECLARING THIS IS WHAT MAKES `--events` REACHABLE. Both the CLI and the manager refuse an armed
   // launch whose connector does not implement it, before anything is provisioned, rather than mint a
   // grant nothing will ever publish to. A connector that emits and does not say so here is refused
@@ -243,8 +260,8 @@ function privateLaunch(opts: LaunchOpts): LaunchSpec {
   return buildLaunch(opts);
 }
 
-async function hostVersion(bin: string, env: Record<string, string>): Promise<string> {
-  const version = qualifiedOpenCode2Version(await runCatalogCommand(bin, ['--version'], env, CATALOG_VERSION_TIMEOUT_MS, 1024));
+async function hostVersion(bin: string, env: Record<string, string>, qualify = qualifiedOpenCode2Version): Promise<string> {
+  const version = qualify(await runCatalogCommand(bin, ['--version'], env, CATALOG_VERSION_TIMEOUT_MS, 1024));
   if (!version) throw Error('OpenCode managerHost requires a qualified v2 binary');
   return version;
 }
@@ -295,7 +312,7 @@ export async function withSharedOpenCode<T>(options: SharedOpenCodeOptions, run:
   const unavailable = () => { throw Error('shared OpenCode host not ready'); };
   hosts.set(workspace, unavailable);
   try {
-    const version = await hostVersion(bin, env);
+    const version = await hostVersion(bin, env, qualifiedSharedOpenCode2Version);
     const routeToken = randomBytes(32).toString('base64url');
     Object.assign(env, {
       COTAL_OPENCODE_LINE: "2",
@@ -356,14 +373,15 @@ export function buildLaunch(opts: LaunchOpts): LaunchSpec {
     // child has exited.
     const artifacts: string[] = [];
     const env: Record<string, string> = {
-      ...seatProviderEnv(opts.envAllow),
+      ...seatProviderEnv(opts.envAllow, opts.resolvedPath),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts), ...skillsEnv(opts.skills),
     };
     // Preserve an operator's machine-wide COTAL_OPENCODE_BIN pin from launchEnv. The manager's
     // boot-resolved executable is a fallback, not permission to overwrite that explicit choice.
-    if (opts.resolvedBinaries?.opencode) env.COTAL_OPENCODE_RESOLVED_BIN = opts.resolvedBinaries.opencode;
+    const found = opts.resolvedBinaries?.opencode || (process.platform === "win32" && !process.env.COTAL_OPENCODE_BIN?.trim() ? "opencode" : undefined);
+    if (found) env.COTAL_OPENCODE_RESOLVED_BIN = npmProgram(found, env);
     // The AG-UI event plane. Supporting connectors arm by default; `events: false` is the explicit
     // opt-out. `COTAL_EVENTS` arms the emitter, and arming is not authorization: a
     // publish grant on a channel is not a request to publish to it, so an agent file that can write

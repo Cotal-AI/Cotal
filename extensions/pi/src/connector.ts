@@ -30,7 +30,7 @@ import {
 import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
 import { readLevels } from "./model-levels.js";
-import { selectPiInstall, UNCONFIRMED } from "./pi-install.js";
+import { managedWindowsPi, selectPiInstall, UNCONFIRMED } from "./pi-install.js";
 import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
 import { approvedPiSnapshot, approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
@@ -179,6 +179,8 @@ export const piConnector: Connector = {
     checkPiResumeSource(opts);
     const askRefused = askLaunchRefusal(opts.fixedOptions, opts.askPermissions === true);
     if (askRefused) throw new Error(askRefused);
+    const bin = opts.resolvedBinaries?.pi ?? "pi";
+    const managed = managedWindowsPi(bin);
 
     const persona = opts.configPath ? loadAgentFile(opts.configPath).persona : undefined;
 
@@ -250,16 +252,19 @@ export const piConnector: Connector = {
         throw new Error("pi connector: an initial prompt cannot start with '-' or '@' (pi reads those as an option or a file reference); reword it");
     }
     // The persona rides a private file the launcher removes once the child has exited (core
-    // launch-artifacts). The extension also removes it at session start, once Pi has read it.
+    // launch-artifacts). Cotal doesn't remove it earlier, because Pi reads it again on every resource
+    // reload. Its path stays in Pi's arguments, so what the agent runs can read it.
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, and the
-    // extension drops even that once it has read it, so a shell this seat runs inherits neither. Its
+    // extension drops that variable once it has read it, so a shell this seat runs doesn't inherit it. Its
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
     // is minted here, after every refusal, because minting makes its socket directory.
     if (opts.validateOnly) return { command: "", args: [] };
+    const command = managed ? opts.seatNode?.() ?? process.execPath : bin;
     const source = opts.resumeFromHandle ? opts.resumeSource! : undefined;
     const approved = source === undefined ? undefined
       : source.snapshot ? approvedPiSnapshot(source.snapshot, source.revision, opts.cwd!) : approvedPiSource(opts.resume!, source.revision);
     preloadDiscovery(env);
+    if (managed) env.PI_MANAGED_INSTALL_ROOT = managed.install;
     if (stateRoot) mkSecretDir(stateRoot);
     if (sessionStatePath) rmSync(sessionStatePath, { force: true });
     const control = controlEndpoint(opts.space, opts.name, artifacts);
@@ -270,11 +275,7 @@ export const piConnector: Connector = {
     // so neither the source path nor its Pi id reaches the seat's record.
     const resumeRecordSource = approved !== undefined ? `pfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (approved !== undefined) args.push("--fork", writeLaunchArtifact(artifacts, "cotal-pi-fork-", "source.jsonl", approved));
-    if (persona) {
-      const file = writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona);
-      env.COTAL_PI_PERSONA_FILE = file;
-      args.push("--append-system-prompt", file);
-    }
+    if (persona) args.push("--append-system-prompt", writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona));
     if (opts.model) {
       env.COTAL_MODEL = opts.model;
       args.push("--model", opts.model);
@@ -290,8 +291,8 @@ export const piConnector: Connector = {
 
     if (sessionStatePath) env.COTAL_PI_SESSION_STATE = sessionStatePath;
     return {
-      command: opts.resolvedBinaries?.pi ?? "pi",
-      args,
+      command,
+      args: managed ? [managed.program, ...args] : args,
       env,
       control,
       sessionStatePath,

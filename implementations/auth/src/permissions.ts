@@ -59,6 +59,7 @@ export type ListingIssuer = (args: {
   seeActivation: SeeActivation;
   defer?: boolean;
   mint: (listing?: ListingBinding) => Record<string, unknown>;
+  mintEndpointCalls?: ((listing: ListingBinding) => Record<string, unknown>) | undefined;
 }) => Promise<Record<string, unknown> | DeferredPermissions>;
 
 function deferred(answer: Record<string, unknown> | DeferredPermissions): DeferredPermissions {
@@ -88,7 +89,7 @@ export type AclResolver = (
 ) => ResolvedAcl | Promise<ResolvedAcl>;
 
 /** What an {@link AclResolver} answers for one bearer. */
-export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
+export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
   /** The actor's CURRENT capability grant (the row's scope), so the mint can re-contain the
    *  bearer's capabilities against the row AS OF THE MINT, not only as of the connect gate. */
   scope: string[];
@@ -273,18 +274,18 @@ export function calloutPermissions(
     // The principal-route rows key on the row's kind, never a scope token (SPEC 13.21): a parent can
     // hand its scope tokens to the agents it spawns, and it cannot hand them its row kind. A
     // principal found in no ledger row space, such as a chat session, carries no kind and gets none.
-    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding) => mintPermissionsFor(
+    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding, listingEndpointCalls?: true) => mintPermissionsFor(
       "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
       { ...aclOpts, capabilities: minted, endpointCapabilities, ...(listing ? { listing } : {}), ...(kind !== undefined ? { ledgerKind: kind } : {}),
         ...(listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
         ...(listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
+        ...(listingEndpointCalls === true ? { listingEndpointCalls } : {}),
         ...(pluginChannelsEnabled ? { pluginChannelsEnabled } : {}), seeActivation },
     );
-    // The listing generation is decided on the complete set this connection is minted, endpoint
-    // caller rights included, so its evidence is that set.
     function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
       if (!issueListing) return mint(endpointCapabilities);
-      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: (listing) => mint(endpointCapabilities, listing) });
+      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: listing => mint(endpointCapabilities, listing),
+        mintEndpointCalls: kind && endpointCapabilities?.length ? listing => mint(endpointCapabilities, listing, true) : undefined });
       return resolvePluginChannelState ? deferredRows(answer) : answer;
     }
     if (!resolveEndpointCaller) return issue();
