@@ -311,8 +311,13 @@ export class Spaces extends Store<SpacesState> {
     let late = false;
     return this.app.operations.run(spaceKey(space), {
       label: "Connecting…", failure: `${label} didn't connect`, turns: "on",
-      // Trying again is about the space that the row shows by then.
-      again: error => void (uncertain(error) ? this.check(row) : this.add(this.rows(this.service.get().status ?? {}).find(now => now.space === space) ?? row)),
+      // Trying again is about the space that is on the list by then. For one that has left it there is nothing to try.
+      again: error => {
+        const now = spaceRows(this.service.get().status ?? {}, this.get().catalog).find(now => now.space === space);
+        if (uncertain(error)) void this.check(row);
+        else if (now) void this.add(now);
+        else this.app.operations.dismiss(spaceKey(space));
+      },
     }, async handle => {
       const { signal } = handle, on = { sent: false };
       try {

@@ -552,6 +552,34 @@ test("a space isn't turned on where its row means something else by the time the
   }
 });
 
+test("Try again starts nothing for a space that has left the list", async context => {
+  const it = await open(context), { spaces, service, operations } = it.app, launch = listed("launch", "Launch week");
+  const lists = async (...entries: Record<string, unknown>[]) => { it.replies.spaces = { spaces: [listed("acme", "Acme Research"), ...entries] }; await spaces.load(false); };
+  it.replies.setup = refused("PERMISSION_DENIED");
+  for (const [name, later, starts, state] of [["it is still on the list", [launch], 1, "failed"], ["it has left the list", [], 0, undefined]] as const) {
+    await it.say(working());
+    await lists(launch);
+    await spaces.add(row(it, "launch"));
+    assert.equal(it.state("space:launch"), "failed", name);
+    await lists(...later);
+    it.status = stoppedByYou();
+    await service.read();
+    it.replies.start = undefined;
+    const before = { start: it.sent("start").length, setup: it.sent("setup").length };
+    operations.again("space:launch");
+    await settle();
+    // Another space takes the short name while the service starts.
+    it.status = working();
+    await service.read();
+    await lists({ ...launch, label: "Launch party", catalogId: "catalog-another" });
+    if (it.sent("start").length > before.start) it.last("start").answer({});
+    await settle();
+    assert.deepEqual([it.sent("start").length - before.start, it.sent("setup").length - before.setup, it.state("space:launch")], [starts, 0, state], name);
+    assert.deepEqual([row(it, "launch").label, row(it, "launch").group], ["Launch party", "other"], name);
+    operations.dismiss("space:launch");
+  }
+});
+
 test("a sign-in that gets no answer while a space is turned on ends it, and nothing starts another one", async context => {
   const it = await open(context);
   it.replies.setup = refused("DEPENDENCY_UNAVAILABLE", { message: "The sign-in service did not answer.", native: { code: "SIGN_IN_UNREACHABLE" } });
