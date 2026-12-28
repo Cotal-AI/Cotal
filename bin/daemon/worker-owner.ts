@@ -391,7 +391,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
     const login = request.op === "login-start";
     const waitForAdmission = request.op === "manager-start" && peer.version >= MANAGER_START_ADMISSION_PROTOCOL;
     const admissionDeadline = waitForAdmission ? monotonicNow() + DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS : undefined;
-    const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in" || request.op === "agent-app-setup" || request.op === "agent-app-update" || request.op === "agent-app-remove"
+    const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in" || request.op === "agent-app-setup" || request.op === "agent-app-update" || request.op === "agent-app-remove" || request.op === "agent-app-sign-out"
       ? AGENT_APP_SIGN_IN_TIMEOUT_MS + DAEMON_WORKER_CALL_TIMEOUT_MS : DAEMON_WORKER_CALL_TIMEOUT_MS;
     const settled = new Promise<void>(resolve => peer.pending.set(id, { requestId: request.id, connection, resolve,
       ...(request.op === "status" ? { statusOnDisconnect: status } : {}),
@@ -405,7 +405,7 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       queued.stopWatchingDisconnect = connection.disconnect.watch(() => withdrawManagerStart(peer, id));
     }
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
-    else if (request.op === "agent-app-sign-in") watchRequestDisconnect(peer, id);
+    else if (request.op === "agent-app-sign-in" || request.op === "agent-app-sign-out" && "check" in request) watchRequestDisconnect(peer, id);
   };
 }
 

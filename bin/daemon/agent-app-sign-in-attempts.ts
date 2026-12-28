@@ -13,7 +13,8 @@ import { randomBytes } from "node:crypto";
 import type { CancelResult } from "./protocol.js";
 import type { WorkerConnection } from "./worker-protocol.js";
 
-/** A sign-in ends with the request that asked for it: nobody would see its page. Every other change goes on without it. */
+/** A sign-in ends with the request that asked for it, and so does a look at a sign-out: nobody would see its page or its answer. Every
+ *  other change goes on without it. */
 export function watchSignInDisconnect(disconnect: WorkerConnection["disconnect"], cancel: () => Promise<unknown>): (() => void) | undefined {
   if (!disconnect) return;
   const onClose = () => { void cancel().catch(() => {}); };

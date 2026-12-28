@@ -18,6 +18,7 @@ import { basename, dirname, win32 } from "node:path";
 import { createInterface } from "node:readline";
 import { FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, readFullAccess, setFullAccess } from "@cotal-ai/workspace";
 import { fullAccessFailed, fullAccessStands, recordName } from "./desktop-full-access.js";
+import { inAgentSession } from "./agent-session.js";
 
 const OPEN_MS = 15 * 60_000;
 
@@ -60,7 +61,7 @@ function answer(): Promise<string | null | undefined> {
 
 async function review(choice: string | undefined, record: string | undefined): Promise<void> {
   if (choice !== "allowed" && choice !== "undecided" || record === undefined) return refuse("USAGE_INVALID", "This isn't a command. Cotal's window starts it.");
-  if (process.env.COTAL_LIFECYCLE_UID || process.env.COTAL_MANAGER_INSTANCE) return refuse("USAGE_INVALID", "This is an agent's session, and an agent can't answer for you.");
+  if (inAgentSession()) return refuse("USAGE_INVALID", "This is an agent's session, and an agent can't answer for you.");
   if (!startedByTheApp()) return refuse("USAGE_INVALID", "Cotal couldn't confirm that its own window asked. Nothing was changed. Quit Cotal, open it again, then choose once more.");
   const before = readFullAccess(), name = recordName(before);
   if (name === undefined) return refuse("TARGET_UNAVAILABLE", "Cotal can't open the file with this choice, so it can't be allowed now. Nothing was changed.");

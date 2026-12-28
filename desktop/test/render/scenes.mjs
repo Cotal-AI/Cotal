@@ -36,6 +36,10 @@ const folderBesideService = { ...working, platform: "linux", replies: { "repair-
   { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is stopped." },
   { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
 ] } } };
+
+const signOutApp = { ...apps[0], signOut: true, signIn: true };
+const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
+const appSignedOut = { app: { ...signOutApp, state: "signed-out" }, signOut: { remaining: [], running: [], inventoryUnknown: false } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 /** An account that needed a sign-in before that, with the words the service has for it. */
@@ -161,6 +165,20 @@ export const scenes = [
   { name: "fix-changed-asks", native: { ...working, status: { ...working.status, managers: [{ space: "acme", state: "refused", hostingIntent: true, startupFailure: "manager-cleanup-repair-required" }] }, replies: plan(newRegistration("acme")) }, act: press("button", /^Remove old registration/), expect: waitForText("this is what it would do now:"), waits: true },
   // Agent apps
   { name: "apps", native: working, act: apps_, expect: waitForText("Signed in, version 2.1.332") },
+  { name: "app-can-sign-out", native: signOutHome, act: apps_, expect: page => page.getByRole("button", { name: "Sign out: Claude Code" }).waitFor() },
+  { name: "app-sign-out-asks", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ ...agents[0], agents: [...agents[0].agents, agent("writer", { terminal: false })] }] } }, act: steps(apps_, press("button", "Sign out: Claude Code")), expect: page => page.getByRole("button", { name: "Stop the agents and sign out" }).waitFor(), waits: true },
+  { name: "app-sign-out-running", native: { ...signOutHome, hold: ["agent-app-sign-out"], events: { "agent-app-sign-out": [{ event: "agent-app-progress", line: "Checking and stopping the affected agents…" }] } }, act: steps(apps_, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText(/Checking and stopping/) },
+  { name: "app-signed-out", native: { ...signOutHome, replies: { "agent-app-sign-out": appSignedOut } }, act: steps(apps_, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Signed out here.") },
+  { name: "app-sign-out-incomplete", native: { ...signOutHome, replies: { "agent-app-sign-out": { ...appSignedOut, signOut: { ...appSignedOut.signOut, remaining: ["Claude Code sign-in from the environment, which Cotal can't remove"], running: [{ space: "acme", lifecycleUid: "uid-reviewer" }] } } } }, act: steps(apps_, press("button", "Sign out: Claude Code"), press("button", "Stop the agent and sign out")), expect: waitForText("Sign-out is incomplete.") },
+  { name: "app-sign-out-unreadable", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, press("button", "Sign out: Claude Code")), expect: async page => {
+    const row = page.locator('[data-row="Claude Code"]');
+    await row.getByRole("button", { name: "Check again" }).waitFor();
+    await row.getByRole("button", { name: "Close" }).waitFor();
+  }, waits: true },
+  { name: "app-sign-out-space-leaving", native: { ...signOutHome, status: { ...signOutHome.status, account: account([{ ...connected, desired: false, removal: { state: "running" } }]) } }, act: steps(apps_, press("button", "Sign out: Claude Code")), expect: waitForText("Cotal can't confirm which agents are running, so it can't sign out yet."), waits: true },
+  { name: "app-sign-out-reviewed-after-check", native: { ...signOutHome, status: { ...signOutHome.status, agents: [{ space: "acme", state: "unreadable" }] } }, act: steps(apps_, press("button", "Sign out: Claude Code"),
+    page => page.evaluate(fresh => { window.__scene.status.agents = fresh; }, agents), page => page.locator('[data-row="Claude Code"]').getByRole("button", { name: "Check again" }).click()),
+    expect: waitForText(/To use another account, sign in again afterwards/), waits: true },
   { name: "apps-three-at-once", native: { ...working, apps: none, hold: ["agent-app-install"], events: { "agent-app-install": [{ event: "agent-app-progress", line: "Downloading the installer from its maker" }] } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Install: Codex"), press("button", "Install: pi")) },
   { name: "app-install-failed", native: { ...working, apps: none, refusals: { "agent-app-install": { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } } }, act: steps(apps_, press("button", "Install: Claude Code")), expect: waitForText("Claude Code wasn't installed") },
   { name: "app-end-unseen", native: { ...working, apps: none, refusals: { "agent-app-install": { code: "OPERATION_UNKNOWN", message: "Cotal stopped waiting, and can't tell whether this finished." } } }, act: steps(apps_, press("button", "Install: Claude Code")), expect: waitForText("This may not have finished") },

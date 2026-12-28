@@ -17,11 +17,16 @@ export interface AgentApp {
   /** What keeps its agents from starting on this computer. With `setting` that is certain, and without it nobody could tell. */
   obstacle?: { reason: string; setting?: "windows-developer-mode" };
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
+  signOut?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
   chats?: { title: string; explain?: string; rows?: ChatRow[]; setup?: true };
 }
+/** An agent that runs with an app's sign-in, by the space it is in and the id of its run. */
+export interface SignInAgent { readonly space: string; readonly lifecycleUid: string }
+/** What the service found after a sign-out: what still has the sign-in, and the agents that may keep what they already read. */
+export interface SignOutResult { readonly remaining: readonly string[]; readonly running: readonly SignInAgent[]; readonly inventoryUnknown: boolean; readonly inventoryNotice?: string }
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
 /** Where a maker offers its app when Cotal has no installer for this system. */
 export const DOWNLOADS: Record<string, string> = {
