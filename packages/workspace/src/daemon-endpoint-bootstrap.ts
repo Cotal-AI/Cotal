@@ -144,30 +144,49 @@ export async function bootstrapDaemonEndpoint(
   return handOver(target, endpoint, "register");
 }
 
-/** {@link bootstrapDaemonEndpoint} for a start that found the broker and the daemon running: an endpoint the daemon already
- *  serves is left alone. Registering it again would end the calls it is serving, and a failure there would fail a start that
- *  changes nothing. */
+/** {@link bootstrapDaemonEndpoint} for a start that found the broker and the daemon running. Registering again an endpoint the
+ *  daemon already serves would end the calls it is serving, and a failure there would fail a start that changes nothing. So it
+ *  is left alone, or renewed once its credential is past half its life: without a manager a repeated start is what renews it.
+ *  After a renewal that failed, the daemon keeps serving on the credential it has. Anything unclear is registered again. */
 export async function ensureDaemonEndpoint(
   target: Parameters<typeof bootstrapDaemonEndpoint>[0],
   endpoint: DaemonEndpointBootstrap,
+  now: () => number = Date.now,
 ): Promise<void> {
-  if (await servesStoredRegistration(target, endpoint.endpoint)) target.log(`• ${endpoint.endpoint}: the running delivery daemon already serves it`);
-  else await bootstrapDaemonEndpoint(target, endpoint);
+  const name = endpoint.endpoint, { log } = target;
+  const served = await servedRegistration(target, name);
+  if (served !== undefined) {
+    if (now() / 1000 < (served.iat + served.exp) / 2) { log(`• ${name}: the running delivery daemon already serves it`); return; }
+    try { await renewDaemonEndpoint(target, endpoint); return; }
+    catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      if (now() / 1000 < served.exp && await registrationServed(target, name) === served.registration) {
+        log(`! ${name}: its credential was not renewed (${why}). The running delivery daemon serves it until ${new Date(served.exp * 1000).toISOString()}; run \`cotal up\` again before then`);
+        return;
+      }
+      log(`! ${name}: its credential was not renewed (${why}), and the delivery daemon does not confirm that it still serves; registering it again`);
+    }
+  }
+  await bootstrapDaemonEndpoint(target, endpoint);
 }
 
-/** Whether the daemon serves the registration this store holds, a request reached it, and its credential has more than half of
- *  its life left. Without a manager a repeated start is what renews that credential. Anything unclear answers no. */
-async function servesStoredRegistration(target: Parameters<typeof bootstrapDaemonEndpoint>[0], name: string): Promise<boolean> {
+/** The registration this store holds, with the life of its credential, when the daemon serves that one. */
+async function servedRegistration(target: Parameters<typeof bootstrapDaemonEndpoint>[0], name: string): Promise<{ registration: string; iat: number; exp: number } | undefined> {
   const { store, space } = target;
-  const held = await daemonEndpointRegistration(store, space, name);
+  const registration = await registrationServed(target, name);
+  if (registration === undefined || registration !== await daemonEndpointRegistration(store, space, name)) return undefined;
   const creds = await store.get(daemonEndpointKey(space, name, DAEMON_ENDPOINT_SERVE_CREDS_KIND));
-  if (held === undefined || creds === undefined) return false;
+  if (creds === undefined) return undefined;
   const { iat, exp } = credsClaims(creds);
-  if (iat === undefined || exp === undefined || (iat + exp) / 2 <= Date.now() / 1000) return false;
-  const reply = await withScopedEndpoint({ space, servers: target.servers, auth: target.auth, tlsRequired: target.tls }, "endpoint-evictor", "delivery-endpoint-serveState",
-    (ep) => ep.requestDeliveryAdmin("serveState", { endpoint: name }, 5_000)).catch(() => undefined);
+  return iat === undefined || exp === undefined ? undefined : { registration, iat, exp };
+}
+
+/** What the daemon serves under `name`, as {@link daemonEndpointRegistration} writes it, once a request reached it. It is asked
+ *  for as long as a registration would wait for the same answer, so a slow daemon does not look like one that serves nothing. */
+async function registrationServed(target: Parameters<typeof bootstrapDaemonEndpoint>[0], name: string): Promise<string | undefined> {
+  const reply = await deliveryAdmin(target, "serveState", { endpoint: name }, target.log).catch(() => undefined);
   const data = reply?.ok ? reply.data as { bound?: unknown; state?: { instanceId?: unknown; credentialFingerprint?: unknown; reached?: unknown } } | undefined : undefined;
-  return data?.bound === true && data.state?.reached === true && `${data.state.instanceId} ${data.state.credentialFingerprint}` === held;
+  return data?.bound === true && data.state?.reached === true ? `${data.state.instanceId} ${data.state.credentialFingerprint}` : undefined;
 }
 
 /** Renew a delivery-served endpoint's credentials (the manager's renewal pass): re-mint the serve

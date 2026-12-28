@@ -431,7 +431,7 @@ export { DELIVERY_PROCESS } from "@cotal-ai/workspace";
  *  reported as served. A responder not yet bound is not a refusal here: each bootstrap waits, bounded,
  *  for the daemon's delivery-admin rail and for its start-up to finish, and fails loud when that wait
  *  ends. On a loaded host the lease wait can end first while the daemon is still coming up. With `ran`, the
- *  broker and the daemon ran before this start, and an endpoint the daemon already serves is left alone. */
+ *  broker and the daemon ran before this start, and an endpoint the daemon already serves is not registered again. */
 async function bootstrapServedEndpoints(serve: readonly string[], ready: boolean, ran: boolean, t: { auth: SpaceAuth; server: string; space: string; tls: boolean }): Promise<void> {
   if (!ready) console.error(`• delivery: waiting for the daemon to answer before registering ${serve.join(", ")}`);
   for (const name of serve) {

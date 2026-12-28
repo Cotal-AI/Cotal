@@ -5,7 +5,8 @@
  * endpoint from the root's signer once the daemon answers, and reports success only after the daemon
  * proves it bound. The decision is recorded on the mesh entry, so a relaunch without the flag keeps
  * serving: a bare `cotal up` after the daemon was killed starts a new one with `--serve artifacts` and
- * binds it again at a later epoch. Its broker revocations do not pile up: once a superseded serve key's one
+ * binds it again at a later epoch. A start over a daemon that serves files never cuts it: it leaves the registration alone,
+ * and renews a credential past half its life while files are being sent. Its broker revocations do not pile up: once a superseded serve key's one
  * JWT has expired, the next takeover prunes its entry and does not add it back. On a root that retained no system
  * seed nothing can end the request credential issued before, so the same bare up refuses to register it, names
  * the rotation, and leaves the rest of the mesh up; after that rotation it is served again. On a prepared root the controller-owned stack takes the same flag:
@@ -19,18 +20,22 @@
  * Uses a private home and root on an allocated loopback port, starts no agents (`--no-manager`), and
  * retains the sandbox and logs. Needs nats-server on PATH. Run: pnpm smoke:up-serve:live */
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, isReachable, mintCreds, newIdentity } from "@cotal-ai/core";
 import {
-  canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
+  accountRevocations, ARTIFACT_CHUNK_MAX, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, isReachable, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
+  type SecretStore,
+} from "@cotal-ai/core";
+import {
+  bootstrapDaemonEndpoint, canonicalLocalProcessPath, DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, daemonEndpointKey, DELIVERY_PIDFILE, ensureDaemonEndpoint, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { servedOrWithout } from "../src/lib/delivery-proc.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 26;
+const EXPECTED = 29;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -61,7 +66,8 @@ const daemonPid = () => parsePid(readFileSync(canonicalLocalProcessPath(DELIVERY
 const daemonArgv = (pid: number) => { const c = readProcessCommand(pid); return c.kind === "command" ? c.command : `(${c.kind})`; };
 
 /** Ask the running daemon what it serves, on a scoped evictor credential minted from the root's signer. */
-async function serveState(root = mesh, sp = space, srv = server): Promise<{ bound?: boolean; state?: { epoch: number; instanceId: string } }> {
+type ServeState = { bound?: boolean; state?: { epoch: number; instanceId: string; credentialFingerprint: string } };
+async function serveState(root = mesh, sp = space, srv = server): Promise<ServeState> {
   const auth = (await getSpaceAuth(workspaceSecretStore(root), sp))!;
   const id = newIdentity();
   const ep = new CotalEndpoint({ space: sp, servers: srv, creds: await mintCreds(auth, id, "endpoint-evictor", { expiresInSeconds: 120 }),
@@ -70,7 +76,7 @@ async function serveState(root = mesh, sp = space, srv = server): Promise<{ boun
   try {
     await ep.start();
     const r = await ep.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000);
-    return r.ok ? r.data as { bound?: boolean; state?: { epoch: number; instanceId: string } } : {};
+    return r.ok ? r.data as ServeState : {};
   } finally { await ep.stop().catch(() => {}); }
 }
 
@@ -150,11 +156,67 @@ try {
   check("a bare cotal up over a daemon that serves files leaves its registration alone",
     untouched.code === 0 && /artifacts: the running delivery daemon already serves it/.test(untouched.err) && stillSecond.bound === true && stillSecond.state!.epoch === second.state!.epoch, { err: untouched.err, stillSecond });
 
+  // ---- a repeated start, 13 hours later: the credential is past half its life ----
+  const store = workspaceSecretStore(mesh);
+  const revokedNow = async () => accountRevocations((await getSpaceAuth(store, space))!.account.jwt);
+  const trust = (await getSpaceAuth(store, space))!;
+  const said13h: string[] = [];
+  const target = { auth: trust, servers: server, space, store, log: (line: string) => { said13h.push(line); } };
+  const files13h = DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!(), in13h = () => Date.now() + 13 * 3_600_000;
+  const provisionerId = newIdentity(), senderId = newIdentity(), uid = mintLifecycleUid(), who = { owner: DEV_OWNER, actor: "sender" }, reads = ["work.files"];
+  const provisioner = new CotalEndpoint({ space, servers: server, creds: await mintCreds(trust, provisionerId, "provisioner"), channels: [], consume: false, registerPresence: false, watchPresence: false,
+    card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
+  const sender = new CotalEndpoint({ space, servers: server, lifecycleUid: uid, channels: [], allowSubscribe: reads, watchChannels: false, watchPresence: false, registerPresence: false,
+    creds: await mintCreds(trust, senderId, "agent", { principal: who, lifecycleUid: uid, allowSubscribe: reads, allowPublish: reads, capabilities: [ARTIFACTS_CAPABILITY] }),
+    card: { id: senderId.id, ...who, name: who.actor, kind: "agent" } });
+  try {
+    for (const ep of [provisioner, sender]) ep.on("error", () => {});
+    await provisioner.start();
+    await provisionAgentDurables(provisioner, { ...who, lifecycleUid: uid }, { subscribe: [], allowSubscribe: reads });
+    await sender.start();
+    /** Upload one file whose second half waits for `step`, and small files one after another while `step` runs. */
+    const sendAcross = async (step: () => Promise<void>) => {
+      const body = randomBytes(3 * ARTIFACT_CHUNK_MAX), meta = { name: "a.bin", mediaType: "application/octet-stream" };
+      let running: Promise<void> | undefined, over = false, small = 0;
+      const sent = await putArtifact(sender, { size: body.length, read: async (offset, length) => {
+        // The first read is the whole file, for its digest. A later offset is the upload itself.
+        if (offset > 0 && running === undefined) {
+          running = step().finally(() => { over = true; });
+          running.catch(() => {});
+          while (!over) { assert.equal((await putArtifact(sender, randomBytes(64), meta)).size, 64); small++; await wait(20); }
+          await running;
+        }
+        return body.subarray(offset, offset + length);
+      } }, meta);
+      return { whole: sent.digest === `sha256:${createHash("sha256").update(body).digest("hex")}`, small };
+    };
+    const revokedBefore = Object.keys(await revokedNow()).sort();
+    const renewedAcross = await sendAcross(() => ensureDaemonEndpoint(target, files13h, in13h));
+    const renewed = await serveState(), revokedAfter = Object.keys(await revokedNow()).sort();
+    check("a start 13 hours later renews the credential at the same epoch, revokes no key, and every upload across it finishes",
+      renewed.bound === true && renewed.state!.epoch === second.state!.epoch && renewed.state!.credentialFingerprint !== stillSecond.state!.credentialFingerprint
+        && JSON.stringify(revokedAfter) === JSON.stringify(revokedBefore) && renewedAcross.whole && renewedAcross.small > 0, { renewedAcross, renewed, stillSecond, revokedBefore, revokedAfter, said13h });
+    // The first thing a renewal stores after its mint is the request reader's credential.
+    const refusedKey = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND);
+    const refusing: SecretStore = { ...(store.identity ? { identity: store.identity } : {}), get: (k) => store.get(k), create: (k, v) => store.create(k, v), delete: (k) => store.delete(k),
+      put: async (k, v) => { if (k === refusedKey) throw new Error("the store refused"); await store.put(k, v); } };
+    said13h.length = 0;
+    await ensureDaemonEndpoint({ ...target, store: refusing }, files13h, in13h);
+    const kept13h = await serveState();
+    check("when that renewal fails, the start says why and leaves the daemon serving on the credential it has",
+      kept13h.bound === true && kept13h.state!.epoch === renewed.state!.epoch && kept13h.state!.credentialFingerprint === renewed.state!.credentialFingerprint
+        && said13h.some((line) => /^! artifacts: its credential was not renewed \(the store refused\)\. The running delivery daemon serves it until /.test(line)) && !said13h.some((line) => /registered/.test(line)), { kept13h, renewed, said13h });
+    await bootstrapDaemonEndpoint(target, files13h);
+    const registered = await serveState(), revokedByIt = Object.keys(await revokedNow()).filter((k) => !revokedAfter.includes(k));
+    check("control: registering it again in the same place moves the epoch and revokes the key it was served on",
+      registered.bound === true && registered.state!.epoch > renewed.state!.epoch && revokedByIt.length > 0, { registered, renewed, revokedByIt });
+  } finally {
+    for (const ep of [sender, provisioner]) await ep.stop().catch(() => {});
+  }
+
   // ---- a takeover's revocations do not pile up: a spent serve key's entry is pruned, never re-added ----
   // The daemon records each serve key it mints, which signs one JWT. Moving those records' expiry into the
   // past stands in for the time it takes them to expire.
-  const store = workspaceSecretStore(mesh);
-  const revokedNow = async () => accountRevocations((await getSpaceAuth(store, space))!.account.jwt);
   const firstRevoked = Object.keys(await revokedNow());
   const records = await Promise.all(firstRevoked.map(async (k) => store.get(singleUseKeyKey(space, k))));
   check("the first takeover revoked the superseded serve key, which the daemon recorded as single-use",
