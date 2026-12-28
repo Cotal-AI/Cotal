@@ -4,17 +4,13 @@ import { writeLaunchArtifact, type Connector, type LaunchOpts } from '@cotal-ai/
 import { readFileSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createPrivateRecord, mkSecretDir } from '@cotal-ai/core/secret-fs';
+import { createPrivateRecord, mkSecretDir, writeSecretFileAtomic } from '@cotal-ai/core/secret-fs';
 import { seatStoreDir } from '@cotal-ai/core/seat-store';
 import { mintSessionStatePath } from './session-continuation.js';
 import { sharedDirectory, sharedSeatMarker } from './shared-store.js';
 import { routePath } from './shared-route-path.js';
 import type { ServeRead } from './private-serve.js';
 import { SHARED_SKILLS_UNAVAILABLE } from './skills.js';
-
-/** Written before the hash that names a seat. A marker without it, from 0.242.0 or older, also hashed the
- *  rights the seat was first started with. */
-const SEAT_MARK = 'v2:';
 
 /** The Manager attests the account. Neither a persona nor a caller may select it. */
 export function hostPrincipal(opts: LaunchOpts, owner?: string): string | undefined {
@@ -70,14 +66,17 @@ export function sharedLaunch(build: Connector['buildLaunch'], host: ServeRead & 
     if (opts.skills?.view.skills.length) throw Error(SHARED_SKILLS_UNAVAILABLE);
     // Which seat this is. Its rights are not part of it: they come from its present grant, which can
     // change while the seat is stopped.
-    const binding = SEAT_MARK + createHash('sha256').update(JSON.stringify([directory, uid, id, opts.name, opts.cwd, opts.model,
-      opts.role || undefined])).digest('hex');
+    const hash = (...parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    const seat = [directory, uid, id, opts.name, opts.cwd, opts.model, opts.role || undefined];
+    const binding = hash(...seat);
     if (prior) {
       const marked = prior.isFile() && prior.nlink === 1 ? readFileSync(marker,'utf8') : '';
-      // An older marker can't be compared once the rights changed. It lies in the store that the seat's
-      // lifecycle ID names, and the Manager starts that ID only for the same identity, name and role.
-      if (!target || (marked.startsWith(SEAT_MARK) ? marked !== binding : !/^[0-9a-f]{64}$/.test(marked)))
+      // 0.242.0 and older also hashed the rights of the first start. A seat they marked proves itself
+      // once with those rights.
+      const older = marked === hash(...seat, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities);
+      if (!target || (marked !== binding && !older))
         throw Error('shared OpenCode requires the stopped original seat');
+      if (older) writeSecretFileAtomic(marker, binding);
     } else {
       if (db) throw Error('existing private seat cannot change hosts');
       build({...opts,validateOnly:true});

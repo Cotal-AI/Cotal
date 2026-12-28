@@ -66,16 +66,22 @@ try {
 
   // What 0.242.0 and older wrote: a hash that also covers the rights of the first start.
   const { opts, marker, reopen } = await stoppedSeat("older", general);
-  writeFileSync(marker, createHash("sha256").update(JSON.stringify([sharedDirectory(scope), opts.lifecycleUid, opts.id, opts.name, opts.cwd, opts.model,
-    undefined, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities])).digest("hex"));
+  const older = createHash("sha256").update(JSON.stringify([sharedDirectory(scope), opts.lifecycleUid, opts.id, opts.name, opts.cwd, opts.model,
+    undefined, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities])).digest("hex");
+  writeFileSync(marker, older);
+  const review = { allowSubscribe: ["general", "review"] };
+  const early = await reopen(review), otherRole = await reopen({ role: "worker" });
+  check("a seat of an older version does not start with other rights or another role first", early === STRANGER && otherRole === STRANGER, { early, otherRole });
   const same = await reopen({});
-  check("a seat of an older version reopens with the same rights", same === "", same);
-  const changed = await reopen({ allowSubscribe: ["general", "review"] });
-  check("a seat of an older version reopens with other rights", changed === "", changed);
+  check("it reopens with the rights it had", same === "", same);
+  const changed = await reopen(review);
+  check("and after that also with other rights", changed === "", changed);
 
-  writeFileSync(reader.marker, readFileSync(plain.marker));
-  const foreign = await reader.reopen({});
-  check("a store that is marked for another seat is refused", foreign === STRANGER, foreign);
+  for (const [version, mark] of [["this version", readFileSync(plain.marker)], ["an older version", older]] as const) {
+    writeFileSync(reader.marker, mark);
+    const foreign = await reader.reopen({});
+    check(`a store that ${version} marked for another seat is refused`, foreign === STRANGER, foreign);
+  }
   writeFileSync(reader.marker, "");
   const damaged = await reader.reopen({});
   check("a store with a damaged mark is refused", damaged === STRANGER, damaged);

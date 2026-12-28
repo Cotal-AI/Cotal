@@ -81,7 +81,8 @@ Set `admission` to `open` to accept new shared seats. Call `stopAdmitting()` to
 start new seats on private servers while the shared seats continue. Restart the
 host with `admission: "drain"` to keep that choice. Stop the shared host only
 after its seats have ended or gone to sleep. A sleeping shared seat needs its
-original store to wake, and it wakes with the channels it has then. A seat that got a
+original store to wake, and it wakes with the channels it has then. A seat that 0.242.0 or
+older started first has to wake once with the channels it had there. A seat that got a
 capability while it slept is refused until the capability is taken away, because a
 shared host gives none. When you reopen admission, a sleeping private seat
 reopens its original conversation on a private server with its own terminal.
