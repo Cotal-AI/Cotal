@@ -28,7 +28,7 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
-import { heldBySession, noteGiven, promptable, steerable, uncheckedReturn, unserved } from "./held-messages.js";
+import { heldBySession, noteGiven, promptable, steerable, takeForPrompt, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
@@ -64,7 +64,6 @@ export interface HostTurnState {
   /** The deliveries a failed turn was given. They are still owed, and the session may hold them already. */
   givenKeys: Set<string>;
   plainSends: number;
-  nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
   acceptanceSuspectUntilBridgeReplaced: boolean;
   deferralStartedAt: number | undefined;
@@ -213,12 +212,14 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
     await deps.beforeTurn?.();
     // When the session's history cannot be read nothing is sent, so it is read before anything is taken.
-    // A role request is shown only once its take is recorded (SPEC §8.1). This turn takes the held
-    // ones it may carry here, before the session checks below, which then cover these awaits too.
-    // The kickoff carries no message, so it reads nothing.
+    // A role request is shown only once its take is recorded, and a take ends its sender's chance to
+    // cancel it (SPEC §8.1). So the held ones this turn may carry are taken here, unless the session
+    // is not free any more. The kickoff carries no message, so it reads and takes nothing.
     const held = hostState.pendingKickoff === undefined ? await heldBySession(hostState, agent) : new Set<string>();
-    if (held && hostState.pendingKickoff === undefined) await agent.takeChosen("automatic", (preview) => promptable(hostState, preview, held));
-    if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {
+    const unavailable = (): boolean => hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId;
+    let cameLate = (): boolean => false;
+    if (held && hostState.pendingKickoff === undefined && !unavailable()) cameLate = await takeForPrompt(hostState, agent, held);
+    if (unavailable()) {
       hostState.driving = false;
       writeJcodeDiagnostic("[cotal-jcode] deferred turn after steering: native session unavailable\n");
       return;
@@ -244,8 +245,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       if (!injection && !turnPeek && !mentionWake) {
         hostState.driving = false;
         // A command queued while this drive held the session found it busy and waits for this. So does a message
-        // that came back after the look into the history: the next drive looks for it.
-        if (agent.queuedCommands > 0 || uncheckedReturn(hostState, agent.inboxPreview("automatic"), held)) void drive();
+        // that came after this drive had chosen: the next one looks for it, or takes it.
+        if (agent.queuedCommands > 0 || cameLate()) void drive();
         return;
       }
       if (injection) {
@@ -409,7 +410,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // surfaced although the model never saw them. Offer them again; left surfaced, they would end
       // on a `done` for work nobody did, or wait out their deadline (#5918).
       if (isJcodeBusyRefusal(error) && ownSend === hostState.plainSends) agent.unsurfaceTurns(turnIds);
-      if (!hostState.nativeTreePreserved || (!hostState.reconnecting && hostState.client === turnClient)) {
+      // A recovery has settled a lost connection's turn, or left it running. The ledger may be the next turn's by now.
+      if (!hostState.reconnecting && hostState.client === turnClient) {
         noteGiven(hostState);
         agent.releaseInFlight(hostState.surfacedIds);
         hostState.surfacedIds = [];
@@ -421,7 +423,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
       );
     } finally {
-      hostState.hostRun = false;
+      if (hostState.client === turnClient) hostState.hostRun = false;
       await endHostTurn(turnClient);
     }
   };
@@ -483,8 +485,6 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // (#790) and `hasDriveWork()` reads false for automatic items the previous turn already
       // accepted but never committed. The server re-checks the ledger itself.
       rearmQueueFallback();
-    } else {
-      hostState.driving = false;
     }
   };
 
@@ -741,6 +741,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // A role request is shown only once its take is recorded (SPEC §8.1), so the batch is taken here,
     // past every reason above to send nothing.
     const items = steerable(hostState, await agent.takeChosen("automatic", (preview) => steerable(hostState, preview)));
+    // The turn may have ended in that wait. The next prompt then carries them, and its boundary would commit what is
+    // handed over beside it.
+    if (!turnRuns(hostState)) return;
     const injection = formatInjection(items);
     if (!injection) return;
     const current = hostState.client;

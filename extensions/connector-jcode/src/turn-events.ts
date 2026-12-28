@@ -80,10 +80,11 @@ export function watchTurnEvents(
   connected.on("harness_error", (event: ApiEvent) => {
     if (event.ev !== "error" || ("session_id" in event && event.session_id !== hostState.sessionId) || replaced()) return;
     const error = new HarnessError(String(event.code ?? "internal"), String(event.message ?? "harness error"));
-    if (hostState.turnActive && !hostState.hostRun && hostState.sessionId &&
-        ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
+    // The terminal's turn can also run while the host prepares its own prompt.
+    const terminals = hostState.turnActive && !hostState.hostRun;
+    if (terminals && hostState.sessionId && ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
-    if (hostState.driving) return;
+    if (hostState.driving && !terminals) return;
     noteGiven(hostState);
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
