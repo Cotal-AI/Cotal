@@ -21,8 +21,9 @@ const home = join(dir, "home"), project = join(dir, "project"), rollout = join(d
 for (const path of [home, project]) mkdirSync(path);
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`, space = "personal-presence";
-const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", join(dir, "js")], { stdio: "ignore" });
-const release = teardownOnSignal(broker, dir);
+const startBroker = () => spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", join(dir, "js")], { stdio: "ignore" });
+let broker = startBroker();
+let release = teardownOnSignal(broker, dir);
 
 let turn = 0;
 const record = (payload: object) => `${JSON.stringify({ timestamp: new Date().toISOString(), type: "event_msg", payload })}\n`;
@@ -46,9 +47,9 @@ const seen = () => {
   return row && { status: row.status, code: row.condition?.code, source: row.condition?.source };
 };
 /** Wait for the roster to read `want`, and return what it read last. */
-async function reads(want: { status: string; code?: string; source?: string }) {
+async function reads(want: { status: string; code?: string; source?: string }, seconds = 10) {
   const same = () => { const now = seen(); return now?.status === want.status && now.code === want.code && now.source === want.source; };
-  for (let i = 0; i < 100 && !same(); i++) await new Promise((r) => setTimeout(r, 100));
+  for (let i = 0; i < seconds * 10 && !same(); i++) await new Promise((r) => setTimeout(r, 100));
   return { ok: same(), now: seen() };
 }
 const shows = async (name: string, want: Parameters<typeof reads>[0]) => { const { ok, now } = await reads(want); check(name, ok, now); };
@@ -84,6 +85,14 @@ try {
   await reads({ status: "working" });
   add(ended());
   await shows("a turn that started without a name ends with the next end", { status: "idle" });
+  add(started());
+  await reads({ status: "working" });
+  add(record({ type: "task_started", turn_id: null }) + record({ type: "task_started", turn_id: "a-second-start" }));
+  add(record({ type: "task_complete", turn_id: "a-second-start", error: { codex_error_info: "unauthorized" } }));
+  await new Promise((r) => setTimeout(r, 1_500));
+  check("a start inside a turn does not take its place", seen()?.status === "working" && seen()?.code === undefined, seen());
+  add(ended());
+  await shows("and the turn still ends", { status: "idle" });
   add(started() + ended({ error: { message: "You've hit your usage limit. made-up-words", codex_error_info: "usage_limit_exceeded" } }));
   await shows("a turn stopped by the quota says so", { status: "idle", code: "billing", source: "usageLimitExceeded" });
   check("Codex's own error text is not in presence", !JSON.stringify(observer.getRoster()).includes("made-up-words"), observer.getRoster());
@@ -91,6 +100,20 @@ try {
   await shows("the next turn clears it", { status: "working" });
   add(record({ type: "turn_aborted", turn_id: `turn-${turn}`, reason: "interrupted" }));
   await shows("a turn the person stopped is idle with no failure", { status: "idle" });
+
+  add(started());
+  await reads({ status: "working" });
+  const gone = new Promise((resolve) => broker.once("exit", resolve));
+  broker.kill("SIGKILL");
+  await gone;
+  release();
+  add(`${JSON.stringify({ timestamp: new Date().toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "one moment" }] } })}\n`);
+  add(ended({ error: { codex_error_info: "unauthorized" } }));
+  await new Promise((r) => setTimeout(r, 12_000)); // A presence write waits 10 seconds for the mesh.
+  broker = startBroker();
+  release = teardownOnSignal(broker, dir);
+  const back = await reads({ status: "idle", code: "auth", source: "unauthorized" }, 60);
+  check("a turn that failed while the mesh was away shows its failure when the mesh is back", back.ok, back.now);
 
   const writes: (string | undefined)[] = [];
   let away = false;
