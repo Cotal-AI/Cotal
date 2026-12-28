@@ -913,11 +913,12 @@ export function serveFor(space: string, explicit?: readonly string[]): string[] 
   return recorded && [...recorded];
 }
 
-/** {@link serveFor} for a start that brings the broker up. A choice made now is kept for later starts. A resumed
- *  space keeps what it had, so one that served nothing goes on without. */
+/** The endpoints somebody chose for a start that brings the broker up, or `undefined`. A choice made now is kept for later
+ *  starts. What an earlier start served is no choice, since nobody may have made one. A resumed space keeps what it had,
+ *  so one that served nothing goes on without. */
 export function serveAtStart(space: string, explicit: readonly string[] | undefined, resumed: boolean): string[] | undefined {
   if (explicit) recordServeChoice({ root: cotalRoot(), space }, explicit);
-  return serveFor(space, explicit) ?? (resumed ? [] : undefined);
+  return resumed ? serveFor(space, explicit) ?? [] : readServeChoice({ root: cotalRoot(), space });
 }
 
 /**
