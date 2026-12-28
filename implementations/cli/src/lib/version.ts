@@ -103,7 +103,7 @@ const LINUX_APP = "/usr/lib/Cotal";
 export function answeringCopy(root = cliPackageRoot(), appRoot = LINUX_APP, platform: string = process.platform): string | undefined {
   if (platform !== "linux") return undefined;
   if (existsSync(join(root, "desktop-runtime.json"))) return "Runs from the Cotal app.";
-  return existsSync(join(appRoot, "runtime", "desktop-runtime.json")) ? "Runs from the npm copy, not the Cotal app." : undefined;
+  return existsSync(join(appRoot, "runtime", "desktop-runtime.json")) ? "Runs from another copy of Cotal, not the Cotal app." : undefined;
 }
 
 /** Print the same metadata for the version command and the standalone flags. */

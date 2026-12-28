@@ -666,8 +666,9 @@ const SERVICE_BUSY = ["service-repair.json", "service-policy-repair.json", "serv
 /** Everything the hand-over to the Cotal app reads, so a suite can give it folders of its own. */
 export type HandoverIo = {
   platform: string; env: NodeJS.ProcessEnv; args: string[]; packageRoot: string; appRoot: string; home: string;
-  /** Where systemd reads the service's unit, for a service whose receipt is gone. */
-  unit: string;
+  selectedRoot: string; nodeVersion: string; appParents: readonly string[];
+  /** Where the service's unit can be, for a service whose receipt is gone: the folder this shell names, and the one systemd reads by itself. */
+  units: readonly string[];
   owner: number; uid: number; tty: boolean; execve: ((file: string, args: string[], env: NodeJS.ProcessEnv) => unknown) | undefined; write: (line: string) => void;
 };
 
@@ -683,6 +684,27 @@ function plainFile(path: string, owners: number[], shared: boolean, limit = Infi
 function readOwned(path: string, owners: number[], shared: boolean): Buffer | undefined {
   try { return plainFile(path, owners, shared, 65536) ? readFileSync(path) : undefined; }
   catch { return undefined; }
+}
+
+/** Match the private POSIX record checks used by desktop service observation. */
+function readPrivateServiceFile(path: string, uid: number): Buffer {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd), limit = 64 * 1024;
+    if (!before.isFile() || before.uid !== uid || (before.mode & 0o077) !== 0 || before.size > limit)
+      throw new Error("untrusted service file");
+    const bytes = Buffer.alloc(before.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = fs.readSync(fd, bytes, length, bytes.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    const after = fstatSync(fd);
+    if (length !== before.size || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs)
+      throw new Error("service file changed while it was read");
+    return bytes.subarray(0, length);
+  } finally { closeSync(fd); }
 }
 
 function ownedDirectory(path: string, owner: number): boolean {
@@ -709,22 +731,24 @@ function insideFolder(path: string, folder: string): boolean {
 /** Whether the background service runs from `lib` (this npm copy or its retained generations), or this cannot be told: nothing is handed over then.
  *  It reads what observeService reads: the four record files that mean a change is under way, the receipt, and the unit whose digest the receipt holds.
  *  A unit without its receipt says nothing about the program it runs, so it counts as one that can't be told. */
-function serviceKeepsNpm({ home, uid, unit: installed }: HandoverIo, lib: string): boolean {
-  const state = join(home, "daemon");
+function serviceKeepsNpm({ home, uid, units }: HandoverIo, lib: string): boolean {
+  const state = join(home, "daemon"), unitThere = () => units.some(path => {
+    try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; }
+  });
   let names: string[];
   try {
     const info = lstatSync(state);
-    if (!info.isDirectory() || info.uid !== uid) return true;
+    if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o022) !== 0) return true;
     names = readdirSync(state);
-  } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT" || existsSync(installed); }
+  } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT" || unitThere(); }
   if (SERVICE_BUSY.some(name => names.indexOf(name) >= 0)) return true;
-  if (names.indexOf("service-unit.json") < 0) return existsSync(installed);
+  if (names.indexOf("service-unit.json") < 0) return names.indexOf("daemon.lock") >= 0 || unitThere();
   let receipt: Record<string, unknown>, unit: Buffer | undefined;
   try {
-    receipt = JSON.parse(String(readOwned(join(state, "service-unit.json"), [uid], true)));
+    receipt = JSON.parse(String(readPrivateServiceFile(join(state, "service-unit.json"), uid)));
     if (receipt.v !== 1 || typeof receipt.unitPath !== "string" || !isAbsolute(receipt.unitPath) || typeof receipt.unitSha256 !== "string" ||
         (receipt.mechanism !== undefined && receipt.mechanism !== "systemd-user")) return true;
-    unit = readOwned(receipt.unitPath, [uid], true);
+    unit = readPrivateServiceFile(receipt.unitPath, uid);
   } catch { return true; }
   if (!unit || createHash("sha256").update(unit).digest("hex") !== receipt.unitSha256) return true;
   const lines = Array.from(unit.toString("utf8").matchAll(/^ExecStart=(.*)$/gm));
@@ -740,12 +764,16 @@ export function npmHandover(io: HandoverIo, marked: boolean): { command: string 
   const { packageRoot, appRoot, owner } = io;
   const modules = dirname(packageRoot), lib = dirname(modules);
   if (io.platform !== "linux" || !marked || typeof io.execve !== "function" || existsSync(join(packageRoot, "desktop-runtime.json"))) return undefined;
+  const [major, minor] = io.nodeVersion.split(".").map(Number);
+  if (!(major! > 22 || (major === 22 && minor! >= 15))) return undefined;
   if (basename(packageRoot) !== "cotal-ai" || basename(modules) !== "node_modules" || basename(lib) !== "lib") return undefined;
   if (io.env.COTAL_DAEMON_HOME || io.args.some(arg => arg === "--daemon-home" || arg.startsWith("--daemon-home="))) return undefined;
+  if (!isAbsolute(io.home) || io.units.some(path => !isAbsolute(path)) ||
+      [io.env.COTAL_HOME, io.env.XDG_CONFIG_HOME].some(path => path && !isAbsolute(path))) return undefined;
   const command = join(appRoot, "bin", "cotal"), runtime = join(appRoot, "runtime");
-  if (![appRoot, join(appRoot, "bin"), runtime].every(folder => ownedDirectory(folder, owner))) return undefined;
+  if (![...io.appParents, appRoot, join(appRoot, "bin"), runtime].every(folder => ownedDirectory(folder, owner))) return undefined;
   if (!plainFile(join(runtime, "desktop-runtime.json"), [owner], false) || !plainFile(command, [owner], false)) return undefined;
-  const app = packageVersion(readOwned(join(runtime, "package.json"), [owner], false)), npm = packageVersion(readOwned(join(packageRoot, "package.json"), [io.uid, 0], true));
+  const app = packageVersion(readOwned(join(runtime, "package.json"), [owner], false)), npm = packageVersion(readOwned(join(io.selectedRoot, "package.json"), [io.uid, 0], true));
   if (!app || !npm || serviceKeepsNpm(io, lib)) return undefined;
   const older = app[0]! !== npm[0]! ? app[0]! < npm[0]! : app[1]! !== npm[1]! ? app[1]! < npm[1]! : app[2]! < npm[2]!;
   return older ? { note: `The Cotal app (${app.join(".")}) is older than this npm copy (${npm.join(".")}), so the npm copy runs.` } : { command };
@@ -753,7 +781,7 @@ export function npmHandover(io: HandoverIo, marked: boolean): { command: string 
 
 /** Run the app's command in place of this process when {@link npmHandover} says so: the same process id, terminal, input and arguments, and the
  *  app's exit code. The marker is removed first, so nothing this process starts, and not the app either, can hand over again. */
-export function handOverToApp(io: HandoverIo = handoverIo()): void {
+export function handOverToApp(io: HandoverIo): void {
   const marked = io.env.COTAL_NPM_COMMAND === "1";
   delete io.env.COTAL_NPM_COMMAND;
   let decision: ReturnType<typeof npmHandover>;
@@ -766,11 +794,12 @@ export function handOverToApp(io: HandoverIo = handoverIo()): void {
   try { io.execve!(decision.command, [decision.command].concat(io.args), io.env); } catch { /* the npm copy runs as before */ }
 }
 
-function handoverIo(): HandoverIo {
+function handoverIo(packageRoot: string, selectedRoot: string): HandoverIo {
   const replace = (process as NodeJS.Process & { execve?: HandoverIo["execve"] }).execve;
   return {
-    platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot: resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : ".."), appRoot: APP_ROOT,
-    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), unit: join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user", "cotal-daemon.service"), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
+    platform: process.platform, env: process.env, args: process.argv.slice(2), packageRoot, selectedRoot, appRoot: APP_ROOT,
+    appParents: ["/", "/usr", "/usr/lib"], nodeVersion: process.versions.node,
+    home: process.env.COTAL_HOME || join(homedir(), ".cotal"), units: [process.env.XDG_CONFIG_HOME, join(homedir(), ".config")].filter(Boolean).map(dir => join(dir!, "systemd", "user", "cotal-daemon.service")), owner: 0, uid: typeof process.getuid === "function" ? process.getuid() : -1,
     tty: isatty(2), execve: typeof replace === "function" ? replace.bind(process) : undefined, write: line => { fs.writeSync(2, `${line}\n`); },
   };
 }
@@ -782,16 +811,17 @@ export function startExecutionProgram(): void {
   ensureSupportedNode();
   let selected: ReturnType<typeof selectExecutionProgram> | undefined;
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
-  if (startedHere()) handOverToApp();
-  if (startedHere() && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
+  const direct = startedHere();
+  if (direct && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
   try { selected = executionProgram(packageRoot, true, message => process.stderr.write(`${message}\n`)); }
   catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest\n`);
     process.exitCode = 1;
   }
   if (selected) {
+    // Before the guard, which counts a start of this copy that the hand-over ends here.
+    if (direct) handOverToApp(handoverIo(packageRoot, selected.root));
     selected = guardExecutionStart(packageRoot, selected);
-    const direct = startedHere();
     if (!import.meta.url.endsWith(".ts")) {
       const logicalEntry = realpathSync.native(fileURLToPath(import.meta.url));
       const loadedEntry = realpathSync.native(join(selected.root, "dist", "cotal.js"));

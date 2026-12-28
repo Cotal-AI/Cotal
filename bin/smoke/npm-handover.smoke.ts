@@ -7,7 +7,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
-import { handOverToApp, npmHandover, type HandoverIo } from "../cotal.js";
+import { handOverToApp, npmHandover, selectExecutionProgram, type HandoverIo } from "../cotal.js";
+import { journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
 import { answeringCopy } from "../../implementations/cli/src/lib/version.js";
 
 if (process.platform !== "linux") skipSuite("npm-handover smoke: the hand-over is Linux only");
@@ -31,15 +32,16 @@ function machine(name: string, app: string | undefined, npm: string) {
   mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
   const notes: string[] = [];
   let handed: { file: string; args: string[]; env: NodeJS.ProcessEnv } | undefined;
-  const io: HandoverIo = { platform: "linux", env: {}, args: ["status", "--space", "a b"], packageRoot: pkg, appRoot, home, unit: join(base, "config/systemd/user/cotal-daemon.service"), owner: uid, uid, tty: true,
+  const io: HandoverIo = { platform: "linux", env: {}, args: ["status", "--space", "a b"], packageRoot: pkg, selectedRoot: pkg, appRoot,
+    appParents: [base, join(base, "usr"), join(base, "usr/lib")], nodeVersion: "22.15.0", home, units: ["shell-config", "config"].map(dir => join(base, dir, "systemd/user/cotal-daemon.service")), owner: uid, uid, tty: true,
     execve: (file, args, env) => { handed = { file, args, env }; }, write: line => notes.push(line) };
   return { base, appRoot, pkg, home, io, notes, handed: () => handed };
 }
 const unit = (home: string, entry: string): void => {
   const source = `[Service]\nExecStart="/usr/bin/node" "${entry}" daemon serve\n`;
   const path = join(home, "unit.service");
-  writeFileSync(path, source);
-  writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal.service", unitPath: path, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: "now" }));
+  write(path, source, 0o600);
+  write(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal.service", unitPath: path, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: "now" }), 0o600);
 };
 
 cell("an app of the same version, and a newer one, take the command", () => {
@@ -60,6 +62,50 @@ cell("an older app does not take it, and the line says which copy is newer", () 
   const said = npmHandover(m.io, true) as { note: string };
   assert.match(said.note, /app \(0\.240\.0\) is older than this npm copy \(0\.241\.0\), so the npm copy runs/);
   assert.match((npmHandover(machine("older-major", "0.999.9", "1.0.0").io, true) as { note: string }).note, /app \(0\.999\.9\) is older than this npm copy \(1\.0\.0\)/);
+});
+
+cell("every app ancestor must be protected", () => {
+  const m = machine("parents", "0.241.0", "0.241.0");
+  const command = { command: join(m.appRoot, "bin/cotal") };
+  for (const dir of m.io.appParents) {
+    chmodSync(dir, 0o775);
+    assert.equal(npmHandover(m.io, true), undefined, dir);
+    chmodSync(dir, 0o755);
+    assert.deepEqual(npmHandover(m.io, true), command, dir);
+  }
+});
+
+cell("service path overrides must be absolute", () => {
+  const m = machine("absolute", "0.241.0", "0.241.0");
+  for (const key of ["COTAL_HOME", "XDG_CONFIG_HOME"]) {
+    m.io.env = { [key]: "relative" };
+    assert.equal(npmHandover(m.io, true), undefined, key);
+    m.io.env = { [key]: m.base };
+    assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") }, key);
+  }
+});
+
+cell("the published generation version wins over the installed npm manifest", () => {
+  const m = machine("selected-generation", "0.241.0", "0.240.0");
+  const target = machine("staged-generation", undefined, "0.242.0");
+  for (const dir of [m.pkg, target.pkg]) {
+    write(join(dir, "dist/cotal.js"), "// fixture bootstrap\n");
+    write(join(dir, "dist/cotal-program.js"), "// fixture program\n");
+  }
+  assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") });
+  const generation = retainExecutionGeneration(m.pkg, target.pkg);
+  publishExecutionTransaction(m.pkg, journalExecutionTransaction(m.pkg, generation));
+  m.io.selectedRoot = selectExecutionProgram(m.pkg).root;
+  assert.equal(JSON.parse(readFileSync(join(m.pkg, "package.json"), "utf8")).version, "0.240.0");
+  assert.match((npmHandover(m.io, true) as { note: string }).note, /app \(0\.241\.0\) is older than this npm copy \(0\.242\.0\)/);
+});
+
+cell("Node 22.15 is the hand-over floor even if execve exists", () => {
+  const m = machine("node-floor", "0.241.0", "0.241.0");
+  m.io.nodeVersion = "22.14.0";
+  assert.equal(npmHandover(m.io, true), undefined);
+  m.io.nodeVersion = "22.15.0";
+  assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") });
 });
 
 cell("each reason for no hand-over", () => {
@@ -102,13 +148,37 @@ cell("a record that cannot be read, or that is changing, keeps the npm copy", ()
     ["a repair is under way", (m: ReturnType<typeof machine>) => write(join(m.home, "daemon/service-repair.json"), "{}")],
     ["a startup recovery is parked", (m: ReturnType<typeof machine>) => write(join(m.home, "daemon/service-startup-recovery.json"), "{}")],
     ["the unit file is gone", (m: ReturnType<typeof machine>) => { unit(m.home, join(m.appRoot, "runtime/dist/cotal.js")); rmSync(join(m.home, "unit.service")); }],
-    ["a unit whose receipt is gone", (m: ReturnType<typeof machine>) => write(m.io.unit, "[Service]\n")],
-    ["a unit without any record", (m: ReturnType<typeof machine>) => { rmSync(join(m.home, "daemon"), { recursive: true }); write(m.io.unit, "[Service]\n"); }],
+    ["a unit whose receipt is gone", (m: ReturnType<typeof machine>) => write(m.io.units[0]!, "[Service]\n")],
+    ["a unit where systemd looks and this shell does not", (m: ReturnType<typeof machine>) => write(m.io.units[1]!, "[Service]\n")],
+    ["a unit without any record", (m: ReturnType<typeof machine>) => { rmSync(join(m.home, "daemon"), { recursive: true }); write(m.io.units[1]!, "[Service]\n"); }],
+    ["a unit folder that cannot be read", (m: ReturnType<typeof machine>) => { write(m.io.units[1]!, "[Service]\n"); chmodSync(join(m.base, "config/systemd"), 0o000); }],
     ["the state folder is not a folder", (m: ReturnType<typeof machine>) => { rmSync(join(m.home, "daemon"), { recursive: true }); write(join(m.home, "daemon"), "x"); }],
   ] as const) {
     const m = machine(`rec-${name.replace(/ /g, "-")}`, "0.241.0", "0.241.0"); change(m);
     assert.equal(npmHandover(m.io, true), undefined, name);
+    if (existsSync(join(m.base, "config/systemd"))) chmodSync(join(m.base, "config/systemd"), 0o700);
   }
+});
+
+cell("the service receipt and unit must both be private", () => {
+  const m = machine("private-service", "0.241.0", "0.241.0");
+  unit(m.home, join(m.appRoot, "runtime/dist/cotal.js"));
+  for (const file of ["daemon/service-unit.json", "unit.service"]) {
+    const path = join(m.home, file);
+    chmodSync(path, 0o660);
+    assert.equal(npmHandover(m.io, true), undefined, file);
+    chmodSync(path, 0o600);
+    assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") }, file);
+  }
+});
+
+cell("a foreground daemon lock without a unit or receipt keeps the npm copy", () => {
+  const m = machine("foreground-daemon", "0.241.0", "0.241.0");
+  const lock = join(m.home, "daemon/daemon.lock");
+  write(lock, "{}", 0o600);
+  assert.equal(npmHandover(m.io, true), undefined);
+  rmSync(lock);
+  assert.deepEqual(npmHandover(m.io, true), { command: join(m.appRoot, "bin/cotal") });
 });
 
 cell("the marker is removed whatever is decided, so nothing started later is handed over", () => {
@@ -149,7 +219,8 @@ cell("--version says which copy answered, and only the second place says it", ()
   const app = machine("ver-app", "0.241.0", "0.241.0"); write(join(app.pkg, "desktop-runtime.json"), "{}");
   assert.equal(answeringCopy(app.pkg, app.appRoot, "linux"), "Runs from the Cotal app.");
   const beside = machine("ver-npm", "0.241.0", "0.241.0");
-  assert.equal(answeringCopy(beside.pkg, beside.appRoot, "linux"), "Runs from the npm copy, not the Cotal app.");
+  for (const copy of [beside.pkg, join(beside.base, "shell/cotal-ai"), join(beside.base, "_npx/checkout")])
+    assert.equal(answeringCopy(copy, beside.appRoot, "linux"), "Runs from another copy of Cotal, not the Cotal app.");
   const alone = machine("ver-alone", undefined, "0.241.0");
   assert.equal(answeringCopy(alone.pkg, alone.appRoot, "linux"), undefined, "no app on the computer: nothing to tell");
   assert.equal(answeringCopy(app.pkg, app.appRoot, "darwin"), undefined, "not Linux");
