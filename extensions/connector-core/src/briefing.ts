@@ -90,16 +90,21 @@ export function briefing(config: BriefingConfig, harness: BriefingHarness, offer
 }
 
 /** Claude Code keeps about 4,100 characters of a tool server's instructions and drops the rest without
- *  an error (measured with 2.1.358). What the server says stays below that, whatever the agent is called. */
+ *  an error (measured with 2.1.358). What the server says stays below that, whatever the agent, its role and its space are called. */
 export const CLAUDE_INSTRUCTIONS_LIMIT = 4_000;
 
-/** What the tool server itself says, in this order: a person's own session has nothing else. */
+/** What the tool server of a session with its own identity says, in this order. A session that joins with `cotal_connect` gets the
+ *  `gateway` briefing instead. */
 const CLAUDE_SERVER_PARTS: readonly Part[] = ["orientation", "tools", "reply", "channels", "etiquette"];
 
 /** The part of the briefing that Claude Code takes as the instructions of the cotal tool server. */
 export function claudeServerInstructions(config: BriefingConfig): string {
   const parts = new Map(paragraphs(config, "claude-code"));
-  return [identity(config), ...CLAUDE_SERVER_PARTS.map((part) => parts.get(part)).filter((paragraph) => paragraph !== undefined)].join("\n\n");
+  const said = CLAUDE_SERVER_PARTS.map((part) => parts.get(part)).filter((paragraph) => paragraph !== undefined);
+  const text = [identity(config), ...said].join("\n\n");
+  // A role and a space have no length limit of their own. Both are addresses, so names that don't fit are left out whole, never cut.
+  return text.length <= CLAUDE_INSTRUCTIONS_LIMIT ? text
+    : ["You are connected to the Cotal mesh. cotal_orientation shows your name, your role and your space.", ...said].join("\n\n");
 }
 
 /** The rest of the briefing, and what the agent's owner chose for it. A launch puts it in Claude's system prompt. */

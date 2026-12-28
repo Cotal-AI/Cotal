@@ -29,6 +29,9 @@ const marker = `ISSUE_744_${"private-persona-".repeat(260)}`;
 const agentFile = join(root, "agent.md");
 writeFileSync(agentFile, `---\nname: persona-smoke\n---\n${marker}\n`);
 
+// A feedback key in the runner's own environment changes one sentence of the briefing.
+delete process.env.COTAL_FEEDBACK_KEY;
+
 let personaFile = "";
 try {
   const spec = claudeConnector.buildLaunch({ space: "smoke", name: "claude-persona", configPath: agentFile, events: false });

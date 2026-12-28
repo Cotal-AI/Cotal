@@ -72,7 +72,8 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
   `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. After it
   the file holds the second part of the [agent briefing](agent-briefing.mdx#claude-code) and the rules of
-  the agent's Operating Model, so every launch writes it, also one without an agent file. The
+  the agent's Operating Model, so every terminal launch writes it, also one without an agent file. A
+  session without a terminal has no such file, because Cotal hands it the whole text when it starts. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
   on Windows. That is OS-user isolation: any process running as your user can read it while it
   exists. The manager or the foreground `cotal spawn` removes it, and the shared-server MCP config

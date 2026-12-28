@@ -26,7 +26,7 @@ the agent connects with a credential it can read.
 
 ## claude-code
 
-Claude Code keeps about 4,100 characters of an MCP server's instructions, so the briefing comes in two parts. The Cotal MCP server's instructions hold the first one, also in a session you start yourself. The session-start hook also hands over the orientation card at startup, resume, fork, clear and compaction.
+Claude Code keeps about 4,100 characters of an MCP server's instructions, so the briefing comes in two parts. The Cotal MCP server's instructions hold the first one. A session that joins with `cotal_connect` gets the [gateway](#gateway) text instead. The session-start hook also hands over the orientation card at startup, resume, fork, clear and compaction.
 
 ```text
 You are connected to the Cotal mesh as "alice" (role: reviewer) in space "main".

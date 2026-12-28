@@ -23,7 +23,7 @@ const config = {
 
 /** Where each harness places the text, for the heading under each rendering. */
 const PLACEMENT = {
-  "claude-code": "Claude Code keeps about 4,100 characters of an MCP server's instructions, so the briefing comes in two parts. The Cotal MCP server's instructions hold the first one, also in a session you start yourself. The session-start hook also hands over the orientation card at startup, resume, fork, clear and compaction.",
+  "claude-code": "Claude Code keeps about 4,100 characters of an MCP server's instructions, so the briefing comes in two parts. The Cotal MCP server's instructions hold the first one. A session that joins with `cotal_connect` gets the [gateway](#gateway) text instead. The session-start hook also hands over the orientation card at startup, resume, fork, clear and compaction.",
   codex: "Codex: `developerInstructions` on `thread/start`, added to Codex's own instructions.",
   jcode: "Jcode: the seat's instructions, as the first turn after any forked history.",
   opencode: "OpenCode: the system prompt of the first turn, after the persona. A seat with no persona gets none, because OpenCode's system prompt can only be replaced, never extended.",

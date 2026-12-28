@@ -170,6 +170,17 @@ cell("Claude Code's server instructions stay below what it keeps, for the longes
   }
 });
 
+cell("Claude Code's server instructions stay below what it keeps when a role or a space has no such limit", () => {
+  const paragraphs = claudeServerInstructions(cfg).split("\n\n").slice(1);
+  for (const [role, space] of [["r".repeat(200), "s".repeat(200)], ["r".repeat(650), "main"], ["reviewer", "s".repeat(5_000)]] as const) {
+    const text = claudeServerInstructions({ ...cfg, displayName: "n".repeat(128), role, space });
+    assert.ok(text.length <= CLAUDE_INSTRUCTIONS_LIMIT, `${text.length} characters, ${CLAUDE_INSTRUCTIONS_LIMIT} are kept`);
+    assert.deepEqual(text.split("\n\n").slice(1), paragraphs, "every rule is still there");
+    assert.ok(!text.includes("rrr") && !text.includes("sss"), "no address is cut in half");
+    assert.match(text, /^You are connected to the Cotal mesh\. cotal_orientation shows your name, your role and your space\.\n/);
+  }
+});
+
 cell("Claude Code's server instructions say how to answer before the channel rules", () => {
   const text = claudeServerInstructions(cfg), reply = text.indexOf(REPLY_GUIDANCE), channels = text.indexOf(CHANNEL_GUIDANCE);
   assert.ok(reply > 0 && channels > reply, `${reply} ${channels}`);
