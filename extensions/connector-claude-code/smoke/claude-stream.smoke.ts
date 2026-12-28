@@ -13,12 +13,20 @@
  *
  * Run: pnpm smoke:claude-stream
  */
+import { EventEmitter } from "node:events";
 import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AGUI_EVENT_TYPE, AguiBrackets, JsonlFileSource, StreamedParts, type AguiEvent, type Merged } from "@cotal-ai/connector-core";
+import { mock } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { Part } from "@cotal-ai/core";
+import {
+  AGUI_EVENT_TYPE, AguiBrackets, DeltaJournal, DeltaMergedSource, JsonlFileSource, StreamedParts,
+  parseAguiFrame, streamSeed, type AgentConfig, type AguiEvent, type Merged, type StreamSeed,
+} from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
+import { createClaudeEventPlane } from "../src/claude-events.js";
 import { ClaudeStreamOrder, ClaudeStreamPrimer, StreamJournal, claudeStreamKey } from "../src/claude-stream.js";
 import { ClaudeStructuredTransport, STRUCTURED_FRAME_BYTES } from "../src/structured-transport.js";
 import { StructuredRunEvents } from "../src/structured-events.js";
@@ -39,9 +47,9 @@ const toolUse = (uuid: string): ClaudeEntry => ({ type: "assistant", uuid, times
 const toolResult = (promptId: string, uuid: string): ClaudeEntry => ({ type: "user", uuid, timestamp: TS, promptId, message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } });
 const line = (key: string, t: string, ends?: string[]): Merged<ClaudeEntry> => ({ deltas: t ? [{ key, kind: "text", text: t }] : [], timestamp: 1, ...(ends ? { ends } : {}) });
 
-function mapper(order = new ClaudeStreamOrder(), resumeRunId?: string) {
-  let n = 0;
-  const m = createClaudeMapper({ threadId: "thread", mintRunId: () => `run-${++n}`, now: () => 0, resumeRunId, stream: { order, parts: new StreamedParts() } });
+function mapper(order = new ClaudeStreamOrder(), resumeRunId?: string, seed?: StreamSeed) {
+  let n = resumeRunId === undefined ? 0 : 1;
+  const m = createClaudeMapper({ threadId: "thread", mintRunId: () => `run-${++n}`, now: () => 0, resumeRunId, stream: { order, parts: new StreamedParts(seed) } });
   return (r: Merged<ClaudeEntry>): AguiEvent[] => {
     const unit = m.mapMerged(r);
     return unit !== null && "events" in unit ? unit.events : [];
@@ -55,6 +63,23 @@ const texts = (events: AguiEvent[]) =>
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const k1 = claudeStreamKey(P, 1);
 const k2 = claudeStreamKey(P, 2);
+const kq = claudeStreamKey(Q, 1);
+const interrupts: ClaudeEntry = { type: "user", uuid: "interrupt", timestamp: TS, message: { content: [{ type: "text", text: "[Request interrupted by user]" }] } };
+
+const boundary = (events: AguiEvent[]) => events.flatMap((e) => {
+  if (e.type === "RUN_STARTED" || e.type === "RUN_FINISHED") return [e.type];
+  if (e.type === "TEXT_MESSAGE_END" && (e.messageId === k1 || e.messageId === k2)) return [`END:${e.messageId}`];
+  return [];
+});
+
+function bracketError(brackets: AguiBrackets, events: AguiEvent[]): string | undefined {
+  try {
+    for (const event of events) brackets.accept(event);
+    return undefined;
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
 
 console.log("\nthe mapper");
 {
@@ -94,6 +119,123 @@ console.log("\nthe mapper");
   check("a turn end abandons a stream no saved entry closed, and a later flush under it publishes nothing",
     same(texts(ended), [`END:${k1}`]) && after.length === 0, { ended: texts(ended), after: texts(after) });
 }
+{
+  const map = mapper();
+  const streamed = [...map({ harness: prompt(P, "u1") }), ...map(line(k1, "partial"))];
+  const next = map({ harness: prompt(Q, "u2") });
+  const brackets = new AguiBrackets();
+  const violation = bracketError(brackets, [...streamed, ...next]);
+  check("the next prompt ends unsaved streamed text before finishing its run and starting the next one",
+    same(boundary(next), [`END:${k1}`, "RUN_FINISHED", "RUN_STARTED"]) && violation === undefined && brackets.runId === "run-2",
+    { events: boundary(next), violation });
+}
+{
+  const map = mapper();
+  const streamed = [...map({ harness: prompt(P, "u1") }), ...map(line(k1, "partial"))];
+  const ended = map({ harness: interrupts });
+  const next = map({ harness: prompt(Q, "u2") });
+  const brackets = new AguiBrackets();
+  const violation = bracketError(brackets, [...streamed, ...ended, ...next]);
+  check("an interrupt ends unsaved streamed text before its interrupt terminal and the next prompt",
+    same(boundary([...ended, ...next]), [`END:${k1}`, "RUN_FINISHED", "RUN_STARTED"]) &&
+    ended.some((e) => e.type === "RUN_FINISHED" && e.outcome?.type === "interrupt") && violation === undefined && brackets.runId === "run-2",
+    { events: boundary([...ended, ...next]), violation });
+}
+
+async function restartWithOpenParts(): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "cotal-stream-restart-"));
+  try {
+    const transcript = join(dir, "transcript.jsonl");
+    const journal = join(dir, "deltas.jsonl");
+    writeFileSync(transcript, JSON.stringify(prompt(P, "u1")) + "\n");
+    writeFileSync(journal, "");
+    const file = new JsonlFileSource<ClaudeEntry>(transcript);
+    const source = new DeltaMergedSource(file, journal);
+    const anchor = await file.end();
+    const cursor = await source.end();
+    const deltas = [k1, k2].map((key) => ({ key, kind: "text", text: "partial" }));
+    appendFileSync(journal, JSON.stringify({ anchor, ts: 1, deltas }) + "\n");
+    const before = await source.read(cursor);
+    const first = mapper();
+    const brackets = new AguiBrackets();
+    const beforeError = bracketError(brackets, [...first({ harness: prompt(P, "u1") }), ...before.records.flatMap((r) => first(r.value))]);
+    const saved = brackets.snapshot();
+    const seed = await streamSeed(journal, before.cursor, saved);
+    check("the saved position holds the two streamed parts open", beforeError === undefined && same(seed.open.map((part) => part.key), [k1, k2]), { beforeError, saved });
+
+    appendFileSync(transcript, JSON.stringify(prompt(Q, "u2")) + "\n");
+    const afterPrompt = await file.end();
+    appendFileSync(journal, [
+      { anchor: afterPrompt, ts: 2, deltas: [], ends: [k1, k2] },
+      { anchor: afterPrompt, ts: 3, deltas },
+    ].map((value) => JSON.stringify(value)).join("\n") + "\n");
+    const after = await source.read(before.cursor);
+    const restored = AguiBrackets.restore(saved);
+    const map = mapper(await new ClaudeStreamPrimer(transcript).at(source.harnessOf(before.cursor)), saved.run, seed);
+    const batches = after.records.map((r) => map(r.value));
+    const next = batches[0] ?? [];
+    const violation = bracketError(restored, batches.flat());
+    check("a prompt after restart ends both restored parts before starting the next run",
+      same(boundary(next), [`END:${k1}`, `END:${k2}`, "RUN_FINISHED", "RUN_STARTED"]) && violation === undefined && restored.runId === "run-2" && restored.snapshot().text.length === 0,
+      { events: boundary(next), violation });
+    const fresh = map(line(kq, "new reply"));
+    check("an abandon and a late delta after the next prompt publish nothing and leave its stream usable",
+      batches.length === 3 && batches.slice(1).every((batch) => batch.length === 0) && same(texts(fresh), [`START:${kq}`, `CONTENT:${kq}:new reply`]),
+      { late: batches.slice(1).map(texts), fresh: texts(fresh) });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+await restartWithOpenParts();
+
+async function closeWithoutAbandonLine(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "cotal-stream-stop-"));
+  const transcript = join(root, `${P}.jsonl`);
+  const events: AguiEvent[] = [];
+  let seq = 0;
+  const endpoint = {
+    principal: { owner: "local", actor: "seat" }, actorIsEphemeral: false, maxPayload: 1_000_000,
+    assertExpectationSemantics: async () => {},
+    encodedSize: (value: unknown) => Buffer.byteLength(JSON.stringify(value)),
+    multicastExpecting: async ({ parts }: { parts: Part[] }) => {
+      events.push(...parts.flatMap((part) => parseAguiFrame(part).events));
+      return { ack: { seq: ++seq, duplicate: false } };
+    },
+  };
+  const agent = Object.assign(new EventEmitter(), {
+    connected: true, transportConnected: true, eventPlane: { principal: () => endpoint.principal, events: () => endpoint },
+  });
+  writeFileSync(transcript, JSON.stringify(prompt(P, "u1")) + "\n");
+  const plane = createClaudeEventPlane(agent as never, { space: "stream", eventPayloadsWithheld: true } as AgentConfig, { COTAL_WORKSPACE_ROOT: root });
+  try {
+    plane.events.adopt(transcript, "startup");
+    plane.events.flush(transcript);
+    await plane.events.settled();
+    plane.deltas([{ session: P, transcript, key: k1, text: "partial" }]);
+    for (const until = Date.now() + 2_000; !texts(events).includes(`START:${k1}`) && Date.now() < until;) await sleep(10);
+    check("the Stop hook cell has a streamed part open on the wire", texts(events).includes(`START:${k1}`));
+    const abandon = mock.method(DeltaJournal.prototype, "abandon", () => { throw new Error("fixture journal cannot write the abandon line"); });
+    try {
+      // Do not wait on the terminal's receipt: on the broken mapper it stays owed until recovery.
+      void plane.events.closeRun(Date.parse(TS));
+      await plane.events.settled();
+      const brackets = new AguiBrackets();
+      const violation = bracketError(brackets, events);
+      check("the Stop hook ends an open part and closes the run even without a journal abandon line",
+        abandon.mock.callCount() === 1 && same(boundary(events), ["RUN_STARTED", `END:${k1}`, "RUN_FINISHED"]) && violation === undefined && !brackets.open,
+        { events: boundary(events), violation });
+    } finally {
+      abandon.mock.restore();
+    }
+  } finally {
+    await plane.events.close();
+    plane.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+await closeWithoutAbandonLine();
 {
   const map = mapper();
   map({ harness: prompt(P, "u1") });

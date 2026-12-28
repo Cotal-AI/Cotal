@@ -19,7 +19,7 @@ export function storesModel(stored: { providerID?: unknown; id?: unknown; varian
 }
 
 /** `model` is the model the session stores, as the server answered it. */
-interface RootSession { id?: string | undefined; directory?: string | undefined; model?: ModelRef }
+interface RootSession { id?: string | undefined; directory?: string | undefined; workspaceID?: unknown; model?: ModelRef }
 type Launch = ReturnType<typeof readLaunch> & { root?: Promise<RootSession>; bootSent?: true };
 // An edited local plugin gets a new module instance in the same server process.
 const custodyKey = Symbol.for("cotal.opencode2.launch");
@@ -72,13 +72,13 @@ export function opencode2Launch(serverUrl: string): Launch {
   return launch;
 }
 
-function rootInfo({ data }: { data?: { id?: string; location?: { directory?: unknown }; model?: { providerID?: unknown; id?: unknown; variant?: unknown } } }): RootSession {
-  const directory = data?.location?.directory;
+function rootInfo({ data }: { data?: { id?: string; location?: { directory?: unknown; workspaceID?: unknown }; model?: { providerID?: unknown; id?: unknown; variant?: unknown } } }): RootSession {
+  const { directory, workspaceID } = data?.location ?? {};
   const stored = data?.model;
   const model = typeof stored?.providerID === "string" && typeof stored.id === "string"
     ? { providerID: stored.providerID, id: stored.id, ...(typeof stored.variant === "string" ? { variant: stored.variant } : {}) }
     : undefined;
-  return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined, ...(model ? { model } : {}) };
+  return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined, workspaceID, ...(model ? { model } : {}) };
 }
 
 async function lookupRoot(api: OpenCodeApi, id: string): Promise<RootSession | undefined> {
@@ -114,12 +114,20 @@ function requireStored(ref: ModelRef, root: RootSession | undefined): RootSessio
   return root;
 }
 
+function requireSameRoot(original: RootSession, current: RootSession): void {
+  if (current.id !== original.id) throw new Error("opencode connector: OpenCode did not confirm the original native session ID");
+  if (current.directory !== original.directory || current.workspaceID !== original.workspaceID)
+    throw new Error("opencode connector: original native session moved to another location");
+}
+
 /** A session that stores no model gets the pin once and is read back; one that stores a model keeps it. */
 async function pinSession(api: OpenCodeApi, ref: ModelRef | undefined, root: RootSession): Promise<RootSession> {
   const id = root.id;
   if (!ref || root.model || !id) return root;
   await pinCall(ref, () => api(`/api/session/${encodeURIComponent(id)}/model`, { method: "POST", body: JSON.stringify({ model: ref }) }, 10_000));
-  return requireStored(ref, await pinCall(ref, () => lookupRoot(api, id)));
+  const stored = await pinCall(ref, () => lookupRoot(api, id));
+  if (stored) requireSameRoot(root, stored);
+  return requireStored(ref, stored);
 }
 
 /** Start a root once. A reload checks the exact original ID at the same native location. A missing
@@ -130,7 +138,13 @@ export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, tit
     const source = launch.forkSource;
     launch.forkSource = undefined;
     const ref = pinnedModelRef(launch.config);
-    if (source) launch.root = forkApprovedOpenCodeSession(api, source).then(async (fork) => ref ? pinSession(api, ref, (await pinCall(ref, () => lookupRoot(api, fork.id))) ?? fork) : fork);
+    if (source) launch.root = forkApprovedOpenCodeSession(api, source).then(async (fork) => {
+      if (!ref) return fork;
+      const current = await pinCall(ref, () => lookupRoot(api, fork.id));
+      if (!current) throw withoutPin(ref);
+      requireSameRoot(fork, current);
+      return pinSession(api, ref, current);
+    });
     else if (launch.target) launch.root = resolveContinuation(launch.target, (id) => lookupRoot(api, id)).then((root) => pinSession(api, ref, root));
     else {
       const create = () => api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title, ...(directory && {location: {directory}}), ...(ref ? { model: ref } : {}) }) }, 10_000).then(rootInfo);
@@ -141,8 +155,8 @@ export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, tit
   const root = await launch.root;
   if (!root.id) throw new Error("opencode connector: original native session could not be established");
   const next = await resolveContinuation({ reopenSession: root.id }, (id) => lookupRoot(api, id));
-  if (next.directory !== root.directory) throw new Error("opencode connector: original native session moved to another location");
-  return next;
+  requireSameRoot(root, next);
+  return pinSession(api, pinnedModelRef(launch.config), next);
 }
 
 const INSTRUCTION_KEY = "cotal-persona";

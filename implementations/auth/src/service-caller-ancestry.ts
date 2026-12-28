@@ -9,6 +9,7 @@ interface CallerAncestry {
   space: string; ledgerDir: string; grantee: ServicePrincipal; capabilities: EpCapability[];
   service: { endpoint: string; instanceId: string; approvalDigest: string };
   readPolicy: (principal: ServicePrincipal) => Promise<NativeServiceCallerPolicy | undefined>;
+  readActor?: ReadActor;
 }
 
 const fail = (): never => { throw new EpEnvelopeError("permission-denied", "endpoint caller ancestry has no current exact-lifecycle covering grants"); };
@@ -56,7 +57,7 @@ function withParent(ancestors: ServiceParentRef[], p: ServicePrincipal, grants: 
 type ExactAncestry = CallerAncestry & { expectedRefs: ServiceParentRef[] };
 
 export function callerParentRefs(args: ExactAncestry): Promise<ServiceParentRef[]> {
-  return exactRefs(args, (owner, actor) => findActorUnified(args.ledgerDir, owner, actor));
+  return exactRefs(args, args.readActor ?? ((owner, actor) => findActorUnified(args.ledgerDir, owner, actor)));
 }
 
 async function exactRefs(args: ExactAncestry, readActor: ReadActor): Promise<ServiceParentRef[]> {

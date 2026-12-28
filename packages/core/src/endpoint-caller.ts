@@ -8,7 +8,7 @@ import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { RegistryForm } from "./registry-contract.js";
-import { MANAGER_SKILL_COMMANDS } from "./endpoint-grants.js";
+import { MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
 import { epCall, isNoRespondersMsg, noRespondersReplyTo, replySubjectFor, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
 import { epRequestSubject, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
