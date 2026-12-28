@@ -500,8 +500,10 @@ they have not loaded within 10 seconds, because the list is incomplete until the
 OpenCode's cold server bootstrap can take longer than the generic 30-second manager check;
 the connector declares a two-minute readiness window for this check and the mesh join.
 
-On 2.x the connector also stores the pinned model, with its variant, on the session it creates, and
-on a session it continues, reopens or forks that stores none. OpenCode ends a turn on a stored model
+On 2.x the connector stores the pinned model and variant on a new session. It also restores that
+pin when it continues, reopens, or forks a session that stores no model. A plugin reload that ends
+the old setup before reattaching restores a missing pin too. If the setups overlap, the new setup
+takes over the running seat and leaves its session as it is. OpenCode ends a turn on a stored model
 that it does not list with Model unavailable, and the agent shows a model condition. The naming
 request's session stores the same model. These limits apply:
 
