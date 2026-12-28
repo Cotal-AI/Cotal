@@ -11,7 +11,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2024,25 +2024,39 @@ async function runCell21(root: string, sharedXdgHome: string): Promise<void> {
     const pin = { instanceId: live.instanceId };
     const identity = newIdentity();
     const lifecycleUid = mintLifecycleUid();
-    const short = {
+    const signIn = async (expiresInSeconds: number) => ({
       space,
       server: live.server,
       auth: {
         creds: await mintCreds(live.auth, identity, "control-caller-admin", {
           lifecycleUid,
-          expiresInSeconds: 4,
+          expiresInSeconds,
           endpointCapabilities: instancePinnedInstrumentCapabilities("admin", live.instanceId),
         }),
         epCaller: { owner: DEV_OWNER, actor: identity.id, uid: lifecycleUid },
       },
-    };
+    });
+    const short = await signIn(4);
     const own = { pid: live.standinPid, root: live.ws, space, server: live.server, instanceId: live.instanceId };
     const liveDeps = buildLiveCutoverDeps(own, short, "pidfile", live.auth, live.sourceEpoch);
     const idleAtFirst = await liveDeps.checkSeatIdle(seat);
     await new Promise((done) => setTimeout(done, 5_000));
     const ended = await askManager(cliControl, space, live.server, "ps", undefined, short.auth, "owner", 3_000, pin).then((r) => !r.ok, () => true);
     // The deps go by the age of their sign-in, so the clock of this process moves on by two minutes.
+    const lasting = buildLiveCutoverDeps(own, await signIn(60), "pidfile", live.auth, live.sourceEpoch);
     Date.now = () => realNow() + 121_000;
+    // While this computer can't sign in to the space, every renewal fails.
+    const keys = join(live.ws, ".cotal", "auth");
+    renameSync(keys, `${keys}-away`);
+    const stillIdle = await lasting.checkSeatIdle(seat).catch(() => false);
+    const noAnswer = await liveDeps.checkSeatIdle(seat).then(() => false, () => true);
+    const notPrepared = await liveDeps.preparePreservation(randomUUID()).then((r) => !r.ok, () => true);
+    renameSync(`${keys}-away`, keys);
+    record(
+      "caller-goes-on-with-its-sign-in-when-a-renewal-fails-and-prepares-nothing-once-that-has-ended",
+      stillIdle && noAnswer && notPrepared && live.prepareCalls() === 0,
+      `idle=${stillIdle} noAnswer=${noAnswer} notPrepared=${notPrepared}:${live.prepareCalls()}`,
+    );
     const idleAfter = await liveDeps.checkSeatIdle(seat).catch(() => false);
     const attemptId = randomUUID();
     const prepared = await liveDeps.preparePreservation(attemptId).then((r) => r.ok, () => false);
