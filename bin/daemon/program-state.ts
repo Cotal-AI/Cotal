@@ -1,18 +1,23 @@
 import { accessSync, constants, lstatSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute } from "node:path";
+import { CommandFailure } from "@cotal-ai/workspace/local-observation";
 
 /** Whether the program a recorded service starts is there, is gone, or can't be told. Only a path that is not there is gone. */
 export type ProgramState = "there" | "gone" | "unread";
 
-export function programState(path: string): ProgramState {
+export function programState(path: string, strict = false): ProgramState {
   if (!isAbsolute(path)) return "unread";
   try { return statSync(path).isFile() ? "there" : "unread"; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : "unread"; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "gone";
+    if (strict) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", (error as Error).message, { cause: error });
+    return "unread";
+  }
 }
 
 /** One answer for every file the service needs: whatever can't be told decides, then whatever is gone. */
 export function programsState(files: readonly string[]): ProgramState {
-  const states = files.map(programState);
+  const states = files.map(path => programState(path));
   return states.includes("unread") ? "unread" : states.includes("gone") ? "gone" : "there";
 }
 
@@ -23,7 +28,8 @@ export function programsState(files: readonly string[]): ProgramState {
  *  broken, not removed. While npm replaces a package its old folder stands beside it as `.cotal-ai-…`, so that isn't removed either. Anything
  *  else can't be told. */
 export function packageRemoved(path: string): ProgramState {
-  if (programState(path) !== "gone") return programState(path);
+  const state = programState(path);
+  if (state !== "gone") return state;
   const packageDir = dirname(dirname(path)), holder = dirname(packageDir);
   if (basename(holder) !== "node_modules") return "unread";
   try {

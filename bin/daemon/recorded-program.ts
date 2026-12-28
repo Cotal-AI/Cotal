@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readLocalRecordSource } from "@cotal-ai/workspace";
 import type { DaemonPaths } from "./endpoint.js";
 import { recordedTaskFiles } from "./install-identity.js";
@@ -14,7 +15,9 @@ export function recordedPackageRemoved(paths: Pick<DaemonPaths, "state">): boole
     const bytes = receipt && readLocalRecordSource(receipt.unitPath, 64 * 1024, true);
     if (!receipt || !bytes) return false;
     const mechanism = receipt.mechanism ?? "systemd-user";
-    const files = mechanism === "systemd-user" ? systemdProgramFiles(bytes.toString("utf8")) : mechanism === "scheduled-task" ? recordedTaskFiles(bytes) : [];
+    if (createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256) return false;
+    const files = process.platform === "linux" && mechanism === "systemd-user" ? systemdProgramFiles(bytes.toString("utf8"))
+      : process.platform === "win32" && mechanism === "scheduled-task" ? recordedTaskFiles(bytes) : [];
     const [runtime, entry] = files;
     return runtime !== undefined && entry !== undefined && programState(runtime) === "there" && packageRemoved(entry) === "gone";
   } catch { return false; }

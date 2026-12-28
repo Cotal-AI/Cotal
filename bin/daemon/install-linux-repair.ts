@@ -11,7 +11,7 @@ import { openVerified, recoverServiceLifetime } from "./client.js";
 import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
-import { programsState } from "./program-state.js";
+import { programState } from "./program-state.js";
 import { matchingLinuxServiceNode } from "./service-node.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
@@ -76,9 +76,13 @@ export function systemdProgramFiles(source: string): readonly [string, string] {
 
 /** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
 export function missingSystemdProgram(source: string): boolean {
-  const state = programsState(systemdProgramFiles(source));
-  if (state === "unread") throw new CommandFailure("refused", "CONFLICT", "the recorded daemon program is not a file, or can't be read; nothing was changed");
-  return state === "gone";
+  let missing = false;
+  for (const path of systemdProgramFiles(source)) {
+    const state = programState(path, true);
+    if (state === "unread") throw new CommandFailure("refused", "CONFLICT", "the recorded daemon program is not a file; nothing was changed");
+    if (state === "gone") missing = true;
+  }
+  return missing;
 }
 
 /** Verify the loaded effective command separately from the fragment's on-disk digest. */

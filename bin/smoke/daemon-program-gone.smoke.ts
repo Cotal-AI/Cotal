@@ -26,6 +26,7 @@ async function cell(name: string, run: () => Promise<void> | void): Promise<void
   catch (error) { failed.push(name); console.log(`FAIL ${name}: ${(error as Error).message.split("\n")[0]}`); }
 }
 const code = (run: () => unknown): string | undefined => { try { run(); return undefined; } catch (error) { return (error as { code?: string }).code; } };
+const unit = (executable: string, cli: string, home?: string) => `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${executable}" "${cli}" daemon serve${home ? ` --daemon-home "${home}"` : ""}\nRestart=always\n`;
 
 const node = join(root, "node"), entry = join(root, "cli", "dist", "cotal.js");
 mkdirSync(join(root, "cli", "dist"), { recursive: true });
@@ -90,7 +91,11 @@ await cell("unreadable path: nothing is removed when the folder that held the pa
   if (process.platform === "win32" || process.getuid?.() === 0) return;
   lay(); take();
   chmodSync(modules, 0o000);
-  try { assert.equal(packageRemoved(program), "unread"); } finally { chmodSync(modules, 0o700); }
+  try {
+    assert.equal(packageRemoved(program), "unread");
+    assert.throws(() => missingSystemdProgram(unit(node, program)), { code: "TARGET_UNAVAILABLE", message: /EACCES|EPERM/ });
+    assert.throws(() => programState(program, true), { code: "TARGET_UNAVAILABLE", message: /EACCES|EPERM/ });
+  } finally { chmodSync(modules, 0o700); }
 });
 
 await cell("a link at the package folder, as npm link and pnpm leave it: nothing is removed, whether it leads somewhere or nowhere", () => {
@@ -150,7 +155,6 @@ await cell("a folder where the program was, and a path that is not under node_mo
   assert.equal(packageRemoved("cotal.js"), "unread");
 });
 
-const unit = (executable: string, cli: string, home?: string) => `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${executable}" "${cli}" daemon serve${home ? ` --daemon-home "${home}"` : ""}\nRestart=always\n`;
 
 await cell("a systemd unit: gone when the runtime or the entry is gone, there when both are, and a refusal for a folder", () => {
   assert.equal(missingSystemdProgram(unit(node, entry)), false);
@@ -204,17 +208,34 @@ function record(name: string, executable: string, cli: string): { state: string 
 }
 
 await cell("the record says removed only for a runtime that is there and a package that is gone from a folder that is still there", () => {
-  if (process.platform === "win32") return;
+  if (process.platform !== "linux") return;
   lay();
   const paths = record("rec-a", node, program);
   assert.equal(recordedPackageRemoved(paths), false, "there");
   take();
   assert.equal(recordedPackageRemoved(paths), true, "removed");
+  const recordedUnit = join(paths.state, "cotal-daemon.service");
+  writeFileSync(recordedUnit, unit(node, program) + "# changed since install\n");
+  assert.equal(recordedPackageRemoved(paths), false, "a readable but changed unit no longer proves removal");
   const runtimeGone = record("rec-b", join(root, "no-node"), program);
   assert.equal(recordedPackageRemoved(runtimeGone), false, "the runtime goes with the app and a shell installation, so nothing says that a package was removed");
   const elsewhere = record("rec-c", node, join(root, "other", "dist", "cotal.js"));
   assert.equal(recordedPackageRemoved(elsewhere), false, "a copy that is not under node_modules is asked about");
   assert.equal(recordedPackageRemoved({ state: join(root, "nothing-recorded") }), false, "no record");
+});
+
+await cell("a receipt for a different native mechanism does not prove removal", () => {
+  take(); mkdirSync(modules, { recursive: true });
+  if (process.platform !== "linux") {
+    assert.equal(recordedPackageRemoved(record("foreign-mechanism", node, program)), false);
+  } else {
+    const paths = record("foreign-mechanism", node, program);
+    const unitPath = join(paths.state, "cotal-daemon.service");
+    const bytes = task([node, program, "daemon", "serve"]);
+    writeFileSync(unitPath, bytes);
+    writeReceipt(paths, { v: 1, mechanism: "scheduled-task", unit: "cotal-daemon", unitPath, unitSha256: createHash("sha256").update(bytes).digest("hex"), installedAt: "2026-12-28T00:00:00Z" });
+    assert.equal(recordedPackageRemoved(paths), false);
+  }
 });
 
 const other = (more: Record<string, unknown> = {}): RepairProbe["service"] => ({ kind: "other", installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", ...more }) as RepairProbe["service"];
@@ -225,6 +246,8 @@ await cell("the plan moves a program that is not found with the person's yes, an
   assert.equal(notFound.outcome, "fix"); assert.equal(notFound.consent, "takeover"); assert.equal(notFound.removed, undefined, "an ejected disk image is asked about, as today");
   const removed = owner({ service: other({ missing: true, removed: true }) });
   assert.equal(removed.consent, "takeover"); assert.equal(removed.removed, true);
+  assert.equal(owner({ service: other({ missing: true, removed: true }), statusUnknown: true }).removed, undefined);
+  assert.equal(owner({ service: other({ missing: true, removed: true }), status: {} as NonNullable<RepairProbe["status"]> }).removed, undefined);
   assert.equal(owner({ service: other({ missing: true, removed: true, version: "9.0.0" }) }).removed, true, "a newer version that can't run is moved too");
   for (const service of [other(), other({ version: "2.3.0" })]) assert.equal(owner({ service }).removed, undefined, "a program that is there is never removed");
 });

@@ -58,8 +58,8 @@ export function launchAgentProgramFile(source: string): string {
 
 /** Read only an installer-verified plist. An unreadable program is never a missing program. */
 export function missingLaunchAgentProgram(receipt: UnitReceipt): boolean {
-  const state = programState(launchAgentProgramFile(readFileSync(receipt.unitPath, "utf8")));
-  if (state === "unread") throw new CommandFailure("refused", "CONFLICT", "the recorded LaunchAgent program is not a file, or can't be read; nothing was changed");
+  const state = programState(launchAgentProgramFile(readFileSync(receipt.unitPath, "utf8")), true);
+  if (state === "unread") throw new CommandFailure("refused", "CONFLICT", "the recorded LaunchAgent program is not a file; nothing was changed");
   return state === "gone";
 }
 

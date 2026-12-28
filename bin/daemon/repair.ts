@@ -23,7 +23,7 @@ import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } fr
 import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
-import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
+import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, personStopped, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
 import { installationRoot } from "./install-identity.js";
 import { recordedPackageRemoved } from "./recorded-program.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
@@ -267,7 +267,8 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   }
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
   if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
-  return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(recordedPackageRemoved(opts.paths) ? { removed: true } : {}), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
+  const removed = !status && !unknown && !personStopped(opts.paths) && recordedPackageRemoved(opts.paths);
+  return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(removed ? { removed: true } : {}), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
 }
 
 async function readLifetimeRepairReceipt(opts: RepairOptions) {
@@ -346,7 +347,7 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const agents = runningAgents(status?.agents ?? probe.offlineAgents);
   const unknown = agentsUnknown(probe);
   return {
-    step: "service-owner", outcome: "fix", consent: "takeover", owner, ...(service.removed === true ? { removed: true as const } : {}), agents: probe.retainedMove ? [] : agents, ...(unknown && !probe.retainedMove ? { agentsUnknown: true as const } : {}),
+    step: "service-owner", outcome: "fix", consent: "takeover", owner, ...(!status && !probe.statusUnknown && service.removed === true ? { removed: true as const } : {}), agents: probe.retainedMove ? [] : agents, ...(unknown && !probe.retainedMove ? { agentsUnknown: true as const } : {}),
     ...(probe.retainedMove ? { keepsAgents: true as const } : {}),
     found: stranded ? "The background service points at a copy of Cotal that can't run from where it is now."
       : owner.kind === "app" ? "Another copy of the Cotal app runs the background service." : "A command-line install of Cotal runs the background service.",
@@ -515,7 +516,7 @@ function digestRows(steps: readonly RepairStep[]): readonly RepairStep[] {
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
   return createHash("sha256").update(JSON.stringify(digestRows(steps).map(row => {
     const { step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access } = row;
-    return { step, outcome, consent, owner, agents, agentsUnknown, keepsAgents: row.keepsAgents, resumesMove: row.resumesMove, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
+    return { step, outcome, consent, owner, removed: row.removed, agents, agentsUnknown, keepsAgents: row.keepsAgents, resumesMove: row.resumesMove, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity, access, accessIdentity: cleanupAccess.get(row)?.planned.identity };
   }))).update(recordDigest ?? "").digest("hex");
 }
 
@@ -795,7 +796,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
       if (current && !("busy" in current)) throw new CommandFailure("refused", "CONFLICT", "Cotal can now keep running agents. Review the new plan. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
       stopped ||= current?.stopped === true;
     }
-    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
+    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, removed: step.removed, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
     return movedSaid(step.removed === true, `${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.${heldMoveSpaces(moved.heldSpaces ?? [])}`);
   }
   if (step.step === "service-owner") {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
+import { account, CLOUD, connected, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
@@ -484,24 +484,31 @@ test("a service that is down with a package that was removed moves to this app b
 });
 
 test("a stopped service stays stopped: the person's stop is not undone by a package that was removed", async context => {
-  const it = await started(context, stoppedByYou(), it => { it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED })); });
+  const status = stoppedByYou();
+  const it = await started(context, status, it => { it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED })); });
+  const error = it.app.service.get().error as { code?: string; detail?: unknown };
+  assert.deepEqual([error?.code, error?.detail], ["NOT_RUNNING", status.error.detail]);
+  assert.equal(it.app.service.get().phase, "stopped");
   assert.deepEqual(movedBy(it), []);
 });
 
-for (const [name, found] of [
+for (const [name, found, button = "Use this app"] of [
   ["a program that is there and belongs to somebody else", step({ step: "service-owner", consent: "takeover", owner: { kind: "cli" }, agents: [], found: "A command-line install of Cotal runs the background service." })],
-  ["a program that can't be read", step({ step: "service-owner", outcome: "cannot", action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then check again." })],
-  ["a copy of this app that is temporary", step({ step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder." })],
-  ["a service change that has not finished", step({ step: "service-running", outcome: "unchecked", found: "Another change to the background service is still running." })],
+  ["a program that can't be read", step({ step: "service-owner", outcome: "cannot", action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then check again." }), "Check for updates"],
+  ["a copy of this app that is temporary", step({ step: "service-owner", ...REMOVED, outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder." }), "Move to Applications"],
+  ["a service change that has not finished", step({ step: "service-running", outcome: "unchecked", found: "Another change to the background service is still running." }), null],
   ["agents that would stop", step({ step: "service-owner", ...REMOVED, agents: [{ space: "acme", name: "writer", application: "Claude Code" }] })],
   ["agents that can't be listed", step({ step: "service-owner", ...REMOVED, agentsUnknown: true })],
-  ["another thing that is wrong too", [step({ step: "service-owner", ...REMOVED }), step({ step: "spaces", spaces: ["acme"], found: "1 space has stopped.", change: "Start it again." })]],
+  ["another thing that is wrong too", [step({ step: "service-owner", ...REMOVED }), step({ step: "spaces", spaces: ["acme"], found: "1 space has stopped.", change: "Start it again." })], "Review changes"],
 ] as const) {
-  test(`${name} is not moved by itself, and the card with its button stays`, async context => {
+  test(`${name} is not moved by itself, and ${button === null ? "the waiting card has no button" : "the card keeps its button"}`, async context => {
     const steps = Array.isArray(found) ? found : [found];
     const it = await started(context, programRemoved(), it => { it.replies["repair-plan"] = plan(...steps); });
     assert.deepEqual(movedBy(it), [], "nothing was sent");
-    assert.notEqual(it.app.fixes.of(), undefined, "the card is there");
+    const shown = it.app.fixes.of();
+    assert.deepEqual(shown?.plan.steps, steps, "the exact reason remains on the card");
+    assert.equal(shown?.button?.label ?? null, button);
+    if (button === "Use this app") assert.ok(shown?.question?.length, "manual takeover still asks");
   });
 }
 
@@ -518,11 +525,17 @@ test("a move that fails shows the card with its button, and is not tried again u
 });
 
 test("the choices about MCP servers, skills and updates are not touched by the move: it sends the plan and nothing else", async context => {
-  const it = await started(context, programRemoved(), it => { it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED, change: "Use this app for the background service." })); it.replies["repair-apply"] = applied(step({ step: "service-owner", changed: "Moved." })); });
-  const writes = it.asked.map(item => item.body).filter(body => body.op === "update-settings" || body.op === "full-access" && "choice" in body);
-  assert.deepEqual(writes, [], "no request that writes the update choices or the Full access choice");
-  assert.equal(it.sent("repair-apply").length, 1);
-  assert.deepEqual(it.sent("repair-apply")[0], { op: "repair-apply", digest: DIGEST, consent: ["takeover"] }, "the one request is the plan, with the consent it names");
+  let finishPreparing!: (value: null) => void;
+  const preparing = new Promise<null>(resolve => { finishPreparing = resolve; });
+  const it = await started(context, programRemoved(), it => {
+    // The separate startup command that can adopt terminal launchers is not part of service repair.
+    it.commands.prepare_command_line = () => preparing;
+    it.replies["repair-plan"] = plan(step({ step: "service-owner", ...REMOVED, change: "Use this app for the background service." }));
+    it.replies["repair-apply"] = applied(step({ step: "service-owner", changed: "Moved." }));
+  });
+  context.after(async () => { finishPreparing(null); await settle(); });
+  assert.deepEqual(it.asked.map(item => item.body).filter(body => !isRead(body)),
+    [{ op: "repair-apply", digest: DIGEST, consent: ["takeover"] }], "the only non-read request applies the plan with its named consent");
 });
 
 test("the sentence after the move names what was done and where to change it back", async context => {
