@@ -45,9 +45,11 @@ When events are enabled, `MeshAgent.start()` checks the selected root's acknowle
 A zero local frontier with retained events from that principal blocks the event plane. The launch
 refuses only when the space requires events. Where events are optional the seat starts and
 `connectionIssue` keeps the reason. When the publisher itself fails, `cotal_connection_status` reports
-`eventChannelIssue` with the time and the latest reason until it has recovered. The field holds only what
-this connector process has seen: a replaced process starts without it, and a structured Claude Code seat
-does not report it.
+`eventChannelIssue` with the time of the first failure and the latest reason until it has recovered.
+If the publisher refuses a record or a frozen frame, the reason describes the problem without
+conversation text.
+The field holds only what this connector process has seen: a replaced process starts without it,
+and a structured Claude Code seat does not report it.
 Reuse the previous state root or choose a new principal to publish again. Successful initial
 validation is retained across reconnects; the emitter's existing compare-and-set checks still detect
 concurrent writers.
