@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
+import { account, CLOUD, connected, host, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const FOLDER = "/home/operator/.config";
@@ -153,6 +153,19 @@ test("everything that only the person can do has a button of its own", () => {
 
 test("only what somebody has to act on is said, and once", () => {
   assert.deepEqual(findings([step(), step(), step({ outcome: "ok", found: "Fine." }), step({ outcome: "unchecked", found: "Not looked at." }), step({ outcome: "cannot", found: "No." })]), ["The background service is stopped.", "No."]);
+});
+
+const noApps = step({ step: "agent-apps", found: "The background service has not found your agent apps.", change: "Let the background service find your agent apps." });
+test("a computer without an agent app isn't told that something is wrong with the service", async context => {
+  const it = await started(context, working({ managers: [host("acme", { connectors: [] })] }), it => { it.replies["repair-plan"] = plan(noApps); });
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [1, undefined], "the look by itself");
+  it.app.open("settings");
+  await settle();
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [2, undefined], "and the one for Settings");
+  it.replies["repair-plan"] = plan(noApps, step());
+  await it.app.fixes.check();
+  assert.deepEqual(it.app.fixes.of()?.found, ["The background service is stopped."], "real trouble still has its card");
+  assert.deepEqual(it.app.fixes.of()?.question?.[0]?.items, [noApps.change, "Restart background service."], "and its question names every change that goes along");
 });
 
 test("moving the service to this app says which agents stop", () => {
