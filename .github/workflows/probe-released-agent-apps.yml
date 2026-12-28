@@ -1,6 +1,11 @@
 name: Released agent apps (trial)
 on:
   workflow_dispatch:
+    inputs:
+      patched_opencode:
+        description: Use the built OpenCode connector in the Windows release trial
+        type: boolean
+        default: false
   push:
     branches: ['lane/probe-released-agent-apps*']
 permissions:
@@ -24,6 +29,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+        if: inputs.patched_opencode && matrix.app == 'opencode' && runner.os == 'Windows'
+      - name: Build OpenCode connector against the released source
+        if: inputs.patched_opencode && matrix.app == 'opencode' && runner.os == 'Windows'
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter '@cotal-ai/connector-opencode...' build
       - name: Install released Cotal
         shell: bash
         run: |
@@ -47,5 +60,7 @@ jobs:
           echo "$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64" >> "$GITHUB_PATH"
       - name: Run the released trial
         if: '!cancelled()'
+        env:
+          TRIAL_PATCHED_OPENCODE: ${{ inputs.patched_opencode && matrix.app == 'opencode' && runner.os == 'Windows' }}
         shell: bash
         run: umask 077; node scripts/released-agent-app.mjs '${{ matrix.app }}'

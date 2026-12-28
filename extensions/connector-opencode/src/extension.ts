@@ -15,7 +15,7 @@ import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type La
 import { approvedForkLaunch } from "./approved-fork2.js";
 import { captureOpenCodeResume, captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
-import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
+import { skillsEnv, aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS, npmProgram } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
@@ -102,7 +102,7 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
   const env = seatProviderEnv(opts.envAllow, opts.resolvedPath);
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
   // PATH change cannot pick a different file.
-  const bin = process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode";
+  const bin = npmProgram(process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode", env);
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
   // real catalog.

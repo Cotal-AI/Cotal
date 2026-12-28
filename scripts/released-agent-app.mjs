@@ -1,8 +1,8 @@
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { promisify } from "node:util";
 import { modelServer } from "./released-agent-model.mjs";
@@ -234,6 +234,27 @@ async function appProcesses(root, diagnose = false) {
   return running;
 }
 
+/** Use the active release's seeded prefix before setup or the Manager imports it. */
+async function overlayOpenCode(run, trialRoot) {
+  const result = await run(["ext", "root"]), prefix = result.output.trim();
+  if (result.code !== 0 || !isAbsolute(prefix)) throw new Error("the released extension prefix was not found");
+  const inside = relative(trialRoot, realpathSync(prefix));
+  if (!inside || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error("the extension prefix is outside the trial home");
+  const pkg = "@cotal-ai/connector-opencode", installed = join(prefix, "node_modules", ...pkg.split("/"));
+  if (relative(realpathSync(prefix), realpathSync(installed)) !== join("node_modules", ...pkg.split("/"))) throw new Error("the seeded connector is linked elsewhere");
+  const manifest = json(readFileSync(join(prefix, "extensions.json"), "utf8"));
+  const record = manifest?.extensions?.find(item => item.pkg === pkg);
+  const source = resolve(process.cwd(), "extensions", "connector-opencode");
+  if (record?.source !== "seeded" || record.version !== "0.240.0" || json(readFileSync(join(installed, "package.json"), "utf8"))?.version !== record.version
+    || json(readFileSync(join(source, "package.json"), "utf8"))?.version !== record.version) throw new Error("the seeded connector does not match the trial release");
+  const built = join(source, "dist"), target = join(installed, "dist");
+  if (!existsSync(join(built, "serve.js")) || !existsSync(join(built, "index.js"))) throw new Error("the trial connector was not built");
+  if (relative(realpathSync(installed), realpathSync(target)) !== "dist") throw new Error("the seeded connector dist is linked elsewhere");
+  rmSync(target, { recursive: true });
+  cpSync(built, target, { recursive: true });
+  console.log("info using the built OpenCode connector in the released seeded prefix");
+}
+
 async function trial(record, external) {
   const root = realpathSync.native(mkdtempSync(join(windows ? homedir() : tmpdir(), "ca-")));
   if (windows) {
@@ -266,6 +287,7 @@ async function trial(record, external) {
   try {
     configure(home, work, model.address, env);
     const seed = await run(["ext", "seed"], 180_000);
+    if (external && seed.code === 0 && process.env.TRIAL_PATCHED_OPENCODE === "true") await overlayOpenCode(run, root);
     if (external) {
       try {
         // The global npm command uses a private prefix for this hosted job's manual installation.
