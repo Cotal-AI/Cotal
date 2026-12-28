@@ -161,9 +161,10 @@ export const GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_leave",
 ]);
 
-/** The tools that send a file to a channel and fetch one from it. A connection is offered them when its
- *  grant holds `artifacts`, its host lists them and it names its {@link GatewayConnection.files}. */
-export const GATEWAY_FILE_TOOLS: ReadonlySet<string> = new Set(["cotal_artifact_fetch", "cotal_artifact_send"]);
+/** The tools that send a file, fetch one and take back one sent to a peer. A connection is offered them when its
+ *  grant holds `artifacts`, and the one that fetches when it holds `artifacts-read`, where its host lists them and
+ *  it names its {@link GatewayConnection.files}. */
+export const GATEWAY_FILE_TOOLS: ReadonlySet<string> = new Set(["cotal_artifact_fetch", "cotal_artifact_send", "cotal_artifact_unshare"]);
 
 /** What an embedder may register beyond {@link GATEWAY_TOOLS}: process, workflow, file and
  *  reconnect tools, and the images of a turn the connection's own connector holds. A connection
@@ -349,9 +350,10 @@ export interface GatewayOptions {
 /** How an embedder wakes its client when a connection has something to read. */
 export interface GatewayWake {
   /** Called when a connection gets something that ends a `cotal_wait` while none holds it, and
-   *  not again until a read or explicit settlement rearms that connection. A true return means
-   *  a reader heard the signal, not that content was admitted or acknowledged. */
+   *  not again until a read or explicit rearm. A true return means a reader heard the signal. */
   signal(connection: GatewayConnection, preview: RenderedInboxPreview): boolean;
+  /** Offer complete messages eligible to wake the reader. Return true while it owns an offer. */
+  inline?(connection: GatewayConnection, check: () => void): boolean;
   /** What `cotal_connect` adds about listening, read when the connection opens: whether this
    *  client will be woken. */
   listening(connection: GatewayConnection): string;
@@ -636,12 +638,13 @@ export function registerCotalGatewayTools(
     // Counted before `fire` runs, so a focus @mention is in the count `fire` reads.
     mentionsOf(c.agent);
     const fire = () => {
-      if (c.agent.stopping || signalled.has(c.agent) || wakeCount(c.agent) === 0) return;
+      if (c.agent.stopping || wakeCount(c.agent) === 0) return;
       // A held connection is checked again when the last hold ends (see holdFor).
       if ((holding.get(c.agent) ?? 0) > 0) {
         missed.add(c.agent);
         return;
       }
+      if (wake.inline?.(c, fire) || signalled.has(c.agent)) return;
       if (wake.signal(c, renderInboxPreview(c.agent.inboxSnapshot()))) signalled.add(c.agent);
     };
     const replay = (fireNow = true) => {

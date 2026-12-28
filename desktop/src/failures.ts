@@ -9,6 +9,8 @@ export interface Failure { title: string; text: string; next: NextStep; label: s
 const say = (title: string, text: string, next: NextStep = "none", label = ""): Failure => ({ title, text, next, label });
 const again = (title: string, text: string): Failure => say(title, text, "retry", "Try again");
 
+/** Nothing does by itself later what the person wanted. */
+const NOT_DONE = "Check your connection, then try again.";
 const TEMPORARY = "This copy is running from a disk image or a temporary App Translocation folder.";
 
 const KNOWN: Record<string, () => Failure> = {
@@ -20,8 +22,8 @@ const KNOWN: Record<string, () => Failure> = {
   AUTH_REQUIRED: () => say("Sign in to continue", "This computer is not signed in.", "sign-in", "Sign in"),
   NOT_SIGNED_IN: () => say("Sign in to continue", "This computer is not signed in.", "sign-in", "Sign in"),
   LOGIN_IN_PROGRESS: () => again("Another sign-in is running", "Finish or cancel it first."),
-  SERVICE_MANAGER_SILENT: () => again("The agent host can't start yet", "This computer's service manager didn't answer in time."),
-  MANAGER_START_NOT_ADMITTED: () => again("The agent host can't start yet", "Cotal was still starting up, so the agent host for this space was not started."),
+  SERVICE_MANAGER_SILENT: () => again("This space can't connect yet", "This computer took too long to start it."),
+  MANAGER_START_NOT_ADMITTED: () => again("This space can't connect yet", "Cotal was still starting. Try again in a moment."),
   SEATS_ACTIVE: () => again("Agents are still running", "This can't change while agents use it."),
   SETUP_INTERRUPTED: () => say("Setup was interrupted", "This copy of Cotal did not finish installing. Download the installer and run it again.", "installer", "Download installer"),
   SETUP_RUNNING: () => say("Cotal is being updated", "Setup is still replacing Cotal's files. Try again once it finishes.", "retry", "Try again"),
@@ -48,9 +50,9 @@ const KNOWN: Record<string, () => Failure> = {
   SERVICE_ABSENT: () => say("No background service is set up", "Set it up, and your spaces can run agents on this computer.", "start", "Set up background service"),
   RUNNING_WITHOUT_UNIT: () => say("A background service is already running", "Cotal did not set it up, so this app can't use it or stop it. Restarting this computer stops it."),
   PEER_UID_MISMATCH: () => say("The background service belongs to another user account", "This app can't change it."),
-  OFFLINE: () => again(CONNECTION_COPY.offline.title, CONNECTION_COPY.offline.description),
-  SPACE_UNREACHABLE: () => again(CONNECTION_COPY.unreachable.title, CONNECTION_COPY.unreachable.description),
-  UNREACHABLE: () => again(CONNECTION_COPY.unreachable.title, CONNECTION_COPY.unreachable.description),
+  OFFLINE: () => again(CONNECTION_COPY.offline.title, NOT_DONE),
+  SPACE_UNREACHABLE: () => again(CONNECTION_COPY.unreachable.title, NOT_DONE),
+  UNREACHABLE: () => again(CONNECTION_COPY.unreachable.title, NOT_DONE),
   VERSION_MISMATCH: () => say("Cotal was updated", "Restart the background service to finish the update.", "restart", "Restart background service"),
   TRANSIENT_LOCATION: () => say("Move Cotal to Applications", `${TEMPORARY} Move it to set this computer up.`, "move", "Move to Applications"),
   MOVE_DESTINATION_EXISTS: () => say("Cotal is already in Applications", "The copy there was not replaced. Open it from there; this copy quits.", "open", "Open Cotal from Applications"),

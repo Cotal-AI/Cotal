@@ -99,7 +99,7 @@ const ANNOTATIONS = {
   cotal_tags: {
     effect: "reads or changes channel tags",
     availability: "requires the `tags` capability and a user-auth mesh that serves channel tags",
-    notes: "Started agents can edit tags when the auth service approves their current grants. For now, only a person's own signed-in session can list tags. If a change is unconfirmed, have an authorized reader check the tags before attempting another change.",
+    notes: "A Manager-started agent can list and edit tags when its chain of issued spawns ends at a signed-in session of the same owner and the agent and each link hold `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats and agents started by a workflow run cannot use it. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
   },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
@@ -147,14 +147,14 @@ const ANNOTATIONS = {
     effect: "writes a persona file via the manager (becomes spawnable); posts one message ONLY if you pass `announce`",
     availability: "capability-gated like cotal_spawn",
     notes:
-      "Writes content (`prompt`, `model`, role, agent and channel lists) and `capabilities`, which the manager checks against what you hold before it writes; ownership has no slot. A definition that would not load back is refused before anything is written, with `Couldn't define <name>: it would not load: <reason>`. " +
+      "Writes content (`prompt`, `model`, role, agent, channel lists and the author's tags) and `capabilities`, which the manager checks against what you hold before it writes; ownership has no slot. A definition that would not load back is refused before anything is written, with `Couldn't define <name>: it would not load: <reason>`. " +
       "Defining is silent by default. `announce` is the only way it emits, and then only to the channel you name.",
   },
   cotal_personas: {
     effect: "read-only",
     availability: "capability-gated like cotal_spawn",
     notes:
-      "Omit `name` to list spawnable names; pass `name` to show one card you own. Role, model, and description ride only on files you own; show of a name you do not own is not-found.",
+      "Omit `name` to list spawnable names; pass `name` to show one card you own. Role, model, description and the author's tags ride only on files you own; show of a name you do not own is not-found.",
   },
   cotal_endpoints: {
     effect: "none; asks the space's registry which endpoints and commands your recorded grants cover",
@@ -181,14 +181,19 @@ const ANNOTATIONS = {
   cotal_artifact_fetch: {
     effect: "saves a file in your workspace",
     availability:
-      "capability-gated: only for personas declaring `capabilities: [artifacts]`, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
+      "capability-gated: only for an agent that holds `artifacts` or `artifacts-read`, from its persona's `capabilities` or, when the persona names none, from the agent that started it, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
     notes:
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. For a chat it is the Cotal home, `~/.cotal`. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },
   cotal_artifact_send: {
-    effect: "uploads a file and posts one attachment reference",
-    availability: "requires the `artifacts` capability, a workspace root, and permission to post to the named chat channel. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "Paths that resolve outside the workspace and the folder the agent was started in are refused, including symlink escapes. So is a file in a `.cotal` folder, except in `.cotal/attachments` of the workspace, where fetched attachments are saved. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case.",
+    effect: "uploads a file, and posts it to a channel or shares it with one peer in a direct message",
+    availability: "requires the `artifacts` capability, a workspace root, and, for a channel, permission to post there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
+    notes: "Paths that resolve outside the workspace and the folder the agent was started in are refused, including symlink escapes. So is a file in a `.cotal` folder, except in `.cotal/attachments` of the workspace, where fetched attachments are saved. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case. For a peer, nothing is uploaded until the peer is found. If the direct message has no receipt, the share stands and the peer may have the message. If the peer was started again in the meantime, or was away and its address changed, the share stands and no message was sent. If the share's own answer was lost, no message was sent and the share may stand. Each of these errors gives the `ref` that ends the share. Sending again makes a new share.",
+  },
+  cotal_artifact_unshare: {
+    effect: "ends one share of a file",
+    availability: "requires the `artifacts` capability. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
+    notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days, unless the space moved to another store. A file attached in a channel has no `ref` and stays until its attachment lapses.",
   },
 };
 

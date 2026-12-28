@@ -7,7 +7,7 @@
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
+import { mayFetchArtifacts, type ConversationApprovalPending, type ConversationGrant, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import type { CommandDispatcher } from "./agent-commands.js";
 import { MeshAgent } from "./agent.js";
 import { personalAgentOptions } from "./agent-support.js";
@@ -134,7 +134,7 @@ function grantedTools(grant: ConversationGrant): ReadonlySet<string> {
     "cotal_reconnect",
     ...(grant.scope.includes("spawn") ? ["cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn"] : []),
     ...(grant.scope.includes("run") ? ["cotal_run"] : []),
-    ...(grant.scope.includes("artifacts") ? GATEWAY_FILE_TOOLS : []),
+    ...(grant.scope.includes("artifacts") ? GATEWAY_FILE_TOOLS : mayFetchArtifacts(grant.scope) ? ["cotal_artifact_fetch"] : []),
   ]);
 }
 

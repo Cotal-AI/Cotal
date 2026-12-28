@@ -129,7 +129,7 @@ try {
   const verbs = new ArtifactVerbs({
     space, stores: () => ({ index, objects }), locks,
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
-    mayReadChannel: async () => {},
+    mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); },
     readChatEntry: async (seq) => chat.get(seq),
     hold: (point) => hold(point),
   });
@@ -170,6 +170,8 @@ try {
   };
   const subjects = async (filter: string) => Object.keys((await jsm.streams.info(stream, { subjects_filter: filter })).state.subjects ?? {}).length;
   const metaPresent = async (d: string) => (await subjects(metaSubject(space, d))) > 0;
+  /** Later than the hour that an index row with no attachment stays. */
+  const ORPHANED = 2 * 60 * 60 * 1000;
   const sweep = (offsetMs = 0) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: (e) => events.push(e.digest), now: () => Date.now() + offsetMs, hold: (point, d) => hold(`${point}:${d}`) });
   const lapse = ARTIFACT_RESERVATION_TTL_MS + 60_000;
 
@@ -217,7 +219,7 @@ try {
     // refuses at put-begin, before any byte is staged. The real handler over a connection reporting it.
     const small = new ArtifactObjects({ info: { max_payload: 1_000 } } as unknown as NatsConnection, space, { info: { max_payload: 1_000 } } as unknown as NatsConnection);
     const smallVerbs = new ArtifactVerbs({ space, stores: () => ({ index, objects: small }), locks: new DigestLocks(),
-      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined });
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined });
     const refused = await refusal(smallVerbs.putBegin(s)(ctx(dave, { name: "s", mediaType: "x/y", size: 10, digest: sha(bytesOf(10, 7)) })));
     check("on a broker limit below this artifact's stored chunk, put-begin refuses before staging, resource-exhausted, not-executed, naming the limit",
       /"code":"resource-exhausted"/.test(refused) && /payload limit is too small for this artifact: its max_payload is 1000 bytes, and storing 10 bytes needs at least 1034/.test(refused) && /not-executed/.test(refused)
@@ -226,7 +228,7 @@ try {
     const info = { max_payload: 1 << 20 };
     const dropping = new ArtifactObjects({ info } as unknown as NatsConnection, space, { info } as unknown as NatsConnection);
     const droppingVerbs = new ArtifactVerbs({ space, stores: () => ({ index, objects: dropping }), locks: new DigestLocks(),
-      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined });
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined });
     const bytes = bytesOf(10, 9), d = sha(bytes);
     const { uploadId } = await droppingVerbs.putBegin(s)(ctx(dave, { name: "s", mediaType: "x/y", size: 10, digest: d }));
     await droppingVerbs.putChunk(s)(ctx(dave, { uploadId, seq: 0, data: Buffer.from(bytes).toString("base64") }));
@@ -313,7 +315,7 @@ try {
     const st = await stage(dave, bytes, [4_000]);
     const slowFence = new ArtifactVerbs({ space, stores: () => ({ index, objects }), locks,
       fenceCaller: async (c) => { await hold("caller-admitted"); return { owner: c.owner, actor: c.actor, uid: c.uid }; },
-      mayReadChannel: async () => {}, readChatEntry: async () => undefined });
+      mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined });
     // The same staged upload, reached through the handler of a generation that is about to end.
     (slowFence as unknown as { staging: unknown }).staging = verbs.staging;
     const held = arm("caller-admitted");
@@ -348,7 +350,7 @@ try {
     const info = { max_payload: 1 << 20 };
     const shrinking = new ArtifactObjects(new Proxy(nc!, { get: (t, p) => p === "info" ? info : Reflect.get(t, p) }) as NatsConnection, space, nc!);
     const shrinkVerbs = new ArtifactVerbs({ space, stores: () => ({ index, objects: shrinking }), locks,
-      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined,
+      fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, liveLifecycle: async () => { throw new Error("this cell names no peer"); }, readChatEntry: async () => undefined,
       hold: (point) => hold(`shrink-${point}`) });
     const bytes = bytesOf(4_000, 63), d = sha(bytes);
     const { uploadId } = await shrinkVerbs.putBegin(s)(ctx(dave, { name: "g", mediaType: "x/y", size: bytes.byteLength, digest: d }));
@@ -438,16 +440,18 @@ try {
     await kv.attach.put(attachmentIndexKey(d, "team.b"), { channel: "team.b" }, unfenced);
     const before = (await kv.attach.get(attachmentIndexKey(d, "team.b")))?.operation === "PUT" && await metaPresent(d) && (await kv.attach.get(attachmentKey("team.b", d))) === null;
     await sweep();
+    const young = (await kv.attach.get(attachmentIndexKey(d, "team.b")))?.operation;
+    await sweep(ORPHANED);
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.b"));
-    check("index-first cut: an index row with no channel row holds the bytes until the sweep reconciles it, then they are reclaimed",
-      before && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
+    check("index-first cut: an index row with no channel row goes once it is an hour old, and the bytes are reclaimed",
+      before && young === "PUT" && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
   }
   {
     const d = await settled(bytesOf(1_000, 42));
     await index.attachIfAbsent("team.c", d, row(), () => {});
     await kv.attach.delete(attachmentKey("team.c", d), unfenced);
     const before = (await kv.attach.get(attachmentIndexKey(d, "team.c")))?.operation === "PUT" && await metaPresent(d);
-    await sweep();
+    await sweep(ORPHANED);
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.c"));
     check("channel-row-delete cut: the stranded index row is reconciled and the bytes reclaimed", before && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
   }
@@ -546,13 +550,12 @@ try {
     // The key changes between the row a verb was judged by and its write, as another writer does it.
     const rawAttach = await new Kvm(nc).open(artifactAttachBucket(space));
     const takeKeyOnce = (key: string) => {
-      const own = kv.attach.put.bind(kv.attach);
-      (kv.attach as { put: typeof own }).put = async (k, r, o) => {
-        if (k !== key) return own(k, r, o);
-        (kv.attach as { put: typeof own }).put = own;
-        await rawAttach.put(key, JSON.stringify(row()));
-        return own(k, r, o);
-      };
+      const own = { put: kv.attach.put.bind(kv.attach), putBehind: kv.attach.putBehind.bind(kv.attach) };
+      const take = async (k: string) => { if (k === key) { Object.assign(kv.attach, own); await rawAttach.put(key, JSON.stringify(row())); } };
+      Object.assign(kv.attach, {
+        put: (async (k, r, o) => { await take(k); return own.put(k, r, o); }) satisfies typeof own.put,
+        putBehind: (async (f, k, r, o) => { await take(k); return own.putBehind(f, k, r, o); }) satisfies typeof own.putBehind,
+      });
     };
     const d = await put(alice, bytesOf(1_000, 50));
     takeKeyOnce(attachmentKey("team.taken", d));

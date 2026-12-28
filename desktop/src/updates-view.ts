@@ -63,7 +63,7 @@ export function updateProgress({ updates, facts, service }: Pick<UpdateInput, "u
   if (continuityLoss(receipt)) return undefined;
   const status = answering(service);
   const refused = Array.isArray(status?.managers) ? status.managers.find(manager => manager?.hostingIntent !== false && manager?.state === "refused" && manager.startupFailure === "connector-generation-mismatch") : undefined;
-  if (refused) return { text: `Couldn't update agent app connectors for ${refused.space}.`, failed: true, action: { step: "connectors", label: "Set up agent apps again" } };
+  if (refused) return { text: `Couldn't update the connections to your agent apps for ${refused.space}.`, failed: true, action: { step: "connectors", label: "Set up agent apps again" } };
   const connectors = connectorRepairProgress(status);
   if (connectors) return { text: `${connectors.text}…` };
   if (app?.phase === "installing") return { text: appUpdateSummary(app, auto, facts.platform) };

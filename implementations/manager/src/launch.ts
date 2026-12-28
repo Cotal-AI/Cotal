@@ -135,8 +135,8 @@ export function launchSpecForRun(root: string, runId: string): MeshLaunchSpec {
 // deliberately NOT accepted from a manifest: a hand-editable file must not be what mints an
 // authority-root agent. An unknown capability is inert downstream, so reject it at the boundary
 // rather than carry a no-op grant. `artifacts` (A1, draft) grants the `artifacts` endpoint's request
-// rows and nothing else.
-const isKnownCapability = (c: string): boolean => c === "spawn" || c === "run" || c === "artifacts" || c === "tags" || /^role:[A-Za-z0-9_-]+$/.test(c);
+// rows and nothing else, `artifacts-read` the two of them that open a file.
+const isKnownCapability = (c: string): boolean => c === "spawn" || c === "run" || c === "artifacts" || c === "artifacts-read" || c === "tags" || /^role:[A-Za-z0-9_-]+$/.test(c);
 
 /** Re-enforce the v1 manifest's policy constraints at the manager boundary so a hand-edited/malicious
  *  launch spec can't smuggle in what the CLI schema would reject: concrete channels only (no wildcard
@@ -156,7 +156,7 @@ function validateLaunchPolicy(a: MeshLaunchAgent): void {
   const missing = a.subscribe.filter((c) => !a.allowSubscribe.includes(c));
   if (missing.length) throw new Error(`${where}: subscribe [${missing.join(", ")}] not within allowSubscribe`);
   for (const cap of a.capabilities ?? [])
-    if (!isKnownCapability(cap)) throw new Error(`${where}: unknown capability "${cap}" (known: spawn, run, artifacts, tags, role:<r>)`);
+    if (!isKnownCapability(cap)) throw new Error(`${where}: unknown capability "${cap}" (known: spawn, run, artifacts, artifacts-read, tags, role:<r>)`);
 }
 
 /** Materialize one resolved agent's persona to a transient file the connector reads, and return its
@@ -203,17 +203,18 @@ export function inlineSnapshotPath(root: string, lifecycleUid: string): string {
 export function writeInlineSnapshot(
   root: string,
   lifecycleUid: string,
-  p: { name: string; role?: string; model?: string; variant?: string; description?: string; body?: string },
+  p: { name: string; role?: string; model?: string; variant?: string; description?: string; tags?: string[]; body?: string },
 ): string {
   const dir = ensureDirNoSymlink(root, ".cotal", "run", "inline");
   const path = resolve(dir, `${lifecycleUid}.md`);
   if (dirname(path) !== dir) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
   // The catalog writer's serializer, so every string the record accepted reads back as itself.
-  const fm: Record<string, string> = { name: p.name };
+  const fm: Record<string, string | string[]> = { name: p.name };
   if (p.role) fm.role = p.role;
   if (p.model) fm.model = p.model;
   if (p.variant) fm.variant = p.variant;
   if (p.description) fm.description = p.description;
+  if (p.tags?.length) fm.tags = p.tags;
   const header = `<!-- Generated runtime artifact: the inline persona of lifecycle ${lifecycleUid}, written by its spawn. Do NOT edit - the seat refuses a changed snapshot on restart, and the file is deleted when the seat retires. It is not a reusable persona and carries no access authority. -->`;
   const body = p.body ? `${p.body.trim()}\n` : "";
   // Create-only (`wx` never follows a link planted at the path): the uid is fresh, so a file already

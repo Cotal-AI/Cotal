@@ -36,7 +36,7 @@ export interface AgentCard {
   role?: string;
   /** A2A-style one-line summary of what this agent does (discovery / observability). */
   description?: string;
-  /** Cotal: free-form "what it can do" tags (A2A skill-tags, flattened) — discovery only. */
+  /** Self-reported tags, normally those of the persona the agent runs: a claim by whoever wrote it, for discovery only. Never an access tag. */
   tags?: string[];
   skills?: AgentSkill[];
   /** Free-form advisory display metadata. Reserved flat string keys are `connector`, `model`,
@@ -502,6 +502,9 @@ interface ArtifactPartShape {
   digest: string;
   /** Size in bytes. A publisher's claim: a receiver must never preallocate from it. */
   size: number;
+  /** The share the recipient opens the file with, on a message to one agent (SPEC §13.23). Absent on a channel.
+   * @pattern ^[0-9a-f]{32}$ */
+  ref?: string;
 }
 
 /** Any JSON value (SPEC §5): `null`, a boolean, a number, a string, an array, or an object whose

@@ -2,7 +2,7 @@
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertValidKind, composeWirePersona, loadAgentFile, saveAgentFile, type AgentDef } from "../src/agent-file.js";
+import { assertValidKind, composeWirePersona, loadAgentFile, parseAgentFileSource, saveAgentFile, withCapabilities, type AgentDef } from "../src/agent-file.js";
 import { CotalEndpoint } from "../src/endpoint.js";
 import { lowerPersonaEndpoints, parsePersonaEndpoints } from "../src/persona-endpoints.js";
 import type { EndpointKind } from "../src/types.js";
@@ -480,6 +480,20 @@ ok("the refusal reads as the rule the file broke",
   saveAgentFile(savedPath, fresh);
   ok("and the file definePersona writes loads with it, which is what a later spawn by name reads",
     JSON.stringify(loadAgentFile(savedPath).stacks) === JSON.stringify(["coding"]));
+}
+
+{
+  const none = join(dir, "none.md");
+  writeFileSync(none, "---\nname: none\nsubscribe: [team]\ncapabilities: []\n---\nBody.\n");
+  ok("an explicit empty capabilities list is still an explicit none after a save", JSON.stringify(reread(none, loadAgentFile(none)).capabilities) === "[]", loadAgentFile(none).capabilities);
+  const unnamed = join(dir, "unnamed.md");
+  writeFileSync(unnamed, "---\nname: unnamed\nsubscribe: [team]\n---\nBody.\n");
+  ok("a persona that never named capabilities still names none after a save", reread(unnamed, loadAgentFile(unnamed)).capabilities === undefined);
+  const text = "---\nname: unnamed # kept\nsubscribe: [team]\ntheme: dark\n---\n\nBody.\n", handed = withCapabilities(text, "unnamed.md", ["artifacts"]);
+  const before = parseAgentFileSource(text, "unnamed.md"), after = parseAgentFileSource(handed, "unnamed.md");
+  ok("a persona text handed on with a resolved list names that list, and nothing else in it changes", JSON.stringify(after.capabilities) === '["artifacts"]' && JSON.stringify({ ...after, capabilities: undefined }) === JSON.stringify({ ...before, capabilities: undefined }) && handed.includes("# kept") && handed.endsWith("\nBody.\n"), handed);
+  const listed = "---\r\nname: listed\r\ncapabilities: [spawn]\r\n---\r\nBody.\r\n";
+  ok("a list it names is replaced, and a text that names the same list stays as it is", JSON.stringify(parseAgentFileSource(withCapabilities(listed, "listed.md", ["spawn", "artifacts"]), "listed.md").capabilities) === '["spawn","artifacts"]' && withCapabilities(listed, "listed.md", ["spawn"]) === listed);
 }
 
 console.log(`\nagent-file yaml smoke: ${pass} passed, ${fail} failed`);

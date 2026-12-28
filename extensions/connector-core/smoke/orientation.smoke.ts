@@ -555,12 +555,17 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   // all, reads the file. A value that is not the list, empty or `null` included, is refused.
   const dir = mkdtempSync(join(tmpdir(), "cotal-orientation-endpoints-"));
   const file = join(dir, "agent.md");
-  writeFileSync(file, "---\nname: alice\nsubscribe: []\nendpoints:\n  - endpoint: com.example.orders\n    commands: [refund]\n---\nbody\n");
+  writeFileSync(file, "---\nname: alice\nrole: worker\nsubscribe: [general]\nallowPublish: [general]\nquiet: [general]\ncapabilities: [artifacts]\nendpoints:\n  - endpoint: com.example.orders\n    commands: [refund]\n---\nbody\n");
   const resolvedNone = aclEnv({ endpoints: [] });
   assert.equal(resolvedNone.COTAL_ENDPOINTS, "[]", "a launch that resolved none writes an empty list");
   assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file, ...resolvedNone }).endpoints, [], "the session reads the launch's empty list, not the file's");
   assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file, ...env }).endpoints, handed, "and the launch's list over the file's");
   assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file }).endpoints, [{ endpoint: "com.example.orders", commands: ["refund"] }], "a hand-driven session with no variable reads the file");
+  const revoked = configFromEnv({ ...base, COTAL_AGENT_FILE: file, ...aclEnv({ capabilities: [], subscribe: [], allowSubscribe: [], allowPublish: [] }) });
+  assert.deepEqual([revoked.capabilities, revoked.subscribe, revoked.allowSubscribe, revoked.allowPublish], [[], [], [], []]);
+  assert.deepEqual(revoked.quiet, []);
+  assert.equal(configFromEnv({ ...base, COTAL_AGENT_FILE: file, COTAL_ROLE: "" }).role, undefined);
+  assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file }).capabilities, ["artifacts"]);
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "null" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
 }

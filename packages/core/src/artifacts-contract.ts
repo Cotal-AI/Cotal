@@ -1,8 +1,8 @@
 /**
  * The `artifacts` endpoint's wire contract (artifact plane 5.1; endpoint name a draft). The delivery
  * daemon serves it. Every command is untargeted and ephemeral. An agent may send a request only when it
- * was minted with the `artifacts` capability token (`ARTIFACTS_CAPABILITY` in endpoint-grants.ts); no
- * baseline credential carries these rows. The commands still authorize each call against the caller's
+ * was minted with a capability token for it: `artifacts` for every command, `artifacts-read` for
+ * `fetch-begin` and `fetch-chunk` (both in endpoint-grants.ts). No baseline credential carries these rows. The commands still authorize each call against the caller's
  * live read rule and possession, never against the grant alone.
  *
  * The commands: `put-begin`, `put-chunk`, `put-commit` stage, hash and commit bytes; `fetch-begin` and
@@ -16,7 +16,12 @@
  * nothing.
  *
  * Revision 4 bounds a size and an offset only as whole numbers: how large a file may be is the store's to say.
+ *
+ * Revision 5 adds `share` and `unshare`: one file for one agent's lifecycle, for a direct message. The caller
+ * names the share with a `ref` of its own, and `fetch-begin` and `fetch-chunk` take that `ref` in place of a
+ * channel.
  */
+import { ARTIFACT_PART_KIND } from "./artifact.js";
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
 import { serviceContractTable } from "./schema-profile.js";
@@ -31,6 +36,8 @@ export const ARTIFACTS_FETCH_BEGIN_COMMAND = "fetch-begin";
 export const ARTIFACTS_FETCH_CHUNK_COMMAND = "fetch-chunk";
 export const ARTIFACTS_CONFIRM_ATTACH_COMMAND = "confirm-attach";
 export const ARTIFACTS_PIN_COMMAND = "pin";
+export const ARTIFACTS_SHARE_COMMAND = "share";
+export const ARTIFACTS_UNSHARE_COMMAND = "unshare";
 
 /** The largest artifact where the server holds the upload in its own memory until the commit, and on a store
  *  that takes bytes directly and does not declare its own limit (`ArtifactStoreDirect.maxObjectBytes`). */
@@ -56,7 +63,7 @@ export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 export const ARTIFACTS_LIST_PAGE_LIMIT = 100;
 
 /** The contract revision this module publishes. */
-export const ARTIFACTS_CONTRACT_REVISION = 4;
+export const ARTIFACTS_CONTRACT_REVISION = 5;
 /** What a revision 3 caller may say it can do: take a short-lived link instead of inline bytes. */
 export const ARTIFACTS_ACCEPT_LINK = "link";
 /** The largest range one direct `fetch-chunk` link covers. */
@@ -143,6 +150,21 @@ const MEDIA_TYPE = { type: "string", minLength: 1, maxLength: 256 } as const;
 /** Any size a store may take: the limit is the store's, and `put-begin` answers it. */
 const SIZE = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
 const OFFSET = SIZE;
+/** The ref of a share, which its caller draws at random. */
+const REF = { type: "string", pattern: "^[0-9a-f]{32}$" } as const;
+/** An `artifact` part that opens a file for one agent (SPEC section 5), for the output schema of a command that
+ *  answers its caller with a file. `giveArtifact` returns such a part. */
+export const ARTIFACT_PART_SCHEMA = deepFreeze({
+  type: "object",
+  additionalProperties: false,
+  required: ["kind", "name", "mediaType", "digest", "size", "ref"],
+  properties: { kind: { const: ARTIFACT_PART_KIND }, name: NAME, mediaType: MEDIA_TYPE, digest: DIGEST, size: SIZE, ref: REF },
+} as const);
+/** A copy, frozen with everything in it: the values it is built from stay as they are for the other schemas. */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  return Object.freeze(Array.isArray(value) ? value.map(deepFreeze) : Object.fromEntries(Object.entries(value).map(([k, v]) => [k, deepFreeze(v)]))) as T;
+}
 const SEQ = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
 const ACCEPT = { type: "array", maxItems: 1, uniqueItems: true, items: { const: ARTIFACTS_ACCEPT_LINK } } as const;
 /** A store link. The URL is a bearer for one key or one range: it rides only in this reply and is
@@ -174,10 +196,12 @@ export interface ArtifactsPutChunkInput { uploadId: string; seq: number; data: s
 export interface ArtifactsPutChunkOutput { received: number }
 export interface ArtifactsPutCommitInput { uploadId: string }
 export interface ArtifactsPutCommitOutput { digest: string; size: number }
-export interface ArtifactsFetchBeginInput { digest: string; channel: string }
+/** Where a fetch reads: a channel the file is attached in, or a share by its ref (revision 5). */
+export type ArtifactsFetchFrom = { channel: string } | { ref: string };
+export type ArtifactsFetchBeginInput = { digest: string } & ArtifactsFetchFrom;
 /** Commit-time store metadata, never the carrying message's claims. */
 export interface ArtifactsFetchBeginOutput { name: string; mediaType: string; size: number }
-export interface ArtifactsFetchChunkInput { digest: string; channel: string; offset: number; accept?: ArtifactsAccept }
+export type ArtifactsFetchChunkInput = { digest: string; offset: number; accept?: ArtifactsAccept } & ArtifactsFetchFrom;
 /** Inline bytes: every store at revision 2, and a store without the direct path at revision 3. */
 export interface ArtifactsFetchChunkOutput { data: string; complete: boolean }
 /** On a store that takes bytes directly: a link for `length` bytes from `offset`. */
@@ -187,6 +211,16 @@ export type ArtifactsFetchChunkReply = ArtifactsFetchChunkOutput | ArtifactsFetc
 /** `seq` is the chat stream sequence the publish acknowledged (see `multicastWithAck`). */
 export interface ArtifactsConfirmAttachInput { digest: string; channel: string; seq: number }
 export interface ArtifactsPinInput { digest: string; channel: string }
+/** One agent as it runs now: a later lifecycle of it is another recipient. With `lifecycleUid` the share is made
+ *  only while that one runs; without it, for the one that runs when the server reads the recipient's row. */
+export interface ArtifactsShareRecipient { owner: string; actor: string; lifecycleUid?: string }
+/** `ref` is 32 lowercase hex digits the caller draws at random for this share and no other. With `digest` it names
+ *  the share, so a call repeated because its answer was lost makes no second one while the record of the first is
+ *  kept, and it opens the file for the recipient and the sharing lifecycle only. */
+export interface ArtifactsShareInput { ref: string; digest: string; to: ArtifactsShareRecipient }
+/** When the share lapses, in epoch milliseconds. */
+export interface ArtifactsShareOutput { expiresAt: number }
+export interface ArtifactsUnshareInput { digest: string; ref: string }
 
 const closed = (required: string[], properties: Record<string, unknown>) => ({ type: "object", additionalProperties: false, required, properties });
 const PUT_BEGIN_INPUT = closed(["name", "mediaType", "size", "digest"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE, digest: DIGEST, accept: ACCEPT });
@@ -195,9 +229,16 @@ const PUT_CHUNK_INPUT = closed(["uploadId", "seq", "data"], { uploadId: UPLOAD_I
 const PUT_CHUNK_OUTPUT = closed(["received"], { received: SIZE });
 const PUT_COMMIT_INPUT = closed(["uploadId"], { uploadId: UPLOAD_ID });
 const PUT_COMMIT_OUTPUT = closed(["digest", "size"], { digest: DIGEST, size: SIZE });
-const FETCH_BEGIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
+const FETCH_BEGIN_INPUT = {
+  oneOf: [closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL }), closed(["digest", "ref"], { digest: DIGEST, ref: REF })],
+};
 const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE });
-const FETCH_CHUNK_INPUT = closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT });
+const FETCH_CHUNK_INPUT = {
+  oneOf: [
+    closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT }),
+    closed(["digest", "ref", "offset"], { digest: DIGEST, ref: REF, offset: OFFSET, accept: ACCEPT }),
+  ],
+};
 const FETCH_CHUNK_OUTPUT = {
   oneOf: [
     closed(["data", "complete"], { data: DATA, complete: { type: "boolean" } }),
@@ -206,6 +247,16 @@ const FETCH_CHUNK_OUTPUT = {
 };
 const CONFIRM_ATTACH_INPUT = closed(["digest", "channel", "seq"], { digest: DIGEST, channel: CHANNEL, seq: SEQ });
 const PIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
+/** One owner or actor token (SPEC 3), and one lifecycle token (SPEC 13.1). */
+const PRINCIPAL_TOKEN = { type: "string", minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9_]+$" } as const;
+const LIFECYCLE = { type: "string", pattern: "^[a-z0-9]{26,32}$" } as const;
+const EPOCH_MS = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const SHARE_INPUT = closed(["ref", "digest", "to"], {
+  ref: REF, digest: DIGEST,
+  to: closed(["owner", "actor"], { owner: PRINCIPAL_TOKEN, actor: PRINCIPAL_TOKEN, lifecycleUid: LIFECYCLE }),
+});
+const SHARE_OUTPUT = closed(["expiresAt"], { expiresAt: EPOCH_MS });
+const UNSHARE_INPUT = closed(["digest", "ref"], { digest: DIGEST, ref: REF });
 const EMPTY_OUTPUT = closed([], {});
 
 const ROWS = [
@@ -217,6 +268,8 @@ const ROWS = [
   { name: ARTIFACTS_FETCH_CHUNK_COMMAND, capability: "artifacts.fetch", input: FETCH_CHUNK_INPUT, output: FETCH_CHUNK_OUTPUT, targeted: false },
   { name: ARTIFACTS_CONFIRM_ATTACH_COMMAND, capability: "artifacts.attach", input: CONFIRM_ATTACH_INPUT, output: EMPTY_OUTPUT, targeted: false },
   { name: ARTIFACTS_PIN_COMMAND, capability: "artifacts.pin", input: PIN_INPUT, output: EMPTY_OUTPUT, targeted: false },
+  { name: ARTIFACTS_SHARE_COMMAND, capability: "artifacts.share", input: SHARE_INPUT, output: SHARE_OUTPUT, targeted: false },
+  { name: ARTIFACTS_UNSHARE_COMMAND, capability: "artifacts.share", input: UNSHARE_INPUT, output: EMPTY_OUTPUT, targeted: false },
 ];
 
 const TABLE = serviceContractTable(ROWS);
@@ -230,7 +283,7 @@ export const artifactsContractArtifactValues = TABLE.artifactValues;
 /** The command names this revision serves: the rows the `artifacts` capability token grants. */
 export const ARTIFACTS_COMMANDS: readonly string[] = Object.freeze(ROWS.map((row) => row.name));
 
-/** The cluster document for the served commands: all eight, at {@link ARTIFACTS_CONTRACT_REVISION}. */
+/** The cluster document for the served commands: all of them, at {@link ARTIFACTS_CONTRACT_REVISION}. */
 export function artifactsClusterDocument(): ClusterDocument {
   return buildClusterDocument(ARTIFACTS_CLUSTER_URN, ARTIFACTS_CONTRACT_REVISION, ROWS);
 }

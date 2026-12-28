@@ -11,8 +11,8 @@ checks lanes. A lead checks the parts of one lane.
 ## Steps
 
 1. **Open the record** of each lane or part you are directly responsible for and whose check is due. A
-   review you asked for counts as such a part. Read what was agreed. If the owner, the last evidence or the next check is missing, fill it in there. Do
-   not start a second list.
+   review you asked for counts as such a part. Read what was agreed. If the owner, the last evidence or
+   the next check is missing, fill it in there. Do not start a second list.
 2. **Look at the real state:** the run, the work itself, the latest result. Compare it with the last
    entry.
 3. **Decide:**
@@ -21,7 +21,7 @@ checks lanes. A lead checks the parts of one lane.
    | --- | --- |
    | **progress** | write down what changed |
    | **waiting for something** | write down who can finish it, and when you look again |
-   | **a question without an answer** | ask once more, or ask someone who can reach the person. It stays in the record as an open question until there is an answer |
+   | **a question without an answer** | look first whether the answer came another way, for example in the task or from someone else's note. If not, ask once more, or ask someone who can reach the person. It stays in the record as an open question until there is an answer. Before that time, a report only says that it waits, and does not ask again |
    | **a clear refusal or a problem** | solve it inside the lane, or ask the one who can |
    | **no clear state** | write "unknown", and find out what happened before anyone repeats the work |
    | **finished** | a lead closes the lane or accepts the part. The orchestrator checks that the lanes fit together |
@@ -37,6 +37,8 @@ checks lanes. A lead checks the parts of one lane.
    - Read the clock that the reminder uses, for example with `date` for a tool on this computer. It can be
      in another time zone than your record.
    - Read the reminder back: it must be active, lie in the future and wake you when the check is due.
+   - A reminder can end with your session. After a restart, look whether it still exists, and set it again
+     if not.
    - If you cannot set one, name someone who takes over the check, and write that down.
 
 When nothing is open any more, remove the reminder.
