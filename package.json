@@ -949,6 +949,7 @@
     "smoke:system-signing-seed-custody": "tsx implementations/auth/smoke/system-signing-seed-custody.smoke.ts",
     "smoke:service-endpoint-authority:auth": "tsx implementations/auth/smoke/service-endpoint-authority.smoke.ts",
     "smoke:service-serving:auth": "tsx implementations/auth/smoke/service-serving.smoke.ts",
+    "smoke:service-request-admission:auth": "tsx implementations/auth/smoke/service-request-admission.smoke.ts",
     "smoke:display-labels:auth": "tsx implementations/auth/smoke/display-labels.smoke.ts",
     "smoke:display-labels:live": "tsx implementations/auth/smoke/display-labels-live.smoke.ts",
     "smoke:display-labels:live:paired": "COTAL_SMOKE_DISPLAY_LABEL_BACKUP=paired tsx implementations/auth/smoke/display-labels-live.smoke.ts",
