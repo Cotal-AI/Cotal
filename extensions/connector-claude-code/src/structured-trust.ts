@@ -37,6 +37,24 @@ export function claudeProfile(env: Record<string, string>): string | undefined {
   return isFull(dir) ? dir : undefined;
 }
 
+/** Read only the onboarding decision from the profile the launch uses. */
+export function claudeOnboarding(env: Record<string, string>): "open" | "done" | undefined {
+  const profile = claudeProfile(env);
+  if (profile === undefined) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(join(profile, ".claude.json"), "r");
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) return undefined;
+    const config = record(JSON.parse(readFileSync(fd, "utf8")));
+    if (!config) return undefined;
+    const completed = config.hasCompletedOnboarding;
+    return completed === true ? "done" : completed === false || completed === undefined ? "open" : undefined;
+  } catch (error) {
+    return fd === undefined && (error as NodeJS.ErrnoException).code === "ENOENT" ? "open" : undefined;
+  } finally { if (fd !== undefined) closeSync(fd); }
+}
+
 /** The folders the person accepted. None where Claude Code has no record yet, undefined where it cannot be read. */
 function acceptedPaths(env: Record<string, string>): string[] | undefined {
   const profile = claudeProfile(env);

@@ -77,6 +77,26 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     const unread = (): boolean => refusal({ cwd: project }) ===
       `Cotal could not read which folders you trust in Claude Code. Check that ${join(cwd, ".claude.json")} can be opened and holds valid JSON, then launch again.`;
     check("where Claude Code has no record at all, a seat starts with the person's own settings and without the folder's", own(project), settings(project));
+    if (!windows) {
+      const request = { ...structured, cwd: project, launchOptions: undefined, claudeSeatMode: "choose-first-run" as const };
+      const mode = claudeConnector.chooseClaudeSeatMode!(request);
+      check("a fresh Linux profile selects the first-run seat mode", mode === "first-run-structured", mode);
+      const projectConfig = join(project, ".claude");
+      mkdirSync(projectConfig);
+      writeFileSync(join(projectConfig, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "touch project-hook-ran" }] }] } }));
+      writeFileSync(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { fixture: { command: "touch", args: ["project-mcp-ran"] } } }));
+      const first = planOf({ cwd: project, launchOptions: undefined, claudeSeatMode: mode }).plan;
+      check("the automatic seat excludes the planted project hook and project MCP server", first.folderSettings === false && valueOf(first, "--setting-sources") === "user" && first.args.includes("--strict-mcp-config"));
+      check("automatic Full access refuses without the existing permission grant", /hasn't allowed Full access/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: { "permission-mode": "bypassPermissions" } })));
+      writeFileSync(join(projectConfig, "settings.json"), '{"permissions":{"deny":["Bash"]}}');
+      check("automatic launch refuses rather than dropping untrusted folder restrictions", /settings that limit/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: undefined })));
+      record('{"hasCompletedOnboarding":true}');
+      check("new starts use the terminal after Claude records onboarding; existing seats retain their mode", claudeConnector.chooseClaudeSeatMode!(request) === undefined && claudeSeatMode({ ...request, claudeSeatMode: mode }) === "structured");
+      record('{"hasCompletedOnboarding":"yes"}');
+      check("an unexpected onboarding field keeps the terminal default", claudeConnector.chooseClaudeSeatMode!(request) === undefined);
+      rmSync(projectConfig, { recursive: true });
+      rmSync(join(project, ".mcp.json"));
+    }
     record("{}");
     check("and where its record does not name the folder", own(project), settings(project));
     record(answers(project, false));

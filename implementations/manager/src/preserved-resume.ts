@@ -1086,6 +1086,7 @@ export class PreservedResume {
           variant: entry.launch.variant,
           modes: entry.launch.modes,
           launchOptions,
+          claudeSeatMode: entry.launch.seatMode,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,
           reopenSession: exact ? retainedSession : undefined,

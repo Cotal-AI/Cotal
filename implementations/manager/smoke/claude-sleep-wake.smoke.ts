@@ -101,7 +101,9 @@ try {
   writeFileSync(claude, `#!/bin/sh\nexec "${process.execPath}" "${join(here, "claude-session-proof-seat.mjs")}" "$@"\n`);
   chmodSync(claude, 0o700);
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
-  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
+  // Default launches use a terminal until the first-run case opens onboarding below.
+  writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
+  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "first-run-dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
     writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -175,6 +177,13 @@ try {
   const stop = handle.stop;
   const waitForExit = handle.waitForExit!;
   const entriesWith = (marker: string) => structuredLog().filter((e) => e.reply?.includes(marker));
+  /** The seat's row can still say idle from before its last mail, so a sleep refused for that turn is asked for again. */
+  const sleepAfterTurn = async (): Promise<ControlReply> => {
+    for (const end = Date.now() + 10_000; ; await wait(100)) {
+      const reply = await manager.sleep(structuredName);
+      if (Date.now() > end || !/Claude turn is active/.test(reply.error ?? "")) return reply;
+    }
+  };
   const sleepWithMailBeforeExit = async (marker: string, abort = false) => {
     let stopping = false;
     let finishStop!: () => void;
@@ -185,9 +194,9 @@ try {
       if (abort) throw new Error("fixture withheld stop");
       await waitForExit.call(handle);
     };
-    const sleep = manager.sleep(structuredName);
+    const sleep = sleepAfterTurn();
     try {
-      if (!await until(() => stopping, 5_000)) assert.fail(`sleep did not reach stop after quiesce: ${(await sleep).error}`);
+      if (!await until(() => stopping, 15_000)) assert.fail(`sleep did not reach stop after quiesce: ${(await sleep).error}`);
       assert.equal(handle.status(), "running");
       const nc = await connect({ servers: broker.servers, authenticator: credsAuthenticator(new TextEncoder().encode(observerCreds)), inboxPrefix: `_INBOX_${observer.id}`, maxReconnectAttempts: 0 });
       try {
@@ -258,6 +267,33 @@ try {
   const refusedOption = manager["inventoryReferenceError"](guardedEntry);
   check("retaining the structured selector leaves other imperative options under the existing guard",
     guardedEntry.launch.seatMode === "structured" && refusedOption === "imperative launch options have no non-secret durable source (permission-mode)", refusedOption);
+
+  const firstRun = "first-run-dozer";
+  const onboardingFile = join(profile, ".claude.json");
+  writeFileSync(onboardingFile, JSON.stringify({ hasCompletedOnboarding: false }));
+  const initial = await manager.startAgent({ name: firstRun, agent: "claude", events: false });
+  assert.ok(initial.ok, initial.error);
+  const firstRunSeat = manager["agents"].get(firstRun)!;
+  assert.equal(firstRunSeat.launch.seatMode, "first-run-structured");
+  const firstRunRow = () => peer!.getRoster().find(row => row.card.name === firstRun);
+  assert.ok(await until(() => firstRunRow()?.status === "idle", 15_000));
+  const firstRunStart = logEntries().filter(entry => entry.seat === structuredName && entry.argv).at(-1);
+  const firstRunId = flagOf(firstRunStart?.argv, "--session-id");
+  assert.ok(firstRunId);
+  assert.ok(firstRunStart?.pid);
+  await peer.unicastAttributed(firstRunRow()!.card.id, "FIRST_RUN_BEFORE_SLEEP");
+  assert.ok(await until(() => logEntries().some(entry => entry.pid === firstRunStart.pid && entry.reply?.includes("FIRST_RUN_BEFORE_SLEEP")), 15_000));
+  assert.ok(await until(() => firstRunRow()?.status === "idle", 15_000));
+  const firstSlept = await manager.sleep(firstRun);
+  writeFileSync(onboardingFile, JSON.stringify({ hasCompletedOnboarding: true }));
+  const firstWoke = firstSlept.ok ? await manager.wake(firstRun) : firstSlept;
+  const wokenFirstRun = manager["agents"].get(firstRun);
+  const firstRunTranscript = join(project, `${firstRunId}.jsonl`);
+  const firstRunResume = logEntries().find(entry => entry.seat === structuredName && flagOf(entry.argv, "--resume") === firstRunTranscript);
+  check("first-run Claude sleeps and resumes headless even after onboarding finishes",
+    firstSlept.ok && firstWoke.ok && wokenFirstRun?.launch.seatMode === "first-run-structured" && wokenFirstRun.handle.headless === true
+    && wokenFirstRun.lifecycleUid === firstRunSeat.lifecycleUid && firstRunResume !== undefined && !firstRunResume.argv?.includes("--fork-session"),
+    { slept: firstSlept.ok, woke: firstWoke.ok, mode: wokenFirstRun?.launch.seatMode });
 
   const spawned = await manager.startAgent({ name: "dozer", agent: "claude", events: false });
   check("the Claude Code seat spawns", spawned.ok === true, { ok: spawned.ok === true });
@@ -421,7 +457,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 24 - skipped;
+const EXPECTED_CHECKS = 25 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
