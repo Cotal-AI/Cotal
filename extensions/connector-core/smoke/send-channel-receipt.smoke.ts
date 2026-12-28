@@ -695,7 +695,7 @@ const proto = MeshAgent.prototype as unknown as {
   // Unsupported connectors are refused by the manager, so do not maintain a harness list here.
   check(
     "the cotal_spawn description offers once without a harness list",
-    spawn.description.includes("For a single job, pass once: true with the prompt, and the helper is stopped when it ends that turn"),
+    spawn.description.includes("For a single job, pass once: true with the prompt, as in the example, and the helper is stopped when it ends that turn"),
     spawn.description,
   );
   const persona = cotalToolSpecs(cfg, "smoke").find((s) => s.name === "cotal_persona")!;

@@ -162,16 +162,30 @@ export class PauseTimers {
   }
 
   /** Push a live deadline out — the idle window restarting. The heartbeat CAS-advances the
-   *  generation before replacing the timer, so a fire from the old one no-ops rather than racing. */
+   *  generation before replacing the timer, so a fire from the old one no-ops rather than racing.
+   *  A window that ended before the push reached its record, as in an outage, has ended: the plane
+   *  refuses to extend it, and the wait's next look finds its end. */
   async push(ref: CheckpointRef, deadline: number): Promise<void> {
-    if (this.services) return this.services.pauses.heartbeat(ref.token, deadline);
-    await heartbeatCheckpoint(this.kv, this.js, this.jsm, this.binding.space, {
-      ref,
-      instanceId: this.binding.instanceId,
-      epoch: this.binding.epoch,
-      deadline,
-      now: this.now(),
-    });
+    try {
+      if (this.services) return await this.services.pauses.heartbeat(ref.token, deadline);
+      await heartbeatCheckpoint(this.kv, this.js, this.jsm, this.binding.space, {
+        ref,
+        instanceId: this.binding.instanceId,
+        epoch: this.binding.epoch,
+        deadline,
+        now: this.now(),
+      });
+    } catch (e) {
+      if (!(e instanceof EpEnvelopeError && e.code === "failed-precondition")) throw e;
+      const end = await this.recordedEnd(ref);
+      if (end === undefined || this.now() < end) throw e;
+    }
+  }
+
+  /** The deadline this pause's record names now. */
+  private async recordedEnd(ref: CheckpointRef): Promise<number | undefined> {
+    if (this.services) return this.services.pauses.readDeadline(ref.token);
+    return (await readCheckpointStatusLeader(this.jsm, this.binding.space, ref))?.value.deadline;
   }
 
   /**
@@ -318,7 +332,7 @@ export class PauseTimers {
   private async settleOnce(ref: CheckpointRef, foundEnd: (recorded: number | undefined) => void, signal?: CancelSignal): Promise<CheckpointSettleFact> {
     const already = this.services ? await this.services.pauses.readSettle(ref.token) : await readCheckpointSettle(this.jsm, this.binding.space, ref);
     if (already !== undefined) return already;
-    foundEnd(this.services ? await this.services.pauses.readDeadline(ref.token) : (await readCheckpointStatusLeader(this.jsm, this.binding.space, ref))?.value.deadline);
+    foundEnd(await this.recordedEnd(ref));
     // The watcher waits for the FACT. For a pause with an answer the fact arrives because somebody
     // answered; for a pause nobody answers - a `sleep`, or a `checkpoint` whose timeout wins - it
     // arrives only because this process took the fire and the plane wrote it. So the two run

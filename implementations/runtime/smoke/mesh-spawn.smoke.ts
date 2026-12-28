@@ -876,6 +876,29 @@ async function checkResolveWait(phase: "first" | "between" | "second" | "timeout
 for (const phase of ["first", "between", "second", "timeout", "malformed"] as const)
   await checkResolveWait(phase);
 
+// The directory lookup only reads, so a Manager that is not at the broker again itself is asked again.
+{
+  const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
+  const ownJsm = await jetstreamManager(own);
+  const handler = new MeshHandler(own, await openRecordsBucket(own, SPACE), jetstream(own), ownJsm,
+    { space: SPACE, endpoint: EP, runId: "sp-resolve-away", caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(ownJsm, SPACE, 3_000), () => Date.now());
+  const step = stepCtx(token("cwdaway")), asked = resolveRequests.length, submits = spawnInvokes.length;
+  scriptedResolve = async () => {
+    scriptedResolve = undefined;
+    const before = own.info?.client_id;
+    await own.reconnect();
+    // The answer goes out once the caller can receive it. A flush that is under way when a connection ends is refused.
+    while (!await own.flush().then(() => own.info?.client_id !== before, () => false)) await wait(20);
+    throw new EpEnvelopeError("internal", "timeout");
+  };
+  const out = await withDeadline(handler.spawn({ persona: "placed", cwd: preparedRoot, placement: PLACE }, step.ctx).catch((e: unknown) => e), 30_000, "the lookup over a dropped connection");
+  c("a directory lookup whose broker went away is made again, and the spawn is submitted once",
+    out !== undefined && !(out instanceof Error) && resolveRequests.length === asked + 2 && spawnInvokes.length === submits + 1
+      && (step.bound.resolution as { cwd?: string } | undefined)?.cwd === realpathSync(preparedRoot), { out: out instanceof Error ? out.message : out, asked: resolveRequests.length - asked });
+  await own.close();
+}
+
 // ── 3c) malformed and missing placement refuse before allocation, never falling back ──────────
 {
   console.log("• 3c — bad cwd values refuse without fallback");
@@ -1694,7 +1717,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 122;
+const EXPECTED_CELLS = 123;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

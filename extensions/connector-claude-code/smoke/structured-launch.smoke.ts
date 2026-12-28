@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
+import { claudeResumeTranscript } from "../src/carried.js";
 import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText } from "../src/structured-launch.js";
 import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
@@ -21,6 +22,21 @@ const { check, finish } = createSuite();
 // The launches make their private folders under the temp folder, and nothing here starts a child to remove them.
 const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-structured-launch-")));
 for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
+
+{
+  const project = join(scratch, "projects", "workspace");
+  mkdirSync(project, { recursive: true });
+  const id = "a4c26c96-3a92-4178-9d99-a5dc0371bec1";
+  const path = join(project, `${id}.jsonl`);
+  writeFileSync(path, `${JSON.stringify({ type: "custom-title", customTitle: "Fixture conversation" })}\n`);
+  const env = { CLAUDE_CONFIG_DIR: scratch };
+  const found = claudeResumeTranscript.find(id, env);
+  check("resume locates a conversation by ID with native path separators", found?.path === path && found.title === "Fixture conversation");
+  let answer = "";
+  try { claudeResumeTranscript.find("Fixture conversation", env); }
+  catch (error) { answer = (error as Error).message; }
+  check("a conversation name suggests the bare session ID", answer.includes(` ${id} sha256:`) && !answer.includes(project));
+}
 
 {
   const mode = (opts: Parameters<typeof claudeSeatMode>[0], platform: NodeJS.Platform) => claudeSeatMode(opts, platform);
