@@ -42,6 +42,9 @@ const scratch = makeScratch("cotal-detach-");
 const home = mkdtempSync(join(tmpdir(), "cotal-detach-home-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
+// A Manager makes its seat folder, by default in the person's home. Below that home, where a GitHub runner keeps its
+// temporary folder, `.cotal` would then answer for every folder of this suite.
+process.env.COTAL_SEAT_ROOT = join(scratch, "seats");
 process.env.DO_NOT_TRACK = "1";
 
 const { parseCommandArgs, probeConnect, registry, CotalEndpoint, openSessionRail, EpEnvelopeError, eventChannel } = await import("@cotal-ai/core");
