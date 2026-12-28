@@ -49,6 +49,14 @@ const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json,
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
 const GONE = "http://127.0.0.1:4780/api/auth", gone = { idpUrl: GONE, sub: "Kq3VtTn8XyRz5WbLm2PdHs7JcGf4Ue9A", mode: "account", hostSupport: "unknown", cloud: { state: "retrying" }, message: "Can't reach 127.0.0.1:4780. Cotal asks again by itself.", spaces: [] };
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
+const damagedSignIn = { kind: "damaged", digest: "a".repeat(64), names: ["Ada", "Grace"] };
+const damagedWindow = { ...working, status: { ...working.status, account: { ...working.status.account, unread: "Cotal couldn't read idp-sessions.json." }, signInFile: damagedSignIn } };
+const damagedRefusal = { code: "SCHEMA_INVALID", detail: { signInFile: damagedSignIn } };
+const repairedStatus = page => page.evaluate(() => window.__status({ signInFile: undefined, account: { mode: "signed-out", spaces: [] } }));
+const deleteAndSignIn = pressRecovery("Delete and sign in");
+const signInAgain = pressRecovery("Sign in again: Saved sign-in");
+const deleteSignIn = pressRecovery("Delete it: Saved sign-in");
+function pressRecovery(label) { return page => page.getByRole("button", { name: label, exact: true }).click(); }
 const silent = (code, detail) => ({ ...working, status: undefined, refusals: { status: { code, message: "The background service did not answer.", detail } } });
 const takeover = { space: "acme", desired: true, observed: "not-requested", provider: SELF, custodyRecovery: { holder: SELF, candidate: "b".repeat(64) } };
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
@@ -287,6 +295,39 @@ export const scenes = [
   { name: "settings-add-server", native: working, act: steps(settings, press("button", "Add account")), expect: async page => page.getByLabel("Web address").waitFor() },
   { name: "settings-add-server-mistyped", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").fill("http://cotal.example.com"), page => page.locator("form").getByRole("button", { name: "Sign in" }).click()), expect: waitForText("Use an address that starts with https://") },
   { name: "settings-add-server-not-cotal", native: { ...working, replies: { login: { outcome: "failed", reason: "authorization-refused", notCotal: true, message: "No." } } }, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").fill("cotal.example.com"), page => page.locator("form").getByRole("button", { name: "Sign in" }).click()), expect: waitForText("This address didn't answer as Cotal") },
+  { name: "home-damaged-sign-in", native: damagedWindow, expect: waitForText("The file on this computer is damaged. Spaces that are connected keep working.") },
+  { name: "home-damaged-sign-in-asks", native: damagedWindow, act: signInAgain, expect: waitForText("Cotal could still read these accounts: Ada and Grace."), waits: true },
+  { name: "settings-damaged-sign-in", native: damagedWindow, act: settings, expect: waitForText("Cotal can't read your saved sign-in") },
+  { name: "settings-damaged-sign-out-asks", native: { ...damagedWindow, refusals: { "logout-review": damagedRefusal } }, act: steps(settings, press("button", "Sign out of Cotal Cloud"), deleteSignIn), expect: waitForText("Delete the saved sign-in?"), waits: true },
+  { name: "settings-truncated-sign-out", native: { ...damagedWindow, refusals: { "logout-review": { code: "SCHEMA_INVALID", outcome: "refused", message: "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account.", detail: { file: "session", fix: "damaged" } } } }, act: steps(settings, press("button", "Sign out of Cotal Cloud")), expect: async page => {
+    await page.getByRole("button", { name: "Sign out on this computer only", exact: true }).waitFor();
+    if (await page.getByRole("button", { name: "Delete it: Saved sign-in" }).count()) throw new Error("the whole file is offered for deletion");
+  } },
+  { name: "settings-incompatible-sign-in-file", native: { ...damagedWindow, status: { ...damagedWindow.status, signInFile: { kind: "incompatible" } } }, act: settings, expect: waitForText("Cotal kept the file. Update Cotal and try again.") },
+  { name: "home-damaged-sign-in-cancelled", native: damagedWindow, act: steps(signInAgain, press("button", "Cancel")), expect: waitForText("Spaces that are connected keep working."), waits: true },
+  { name: "home-damaged-sign-in-deleting", native: { ...damagedWindow, hold: ["logout"] }, act: steps(signInAgain, deleteAndSignIn), expect: waitForText("Checking the saved sign-in file…") },
+  { name: "home-damaged-sign-in-kept", native: { ...damagedWindow, refusals: { logout: { code: "DEPENDENCY_UNAVAILABLE", detail: { damagedSessionKept: true } } } }, act: steps(signInAgain, deleteAndSignIn), expect: waitForText("Cotal couldn't delete the file. Nothing was changed.") },
+  { name: "home-damaged-sign-in-returned", native: { ...working, status: { ...working.status, account: lapsed }, refusals: { login: damagedRefusal } }, act: pressRecovery("Sign in"), expect: async page => {
+    await page.locator('li[data-row="Saved sign-in"]').getByText("The file on this computer is damaged.").waitFor();
+    if (await page.getByRole("button", { name: /^(Sign in|Use another server)$/ }).count()) throw new Error("Home still offers ordinary sign-in while the file is damaged");
+  } },
+  {
+    name: "home-damaged-sign-in-reopens",
+    get native() {
+      const approval = { ...prompt, prompt: { ...prompt.prompt, expiresAt: later(580_000) } };
+      return { ...damagedWindow, replies: { logout: { damagedSession: "deleted" } }, hold: ["login"], events: { login: [approval] } };
+    },
+    act: steps(signInAgain, deleteAndSignIn, waitForText("WDJB-MJHT"), repairedStatus),
+    expect: waitForText("WDJB-MJHT"),
+  },
+  { name: "home-damaged-sign-in-readable", native: { ...damagedWindow, replies: { logout: { damagedSession: "readable" } } }, act: steps(signInAgain, deleteAndSignIn, page => page.evaluate(account => window.__status({ signInFile: undefined, account }), working.status.account)), expect: waitForText("Spaces") },
+  { name: "settings-damaged-sign-out-done", native: { ...damagedWindow, refusals: { "logout-review": damagedRefusal }, replies: { logout: { damagedSession: "deleted" } } }, act: steps(settings, press("button", "Sign out of Cotal Cloud"), deleteSignIn, pressRecovery("Delete and sign out"), repairedStatus), expect: waitForText("No account") },
+  { name: "home-damaged-sign-in-unseen", native: { ...damagedWindow, refusals: { logout: { code: "OPERATION_UNKNOWN" } } }, act: steps(signInAgain, deleteAndSignIn), expect: waitForText("The file on this computer is damaged.") },
+  { name: "settings-damaged-sign-in-old-service", native: { ...damagedWindow, refusals: { logout: { code: "UNKNOWN_FIELD" } } }, act: steps(settings, signInAgain, deleteAndSignIn), expect: waitForText("Restart the background service so Cotal can delete the damaged sign-in file. Nothing was changed.") },
+  { name: "home-damaged-sign-in-old-service", native: { ...damagedWindow, refusals: { logout: { code: "UNKNOWN_FIELD" } } }, act: steps(signInAgain, deleteAndSignIn), expect: async page => {
+    await waitForText("Restart the background service so Cotal can delete the damaged sign-in file. Nothing was changed.")(page);
+    await page.locator('li[data-row="Saved sign-in"]').getByRole("button", { name: "Restart background service" }).waitFor();
+  } },
   { name: "settings-accounts-unread", native: accountsUnread, act: settings, expect: async page => {
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
