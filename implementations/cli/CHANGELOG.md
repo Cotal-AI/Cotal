@@ -1,5 +1,19 @@
 # @cotal-ai/cli
 
+## 0.243.0
+
+### Patch Changes
+
+- ae2d25c: Cotal still refreshes your other accounts’ space lists when it can’t verify an older saved sign-in. It reports the failure for that account and keeps the saved sign-in unchanged.
+- 19a1a48: The host prepares a remote Manager's transfer store before issuing its transfer login.
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+- Updated dependencies [e255f4c]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/workspace@0.243.0
+  - @cotal-ai/owner-session@0.243.0
+  - @cotal-ai/seat@0.243.0
+
 ## 0.242.0
 
 ### Patch Changes
