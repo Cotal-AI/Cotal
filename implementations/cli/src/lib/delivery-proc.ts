@@ -61,15 +61,17 @@ type Opts = { space?: string; server?: string; tls?: boolean; open?: boolean; sp
 /** Said when nobody chose to serve files and this start does not. */
 export const filesOff = (space: string, why: string): string => `! space "${space}" runs without files: ${why}. Messages and agents work as before.`;
 
-/** Run `bind`, which registers what this start serves. When nobody chose that and it fails, say so and go on without. */
-export async function servedOrWithout(space: string, byDefault: boolean, bind: () => Promise<void>): Promise<void> {
-  try { await bind(); }
+/** Run `bind`, which registers what this start serves. When nobody chose that and it fails, say so, go on without, and
+ *  answer false. */
+export async function servedOrWithout(space: string, byDefault: boolean, bind: () => Promise<void>): Promise<boolean> {
+  try { await bind(); return true; }
   catch (e) {
     if (!byDefault) throw e;
     // Not a choice that a later start has to keep: the next one tries again.
     const mesh = findMesh(space);
     if (mesh) recordMesh({ ...mesh, serve: undefined });
     console.error(filesOff(space, (e as Error).message));
+    return false;
   }
 }
 

@@ -28,7 +28,7 @@ with, so run `cotal down` first. An open mesh has no delivery daemon and serves 
 
 `up` registers the endpoint once the daemon answers and reports success only after the daemon proves
 it bound. If you did not choose and the space cannot serve files, `up` starts it without them and says why:
-`space "<name>" runs without files: <reason>`. The next start tries again. If you chose `--serve artifacts`,
+`space "<name>" runs without files: <reason>`. The next start tries again, except a resume, which keeps what the space had. If you chose `--serve artifacts`,
 the same case is an error. See [`--serve`](cli-startup-reference.mdx) for every case.
 
 A repeated `up` does not end uploads or downloads while the running daemon serves files and answers. It leaves

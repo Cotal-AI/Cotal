@@ -6,6 +6,7 @@ A new start of an authenticated space now also serves files, without `--serve ar
 No agent gets a new permission from this: only an agent that holds `artifacts` or `artifacts-read` can use files.
 To keep a space without files, start it with `cotal up --serve none`. That choice also holds for later starts.
 A space that cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, starts as before. `cotal up` says why files are off.
+If you started a space with `--serve artifacts` in an earlier release and want such a start to fail instead, run `cotal down` and then `cotal up --serve artifacts` once.
 
 ## Write access to the Cotal folder on Windows
 

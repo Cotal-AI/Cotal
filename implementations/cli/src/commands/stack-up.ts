@@ -382,9 +382,9 @@ export function controllerStackApplies(root: string, space: string, values: Pars
 }
 
 /** The endpoints the delivery member serves. Its saved definition keeps them, as the manager's keeps
- *  its session ceiling: a bare up, and every controller restart of the member, starts it with the set
- *  of an earlier start. A record beside it also keeps a choice of none. `undefined` when nobody chose. A running daemon cannot add or drop one, so a different explicit set
- *  refuses while it runs. */
+ *  its session ceiling: every controller restart of the member starts it with the set of an earlier start,
+ *  which nobody may have chosen. A start of the broker reads the choice instead. A running daemon cannot add or drop one,
+ *  so a different explicit set refuses while it runs. */
 function controllerServe(root: string, space: string, requested: string[] | undefined): string[] | undefined {
   const saved = serviceDefinitionStore(space).read(STACK_DEFINITION.delivery)?.record.value.launch;
   const savedServe = saved?.type === "adapter" && saved.options.root === root && Array.isArray(saved.options.serve) ? saved.options.serve as string[] : undefined;
@@ -970,7 +970,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         });
     }
   }
-  let serve = controllerServe(root, space, request.serve), servesByDefault = false;
+  let serve = controllerServe(root, space, request.serve), servesByDefault = (request.serve ?? findMesh(space)?.serve ?? readServeChoice({ root, space })) === undefined;
   // The mode is pinned by the first whole-stack up. A conflicting explicit request refuses here,
   // before any preflight write, preparation or launch.
   if (previous && request.mode !== undefined && request.mode !== previous.journal.mode)
@@ -1214,7 +1214,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         failedRole = undefined;
       }
       const requestedWsPort = pinnedWsPort ?? recordedWsPort;
-      prepared = await native.prepareBroker({ transport: request.transport, server, space, open: mode === "open", ...(mode === "user" ? { userAuth: request.idp !== undefined ? { idpUrl: request.idp } : {} } : {}), ...(brokerHost ? { host: brokerHost } : {}), ...(requestedWsPort !== undefined ? { wsPort: requestedWsPort } : {}), ...(brokerStore ? { storeDir: brokerStore } : {}), ...(storePin ? { existingStore: storePin } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}), ...(brokerLogFile !== undefined ? { logFile: brokerLogFile } : {}), ...(brokerLogfileSizeLimit !== undefined ? { logfileSizeLimit: brokerLogfileSizeLimit } : {}), ...(brokerLogfileMaxNum !== undefined ? { logfileMaxNum: brokerLogfileMaxNum } : {}), ...(request.authTimeout !== undefined ? { authTimeout: request.authTimeout } : {}), ...(request.maxPayload !== undefined ? { maxPayload: request.maxPayload } : {}), ...(request.accountResolver !== undefined ? { accountResolver: request.accountResolver } : {}), ...(request.noManager ? { noManager: true } : {}), ...(serve ? { serve } : {}) });
+      prepared = await native.prepareBroker({ transport: request.transport, server, space, open: mode === "open", ...(mode === "user" ? { userAuth: request.idp !== undefined ? { idpUrl: request.idp } : {} } : {}), ...(brokerHost ? { host: brokerHost } : {}), ...(requestedWsPort !== undefined ? { wsPort: requestedWsPort } : {}), ...(brokerStore ? { storeDir: brokerStore } : {}), ...(storePin ? { existingStore: storePin } : {}), ...(brokerCap !== undefined ? { maxFileStore: brokerCap } : {}), ...(brokerLogFile !== undefined ? { logFile: brokerLogFile } : {}), ...(brokerLogfileSizeLimit !== undefined ? { logfileSizeLimit: brokerLogfileSizeLimit } : {}), ...(brokerLogfileMaxNum !== undefined ? { logfileMaxNum: brokerLogfileMaxNum } : {}), ...(request.authTimeout !== undefined ? { authTimeout: request.authTimeout } : {}), ...(request.maxPayload !== undefined ? { maxPayload: request.maxPayload } : {}), ...(request.accountResolver !== undefined ? { accountResolver: request.accountResolver } : {}), ...(request.noManager ? { noManager: true } : {}), ...(request.serve ? { serve: request.serve } : {}) });
       if (prepared.setup) { serve = prepared.setup.serve; servesByDefault = prepared.setup.servesByDefault === true; }
       if (canonicalRoot(prepared.root) !== root || prepared.space !== space || prepared.server !== server || (prepared.setup === undefined) !== (mode === "open") || (prepared.user === undefined) !== (mode !== "user")) throw new CommandFailure("refused", "CONFLICT", "the prepared broker configuration names another root, space, address or auth mode; the stack did not continue");
       if (mode === "user") assertUserStackTransport(server, prepared.transport.kind === "tls-required");
@@ -1311,7 +1311,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       // The asked-for endpoints, registered from this root's signer and bound before up goes on; a
       // failure fails the delivery member, never a served-looking stack.
       const served = serve?.length ? { root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired, ran: !prepared && runningDelivery !== undefined } : undefined;
-      if (served) { failedRole = "delivery"; await servedOrWithout(space, servesByDefault, () => native.bootstrapServedEndpoints(served)); failedRole = undefined; }
+      if (served) { failedRole = "delivery"; if (!await servedOrWithout(space, servesByDefault, () => native.bootstrapServedEndpoints(served))) serve = undefined; failedRole = undefined; }
     }
     if (mode === "user") {
       // The callout's deadline is the timeout this broker configuration rendered, never a second setting.
