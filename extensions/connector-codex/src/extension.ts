@@ -203,6 +203,11 @@ export const codexConnector: Connector = {
     update: {
       darwin: { kind: "installer" }, linux: { kind: "installer" }, win32: { kind: "installer" },
     },
+    remove: {
+      darwin: { kind: "paths", paths: ["~/.local/bin/codex", "~/.local/bin/codex-code-mode-host", "~/.codex/packages/standalone"] },
+      linux: { kind: "paths", paths: ["~/.local/bin/codex", "~/.codex/packages/standalone"] },
+      win32: { kind: "paths", paths: ["%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin", "%USERPROFILE%\\.codex\\packages\\standalone"] },
+    },
   },
   readinessTimeoutMs: 35_000, // leave room for the app-server's 30s listen timeout and teardown
   supportsModelVariant: true, // variant = Codex reasoning effort, as model/list names it for each model

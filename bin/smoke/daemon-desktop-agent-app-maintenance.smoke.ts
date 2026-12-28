@@ -11,7 +11,7 @@ import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
-import { agentAppReceiptFile, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
+import { agentAppReceiptFile, maintainAgentApp, maintenanceOffers, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -25,7 +25,7 @@ const root = mkdtempSync(join(realpathSync(tmpdir()), "agent-app-maintenance-"))
 const nodeDir = join(root, "node"), sys = join(root, "sys");
 mkdirSync(nodeDir, { mode: 0o700 }); mkdirSync(sys, { mode: 0o700 });
 const node = join(nodeDir, "node"); copyFileSync(process.execPath, node); chmodSync(node, 0o700);
-for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "sleep", "touch"]) {
+for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "sleep", "touch", "ln"]) {
   const found = ["/bin", "/usr/bin"].map(dir => join(dir, tool)).find(existsSync);
   if (found) symlinkSync(found, join(sys, tool));
 }
@@ -46,7 +46,7 @@ function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
   for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(dir, "home", profile), `export PATH="${env.PATH}"\n`, { mode: 0o600 });
   writeFileSync(env.CURL_CALLS!, "");
   writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
-  writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude"\ncat > "$HOME/.local/bin/claude" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude/versions"\ncat > "$HOME/.local/share/claude/versions/1.0.0" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/share/claude/versions/1.0.0"\nln -sf "$HOME/.local/share/claude/versions/1.0.0" "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
   const paths = daemonPaths(env, env.COTAL_HOME);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   const unitPath = join(env.XDG_CONFIG_HOME!, "systemd", "user", "cotal-daemon.service");
@@ -60,9 +60,9 @@ function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
 [ ! -e "$HOME/.slow-service-manager" ] || sleep 12
 case "$*" in
  "--user show-environment") printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME";;
- "--user show --no-pager --property=ActiveState --value cotal-daemon.service") printf 'active\\n';;
+ "--user show --no-pager --property=ActiveState --value cotal-daemon.service") [ -e "$HOME/.service-stopped" ] && echo inactive || echo active;;
  "--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value") printf 'enabled\\n';;
- "--user --no-ask-password --no-pager show cotal-daemon.service --property=ActiveState --value") printf 'active\\n';;
+ "--user --no-ask-password --no-pager show cotal-daemon.service --property=ActiveState --value") [ -e "$HOME/.service-stopped" ] && echo inactive || echo active;;
  *) exit 99;;
 esac
 `, { mode: 0o700 });
@@ -90,6 +90,69 @@ function request(target: ReturnType<typeof fixture>, op: string, name = "claude"
 
 const last = (frames: Frame[]) => frames.at(-1)!;
 let checks = 0;
+async function codexStandaloneRemoval(): Promise<void> {
+  const home = join(root, "codex-removal");
+  const previous = { HOME: process.env.HOME, CODEX_HOME: process.env.CODEX_HOME, CODEX_INSTALL_DIR: process.env.CODEX_INSTALL_DIR };
+  const paths = daemonPaths(process.env, join(home, "cotal"));
+  const store = join(home, ".codex"), standalone = join(store, "packages", "standalone");
+  const bin = join(home, ".local", "bin"), program = join(bin, "codex");
+  const release = join(standalone, "releases", "fixture"), external = join(home, "external");
+  for (const dir of [paths.state, release, bin, external]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(release, "codex"), "fixture");
+  for (const name of ["auth.json", "config.toml"]) writeFileSync(join(store, name), "keep");
+  writeFileSync(join(external, "keep"), "keep");
+  symlinkSync(join(release, "codex"), program);
+  symlinkSync(external, join(release, "external"));
+  writeFileSync(join(external, "codex"), "same version, different install");
+  const removal = { kind: "paths", paths: ["~/.local/bin/codex", "~/.codex/packages/standalone"] } as const;
+  const app = { name: "codex", requires: ["codex"], install: { title: "Codex", maker: "OpenAI", installers: {}, remove: { linux: removal } } };
+  process.env.HOME = home;
+  delete process.env.CODEX_HOME;
+  delete process.env.CODEX_INSTALL_DIR;
+  try {
+    recordAgentAppInstall(paths, "codex", "1.0.0");
+    const host = { paths, path: bin, program, fresh: async () => existsSync(program) ? { state: "installed", version: "1.0.0" } : { state: "missing" },
+      runningAgents: async () => 0, run: async () => assert.fail("no maker command"), rerunInstaller: async () => assert.fail("no installer") };
+    assert.equal(maintenanceOffers(app, paths, "1.0.0", program).remove, true); checks++;
+    // The app updated itself: Remove waits for an update through Cotal, and only where that is offered.
+    const updating = { ...app, install: { ...app.install, update: { linux: { kind: "installer" } } } } as const;
+    assert.deepEqual(maintenanceOffers(updating, paths, "2.0.0", program), { update: true, removeAfterUpdate: true }); checks++;
+    assert.deepEqual(maintenanceOffers(updating, paths, "1.0.0", program), { update: true, remove: true }); checks++;
+    assert.deepEqual(maintenanceOffers(app, paths, "2.0.0", program), {}); checks++;
+    assert.deepEqual(maintenanceOffers(updating, paths, "2.0.0", join(external, "codex")), { update: true }); checks++;
+    for (const key of ["CODEX_HOME", "CODEX_INSTALL_DIR"]) {
+      process.env[key] = external;
+      assert.equal(maintenanceOffers(app, paths, "1.0.0", program).remove, undefined); checks++;
+      await assert.rejects(maintainAgentApp(app, "remove", host), /can't remove this copy of Codex/); checks++;
+      delete process.env[key];
+    }
+    rmSync(program); symlinkSync(join(external, "codex"), program);
+    assert.equal(maintenanceOffers(app, paths, "1.0.0", program).remove, undefined); checks++;
+    await assert.rejects(maintainAgentApp(app, "remove", host), /can't remove this copy of Codex/); checks++;
+    assert.ok([program, standalone, join(external, "codex")].every(existsSync)); checks++;
+    rmSync(program); symlinkSync(join(release, "codex"), program);
+    await assert.rejects(maintainAgentApp(app, "remove", { ...host, program: join(external, "codex") }), /can't remove this copy of Codex/); checks++;
+    await assert.rejects(maintainAgentApp(app, "remove", { ...host, runningAgents: async () => 1 }), /Running agents must stop/); checks++;
+    await assert.rejects(maintainAgentApp(app, "remove", { ...host, runningAgents: async () => undefined }), /can't confirm which agents/); checks++;
+    assert.ok(existsSync(program) && existsSync(standalone)); checks++;
+    assert.equal((await maintainAgentApp(app, "remove", host)).state, "missing"); checks++;
+    assert.ok(!existsSync(standalone) && !existsSync(program)); checks++;
+    for (const file of [join(store, "auth.json"), join(store, "config.toml"), join(external, "keep")]) assert.equal(readFileSync(file, "utf8"), "keep");
+    checks++;
+    // A redirected parent is never treated as another place to remove an installation.
+    mkdirSync(join(external, "standalone"));
+    const partial = { ...app, name: "fixture", install: { ...app.install, remove: { linux: { kind: "paths", paths: ["~/.local/bin/first", "~/redirected/standalone"] } as const } } };
+    const first = join(bin, "first");
+    writeFileSync(first, "first");
+    symlinkSync(external, join(home, "redirected"));
+    recordAgentAppInstall(paths, "fixture", "1.0.0");
+    await assert.rejects(maintainAgentApp(partial, "remove", { ...host, fresh: async () => ({ state: "installed", version: "1.0.0" }) }), /could not confirm its current state/); checks++;
+    assert.ok(!existsSync(first) && existsSync(join(external, "standalone")) && existsSync(agentAppReceiptFile(paths, "fixture"))); checks++;
+  } finally {
+    for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+}
+
 async function signOutThroughBridge(): Promise<void> {
   const target = fixture("sign-out");
   await ready(target);
@@ -195,13 +258,49 @@ async function installedLifecycle(): Promise<void> {
     const receipt = JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8"));
     assert.deepEqual(Object.keys(receipt).sort(), ["app", "installedAt", "method", "v", "version"], "install receipt contains no command, URL, output or credential"); checks++;
     assert.equal(receipt.version, "1.0.0", "install receipt records the freshly verified version"); checks++;
+  const listed = last(await request(target, "agent-apps", "claude", { name: undefined }));
+    const rows = (listed.result as { apps?: { name: string; update?: boolean; remove?: boolean }[] } | undefined)?.apps;
+    const claude = rows?.find(row => row.name === "claude");
+    assert.ok(claude?.update && claude.remove, "the installed copy with a matching receipt offers both actions"); checks++;
     const update = await request(target, "agent-app-update");
     assert.equal(last(update).result?.app?.version, "2.0.0", "declared update returns the fresh changed version"); checks++;
     assert.equal(JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8")).version, "2.0.0", "verified update advances Cotal's removal receipt"); checks++;
+    // Somebody keeps Claude Code's own settings in the folder around its versions.
+    const around = join(target.env.HOME!, ".local", "share", "claude"), kept = [".credentials.json", "settings.json"].map(name => join(around, name));
+    for (const file of kept) writeFileSync(file, "keep");
     const remove = await request(target, "agent-app-remove");
     assert.equal(last(remove).result?.app?.state, "missing", "receipt-backed removal returns a fresh missing state"); checks++;
-    assert.equal(existsSync(join(target.env.HOME!, ".local", "share", "claude")), false, "receipt-backed removal deletes the second declared path"); checks++;
+    assert.equal(existsSync(join(around, "versions")), false, "receipt-backed removal deletes the second declared path"); checks++;
+    assert.deepEqual(kept.map(file => readFileSync(file, "utf8")), ["keep", "keep"], "what lies beside the versions stays"); checks++;
     assert.equal(existsSync(agentAppReceiptFile(target.paths, "claude")), false, "verified removal deletes its install receipt"); checks++;
+  } finally { await target.stop(); }
+}
+
+/** The list on disk is still the one 0.244.0 wrote: it names the whole folder around the versions. */
+async function olderListOnDisk(): Promise<void> {
+  const target = fixture("older-list"); await ready(target);
+  try {
+    const folder = join(target.env.XDG_CONFIG_HOME!, "cotal", "extensions"), wide = { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] };
+    const installer = { script: "https://claude.ai/install.sh", shell: "bash", binDir: "~/.local/bin" }, update = { kind: "command", argv: ["claude", "update"] };
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "@cotal-ai/connector-claude-code", version: "0.244.0", source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }],
+      connectors: [{ name: "claude", requires: ["claude"], eventPlane: true, install: { title: "Claude Code", maker: "Anthropic", installers: { linux: installer, darwin: installer },
+        signIn: { status: ["claude", "auth", "status"], login: ["claude", "auth", "login"] }, update: { linux: update, darwin: update }, remove: { linux: wide, darwin: wide } } }] }] }), { mode: 0o600 });
+    const row = async () => (last(await request(target, "agent-apps", "claude", { name: undefined })).result as { apps?: { name: string; version?: string; remove?: boolean }[] } | undefined)?.apps?.find(({ name }) => name === "claude");
+    assert.equal(last(await request(target, "agent-app-install")).ok, true);
+    assert.deepEqual([(await row())?.version, (await row())?.remove], ["1.0.0", true], "Remove is offered while the older list is on disk"); checks++;
+    const around = join(target.env.HOME!, ".local", "share", "claude"), launcher = join(target.env.HOME!, ".local", "bin", "claude"), installedTarget = readlinkSync(launcher);
+    const kept = [".credentials.json", "settings.json"].map(name => join(around, name)), direct = join(around, "claude");
+    for (const file of kept) writeFileSync(file, "keep");
+    // A command straight in the folder around the versions belongs to somebody's own setup.
+    copyFileSync(installedTarget, direct); rmSync(launcher); symlinkSync(direct, launcher);
+    assert.deepEqual([(await row())?.version, (await row())?.remove], ["1.0.0", undefined], "a link beside the versions offers no Remove"); checks++;
+    assert.equal(last(await request(target, "agent-app-remove")).error?.code, "UNSUPPORTED"); checks++;
+    assert.ok([launcher, direct, installedTarget, ...kept].every(existsSync), "and nothing is deleted"); checks++;
+    rmSync(launcher); rmSync(direct); symlinkSync(installedTarget, launcher);
+    const removed = last(await request(target, "agent-app-remove"));
+    assert.equal(removed.result?.app?.state, "missing", JSON.stringify(removed)); checks++;
+    assert.deepEqual([existsSync(join(around, "versions")), existsSync(launcher), ...kept.map(file => readFileSync(file, "utf8"))], [false, false, "keep", "keep"], "only the versions and the command go"); checks++;
   } finally { await target.stop(); }
 }
 
@@ -216,6 +315,23 @@ async function removalRefusals(): Promise<void> {
     assert.equal(last(unsupported).error?.code, "UNSUPPORTED", "an app with no remove declaration is refused as unsupported"); checks++;
     assert.match(last(unsupported).error?.message ?? "", /no declared remove/, "an app with no remove declaration answers unsupported for that reason"); checks++;
     await request(target, "agent-app-install");
+    const version = join(target.env.HOME!, ".claude-version");
+    writeFileSync(version, "9.0.0 (Claude Code)\n");
+    const replaced = last(await request(target, "agent-app-remove"));
+    assert.equal(replaced.error?.code, "CONFLICT", "a different installed version is not removed with an older receipt"); checks++;
+    assert.ok(existsSync(join(target.env.HOME!, ".local", "bin", "claude")) && existsSync(agentAppReceiptFile(target.paths, "claude"))); checks++;
+    writeFileSync(version, "1.0.0 (Claude Code)\n");
+    const launcher = join(target.env.HOME!, ".local", "bin", "claude"), unrelated = join(target.dir, "unrelated-claude");
+    copyFileSync(launcher, unrelated);
+    const installedTarget = readlinkSync(launcher);
+    rmSync(launcher); symlinkSync(unrelated, launcher);
+    const list = last(await request(target, "agent-apps", "claude", { name: undefined }));
+    const rows = (list.result as { apps?: { name: string; version?: string; remove?: boolean }[] } | undefined)?.apps;
+    const claude = rows?.find(row => row.name === "claude");
+    assert.deepEqual([claude?.version, claude?.remove], ["1.0.0", undefined], "the same version reached through a redirected launcher offers no Remove"); checks++;
+    assert.equal(last(await request(target, "agent-app-remove")).error?.code, "UNSUPPORTED"); checks++;
+    assert.ok([launcher, unrelated, installedTarget].every(existsSync)); checks++;
+    rmSync(launcher); symlinkSync(installedTarget, launcher);
     const callsBefore = readFileSync(target.env.CURL_CALLS!, "utf8");
     const marker = join(target.dir, "caller-command-ran");
     const injected = await request(target, "agent-app-update", "claude", { argv: ["sh", "-c", `touch ${marker}`] });
@@ -242,12 +358,14 @@ async function claudeDesktopApp(): Promise<void> {
     const installed = last(await request(target, "agent-app-install"));
     assert.deepEqual([installed.result?.app?.version, recorded()], ["1.0.0", "1.0.0"], "an installed copy comes first"); checks++;
     // An update that ends well and leaves no command behind. The version of the desktop app's copy must not pass for the result.
-    const kept = readFileSync(command, "utf8"), leavesNone = kept.replace(/^(\s*)update\) .*$/m, '$1update) rm "$0";;');
+    const kept = readFileSync(command, "utf8"), leavesNone = kept.replace(/^(\s*)update\) .*$/m, '$1update) rm "$HOME/.local/bin/claude";;');
+    const installedTarget = readlinkSync(command);
     assert.notEqual(leavesNone, kept);
     writeFileSync(command, leavesNone, { mode: 0o700 });
     const lost = last(await request(target, "agent-app-update"));
     assert.deepEqual([lost.error?.code, existsSync(command), recorded()], ["OPERATION_UNKNOWN", false, "1.0.0"], `an update that left no command is not confirmed by the copy, and the receipt stays: ${JSON.stringify(lost)}`); checks++;
-    writeFileSync(command, kept, { mode: 0o700 });
+    writeFileSync(installedTarget, kept, { mode: 0o700 });
+    symlinkSync(installedTarget, command);
     const removed = last(await request(target, "agent-app-remove"));
     assert.deepEqual([removed.ok, removed.result?.app?.state, recorded(), existsSync(join(folder, "claude")), existsSync(touched)], [true, "missing", undefined, true, false],
       `removing the installed copy says so and leaves the desktop app's alone: ${JSON.stringify(removed)}`); checks++;
@@ -427,9 +545,18 @@ esac
       assert.deepEqual([answer.error?.code, answer.error?.native?.code], ["USAGE_INVALID", "CANCELLED"], `${op} that was stopped before it began says so`); checks++;
       assert.ok(answered, `${op} is stopped without waiting for the app to say its version`); checks++;
     }
+    // Agents can go on without the service, so nothing is removed while it can't say which ones do.
+    const recorded = readFileSync(receipt, "utf8");
+    await target.stop();
+    const silent = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([silent.error?.code, silent.error?.message], ["LIFECYCLE_BLOCKED", "This copy of Cotal can't verify the background service."], `nobody is told to start a service that runs and doesn't answer: ${JSON.stringify(silent)}`); checks++;
+    writeFileSync(file(".service-stopped"), "");
+    const alone = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([alone.error?.code, alone.error?.message], ["LIFECYCLE_BLOCKED", "Start the background service so Cotal can check the affected agents."], JSON.stringify(alone)); checks++;
+    assert.deepEqual([existsSync(program), existsSync(data), readFileSync(receipt, "utf8")], [true, true, recorded], "a removal without the service changes nothing"); checks++;
   } finally {
     writeFileSync(file(".release-version"), "");
-    await target.stop();
+    if (target.service.exitCode === null && target.service.signalCode === null) await target.stop();
   }
 }
 
@@ -438,6 +565,8 @@ try {
   await signOutThroughBridge();
   await signOutWithAnotherFolder();
   await lookEndsWithItsRequest();
+  await codexStandaloneRemoval();
+  await olderListOnDisk();
   await removalRefusals();
   await claudeDesktopApp();
   runningAgentGuard();

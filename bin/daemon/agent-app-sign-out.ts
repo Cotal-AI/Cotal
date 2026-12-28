@@ -64,7 +64,7 @@ function unconfirmedSupervisor(root: string, space: string): boolean {
 
 const spacesOf = (home: string) => withScopedCotalHome(home, () => readMeshRegistry());
 
-export async function readSignOutInventory(agents: AppSignOutAgents): Promise<SignOutInventory> {
+export async function readSignOutInventory(agents: Pick<AppSignOutAgents, "home" | "inventory">): Promise<SignOutInventory> {
   try {
     const { entries, unusable } = spacesOf(agents.home);
     const terminal = entries.find(({ space, root }) => unconfirmedSupervisor(root, space));

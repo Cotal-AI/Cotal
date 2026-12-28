@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import type { AgentApp } from "../src/agent-apps-model.ts";
 import { failureOf } from "../src/failures.ts";
 import type { Request } from "../src/model.ts";
 import { account, agent, CLOUD, connected, host, listed, nothingSetUp, refused, seats, settle, started, stoppedByYou, TAKEN, working, type Stage } from "./stage.ts";
@@ -16,6 +17,8 @@ const changes = (it: Stage): Request[] => it.asked.map(item => item.body).filter
 const UNSEEN = refused("OPERATION_UNKNOWN", { message: "No answer." });
 const app = (state: string) => ({ name: "claude", title: "Claude Code", state, install: { source: "claude.ai" } });
 const CHATS = { ...app("signed-in"), chats: { title: "Your own chats", setup: true, rows: [{ action: "connector", label: "x", state: "off", text: "" }] } };
+const CODEX: AgentApp = { name: "codex", title: "Codex", state: "signed-in", update: true, remove: true, version: "1.0.0" };
+const maintenance = (it: Stage) => { it.replies["agent-apps"] = { management: "service", apps: [CODEX] }; };
 const one = (row: Record<string, unknown>, more: Record<string, unknown> = {}) => working({ account: account([connected("acme", row)]), managers: [host("acme", more)] });
 const row = (it: Stage, space: string) => it.app.home.get().rows.find(item => item.space === space)!;
 const running = working({ agents: [seats("acme", agent("writer"))] });
@@ -40,6 +43,8 @@ const CASES: Readonly<Record<string, Case>> = {
   "stop an agent": { status: running, op: "agent-stop", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.stop(it.app.agents.inventory()!.agents[0]!) },
   "open an agent's terminal": { status: running, op: "agent-terminal", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.terminal(it.app.agents.inventory()!.agents[0]!) },
   "install an app": { op: "agent-app-install", key: "app:claude", looks: "agent-apps", press: it => it.app.apps.install(app("missing") as never) },
+  "update an app": { op: "agent-app-update", key: "app:codex", looks: "agent-apps", given: maintenance, press: it => it.app.apps.maintain(CODEX, "update") },
+  "remove an app": { op: "agent-app-remove", key: "app:codex", looks: "agent-apps", given: maintenance, press: it => it.app.apps.maintain(CODEX, "remove") },
   "sign in to an app": { op: "agent-app-sign-in", key: "app:claude", looks: "agent-apps", press: it => it.app.apps.signIn(app("signed-out") as never) },
   "sign out of an app": { op: "agent-app-sign-out", key: "app:claude", looks: "agent-app-sign-out", press: it => it.app.apps.signOut(app("signed-in") as never, []), sends: { op: "agent-app-sign-out", name: "claude", stop: [] } },
   "set up an app's chats": { op: "agent-app-setup", key: "app:claude", looks: "agent-apps", given: it => { it.replies["agent-apps"] = { management: "service", apps: [CHATS] }; }, press: it => it.app.apps.setUpChats(CHATS as never) },
@@ -113,5 +118,5 @@ test("every change the window can send is one of these, but for letting the serv
   covered.add("logout-repair");
   // No row's button sends the one that is left: the window does it by itself, or after a plain look.
   assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), [{ op: "agent-apps", refresh: true }]);
-  assert.equal(Object.keys(CASES).length, 23);
+  assert.equal(Object.keys(CASES).length, 25);
 });
