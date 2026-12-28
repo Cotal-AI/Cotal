@@ -71,7 +71,8 @@ Leading a lane gives no access. If a step needs a right that nobody has, ask the
   recommend. The orchestrator goes to the person only for a real decision.
 - **One request, not several.** Send it again when something has changed, or once more when the time to
   look again has come and there is still no answer. Until then the question stays open in the record, and
-  a report only says that it waits.
+  a report only says that it waits. If the second request brings no answer either, do not send a third.
+  Keep looking at set times.
 - **Everything else continues.** One blocked lane does not stop the others.
 - **No answer:** silence does not prove that nothing happened. Find out what was done before you give
   the work to someone else.
