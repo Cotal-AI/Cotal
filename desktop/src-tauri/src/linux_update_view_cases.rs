@@ -147,7 +147,15 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
                 else { (true, &b"clear\n"[..], "clear") };
             view.install_pause = Some(crate::linux_update_decide::pause_word(success, output));
             cases.push((format!("worker pause answer: {name}, control={control}"),
-                json!({ "phase": "unconfirmed", "reason": null, "installPause": answer }), answer == "paused", view));
+                json!({ "phase": "unconfirmed", "reason": null, "installPause": answer }), matches!(answer, "paused" | "unknown"), view));
+        }
+    }
+    for (answer, recovery) in [("clear", false), ("running", false), ("paused", true), ("unknown", true)] {
+        for (mut view, action) in [(paused(false), recovery), (read(&[("receipt.json".into(), "{".into())]), true)] {
+            view.install_pause = Some(answer);
+            assert_eq!(crate::linux_update_decide::resolve_starts(&view), action, "{} / {answer}", view.phase);
+            let expected = json!({ "phase": view.phase, "reason": view.reason, "installPause": answer });
+            cases.push((format!("administrator action: {} / {answer}", view.phase), expected, action, view));
         }
     }
     for answer in ["running", "clear"] {
@@ -155,7 +163,7 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
         view.phase = "installing";
         view.install_pause = Some(answer);
         cases.push((format!("installing with worker answer {answer}"),
-            json!({ "phase": "installing", "reason": null, "installPause": answer }), false, view));
+            json!({ "phase": "installing", "reason": null, "installPause": answer, "text": "Checking for updates…" }), false, view));
     }
     let unknown = crate::linux_update_decide::pause_word(false, b"");
     let mut available = read(&[ended("newer-available", None, "check", None)]);
@@ -238,7 +246,7 @@ fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)>
         let pause = if name == "probe 4 (rpm): lock waiter killed with an active installer" { "running" }
             else if expected["unresolved"] == true { "paused" } else { "clear" };
         view.install_pause = Some(pause);
-        let action = pause == "paused" || pause == "unknown" && expected["reason"] == "unreadable-result";
+        let action = pause == "paused" || expected["reason"] == "unreadable-result";
         let expected = json!({ "phase": view.phase, "reason": view.reason, "installPause": pause });
         cases.push((name.into(), expected, action, view));
     }

@@ -52,6 +52,7 @@ test("the views file holds every case the Rust side made", () => {
   assert.equal(doc.kind, "cotal-linux-update-views");
   assert.ok(doc.count > 0);
   assert.equal(doc.cases.length, doc.count);
+  assert.equal(doc.cases.filter(entry => entry.case.startsWith("administrator action:")).length, 8);
 });
 
 for (const { case: name, expect, action, view } of doc.cases) {
@@ -68,7 +69,8 @@ for (const { case: name, expect, action, view } of doc.cases) {
     assert.equal(shown.state, expect.phase, "the row shows the phase it was given");
     assert.equal(parsed.installPause, expect.installPause);
     const paused = expect.installPause === "paused";
-    const expectedText = expect.text ?? expectedSentence(expect.phase, expect.reason, paused ? parsed.policy ?? "unknown" : undefined);
+    const phase = expect.installPause === "running" && expect.phase !== "installing" ? "unconfirmed" : expect.phase;
+    const expectedText = expect.text ?? expectedSentence(phase, expect.reason, paused ? parsed.policy ?? "unknown" : undefined);
     compare(shown.summary, expect.installPause === "unknown" ? `${expectedText} Cotal couldn’t read whether installs are paused.` : expectedText);
     assert.equal(shown.action?.step === "resolve", action, action ? "the window offers the administrator install" : "the window offers no administrator install");
     if (expect.action) assert.equal(shown.action?.step, expect.action);

@@ -36,7 +36,9 @@ fn snapshot_view(current: &str) -> UpdateView {
 
 fn install_pause() -> &'static str {
     use std::io::Read;
+    // The worker sets PATH and locale itself; inherit no shell startup variables or exported functions.
     let child = Command::new("/usr/bin/timeout").args(["--signal=KILL", "20", "/bin/bash", WORKER, "paused"])
+        .env_clear()
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { return "unknown"; };
     let mut output = Vec::new();
