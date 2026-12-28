@@ -1013,8 +1013,9 @@ async function orphanRecordEdges(): Promise<void> {
   writeFileSync(preload, `
     const fs = require('node:fs');
     const stat = fs.lstatSync;
+    let removed = false;
     fs.lstatSync = (path, ...args) => {
-      if (path === ${JSON.stringify(vanished)}) fs.rmSync(path, { force: true });
+      if (!removed && path === ${JSON.stringify(vanished)}) { removed = true; fs.unlinkSync(path); }
       return stat(path, ...args);
     };
     require('node:module').syncBuiltinESMExports();
