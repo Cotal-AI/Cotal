@@ -1088,13 +1088,22 @@ try {
       ok("resume probe records its own offline broker", added.status === 0, added.out);
       const cleared = await childRun(["use", "--clear"]);
       ok("resume probe leaves the target to registry resolution", cleared.status === 0, cleared.out);
-      const on = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
+      const live = mgr as unknown as { managerInstanceId: string; managerStatusData(...args: unknown[]): object };
+      const on = live.managerInstanceId;
+      const here = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", heldId, "--json"]);
+      const sent = JSON.parse(here.stdout || "null");
+      ok("a resume without --on goes to the one Manager on this computer, which refuses a harness it does not have",
+        here.status === 2 && sent?.outcome === "refused" && sent.error?.code === "LIFECYCLE_BLOCKED" && sent.target?.managerInstanceId === on
+        && typeof sent.target?.requestId === "string" && !here.out.includes("carried session"), here);
+      // From here on the Manager says that it runs on another computer.
+      const answer = live.managerStatusData.bind(live);
+      live.managerStatusData = (...args) => ({ ...answer(...args), machine: "0".repeat(64) });
       for (const [harness, status, code] of [["claude", 1, "USAGE_INVALID"], ["no-such-connector", 2, "DEPENDENCY_UNAVAILABLE"]] as const) {
         const result = await childRun(["spawn", "--detach", "--harness", harness, "--space", SPACE, "--resume", heldId, "--json"]);
         const envelope = JSON.parse(result.stdout || "null");
         ok(`detached ${harness} resume writes a refusal envelope before sending a launch`,
           result.status === status && result.stderr === "" && envelope?.outcome === "refused" && envelope.error?.code === code
-          && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === "pass --on <instance>"), result);
+          && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === `pass --on ${on}`), result);
       }
       const shortId = "fixture-local-session", title = "fixture session title";
       writeFileSync(join(transcriptRoot, "projects", "synthetic", `${shortId}.jsonl`), JSON.stringify({ type: "custom-title", customTitle: title }) + "\n");

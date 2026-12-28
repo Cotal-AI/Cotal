@@ -46,7 +46,7 @@ import {
   type LaunchSpec,
 } from "@cotal-ai/core";
 import {
-  acquireMaintenanceLock, agentLifecycleSecretFilePaths, beginMaintenanceCut, DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, migrateDefaultPersonaFile,
+  acquireMaintenanceLock, agentLifecycleSecretFilePaths, beginMaintenanceCut, DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_STARTER_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, migrateDefaultPersonaFile,
   recordPreservationManagerCommit, releaseMaintenanceLock, seatCheckpointDir, userAuthStateDir, workspaceSecretStore, writeMaintenanceResumeDocument,
 } from "@cotal-ai/workspace";
 import { captureSeatCheckpoints } from "../../cli/src/commands/down-preserve.js";
@@ -881,6 +881,7 @@ try {
     for (const [what, started, now] of [
       ["the oldest shipped persona", LEGACY_DEFAULT_AGENT, undefined],
       ["the later shipped persona", LEGACY_WILDCARD_DEFAULT_AGENT, undefined],
+      ["the last shipped persona without `fileAccess`", LEGACY_STARTER_DEFAULT_AGENT, undefined],
       ["a shipped persona that a person then edited", LEGACY_DEFAULT_AGENT, edited],
       ["a copy with one more space", spaced, DEFAULT_AGENT],
     ] as const) for (const when of ["while it runs", "after the stop"] as const) {
@@ -1059,6 +1060,20 @@ try {
     const remote = { reported: await asks("files_unknown", report), silent: await asks("files_unknown", ["spawn"]) };
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
     check("under a hosted authority the spawner's report is asked for, and its host decides", remote.reported === all && remote.silent === undefined, remote);
+    // A person reports nothing. The Manager reads their own current grant.
+    const starts = (who: { owner: string; actor: string } | undefined, spawnedBy = principalKey(owner, "cli").key) =>
+      launch.defaultCapabilities(undefined, { kind: "exempt" }, spawnedBy, { enabled: false }, who as EpCaller | undefined).then((c) => JSON.stringify(c), (e: Error) => `threw ${e.message}`);
+    const person = { owner, actor: "cli" }, holds = (scope: string[]) => grantActor(ledger, { owner, actor: "cli", scope, allowSubscribe: ["review"], allowPublish: [], label: "smoke person" });
+    holds(["spawn", "run"]); const without = await starts(person);
+    holds(["spawn", "artifacts-read"]); const opening = await starts(person);
+    holds(["spawn", "artifacts"]); const sending = await starts(person);
+    check("an agent that a person starts gets what the person's ledger row holds, and nothing where it holds no files", without === undefined && opening === read && sending === all, { without, opening, sending });
+    const others = { agent: await starts({ owner, actor: "files_all" }, principalKey(owner, "files_all").key), foreign: await starts({ owner: owner.replace("smoke", "other"), actor: "cli" }), unauthenticated: await starts(undefined) };
+    check("an agent that reports nothing, a caller of another owner and a start without a caller get nothing that way (control: the person did)", Object.values(others).every((r) => r === undefined), others);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = { owner, agentBearerExchangeUrl: "https://nowhere.example.test" };
+    const unread = await starts(person);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
+    check("where a hosted Manager cannot read the person's grant, the agent starts without files", unread === undefined, unread);
     // A run spawns under its own derived driver, and saves for the caller it was admitted for, so the
     // copy belongs to the run's starter, whose catalog reads then find it. The host stands in for a
     // run this manager drives: it maps the driver to the starter and holds no admission, which a

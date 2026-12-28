@@ -977,14 +977,14 @@ class CotalSeat {
     // fires, so match the real runtime name out of band. With permission:"allow" this rarely
     // triggers, but it keeps presence correct if the posture tightens.
     if (event.type === "permission.asked") {
-      const p = event.properties as { sessionID?: string; title?: string };
-      if (!p.sessionID || this.ours(p.sessionID)) await this.safeStatus("waiting", p.title);
+      const p = event.properties as { sessionID?: string };
+      if (!p.sessionID || this.ours(p.sessionID)) await this.safeStatus("waiting");
       return true;
     }
     // A question waits on a person as a permission ask does.
     if (event.type === "question.asked") {
-      const q = event.properties as { sessionID?: string; questions?: Array<{ header?: string }> };
-      if (q.sessionID && this.ours(q.sessionID)) await this.safeStatus("waiting", q.questions?.length === 1 ? q.questions[0]?.header : "Questions");
+      const q = event.properties as { sessionID?: string };
+      if (q.sessionID && this.ours(q.sessionID)) await this.safeStatus("waiting", "question");
       return true;
     }
     return false;

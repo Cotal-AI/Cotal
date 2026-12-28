@@ -1214,9 +1214,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  `show-persona` return them to authorized readers. All four schemas are closed.
  *  71 = `spawn` takes `callerCapabilities`, what the calling agent says it holds, for the file permission of
  *  a helper whose persona names no capabilities. The input schema is closed, so an earlier contract rejects
- *  the field. */
+ *  the field.
+ *
+ *  72 = `spawn` takes `files`, and `false` starts the agent without a file permission. An earlier contract
+ *  rejects the field. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 71, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 72, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

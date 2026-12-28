@@ -258,6 +258,7 @@ Peer-controlled content remains message data within the frame.
 The shared formatter indents body continuations and neutralizes attribution fields so that a peer cannot write connector-authored framing.
 A redelivered item includes the broker's delivery count and warns that an earlier delivery may already have run.
 The count comes from the broker, not a sender field.
+A peek does not count as such a delivery. The shared formatter says of a message that a `cotal_inbox` peek has shown that the agent has seen it. For a channel post, that holds while the connector keeps the copy the peek showed.
 
 The shared connector marks a newly received durable channel copy historical when its envelope's sender timestamp is more than five minutes old. It keeps that copy pull-only, including mentions, without changing DM or role-request delivery. Live subscription copies and recent durable copies keep their normal wake behavior across short reconnects. An item already buffered in this process keeps its classification across redelivery. A process restart has no earlier classification to retain. Sender clock skew beyond five minutes can affect the comparison.
 

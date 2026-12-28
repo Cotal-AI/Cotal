@@ -232,8 +232,8 @@ try {
   await fire({ type: "question.asked", properties: { id: "que_1", sessionID: A, questions: [{ question: "Which color?", header: "Color", options: [{ label: "Red" }] }] } });
   let asking = otto();
   for (let i = 0; i < 25 && asking?.status !== "waiting"; i++, await sleep(200)) asking = otto();
-  check("waiting:an open question reads waiting, with its header as the activity",
-    asking?.status === "waiting" && asking.activity === "Color", { status: asking?.status, activity: asking?.activity });
+  check("waiting:an open question reads waiting, and its activity carries none of the question",
+    asking?.status === "waiting" && asking.activity === "question", { status: asking?.status, activity: asking?.activity });
   await fire({ type: "question.rejected", properties: { sessionID: A, requestID: "que_1" } });
 
   // ---- Turn 3: a turn that ends on `session.idle`, the same barrier on the other arm.

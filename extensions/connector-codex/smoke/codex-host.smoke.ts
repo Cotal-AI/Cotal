@@ -128,12 +128,12 @@ let online = false;
 // entirely. Recording every push as it lands, the way `logEntries()` does for the fake's own
 // journal, means a condition that was genuinely published is never missed just because nothing
 // polled while it was live.
-const presenceLog: { at: number; status?: string; condition?: PresenceCondition }[] = [];
-operator.on("presence", (e: { type: string; presence: { card: { id: string; name: string }; status?: string; condition?: PresenceCondition } }) => {
+const presenceLog: { at: number; status?: string; activity?: string; condition?: PresenceCondition }[] = [];
+operator.on("presence", (e: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string; condition?: PresenceCondition } }) => {
   const c = e.presence.card;
   if ((c.id === PEER || c.name === PEER) && e.type !== "offline") {
     online = true;
-    presenceLog.push({ at: Date.now(), status: e.presence.status, condition: e.presence.condition });
+    presenceLog.push({ at: Date.now(), status: e.presence.status, activity: e.presence.activity, condition: e.presence.condition });
   }
 });
 
@@ -511,6 +511,16 @@ try {
   check("MCP tools/call round-trips (roster shows the operator)", replyText.includes("operator"), replyText);
   const noAuth = await waitFor("unauthenticated tool call", () => logEntries().find((e) => e.ev === "toolReplyNoAuth"));
   check("MCP endpoint refuses a call with no bearer token", noAuth.httpStatus === 401, noAuth);
+
+  // Everyone in the space reads the roster, so the activity names the kind of work alone.
+  const kindsFrom = presenceLog.length;
+  await dm("KINDS of work");
+  await waitFor("items of each kind", () => logEntries().find((e) => e.ev === "kindsEnded"));
+  const activities = presenceLog.slice(kindsFrom).map((e) => e.activity);
+  check("a running command reads as a shell command", activities.includes("shell command"), activities);
+  check("a tool call reads as its tool's name", activities.includes("read_file"), activities);
+  check("no activity carries a command, a path, a query or an argument",
+    activities.length > 0 && !presenceLog.some((e) => JSON.stringify(e).includes("private-canary")), activities);
 
   await dm("APPROVAL probe");
   await waitFor("approval request", () => logEntries().find((e) => e.ev === "serverRequest" && e.method === "execCommandApproval"));
