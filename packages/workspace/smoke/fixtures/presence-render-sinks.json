@@ -3812,7 +3812,7 @@
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "yielded: status });\n    return r;\n  }\n\n  /** Drop an acti",
+      "anchor": "s const } : {}) });\n    return r;\n  }\n\n  /** Drop an acti",
       "class": "non-render/control",
       "rationale": "The run turn's yield status (done, blocked or handoff) the manager accepted, kept so a later yield is refused with it; it is not presence status."
     },
