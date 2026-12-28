@@ -634,22 +634,46 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
 
-    /// A is proven (last-installed names it); last-install names B, which ended failed busy (or install) with changed no. The
-    /// worker pauses here: package-update's unresolved() (:79-84) is true whenever last-install names a run last-installed does
-    /// not, whatever that run's file says, and the plain install and the timer's run then refuse unresolved (:361-362, :392-393).
-    /// Showing failed busy would hide that pause, so the view is the pause and offers the administrator install.
+    /// A is proven, but last-install names B. Even when B recorded a failure with no changes,
+    /// the file reader shows an unconfirmed result and leaves the pause answer to the snapshot.
     #[test]
-    fn a_busy_run_named_by_last_install_alone_reads_as_the_pause() {
+    fn a_failed_run_named_by_last_install_alone_reads_as_unconfirmed() {
         let rows = ["busy", "install"];
         for code in rows {
             let state = state();
-            put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
-            put(&state, &format!("runs/{B}.json"), &run(B, "install", 2000, "install", "failed", Some(code), "no", WINDOW, "0.207.0", None));
+            put(
+                &state,
+                &format!("runs/{A}.json"),
+                &installed_run(A, 1000, "0.205.0", WINDOW),
+            );
+            put(
+                &state,
+                &format!("runs/{B}.json"),
+                &run(
+                    B,
+                    "install",
+                    2000,
+                    "install",
+                    "failed",
+                    Some(code),
+                    "no",
+                    WINDOW,
+                    "0.207.0",
+                    None,
+                ),
+            );
             put(&state, "last-install.json", &pointer(B));
             put(&state, "last-installed.json", &pointer(A));
             let (view, _) = read(&state);
-            assert_eq!((view.phase, view.install_pause), ("unconfirmed", None), "{code}");
-            assert!(!crate::linux_update_decide::resolve_starts(&view), "{code}: requires the worker answer");
+            assert_eq!(
+                (view.phase, view.install_pause),
+                ("unconfirmed", None),
+                "{code}"
+            );
+            assert!(
+                !crate::linux_update_decide::resolve_starts(&view),
+                "{code}: no administrator request without a worker answer"
+            );
         }
         println!("{} rows read", rows.len());
         assert_eq!(rows.len(), 2);
