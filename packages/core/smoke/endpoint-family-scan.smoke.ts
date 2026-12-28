@@ -19,7 +19,7 @@ import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   createBrokerAuth, createSpaceAccountAuth, mintCreds, mintPublicUserJwt, credsFromJwt, remoteManagerActors, newIdentity, serverConfig, setupSpaceStreams,
   isReachable, standaloneConnectOpts, mintLifecycleUid, principalKey, DEV_OWNER, epAuthBucket, recordsBucket,
-  epgateKey, epcredRowKey, provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
+  ARTIFACTS_ENDPOINT, removeExpiredArtifactsRows, epgateKey, epcredRowKey, provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
   downloadStreamSnapshot, finalizeStreamRestore, uploadStreamRestoreChunk,
   IncompleteKvScan, rawDigest, type EndpointFamilyCopy, type EpServeLedgerRow,
 } from "@cotal-ai/core";
@@ -124,6 +124,27 @@ async function restoreCases(instanceId: string, rowFor: (id: string) => EpServeL
     release();
     rmSync(root, { force: true, recursive: true });
   }
+}
+
+/** The age of an `artifacts` row is measured by the broker's clock: on a host two days ahead, a credential the broker
+ *  still accepts stays in the barrier and keeps its row and its key's record. */
+async function clockCases(execFor: (id: string, of: string) => Promise<{ kv: KV }>, rowFor: (id: string) => EpServeLedgerRow, principal: string) {
+  const files = { endpoint: ARTIFACTS_ENDPOINT, instanceId: mintLifecycleUid() }, { kv } = await execFor(files.instanceId, files.endpoint);
+  const rowOf = (exp: number): EpServeLedgerRow => ({ ...rowFor(files.instanceId), endpoint: files.endpoint, credentialKey: newIdentity().id, iat: exp - 3600, exp });
+  const operation = async (row: EpServeLedgerRow) => (await kv.get(epcredRowKey(files.endpoint, files.instanceId, row.credentialId)))?.operation;
+  const hostNow = Date.now, now = Math.floor(hostNow() / 1000), old = rowOf(now - 25 * 3600), live = rowOf(now + 3600);
+  const issuance = serveIssuanceGateKv(kv, space, files), released: string[] = [];
+  await provisionEndpointGateOpen(kv, { ...files, principal });
+  for (const row of [old, live]) await issuance.stage(row);
+  let listed: EpServeLedgerRow[], removed: number;
+  Date.now = () => hostNow() + 2 * 86_400_000;
+  try {
+    listed = await endpointRegistrationBarrier(kv, space, { ...files, opId: mintLifecycleUid() }).enumerate();
+    removed = await removeExpiredArtifactsRows(kv, files.instanceId, async (key) => { released.push(key); return true; });
+  } finally { Date.now = hostNow; }
+  check("a host clock two days ahead hides no live artifacts credential from the barrier", listed.map(row => row.credentialId).join() === live.credentialId);
+  check("a host clock two days ahead removes only the row that expired a day ago by the broker's clock",
+    removed === 1 && released.join() === old.credentialKey && await operation(old) === "PURGE" && await operation(live) === "PUT");
 }
 
 async function copyCases(execFor: (id: string) => Promise<{ nc: NatsConnection; kv: KV }>,
@@ -307,9 +328,9 @@ try {
   const other = await open(await mintCreds(otherAuth, newIdentity(), "provisioner"));
   await (await new Kvm(other).open(epAuthBucket(otherSpace))).status();
   check("other account's auth bucket genuinely exists", true);
-  const execFor = async (instanceId: string) => {
+  const execFor = async (instanceId: string, of = endpoint) => {
     const nc = await open(await mintCreds(auth, newIdentity(), "endpoint-serve-executor", {
-      endpointServeExecutor: { endpoint, instanceId }, expiresInSeconds: 60,
+      endpointServeExecutor: { endpoint: of, instanceId }, expiresInSeconds: 60,
     }));
     return { nc, kv: await new Kvm(nc).open(epAuthBucket(space)) };
   };
@@ -430,6 +451,7 @@ try {
   try { await barrier.enumerate(); } catch (error) { malformed = error; }
   check("malformed family evidence still refuses", malformed instanceof Error);
   check("parsing refusal leaves no scan consumer", (await jsm.streams.info(`KV_${epAuthBucket(space)}`)).state.consumer_count === beforeCut);
+  await clockCases(execFor, rowFor, principal);
   await copyCases(remoteFor, rowFor, principal);
   await restoreCases(mintLifecycleUid(), rowFor);
 } finally {
@@ -439,7 +461,7 @@ try {
   if (evidence) writeFileSync(join(dir, "OUTCOME.json"), JSON.stringify({ passed, port, brokerExited: true }) + "\n", { mode: 0o600 });
   else rmSync(dir, { recursive: true, force: true });
 }
-assert.equal(passed, 63, "all family scan cells ran");
+assert.equal(passed, 65, "all family scan cells ran");
 // A tally the shard runner reads, so `smoke:ep-serve-gate`, which runs this after its own tally,
 // does not end on check rows that no tally covers.
 console.log(`ENDPOINT FAMILY SCAN: ${passed} checks passed`);

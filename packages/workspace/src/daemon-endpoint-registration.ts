@@ -16,7 +16,7 @@
  */
 import { createHash } from "node:crypto";
 import {
-  authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext,
+  ARTIFACTS_ENDPOINT, authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext, removeExpiredArtifactsRows,
   DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
@@ -27,7 +27,7 @@ import {
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, updateAccountClaims, type BrokerRevocationTarget } from "./broker-revocation.js";
+import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, singleUseKeyRelease, updateAccountClaims, type BrokerRevocationTarget } from "./broker-revocation.js";
 import { requestAccountFor, saveRequestAccount } from "./request-account.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
@@ -144,8 +144,21 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
     const exp = credsClaims(creds).exp;
     if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);
+    if (endpoint === ARTIFACTS_ENDPOINT) await removeExpiredRows(t, authKv);
     return { grant, creds, fingerprint: credentialFingerprint(creds) };
   });
+}
+
+/** Remove what earlier mints of the artifacts endpoint left and nothing needs any more (SPEC 13.1). The new credential is
+ *  already recorded, so a failure here is reported and left to the next mint. */
+async function removeExpiredRows(t: DaemonEndpointTarget, authKv: GateKv): Promise<void> {
+  const { store, space, auth } = t;
+  let release: ((key: string) => Promise<boolean>) | undefined;
+  try {
+    await removeExpiredArtifactsRows(authKv, t.instanceId, async (key) => !store || (release ??= await singleUseKeyRelease({ space, store, auth }))(key));
+  } catch (e) {
+    t.log(`⚠ ${ARTIFACTS_ENDPOINT}: expired credential rows of space "${space}" were not removed: ${(e as Error).message}. The next credential tries again.`);
+  }
 }
 
 type ClaimTarget = Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">;

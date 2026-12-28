@@ -50,11 +50,11 @@ import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
   composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
-  serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
+  serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, walkKvEntries, type CredentialLedgerRow, type SecretStore,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
-  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint,
+  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint, singleUseKeyKey,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -66,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 56;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -571,6 +571,40 @@ try {
   check("after the upgrade's takeover the next registration registers and serves, and the pre-upgrade row now records its revoked key",
     typeof secondUp !== "string" && secondUp.epoch > upgraded.epoch && afterSecondUp.ok && preRowNow?.credentialKey === serveIdentity.id && preRowNow.state === "revoked",
     { secondUp, preRowNow, afterSecondUp: afterSecondUp.ok });
+
+  // ---- a day later: what expired credentials left goes with the next mint, unless the account claim still revokes the key ----
+  const serveNow = async () => (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!;
+  const family = async () => (await walkKvEntries(authKv, `epcred.${ARTIFACTS_ENDPOINT}.${instanceId}.>`)).map((e) => ({ key: e.key, row: e.json<CredentialLedgerRow>() }));
+  const recorded = (key: string) => store.values.has(singleUseKeyKey(space, key));
+  const lastServed = await serveNow();
+  await renewDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const currentRow = epcredRowKey(ARTIFACTS_ENDPOINT, instanceId!, credentialIdOf(await serveNow()));
+  const expiredAt = Math.floor(Date.now() / 1000) - 25 * 60 * 60;
+  const aged = (await family()).filter(({ key }) => key !== currentRow);
+  for (const { key, row } of aged) await authKv.put(key, JSON.stringify({ ...row, exp: expiredAt }));
+  await authKv.put(currentRow, (await authKv.get(currentRow))!.value); // the live row is the newest, as after a day
+  const leftOut = (await endpointRegistrationBarrier(authKv, space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId!, opId: mintLifecycleUid() }).enumerate()).length;
+  const claimed = Object.keys(accountRevocations(auth.account.jwt));
+  // A claim entry whose key no mint of the host recorded, the pre-upgrade one, is never pruned, so its row has no use left.
+  const owed = aged.filter(({ row }) => claimed.includes(row.credentialKey!) && recorded(row.credentialKey!));
+  const recordedBefore = recorded(keyOf(lastServed)!);
+  await renewDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const afterRenewal = await family();
+  check("a renewal removes the rows and key records of credentials that expired a day ago, and keeps those the account claim still needs to prune the key; a barrier leaves both out",
+    leftOut === 1 && owed.length > 0 && owed.length < aged.length && afterRenewal.length === owed.length + 2 && owed.every(({ key, row }) => afterRenewal.some((r) => r.key === key) && recorded(row.credentialKey!))
+      && claimed.includes(serveIdentity.id) && recordedBefore && !recorded(keyOf(lastServed)!),
+    { leftOut, aged: aged.length, owed: owed.length, afterRenewal: afterRenewal.length });
+  for (const { row } of owed) await store.put(singleUseKeyKey(space, row.credentialKey!), JSON.stringify({ v: 1, exp: expiredAt }));
+  await handle.close();
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const agedLeft = (await family()).filter(({ row }) => row.exp === expiredAt).length, stillClaimed = Object.keys(accountRevocations(auth.account.jwt));
+  check("the next takeover prunes those keys from the claim and then removes their rows and records; the claim keeps the pre-upgrade key, which no mint recorded",
+    agedLeft === 0 && owed.every(({ row }) => !stillClaimed.includes(row.credentialKey!) && !recorded(row.credentialKey!)) && stillClaimed.includes(serveIdentity.id),
+    { agedLeft, stillClaimed: stillClaimed.length });
 
   // ---- E18a: a lease lost AFTER a handler returned and BEFORE its reply is published ----
   // The daemon goes away, and a binder of the cell's own takes the same registration: the real

@@ -3,7 +3,7 @@
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { credRowKey, epAuthBucket, isPermissionDenied, lifecycleHeadKey, mintLifecycleUid, recordsBucket,
+import { credRowKey, epAuthBucket, epcredRowKey, isPermissionDenied, lifecycleHeadKey, mintLifecycleUid, recordsBucket,
   retirementFrontierStreams, sessionsBucket, spaceQuiescenceReaderGrants } from "@cotal-ai/core";
 import { activateLifecycle, beginHeadRetirementWithinBarrier, completeHeadRetirementWithinBarrier,
   freezeGate, observeGate, retireGate } from "../src/lifecycle-registry.js";
@@ -68,6 +68,13 @@ try {
   await invalid("a malformed credential expiry", fx.auth, credRowKey(uid, "root1"), row => ({ ...row, exp: "expired" }));
   await invalid("an unknown operation kind", fx.auth, stageIntentKey(opId), row => ({ ...row, kind: "unsupported" }));
 
+  await fx.auth.purge(epcredRowKey("artifacts", mintLifecycleUid(), "expired1"));
+  check("a removed expired credential row of the artifacts endpoint is no corruption", await clear());
+  const root = await fx.auth.get(credRowKey(uid, "root1"));
+  await fx.auth.purge(credRowKey(uid, "root1"));
+  check("a removed credential row of an agent is unknown", (await observe()).unknown);
+  await fx.auth.put(credRowKey(uid, "root1"), root!.value);
+
   const reservation = fx.reservation();
   const bootstrapped = await fx.bootstrap(reservation);
   const service = await observe();
@@ -89,7 +96,7 @@ try {
 } finally {
   await readerConnection?.close();
   await fx.close();
-  if (passed() + failed() !== 22) check(`cell count: ran ${passed() + failed()}, expected 22`, false);
+  if (passed() + failed() !== 24) check(`cell count: ran ${passed() + failed()}, expected 24`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);

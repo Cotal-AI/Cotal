@@ -1,5 +1,5 @@
 import type { KV, KvEntry } from "@nats-io/kv";
-import { assertLifecycleToken, credRowKey, decodeRecordJson, endpointNameOf, epgateKey, issuanceGateKey, lifecycleHeadKey,
+import { ARTIFACTS_ENDPOINT, assertLifecycleToken, credRowKey, decodeRecordJson, endpointNameOf, epgateKey, issuanceGateKey, lifecycleHeadKey,
   parseEndpointGate, parseIssuanceGate, parseLedgerRow, parseLifecycleHead, parseNativeUidCustody,
   parseRecordKey, sessionLedgerKey, sessionLedgerKeyAt, uidReservationKey, walkKvLatest,
   type EpGateRow, type LifecycleMapping } from "@cotal-ai/core";
@@ -88,6 +88,8 @@ export async function observeAuthorityQuiescence(auth: KV, records: KV, sessions
         if (parts.length !== 3 || epgateKey(endpointNameOf(parts[1]!), parts[2]!) !== entry.key) throw new Error("invalid endpoint gate key");
         if (parseEndpointGate(entry.value, entry.key).state === "frozen") result.unsettledAuthorityRows++;
       } else if (family(entry.key, "cred") || family(entry.key, "epcred")) {
+        // The one family whose expired rows go: a mint purges them (SPEC 13.1).
+        if (entry.operation === "PURGE" && family(entry.key, `epcred.${ARTIFACTS_ENDPOINT}`)) continue;
         put(entry);
         const parts = entry.key.split(".");
         const id = parts[0] === "cred" ? service.get(parts[1]!) : undefined;
