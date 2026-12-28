@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, holdsNoPresenceKey, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { decideFullAccess, type LaunchCaller } from "./full-access.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";
 import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, userAuthStateDir } from "@cotal-ai/workspace";
@@ -309,6 +309,7 @@ export class SeatLaunch {
       spawnBoundRefusal: (...args) => this.spawnBoundRefusal(...args),
       managedStaticInstanceReads: (...args) => this.managedStaticInstanceReads(...args),
       defaultCapabilities: (...args) => this.defaultCapabilities(...args),
+      runFileCapability: (...args) => this.runFileCapability(...args),
     }, state);
   }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
@@ -735,18 +736,50 @@ export class SeatLaunch {
     return most((token) => ["admin", ARTIFACTS_CAPABILITY, token].some((scope) => held.includes(scope)));
   }
 
+  /** The file permission a workflow's helper takes from the run's starter: what the starter held when the run was
+   *  admitted and, where this Manager can read it, still holds. On a hosted space only the host can read an agent's
+   *  grant, and it checks both when it enrolls the helper. A person's grant that cannot be read gives none.
+   *  `asked` only narrows: the run asks for less after the host refused more. */
+  async runFileCapability(admission: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode, asked?: readonly string[]): Promise<string | undefined> {
+    const held = await this.runStarterFiles(admission, bound, channelMode), limit = asked === undefined ? held : heldFileCapability(asked);
+    return limit === ARTIFACTS_CAPABILITY ? held : held && limit;
+  }
+
+  private async runStarterFiles({ caller, delegation, ceiling, spawnExempt }: RunAdmission, bound: StaticSpawnBound, channelMode: ChannelMode): Promise<string | undefined> {
+    const mode = this.deps.meshMode(), hosted = this.config.remoteAuthority;
+    if (mode === "static") {
+      if (bound.kind !== "exempt" && bound.kind !== "bounded") return undefined;
+      // The operator hands on both. An agent with `admin` is exempt as well, but hands on only what its own rows carry.
+      if (spawnExempt && holdsNoPresenceKey(this.config.space, caller, ceiling)) return ARTIFACTS_CAPABILITY;
+      return [ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY].find((token) =>
+        grantOverreach(this.config.space, caller, ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
+    }
+    const admitted = mode === "open" ? undefined : heldFileCapability(delegation?.scope ?? []);
+    if (admitted === undefined || (hosted && caller.actor !== CLI_USER_ACTOR)) return admitted;
+    const now = await this.currentFileCapability(caller);
+    return now === ARTIFACTS_CAPABILITY ? admitted : now;
+  }
+
+  /** The file permission in the current grant of `starter`, a person on a hosted space and anyone on another
+   *  signed-in one. Undefined where it holds none, where the grant cannot be read, and for a managed agent that
+   *  bears the name of the person's own row. */
+  private async currentFileCapability(starter: { owner: string; actor: string }): Promise<string | undefined> {
+    const hosted = this.config.remoteAuthority, { space } = this.config;
+    if (hosted && starter.owner !== hosted.owner) return undefined;
+    try {
+      if (hosted) return heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []);
+      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor });
+      return starter.actor === CLI_USER_ACTOR && grant?.kind !== "interactive" ? undefined : heldFileCapability(grant?.scope ?? []);
+    } catch { return undefined; }
+  }
+
   /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their
    *  current grant says. Undefined for every other starter, and where the grant cannot be read. */
   private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, caller: EpCaller | undefined): Promise<string | undefined> {
     if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued === "instrument" ? ARTIFACTS_CAPABILITY : undefined;
-    const p = spawner === undefined ? null : parsePrincipalKey(spawner), hosted = this.config.remoteAuthority, { space } = this.config;
+    const p = spawner === undefined ? null : parsePrincipalKey(spawner);
     if (bound.kind !== "exempt" || p?.actor !== CLI_USER_ACTOR || caller?.actor !== CLI_USER_ACTOR || caller.owner !== p.owner) return undefined;
-    if (hosted && p.owner !== hosted.owner) return undefined;
-    try {
-      if (hosted) return heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []);
-      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: p.owner, actor: p.actor });
-      return grant?.kind === "interactive" ? heldFileCapability(grant.scope) : undefined; // a managed agent of that name is not the person
-    } catch { return undefined; }
+    return await this.currentFileCapability(p);
   }
 
   /** Spawn a teammate by persona ref (`name` loads `.cotal/agents/<name>.md`; the peer presents
