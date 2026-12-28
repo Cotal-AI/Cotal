@@ -434,6 +434,9 @@ importers:
       jose:
         specifier: ^6.2.3
         version: 6.2.3
+      toml:
+        specifier: 4.1.1
+        version: 4.1.1
       tsx:
         specifier: ^4.22.4
         version: 4.23.0
