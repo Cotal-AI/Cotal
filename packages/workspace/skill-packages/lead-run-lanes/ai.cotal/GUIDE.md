@@ -31,9 +31,9 @@ its lead can own and check a separate result, not to pass on messages.
 4. **Work.** The worker changes only their own part, and watches what they started or wait for. The lead
    checks at the agreed time, with a reminder.
 5. **Hand in.** The worker sends the lead the version, the proof and any doubts.
-6. **Outside check.** The lead makes sure that the reviewer can open and run the exact version, and does
-   not change it during the check. The reviewer judges it. After a correction, the new version needs a
-   new check.
+6. **Outside check.** Every result needs one, also when the brief does not ask for it. The lead makes sure
+   that the reviewer can open and run the exact version, and does not change it during the check. The
+   reviewer judges it. After a correction, the new version needs a new check.
 7. **Close.** The lead closes the lane with the result, the proof and the open points.
 8. **Join.** The orchestrator checks that the closed lanes work together, and reports to the person.
 
@@ -60,6 +60,7 @@ its lead can own and check a separate result, not to pass on messages.
 | the split, the goal and limits of a lane, shared parts, disputes between lanes | the orchestrator |
 | what is done inside these limits, the order, a change of worker | the lead |
 | how a part is done | the worker |
+| whether a result needs the outside check | nobody. It always does |
 | whether a version is good enough | the reviewer, for that version. See "Settle an outside review" |
 | whether a problem from a review belongs to the lane | the orchestrator. If they led the lane or worked in it, the responsible person |
 
