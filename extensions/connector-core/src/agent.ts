@@ -862,9 +862,9 @@ export class MeshAgent extends EventEmitter {
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */
-  heldTakes(): { count: number; detail?: string } {
-    return this.inboxState.heldTakes();
-  }
+  heldTakes(): { count: number; detail?: string } { return this.inboxState.heldTakes(); }
+  /** Record that a peek showed these messages in full, so that an answer naming one by its id settles it. */
+  notePeeked(ids: readonly string[]): void { this.inboxState.notePeeked(ids); }
 
   /** Mark a surfaced batch as mid-delivery, so the overflow valve will not evict it out from under
    *  the host. Pair with {@link releaseInFlight} on the delivery verdict, whichever way it goes.
@@ -1392,7 +1392,7 @@ export class MeshAgent extends EventEmitter {
     requireConnected: (...args) => this.requireConnected(...args),
     settledChannelAccess: () => this.settledChannelAccess(),
     roleHolders: (...args) => this.roleHolders(...args),
-    unanswered: () => this.unanswered,
+    unanswered: () => this.unanswered, repliedTo: (id) => { if (!this.quiesced) this.inboxState.commitAnswered(id); },
   });
   setContextId(contextId: string | undefined): void { return this.messaging.setContextId(contextId); }
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }
