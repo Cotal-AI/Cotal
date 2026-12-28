@@ -939,6 +939,7 @@
     "smoke:access-lowering": "tsx implementations/auth/smoke/access-lowering.smoke.ts",
     "smoke:access-placement": "tsx implementations/auth/smoke/access-placement.smoke.ts",
     "smoke:managed-grant-transaction": "tsx implementations/auth/smoke/managed-grant-transaction.smoke.ts",
+    "smoke:managed-pure-cut": "tsx implementations/auth/smoke/managed-pure-cut.smoke.ts",
     "smoke:managed-spawner-chain": "tsx implementations/auth/smoke/managed-spawner-chain.smoke.ts",
     "smoke:public-surfaces": "tsx implementations/auth/smoke/auth-public-closure.smoke.ts && tsx implementations/auth/smoke/plane-claim-public.smoke.ts && tsx implementations/auth/smoke/account-liveness-public.smoke.ts",
     "smoke:service-caller-issuance": "tsx implementations/auth/smoke/service-caller-issuance.smoke.ts && tsx implementations/auth/smoke/service-caller-issuance.smoke.ts --second && tsx implementations/auth/smoke/service-caller-issuance.smoke.ts --cli",

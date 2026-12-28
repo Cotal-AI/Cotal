@@ -1,6 +1,7 @@
 /** Group N exercises the trusted host's exact-row cuts and channel restoration.
  * These cells check persisted grants and authorization readers; they do not measure broker eviction.
  */
+import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -13,7 +14,7 @@ import {
 } from "../src/ledger.js";
 import { assertManagedParentContinuity, captureManagedParent, isIndependentDelegationRoot } from "../src/managed-parent-edge.js";
 import type { AttestedGrantRestriction as Restrict } from "../src/managed-attested-restriction.js";
-import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, recordGrantOccurrence } from "../src/managed-parent-admission.js";
 import { NO_AGENT_LINKS } from "../src/agent-link-reader.js";
 import type { ValidatedUserToken } from "../src/token.js";
 import { FunctionAbsent, INSTANCE, PARENT_ACL, PARENT_SCOPE, must, refuses, same, type Cell, type Rig } from "./managed-attested-write.cells.js";
@@ -415,5 +416,42 @@ function connectionCells(r: Rig): Cell[] {
 }
 
 export function managedAttestedNarrowCells(r: Rig): Cell[] {
-  return [...ownerEditCells(r), ...pinnedCells(r), ...continuityCells(r), ...revocationCells(r), ...replacementCells(r), ...connectionCells(r)];
+  return [...ownerEditCells(r), ...pinnedCells(r), ...continuityCells(r), ...revocationCells(r), ...replacementCells(r), ...connectionCells(r), ...scopeCutCells(r)];
+}
+
+function scopeCutCells(r: Rig): Cell[] {
+  const make = (scope: string[]) => {
+    const dir = mkdtempSync(join(r.dir, "scope-cut-"));
+    const parent = grantActor(dir, { owner: r.owner, actor: "starter", scope: ["run", "spawn", "artifacts"], allowSubscribe: [], allowPublish: [] });
+    const { row } = attested(dir, r.space, parent, "child", { scope, allowSubscribe: [], allowPublish: [] });
+    revokeActor(dir, r.owner, parent.actor);
+    return { dir, row, file: rowFile(dir, row.owner, row.actor), target: { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid! } };
+  };
+  return [
+    ...[["run", "spawn"], ["spawn"]].map((scope, index): Cell => ({ id: `Nscope${index + 1}`,
+      label: `attested cut refuses [run] -> [${scope.join(", ")}]`, run: async () => {
+        const { dir, row, file, target } = make(["run"]);
+        const before = readFileSync(file, "utf8");
+        assert.throws(() => narrowAttestedManagedChild(dir, target, row, { scope }), { code: "permission-denied" });
+        assert.equal(readFileSync(file, "utf8"), before);
+      } })),
+    { id: "Nscope3", label: "attested cut removes the stored spawn word and reduces artifacts without a starter", run: async () => {
+      const { dir, row, target } = make(["run", "spawn", "artifacts"]);
+      const scope = ["run", "artifacts-read"];
+      const cut = narrowAttestedManagedChild(dir, target, row, { scope });
+      assert.deepEqual(cut, { ...row, restrictionRevision: 1, scope });
+      assert.deepEqual(findManagedActor(dir, row.owner, row.actor), cut);
+    } },
+    { id: "Nscope4", label: "an older restricted row with an implied spawn word remains readable", run: async () => {
+      const { dir, row, file, target } = make(["run"]);
+      const restricted = narrowAttestedManagedChild(dir, target, row, { eventPayloads: false });
+      const pin = captureGrantOccurrence(dir, { ...target, uid: target.lifecycleUid })!;
+      const stored = JSON.parse(readFileSync(file, "utf8"));
+      writeFileSync(file, JSON.stringify({ ...stored, scope: ["spawn"] }));
+      recordGrantOccurrence(dir, pin, file);
+      const expected = { ...restricted, scope: ["spawn"] };
+      assert.deepEqual(findManagedActor(dir, row.owner, row.actor), expected);
+      assert.deepEqual(narrowAttestedManagedChild(dir, target, expected, {}).scope, ["spawn"]);
+    } },
+  ];
 }
