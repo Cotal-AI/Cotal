@@ -71,7 +71,12 @@ function read(home: string) {
 }
 
 export function signInFileIssue(home: string): SignInFileIssue | undefined {
-  try { const file = read(home); return file && classify(file.bytes); }
+  return readSignInFileStatus(home) ?? undefined;
+}
+
+/** Null proves the file is absent or readable. Undefined means the protected read couldn't establish either. */
+export function readSignInFileStatus(home: string): SignInFileIssue | null | undefined {
+  try { const file = read(home); return (file && classify(file.bytes)) ?? null; }
   catch { return undefined; }
 }
 

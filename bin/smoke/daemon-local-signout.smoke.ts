@@ -187,9 +187,16 @@ async function connectedSpaceAfterDeletion(f: Fixture, accountAfter: "owner" | "
     };
     const call = (op: string, extra: Record<string, unknown> = {}) => f.bridge({ op, idp, ...extra }, undefined, paths, version);
     writeFileSync(file, damagedBytes);
+    for (const deadline = Date.now() + 10_000; !daemon.status().account?.unread && Date.now() < deadline;) await delay(50);
+    assert.match(daemon.status().account?.unread ?? "", /idp-sessions\.json/);
     const deletion = await call("logout", { deleteDamagedSession: fingerprint(damagedBytes) });
     assert.equal(deletion.result?.damagedSession, "deleted", `deletion did not run: ${deletion.error?.code}`);
     assert(!existsSync(file));
+    const immediate = daemon.status().account;
+    assert.equal(immediate?.unread, undefined, "deletion clears the old account refusal before answering");
+    assert.equal(immediate?.mode, "signed-out");
+    assert.deepEqual(immediate?.accounts, []);
+    await sameAgent();
     for (let round = 0; round < 2; round++) {
       await delay(5500);
       assert.equal((await status()).account?.mode, "signed-out");
@@ -231,7 +238,11 @@ async function keepsFile(f: Fixture, kind: string) {
     if (kind !== "cancel") {
       const lock = kind === "locked" ? acquireLock(join(f.home, "idp-sessions.lock"), { waitMs: 0 }) : undefined;
       const reply = await f.bridge({ op: "logout", deleteDamagedSession: review.error!.detail!.signInFile!.digest }).finally(() => lock?.release());
-      if (kind === "readable") assert.equal(reply.result?.damagedSession, "readable");
+      if (kind === "readable") {
+        assert.equal(reply.result?.damagedSession, "readable");
+        assert.equal(daemon.status().account?.unread, undefined);
+        assert.deepEqual(daemon.status().account?.accounts?.map(account => account.sub).sort(), [own.sub, other.sub]);
+      }
       else if (["newer version", "non-number version", "unknown key"].includes(kind)) assert.equal(reply.error?.detail?.signInFile?.kind, "incompatible");
       else assert.equal(reply.error?.detail?.damagedSessionKept, true);
       if (kind === "changed") assert.equal(reply.error?.message, "Cotal couldn't delete the file. Nothing was changed.");
@@ -286,8 +297,25 @@ try {
   await check("local sign-out still preserves the other row in a truncated file", f => truncatedSignIns(f, 2, true));
 
   for (const kind of ["cancel", "readable", "changed", "newer version", "non-number version", "unknown key", "mode 000", "link", "locked"]) {
-    await check(`keeps sign-in bytes: ${kind}`, f => keepsFile(f, kind));
+    await check(kind === "cancel" ? "reading a recovery offer leaves sign-in bytes unchanged" : `keeps sign-in bytes: ${kind}`, f => keepsFile(f, kind));
   }
+
+  await check("status from a computer-name read uses the answering service's home", async f => {
+    const daemon = await f.start();
+    const ambient = join(f.home, "ambient");
+    mkdirSync(ambient, { mode: 0o700 });
+    try {
+      process.env.COTAL_HOME = ambient;
+      const read = async () => {
+        const reply = await f.bridge({ op: "name", idp: undefined });
+        assert(reply.ok, JSON.stringify(reply));
+        return reply.result as Record<string, unknown> | undefined;
+      };
+      assert.equal((await read())?.signInFileReadable, true);
+      writeFileSync(join(f.home, "idp-sessions.json"), damagedBytes);
+      assert.deepEqual((await read())?.signInFile, { kind: "damaged", digest: fingerprint(damagedBytes), names: [] });
+    } finally { process.env.COTAL_HOME = f.home; await daemon.close(); }
+  });
 
   if (process.argv.includes("--connected")) {
     for (const person of ["owner", "member"] as const) await check(`same connected agent through deletion and sign-in as ${person}`, f => connectedSpaceAfterDeletion(f, person));

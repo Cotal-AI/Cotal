@@ -3,7 +3,7 @@ import { Store } from "../lib/store";
 import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessRestored, accessTargets, ACCESS_QUESTION, accessTargetCopy, changedLogoutAccount, logoutOutcome, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor, reviewRequired, type LogoutReview } from "../logout-review";
 import { canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
-import { signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
+import { SIGN_IN_FILE_RESTART, signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
 import type { SpaceRow } from "../space-rows";
 import { ACCOUNT_SPACES_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
 import type { Approvals } from "./approvals";
@@ -32,6 +32,7 @@ export interface AccountsState {
   readonly confirming?: boolean;
   readonly deleting?: boolean;
   readonly deleteFailed?: boolean;
+  readonly repairRestart?: string;
   readonly repairReading?: number;
 }
 
@@ -76,10 +77,10 @@ export class Accounts extends Store<AccountsState> {
   }
 
   askRepair(issue: DamagedSignIn, provider: string, intent: "sign-in" | "sign-out"): void {
-    if (!this.get().deleting) this.set({ repair: { issue, provider, intent }, confirming: true, deleteFailed: false });
+    if (!this.get().deleting) this.set({ repair: { issue, provider, intent }, confirming: true, deleteFailed: false, repairRestart: undefined, repairReading: this.service.get().reading });
   }
 
-  cancelRepair(): void { this.set({ repair: undefined, confirming: false, deleteFailed: false, repairReading: undefined }); }
+  cancelRepair(): void { this.set({ repair: undefined, confirming: false, deleteFailed: false, repairRestart: undefined, repairReading: undefined }); }
 
   async confirmRepair(): Promise<void> {
     const { repair, confirming, deleting } = this.get();
@@ -97,6 +98,8 @@ export class Accounts extends Store<AccountsState> {
       } finally {
         await this.service.read();
         this.set({ deleting: false });
+        const { status, reading } = this.service.get();
+        this.readSignInFile(status?.signInFileReadable === true, reading);
       }
       if (reopen) void this.signIn(repair.provider);
     });
@@ -105,24 +108,27 @@ export class Accounts extends Store<AccountsState> {
   private repairRefused(error: unknown, { provider, intent }: NonNullable<AccountsState["repair"]>): void {
     if (this.offerRepair(error, provider, intent)) return;
     if (error instanceof DaemonRefusal && error.detail?.damagedSessionKept === true) {
-      this.set({ deleteFailed: true });
+      this.set({ deleteFailed: true, repairReading: this.service.get().reading });
+      return;
+    }
+    if (unknownToService(error)) {
+      this.set({ repairRestart: SIGN_IN_FILE_RESTART, repairReading: this.service.get().reading });
       return;
     }
     this.cancelRepair();
-    if (unknownToService(error)) this.refused(provider, error, undefined, true);
   }
 
   private offerRepair(error: unknown, provider: string, intent: "sign-in" | "sign-out"): boolean {
     const issue = error instanceof DaemonRefusal && signInFile(error.detail?.signInFile);
     if (!issue) return false;
-    this.set({ repair: { issue, provider, intent }, confirming: false, deleteFailed: false, repairReading: this.service.get().reading });
+    this.set({ repair: { issue, provider, intent }, confirming: false, deleteFailed: false, repairRestart: undefined, repairReading: this.service.get().reading });
     return true;
   }
 
-  /** A fresh status without the damage clears a refusal for an earlier file. */
-  readSignInFile(value: unknown, reading: number): void {
+  /** Clear a refusal only when a later read establishes that the saved file can be used. */
+  readSignInFile(readable: boolean, reading: number): void {
     const { repairReading, confirming, deleting } = this.get();
-    if (repairReading !== undefined && reading > repairReading && !confirming && !deleting && !signInFile(value)) this.cancelRepair();
+    if (readable && repairReading !== undefined && reading > repairReading && !confirming && !deleting) this.cancelRepair();
   }
 
   /** Look whether the computer is signed in by now. The row says it. */

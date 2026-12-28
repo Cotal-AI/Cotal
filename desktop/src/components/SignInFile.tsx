@@ -13,7 +13,7 @@ export function SignInFile({ home = false }: { home?: boolean }) {
   const app = useApp();
   const { phase, status } = useStore(app.service);
   const { link } = useStore(app.window);
-  const { repair, confirming, deleting, deleteFailed } = useStore(app.accounts);
+  const { repair, confirming, deleting, deleteFailed, repairRestart } = useStore(app.accounts);
   const operation = useOperation(SIGN_IN_FILE_OPERATION);
   const current = signInFile(status?.signInFile);
   const issue = confirming || repair?.issue.kind === "incompatible" ? repair?.issue : current ?? repair?.issue;
@@ -29,10 +29,11 @@ export function SignInFile({ home = false }: { home?: boolean }) {
     parts={[{ text: SIGN_IN_FILE_QUESTION }, ...(issue.names.length ? [{ text: `Cotal could still read these accounts: ${new Intl.ListFormat("en").format(issue.names)}.` }] : [])]}
   /> : undefined;
   const incompatible = issue?.kind === "incompatible";
-  const text = incompatible ? INCOMPATIBLE_SIGN_IN : deleteFailed ? SIGN_IN_FILE_KEPT : signingOut ? "Cotal can't sign you out, because your saved sign-in is damaged." : SIGN_IN_FILE_TEXT;
+  const text = incompatible ? INCOMPATIBLE_SIGN_IN : repairRestart ?? (deleteFailed ? SIGN_IN_FILE_KEPT : signingOut ? "Cotal can't sign you out, because your saved sign-in is damaged." : SIGN_IN_FILE_TEXT);
   const label = deleteFailed ? "Try again" : signingOut ? "Delete it" : "Sign in again";
   const action = question || operation || deleting ? undefined : incompatible
     ? <Button size="sm" variant="outline" onClick={() => { app.open("settings"); void app.updates.check(); }}>Check for updates</Button>
+    : repairRestart ? <Button size="sm" variant="outline" onClick={() => app.ask("restart", () => app.accounts.cancelRepair())}>Restart background service</Button>
     : issue?.kind === "damaged" && <Button size="sm" variant={home ? "outline" : "default"} aria-label={`${label}: Saved sign-in`} onClick={() => app.accounts.askRepair(issue, provider, intent)}>{label}</Button>;
   const row = <Row name="Saved sign-in" title={SIGN_IN_FILE_TITLE} media={<Mark tone="problem" />} operation={operation} actions={action} below={question}>{text}</Row>;
   return home ? <ul className="mt-4 rounded-xl border bg-card">{row}</ul> : row;

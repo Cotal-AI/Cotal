@@ -21,7 +21,7 @@ test("the shared sign-in repair has a running operation while its logout is held
   assert.equal(operations.of(SIGN_IN_FILE_OPERATION), undefined);
 });
 
-test("Home and Settings ask before deleting, and Cancel sends nothing", async context => {
+test("Cancelling an open recovery question sends neither deletion nor sign-in", async context => {
   const stage = new Stage(context, unreadable);
   await stage.app.service.read();
   const accounts = stage.app.accounts;
@@ -85,6 +85,41 @@ for (const [code, detail, expected] of [
   assert.equal(accounts.get().confirming, false);
   if (expected === "incompatible") assert.equal(accounts.get().repair?.issue.kind, "incompatible");
   if (expected === "retry") assert.equal(accounts.get().deleteFailed, true);
-  if (expected === "restart-service") assert.equal(accounts.get().outcomes[CLOUD]?.action.kind, "restart-service");
+  if (expected === "restart-service") {
+    assert.equal(accounts.get().repairRestart, "Restart the background service so Cotal can delete the damaged sign-in file. Nothing was changed.");
+    assert.equal(accounts.get().outcomes[CLOUD], undefined);
+  }
   if (expected === "status") assert.equal(stage.sent("status").length, 1);
+});
+
+test("a kept file stays on the card until a later read proves the file is readable", async context => {
+  const stage = new Stage(context, unreadable);
+  const { accounts, service } = stage.app;
+  await service.read();
+  stage.replies.logout = refused("DEPENDENCY_UNAVAILABLE", { detail: { damagedSessionKept: true } });
+  accounts.askRepair(damaged, CLOUD, "sign-in");
+  await accounts.confirmRepair();
+  stage.status = working();
+  await service.read();
+  assert.equal(accounts.get().deleteFailed, true);
+  stage.status = working({ signInFileReadable: true });
+  await service.read();
+  assert.equal(accounts.get().repair, undefined);
+});
+
+test("a plain account status does not cancel a fresh sign-out or sign-in refusal", async context => {
+  const stage = new Stage(context);
+  const { accounts, service } = stage.app;
+  stage.replies.login = refuseDamage;
+  stage.replies["logout-review"] = refuseDamage;
+  await service.read();
+  await accounts.askSignOut(CLOUD);
+  await service.read();
+  assert.equal(accounts.get().repair?.intent, "sign-out");
+  await accounts.signIn(CLOUD);
+  await service.read();
+  assert.equal(accounts.get().repair?.intent, "sign-in");
+  stage.status = working({ signInFileReadable: true });
+  await service.read();
+  assert.equal(accounts.get().repair, undefined);
 });

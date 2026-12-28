@@ -105,7 +105,7 @@ export class App implements Context {
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => {
       const { status, reading } = this.service.get();
-      this.accounts.readSignInFile(status?.signInFile, reading);
+      this.accounts.readSignInFile(status?.signInFileReadable === true, reading);
       this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents();
     });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });

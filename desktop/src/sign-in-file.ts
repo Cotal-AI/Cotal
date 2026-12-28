@@ -3,6 +3,7 @@ export const SIGN_IN_FILE_TEXT = "The file on this computer is damaged. Spaces t
 export const SIGN_IN_FILE_QUESTION = "Cotal deletes the damaged file (idp-sessions.json) without keeping a copy. Every account that was signed in to Cotal on this computer has to sign in again. Spaces that are connected stay connected.";
 export const INCOMPATIBLE_SIGN_IN = "This version of Cotal can't read the shared sign-in file. Cotal kept the file. Update Cotal and try again.";
 export const SIGN_IN_FILE_KEPT = "Cotal couldn't delete the file. Nothing was changed.";
+export const SIGN_IN_FILE_RESTART = "Restart the background service so Cotal can delete the damaged sign-in file. Nothing was changed.";
 
 export type DamagedSignIn = { readonly kind: "damaged"; readonly digest: string; readonly names: readonly string[] };
 export type SignInFileIssue = DamagedSignIn | { readonly kind: "incompatible" };

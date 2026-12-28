@@ -202,7 +202,11 @@ export const scenes = [
   { name: "home-damaged-sign-in-readable", native: { ...damagedWindow, replies: { logout: { damagedSession: "readable" } } }, act: steps(signInAgain, deleteAndSignIn, page => page.evaluate(account => window.__status({ signInFile: undefined, account }), working.status.account)), expect: waitForText("Spaces") },
   { name: "settings-damaged-sign-out-done", native: { ...damagedWindow, refusals: { "logout-review": damagedRefusal }, replies: { logout: { damagedSession: "deleted" } } }, act: steps(settings, press("button", "Sign out of Cotal Cloud"), deleteSignIn, pressRecovery("Delete and sign out"), repairedStatus), expect: waitForText("No account") },
   { name: "home-damaged-sign-in-unseen", native: { ...damagedWindow, refusals: { logout: { code: "OPERATION_UNKNOWN" } } }, act: steps(signInAgain, deleteAndSignIn), expect: waitForText("The file on this computer is damaged.") },
-  { name: "settings-damaged-sign-in-old-service", native: { ...damagedWindow, refusals: { logout: { code: "UNKNOWN_FIELD" } } }, act: steps(settings, signInAgain, deleteAndSignIn), expect: waitForText("until its background service restarts") },
+  { name: "settings-damaged-sign-in-old-service", native: { ...damagedWindow, refusals: { logout: { code: "UNKNOWN_FIELD" } } }, act: steps(settings, signInAgain, deleteAndSignIn), expect: waitForText("Restart the background service so Cotal can delete the damaged sign-in file. Nothing was changed.") },
+  { name: "home-damaged-sign-in-old-service", native: { ...damagedWindow, refusals: { logout: { code: "UNKNOWN_FIELD" } } }, act: steps(signInAgain, deleteAndSignIn), expect: async page => {
+    await waitForText("Restart the background service so Cotal can delete the damaged sign-in file. Nothing was changed.")(page);
+    await page.locator('li[data-row="Saved sign-in"]').getByRole("button", { name: "Restart background service" }).waitFor();
+  } },
   { name: "settings-accounts-unread", native: accountsUnread, act: settings, expect: async page => {
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");

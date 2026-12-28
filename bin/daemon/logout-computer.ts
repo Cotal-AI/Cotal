@@ -1067,16 +1067,18 @@ export async function runDaemonLogout(opts: {
   managers: LogoutManagers;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
-  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn">;
+  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> & Partial<Pick<ReturnType<typeof createAccountComputer>, "refreshAfterSignInFileChange">>;
   notifyStatusWatchers: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const consentError = logoutConsentRefusal(opts);
   if (consentError) return { ok: false, error: consentError };
-  if (opts.deleteDamagedSession !== undefined) return opts.reconciler.serial(async () => {
-    const result = await removeDamagedSignIn(opts.home, opts.deleteDamagedSession!);
-    if (result.ok) opts.notifyStatusWatchers();
+  if (opts.deleteDamagedSession !== undefined) {
+    const digest = opts.deleteDamagedSession;
+    if (!opts.account.refreshAfterSignInFileChange) return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Start the background service and try again." } };
+    const result = await opts.account.refreshAfterSignInFileChange(() => opts.reconciler.serial(() => removeDamagedSignIn(opts.home, digest)));
+    opts.notifyStatusWatchers();
     return result;
-  });
+  }
   const { home, idp, local = false, stopAgents = false, reviewed, localOnly = false, serviceStopped = false, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const normalized = normalizeIdpUrl(idp);
   if (localOnly) {

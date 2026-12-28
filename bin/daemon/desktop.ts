@@ -20,7 +20,7 @@ import { heldAgentsForDisplay } from "./held-display.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
-import { INCOMPATIBLE_SIGN_IN, SIGN_IN_FILE_KEPT, signInFileIssue, signInFileRefusal } from "./logout-session-cache.js";
+import { INCOMPATIBLE_SIGN_IN, SIGN_IN_FILE_KEPT, readSignInFileStatus, signInFileRefusal } from "./logout-session-cache.js";
 import { validSignInDeletion } from "./protocol.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { redactConsoleLinks } from "./manager-unit-log.js";
@@ -775,12 +775,12 @@ function desktopUnsupported() {
 
 const unsupportedDesktopRequest = (code?: string): boolean => process.platform === "linux" && code !== undefined && ["UNKNOWN_OP", "UNKNOWN_FIELD", "BAD_FIELD", "BAD_VERSION"].includes(code);
 
-function desktopReply(reply: DaemonResponse, version: string) {
-  if (reply.ok && "result" in reply && "version" in reply.result && "protocol" in reply.result) return { ...reply, event: "result", result: desktopStatus(reply.result as import("./protocol.js").DaemonStatus, version) };
+function desktopReply(reply: DaemonResponse, version: string, home: string) {
+  if (reply.ok && "result" in reply && "version" in reply.result && "protocol" in reply.result) return { ...reply, event: "result", result: desktopStatus(reply.result as import("./protocol.js").DaemonStatus, version, home) };
   return !reply.ok && unsupportedDesktopRequest(reply.error.code) ? desktopUnsupported() : { ...reply, event: "result" };
 }
 
-function desktopDisconnectReply({ op, space }: { op: "service-disconnect" | "service-disconnect-review"; space: string }, reply: DaemonResponse, version: string) {
+function desktopDisconnectReply({ op, space }: { op: "service-disconnect" | "service-disconnect-review"; space: string }, reply: DaemonResponse, version: string, home: string) {
   if (reply.ok && op === "service-disconnect-review") {
     const result = readServiceDisconnectReview("result" in reply ? reply.result : undefined, space);
     return result ? { v: 1, event: "result", ok: true, result }
@@ -793,13 +793,13 @@ function desktopDisconnectReply({ op, space }: { op: "service-disconnect" | "ser
   }
   if (!reply.ok && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code))
     return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", outcome: "refused", message: DISCONNECT_REVIEW_OLD_SERVICE } };
-  return desktopReply(reply, version);
+  return desktopReply(reply, version, home);
 }
 
-function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string, home?: string) {
+function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string, home: string) {
   const { generation: _rawGeneration, ...rest } = status;
-  const issue = status.account?.unread && signInFileIssue(home ?? homeCotalDir());
-  return { ...rest, ...desktopActivation(status, version), ...(issue ? { signInFile: issue } : {}) };
+  const file = readSignInFileStatus(home);
+  return { ...rest, ...desktopActivation(status, version), ...(file === null ? { signInFileReadable: true } : file ? { signInFile: file } : {}) };
 }
 
 const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
@@ -883,7 +883,7 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
-async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void, check = WATCH_CHECK, home?: string): Promise<void> {
+async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void, home: string, check = WATCH_CHECK): Promise<void> {
   const sock = await openVerified({ ...client, timeoutMs: 5000 });
   type WatchOutcome =
     | { readonly kind: "closed" }
@@ -985,7 +985,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
           },
         },
       },
-      ...(currentStatus?.ok ? { result: { status: desktopStatus(currentStatus.result, version) } } : {}),
+      ...(currentStatus?.ok ? { result: { status: desktopStatus(currentStatus.result, version, home) } } : {}),
     });
     return;
   }
@@ -1010,7 +1010,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
           },
         },
       },
-      result: { status: desktopStatus(outcome.status, version) },
+      result: { status: desktopStatus(outcome.status, version, home) },
     });
     return;
   }
@@ -1072,6 +1072,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
     const { paths, home } = target;
+    const accountHome = home ?? homeCotalDir();
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: fittingLog(req.space === undefined ? readServiceLogTail(paths.state) : readSpaceLogTail(req.space, home)) }); return; }
     if (req.op === "agent-app-sign-in-cancel") {
       emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
@@ -1126,7 +1127,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
         if (!existing) throw new CommandFailure("refused", "CONFLICT", "an unowned daemon is already running; no service was installed");
         if (!answering.ok || (answering.result.version !== opts.version && !acceptsPending)) throw new CommandFailure("refused", "CONFLICT", "the installed daemon does not match this app; no service was started");
         if (answering.result.version === opts.version) {
-          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version), ...omittedResult } });
+          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version, accountHome), ...omittedResult } });
           return;
         }
         stopIfCancelled(signal);
@@ -1134,7 +1135,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
         const read = await queryDaemon(client).catch(() => undefined);
         const status = read?.ok ? read.result : answering.result;
         const serviceRefresh = picked.state === "pending" ? { state: picked.state, reason: picked.reason } : picked;
-        emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status, opts.version), serviceRefresh, ...(picked.state === "pending" && picked.owner ? { serviceOwner: picked.owner } : {}), ...omittedResult } });
+        emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status, opts.version, accountHome), serviceRefresh, ...(picked.state === "pending" && picked.owner ? { serviceOwner: picked.owner } : {}), ...omittedResult } });
         return;
       }
       stopIfCancelled(signal);
@@ -1149,7 +1150,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
           const status = await queryDaemon(client);
           if (!status.ok) throw new Error("daemon refused status");
           if (status.result.version !== expectedVersion) throw new Error("daemon version mismatch");
-          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status.result, opts.version), ...omittedResult } });
+          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status.result, opts.version, accountHome), ...omittedResult } });
           return;
         } catch (e) {
           if (!(e instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(e.code)) throw e;
@@ -1158,22 +1159,22 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
         await pause(250, signal);
       }
     }, { signal }); }
-    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit, opts.watchCheck, home); return; }
+    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit, accountHome, opts.watchCheck); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     if (req.op === "logout-review") { emit(await desktopLogoutReview(req, client, home, opts.version)); return; }
     if (req.op === "logout-repair") { emit(await desktopLogoutRepair(req, client, home)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
-    if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version, home) }); return; }
+    if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version, accountHome) }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
-      emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version)); return;
+      emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version, accountHome)); return;
     }
     if (!desktopProtocolMatches(status.result, opts.version)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });
       return;
     }
     if (req.op === "update-settings") {
-      emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
+      emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version, accountHome) }); return;
     }
     if (req.op === "login") {
       const error = signInFileRefusal(home ?? homeCotalDir());
@@ -1185,7 +1186,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
       return;
     }
     const reply = await exchangeDesktopRequest(client, req);
-    emit(req.op === "service-disconnect" || req.op === "service-disconnect-review" ? desktopDisconnectReply(req, reply, opts.version) : desktopReply(reply, opts.version));
+    emit(req.op === "service-disconnect" || req.op === "service-disconnect-review" ? desktopDisconnectReply(req, reply, opts.version, accountHome) : desktopReply(reply, opts.version, accountHome));
   } catch (e) {
     // Stopped, and its work has ended. Whatever else went wrong keeps its own answer, also after a stop.
     const stopped = isCancelled(e) ? e : signal.aborted && e instanceof CommandFailure && e.native?.code === "ABANDONED" ? cancelled() : undefined;
