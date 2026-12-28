@@ -4,11 +4,11 @@
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
-import { assertWindowsHomeWriters, exactlyPrivateDir } from "../src/private-dir.js";
+import { assertWindowsHomeWriters, exactlyPrivateDir, windowsHomeAcl } from "../src/private-dir.js";
 
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
@@ -58,8 +58,11 @@ const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHE
   const inspect = (security: WindowsSecurity) => assertWindowsHomeWriters(home, () => ({ self: SELF, security }));
   check(inspect(inherited()) === undefined, "a Windows home accepts an ordinary inherited list");
   check(inspect(dir(SELF, [allow(USERS, READ_EXECUTE)])) === undefined, "a read-only grant does not stop a Windows home write");
-  const command = `icacls '${resolve(home)}'`;
-  const reset = `${command} /reset; ${command} /inheritance:r /grant:r '*${SELF}:(OI)(CI)F' '*${SYSTEM}:(OI)(CI)F' '*${ADMINS}:(OI)(CI)F'`;
+  const reset = /SetSecurityDescriptorSddlForm.*SetAccessControl/;
+  check(windowsHomeAcl(SELF) === `D:P(A;OICI;FA;;;${SELF})(A;OICI;FA;;;${SYSTEM})(A;OICI;FA;;;${ADMINS})`, "the repair defines only the protected, inheritable DACL");
+  for (const type of [6, 10, 12]) {
+    check(inspect(dir(SELF, [{ ...deny(USERS, MODIFY), type }])) === undefined, "an object or callback deny cannot grant write access");
+  }
   for (const type of [5, 9]) {
     assert.throws(() => inspect(dir(SELF, [{ ...allow(USERS, MODIFY), type }])), {
       code: "PERMISSION_DENIED", message: /has an access entry Cotal can't read/, remedy: reset,
@@ -75,7 +78,7 @@ const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHE
   checks += 2;
   assert.throws(() => inspect(dir(SELF, [], true)), /junction.*nothing was written/);
   assert.throws(() => inspect(dir(OTHER, [])), {
-    code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: `${command} /setowner '*${SELF}'; ${reset}`,
+    code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
   });
   const writableHome = dir(ADMINS, [allow(OTHER, MODIFY)]);
   assert.throws(() => inspect({ ...writableHome, canChangePermissions: false }), {

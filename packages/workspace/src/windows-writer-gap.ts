@@ -6,7 +6,7 @@
 /** One access-control entry as the binding reports it. `mask` is the raw ACCESS_MASK. */
 export interface WindowsAce {
   readonly sid: string;
-  /** 0 ACCESS_ALLOWED, 1 ACCESS_DENIED. Other ACE types are reported and treated as unknown. */
+  /** 0 ACCESS_ALLOWED, 1 ACCESS_DENIED. The home check also recognizes the other deny types. */
   readonly type: number;
   readonly mask: number;
   /** ACE header flags: OBJECT_INHERIT 0x1, CONTAINER_INHERIT 0x2, NO_PROPAGATE 0x4,
@@ -115,7 +115,7 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
   for (const ace of security.dacl) {
     if (ace.flags & INHERIT_ONLY) continue;
     if (ace.sid === CREATOR_OWNER) continue;
-    if (ace.type === DENIED) continue;
+    if (ace.type === DENIED || home && (ace.type === 6 || ace.type === 10 || ace.type === 12)) continue;
     if (ace.type !== ALLOWED) {
       return { sid: ace.sid, mask: rights, unknown: true };
     }

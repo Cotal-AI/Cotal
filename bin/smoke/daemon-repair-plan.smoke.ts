@@ -15,6 +15,7 @@ import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpace
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 import * as repairModule from "../daemon/repair.js";
+import { hardenPrivate } from "@cotal-ai/core";
 
 const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
@@ -455,6 +456,26 @@ await cell("the app's request may carry the hand-over fact on the plan and the a
   for (const bad of [{ target: "2.4.0" }, { until: NOW }, { ...fact, path: "/x" }, { target: "../x", until: NOW }, { target: "2.4.0", until: -1 }, { target: "2.4.0", until: 1.5 }, "x"]) {
     assert.throws(() => parseDesktopRequest({ op: "repair-plan", handover: bad }), /invalid/);
   }
+});
+
+await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
+  if (process.platform !== "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "repair-cotal-home-"));
+  const home = join(root, "home"), daemon = join(root, "daemon");
+  const entry = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: home,
+    XDG_CONFIG_HOME: join(root, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+  try {
+    for (const dir of [root, home, daemon]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
+    const grant = spawnSync(join(process.env.SystemRoot!, "System32", "icacls.exe"), [home, "/grant", "*S-1-5-32-545:(M)"], { encoding: "utf8", windowsHide: true, timeout: 10_000 });
+    assert.equal(grant.status, 0, grant.stderr);
+    const result = spawnSync(process.execPath, [entry, "daemon", "repair", "--daemon-home", daemon, "--json"], { env, cwd: root, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const finding = JSON.parse(result.stdout).result.steps.find((step: RepairStep) => step.step === "cotal-home");
+    assert.ok(finding, result.stdout);
+    assert.ok(finding.found.includes(home) && !finding.found.includes(daemon));
+    assert.match(finding.found, /SetSecurityDescriptorSddlForm/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expired one", () => {

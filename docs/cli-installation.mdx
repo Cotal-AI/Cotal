@@ -887,8 +887,9 @@ npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
 folder with the same drive-root ownership and access rules. Before writing protected records,
 Cotal checks the Windows home itself (`%LOCALAPPDATA%\Cotal` by default). If another account can
-change the folder, run the `icacls` command from the error in PowerShell, then retry. If the folder
-is a link or junction, use a real folder instead.
+change the folder, run the PowerShell command from the error, then retry. It replaces the folder's
+access list in one write. Files already inside keep their own access entries. If the folder is a link
+or junction, use a real folder instead.
 
 If connector retention refuses because another account can delete a folder's contents, the npm
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
