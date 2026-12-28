@@ -10,6 +10,7 @@ import { carriesStoredReplyProvenance } from "./endpoint-provenance.js";
 import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
+import { markUnsent } from "./endpoint-error.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
 import { assertDisplayLabelReply } from "./display-label-reply.js";
@@ -101,7 +102,7 @@ function validatedArgs(op: EpVerbOp): Record<string, unknown> | undefined {
     // declare is marked, with the instance the request binds, so a surface that knows both builds can
     // name the version skew and ask that instance which release it runs.
     const property = op.contract.input.validate.errors?.[0]?.additionalProperty;
-    throw new EpEnvelopeError(e.code, e.message, typeof property === "string" ? [{ kind: EP_UNDECLARED_ARG, property, ...(op.bind !== undefined ? { instanceId: op.bind.instanceId } : {}) }] : undefined, "not-executed");
+    throw markUnsent(new EpEnvelopeError(e.code, e.message, typeof property === "string" ? [{ kind: EP_UNDECLARED_ARG, property, ...(op.bind !== undefined ? { instanceId: op.bind.instanceId } : {}) }] : undefined, "not-executed"));
   }
   return args;
 }

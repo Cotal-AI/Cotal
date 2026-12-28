@@ -1,5 +1,49 @@
 # @cotal-ai/auth
 
+## 0.242.0
+
+### Patch Changes
+
+- 342f474: After a lost network comes back, agents on your computer reconnect as soon as the Manager that started them is connected again. Before, an agent could wait up to a minute more.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+- Updated dependencies [a10c1f3]
+- Updated dependencies [1e5db50]
+- Updated dependencies [d9c6652]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/workspace@0.242.0
+  - @cotal-ai/lang@0.242.0
+
+## 0.241.0
+
+### Minor Changes
+
+- 88c7a18: A new capability token, `artifacts-read`, lets an agent open the files attached in the channels it reads and do nothing else with files. It gets the `cotal_artifact_fetch` tool and no tool that sends. `artifacts` is unchanged and still covers both. Grant it in a persona's `capabilities`, at spawn, or with `cotal auth grant --scope`. An earlier release refuses the name in a Manager's launch and in `cotal auth grant --scope`. A connection request cannot ask for it yet; a connection honors it when its grant carries it.
+
+### Patch Changes
+
+- 929af5a: You can stop and take over a retained agent after its capabilities or channel permissions change. A new process starts with the lifecycle's current grant. Seats on a shared host that pins launch permissions still require a matching grant to start again.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+- 959d254: Manager-started agents can now list channel tags with `cotal_tags` when they and everyone who started them hold `tags` and can read the channel.
+- Updated dependencies [8104774]
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [23d118a]
+- Updated dependencies [21eff9d]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [b02cfd2]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+- Updated dependencies [e8f7224]
+- Updated dependencies [fbff164]
+- Updated dependencies [142ef0e]
+- Updated dependencies [e5103d0]
+  - @cotal-ai/lang@0.241.0
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/workspace@0.241.0
+
 ## 0.240.0
 
 ### Minor Changes

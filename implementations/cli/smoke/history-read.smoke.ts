@@ -611,6 +611,40 @@ async function checkWatchHistoryHint(watchedSpace: string): Promise<void> {
     history.status === 0 && targetSpace(history) === watchedSpace && texts(history).includes(text), shown(history));
 }
 
+async function checkReplyHistory() {
+  const target = ["--space", openSpace];
+  const channel = "reply-linkage";
+  const args = ["history", channel, "--json", "--grep", "reply linkage", ...target];
+  const send = async (text: string, parent?: string) => {
+    const sent = await run(["send", "-c", channel, text, "--json", ...target, ...(parent ? ["--reply-to", parent] : [])]);
+    const id = (sent.envelope?.result as { messageId?: string } | undefined)?.messageId;
+    if (sent.status !== 0 || !id) throw new Error(`reply-history fixture could not send: ${sent.stderr}`);
+    return id;
+  };
+  const parent = await send("reply linkage original");
+  const reply = await send("reply linkage retained", parent);
+  const pageMatches = (items: Array<Item & { replyTo?: string }>) =>
+    items.some(item => item.id === parent && !("replyTo" in item)) &&
+    items.some(item => item.id === reply && item.replyTo === parent);
+  const finite = await run(args);
+  check("finite history preserves the reply parent and omits it on the original",
+    finite.status === 0 && pageMatches(finite.envelope?.result?.items ?? []), shown(finite));
+  const live = follow([...args, "--follow"]);
+  const parse = (line: string) => JSON.parse(line) as { type: string; data: Item & { items?: Item[]; replyTo?: string } };
+  try {
+    const ready = await live.until(line => parse(line).type === "snapshot");
+    const snapshot = live.lines.map(parse).find(record => record.type === "snapshot");
+    check("the follow snapshot preserves the reply parent and omits it on the original",
+      ready && pageMatches(snapshot?.data.items ?? []), snapshot);
+    const id = await send("reply linkage live", parent);
+    const seen = await live.until(line => parse(line).type === "event" && parse(line).data.id === id);
+    const event = live.lines.map(parse).find(record => record.type === "event" && record.data.id === id);
+    check("the follow event preserves the reply parent", seen && event?.data.replyTo === parent, event);
+  } finally {
+    await killAndAwaitExit(live.child, "SIGINT");
+  }
+}
+
 async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, timestamp: string) {
   const args = ["history", "general", "--follow", "--json", "--grep", "resume boundary"];
   const parse = (line: string) => JSON.parse(line) as { type: string; data: Item & { items?: Item[] } };
@@ -996,6 +1030,12 @@ try {
   const observer = join(home, "observer.creds");
   writeFileSync(observer, await mintCreds(auth, newIdentity(), "observer"), { mode: 0o600 });
   const asObserver = ["--creds", observer, "--space", space, "--server", servers, "--json"];
+  const restrictedDms = await run(["history", "--dms", ...asObserver]);
+  check("history --dms keeps readable chat and reports a refused DM read as partial",
+    restrictedDms.status === 4 && restrictedDms.envelope?.completeness === "partial" &&
+    restrictedDms.envelope.warnings.filter((w) => w.code === "DM_STREAM_UNREAD").length === 1 &&
+    restrictedDms.envelope.warnings.some((w) => w.code === "DM_STREAM_UNREAD" && /^direct-message history could not be read:.*permissions? violation/i.test(w.message)) &&
+    texts(restrictedDms).includes("deploy started") && !texts(restrictedDms).includes("a private note"), shown(restrictedDms));
   const deniedWrites: [string, string[], RegExp][] = [
     ["channel set", ["channel", "set", "general", "--desc", "x"], /^this observer credential may not write channel metadata in \S+, so nothing was saved: Permissions Violation/],
     ["channel remove", ["channel", "remove", "general", "--yes"], /^this observer credential may not remove channel metadata in \S+, so nothing was removed: Permissions Violation/],
@@ -1060,6 +1100,7 @@ try {
   check("a live follow excludes an event at the time cutoff and emits a later event",
     timedSnap && timedEvent && timedEvents.map((r) => r.data.text).join() === "after the cutoff", timed.lines);
   await checkFollowResume(alice, bob, midpoint);
+  await checkReplyHistory();
 
   const fp = follow(["history", "--follow", "--plain", "--grep", "plain"], measured);
   await fp.until((l) => /replay to new members/.test(l));

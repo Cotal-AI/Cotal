@@ -70,6 +70,7 @@ const { resolveControlTarget, findMesh, findPreparedSpace } = await import("@cot
 const { cliControl } = await import("../src/lib/control.js");
 const { askManagerFolder, managerSelection } = await import("../src/lib/manager-choice.js");
 const { launchServedHere } = await import("../src/commands/spawn.js");
+const { prepareManagedResume, resumePlacement } = await import("../src/commands/spawn-managed-launch.js");
 const { serviceDefinitionStore } = await import("../src/lib/service-definitions.js");
 
 const { check, finish } = createSuite();
@@ -96,7 +97,39 @@ async function pty(args: string[], keys?: string): Promise<{ out: string; code: 
   return { out: clean(out), code: exit?.exitCode };
 }
 
-try {
+async function checkResumePlacement(on: string) {
+  const { registry } = await import("@cotal-ai/core");
+  const { managerMachineId } = await import("@cotal-ai/workspace");
+  const resumeProbe = {
+    kind: "connector" as const, name: "resume-probe", requires: [],
+    resumeTranscript: { find: () => ({ path: join(root, "must-not-be-read.jsonl") }) },
+    buildLaunch: () => { throw new Error("the resume probe must not start an application"); },
+  };
+  registry.register(resumeProbe);
+  try {
+    const target = await resolveControlTarget(flags, "control-caller-privileged", undefined, { onRefusal: "throw" });
+    const answer = await prepareManagedResume(flags, target, undefined, [on], "session", resumeProbe.name).catch(error => ({ error: String(error) }));
+    const sent = "on" in answer && answer.on === on && answer.claim === undefined
+      ? await askManager(cliControl, target.space, target.server, "managerStatus", undefined, answer.target.auth, "owner", 5_000, { instanceId: answer.on }) : undefined;
+    check("a local managed resume pins the verified instance and carries no transcript",
+      sent?.ok === true && sent.managerInstanceId === on && (sent.data as { machine?: string }).machine === managerMachineId(),
+      { error: "error" in answer ? answer.error : sent?.error });
+    const remote = "krudqi08ilzx2viqeh8sv34ygs1surr";
+    const ambiguous = await prepareManagedResume(flags, target, undefined, [on, remote], "session", resumeProbe.name).catch(error => String(error));
+    check("an ambiguous resume refuses and names both Managers", typeof ambiguous === "string" && ambiguous.includes(on) && ambiguous.includes(remote), ambiguous);
+    for (const [label, bound, candidates, locality, expected] of [
+      ["one other Manager gives the explicit pin", undefined, [remote], false, { candidate: remote }],
+      ["unknown locality does not select an instance", undefined, [on], undefined, {}],
+      ["two local Managers do not make an unbound launch safe", undefined, [on, remote], true, {}],
+      ["a bound local launch stays with its own instance when two Managers run here", on, [on, remote], true, { local: on }],
+    ] as const) {
+      const selected = await resumePlacement(bound, candidates, async () => locality);
+      check(label, JSON.stringify(selected) === JSON.stringify(expected), selected);
+    }
+  } finally { registry.unregister(resumeProbe.kind, resumeProbe.name); }
+}
+
+async function run() {
   const up = cli("up", "-d", "--server", SERVER);
   check("the static stack starts", up.status === 0, up.stdout + up.stderr);
   const ps = cli("ps");
@@ -104,6 +137,10 @@ try {
   check("ps names the manager instance and the host it reports", instanceId !== undefined
     && new RegExp(`reported host:\\s*${hostname()}$`, "m").test(ps.stdout + ps.stderr), ps.stdout + ps.stderr);
   const on = instanceId!;
+  if (process.argv.includes("--resume-placement")) {
+    await checkResumePlacement(on);
+    return;
+  }
   const listed = cli("invoke", "manager", "list-dir", "--on", on, "--args", JSON.stringify({ path: inner }));
   check("generic CLI invokes directory listing on the pinned static Manager",
     listed.status === 0 && listed.stdout.includes(inner) && listed.stdout.includes('"directories"'), listed.stdout + listed.stderr);
@@ -175,6 +212,8 @@ try {
   check("a launch that may reach another manager, or that has no root, is left to the manager that serves it",
     !launchServedHere(here, "krudqi08ilzx2viqeh8sv34ygs1surr", undefined) && !launchServedHere(here, undefined, [on, "krudqi08ilzx2viqeh8sv34ygs1surr"])
     && !launchServedHere(here, undefined, undefined) && !launchServedHere({ space: SPACE }, on, undefined));
+
+  await checkResumePlacement(on);
 
   // ── G. spawn/space/service argument and pre-send validation (#7617, #7613, #7607, #7566, #7562) ──
   {
@@ -337,6 +376,10 @@ try {
 
   await checkSpawnPreflight(check);
   console.log("\nSPAWN FOLDER LIVE SMOKE done");
+}
+
+try {
+  await run();
   finish();
 } finally {
   cli("down", "--yes");
