@@ -31,7 +31,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 48;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -111,11 +111,11 @@ async function run(kind: Kind): Promise<void> {
   await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
 
   const channel = "work.shared";
-  const agentOf = async (actor: string, owner = ANN) => {
+  const agentOf = async (actor: string, owner = ANN, reads = [channel]) => {
     const lifecycleUid = mintLifecycleUid(), principal = { owner, actor }, id = newIdentity();
-    await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid }, { subscribe: [], allowSubscribe: [channel] });
-    const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
-    return { ep: await started({ creds, lifecycleUid, consume: undefined, allowSubscribe: [channel], card: { id: id.id, ...principal, name: actor, kind: "agent" } }), who: { ...principal, lifecycleUid } };
+    await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid }, { subscribe: [], allowSubscribe: reads });
+    const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid, allowSubscribe: reads, allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
+    return { ep: await started({ creds, lifecycleUid, consume: undefined, allowSubscribe: reads, card: { id: id.id, ...principal, name: actor, kind: "agent" } }), who: { ...principal, lifecycleUid } };
   };
   const service = async (s: FileSharer, id: Identity = newIdentity(), creds: string | (() => Promise<string>) = () => openFileSharer(s, id)) =>
     started({ creds, lifecycleUid: s.lifecycleUid, card: { id: id.id, owner: DEV_OWNER, actor: s.actor, name: s.actor, kind: "endpoint" } });
@@ -231,14 +231,30 @@ async function run(kind: Kind): Promise<void> {
     return fileSharerState(s);
   }));
   cell("an open that races a close never leaves the lifecycle open", raced.every((s) => s === "closed"), raced);
-  const twin = { ...next, lifecycleUid: mintLifecycleUid() };
-  await openFileSharer(twin, newIdentity());
-  const both = await refusal(putArtifact(successor, randomBytes(200), meta));
+  const twin = { ...next, lifecycleUid: mintLifecycleUid() }, beside = await service(twin);
+  const both = await Promise.all([successor, beside].map((ep) => refusal(putArtifact(ep, randomBytes(200), meta))));
   await closeFileSharer(twin);
-  cell("two open lifecycles of one service are both refused until one is closed", both.startsWith("failed-precondition not-executed put-begin: two live lifecycles") && await refusal(putArtifact(successor, randomBytes(200), meta)) === "ok", both);
-  const local = await agentOf("reader", DEV_OWNER), agentRow = { ...main, ...local.who }, rowOf = async () => (await acls.get(aclKey(principalKey(DEV_OWNER, "reader").key, local.who.lifecycleUid)))!;
-  const was = await rowOf(), taken = await openFileSharer(agentRow, newIdentity()).then(() => "opened", (e: unknown) => e instanceof FileSharerRefused ? e.code : String(e)), is = await rowOf();
-  cell("an agent's lifecycle is not opened as a file sharer, and its rights stay as they were", taken === "not-a-file-sharer" && was.revision === is.revision, taken);
+  cell("two open lifecycles of one service are both refused until one is closed", both.every((r) => r.startsWith("failed-precondition not-executed put-begin: two live lifecycles")) && await refusal(putArtifact(successor, randomBytes(200), meta)) === "ok", both);
+
+  // ---- an agent's lifecycle is not a file sharer's ----
+  const keyOf = (s: FileSharer) => aclKey(principalKey(DEV_OWNER, s.actor).key, s.lifecycleUid), code = (e: unknown) => e instanceof FileSharerRefused ? e.code : String(e);
+  for (const [who, actor, reads] of [["an agent", "reader", [channel]], ["an agent that reads no channel", "silent", []]] as const) {
+    const agent = await agentOf(actor, DEV_OWNER, [...reads]), s: FileSharer = { ...main, actor, lifecycleUid: agent.who.lifecycleUid }, was = await acls.get(keyOf(s));
+    const tried = await Promise.all([openFileSharer(s, newIdentity()), closeFileSharer(s), fileSharerState(s)].map((p) => (p as Promise<unknown>).then(() => "done", code))), is = await acls.get(keyOf(s));
+    cell(`${who} is not opened, closed or read as a file sharer, and its rights stay as they were`, tried.every((r) => r === "not-a-file-sharer") && is?.operation === "PUT" && is.revision === was?.revision, { tried, is: is?.operation });
+  }
+  const lost = (await Promise.all(Array.from({ length: 20 }, async (_, i) => {
+    const s = sharerOf(`contested${i}`);
+    await Promise.all([wait(i * 4).then(() => closeFileSharer(s)).catch(() => {}), provisionAgentDurables(provisionerEp, { owner: DEV_OWNER, actor: s.actor, lifecycleUid: s.lifecycleUid }, { subscribe: [], allowSubscribe: [channel] })]);
+    return (await acls.get(keyOf(s)))?.operation;
+  }))).filter((o) => o !== "PUT");
+  cell("a close that races the first rights of an agent never removes them", lost.length === 0, lost);
+
+  // ---- what is not made ----
+  const foreign = await mintCreds(auth, newIdentity(), "file-sharer", { principal: { owner: ANN, actor: "browser" }, lifecycleUid: mintLifecycleUid() }).then(() => "made", (e: Error) => e.message);
+  cell("the credential is made for no owner but the one that no sign-in gives", foreign.includes(`only under the owner "${DEV_OWNER}"`), foreign);
+  const broken = sharerOf("broken"), unmade = await refusal(openFileSharer(broken, { ...newIdentity(), id: "not-a-key" }));
+  cell("an identity that gets no credential leaves its lifecycle unopened", unmade !== "ok" && await fileSharerState(broken) === "never-opened", unmade);
 }
 
 try {

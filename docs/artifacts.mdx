@@ -230,7 +230,10 @@ await files.start();
 - A closed lifecycle never opens again: `openFileSharer` throws `FileSharerRefused` with the code `closed`. To start
   again, take a new `lifecycleUid`.
 - Save the `actor` and the `lifecycleUid` before the first open. After a crash, `fileSharerState` answers `open`,
-  `closed` or `never-opened` for them, and `closeFileSharer` works in all three. A close can be repeated.
+  `closed` or `never-opened` for them, and `closeFileSharer` works in all three. A close can be repeated. On a
+  clustered broker the answer of `fileSharerState` can be a moment old.
+- All three functions throw `FileSharerRefused` with the code `not-a-file-sharer` for the lifecycle of an agent, and
+  leave its rights as they were.
 - It runs under the owner `local`, which no sign-in gives. So no person, agent or chat of a signed-in space can have
   its name. On a mesh without sign-in, choose a name that no agent has.
 - Give each lifecycle an `actor` of its own, for example one that contains the `lifecycleUid`. While one name has two

@@ -25,7 +25,8 @@ export interface FileSharer {
 
 export type FileSharerState = "open" | "closed" | "never-opened";
 
-/** `openFileSharer` was refused. Nothing was written and no credential was made. */
+/** The lifecycle was closed for good (only opening it says so), or its row is not a file sharer's, as an agent's is not.
+ *  The row was not changed, and no credential was returned. */
 export class FileSharerRefused extends Error {
   constructor(readonly code: "closed" | "not-a-file-sharer", message: string) { super(message); }
 }
@@ -34,46 +35,64 @@ export class FileSharerRefused extends Error {
  *  that is valid for one hour. It can store a file, share it with one agent and end that share. A closed
  *  lifecycle is refused for good. Pass this call as an endpoint's `creds` source to renew in time. */
 export async function openFileSharer(sharer: FileSharer, identity: Identity): Promise<string> {
-  await withRow(sharer, async (kv, key) => {
-    let lost: unknown;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const row = await kv.get(key);
-      const state = stateOf(row);
-      if (state === "closed") throw new FileSharerRefused("closed", `the file sharer ${key} is closed; open a new lifecycle`);
-      if (state === "other") throw new FileSharerRefused("not-a-file-sharer", `${key} holds the read rights of an agent; a file sharer needs a name of its own`);
-      const next: AclRecord = { allowSubscribe: [], issuedAllowSubscribe: [], revision: (row?.json<AclRecord>().revision ?? 0) + 1, updatedAt: Date.now() };
-      // Not `kv.create`, which writes over the mark that a close leaves. At this revision only the state just read is replaced.
-      try { return void await kv.put(key, new TextEncoder().encode(JSON.stringify(next)), { previousSeq: row?.revision ?? 0 }); }
-      catch (e) { if (!isCasLoss(e)) throw e; lost = e; }
-    }
-    throw new Error(`the file sharer ${key} kept changing while it was opened; try again`, { cause: lost });
+  // Signed first, which needs no broker, so that a refused identity leaves the lifecycle as it was.
+  const creds = await mintCreds(sharer.auth, identity, "file-sharer", { principal: { owner: DEV_OWNER, actor: sharer.actor }, lifecycleUid: sharer.lifecycleUid });
+  await changeRow(sharer, async (kv, key, row) => {
+    if (row && removed(row)) throw new FileSharerRefused("closed", `the file sharer ${key} is closed; open a new lifecycle`);
+    await putRow(kv, key, row);
   });
-  return mintCreds(sharer.auth, identity, "file-sharer", { principal: { owner: DEV_OWNER, actor: sharer.actor }, lifecycleUid: sharer.lifecycleUid });
+  return creds;
 }
 
 /** Close a file sharer for good and return once the broker confirmed it. The file service then refuses its next
  *  command. One that began before may still finish, and files it shared stay with their recipients. Closing again does
- *  the same, and closing one that was never opened keeps it from being opened later. */
+ *  the same, and closing one that was never opened keeps it from being opened later. An agent's lifecycle is refused. */
 export function closeFileSharer(sharer: FileSharer): Promise<void> {
-  return withRow(sharer, (kv, key) => kv.purge(key));
-}
-
-/** What the broker holds for this lifecycle. */
-export function fileSharerState(sharer: FileSharer): Promise<FileSharerState> {
-  return withRow(sharer, async (kv, key) => {
-    const state = stateOf(await kv.get(key));
-    if (state === "other") throw new FileSharerRefused("not-a-file-sharer", `${key} holds the read rights of an agent`);
-    return state;
+  return changeRow(sharer, async (kv, key, row) => {
+    if (row && removed(row)) return;
+    // A purge cannot require that the key is still empty, so a lifecycle that was never opened gets its row first.
+    await kv.purge(key, { previousSeq: row?.revision ?? await putRow(kv, key, row) });
   });
 }
 
-function stateOf(row: KvEntry | null): FileSharerState | "other" {
-  if (!row) return "never-opened";
-  if (row.operation !== "PUT") return "closed";
-  try {
-    const { allowSubscribe, issuedAllowSubscribe } = row.json<AclRecord>();
-    return allowSubscribe.length === 0 && issuedAllowSubscribe?.length === 0 ? "open" : "other";
-  } catch { return "other"; }
+/** What the broker holds for this lifecycle. On a clustered broker the answer can be a moment old. Opening and closing
+ *  do not rely on it: each writes only over the row it read. */
+export function fileSharerState(sharer: FileSharer): Promise<FileSharerState> {
+  return withRow(sharer, async (kv, key) => {
+    const row = await readRow(kv, key);
+    return !row ? "never-opened" : removed(row) ? "closed" : "open";
+  });
+}
+
+const removed = (row: KvEntry): boolean => row.operation !== "PUT";
+
+/** This lifecycle's row, or its mark after a close. An agent that reads no channel has the same empty lists, so only
+ *  {@link AclRecord.fileSharer} says that the row is a file sharer's. */
+async function readRow(kv: KV, key: string): Promise<KvEntry | null> {
+  const row = await kv.get(key);
+  if (!row || removed(row)) return row;
+  let own = false;
+  try { own = row.json<AclRecord>().fileSharer === true; } catch { /* unreadable: not this service's */ }
+  if (!own) throw new FileSharerRefused("not-a-file-sharer", `the rights row of ${key} is not a file sharer's; a file sharer needs a name that no agent has`);
+  return row;
+}
+
+/** Write the row of an open file sharer over exactly `row`. Not `kv.create`, which writes over the mark of a close. */
+function putRow(kv: KV, key: string, row: KvEntry | null): Promise<number> {
+  const next: AclRecord = { allowSubscribe: [], issuedAllowSubscribe: [], fileSharer: true, revision: (row?.json<AclRecord>().revision ?? 0) + 1, updatedAt: Date.now() };
+  return kv.put(key, new TextEncoder().encode(JSON.stringify(next)), { previousSeq: row?.revision ?? 0 });
+}
+
+/** Run `act` on the row just read, and again when the row changed in between. */
+function changeRow(sharer: FileSharer, act: (kv: KV, key: string, row: KvEntry | null) => Promise<unknown>): Promise<void> {
+  return withRow(sharer, async (kv, key) => {
+    let lost: unknown;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { return void await act(kv, key, await readRow(kv, key)); }
+      catch (e) { if (!isCasLoss(e)) throw e; lost = e; }
+    }
+    throw new Error(`the file sharer ${key} kept changing; try again`, { cause: lost });
+  });
 }
 
 /** Run `act` on this lifecycle's row, over a credential that reaches no other lifecycle's. */

@@ -68,8 +68,9 @@ export type Profile =
   // The person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21): the
   // `owner` rows and their reply read, nothing else. Only the person's own command mints it.
   | "agent-caller"
-  // A service that stores files and gives each to one agent (SPEC 13.23): five `artifacts` commands
-  // and their replies, nothing else. Its access ends with its rights row ({@link openFileSharer}).
+  // A service that stores files and gives each to one agent (SPEC 13.23): six `artifacts` commands
+  // (`describe` is one), their replies, a contract by its digest and its own inbox, nothing else. Its
+  // access ends with its rights row ({@link openFileSharer}).
   | "file-sharer"
   // v0.4 control surface (SPEC §13.9): the per-instance endpoint serve credential — EXACTLY the
   // instance's registered rails + epoch-pinned egress, no agent baseline. Consumes only an

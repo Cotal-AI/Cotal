@@ -9644,18 +9644,21 @@ caller can read at that moment.
 
 **Service callers.** The space's issuance authority MAY issue the credential profile `file-sharer` to a
 service that stores files and gives each to one agent. It MUST bind the credential to an actor of the
-service's own under the reserved owner `local`, which no sign-in gives, and to one lifecycle. The credential holds request rows for `put-begin`,
-`put-chunk`, `put-commit`, `share` and `unshare` and for this endpoint's `describe`, their reply read, the
-read of an endpoint contract by its digest (§13.7) and its own inbox. It MUST grant no other request row
-and carry no capability token. In that space its principal MUST NOT be authorized to spawn agents, start
-workflow runs, serve as an agent's authority parent, or grant another principal capabilities, channel
-permissions or endpoint commands. These restrictions do not prevent a `share`
-from giving its recipient access to that file. The lifecycle's read-ACL row names no channel. Issuing the
-credential MUST refuse a lifecycle whose row was removed, a renewal included, and its lifetime MUST be
-bounded. Removing the row ends the credential's access: the caller fence below refuses every command that
-starts after it, and one that passed the fence before may still complete. The authority MUST be able to
-end a lifecycle that was never opened, so that it cannot be opened later. A share that the service made
-stays with its recipient. Every caller check in this section still applies.
+service's own under the reserved owner `local`, which no sign-in gives, and to one lifecycle. The
+credential holds request rows for `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and for
+this endpoint's `describe`, their reply read, the read of an endpoint contract by its digest (§13.7) and
+its own inbox. It MUST grant no other request row and carry no capability token. In that space its
+principal MUST NOT be authorized to spawn agents, start workflow runs, serve as an agent's authority
+parent, or grant another principal capabilities, channel permissions or endpoint commands. These
+restrictions do not prevent a `share` from giving its recipient access to that file. The lifecycle's
+read-ACL row names no channel and is marked as a file sharer's, because the row of an agent that reads
+no channel names none either. Issuing the credential and ending its lifecycle MUST refuse a row without
+that mark and leave it as it is. Issuing the credential, a renewal included, MUST also refuse a
+lifecycle whose row was removed. The credential's lifetime MUST be bounded. Removing the row ends the
+credential's access: the caller fence below refuses every command that starts after it, and one that
+passed the fence before may still complete. The authority MUST be able to end a lifecycle that was never
+opened, so that it cannot be opened later. A share that the service made stays with its recipient. Every
+caller check in this section still applies.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
