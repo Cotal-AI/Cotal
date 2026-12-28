@@ -14,7 +14,7 @@ test("a question names what it stops, and says that conversation history can be 
   assert.deepEqual(said("restart", { lines: [host, writer] }), [["Restarting can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", writer.label], ["These spaces are still connecting. They start over with the background service:", "Acme"]]);
   assert.deepEqual(said("stop", { lines: [writer] }), [["Stopping the background service can interrupt work in progress. Some agents may lose their conversation history. Affected agents:", writer.label]]);
   assert.deepEqual(said("stop", { lines: [host] }), [["These spaces are still connecting, and that stops:", "Acme"]]);
-  assert.deepEqual(said("remove", { lines: [writer, host] }).slice(1), [["Running now:", writer.label], ["Still connecting:", "Acme"]]);
+  assert.deepEqual(said("remove", { lines: [writer, host] }).slice(1), [["Your spaces may still list this computer."], ["Running now:", writer.label], ["Still connecting:", "Acme"]]);
   assert.deepEqual(serviceRuns(own({ lines: [host] })), [{ text: "Still connecting:", items: ["Acme"] }], "it doesn't say that no agents run while a space connects");
   assert.deepEqual(serviceRuns(own({ lines: [{ ...host, label: "'s agent host" }] })), [{ text: "Still connecting:", items: ["'s agent host"] }], "a space without a name still has a line of its own");
   assert.deepEqual(serviceRuns(own({ lines: [host], heldAgents: { state: "unknown" } })).at(-1), { text: "Cotal couldn\u2019t check whether other agents are running." });
@@ -26,7 +26,7 @@ test("agents that could not be read are said for Stop, Restart and Remove alike,
     assert.deepEqual(said(what, { lines: null }).at(-1), [UNREAD], what);
     assert.deepEqual(said(what, { lines: [] }).at(-1), ["No agents are running."], what);
     assert.deepEqual(said(what, { lines: [writer] }, true).at(-1), [READING], `${what}: a list from before is not shown while it is read again`);
-    assert.equal(said(what, undefined).length, what === "remove" ? 2 : 1, what);
+    assert.equal(said(what, undefined).length, what === "remove" ? 3 : 1, what);
   }
   assert.match(said("remove", undefined)[0]![0]!, /^The background service and the agents it runs on this computer stop\./);
 });

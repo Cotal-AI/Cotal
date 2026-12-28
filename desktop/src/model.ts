@@ -182,7 +182,7 @@ export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? 
 /** The same for what may be no address, which has none. */
 const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; desiredRevision?: number; spaces: ComputerSpace[] }
 
 /** The service tries to reach the account's host again. */
 export const isAway = ({ cloud }: Pick<ComputerAccount, "cloud">): boolean => cloud?.state === "retrying";

@@ -81,11 +81,26 @@ function named(lines: readonly ServiceLine[], agents: string, connecting: string
 }
 
 const REMOVE = "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running, and your sign-in and spaces stay in Cotal.";
+const COMPUTERS = "To remove it there, go to Computers in Cotal Cloud.";
+
+export interface RemainingComputerSpaces {
+  readonly names?: readonly string[];
+  readonly cloud?: "only" | "some";
+}
+
+/** Nothing when Cotal knows that no space lists this computer. */
+export function remainingComputers({ names, cloud }: RemainingComputerSpaces = {}): string | undefined {
+  if (names?.length === 0) return undefined;
+  const listing = !names ? "Your spaces may still list this computer."
+    : names.length === 1 ? `${names[0]} still lists this computer.` : `These spaces still list this computer: ${new Intl.ListFormat("en").format(names)}.`;
+  return cloud === "only" ? `${listing} ${COMPUTERS}` : cloud === "some" ? `${listing} For the spaces on Cotal Cloud, go to Computers there.` : listing;
+}
 
 /** What the person reads before Stop, Restart or Remove, wherever they chose it: the agents by name, or that they could not be read. It
  *  never holds the answer back. While the agents are being read it says so, and shows no list that may be out of date. */
-export function serviceQuestion(what: ServiceAction, portrait: ServicePortrait | undefined, looking: boolean): Part[] {
-  const say = (...parts: Part[]) => what === "remove" ? [{ text: REMOVE }, ...parts] : parts;
+export function serviceQuestion(what: ServiceAction, portrait: ServicePortrait | undefined, looking: boolean, remaining?: RemainingComputerSpaces): Part[] {
+  const listed = remainingComputers(remaining);
+  const say = (...parts: Part[]) => what === "remove" ? [{ text: REMOVE }, ...(listed ? [{ text: listed }] : []), ...parts] : parts;
   if (looking) return say({ text: "Checking which agents are running. Any that are will stop." });
   if (!portrait?.lines) return say({ text: "Cotal couldn\u2019t check which agents are running. Any that are will stop." }, ...heldCount(portrait));
   const { lines, heldAgents: held } = portrait, more: Part[] = heldCount(portrait);

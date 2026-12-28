@@ -227,7 +227,7 @@ function BackgroundService() {
           </>)}
           rescue={!ask && !absent && !stopped && operation?.state === "failed" && uncertain(operation.error) && button("stop", "Stop")}
           below={ask && (expired ? <Ask key={ask} lead="The background service changed in the meantime" parts={CHANGED} confirm="Check again" harmless onConfirm={() => app.askAgain()} onCancel={() => app.ask()} />
-            : <Ask key={ask} lead={QUESTIONS[ask]} parts={serviceQuestion(ask, portrait, looking)} confirm={CONFIRM[ask]} onConfirm={() => app.answer()} onCancel={() => app.ask()} />)}>
+            : <Ask key={ask} lead={QUESTIONS[ask]} parts={serviceQuestion(ask, portrait, looking, ask === "remove" ? app.spacesStillListingComputer() : undefined)} confirm={CONFIRM[ask]} onConfirm={() => app.answer()} onCancel={() => app.ask()} />)}>
           {notice ?? portrait?.location}
           {elsewhere && <span className="block">{stopped ? "Another copy of Cotal set it up. Choose Use this app to run it from here." : "Another copy of Cotal set it up. This app can stop it, but can't restart or remove it."}</span>}
           {runs.map(({ text, items }) => <div key={text}>{text}{items && <ul className="max-h-40 list-disc overflow-auto pl-5">{items.map((item, at) => <li key={at} className="break-words">{item}</li>)}</ul>}</div>)}

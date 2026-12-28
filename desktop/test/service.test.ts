@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
-import { serviceRuns } from "../src/service-manage.ts";
+import { remainingComputers, serviceQuestion, serviceRuns } from "../src/service-manage.ts";
 import { serviceTitle, unsureOf } from "../src/state/service.ts";
-import { agent, CLOUD, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
 
 test("what the window knows about the service follows from how it answers", async context => {
   const cases: [string, Refused, string, boolean][] = [
@@ -411,6 +411,44 @@ test("only the answer that belongs to it ends a Stop, a Restart or a Remove", as
     await press(end);
     assert.deepEqual([it.state("service"), app.window.get().ask], [undefined, undefined], what);
   }
+});
+
+for (const mode of ["current", "self-hosted", "mixed", "none", "missing", "stale", "failed"] as const) test(`Remove describes the spaces that still list the computer: ${mode}`, async context => {
+  const cloud = account([connected("acme"), connected("team"), connected("off", { desired: false })], { desiredRevision: 4 });
+  const self = account([connected("lab")], { idpUrl: "https://self.example/api/auth", desiredRevision: 3 });
+  const none = account([connected("off", { desired: false })], { desiredRevision: 5 });
+  const known = working({ account: mode === "self-hosted" ? self : mode === "none" ? none : mode === "mixed" ? { ...cloud, accounts: [cloud, self] } : cloud });
+  const it = stage(context, mode === "missing" ? working({ account: undefined }) : known), { app } = it;
+  app.spaces.set({ names: { acme: "Acme Research", team: "Team space" } });
+  await app.service.read();
+  if (mode === "stale") { it.status = silent(); await app.service.read(); }
+  const expected = mode === "current" || mode === "failed" ? { names: ["Acme Research", "Team space"], cloud: "only" as const }
+    : mode === "self-hosted" ? { names: ["lab"], cloud: undefined }
+    : mode === "none" ? { names: [], cloud: "only" as const }
+    : mode === "mixed" ? { names: ["Acme Research", "Team space", "lab"], cloud: "some" as const } : undefined;
+  assert.deepEqual(app.spacesStillListingComputer(), expected);
+  const phrase = remainingComputers(expected);
+  if (mode === "self-hosted" || mode === "missing" || mode === "stale") assert(!phrase?.includes("Cotal Cloud"));
+  if (mode === "self-hosted") assert.equal(phrase, "lab still lists this computer.");
+  if (mode === "mixed") assert(phrase?.endsWith("For the spaces on Cotal Cloud, go to Computers there."));
+  const question = serviceQuestion("remove", undefined, true, expected);
+  assert.equal(phrase === undefined, mode === "none");
+  assert.equal(question.length, mode === "none" ? 2 : 3);
+  assert.equal(question.some(part => part.text === phrase), mode !== "none");
+  app.ask("remove");
+  await settle();
+  it.replies["remove-service"] = undefined;
+  app.answer();
+  await settle();
+  if (mode === "failed") it.last("remove-service").answer(refused("DEPENDENCY_UNAVAILABLE"));
+  else {
+    it.status = nothingSetUp();
+    it.last("remove-service").answer({ state: "removed" });
+  }
+  await settle();
+  const notices = app.window.get().notices.map(notice => notice.text);
+  if (mode === "failed") assert(!notices.some(text => text.includes("Computers in Cotal Cloud")));
+  else assert(notices.includes(mode === "none" ? "The background service was removed." : `The background service was removed. ${phrase}`));
 });
 
 test("Restart can't be taken back once it is asked for, so the way out only stops waiting", async context => {

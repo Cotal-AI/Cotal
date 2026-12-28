@@ -3,7 +3,7 @@ import { codeOf, uncertain, unknownToService, type Answer, type Options } from "
 import { pause, within } from "../lib/pause";
 import { Store } from "../lib/store";
 import { DaemonRefusal, type AskedRun } from "../model";
-import { readPortrait, servicePortraitLine, stoppedNotice, type ServicePortrait } from "../service-manage";
+import { readPortrait, remainingComputers, servicePortraitLine, stoppedNotice, type RemainingComputerSpaces, type ServicePortrait } from "../service-manage";
 import type { Status } from "../space-rows";
 import { observeSilence, silenceDueAt, type Silence } from "../surface-hold";
 import { newerVersion } from "../updates";
@@ -355,7 +355,7 @@ export class Service extends Store<ServiceState> {
   }
 
   /** Only after the person answered what it stops, also when they try a failed one again. */
-  remove(agents: readonly string[] = [], run: AskedRun = "none"): Promise<void> {
+  remove(agents: readonly string[] = [], run: AskedRun = "none", remaining?: RemainingComputerSpaces): Promise<void> {
     return this.app.operations.run("service", { label: "Removing the background service…", failure: "The background service is still set up", way: "leave", turns: "off", again: error => void (uncertain(error) ? this.check() : this.app.ask("remove")) }, async ({ live }) => {
       const removed = this.app.bridge.request({ op: "remove-service", confirm: true, agents: [...agents], run });
       if (await this.replaced("remove", removed, live)) return;
@@ -363,6 +363,7 @@ export class Service extends Store<ServiceState> {
       await this.done(await removed, ["removed", "absent"]);
       await this.read();
       await this.look();
+      if (live()) this.app.tell(["The background service was removed.", remainingComputers(remaining)].filter(Boolean).join(" "));
     });
   }
 
