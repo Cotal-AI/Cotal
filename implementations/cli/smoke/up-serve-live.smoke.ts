@@ -27,9 +27,10 @@ import {
   canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, recordMesh, REVOCATION_PRUNE_MARGIN_SEC, SERVE_CHOICE_RECORD, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { servedOrWithout } from "../src/lib/delivery-proc.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 22;
+const EXPECTED = 24;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -200,6 +201,18 @@ try {
   started = true;
   check("a root that retained no system seed starts without files, says why and how to get them, and succeeds",
     without.code === 0 && (await serveState()).bound !== true && /runs without files: .*kept no system signing seed/.test(without.err) && /cotal up --rotate-sys --serve artifacts/.test(without.err) && findMesh(space)?.serve === undefined, { code: without.code, err: without.err, mesh: findMesh(space) });
+
+  // ---- the registration itself fails: only a start that nobody asked to serve goes on ----
+  const running = findMesh(space)!;
+  const broken = async () => { throw new Error("the store refused"); };
+  recordMesh({ ...running, serve: ["artifacts"] });
+  await assert.rejects(servedOrWithout(space, false, broken), /the store refused/);
+  check("a failed registration ends a start that was asked to serve, and the mesh keeps the choice", findMesh(space)?.serve?.[0] === "artifacts");
+  const said: string[] = [], print = console.error;
+  console.error = (line: string) => { said.push(line); };
+  try { await servedOrWithout(space, true, broken); } finally { console.error = print; }
+  check("a failed registration nobody asked for leaves the start running without files, says why, and the next start tries again",
+    said.length === 1 && said[0] === `! space "${space}" runs without files: the store refused. Messages and agents work as before.` && findMesh(space)?.serve === undefined && findMesh(space)?.server === running.server, said);
   await down("downWithout");
 
   // ---- the controller-owned route: a prepared root starts as exact controller members ----
