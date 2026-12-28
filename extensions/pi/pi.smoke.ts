@@ -1351,7 +1351,6 @@ for (const assistant of [
       bind(): void {},
       onSessionStart(): void { starts++; },
     },
-    personaCleaned: true,
   };
   root[symbol] = new Map([["reload-fixture\0reload-actor", runtime]]);
   process.env.COTAL_SPACE = "reload-fixture";
@@ -1397,7 +1396,9 @@ for (const assistant of [
       userAuth: { owner: "owner", actor: "actor", sentinelCredsPath: "/tmp/sentinel", bearerCmd: ["token"] },
     });
     ok(launch.args.includes("flag/model") && !launch.args.includes("file/model"), "spawn model overrides the agent file model");
-    ok(launch.args.includes("--append-system-prompt"), "the frontmatter-stripped persona is forwarded by file");
+    const personaFile = launch.args[launch.args.indexOf("--append-system-prompt") + 1]!;
+    ok(readFileSync(personaFile, "utf8") === "Persona body" && launch.artifacts?.includes(dirname(personaFile)) === true,
+      "the frontmatter-stripped persona is forwarded by a file that the launcher owns");
     // `LaunchSpec.env` is optional on the interface; a managed Pi launch always carries one, so
     // bind it once and assert that, rather than reading through an optional at every cell.
     const env = launch.env;
@@ -1449,7 +1450,7 @@ for (const assistant of [
       "managed Pi launch env carries the exact session-state path",
     );
     ok(launch.args.some((arg) => arg.endsWith("spawn-entry.js")), "managed Pi launches use the dedicated bundled entry");
-    if (env.COTAL_PI_PERSONA_FILE) rmSync(dirname(env.COTAL_PI_PERSONA_FILE), { recursive: true, force: true });
+    rmSync(dirname(personaFile), { recursive: true, force: true });
 
     assert.throws(
       () => piConnector.buildLaunch({ space: "test", name: "pi", events: false, creds: "creds", userAuth: { owner: "o", actor: "a", sentinelCredsPath: "s", bearerCmd: ["b"] } }),
