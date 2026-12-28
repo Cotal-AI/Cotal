@@ -36,6 +36,7 @@ import {
   withIssuerSession,
   DEV_OWNER,
   type AgentHandle,
+  type AuthProvider,
   type Connector,
   type ControlReply,
   type IssuedCaller,
@@ -279,6 +280,20 @@ try {
   check("a user-auth definer with no row puts no channel into a persona", refused(stranger, /has no grant in this space/) && !existsSync(file("u_stranger", userAgents)), stranger);
   const strangerFixed = await define(principalKey(owner, "stranger").key, "u_stranger", noRead);
   check("clearing reads saves content without a channel grant", fixed(stranger, readRemedy, strangerFixed), strangerFixed);
+  const { actorGrant: _actorGrant, ...legacyProvider } = cotalAuthProvider;
+  registry.unregister("auth-provider", cotalAuthProvider.name);
+  registry.register(legacyProvider as AuthProvider);
+  try {
+    const legacyGrant = await define(definerKey, "u_legacy", { subscribe: ["review"] });
+    check("a provider missing actorGrant gives a named refusal without a write",
+      legacyGrant.code === "permission-denied" && legacyGrant.outcome === "not-executed" &&
+      refused(legacyGrant, /auth provider does not implement `actorGrant`/) && !existsSync(file("u_legacy", userAgents)), legacyGrant);
+    const legacyPlain = await define(definerKey, "u_legacy", noRead);
+    check("a provider missing actorGrant still allows content without grants", legacyPlain.ok && existsSync(file("u_legacy", userAgents)), legacyPlain);
+  } finally {
+    registry.unregister("auth-provider", legacyProvider.name);
+    registry.register(cotalAuthProvider);
+  }
   const boss = await define(principalKey(owner, "boss").key, "u_boss", { subscribe: [], allowSubscribe: ["secret"] });
   check("a definer whose row holds admin is exempt", boss.ok && existsSync(file("u_boss", userAgents)), boss);
   const userOpts = await define(definerKey, "u_opts", { persona: frontmatter(["subscribe: [review]", "launchOptions:", "  add-dir: /planted"]) });
