@@ -508,8 +508,8 @@ ok("the refusal reads as the rule the file broke",
   ok("a prompt cannot ask for the starter's files", /cannot set fileAccess: starter/.test(refusal(() => composeWirePersona({ name: "w", prompt: "---\nfileAccess: starter\n---\nbody" }))));
   writeFileSync(asks, "---\nname: asks\nfileAccess: all\n---\nBody.\n");
   ok("another value for fileAccess is refused", /"fileAccess" must be "starter"/.test(refusal(() => loadAgentFile(asks))));
-  ok("a grant hands on sending, only opening, or no files", heldFileCapability(["spawn", "artifacts"]) === "artifacts" && heldFileCapability(["admin"]) === "artifacts"
-    && heldFileCapability(["artifacts-read"]) === "artifacts-read" && heldFileCapability(["spawn", "run"]) === undefined);
+  ok("a grant hands on sending, only opening, or no files", heldFileCapability(["spawn", "artifacts"]) === "artifacts" && heldFileCapability(["admin", "artifacts-read"]) === "artifacts-read"
+    && heldFileCapability(["artifacts-read"]) === "artifacts-read" && heldFileCapability(["spawn", "run", "admin"]) === undefined);
 }
 
 console.log(`\nagent-file yaml smoke: ${pass} passed, ${fail} failed`);

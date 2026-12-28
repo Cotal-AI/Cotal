@@ -18,6 +18,12 @@ Agents that already run keep what they have. With an older Manager or an older c
 The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
 `cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
 
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. The team keeps what it got at its start, also when your own permission is taken away later. A team that already runs keeps what it has, and this makes none of its agents stale.
+
+A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
+
+A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
+
 ## The default persona's channel access
 
 Setup, local `up`, and a default launch update an untouched copy of either older shipped template. Edited files stay as written. The new file uses `channelAccess: starter` and starts with `subscribe: []`.
@@ -74,6 +80,14 @@ client can verify the listing generation's resolve permission from its own crede
 `cotal_describe` can display the registry's command contracts without a pinned describe.
 `cotal_invoke` still requires a supported instance that answers a pinned `describe`.
 Explicit instance routes and reserved endpoints keep their direct discovery paths.
+
+## Switching service request admission on or off
+
+When a host enables service request admission, an existing connection keeps its listing and its
+recorded permissions until the caller obtains a new generation. When the host switches it off or
+returns to stock that predates it, a same-name reconnect can lose its listing or be refused if a
+listing is required; the managed endpoint rebuilds with a fresh connection name after a terminal
+close, while a client that keeps reusing the old name should open a fresh connection.
 
 ## Terminal sessions verified against the manager's signing key
 

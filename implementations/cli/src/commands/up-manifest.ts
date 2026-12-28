@@ -12,7 +12,7 @@ import { canonicalServer } from "../lib/broker-service.js";
 import { clearManagerArtifacts, managerLogDisplayPath, stopManager } from "../lib/manager-proc.js";
 import { ManifestError, formatIssue, loadManifest, type PreparedManifest } from "../lib/manifest/index.js";
 import { UnusableFile } from "../lib/unusable-file.js";
-import { buildLaunchSpec, genRunId, manifestToChannels, preflightConnectors, writeLaunchSpec } from "../lib/manifest/apply.js";
+import { buildLaunchSpec, genRunId, manifestToChannels, preflightConnectors, teamFilePermission, writeLaunchSpec } from "../lib/manifest/apply.js";
 import { writeFreshTeamAttempt, writeFreshTeamSummary } from "../lib/team-fresh.js";
 import { renderUpPlan, renderInherited, renderWarnings } from "../lib/manifest/render.js";
 import { idpUrlProblem, serverUrlProblems } from "../lib/manifest/resolve.js";
@@ -375,7 +375,7 @@ export async function upManifest(file: string, opts: UpManifestFlags): Promise<v
   // derivation material doesn't exist yet; ensure it just-in-time (authSetup + prepareServer are
   // idempotent ensure-* — the same contract the refresh-heal path already rides). Not logged in /
   // no provider = the exact recovery sentence, before anything boots.
-  let owner: string | undefined;
+  let owner: string | undefined, files = await teamFilePermission(open ? "open" : userAuth ? "user" : "auth");
   if (userAuth) {
     try {
       mkdirSync(cotalPath("nats"), { recursive: true, mode: 0o700 });
@@ -384,6 +384,7 @@ export async function upManifest(file: string, opts: UpManifestFlags): Promise<v
       // per `up -f --rotate-sys` and retire the account the first pass just minted creds against.
       const setup = await authSetup(cotalPath("nats"), server, m.space, host, userAuth, assertServesDialHost(opts.transport, new URL(server).hostname), false, undefined, opts.freshTeamBoot);
       owner = await resolveAuthProvider().ownerForLogin({ store: workspaceSecretStore(cotalRoot()), dir: setup.stateDir!, space: m.space });
+      files = await teamFilePermission("user", { provider: resolveAuthProvider(), dir: setup.stateDir!, owner });
     } catch (e) {
       if (opts.freshTeamBoot) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the fresh user-auth owner preparation did not confirm; trust or provider state may have changed, but no launch spec or listener was requested", { target: { space: m.space, deploymentId, root: cotalRoot() }, remedy: "inspect the retained boot intent, trust state and login before deciding another action; do not repeat an uncertain preparation" });
       stderrLine("✗ ", `${(e as Error).message}`, c.red);
@@ -402,7 +403,7 @@ export async function upManifest(file: string, opts: UpManifestFlags): Promise<v
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the fresh boot's bind address was not confirmed after owner preparation; no launch spec or listener was requested, but its retained intent and any prepared trust were not discarded", { target: { space: m.space, deploymentId, server: brokerAddressForDisplay(server) ?? "not displayable" }, remedy: "inspect the exact retained intent, trust state and address before deciding another boot; this bind probe does not reserve the listener" }); }
   }
   let specPath: string;
-  try { specPath = writeLaunchSpec(cotalRoot(), buildLaunchSpec(eff, deploymentId, owner)); }
+  try { specPath = writeLaunchSpec(cotalRoot(), buildLaunchSpec(eff, deploymentId, owner, files)); }
   catch (error) {
     if (opts.freshTeamBoot) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the fresh boot intent was recorded, but launch-spec creation did not confirm its outcome; no broker launch was attempted and the intent remains for inspection", { target: { space: m.space, deploymentId, root: cotalRoot() }, remedy: "inspect the original intent and launch-spec path before another boot; no effect was retried" });
     throw error;

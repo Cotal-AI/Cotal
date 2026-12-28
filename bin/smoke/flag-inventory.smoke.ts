@@ -385,6 +385,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   "auth-service": {
     flags: [
+      "admit-service-requests:boolean",
       // `--advertised-server` (2026-08): rides the public bundle, so it is threaded from `up` to
       // this daemon and must appear in both inventories.
       "advertised-server:string",
@@ -405,6 +406,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   "__daemon-auth-service": {
     flags: [
+      "admit-service-requests:boolean",
       "advertised-server:string", "agent-provisioning-url:string", "callout-only:boolean",
       "exchange-public-port:string", "exchange-public-url:string", "exchange-trusted-proxy:boolean",
       "port:string", "registry:boolean", "server:string", "service-endpoints:boolean", "space:string", "auth-timeout:string", "spaces:string",
@@ -438,6 +440,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // startup child `setup --start` execs. Each takes only the arguments its launcher writes.
   "__service-auth": {
     flags: [
+      "admit-service-requests:boolean",
       "advertised-server:string", "agent-provisioning-url:string", "exchange-public-port:string",
       "exchange-public-url:string", "exchange-trusted-proxy:boolean", "launch-request:string", "port:string",
       "ready-file:string", "registry:boolean", "root:string", "server:string", "service-endpoints:boolean", "service-instance:string",

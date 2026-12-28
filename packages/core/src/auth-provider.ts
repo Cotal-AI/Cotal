@@ -537,9 +537,10 @@ export interface AuthProvider extends Extension {
   /**
    * Read-only FRESH read of one granted principal's scope and channel lists, `undefined` when it
    * holds no grant (fail-closed, as {@link actorScope}). Never a mint, never a write. The manager's
-   * `define-persona` bounds a persona's capabilities and channel lists against it.
+   * `define-persona` bounds a persona's capabilities and channel lists against it. `kind` says whose row it is: a
+   * managed agent can carry the actor name of a person who holds no grant.
    */
-  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
+  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ kind: "interactive" | "managed-agent"; scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
   /**
    * Remove this provider's SECRET material for a space from the given store — the DELETE half of
    * the seam pair (every kind that reads and writes through a {@link SecretStore} must be
