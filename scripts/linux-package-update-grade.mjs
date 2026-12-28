@@ -187,7 +187,7 @@ export const seatFrameFiles = {
     'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
     'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
     'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',
-    'service-authority-limits.js', 'service-gate.js', 'service-request-admission.js', 'session-browser.js', 'session-terminal-frames.js', 'settled-adds.js',
+    'service-authority-limits.js', 'service-gate.js', 'service-request-admission.js', 'session-browser.js', 'session-terminal-frames.js', 'session-transfer.js', 'settled-adds.js',
     'signing-key-rotation.js', 'skill-package.js', 'slow-connects.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
     'space-initialization-observation.js', 'space-quiescence-resources.js', 'space-resource-creation.js',
     'space-resource-definitions.js', 'space-schema-diff.js', 'space-schema-observation.js', 'spaces.js', 'standalone-connect.js',

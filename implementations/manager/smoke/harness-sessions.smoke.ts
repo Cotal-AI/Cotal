@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 72 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 73 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -268,8 +268,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 72 under manager.sessions.read",
-    managerClusterDocument().revision === 72 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 73 under manager.sessions.read",
+    managerClusterDocument().revision === 73 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -540,8 +540,8 @@ try {
   } as const;
   const psDigest = current.get("ps")?.outputDigest;
   const inspectDigest = current.get("inspect")?.outputDigest;
-  cell("revision 72 retains the closed ps and inspect row output changes from revision 67",
-    managerClusterDocument().revision === 72 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
+  cell("revision 73 retains the closed ps and inspect row output changes from revision 67",
+    managerClusterDocument().revision === 73 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
       psDigest !== shippedR67.ps && inspectDigest !== shippedR67.inspect,
     { revision: managerClusterDocument().revision, shippedR67, current: { ps: psDigest, inspect: inspectDigest } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);

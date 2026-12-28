@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
 import { claudeLocalStore, claudeProjectGap, ClaudeProjectRefused, isClaudeSessionId, launchFolderRule, openClaudeProject, withClaudeForkRecord, type ClaudeLocalStore } from "./saved-session-record.js";
+import type { ApprovedFile } from "./saved-session-fork.js";
 import { copyClaudeSavedTranscript } from "./saved-transcript-copy.js";
 import { assertClaudeTranscriptSize, ClaudeTranscriptSizeError, writeTranscriptBytes } from "./transcript-file.js";
 
@@ -95,7 +96,7 @@ function materializeInIsolation<T>(reader: string, cwd: string, source: string, 
 }
 
 export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv, reader: string,
-  snapshot?: string | { fd: number; size: number; revision: string }): { path: string; ref: string } {
+  snapshot?: string | ApprovedFile): { path: string; ref: string } {
   try {
     if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
     const cwd = opts.cwd, source = opts.resume;
@@ -108,7 +109,7 @@ export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv,
         const disk = statfsSync(pinned, { bigint: true });
         if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
         return publishFork(store, pinned, seat, id, (output) =>
-          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision), assertCurrent);
+          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision, snapshot.recordedCwd), assertCurrent);
       } catch (error) {
         if (["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw noRoom(bytes);
         throw error;

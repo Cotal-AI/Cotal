@@ -17,6 +17,7 @@ import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
 import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
 import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picker-fork.js";
+import { exportClaudeSession, readReceivedClaudeSession } from "./session-transfer.js";
 import { assertForkPackage } from "./session-package.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
@@ -199,7 +200,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
   supportsSleep: process.platform !== "win32",
-  sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
+  sessions: {
+    list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER),
+    ...(process.platform === "linux" && { exportFile: (opts) => exportClaudeSession(opts), readReceived: readReceivedClaudeSession }),
+  },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const, supportsFileSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,

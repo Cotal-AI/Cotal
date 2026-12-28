@@ -9,6 +9,7 @@ import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manife
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
 import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
+import { SessionTransfers } from "./session-transfers.js";
 import { listDirectory } from "./list-dir.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
@@ -281,6 +282,8 @@ export class SeatLaunch {
   private readonly seatStart: SeatStart;
   /** The `harness-sessions` read and the handles a spawn's `resume` resolves. */
   readonly harnessSessions: HarnessSessions;
+  /** Saved sessions on their way from and to other computers. */
+  readonly sessionTransfers: SessionTransfers;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatLaunchDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "servePlane">, private readonly state: ManagerStartState) {
     this.harnessSessions = new HarnessSessions(parts, {
@@ -296,6 +299,11 @@ export class SeatLaunch {
           seat.handedOff || seat.terminalizing || seat.suppressCleanup || seat.restart?.recovering || seat.handle.status() !== "running") return undefined;
         return seat.control;
       },
+    });
+    this.sessionTransfers = new SessionTransfers({
+      sessions: this.harnessSessions,
+      instanceId: () => this.managerInstanceId,
+      names: () => config.remoteAuthority && { space: config.space, servers: config.servers, authority: config.remoteAuthority, retirement: deps.retirement().pending },
     });
     this.seatStart = new SeatStart(config, deps, parts, {
       sessionChoice: (...args) => this.sessionChoice(...args),

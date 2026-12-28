@@ -7,7 +7,7 @@ import {
   retirementFrontierStreams,
 } from "@cotal-ai/core";
 import { joinOrStartRetirement, type RetirementFlights } from "./auth-admin.js";
-import { findManagedActorForRetirement, withManagedGrantTransaction } from "./ledger.js";
+import { endedSessionTransfers, findManagedActorForRetirement, withManagedGrantTransaction } from "./ledger.js";
 import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { authorizeRemoteManagedAgentPrepareRetirement, type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import type { RetirementDeps } from "./retirement-barrier.js";
@@ -28,10 +28,33 @@ export interface ManagedRetirementDeps {
 }
 
 /** The plane's managed lifecycle retirement members, over the plane's own state. */
-export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<AuthAuthorityPlane, "retireManagedLifecycle" | "prepareManagedAgentRetirement"> {
+export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<AuthAuthorityPlane, "retireManagedLifecycle" | "prepareManagedAgentRetirement"> & {
+  /** Retire the names of session transfers whose time is over (SPEC 13.22). Their Manager retires them first; this
+   *  ends the ones it could not, and one it asked for and never heard about. */
+  retireEndedSessionTransfers: () => Promise<void>;
+} {
   const { space, dataAccount, barrierReg, retirement, retirementFlights, observeLegacyManagerGate, refuseIfFenced, deprovisionManagedFootprint, serializedForAlias } = deps;
   const opts = { dir: deps.dir };
-  return {
+  /** Release what this lifecycle holds on the broker, then its grant. */
+  const release = (owner: string, actor: string, lifecycleUid: string): Promise<void> =>
+    serializedForAlias(opts.dir, owner, actor, async () => {
+      // Only a grant still at the target uid is this lifecycle's. A row at another uid belongs to a
+      // successor, and an absent row means an earlier attempt already released both halves.
+      const row = findManagedActorForRetirement(opts.dir, owner, actor);
+      if (row?.lifecycleUid === lifecycleUid) {
+        // Footprint before grant: while the row stands, a retry still knows which channels to purge.
+        // The footprint work is async, so it runs outside the grant lock.
+        await deprovisionManagedFootprint(owner, actor, lifecycleUid, row.allowSubscribe.filter(isConcreteChannel));
+        // The decision and the write are one transaction: the row removed is the one read above
+        // only if it still names this uid and the custody it carried then. A row written before
+        // custody existed is removed by uid alone, as before.
+        withManagedGrantTransaction(opts.dir, (tx) => {
+          if (row.custody !== undefined) tx.revokeManagedIf(owner, actor, { lifecycleUid, custody: row.custody });
+          else tx.revokeManagedAt(owner, actor, lifecycleUid);
+        });
+      }
+    });
+  const authority: ReturnType<typeof managedRetirementAuthority> = {
     retireManagedLifecycle: async (args) => {
       refuseIfFenced();
       const owner = assertDerivedOwnerToken(args.owner);
@@ -66,23 +89,7 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
       refuseIfFenced();
       const r = await authorizeRemoteManagedAgentPrepareRetirement({ owner, scope, proofSecret: dataAccount.signingSeed, space, request, observeManagerGate: observeLegacyManagerGate });
       const { actor, lifecycleUid } = r.target;
-      await serializedForAlias(opts.dir, owner, actor, async () => {
-        // Only a grant still at the target uid is this lifecycle's. A row at another uid belongs to a
-        // successor, and an absent row means an earlier attempt already released both halves.
-        const row = findManagedActorForRetirement(opts.dir, owner, actor);
-        if (row?.lifecycleUid === lifecycleUid) {
-          // Footprint before grant: while the row stands, a retry still knows which channels to purge.
-          // The footprint work is async, so it runs outside the grant lock.
-          await deprovisionManagedFootprint(owner, actor, lifecycleUid, row.allowSubscribe.filter(isConcreteChannel));
-          // The decision and the write are one transaction: the row removed is the one read above
-          // only if it still names this uid and the custody it carried then. A row written before
-          // custody existed is removed by uid alone, as before.
-          withManagedGrantTransaction(opts.dir, (tx) => {
-            if (row.custody !== undefined) tx.revokeManagedIf(owner, actor, { lifecycleUid, custody: row.custody });
-            else tx.revokeManagedAt(owner, actor, lifecycleUid);
-          });
-        }
-      });
+      await release(owner, actor, lifecycleUid);
       return {
         v: 1,
         kind: "manager-managed-agent-prepare-retirement",
@@ -97,5 +104,17 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
         prepared: true,
       };
     },
+    retireEndedSessionTransfers: async () => {
+      const failed: string[] = [];
+      for (const { owner, actor, lifecycleUid } of endedSessionTransfers(opts.dir)) {
+        refuseIfFenced();
+        try {
+          await release(owner, actor, lifecycleUid);
+          await authority.retireManagedLifecycle({ owner, actor, lifecycleUid });
+        } catch (e) { failed.push(`${actor}: ${(e as Error).message}`); }
+      }
+      if (failed.length > 0) throw new Error(`session transfers that ended are not retired yet: ${failed.join("; ")}`);
+    },
   };
+  return authority;
 }

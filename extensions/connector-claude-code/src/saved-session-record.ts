@@ -232,6 +232,18 @@ export async function claudeRecordTitled(store: ClaudeLocalStore, cwd: string, s
 /** Verify the listed revision on the pinned inode before and after consuming it. */
 export function withClaudeForkRecord<T>(store: ClaudeLocalStore, pinnedProject: string, cwd: string, sessionId: string, revision: string,
   read: (fd: number, entry: BigIntStats) => T): T {
+  const record = openClaudeForkRecord(store, pinnedProject, cwd, sessionId, revision);
+  try {
+    const value = read(record.fd, record.entry);
+    record.assertUnchanged();
+    return value;
+  } finally {
+    closeSync(record.fd);
+  }
+}
+
+/** Open the record at the revision it was listed at. The caller closes it, and asks `assertUnchanged` after its read. */
+export function openClaudeForkRecord(store: ClaudeLocalStore, pinnedProject: string, cwd: string, sessionId: string, revision: string): { fd: number; entry: BigIntStats; assertUnchanged(): void } {
   const path = join(pinnedProject, `${sessionId}.jsonl`);
   const entry = lstatSync(path, { bigint: true });
   if (!entry.isFile() || entry.nlink !== 1n || entry.size <= 0n) throw new Error("unusable Claude source");
@@ -240,11 +252,12 @@ export function withClaudeForkRecord<T>(store: ClaudeLocalStore, pinnedProject: 
   const fd = openSync(path, openRecordFlags);
   try {
     if (fileIdentity(fstatSync(fd, { bigint: true })) !== stamp) throw new Error("Claude source changed");
-    const value = read(fd, entry);
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+  return { fd, entry, assertUnchanged: () => {
     if (fileIdentity(fstatSync(fd, { bigint: true })) !== stamp || fileIdentity(lstatSync(path, { bigint: true })) !== stamp)
       throw new Error("Claude source changed during copy");
-    return value;
-  } finally {
-    closeSync(fd);
-  }
+  } };
 }

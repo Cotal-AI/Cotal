@@ -5,7 +5,7 @@
  * enforces the token-specific invariants (derived owner, `act.scope` as the single capability authority)
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
-import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation } from "@cotal-ai/core";
+import { capabilityRole, isSessionTransferGrant, sessionTransferOf, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE, assertViewServesScope } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
 import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
@@ -197,6 +197,14 @@ export function calloutPermissions(
     for (const s of caps) if (!current.has(s))
       throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
     assertViewServesScope(t.act.view, acl.scope, caps);
+    // One side of a saved session's transfer (SPEC 13.22) runs no agent, so it gets its side's rows and never an agent's.
+    const transfer = sessionTransferOf(t.act.actor);
+    if (transfer !== undefined) {
+      const { scope = [], allowSubscribe = [], allowPublish = [], role, kind } = acl;
+      if (t.act.view !== undefined || kind !== "managed-agent" || !isSessionTransferGrant(transfer.side, { scope, allowSubscribe, allowPublish, role }))
+        throw new Error("callout permissions: a session transfer's name signs in only as its own side of that transfer");
+      return permissionsFor("session-transfer", t.space, { ...principal, lifecycleUid: acl.lifecycleUid }, {});
+    }
     if (t.act.view !== undefined) {
       // ELEVATED VIEW: the exchange already ledger-authorized it, the connect gate fresh-read
       // the row, and the containment above re-checked the CURRENT row at the mint. The LAST

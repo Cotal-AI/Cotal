@@ -640,6 +640,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
               },
             }
           : {}),
+        ...(provider.exchangeAgentToken ? { exchangeAgentToken: (args) => provider.exchangeAgentToken!({ ...args, space: target.space }) } : {}),
         prepareAgentRetirement: async ({ target: retirementTarget, opId }) => {
           if (!provider.prepareRemoteManagedAgentRetirement)
             throw new Error(`the registered auth provider "${provider.name}" does not implement host-owned managed agent retirement preparation, so remote participant supervision cannot terminally retire a hosted managed agent`);

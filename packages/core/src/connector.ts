@@ -486,6 +486,9 @@ export interface SavedSessionSource {
   readonly snapshot?: Uint8Array;
   /** One-shot live capture held open by the Manager until buildLaunch finishes. Never serialized. */
   readonly snapshotFile?: LocalForkSnapshotFile;
+  /** For a session that another computer sent: the folder there, which its messages name in place of {@link cwd}. It
+   *  stays on the Manager's host. */
+  readonly recordedCwd?: string;
 }
 
 export interface LocalForkSnapshotFile {
@@ -551,7 +554,34 @@ export interface ConnectorSessions {
    *  No launch or source write is allowed here. The Manager passes the captured source to the
    *  connector as one-shot launch input, with the same custody as a saved-session handle. */
   captureResume?(opts: SavedSessionListOpts & { id: string }): Promise<SavedSessionSource>;
+  /** Copy one listed session, at the store and revision it was listed at, byte for byte into an open
+   *  empty file, for a move to another computer. Reads the session in pieces and gives way to the
+   *  Manager's other work. Starts no model and changes no saved state. Rejects as {@link capture} does,
+   *  and when it can't read the session whole. */
+  exportFile?(opts: SavedSessionExportOpts): Promise<SavedSessionFile>;
+  /** Read a session file that another computer sent, whole, before anything is offered from it. Rejects one
+   *  that is not a whole session of this harness. A connector with it also launches a fork of that file: the
+   *  Manager hands it over as {@link SavedSessionSource.snapshotFile} under {@link RECEIVED_SESSION_STORE}. */
+  readReceived?(file: { fd: number; size: number; signal?: AbortSignal }): Promise<ReceivedSession>;
 }
+
+/** The store that a received session is listed at: this and the ID of its transfer. No harness has such a store. */
+export const RECEIVED_SESSION_STORE = "received:";
+
+export interface SavedSessionExportOpts extends SavedSessionCaptureOpts {
+  /** Where the bytes go: open for writing, empty and private. Closing it belongs to the Manager. */
+  fd: number;
+  /** Told how many bytes there are before the first one is written. A throw from it ends the copy. */
+  begin?: (size: number) => void;
+  signal?: AbortSignal;
+}
+
+/** The copy that {@link ConnectorSessions.exportFile} wrote: its size in bytes and its SHA-256 in hexadecimal digits. */
+export interface SavedSessionFile { size: number; sha256: string }
+
+/** What a received session file holds: the session's native id, the revision its launch checks the file against, and
+ *  the folder of the other computer that its messages name. */
+export interface ReceivedSession { sessionId: string; revision: string; recordedCwd: string }
 
 /** The listed session {@link ConnectorSessions.capture} reads. */
 export interface SavedSessionCaptureOpts extends SavedSessionListOpts {

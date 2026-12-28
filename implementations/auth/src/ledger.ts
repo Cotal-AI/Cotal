@@ -49,12 +49,15 @@ import {
   eventChannel,
   isDerivedOwner,
   isLinkOperationId,
+  isSessionTransferGrant,
   mintLifecycleUid,
   mkSecretDir,
   parseActorLedgerSource,
   parsePrincipalKey,
   patternInAllow,
   sameManagedGrantCustody,
+  sessionTransferOf,
+  SESSION_TRANSFER_MAX_MS,
   TAGS_CAPABILITY,
   writeSecretFile,
   writeSecretFileAtomic,
@@ -317,6 +320,22 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
   return out;
 }
 
+/** The managed rows of session transfers (SPEC 13.22) whose time is over. The file's name is read first, so a large
+ *  ledger costs one directory read. A row that can't be read is left for the next look. */
+export function endedSessionTransfers(dir: string, now = Date.now()): { owner: string; actor: string; lifecycleUid: string }[] {
+  const d = assertRowSpaceDirectory(dir, "managed-agent");
+  if (!d) return [];
+  let names: string[];
+  try { names = readdirSync(d); } catch (e) { throw grantReadFailure(e); }
+  return names.flatMap((file) => {
+    const [owner, actor] = file.replace(/\.json$/, "").split(".");
+    if (owner === undefined || actor === undefined || sessionTransferOf(actor) === undefined) return [];
+    let row: ActorRow | undefined;
+    try { row = findManagedActor(dir, owner, actor); } catch { return []; }
+    return row?.lifecycleUid !== undefined && !sessionTransferStands(row, now) ? [{ owner, actor, lifecycleUid: row.lifecycleUid }] : [];
+  });
+}
+
 /** Find one row in ONE space, reading only that row's file. Undefined = not granted there. A
  *  corrupt file for THIS principal throws — deny with the reason, not a miss. */
 function findStored(dir: string, kind: ActorKind, owner: string, actor: string) {
@@ -511,6 +530,7 @@ function assertStoredGrant(dir: string, kind: ActorKind, row: Pick<ActorRow, "ow
 function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
   assertRowInputs(row);
   assertNotChatAlias(dir, row.owner, row.actor, "grantActor");
+  if (sessionTransferOf(row.actor) !== undefined) throw new Error(`grantActor: "${row.actor}" is a name of a session transfer, which only the space's host gives out; pick another actor name`);
   if (Object.hasOwn(row, "startChain")) throw new Error("grantActor: an interactive grant cannot carry a startChain");
   if (row.tokenHash !== undefined)
     throw new Error("grantActor: an interactive grant cannot carry an agent token hash - managed-agent rows are written by the spawn path only");
@@ -781,6 +801,9 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   assertRowInputs(row);
   if (row.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
   assertNotChatAlias(dir, row.owner, row.actor, "grantManagedActor");
+  const transfer = sessionTransferOf(row.actor);
+  if (transfer !== undefined && (row.custody?.kind !== "remote-manager" || !isSessionTransferGrant(transfer.side, row)))
+    throw new Error(`grantManagedActor: "${row.actor}" is a name of a session transfer, which only the space's host gives out; pick another name`);
   if (!/^[0-9a-f]{64}$/.test(row.tokenHash))
     throw new Error("grantManagedActor: tokenHash must be a sha256 hex digest");
   // Custody is checked at runtime as well as by type: an untyped caller must not write a managed
@@ -1252,6 +1275,12 @@ export function managedActorLedgerDir(dir: string): string {
  *  live eviction lands. There is no upstream IdP proof to cap to; this constant is that cap. */
 export const AGENT_BEARER_TTL_SEC = 300;
 
+/** Whether the host still gives a session transfer's name a new credential (SPEC 13.22). The last one ends before the
+ *  longest a transfer lasts, counted from the host's own record. True for every other name. */
+export function sessionTransferStands(row: Pick<ActorRow, "actor" | "grantedAt">, now = Date.now()): boolean {
+  return sessionTransferOf(row.actor) === undefined || now < Date.parse(row.grantedAt) + SESSION_TRANSFER_MAX_MS - AGENT_BEARER_TTL_SEC * 1000;
+}
+
 /** Generate a fresh per-agent exchange secret (returned to the spawner ONCE) + its ledger hash. */
 export function newActorToken(): { actorToken: string; tokenHash: string } {
   const actorToken = randomBytes(32).toString("base64url");
@@ -1336,6 +1365,7 @@ export function ledgerAuthorizeAgentExchange(
     // The leader read yields. Recheck the secret and current row afterwards rather than mint from a stale row.
     return routing().then(({ enabled }) => ledgerAuthorizeAgentExchange(dir, owner, actor, actorToken, enabled));
   }
+  if (!sessionTransferStands(row)) throw new Error("the session transfer this name was given out for has ended");
   assertWithinSpawnerGrant(dir, row, "exchange", routing);
   return {
     owner: row.owner,

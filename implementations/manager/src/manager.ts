@@ -262,16 +262,10 @@ export interface ManagerOptions {
        *  makes the caller it saw publish that subject the helper's parent, or the run's starter for
        *  a run's spawn (SPEC 13.6). */
       spawn?: { served: string; runId?: string };
-    }) => Promise<{
-      owner: string;
-      actor: string;
-      lifecycleUid: string;
-      sentinelCreds: string;
-      subscribe: string[];
-      allowSubscribe: string[];
-      allowPublish: string[];
-      agentBearerExchangeUrl: string;
-    }>;
+    }) => Promise<Omit<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult["material"], "rootExpiresAt">>;
+    /** One fresh bearer for a name this Manager holds itself, from the exchange its enrollment named. The token never
+     * reaches the disk. Absent: this Manager takes part in no session transfer (SPEC 13.22). */
+    exchangeAgentToken?: (args: { exchangeUrl: string; owner: string; actor: string; actorToken: string }) => Promise<string>;
     /** Host-owned continuity check for a retained managed actor. A signerless participant cannot
      * validate the actor token or sentinel from public material alone, and must never receive the
      * provider's issuer/callout private records. Hosted compositions keep those records host-side
@@ -1264,6 +1258,7 @@ export class Manager {
     this.credentialRenewal.stopRetries();
     this.retirement.pending.stop();
     this.transcripts?.stop();
+    this.seatLaunch.sessionTransfers.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;
     await this.staticLifecycle.awaitStaticReconcileDrain();
