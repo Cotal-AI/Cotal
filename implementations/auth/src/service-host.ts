@@ -84,7 +84,7 @@ interface AuthDaemonLifecycle extends AuthServiceRuntimeOptions {
 export async function runAuthService(args: ParsedArgs, store?: SecretStore, options: AuthServiceRuntimeOptions | AuthDaemonLifecycle = {}): Promise<void> {
   const interactiveManagerSelection = runtimeSelection(options);
   const lifecycle = "root" in options ? options : undefined;
-  const { space, spaces, server, port, publicFace, serviceEndpoints, registry: registryEnabled, calloutOnly, calloutLimits: limits } = authServiceConfiguration(args);
+  const { space, spaces, server, port, publicFace, serviceEndpoints, admitServiceRequests, registry: registryEnabled, calloutOnly, calloutLimits: limits } = authServiceConfiguration(args);
   if (calloutOnly && (options.registry !== undefined || options.registryCredentialTtlSeconds !== undefined))
     throw new Error("auth-service: a callout-only replica cannot host a registry");
   const registry = options.registry ?? (registryEnabled ? await extensionRegistry.load<RegistryService>("registry-service", "builtin") : undefined);
@@ -120,7 +120,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
   }
   // Own-broker caller issuance rides the retained system-account signing seed, when this root has
   // one; otherwise the engine and door open without it and caller grants refuse as unsupported.
-  const endpoints = await serviceEndpointsOption(secrets, space, serviceEndpoints);
+  const endpoints = await serviceEndpointsOption(secrets, space, serviceEndpoints, admitServiceRequests);
   if (endpoints.log !== undefined) console.error(`auth-service: ${endpoints.log}`);
   const started = await startAuthContext({
     space,
@@ -209,6 +209,7 @@ async function openAuthServiceLane(o: {
   hostedStore: boolean;
   publicFace: PublicFaceInput | null;
   serviceEndpoints: boolean;
+  admitServiceRequests?: true;
   registry: boolean;
   limits?: AuthCalloutLimits;
   runtime: AuthServiceRuntimeOptions;
@@ -218,7 +219,7 @@ async function openAuthServiceLane(o: {
   const dir = userAuthStateDir(root, space);
   // No discovery scrub before the claim: while another process still serves this space, the file is
   // its own, and a stale one names a dead pid that every reader treats as not running.
-  const endpoints = await serviceEndpointsOption(o.secrets, space, o.serviceEndpoints);
+  const endpoints = await serviceEndpointsOption(o.secrets, space, o.serviceEndpoints, o.admitServiceRequests);
   if (endpoints.log !== undefined) log(`auth-service: ${endpoints.log}`);
   const selection = runtimeSelection(o.runtime);
   const registry = o.registry ? o.runtime.registry ?? await extensionRegistry.load<RegistryService>("registry-service", "builtin") : undefined;
@@ -292,7 +293,8 @@ async function runAuthServiceHost(args: { manifest: string; server: string; root
     startup: "servable",
     open: (space, entry) => openAuthServiceLane({
       space, server, root, secrets, hostedStore: store !== undefined, publicFace: entry.publicFace,
-      serviceEndpoints: entry.serviceEndpoints, registry: entry.registry === true, runtime: args.runtime, log: (l) => log(`[${space}] ${l}`),
+      serviceEndpoints: entry.serviceEndpoints, admitServiceRequests: entry.admitServiceRequests,
+      registry: entry.registry === true, runtime: args.runtime, log: (l) => log(`[${space}] ${l}`),
       ...(args.limits !== undefined ? { limits: args.limits } : {}),
     }),
     label: "auth service host",
@@ -438,6 +440,8 @@ export async function startAuthService(inputs: HostedContextInputs & {
   connectLimits?: Partial<ConnectLimits>;
   /** Private broker fault rehearsal. The daemon CLI does not set it. */
   probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
+  /** Synthetic service host probes. The daemon CLI does not set them. */
+  probeServiceHost?: OpenAuthAuthorityPlaneOptions["probeServiceHost"];
   /** Trusted-host only. Forwarded unchanged to {@link openAuthAuthorityPlane}, which bounds it to
    *  100..3600000 ms. Absent: the 30 s default. No CLI flag and no request field sets it. */
   sessionSweepMs?: number;
@@ -492,6 +496,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.calloutLimits !== undefined ? { calloutLimits: inputs.calloutLimits } : {}),
     ...(inputs.connectLimits !== undefined ? { connectLimits: inputs.connectLimits } : {}),
     ...(inputs.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: inputs.probeDisplayLabelWriter } : {}),
+    ...(inputs.probeServiceHost !== undefined ? { probeServiceHost: inputs.probeServiceHost } : {}),
     ...(inputs.sessionSweepMs !== undefined ? { sessionSweepMs: inputs.sessionSweepMs } : {}),
     ...(inputs.log !== undefined ? { log: inputs.log } : {}),
   });
@@ -505,6 +510,7 @@ type AuthContextEnd = { kind: "fenced"; cause: string } | { kind: "broker"; caus
 type AuthContextStatus = { state: "ready" | "draining" } | { state: "unavailable"; cause: string };
 
 interface AuthContextOptions extends AuthServiceRuntimeOptions {
+  probeServiceHost?: OpenAuthAuthorityPlaneOptions["probeServiceHost"];
   probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
   toolResultConsents?: ToolResultConsentSignerOptions;
   space: string;
@@ -593,6 +599,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     ...(o.registry !== undefined ? { registry: o.registry, registryStore: secrets } : {}),
     ...(o.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.registryCredentialTtlSeconds } : {}),
     ...(o.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: o.probeDisplayLabelWriter } : {}),
+    ...(o.probeServiceHost !== undefined ? { probeServiceHost: o.probeServiceHost } : {}),
   }, onConnection);
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;
@@ -663,7 +670,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const ctx: HandlerCtx = {
       connectLimiter,
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
-      ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer } } : {}),
+      ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer,
+        ...(plane.admitServiceRequest ? { admitRequest: plane.admitServiceRequest } : {}) } } : {}),
       ...(plane.serviceEndpointHost !== undefined ? { serviceHost: plane.serviceEndpointHost } : {}),
       issuer,
       bridge,

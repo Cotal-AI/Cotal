@@ -899,10 +899,10 @@ export const cotalAuthProvider: AuthProvider = {
     return row ? [...row.scope] : undefined;
   },
 
-  /** The same fresh unified read as {@link actorScope}, with the row's channel lists. */
+  /** The same fresh unified read as {@link actorScope}, with the row's channel lists and whose row it is. */
   async actorGrant({ dir, owner, actor }) {
     const row = findActorUnified(dir, owner, actor);
-    return row ? { scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
+    return row ? { kind: row.kind, scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
   },
 
   async trustFingerprint({ store, dir, space }) {
