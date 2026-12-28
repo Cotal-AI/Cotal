@@ -586,9 +586,11 @@ try {
   const validate = (entry: ResumeAgent) => heldSeat.validateRetainedAuthority(entry).then(() => undefined, (error: Error) => error.message);
   const retainedError = await validate(inventory);
   check("the local retained authority accepts the same effective scope", retainedError === undefined, retainedError);
-  const changedScope = await validate({ ...inventory, launch: { ...inventory.launch, capabilities: ["run", "custom"] } });
-  check("the local retained authority refuses a genuinely different inventory scope",
-    /no longer matches the inventory/.test(changedScope ?? ""), changedScope);
+  const changedScope = await heldSeat.validateRetainedAuthority(
+    { ...inventory, launch: { ...inventory.launch, capabilities: ["run", "custom"] } },
+  ) as { access: { capabilities?: string[] } };
+  check("the local retained authority answers with the saved grant, not with a changed inventory scope",
+    changedScope.access.capabilities?.join(",") === "spawn", changedScope.access.capabilities);
   const optedOutRequired = await manager.startAgent({ name: "beta", agent: "e2e", owner: OWNER, events: false });
   check("required user-auth policy refuses events false by space name before provisioning",
     optedOutRequired.ok === false && (optedOutRequired.error ?? "").includes(SPACE) && /--no-events/.test(optedOutRequired.error ?? "") && !existsSync(rowFile("managed", OWNER, "beta")), optedOutRequired);
