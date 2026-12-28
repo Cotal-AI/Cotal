@@ -1,12 +1,14 @@
+/** Real OpenCode skill and shared-host proof. Supply OPENCODE2_BIN and, for the full run,
+ * OPENCODE1_BIN. `--shared-only` uses the shipped Manager host and seat shim. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { discardLaunchArtifacts, isReachable, mintLifecycleUid, seedChannelRegistry, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { CotalEndpoint, discardLaunchArtifacts, isReachable, mintLifecycleUid, seedChannelRegistry, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { skillsEnv } from "@cotal-ai/connector-core";
 import type { SkillReport, SkillReportState } from "@cotal-ai/core/agent-selection";
 import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { addPackage, storedPackageDir } from "../../../packages/workspace/src/skill-library.js";
@@ -14,12 +16,10 @@ import { changeSeatSkills, pinSkillReferences, prepareSeatSkills, readSeatSkillR
 import type * as Connector from "../src/extension.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { activeSessionsOf, sessionStatusIdle } from "../src/native-idle.js";
-import { withPrivateServe } from "../src/private-serve.js";
-import { sharedLaunch } from "../src/shared-launch.js";
-import { awaitOpenCode2Plugins } from "../src/settled-models.js";
+import { openCode2SkillSync } from "../src/skills.js";
 import { skillModel, until } from "./_skill-model.js";
 
-const { buildLaunch, opencodeConnector } = await import(new URL("../dist/index.js", import.meta.url).href) as typeof Connector;
+const { opencodeConnector } = await import(new URL("../dist/index.js", import.meta.url).href) as typeof Connector;
 const general = "find-out-what-happened";
 const coding = "fix-a-bug";
 const generalRef = `general-skills/${general}`;
@@ -100,6 +100,38 @@ async function runSeat(input: { root: string; bin: string; line: 1 | 2; servers:
   });
 }
 
+/** Use the shared host's real catalog first, then withhold only that read-back. */
+async function unconfirmedCatalog(api: ReturnType<typeof privateOpenCodeApi>, root: string, cwd: string) {
+  const skills = prepareSeatSkills({ workspaceRoot: root, lifecycleUid: mintLifecycleUid(), agent: "report_probe", space, choice: { skills: [] } });
+  const skillsDir = skills.dir!;
+  const probeEnv = skillsEnv(skills);
+  const previous = Object.entries(probeEnv).map(([key]) => [key, process.env[key]] as const);
+  Object.assign(process.env, probeEnv);
+  let listAvailable = true;
+  const probeApi: typeof api = (path, ...args) => listAvailable ? api(path, ...args) : Promise.reject(new Error("fixture withheld OpenCode skill list"));
+  const sync = openCode2SkillSync({ api: probeApi, directory: () => cwd, idle: () => true, context: () => { throw new Error("probe only reads the catalog"); }, shared: false });
+  assert.ok(sync);
+  try {
+    sync.start();
+    await reported(skillsDir, skills.view.revision, "listed");
+    sync.stop();
+    listAvailable = false;
+    sync.start();
+    const report = await until(() => {
+      const current = readSeatSkillReport(skillsDir);
+      return current?.state === "unconfirmed" ? current : undefined;
+    }, "OpenCode catalog read back unconfirmed");
+    assert.equal(report.revision, skills.view.revision);
+    assert.match(report.reason ?? "", /did not give its skill list/);
+    console.log("OpenCode 2: unavailable native catalog read-back reports unconfirmed");
+  } finally {
+    sync.stop();
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+}
+
 async function withSeat(launch: LaunchSpec, cwd: string, env: NodeJS.ProcessEnv, pattern: RegExp, run: (handshake: string) => Promise<void>) {
   const seat = spawn(launch.command, launch.args, { cwd, env: { ...launch.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const disarm = teardownOnSignal(seat);
@@ -129,60 +161,64 @@ async function withSeat(launch: LaunchSpec, cwd: string, env: NodeJS.ProcessEnv,
 
 async function sharedSeats({ root, bin, servers, model }: Omit<Parameters<typeof runSeat>[0], "line">) {
   const { cwd, env } = fixture(root, model.baseURL);
-  const routes = join(root, "routes");
-  mkdirSync(routes, { mode: 0o700 });
-  const routeToken = randomBytes(32).toString("base64url");
-  const dist = (path: string) => fileURLToPath(new URL(`../dist/${path}`, import.meta.url));
-  const serverEnv = { ...env, COTAL_SHARED_ROUTES: routes, COTAL_SHARED_PROOF: routeToken, COTAL_SHARED_DIRS: JSON.stringify([cwd]),
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ plugin: [dist("shared")], experimental: { location_idle_timeout: false } }),
-  };
-  const scope = { workspace: root, space };
-  await withPrivateServe({ bin, cwd, env: serverEnv, port: String(await freePort()) }, async (host) => {
-    const api = privateOpenCodeApi(host.url, host.auth);
-    await awaitOpenCode2Plugins((path) => api(path), AbortSignal.timeout(10_000));
-    const version = execFileSync(bin, ["--version"], { cwd, env, encoding: "utf8" }).trim();
-    // Test the two sides of the shared connector directly, independently of admission's version list.
-    const build = sharedLaunch(buildLaunch, { ...host, ...scope, directories: [cwd], routes, routeToken,
-      shim: dist("plugin/shared-seat.mjs"), bin, model: pinnedModel, version, admitting: () => true,
-    });
+  const start = opencodeConnector.startManagerHost;
+  assert.ok(start);
+  const close = await start({ workspace: root, space, binaries: { opencode: bin }, settings: {
+    headless: true, admission: "open", directories: [cwd], model: pinnedModel,
+  } });
+  const peer = new CotalEndpoint({ servers, space, card: { name: "observer", id: "observer", kind: "agent" } });
+  try {
+    await peer.start();
     const opts = (name: string, refs: string[]): LaunchOpts => {
       const lifecycleUid = mintLifecycleUid();
       const skills = prepareSeatSkills({ workspaceRoot: root, lifecycleUid, agent: name, space, choice: { skills: refs } });
-      return { cwd, name, id: name, space, servers, workspaceRoot: root, lifecycleUid, model: pinnedModel, events: false, skills };
+      return { cwd, name, id: name, space, servers, workspaceRoot: root, lifecycleUid, model: pinnedModel,
+        resolvedBinaries: { opencode: bin }, events: false, skills };
     };
+    const build = opencodeConnector.buildLaunch;
     assert.throws(() => build(opts("preselected", [generalRef])), /cannot keep skill choices separate/i);
     const a = opts("first_seat", []), b = opts("second_seat", []);
-    const run = async (seat: LaunchOpts, act: (id: string) => Promise<void>) => {
-      const spec = build(seat);
-      const password = Buffer.from(host.auth.slice(6), "base64").toString().slice("opencode:".length);
-      const plugin = JSON.stringify(new URL("../dist/plugin/index.js", import.meta.url).href);
-      const args = ["--input-type=module", "-e", `
-        import {createRequire} from 'node:module';
-        globalThis.require = createRequire(process.cwd() + '/proof.js');
-        const {default: plugin} = await import(${plugin});
-        const {PROOF_ROUTES, PROOF_ROUTE_TOKEN} = process.env;
-        delete process.env.PROOF_ROUTES;
-        delete process.env.PROOF_ROUTE_TOKEN;
-        await plugin.serveSharedSeat(PROOF_ROUTES, PROOF_ROUTE_TOKEN);
-      `];
-      await withSeat({ ...spec, args }, cwd, { ...env, COTAL_OPENCODE_SERVER_URL: host.url, COTAL_OPENCODE_VERSION: version,
-        COTAL_OPENCODE_LINE: "2", OPENCODE_SERVER_PASSWORD: password, PROOF_ROUTES: routes, PROOF_ROUTE_TOKEN: routeToken }, /\[cotal-session\] (\S+)/, act);
+    const direct = async (seat: LaunchOpts, marker: string) => {
+      const id = await until(() => peer.getRoster().find(row => row.card.name === seat.name && row.status !== "offline")?.card.id, `${seat.name} on the mesh`);
+      await peer.unicast(id, marker);
     };
-    await run(a, (first) => run(b, async (second) => {
-      const before = await listed(api, 2);
-      const revision = changed(a.skills!.dir!, { add: pinSkillReferences([generalRef]) });
-      const report = await reported(a.skills!.dir!, revision, "failed");
-      assert.match(report.reason!, /cannot keep skill choices separate/i);
-      assert.equal(report.applied, 0);
-      await reported(b.skills!.dir!, 0, "listed");
-      for (const [id, marker] of [[first, "SKILL_SHARED_FIRST"], [second, "SKILL_SHARED_SECOND"]] as const) {
-        const offer = await prompt(api, 2, id, marker, model);
-        assert.ok(offer.every((message) => !message.includes(`<name>${general}</name>`)));
-      }
-      assert.deepEqual(await listed(api, 2), before);
-      console.log("Shared OpenCode: refused one seat's selection; neither request offered it; shared catalog stayed unchanged");
-    }));
-  }, 15_000, scope);
+    const survivor = build(b);
+    const sessionStatePath = survivor.sessionStatePath;
+    assert.ok(sessionStatePath);
+    const hostFile = survivor.env?.COTAL_SHARED_HOST_FILE;
+    assert.ok(hostFile);
+    const { url, auth: hostAuth } = JSON.parse(readFileSync(hostFile, "utf8")) as { url: string; auth: string };
+    const api = privateOpenCodeApi(url, hostAuth);
+    await withSeat(survivor, cwd, env, /\[cotal-session\] (\S+)/, async (second) => {
+      await unconfirmedCatalog(api, root, cwd);
+      await direct(b, "SKILL_SHARED_SINGLE");
+      await model.offer("SKILL_SHARED_SINGLE");
+      console.log("Shared OpenCode: one native seat reached the model");
+      await withSeat(build(a), cwd, env, /\[cotal-session\] (\S+)/, async (first) => {
+        assert.notEqual(first, second, "same-directory seats need distinct native sessions");
+        const before = await listed(api, 2);
+        const revision = changed(a.skills!.dir!, { add: pinSkillReferences([generalRef]) });
+        const report = await reported(a.skills!.dir!, revision, "failed");
+        assert.match(report.reason!, /cannot keep skill choices separate/i);
+        assert.equal(report.applied, 0);
+        const markers = ["SKILL_SHARED_FIRST", "SKILL_SHARED_SECOND"] as const;
+        await Promise.all([direct(a, markers[0]), direct(b, markers[1])]);
+        const offers = await Promise.all(markers.map(marker => model.offer(marker)));
+        for (const [index, offer] of offers.entries()) {
+          assert.ok(offer.every(message => !message.includes(markers[1 - index]!) && !message.includes(`<name>${general}</name>`)));
+        }
+        assert.deepEqual(await listed(api, 2), before, "a shared seat's refused selection must not change the host catalog");
+        console.log("Shared OpenCode: distinct roots, separate parallel DMs, per-seat skill change refused");
+      });
+      await direct(b, "SKILL_SHARED_AFTER_STOP");
+      const after = await model.offer("SKILL_SHARED_AFTER_STOP");
+      assert.equal(JSON.parse(readFileSync(sessionStatePath, "utf8")).sessionId, second);
+      assert.ok(after.some(message => message.includes("SKILL_SHARED_SECOND")), "the survivor must keep its conversation after the other seat stops");
+      console.log("Shared OpenCode: the surviving seat reached the model with its original conversation");
+    });
+  } finally {
+    try { await peer.stop(); } finally { await close(); }
+  }
 }
 
 async function skillTurns({ api, line, dir, session, model, originalDir, oldRef, newRef, personal }: {
@@ -323,12 +359,16 @@ async function main() {
     model = await skillModel();
     await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
     await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: {} } });
-    for (const [line, bin] of [[2, v2], [1, process.env.OPENCODE1_BIN ?? "opencode"]] as const) {
+    const privateSeats = [[2, v2], [1, process.env.OPENCODE1_BIN ?? "opencode"]] as const;
+    const sharedOnly = process.argv.includes("--shared-only");
+    const privateLine = process.argv.includes("--private-v1-only") ? 1 : process.argv.includes("--private-v2-only") ? 2 : undefined;
+    for (const [line, bin] of privateSeats) {
+      if (sharedOnly || (privateLine !== undefined && privateLine !== line)) continue;
       const home = join(root, `line-${line}`);
       mkdirSync(home);
       await runSeat({ root: home, line, bin, servers, model });
     }
-    if (!observe) {
+    if (!observe && privateLine === undefined) {
       const home = join(root, "shared");
       mkdirSync(home);
       await sharedSeats({ root: home, bin: v2, servers, model });

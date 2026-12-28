@@ -369,6 +369,8 @@ export interface AclRecord {
    * `allowSubscribe` (legacy).
    */
   issuedAllowSubscribe?: string[];
+  /** Set only on the row of a file sharer ({@link openFileSharer}), which is never an agent's (SPEC 13.23). */
+  fileSharer?: true;
   /** Bumped each write; stale-write guard companion to the KV revision CAS. */
   revision: number;
   /** Epoch ms of the last write (diagnostics only). */
