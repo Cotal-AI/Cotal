@@ -24,7 +24,6 @@ import {
   type CleanupFailure,
   isDelegableCapability,
   type AuthProvider,
-  heldFileCapability,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -43,6 +42,7 @@ import {
 } from "@cotal-ai/workspace";
 import { c, stderrLine } from "../ui.js";
 import { liveMeshNames } from "../lib/live-names.js";
+import { teamFilePermission } from "../lib/manifest/apply.js";
 import { withProvisioner } from "../lib/provisioner.js";
 import { entryScript } from "../seed/paths.js";
 import { AgentAlreadyRunning, heldAnswer, settleHeldName } from "../lib/held-name.js";
@@ -402,7 +402,7 @@ export async function provisionUserForeground(
 /** What the agent of a person's foreground start holds: its own capabilities and, with `starterFiles`, the file permission
  *  in that person's current grant. A person without the right, or whose grant cannot be read here, starts it without files. */
 async function foregroundUserCapabilities(provider: AuthProvider, dir: string, owner: string, opts: { starterFiles?: boolean; capabilities?: string[] }): Promise<string[] | undefined> {
-  const files = opts.starterFiles ? heldFileCapability((await provider.actorGrant({ dir, owner, actor: "cli" }).catch(() => undefined))?.scope ?? []) : undefined;
+  const files = opts.starterFiles ? await teamFilePermission("user", { provider, dir, owner }) : undefined;
   return files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files])];
 }
 

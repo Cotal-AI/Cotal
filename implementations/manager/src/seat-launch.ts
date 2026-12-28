@@ -60,10 +60,10 @@ export function ownPersona(record: InlinePersona): InlinePersona {
  *  manager's own composition root, an operator instrument or a spawner holding the admin set; no
  *  grant at all for a caller whose evidence does not resolve; no spawn at all for a run that was
  *  revoked or whose revocation marker cannot be read; a run's admitted ceiling for its spawns;
- *  otherwise the caller's evidence. `issued` marks an exemption that the caller's own issued evidence
- *  shows. */
+ *  otherwise the caller's evidence. `issued` is the standing for which the caller's own issued evidence
+ *  exempts it. */
 export type StaticSpawnBound =
-  | { kind: "exempt"; issued?: true }
+  | { kind: "exempt"; issued?: "instrument" | "admin" }
   | { kind: "none"; reason: string }
   | { kind: "refused"; reason: string }
   | { kind: "bounded"; caller: EpCaller; ceiling: IssuedSubjectPermissions; run?: string };
@@ -654,7 +654,8 @@ export class SeatLaunch {
     try {
       const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: false }, (s) =>
         s.store.resolve(ref, s.sourceIsLive));
-      return issuedSpawnerStanding(evidence) === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued: true };
+      const issued = issuedSpawnerStanding(evidence);
+      return issued === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued };
     } catch (e) {
       return { kind: "none", reason: `its issued evidence does not resolve: ${rejectionText(e)}` };
     }
@@ -727,7 +728,7 @@ export class SeatLaunch {
     const most = (may: (token: string) => boolean) => { const token = asked.find(may); return token === undefined ? undefined : [token]; };
     if (bound.kind === "bounded") return most((token) => grantOverreach(this.config.space, bound.caller, bound.ceiling, { capabilities: [token] }, channelMode.enabled).length === 0);
     if (bound.kind !== "exempt") return undefined;
-    if (this.deps.meshMode() === "static") return most(() => bound.issued === true);
+    if (this.deps.meshMode() === "static") return most(() => bound.issued !== undefined);
     if (this.config.remoteAuthority) return most(() => true);
     const p = spawner === undefined ? null : parsePrincipalKey(spawner);
     const held = p ? (await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }))?.scope ?? [] : [];
@@ -737,14 +738,14 @@ export class SeatLaunch {
   /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their
    *  current grant says. Undefined for every other starter, and where the grant cannot be read. */
   private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, caller: EpCaller | undefined): Promise<string | undefined> {
-    if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued ? ARTIFACTS_CAPABILITY : undefined;
+    if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued === "instrument" ? ARTIFACTS_CAPABILITY : undefined;
     const p = spawner === undefined ? null : parsePrincipalKey(spawner), hosted = this.config.remoteAuthority, { space } = this.config;
     if (bound.kind !== "exempt" || p?.actor !== CLI_USER_ACTOR || caller?.actor !== CLI_USER_ACTOR || caller.owner !== p.owner) return undefined;
     if (hosted && p.owner !== hosted.owner) return undefined;
     try {
-      const grant = hosted ? await hostedInteractiveGrant(space, hosted)
-        : await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: p.owner, actor: p.actor });
-      return heldFileCapability(grant?.scope ?? []);
+      if (hosted) return heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []);
+      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: p.owner, actor: p.actor });
+      return grant?.kind === "interactive" ? heldFileCapability(grant.scope) : undefined; // a managed agent of that name is not the person
     } catch { return undefined; }
   }
 
