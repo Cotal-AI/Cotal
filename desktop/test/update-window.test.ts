@@ -548,6 +548,125 @@ test("a service that speaks all the time doesn't hold up the next check", async 
   assert.equal(it.called("app_update_receipt").length, reads + 1, "once a minute, whatever is said meanwhile");
 });
 
+test("Linux: an install that the system made while the window was open is told within the minute", async context => {
+  let receipt: object | null = null, view: object = available;
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => receipt;
+    it.commands.app_update_check = () => view;
+    it.replies["update-policy"] = { policy: "on", schedule: "scheduled", notify: true };
+  }, "linux");
+  assert.equal(row(it).state, "available");
+  receipt = { ...installed, target: NEXT };
+  view = ready;
+  await it.say(working({ version: NEXT }));
+  const checks = it.called("app_update_check").length;
+  await it.pass(60_000);
+  assert.deepEqual([row(it).state, row(it).button], ["reopen-app", undefined], row(it).summary);
+  assert.match(row(it).summary, /Quit and open this app again to use the new version\.$/);
+  assert.equal(it.called("app_update_check").length, checks + 1, "the new record starts one check");
+  await it.pass(60_000);
+  assert.equal(it.called("app_update_check").length, checks + 1, "the same record starts no other");
+});
+
+test("Linux: Check again reads the current view after recovering the first receipt", async context => {
+  let receipt: object | Error = new Error("The result is busy.");
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => receipt;
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+  }, "linux");
+  await it.pass(60_000);
+  await it.pass(60_000);
+  assert.equal(row(it).button, "Check again");
+  const checks = it.called("app_update_check").length;
+  await it.app.updates.again();
+  assert.equal(it.called("app_update_check").length, checks, "without a new receipt the check is not due");
+  receipt = { ...installed, target: NEXT };
+  await it.say(working({ version: NEXT }));
+  it.commands.app_update_check = () => {
+    assert.equal(it.app.operations.busy("update"), false, "the result operation has ended");
+    return ready;
+  };
+  await it.app.updates.again();
+  assert.deepEqual(it.called("app_update_check").slice(checks), [{ manual: false }]);
+  assert.deepEqual([row(it).state, row(it).button], ["reopen-app", undefined]);
+});
+
+test("Linux: a background snapshot does not clear a failed Check now", async context => {
+  const current = { phase: "current" };
+  const it = await offered(context, it => {
+    it.commands.app_update_check = ({ manual }) => manual ? new Error("The request lost its answer.") : current;
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+  }, "linux");
+  assert.equal(row(it).summary, "You are up to date.");
+  await it.app.updates.check();
+  assert.equal(row(it).summary, "Cotal couldn’t check for updates.");
+  const checks = it.called("app_update_check").length;
+  await it.pass(5 * 60_000);
+  assert.deepEqual(it.called("app_update_check").slice(checks), [{ manual: false }]);
+  assert.equal(row(it).summary, "Cotal couldn’t check for updates.");
+  it.commands.app_update_check = () => current;
+  await it.app.updates.check();
+  assert.equal(row(it).summary, "You are up to date.", "a successful manual check clears its failure");
+});
+
+test("Linux: a successful background snapshot clears an earlier background failure", async context => {
+  let answer: object | Error = { phase: "idle" };
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => ({ ...installed, target: NEXT });
+    it.commands.app_update_check = () => answer;
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+    it.status = working({ version: NEXT });
+  }, "linux");
+  answer = new Error("The snapshot lost its answer.");
+  await it.pass(5 * 60_000);
+  assert.equal(row(it).summary, "Cotal couldn’t check for updates.");
+  answer = ready;
+  await it.pass(5 * 60_000);
+  assert.equal(it.app.updates.get().unconfirmed, undefined);
+  assert.equal(row(it).state, "reopen-app");
+});
+
+test("Linux: an offer stays visible until the updater corroborates the receipt", async context => {
+  let receipt: object | null = null;
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => receipt;
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+    it.status = working({ version: NEXT });
+  }, "linux");
+  assert.equal(it.app.update().older?.action?.label, "Check for updates");
+  const installing = it.app.updates.update();
+  await settle();
+  assert.equal(row(it).button, "Update", "the package is still only an offer");
+  assert.equal(it.app.update().older?.action, undefined);
+  const checks = it.called("app_update_check").length;
+  receipt = { ...installed, target: NEXT };
+  await it.pass(60_000);
+  assert.equal(it.state("update"), "running");
+  assert.equal(it.called("app_update_check").length, checks, "the background check is still blocked by the operation");
+  assert.deepEqual([row(it).state, row(it).button], ["available", "Update"]);
+  await it.finish("app_update_apply", ready);
+  await installing;
+  assert.deepEqual([row(it).state, row(it).button], ["reopen-app", undefined]);
+});
+
+test("Linux: the first check in progress is read again on the next progress tick", async context => {
+  let answer: object = { phase: "installing" };
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => ({ ...installed, target: NEXT });
+    it.commands.app_update_check = () => answer;
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+    it.status = working({ version: NEXT });
+  }, "linux");
+  assert.equal(it.app.update().progress?.text, "Checking for updates…");
+  const checks = it.called("app_update_check").length;
+  answer = { phase: "installing", version: "0.232.0" };
+  await it.pass(1_000);
+  assert.equal(it.called("app_update_check").length, checks + 1);
+  assert.equal(it.app.update().progress?.text, "Installing Cotal 0.232.0…");
+  await it.pass(1_000);
+  assert.equal(it.called("app_update_check").length, checks + 1, "a named install keeps its ordinary check interval");
+});
+
 test("an install that failed by itself says so once, and another failure than the one shown is said as well", async context => {
   for (const [name, pushed, came, says] of [
     ["the same", "The file didn't match.", "The file didn't match.", [1, undefined]],
