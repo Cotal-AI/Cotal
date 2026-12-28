@@ -13,8 +13,8 @@ export interface ConnectedTurnEdge {
 /** Shows the turns of a chat a person connected in its presence, for an app that tells the connection
  *  nothing when a turn starts or ends. Call it when the chat connects: the call that connects it is part
  *  of a turn, so it shows as working from there. Then pass each edge the app's record holds. A
- *  publisher that starts over reads records a second time, and an edge older than the last one, or with
- *  no readable time, says nothing about now, so it is left out. */
+ *  publisher that starts over reads records a second time, and an edge older than the last one says
+ *  nothing about now, so it is left out. One with no readable time is taken as being as old as the last. */
 export function showConnectedTurns(agent: Pick<MeshAgent, "setStatus" | "setCondition" | "on">): (edge: ConnectedTurnEdge) => void {
   let last: ConnectedTurnEdge = { at: 0, ended: false };
   let missed = false;
@@ -29,8 +29,9 @@ export function showConnectedTurns(agent: Pick<MeshAgent, "setStatus" | "setCond
   agent.on("connection", ({ connected }: { connected: boolean }) => { if (connected && missed) show(last); });
   write(agent.setStatus("working"));
   return (edge) => {
-    if (!Number.isFinite(edge.at) || edge.at < last.at) return;
-    last = edge;
+    const at = Number.isFinite(edge.at) ? edge.at : last.at;
+    if (at < last.at) return;
+    last = { ...edge, at };
     show(edge);
   };
 }

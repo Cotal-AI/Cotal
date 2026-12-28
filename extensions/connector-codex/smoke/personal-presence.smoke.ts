@@ -10,7 +10,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CotalEndpoint, isReachable, type PresenceCondition } from "@cotal-ai/core";
-import { showConnectedTurns } from "@cotal-ai/connector-core";
+import { showConnectedTurns, type MeshAgent } from "@cotal-ai/connector-core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { createCodexPersonalHost } from "../src/personal-host.js";
 
@@ -105,6 +105,11 @@ try {
   await reads({ status: "working" });
   add(`${JSON.stringify({ timestamp: "no time", type: "event_msg", payload: { type: "task_started", turn_id: "turn-without-a-time" } })}\n${ended()}`);
   await shows("a start with no readable time does not take the running turn's place", { status: "idle" });
+  const ahead = new Date(Date.now() + 60_000).toISOString();
+  add(`${JSON.stringify({ timestamp: ahead, type: "event_msg", payload: { type: "token_count" } })}\n${JSON.stringify({ timestamp: "no time", type: "event_msg", payload: { type: "task_started", turn_id: `turn-${++turn}` } })}\n`);
+  await shows("a turn that started with no readable time shows as working", { status: "working" });
+  add(ended());
+  await shows("and it ends, also after a record with a later time than its end", { status: "idle" });
   add(started());
   await reads({ status: "working" });
   add(record({ type: "turn_aborted", turn_id: null, reason: "interrupted" }));
@@ -143,7 +148,7 @@ try {
     async setStatus(status: string) { if (away) throw new Error("the mesh is away"); writes.push(status); },
     async setCondition(condition: PresenceCondition | null) { writes.push(condition?.code); },
   });
-  const turns = showConnectedTurns(agent);
+  const turns = showConnectedTurns(agent as unknown as MeshAgent);
   const missed = async (at: number) => {
     away = true;
     turns({ at, ended: true, failure: { code: "auth", since: at } });
@@ -153,17 +158,18 @@ try {
   await missed(10);
   turns({ at: 20, ended: false });
   check("a turn's start clears a failure whose idle never went out", writes.join() === "working,auth,,working", writes);
-  for (const at of [Number.NaN, Number.POSITIVE_INFINITY]) turns({ at, ended: true });
-  turns({ at: 15, ended: true });
-  check("an edge with no readable time is left out, and an older one after it too", writes.length === 4, writes);
+  turns({ at: Number.NaN, ended: true });
+  check("an edge with no readable time counts", writes.slice(4).join() === "idle", writes);
+  turns({ at: 15, ended: false });
+  check("an older one after it is still left out", writes.length === 5, writes);
   turns({ at: 30, ended: true });
-  check("the next edge still counts", writes.length === 5 && writes[4] === "idle", writes);
+  check("the next edge counts", writes.slice(5).join() === "idle", writes);
   agent.emit("connection", { connected: true });
-  check("a status the mesh took is not written again when a connection returns", writes.length === 5, writes);
+  check("a status the mesh took is not written again when a connection returns", writes.length === 6, writes);
   await missed(40);
   agent.emit("connection", { connected: false });
   agent.emit("connection", { connected: true });
-  check("one it did not take is", writes.slice(5).join() === "auth,auth,idle", writes);
+  check("one it did not take is", writes.slice(6).join() === "auth,auth,idle", writes);
 } catch (error) {
   check("the connected conversation ran to completion", false, (error as Error).stack ?? String(error));
 } finally {

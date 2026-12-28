@@ -30,7 +30,8 @@ export function sessionEnd(page: Page): Promise<string> {
 }
 
 /** The turn a message starts or ends, or undefined for any other. A message that joins a running turn
- *  reads as a start, which it is not, and changes nothing: the chat is working already. */
+ *  reads as a start, which it is not, and changes nothing: the chat goes on working, although its
+ *  published activity ends one run there and opens the next. */
 function messageTurn({ message }: OpenCode2Record): ConnectedTurnEdge | undefined {
   const { type, time, outcome, error } = message;
   if (type !== "user" && type !== "idle") return undefined;

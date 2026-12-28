@@ -20,11 +20,12 @@ const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 
 /** The turn a rollout record starts or ends, read from the run events the mapper made of it, so presence and
- *  the published activity agree on which turn runs. The rollout names an error's kind in snake case, where
- *  the app-server uses camel case. */
+ *  the published activity agree on which turn runs. The time is the record's own: an event without one carries
+ *  the time of the record before it. The rollout names an error's kind in snake case, where the app-server
+ *  uses camel case. */
 function turnEdge(record: CodexRecord, mapped: ReturnType<CodexMapper["map"]> | undefined): ConnectedTurnEdge | undefined {
   for (const event of mapped?.events ?? []) {
-    const at = event.timestamp ?? NaN;
+    const at = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
     if (event.type === "RUN_STARTED") return { at, ended: false };
     if (event.type === "RUN_FINISHED") return { at, ended: true };
     if (event.type === "RUN_ERROR") {
@@ -43,7 +44,8 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
   let mapper: CodexMapper | undefined;
   const show = showConnectedTurns(agent);
   // The turn that connects the chat began before `start`, so the publisher's mapper holds no run for it. This one
-  // does, and is read until the first edge.
+  // does, and is read until the first edge. It takes any end for that turn's, as the publisher's does for a run it
+  // resumes: a thread runs one turn at a time, so an end with no start before it belongs to the turn that was running.
   let connecting: CodexMapper | undefined = createCodexMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: threadId });
   const events = new AguiEmitterHolder<CodexRecord>(async (path: string) => {
     await agent.whenConnected(20_000);
