@@ -358,8 +358,10 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
 }
 
 /** What the person reads after the move. Where the copy was removed it says what was done, that their choices stayed, and the way back: Remove in
- *  Settings takes the service away and keeps the sign-in and the spaces. */
-export function movedSaid(removed: boolean, kept: string): string {
+ *  Settings takes the service away and keeps the sign-in and the spaces. The number is what the service named before it stopped: one that didn't
+ *  answer named none, and its spaces are kept all the same. */
+export function movedSaid(removed: boolean, spaces: number, held = ""): string {
+  const kept = `${spaces === 0 ? "Your spaces were" : spaces === 1 ? "1 space was" : `${spaces} spaces were`} kept.${held}`;
   return removed ? `The copy of Cotal that ran the background service was removed, so this app runs it now. ${kept} Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings.`
     : `This app now runs the background service. ${kept}`;
 }
@@ -807,7 +809,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
       stopped ||= current?.stopped === true;
     }
     const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, removed: step.removed, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
-    return movedSaid(step.removed === true, `${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.${heldMoveSpaces(moved.heldSpaces ?? [])}`);
+    return movedSaid(step.removed === true, moved.spaces.length, heldMoveSpaces(moved.heldSpaces ?? []));
   }
   if (step.step === "service-owner") {
     await applyInstall(opts.paths, opts.daemonHome);
