@@ -212,7 +212,7 @@ async function defaultPersonaScenario(): Promise<void> {
     grantScope: (scope: string) => grant(["--scope", scope, "--allow-subscribe", "general", "--allow-publish", "general"]),
     readGrant: (actor: string) => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor) };
   await checkDefaultPersonaLaunches({ ...rig, grantFull: () => grant([]) });
-  await checkTeamFilePermission({ ...rig, broker: `{ servers: "${SERVER}", auth: user, idp: "${base}" }` });
+  await checkTeamFilePermission({ ...rig, server: SERVER, idp: base });
   await cotal(["down", "--yes"]);
   for (const [mode, flags] of [["open", ["--open"]], ["fixed", []]] as const) {
     const localRoot = mkdtempSync(join(tmpdir(), "cotal-default-local-"));
@@ -222,7 +222,7 @@ async function defaultPersonaScenario(): Promise<void> {
     } finally { rmSync(localRoot, { recursive: true, force: true }); }
   }
   console.log(`DEFAULT PERSONA LAUNCH: ${pass} passed, ${fail} failed`);
-  process.exitCode = fail || pass !== 25 ? 1 : 0;
+  process.exitCode = fail || pass !== 27 ? 1 : 0;
 }
 
 try {
