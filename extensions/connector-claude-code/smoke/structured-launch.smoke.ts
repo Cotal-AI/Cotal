@@ -18,6 +18,7 @@ import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusa
 if (process.platform === "darwin") skipSuite("Claude Code runs without its terminal on Linux and Windows only");
 const windows = process.platform === "win32";
 const { check, finish } = createSuite();
+check("Claude declares cooperative sleep on Linux and leaves it unavailable on Windows", claudeConnector.supportsSleep === !windows);
 // The launches make their private folders under the temp folder, and nothing here starts a child to remove them.
 const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-structured-launch-")));
 for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;

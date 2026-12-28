@@ -38,25 +38,24 @@ export function createSessionGate(
       if (main && ENDS_TURN.has(event)) turnOpen = false;
     }
   };
-  const quiesce = (): QuiesceReply => {
-    const held = current;
-    if (!held) return { ok: false, reason: "Claude session is not ready" };
-    if (!agent.quiesced) {
-      const refused = refusal(agent, turnOpen);
-      if (refused) return { ok: false, reason: refused };
-      agent.quiesce();
-    }
-    // A session that never wrote its transcript has nothing to reopen: the Manager wakes it under the
-    // same id with no transcript named.
-    const file = lstatSync(held.transcript, { throwIfNoEntry: false });
-    return { ok: true, sessionId: held.id, ...(file !== undefined && file.isFile() && file.size > 0 ? { sessionFile: held.transcript } : {}) };
-  };
   return {
     handle,
     session: () => current?.id,
-    quiesce,
+    quiesce: () => quiesceClaudeSession(agent, current, turnOpen ? "Claude turn is active" : undefined),
     exportState: () => ({ session: current ? { ...current } : undefined, turnOpen }),
   };
+}
+
+/** Both Claude seat modes use the same inbox gate and session checkpoint reply. */
+export function quiesceClaudeSession(agent: MeshAgent, held: { id: string; transcript?: string } | undefined, busy?: string): QuiesceReply {
+  if (!held) return { ok: false, reason: "Claude session is not ready" };
+  if (!agent.quiesced) {
+    const refused = refusal(agent, busy);
+    if (refused) return { ok: false, reason: refused };
+  }
+  const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
+  if (!agent.quiesced) agent.quiesce();
+  return { ok: true, sessionId: held.id, ...(file !== undefined && file.isFile() && file.size > 0 ? { sessionFile: held.transcript } : {}) };
 }
 
 /** The main session a SessionStart names, when its transcript path is that session's own file. */
@@ -68,9 +67,9 @@ function sessionOf(ev: Record<string, unknown>): { id: string; transcript: strin
 }
 
 /** Why the seat cannot be quiesced now. */
-function refusal(agent: MeshAgent, turnOpen: boolean): string | undefined {
+function refusal(agent: MeshAgent, busy?: string): string | undefined {
   if (agent.stopping) return "the seat is stopping";
-  if (turnOpen) return "Claude turn is active";
+  if (busy) return busy;
   const held = agent.quiesceTurnRefusalReason();
   if (held) return held;
   if (agent.queuedCommands > 0) return "owner command is in flight";

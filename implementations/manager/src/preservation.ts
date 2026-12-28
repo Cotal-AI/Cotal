@@ -1119,6 +1119,7 @@ export class Preservation {
         forkSource: launch.forkSource,
         ...(launch.resumed ? { resumed: launch.resumed } : {}),
         sessionId: launch.sessionId,
+        seatMode: launch.seatMode,
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
       },
     };

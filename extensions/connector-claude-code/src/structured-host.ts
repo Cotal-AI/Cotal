@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, registerOnceExit, scrubLaunchMaterial, startControlServer,
@@ -19,6 +19,9 @@ import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
+import { quiesceClaudeSession } from "./session-gate.js";
+import { reopenArgs } from "./session-reopen.js";
+import { claudeLocalStore } from "./saved-session-record.js";
 
 function diagnostic(message: string): void {
   process.stderr.write(`[cotal-claude/structured] ${message}\n`);
@@ -141,7 +144,33 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGINT", stop);
   agent.on("error", () => {});
   try {
-    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId });
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId,
+      onQuiesce: () => {
+        if (process.platform !== "linux") return { ok: false, reason: "sleep quiesce is not supported by this connector" };
+        if (stopping || !seat) return { ok: false, reason: "Claude session is not ready" };
+        const busy = seat.sleepRefusal();
+        if (busy) return { ok: false, reason: busy };
+        const cwd = process.cwd();
+        const store = claudeLocalStore(cwd, childEnv);
+        if (!store) return { ok: false, reason: "Claude conversation folder could not be verified" };
+        const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
+        // Like the terminal connector, report the session without a file before the first turn.
+        if (!file || (file.isFile() && file.size === 0)) return quiesceClaudeSession(agent, { id: threadId });
+        let transcript: string;
+        try {
+          [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
+            cwd, reopenSession: threadId }, childEnv);
+        } catch {
+          return { ok: false, reason: "Claude has no conversation file that can be reopened" };
+        }
+        return quiesceClaudeSession(agent, { id: threadId, transcript });
+      },
+      onUnquiesce: async () => {
+        await agent.unquiesce();
+        seat?.resumeAfterQuiesce();
+        return { ok: true };
+      },
+    });
     await once(controlServer, "listening");
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }

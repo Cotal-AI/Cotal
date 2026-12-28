@@ -595,6 +595,10 @@ export class ManagerSleep {
         await callControlUnquiesce(a.control);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
       }
+      if (!now && a.agent === "claude" && !q.sessionFile) {
+        await callControlUnquiesce(a.control);
+        return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" };
+      }
       return now ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
     } catch (error) {
       if (now) return this.stopAndKeep(a, wakeBy);
@@ -612,6 +616,9 @@ export class ManagerSleep {
       connector = await this.m["resolveConnector"](a.agent);
     } catch (error) {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
+    }
+    if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
+      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
@@ -1161,7 +1168,8 @@ export class ManagerSleep {
 /** What the caller reads when the agent did not agree to sleep. */
 export function quiesceRefusedText(name: string, reason: string): string {
   if (reason.startsWith("holds workflow turn")) return `${name} ${reason}; it can sleep after it yields the turn`;
-  if (reason.startsWith("an owner's change")) return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (reason.startsWith("an owner's change") || reason === "owner command is in flight") return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (reason.startsWith("Claude ") && reason !== "Claude turn is active") return `${name} cannot sleep now: ${reason}`;
   return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
 }
 
