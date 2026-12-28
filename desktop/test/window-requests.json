@@ -29,6 +29,7 @@
   {"op": "setup", "space": "acme", "idp": "https://cotal.cloud/api/auth"},
   {"op": "logout-review", "idp": "https://cotal.cloud/api/auth"},
   {"op": "logout-review", "idp": "https://cotal.cloud/api/auth", "localOnly": true},
+  {"op": "logout", "idp": "https://cotal.cloud/api/auth", "deleteDamagedSession": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
   {"op": "logout", "idp": "https://cotal.cloud/api/auth", "stopAgents": true, "reviewed": {"idp": "https://cotal.cloud/api/auth", "mode": "ordinary", "account": {"kind": "signed-in", "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "spaces": [{"space": "acme", "agents": ["uid-writer"]}, {"space": "team", "agents": null}]}},
   {"op": "logout", "idp": "https://cotal.cloud/api/auth", "stopAgents": true, "reviewed": {"idp": "https://cotal.cloud/api/auth", "mode": "ordinary", "account": {"kind": "absent"}, "spaces": [{"space": "acme", "agents": ["uid-writer"]}, {"space": "team", "agents": null}]}},
   {"op": "logout", "idp": "https://cotal.cloud/api/auth", "stopAgents": true, "localOnly": true, "reviewed": {"idp": "https://cotal.cloud/api/auth", "mode": "local-only", "account": {"kind": "signed-in", "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "spaces": [{"space": "acme", "agents": ["uid-writer"]}, {"space": "team", "agents": null}]}},
