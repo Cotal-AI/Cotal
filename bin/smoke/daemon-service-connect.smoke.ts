@@ -62,6 +62,7 @@
  * and --account-hosted (without service endpoints).
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
+ * Hosted startup collision: --hosting-only --account-only --account-hosted --manager-start-single-flight.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
  * Approved machine service still registering: --hosting-only --account-only --account-registering.
  * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
@@ -130,6 +131,7 @@ import { describeEndpoint } from "../../packages/core/src/endpoint-caller.js";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, partsToText, provisionAgentDurables, type CotalMessage,
+  serveIssuanceGateKv,
   writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type RunStatusView, type SecretStore,
 } from "@cotal-ai/core";
 import {
@@ -495,7 +497,7 @@ class MemoryStore implements SecretStore /* the auth services' stores; the daemo
 // ---------- owned sandbox ----------
 const root = mkdtempSync(join(scratchParent, process.argv.includes("--account-intent") ? "dcomp-" : process.argv.includes("--account-only") || process.argv.includes("--signin-parity") ? "dacct-" : "cdr-"));
 chmodSync(root, 0o700);
-const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = repairMoveArm ? realUserRuntime : join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
+const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = repairMoveArm ? realUserRuntime : join(root, "rt"), jsDir = mkdtempSync(join(scratchParent, `${SMOKE_BROKER_TOKEN}a2b2-js-`));
 for (const d of [home, participant, ...(repairMoveArm ? [] : [rtDir])]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
 Object.assign(process.env, smokeTelemetryOff);
@@ -516,6 +518,7 @@ const jwk = { ...await exportJWK(key.publicKey), kid: "a2b2-idp" };
 const SESSION = "a2b2-session-handle-not-a-secret";
 let idpOrigin = "";
 const accountOnly = process.argv.includes("--account-only");
+const managerStartSingleFlight = process.argv.includes("--manager-start-single-flight");
 const startupFailureRepro = process.argv.includes("--account-manager-failure-repro");
 const liveProbeRepro = process.argv.includes("--account-manager-live-probe-repro");
 const accessProbe = process.argv.includes("--account-manager-access-refusal");
@@ -576,6 +579,13 @@ let standingRenewals = 0;
 let shutdownLatency = false;
 let catalogAuthorityRequests = 0;
 let catalogManagerStarts = 0;
+let heldManagerBoot: ((instanceId: string) => Promise<void>) | undefined;
+const managerStartupOperations: string[] = [];
+async function observeManagerBoot(body: Buffer): Promise<void> {
+  const { request } = JSON.parse(body.toString()) as { request?: { kind?: string; operation?: string; instanceId?: string } };
+  if (request?.operation === "prepare" || request?.operation === "activate") managerStartupOperations.push(request.operation);
+  if (request?.kind === "manager-goal-index-scan" && request.instanceId) await heldManagerBoot?.(request.instanceId);
+}
 let tokenGate: ((res: ServerResponse) => Promise<void>) | undefined;
 let exchangeGate: ((view: unknown, res: ServerResponse) => Promise<boolean>) | undefined;
 let managerAdminFailure: number | "unreachable" | undefined;
@@ -707,6 +717,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (res.destroyed) return;
     }
     if (req.method === "POST" && req.url.endsWith("/manager-service-authority") && JSON.parse(Buffer.concat(chunks).toString()).request?.operation === "prepare") catalogManagerStarts++;
+    if (managerStartSingleFlight && req.method === "POST" && req.url.endsWith("/manager-service-authority")) await observeManagerBoot(Buffer.concat(chunks));
     if (refuseReplacementManager && req.url.endsWith("/manager-service-authority")) {
       res.writeHead(400).end(JSON.stringify({ error: "fixture temporarily refuses Manager startup" }));
       return;
@@ -3594,6 +3605,108 @@ process.stdin.once('data', () => {
             return;
           }
           saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          if (managerStartSingleFlight) {
+            let releaseBoot!: () => void;
+            const bootHeld = new Promise<void>(resolve => { releaseBoot = resolve; });
+            let instanceId: string | undefined;
+            heldManagerBoot = async id => { instanceId ??= id; await bootHeld; };
+            accountDesired = true;
+            const broker = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+            const managerView = async () => resultOf(await ask(paths.socket, { op: "status" }, 25_000)).managers?.find((row: any) => row.space === ON);
+            const logPath = join(daemonManagerRoot(ON, home), "manager.log");
+            let gateReader: Awaited<ReturnType<typeof openAuthorityClient>> | undefined;
+            const waitFor = async (label: string, ready: () => boolean | Promise<boolean>) => {
+              const deadline = Date.now() + 50_000;
+              while (Date.now() < deadline) { if (await ready()) return; await sleep(100); }
+              assert.fail(label);
+            };
+            try {
+              await waitFor("the desired-space Manager reached its boot scan before ready", () => instanceId !== undefined);
+              const first = await managerView();
+              assert.ok(instanceId && first?.state === "starting" && first.pid, "the daemon owns the first, not-yet-ready Manager");
+              assert.deepEqual(managerStartupOperations, ["prepare", "activate"]);
+              const key = `svc.manager.${instanceId}.spec`;
+              const readRegistration = async () => readSvcRecordLeader(await jetstreamManager(broker), ON, key);
+              const before = await readRegistration();
+              assert.ok(before && !("deleted" in before), "the first Manager registered before it reached the boot gate");
+              const bucket = epAuthBucket(ON);
+              gateReader = await openAuthorityClient({ server: servers, space: ON,
+                dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! }, label: "read fixture Manager epoch",
+                grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`],
+                  subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
+              const { kv } = await openSessionAuthStore(gateReader.nc, ON);
+              const gate = serveIssuanceGateKv(kv, ON, { endpoint: "manager", instanceId });
+              const firstGate = await gate.observe();
+              assert.ok(firstGate?.state === "open" && firstGate.registrationRevision === before.revision,
+                "the first Manager's open issuance gate names its registration");
+
+              const rejectContender = async () => {
+                const contender = spawn(cliNode, [cliEntry, "__machine-manager", "--space", ON, "--runtime", "pty", "--console-port", "0",
+                  "--session-directory", home, "--expected-connector-generation", fixtureVersion], {
+                  cwd: daemonManagerRoot(ON, home), env, stdio: ["ignore", "pipe", "pipe", "ipc"], timeout: 50_000, killSignal: "SIGKILL",
+                });
+                const untrack = teardownOnSignal(contender);
+                let output = "";
+                contender.stdout.on("data", bytes => { output += String(bytes); });
+                contender.stderr.on("data", bytes => { output += String(bytes); });
+                try {
+                  const code = await new Promise<number | null>((resolve, reject) => {
+                    contender.once("error", reject);
+                    contender.once("close", resolve);
+                  });
+                  assert.ok(typeof code === "number" && code !== 0, "the contender must refuse the start");
+                  assert.match(output, /already serves space|native service PID slot .* already held/, "the contender reached same-instance custody");
+                } finally {
+                  await killAndAwaitExit(contender, "SIGTERM");
+                  untrack();
+                }
+              };
+              await rejectContender();
+              const after = await readRegistration();
+              const unchanged = before.revision === after?.revision && managerStartupOperations.join() === "prepare,activate";
+              check("a second hosted Manager cannot change a starting Manager's registration", unchanged,
+                { previous: before.revision, current: after?.revision, operations: managerStartupOperations });
+
+              releaseBoot();
+              await waitFor("the first Manager finished its held boot scan", () => readFileSync(logPath, "utf8").includes("manager up"));
+              const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
+              const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, ON, target.server,
+                "managerStatus", undefined, target.auth, "owner", 10_000, { instanceId }).catch(() => undefined);
+              const answeredGate = await gate.observe();
+              check("the original Manager still answers at its original serve epoch", reply?.ok === true &&
+                answeredGate?.state === "open" && answeredGate.processEpoch === firstGate.processEpoch,
+                { pid: first.pid, instanceId, expectedEpoch: firstGate.processEpoch, actualEpoch: answeredGate?.processEpoch, answered: reply?.ok === true });
+              if (!unchanged || !reply?.ok) return;
+
+              await waitFor("the first Manager became answering in the daemon", async () => (await managerView())?.state === "answering");
+              const caller = { versionSkew: (text: string) => text, roster: async () => [] };
+              const call = (op: string, args?: Record<string, unknown>) => askManager(caller, ON, target.server, op, args, target.auth, "owner", 30_000, { instanceId });
+              const name = "single_flight_seat";
+              const started = await call("start", { name, agent: "daemon-smoke", cwd: participant, events: false,
+                persona: { prompt: "Keep the owned seat running.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+              assert.equal(started.ok, true, started.error);
+              const inspect = async () => (await call("status", { name })).data as { lifecycleUid?: string; pid?: number } | undefined;
+              try {
+                const seat = await inspect();
+                assert.ok(seat?.lifecycleUid, "the ready Manager exposes the live fixture seat's actual lifecycle");
+                await Promise.all([rejectContender(), rejectContender()]);
+                await rejectContender();
+                const same = await inspect();
+                const settled = await managerView();
+                const settledGate = await gate.observe();
+                check("simultaneous and repeated contenders leave the serving Manager and live seat in place",
+                  settled?.pid === first.pid && settled?.state === "answering" && same?.lifecycleUid === seat.lifecycleUid && same?.pid === seat.pid &&
+                  settledGate?.state === "open" && settledGate.processEpoch === firstGate.processEpoch &&
+                  (await readRegistration())?.revision === before.revision && managerStartupOperations.join() === "prepare,activate",
+                  { managerPid: settled?.pid, before: seat, after: same, operations: managerStartupOperations });
+              } finally { assert.equal((await call("stop", { name })).ok, true, "retire the owned fixture seat"); }
+            } finally {
+              releaseBoot();
+              heldManagerBoot = undefined;
+              try { await gateReader?.close(); } finally { await broker.close(); }
+            }
+            return;
+          }
           if (liveProbeRepro) {
             const until = async (test: () => boolean | Promise<boolean>, label: string) => {
               const deadline = Date.now() + 50_000;
