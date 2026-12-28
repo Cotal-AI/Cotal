@@ -41,6 +41,7 @@ const signOutApp = { ...apps[0], signOut: true, signIn: true };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
 const maintained = { ...apps[1], signOut: true, update: true, remove: true };
 const maintenance = { ...working, status: { ...working.status, agents: [] }, apps: [signOutApp, maintained, ...missing] };
+const openCode = { ...missing[0], state: "installed", version: "2.6.7", update: true, remove: true };
 const removalWithAgents = { ...maintenance, status: { ...working.status, agents } };
 const appSignedOut = { app: { ...signOutApp, state: "signed-out" }, signOut: { remaining: [], running: [], inventoryUnknown: false } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
@@ -199,6 +200,8 @@ export const scenes = [
     expect: waitForText("Remove Codex from this computer?"), waits: true },
   { name: "app-removed", native: { ...maintenance, replies: { "agent-app-remove": { app: none[1] } } },
     act: steps(apps_, moreCodex, removeCodex, press("button", /^Remove$/)), expect: waitForText("Codex was removed from this computer.") },
+  { name: "app-removed-other-copy", native: { ...maintenance, apps: [signOutApp, maintained, openCode, ...missing.slice(1)], replies: { "agent-app-remove": { app: { ...openCode, remove: undefined }, otherCopy: true } } },
+    act: steps(apps_, press("button", "More: OpenCode"), press("button", "Remove: OpenCode"), press("button", /^Remove$/)), expect: waitForText("Cotal's copy of OpenCode was removed. Another copy is still on this computer.") },
   { name: "app-remove-still-open", native: { ...maintenance, refusals: { "agent-app-remove": { code: "OPERATION_FAILED", message: "Codex is still open. Close it, then try again. Nothing was removed." } } },
     act: steps(apps_, moreCodex, removeCodex, press("button", /^Remove$/)), expect: waitForText("Codex is still open. Close it, then try again. Nothing was removed.") },
   { name: "app-updated", native: { ...maintenance, replies: { "agent-app-update": { app: { ...maintained, version: "0.175.0" } } } },

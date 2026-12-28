@@ -46,6 +46,21 @@ test("maintenance reports the verified version and cancellation leaves another r
   assert.equal(said(it, "codex"), "Codex was removed from this computer.");
 });
 
+test("a removal that leaves another copy is done and says so, and one that says nothing of another copy isn't confirmed", async context => {
+  const own = { ...app("opencode", "OpenCode", "installed"), update: true, remove: true, version: "2.6.7" } as const, { remove: _remove, ...other } = own;
+  const it = await open(context, claude, own), { apps } = it.app;
+  it.replies["agent-app-remove"] = { app: other };
+  it.replies["agent-apps"] = list(claude, other);
+  await apps.maintain(own, "remove");
+  assert.deepEqual([said(it, "opencode"), it.state("app:opencode")], [undefined, "failed"]);
+  it.replies["agent-apps"] = list(claude, own);
+  await apps.load();
+  it.replies["agent-app-remove"] = { app: other, otherCopy: true };
+  it.replies["agent-apps"] = list(claude, other);
+  await apps.maintain(own, "remove");
+  assert.deepEqual([said(it, "opencode"), it.state("app:opencode"), row(it, "opencode")?.remove], ["Cotal's copy of OpenCode was removed. Another copy is still on this computer.", undefined, undefined]);
+});
+
 test("three apps install at once, each on its own row, and one that is cancelled leaves the others alone", async context => {
   const it = await open(context, claude, codex, pi), { apps, operations } = it.app;
   it.replies["agent-app-install"] = undefined;

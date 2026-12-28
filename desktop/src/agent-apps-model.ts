@@ -173,6 +173,8 @@ export interface Done {
   readonly version?: string;
   /** The file that its folder was added to PATH in. */
   readonly pathAdded?: string;
+  /** Cotal's own copy was removed, and the app that is there now is another one. */
+  readonly otherCopy?: true;
   /** The space that the person's chats were set up for. */
   readonly space?: string;
   /** The service said that it can use the app, after the install or later. */
@@ -180,10 +182,10 @@ export interface Done {
 }
 
 /** What a row says for as long as the app stays what it was when the change ended. */
-export function finishedMessage(app: AgentApp, { did, pathAdded, space, found, version }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
+export function finishedMessage(app: AgentApp, { did, pathAdded, otherCopy, space, found, version }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
   const { title } = app, uv = usesUv(app);
   if (did === "maintenance-update") return `${title} is now at version ${version}.`;
-  if (did === "removed") return `${title} was removed from this computer.`;
+  if (did === "removed") return otherCopy ? `Cotal's copy of ${title} was removed. Another copy is still on this computer.` : `${title} was removed from this computer.`;
   // The setup's own rows say that it is there. Whether the space lets those chats in shows only in one of them.
   if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
   if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });

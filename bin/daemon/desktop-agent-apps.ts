@@ -863,7 +863,7 @@ export type AgentAppRequest =
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
 type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pending"; readonly reason: "agents-running" | "apps-changing" | "generation-pending" | "unconfirmed" | "another-installation" };
 export type AgentAppResult = ({ readonly apps: readonly AgentApp[]; readonly management: AppManagement }
-  | { readonly app: AgentApp; readonly pathAdded?: string; readonly signOut?: AppSignOutResult }) & { readonly serviceRefresh?: ServiceRefresh; readonly serviceOwner?: { readonly kind: "app" | "cli" } };
+  | { readonly app: AgentApp; readonly pathAdded?: string; readonly otherCopy?: true; readonly signOut?: AppSignOutResult }) & { readonly serviceRefresh?: ServiceRefresh; readonly serviceOwner?: { readonly kind: "app" | "cli" } };
 
 /** Only the authenticated service tells the bridge what its running PATH does not yet find. */
 export type ServiceAppResult = AgentAppResult & { readonly serviceAppPickup?: true; readonly serviceRefreshNeeded?: true; readonly serviceAppDirs?: readonly string[] };
@@ -960,17 +960,17 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
         started = true;
         return runInstaller(installer, runPath, { ...(management === "local" ? { emit: progress } : {}), signal: mutation.signal });
       },
-      fresh: async (_target, runPath) => {
+      fresh: async (_target, runPath, anyVersion) => {
         const current = await row(app, runPath, { copy: {} });
-        if (current.state !== "missing" && !current.version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
+        if (!anyVersion && current.state !== "missing" && !current.version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
         return current;
       },
       runningAgents: mutation.runningAgents ?? (async () => undefined),
     });
-    const current = fresh as AgentApp;
+    const { otherCopy, ...current } = fresh as AgentApp & { readonly otherCopy?: true };
     const primary = app.requires[0]!;
     const program = resolveOnPath(desktopAppBinary(app, primary), { ...process.env, PATH: path });
-    return { app: { ...current, ...(current.state !== "missing" && program && !desktopAppOf(primary, program) ? maintenanceOffers(app, mutation.paths, current.version, program) : {}) } };
+    return { app: { ...current, ...(current.state !== "missing" && program && !desktopAppOf(primary, program) ? maintenanceOffers(app, mutation.paths, current.version, program) : {}) }, ...(otherCopy ? { otherCopy } : {}) };
   }
   try {
     const replace = req.op === "agent-app-install" ? req.replace : undefined;
