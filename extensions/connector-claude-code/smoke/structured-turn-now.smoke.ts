@@ -85,19 +85,18 @@ function rig() {
   return { claude, seat, lane };
 }
 
-function inboxRig() {
+function inboxRig(texts = ["structured wake"]) {
   const claude = new FakeClaude();
   const bus = new EventEmitter();
-  const item = { id: "dm-1", recvKey: "dm-1", ts: Date.now(), fromId: "peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text: "structured wake" } as InboxItem;
-  let pending = true;
+  let waiting = texts.map((text, i) => ({ id: `dm-${i + 1}`, recvKey: `dm-${i + 1}`, ts: Date.now(), fromId: "peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text }) as InboxItem);
   const held: string[][] = [];
   const agent = Object.assign(bus, {
     config: { reasoningEvents: false } as AgentConfig,
     queuedCommands: 0,
-    pendingWake: () => pending ? 1 : 0,
+    pendingWake: () => waiting.length,
     peekPendingTurns: () => undefined,
-    takeChosen: async (_scope: string, choose: (items: InboxItem[]) => readonly InboxItem[]) => pending ? [...choose([item])] : [],
-    holdInFlight: (keys: string[]) => { held.push(keys); pending = false; return true; },
+    takeChosen: async (_scope: string, choose: (items: InboxItem[]) => readonly InboxItem[]) => [...choose(waiting)],
+    holdInFlight: (keys: string[]) => { held.push(keys); waiting = waiting.filter((i) => !keys.includes(i.recvKey)); return true; },
     releaseInFlight: () => {}, drainInboxDeliveries: () => {}, reportSentRun: () => {}, setStatus: async () => {},
   }) as unknown as MeshAgent;
   const prompts = { request() {}, cancel() {}, observed() {}, finish() {} } as unknown as StructuredPrompts;
@@ -198,6 +197,24 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
     claude.users()[0]?.includes("structured wake") === true && held[0]?.join() === "dm-1", { users: claude.users(), held });
   claude.replay();
   await flush();
+  claude.result();
+  await flush();
+}
+
+// ── a message larger than a batch ──
+{
+  const large = `large ${"x".repeat(60_000)} end`;
+  const { claude, held } = inboxRig(["small one", large, "small two"]);
+  await flush();
+  for (let turns = 0; turns < 3; turns++) { claude.replay(); claude.result(); await flush(); }
+  check("a message over the batch size gets a turn of its own, whole, and none overtakes it",
+    held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2 dm-3" && claude.users()[1]?.includes(large) === true, { held, sent: claude.users().map((t) => t.length) });
+}
+{
+  const { claude, held } = inboxRig(["x".repeat(5 * 1024 * 1024), "small"]);
+  await flush();
+  check("a message Claude Code's input cannot take stays queued and holds up no other one", held.map((keys) => keys.join()).join(" ") === "dm-2" && claude.users().length === 1, held);
+  claude.replay();
   claude.result();
   await flush();
 }
