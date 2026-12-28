@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
+import { MCP_LOOK_AGAIN_ENV } from "./mcp-consent.js";
 import { readMaterial } from "./session-env.js";
 import { seatGuidance } from "./skill-sync.js";
 
@@ -36,6 +37,8 @@ export interface AgentConfig {
   acceptedToken?: string;
   /** Manager selected by the launcher. User-mode control calls request authority for this instance. */
   managerInstanceId?: string;
+  /** What to read again before an MCP server from Cloud is added, as the Manager named it at launch. */
+  mcpLookAgain?: string;
   /** The loaded static credential carries the launcher-pinned baseline self routes. Absent and false
    *  keep class-only credentials on their existing route. */
   staticManagerInstancePinned?: boolean;
@@ -434,6 +437,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     backfillFloor,
     acceptedToken,
     managerInstanceId,
+    ...(env[MCP_LOOK_AGAIN_ENV] ? { mcpLookAgain: env[MCP_LOOK_AGAIN_ENV] } : {}),
     ...(staticManagerInstancePinned ? { staticManagerInstancePinned: true } : {}),
     creds: boundedCreds ? async () => readFileSync(credsPath!, "utf8") : initialCreds,
     userAuth,

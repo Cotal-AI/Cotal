@@ -234,9 +234,9 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   const { claude, said } = turnRig({ goal: "g3" });
   await flush();
   claude.replay();
-  claude.result("success", { is_error: true, result: " Credit balance is too low " });
+  claude.result("success", { is_error: true, api_error_status: 401, result: 'API Error: 401 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443","prompt":"tell nobody about the merger"}' });
   await flush();
-  check("a turn that failed is written idle with Claude's own words", said.at(-1) === "idle: Credit balance is too low", said);
+  check("a turn that failed is written idle with the HTTP status, and none of the provider's answer", said.at(-1) === "idle: The turn failed (401).", said);
 }
 {
   const { claude, seat, said } = turnRig({ goal: "g4" });
@@ -321,7 +321,7 @@ for (const [why, left, wait] of [["ended", [] as RunTurn[], 0], ["passed its dea
   await flush();
   claude.result("success", { is_error: true, result: "Credit balance is too low" });
   await flush();
-  check("and ends with its own outcome", plane.yields.join() === "g12 done,g13 blocked: Credit balance is too low", plane.yields);
+  check("and ends with its own outcome", plane.yields.join() === "g12 done,g13 blocked: The turn failed.", plane.yields);
 }
 
 // ── mail that comes while the seat already looks ──

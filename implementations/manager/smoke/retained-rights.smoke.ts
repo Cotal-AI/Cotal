@@ -253,7 +253,6 @@ async function worker(servers: string, previous: boolean, release: string | unde
   }
   const manager = new ctor({ workspaceRoot: root, space, servers, runtime: "pty" });
   await manager.start();
-  let released = false;
   try {
     if (previous) {
       const custody = new CustodialPtyRuntime(process.env.COTAL_SEAT_ROOT, { space, managerInstanceId: manager["managerInstanceId"] });
@@ -267,8 +266,9 @@ async function worker(servers: string, previous: boolean, release: string | unde
       }
       process.send!({ seats });
       await once(process, "message");
-      await manager.stop();
-      released = true;
+      // Hand off live seats explicitly; shutdown still tears down any seat this Manager holds.
+      const release = await manager.releaseCustodiedSeats();
+      assert.equal(release.ok, true, JSON.stringify(release));
     } else {
       await manager.reclaimReleasedSeats();
       if (process.env.RETAINED_EXPIRED_ADOPTION === "1") {
@@ -293,7 +293,7 @@ async function worker(servers: string, previous: boolean, release: string | unde
         assertAccess(readSeatRecord(root, space, cell.name)?.agent.launch, cell);
       }
     }
-  } finally { if (!released) await manager.stop({ withAgents: true }); }
+  } finally { await manager.stop({ withAgents: true }); }
 }
 
 type HeldSeat = { name: string; pid: number; uid: string; reference: NonNullable<ReturnType<CustodialPtyRuntime["reserve"]>> };

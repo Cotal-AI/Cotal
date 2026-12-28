@@ -10,7 +10,7 @@ import { scenes } from "./scenes.mjs";
 const HOST = "https://cloud.example.com/api/auth";
 const FORMS = {
   "Rename this computer": { from: "settings-rename", value: "workbench", send: "Save", op: "name", carries: body => body.name === "workbench" },
-  "Another Cotal host": { from: "settings", act: page => page.getByRole("button", { name: "Add account" }).click(), value: HOST, send: "Sign in", op: "login", carries: body => JSON.stringify(body).includes(HOST) },
+  "Another Cotal server": { from: "settings", act: page => page.getByRole("button", { name: "Add account" }).click(), value: "cloud.example.com/machines?space=acme", send: "Sign in", op: "login", carries: body => JSON.stringify(body).includes(HOST) },
 };
 const named = (page, name) => page.locator("form").getByRole("button", { name, exact: true });
 /** Every way to leave a form, and how often its value is sent by then. One that `stays` open wasn't left. */

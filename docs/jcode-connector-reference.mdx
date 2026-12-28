@@ -628,7 +628,10 @@ no message, so it is sent without that reading too. When the Harness reports the
 provider `rate_limit`, the host relays its error code as the presence `condition`, so the roster and
 `cotal ps` read `waiting (rate_limit for 2m)`. A turn the TUI owns is covered too: its failure arrives as an
 unsolicited Harness error frame, and the host relays that the same way. A code outside the closed
-vocabulary reads `failed` with the native code in `condition.source`. The next turn clears it when it
+vocabulary reads `failed` with the native code in `condition.source`. `condition.message` is a fixed sentence
+for the code. The TUI shows the Harness's own message for a turn typed there. For a turn the host sent to an
+idle Session it goes to the host's log. A message the host queued into a busy turn can run as a turn of
+its own, and the log does not hold the error of that one. The next turn clears the condition when it
 starts, whether the host or the TUI owns that turn.
 
 Compare `activeAt` across two `cotal who --json` samples for the same seat. It advances when
