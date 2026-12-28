@@ -46,14 +46,32 @@ export function assertWindowsHomeWriters(path: string, look = readHomeSecurity):
   const foreignOwner = ![self, SYSTEM, ADMINISTRATORS].includes(security.owner);
   const reason = foreignOwner ? `is owned by another account (${security.owner})` : windowsHomeWriter(security, self);
   if (!reason) return;
-  const quoted = `'${resolve(path).replace(/['‘’‚‛]/g, "$&$&")}'`;
-  const owner = foreignOwner ? `icacls ${quoted} /setowner '*${self}'; ` : "";
-  const remedy = `${owner}icacls ${quoted} /reset; icacls ${quoted} /inheritance:r /grant:r '*${self}:(OI)(CI)F' '*${SYSTEM}:(OI)(CI)F' '*${ADMINISTRATORS}:(OI)(CI)F'`;
+  const remedy = windowsHomeAclCommand(path, self, foreignOwner);
   const instruction = foreignOwner || security.canChangePermissions === false
     ? "An administrator must run the command in elevated PowerShell." : "Run the command in PowerShell.";
   throw new CommandFailure("refused", "PERMISSION_DENIED",
-    `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access.`,
+    `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access to the folder and items that inherit its permissions. Files already inside keep their own access entries.`,
     { remedy, remedyIsCommand: true, target: { path }, native: { code: "HOME_WRITE_PROTECTION" } });
+}
+
+/** The protected DACL for the Cotal home, with full control inherited by files and folders. */
+export function windowsHomeAcl(self: string): string {
+  return `D:P${[...new Set([self, SYSTEM, ADMINISTRATORS])].map(sid => `(A;OICI;FA;;;${sid})`).join("")}`;
+}
+
+function windowsHomeAclCommand(path: string, self: string, takeOwnership: boolean): string {
+  const quoted = `'${resolve(path).replace(/['‘’‚‛]/g, "$&$&")}'`;
+  const commands = [
+    "$ErrorActionPreference = 'Stop'",
+    `$folder = Get-Item -LiteralPath ${quoted} -Force`,
+    "if ($folder -isnot [System.IO.DirectoryInfo] -or ($folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw 'Choose a real Cotal folder' }",
+    "$acl = [System.Security.AccessControl.DirectorySecurity]::new()",
+    `$acl.SetSecurityDescriptorSddlForm('${windowsHomeAcl(self)}', [System.Security.AccessControl.AccessControlSections]::Access)`,
+  ];
+  if (takeOwnership) commands.push("& ([IO.Path]::Combine([Environment]::SystemDirectory, 'takeown.exe')) /F $folder.FullName /A", "if ($LASTEXITCODE -ne 0) { throw 'Could not give ownership to Administrators' }");
+  // Persist just the DACL. Windows PowerShell exposes an instance method; PowerShell 7 uses the .NET extension.
+  commands.push("if ($PSVersionTable.PSEdition -eq 'Desktop') { $folder.SetAccessControl($acl) } else { [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl) }");
+  return `& { ${commands.join("; ")} }`;
 }
 
 function refuseHomeKind(path: string, link: boolean): never {

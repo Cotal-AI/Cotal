@@ -584,7 +584,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
 export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
   const probe = await probeRepair(opts);
   const plan = repairPlanFor(opts, probe);
-  const home = opts.repairSpace === undefined && windowsHomeWriteProblem(opts.daemonHome ?? homeCotalDir());
+  const home = opts.repairSpace === undefined && windowsHomeWriteProblem(homeCotalDir());
   // This finding has no repair action and does not change the digest of the actions the person approved.
   return home ? recordConnectorFailures({ ...plan, steps: [...plan.steps, { step: "cotal-home", outcome: "needs-you", found: home.message }] }, probe.status) : plan;
 }

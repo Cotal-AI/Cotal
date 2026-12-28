@@ -29,19 +29,19 @@ function cotalHomeRemedy(reason = /lets Users \(S-1-5-32-545\) write, delete; no
     assert.equal(error.code, "PERMISSION_DENIED");
     assert.match(error.message, reason);
     assert.ok(error.remedy);
-    assert.match(error.remedy, / \/reset; icacls .* \/inheritance:r \/grant:r /);
+    assert.match(error.remedy, /SetSecurityDescriptorSddlForm.*SetAccessControl/);
     return error.remedy;
   }
   return assert.fail("expected Cotal home write refusal");
 }
 
-function powershell(script: string): void {
-  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-    { stdio: "pipe", windowsHide: true, timeout: 15_000 });
+function powershell(script: string, executable = "powershell.exe"): string {
+  return execFileSync(executable, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15_000 });
 }
 
-function runRemedy(remedy: string): void {
-  powershell(`${remedy}\nexit $LASTEXITCODE`);
+function runRemedy(remedy: string, executable?: string): void {
+  powershell(`${remedy}\nif (-not $?) { exit 1 }`, executable);
 }
 
 function clearDacl(path: string): void {
@@ -76,6 +76,30 @@ try {
       canChangePermissions: canChangePermissions ?? null, windowsError: changePermissionsError ?? null,
     });
   };
+  function checkRepairOwners(): void {
+    const elevated = powershell("([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)").trim() === "True";
+    if (!elevated) { console.log("SKIP setting Administrators and SYSTEM owners requires elevation"); return; }
+    const shells = ["powershell.exe"];
+    try { powershell("$PSVersionTable.PSVersion.Major", "pwsh.exe"); shells.push("pwsh.exe"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    for (const executable of shells) for (const owner of ["S-1-5-32-544", "S-1-5-19"]) {
+      const home = join(root, `home owned by ${owner} for ${executable}`);
+      mkdirSync(home);
+      hardenPrivate(home, "dir");
+      icacls(home, "/grant:r", `*${self}:(OI)(CI)(M)`, `${USERS}:(M)`);
+      icacls(home, "/setowner", `*${owner}`);
+      assert.equal(binding.securityInfo(home).owner, owner);
+      process.env.COTAL_HOME = home;
+      const group = () => powershell(`[System.IO.DirectoryInfo]::new('${home.replaceAll("'", "''")}').GetAccessControl('Group').GetGroup([Security.Principal.SecurityIdentifier]).Value`).trim();
+      const before = group();
+      const remedy = owner === "S-1-5-32-544" ? cotalHomeRemedy() : cotalHomeRemedy(/owned by another account.*An administrator/);
+      runRemedy(remedy, executable);
+      const after = binding.securityInfo(home);
+      assert.equal(after.owner, "S-1-5-32-544");
+      assert.equal(group(), before);
+      check(`Cotal home: ${executable} repairs the list for ${owner} without changing its group`, exactlyPrivateDir(after, self));
+    }
+  }
   function checkCotalHome(): void {
     const priorHome = process.env.COTAL_HOME;
     try {
@@ -132,6 +156,10 @@ try {
       process.env.COTAL_HOME = noPermissionChange;
       checkChangePermissions(noPermissionChange, false);
       assert.throws(prepareCotalHomeForWrite, { code: "PERMISSION_DENIED", message: /An administrator must run the command in elevated PowerShell/ });
+      const beforeDenied = binding.securityInfo(noPermissionChange);
+      assert.throws(() => runRemedy(cotalHomeRemedy()), "the final ACL write is denied");
+      assert.deepEqual(binding.securityInfo(noPermissionChange), beforeDenied, "a failed ACL write leaves the old ACL untouched");
+      checkRepairOwners();
       const junction = join(root, "home-junction");
       symlinkSync(home, junction, "junction");
       process.env.COTAL_HOME = junction;
