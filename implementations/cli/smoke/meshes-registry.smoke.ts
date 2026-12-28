@@ -1084,7 +1084,8 @@ try {
     setCurrent("local-selected");
     const short = `space catalog for ${deadIdp} failed: ${deadResult.error}`;
     const noList = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
-    check("a proved account that never had a list reports only its provider and error", flat(noList.err).trim() === short, noList.err);
+    check("a proved account that never had a list names no snapshot and says that the warning is not repeated",
+      flat(noList.err).trim() === `${short}; this warning is not repeated while it keeps failing`, noList.err);
     deadResult.account.sub = "";
     const warning = await capture(() => prepareCatalogCommand({ positionals: [], values: {}, raw: [] }, false, "use"));
     check("a sign-in without a proved account reports only its provider and error", flat(warning.err).trim() === short, warning.err);

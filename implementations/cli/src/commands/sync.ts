@@ -211,8 +211,12 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   // One warning per outage: a failure that continues one an earlier command already warned about
   // stays quiet until the catalog answers again. A failing target still refuses above.
   for (const failure of failures.filter((r) => !r.ongoing)) {
-    const note = failure.snapshot !== undefined ? "; its last snapshot stays in use, and this warning is not repeated while it keeps failing" : "";
-    console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}${note}`));
+    const notes = [
+      ...(failure.snapshot !== undefined ? ["its last snapshot stays in use"] : []),
+      // Only a sign-in with a proved account has a record that remembers the outage.
+      ...(failure.account.sub ? ["this warning is not repeated while it keeps failing"] : []),
+    ];
+    console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}${notes.length ? `; ${notes.join(", and ")}` : ""}`));
   }
 }
 
