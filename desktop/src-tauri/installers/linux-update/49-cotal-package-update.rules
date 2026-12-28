@@ -4,7 +4,8 @@ polkit.addRule(function (action, subject) {
     }
     var unit = action.lookup("unit");
     var present = subject.local && subject.active;
-    // An administrator who is signed in another way, as over SSH. A service or a job has no session.
+    // An administrator who is signed in another way, as over SSH. A cron job or a system service has no session. For a user's own
+    // service, polkit takes that user's session while there is one.
     var administrator = subject.session && (subject.isInGroup("sudo") || subject.isInGroup("wheel"));
     // Both units do only what the daily run does: they take a newer package that Cotal signed, and nothing from the caller.
     if ((present || administrator) && (unit === "cotal-package-update@check.service" || unit === "cotal-package-update@install.service")) {

@@ -59,6 +59,8 @@
  *  T2  at a terminal, when that one is not approved either: refused (exit 2), naming the command an administrator can run;
  *  T3  at a terminal, a refused check starts once more and may ask there, and its run is reported;
  *  T4  at a terminal with --json, nothing asks: one start, refused (exit 2);
+ *  T5  at a terminal as root, nothing would ask: one start, refused (exit 2), naming the unit to look at;
+ *  T6  at a terminal, a unit that did run and failed without a run file: one start, refused (exit 2), naming the unit to look at;
  *  D3  a plain install whose start is killed by a signal, so no exit status, and leaves no run: unknown (exit 3), as before;
  *  E1-E3  a start that leaves one run file the worker ended on its own before stage install, and exits 1: a plain install whose
  *      file reads failed lock-wait at the lock says the update didn't start because the updater's lock stayed held (exit 5); one
@@ -97,7 +99,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 62;
+const EXPECTED_CELLS = 64;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -119,6 +121,7 @@ const START_INSTALL = "--system --no-ask-password start cotal-package-update@ins
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
 const START_ADMIN = "--system start cotal-package-update@admin-install.service";
 const START_ASKING_CHECK = "--system start cotal-package-update@check.service";
+const LOOK_AT_UNIT = "systemctl status cotal-package-update@install.service";
 const ADMINISTRATOR_COMMAND = "sudo systemctl start cotal-package-update@admin-install.service";
 /** The two reads of the install unit a joined run makes, as the stand-in logs them (update-linux-package.ts readUnit). */
 const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
@@ -165,6 +168,7 @@ writeFileSync(join(tools, "systemctl"), [
   "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
   "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
   "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ] || { [ -n \"$STAND_IN_ACTIVE_INSTANCE\" ] && [ \"${*##* }\" = \"cotal-package-update@$STAND_IN_ACTIVE_INSTANCE.service\" ]; }; then echo ActiveState=activating; elif [ -n \"$STAND_IN_UNIT_STATE\" ]; then echo \"ActiveState=$STAND_IN_UNIT_STATE\"; else echo ActiveState=inactive; fi",
+  "    if [ -n \"$STAND_IN_INVOCATION_AFTER\" ] && grep -q ' start ' \"$STAND_IN_LOG\"; then STAND_IN_INVOCATION=$STAND_IN_INVOCATION_AFTER; fi",
   "    printf 'InvocationID=%s\\n' \"$STAND_IN_INVOCATION\"; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
@@ -201,6 +205,10 @@ interface Extra {
   readonly terminal?: boolean;
   /** How a start that may not ask for a password ends, with nothing run. */
   readonly quietExit?: number;
+  /** What the unit's invocation reads as once a start was asked for. */
+  readonly invocationAfter?: string;
+  /** Run the command as if by root. */
+  readonly root?: boolean;
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
   const dir = join(root, `run${++runs}`);
@@ -220,6 +228,7 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
     STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_UNIT_STATE: extra.unitState ?? "", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0), STAND_IN_ACTIVE_INSTANCE: extra.activeInstance ?? "",
     STAND_IN_PAUSE: extra.pause ?? "clear", STAND_IN_PAUSE_LOG: pauseLog, STAND_IN_QUIET_EXIT: extra.quietExit === undefined ? "" : String(extra.quietExit),
+    STAND_IN_INVOCATION_AFTER: extra.invocationAfter ?? "", ...(extra.root ? { NODE_OPTIONS: "--import=data:text/javascript,process.getuid=()=>0" } : {}),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
     npm_config_registry: "http://127.0.0.1:1", npm_config_fetch_retries: "0", npm_config_fetch_timeout: "1000",
@@ -279,6 +288,8 @@ const names = {
   t2: "at a terminal, an install that is not approved there either is refused and names the administrator's command, exit 2",
   t3: "at a terminal, a refused check starts once more where the system can ask, and its run is reported",
   t4: "at a terminal with --json, a refused install asks nothing and is refused, exit 2",
+  t5: "at a terminal as root, a refused install is started once and names the unit to look at, exit 2",
+  t6: "at a terminal, an install unit that ran and failed without a run is started once and names the unit to look at, exit 2",
   d3: "a plain install whose start ends with no exit status and leaves no run stays unknown, exit 3",
   e1: "a plain install whose run ended failed lock-wait at the lock says the update didn't start, exit 5",
   e2: "a plain install whose run ended failed stopped at download says the update stopped before installing, exit 5",
@@ -549,6 +560,8 @@ esac
     ["t3", ["--check"], 1, 0, { runFile: { name: `${"8".repeat(32)}.json`, text: checkRun("8".repeat(32), "newer-available") } },
       [START_CHECK, START_ASKING_CHECK], (r: Run) => r.status === 0 && r.output.includes("Cotal 0.207.0 is available.")],
     ["t4", ["--self", "--json"], 1, 0, {}, [START_INSTALL], (r: Run) => r.status === 2 && r.output.includes("DEPENDENCY_UNAVAILABLE")],
+    ["t5", ["--self"], 1, 0, { root: true }, [START_INSTALL], (r: Run) => r.status === 2 && r.output.replace(/\s+/g, " ").includes(LOOK_AT_UNIT)],
+    ["t6", ["--self"], 1, 0, { unitState: "failed", invocationAfter: "6".repeat(32) }, [START_INSTALL], (r: Run) => r.status === 2 && r.output.replace(/\s+/g, " ").includes(LOOK_AT_UNIT)],
   ] as const) {
     const name = names[key];
     if (!needState(name)) continue;
