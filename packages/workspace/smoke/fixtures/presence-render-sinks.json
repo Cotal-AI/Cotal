@@ -1,9 +1,9 @@
 {
   "expected": {
-    "total": 1304,
+    "total": 1305,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
-    "command-ack": 26,
+    "command-ack": 27,
     "non-render/control": 1055
   },
   "classRationales": {
@@ -4457,7 +4457,7 @@
       "rationale": "Yields each surfaced run turn when the harness turn ends, done or blocked with the failure as its note; the argument is a turn-control token, not a peer's presence, and nothing is rendered here."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
+      "path": "extensions/connector-core/src/tool-specs-shared.ts",
       "kind": "status-token",
       "anchor": "\"offline\"",
       "class": "non-render/control",
@@ -7751,20 +7751,6 @@
       "rationale": "App user identity provisioning: maps a legacy agent-cap HTTP refusal response into a typed CommandFailure; no presence rendering."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "` ${who} has no roster row: it messaged you from a connection that never joined the roster or has left it, so the space's DM history keeps this DM under its id and it may never reach an inbox.`",
-      "class": "command-ack",
-      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`",
-      "class": "command-ack",
-      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
-    },
-    {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
       "anchor": "joinedAgentRows(result)",
@@ -8619,7 +8605,28 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "anchor": "`Sent to ${who}.${awayNotice(who, recipientStatusAtSend)} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "awayNotice(who, recipientStatusAtSend)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-shared.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs-shared.ts",
+      "kind": "derived-output",
+      "anchor": "` ${asleep}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
     },

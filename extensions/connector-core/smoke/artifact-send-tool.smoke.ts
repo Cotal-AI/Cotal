@@ -356,6 +356,25 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   sender.invokeEndpoint = invoke;
 }
 
+/** A file for a peer that is offline: the reply says about delivery what a direct message to it says. */
+async function toAnOfflinePeer(sender: MeshAgent, gone: MeshAgent, workspace: string): Promise<void> {
+  const env = { COTAL_WORKSPACE_ROOT: workspace };
+  writeFileSync(join(workspace, "later.bin"), Buffer.from([1, 2, 3]));
+  const status = async () => (await sender.readRoster()).roster.find((p) => p.card.name === "gone")?.status;
+  await gone.stop();
+  for (let i = 0; i < 100 && await status() !== "offline"; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await status(), "offline");
+  const message = await toolFor(sender, env, "cotal_dm")({ to: "gone", text: "Read this later." });
+  const file = await toolFor(sender, env, "cotal_artifact_send")({ to: "gone", path: "later.bin" });
+  const there = await toolFor(sender, env, "cotal_artifact_send")({ to: "reader", path: "later.bin" });
+  const notice = /gone is offline\. The message is stored, but delivery is not confirmed\./;
+  const told = (result: { structured?: Record<string, unknown> }) => String(result.structured?.notice ?? "");
+  check("a file sent to a peer that is offline says so, as a direct message to it does",
+    !message.isError && notice.test(message.text) && !file.isError && notice.test(file.text) && notice.test(told(file)), { message, file });
+  check("a file sent to a peer that is there says nothing about delivery",
+    !there.isError && !/delivery is not confirmed/.test(there.text) && told(there) === "", there);
+}
+
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
  *  connection it names. The host stands in for the app's, whose folders its own suite checks. */
 async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
@@ -443,6 +462,7 @@ try {
   await personalChat(writer, reader);
   await sendFolders(writer, reader, workspace, readerRoot);
   await toOnePeer(writer, reader, await startAgent(provisioner, "stranger", [], readerRoot), workspace, readerRoot);
+  await toAnOfflinePeer(writer, await startAgent(provisioner, "gone", [], readerRoot), workspace);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));

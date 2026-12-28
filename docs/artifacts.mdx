@@ -127,6 +127,8 @@ that agent as it runs now, and sends it a direct message with the digest and a `
 [`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch). Only that agent and the sender can open the file.
 The sender needs the `artifacts` capability. The recipient needs `artifacts` or `artifacts-read`; with
 `artifacts-read` it opens the file and cannot end the share. The `ref` opens nothing for anyone else.
+When the agent is offline or asleep, the reply says that delivery of the message is not confirmed, as for any
+[direct message](connector-runtime-reference.mdx#send-receipts).
 
 The artifact store has to tell a stored file from a later one with the same content. The two stores that
 Cotal ships do. With a store adapter that does not, the file is uploaded and the share is refused with
