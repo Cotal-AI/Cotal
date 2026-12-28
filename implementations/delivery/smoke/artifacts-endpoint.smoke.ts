@@ -54,7 +54,7 @@ import {
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
-  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint, singleUseKeyKey, askArtifactsEndpoint, remintDaemonEndpointServeWithDeadline,
+  deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint, singleUseKeyKey, singleUseKeyRelease, askArtifactsEndpoint, remintDaemonEndpointServe, remintDaemonEndpointServeWithDeadline,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -66,7 +66,7 @@ import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 62;
+const EXPECTED_CELLS = 64;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -588,13 +588,23 @@ try {
   await authKv.put(currentRow, (await authKv.get(currentRow))!.value); // the live row is the newest, as after a day
   const leftOut = (await endpointRegistrationBarrier(authKv, space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId!, opId: mintLifecycleUid() }).enumerate()).length;
   const claimed = Object.keys(accountRevocations(auth.account.jwt));
+  await remintDaemonEndpointServe({ auth, servers, space, log: target.log, instanceId: instanceId!, serveIdentity }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const withoutStore = await family(), keyed = aged.filter(({ row }) => row.credentialKey !== undefined), recordedKeys = keyed.filter(({ row }) => recorded(row.credentialKey!)).length;
+  check("a mint without the host's store leaves the expired rows, whose key records it cannot see, in place",
+    keyed.length > 0 && recordedKeys > 0 && keyed.every(({ key }) => withoutStore.some((r) => r.key === key)), { aged: aged.length, keyed: keyed.length, left: withoutStore.length });
+  const release = await singleUseKeyRelease({ space, store, auth }), outside = singleUseKeyKey(space, "../../broker");
+  await store.put(outside, "another record");
+  check("the release of a key's record refuses a name that is no user key, before it touches the store",
+    await release("../../broker").then(() => false, () => true) && await store.get(outside) === "another record");
+  await store.delete(outside);
   // A claim entry whose key no mint of the host recorded, the pre-upgrade one, is never pruned, so its row has no use left.
   const owed = aged.filter(({ row }) => claimed.includes(row.credentialKey!) && recorded(row.credentialKey!));
   const recordedBefore = recorded(keyOf(lastServed)!);
   await renewDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
   const afterRenewal = await family();
+  // Beside the kept rows: the live one, the one minted without the store, and this renewal's.
   check("a renewal removes the rows and key records of credentials that expired a day ago, and keeps those the account claim still needs to prune the key; a barrier leaves both out",
-    leftOut === 1 && owed.length > 0 && owed.length < aged.length && afterRenewal.length === owed.length + 2 && owed.every(({ key, row }) => afterRenewal.some((r) => r.key === key) && recorded(row.credentialKey!))
+    leftOut === 1 && owed.length > 0 && owed.length < aged.length && afterRenewal.length === owed.length + 3 && owed.every(({ key, row }) => afterRenewal.some((r) => r.key === key) && recorded(row.credentialKey!))
       && claimed.includes(serveIdentity.id) && recordedBefore && !recorded(keyOf(lastServed)!),
     { leftOut, aged: aged.length, owed: owed.length, afterRenewal: afterRenewal.length });
   for (const { row } of owed) await store.put(singleUseKeyKey(space, row.credentialKey!), JSON.stringify({ v: 1, exp: expiredAt }));

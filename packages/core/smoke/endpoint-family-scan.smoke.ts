@@ -19,7 +19,7 @@ import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   createBrokerAuth, createSpaceAccountAuth, mintCreds, mintPublicUserJwt, credsFromJwt, remoteManagerActors, newIdentity, serverConfig, setupSpaceStreams,
   isReachable, standaloneConnectOpts, mintLifecycleUid, principalKey, DEV_OWNER, epAuthBucket, recordsBucket,
-  ARTIFACTS_ENDPOINT, removeExpiredArtifactsRows, epgateKey, epcredRowKey, provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
+  ARTIFACTS_ENDPOINT, EP_AUTH_MARKER_TTL_MS, markLedgerRowRevoked, recordLedgerRowKey, removeExpiredArtifactsRows, epgateKey, epcredRowKey, provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
   downloadStreamSnapshot, finalizeStreamRestore, uploadStreamRestoreChunk,
   IncompleteKvScan, rawDigest, type EndpointFamilyCopy, type EpServeLedgerRow,
 } from "@cotal-ai/core";
@@ -114,6 +114,7 @@ async function restoreCases(instanceId: string, rowFor: (id: string) => EpServeL
     await freeze();
     note = saved;
     check("a recreated stream cannot resurrect the copied family", (await barrier.enumerate()).length === 0);
+    await rewrittenRowCase(kvm, rowFor);
   } finally {
     await connection?.close();
     if (broker.exitCode === null && broker.signalCode === null) {
@@ -124,6 +125,25 @@ async function restoreCases(instanceId: string, rowFor: (id: string) => EpServeL
     release();
     rmSync(root, { force: true, recursive: true });
   }
+}
+
+/** A bucket may keep older revisions of a row. The removal decides over the current one: here the first row got its key
+ *  and the second was revoked after they were written. */
+async function rewrittenRowCase(kvm: Kvm, rowFor: (id: string) => EpServeLedgerRow) {
+  const kv = await kvm.create("rewritten_rows", { allow_direct: false, history: 2, markerTTL: EP_AUTH_MARKER_TTL_MS });
+  const files = { endpoint: ARTIFACTS_ENDPOINT, instanceId: mintLifecycleUid() }, issuance = serveIssuanceGateKv(kv, space, files);
+  const exp = Math.floor(Date.now() / 1000) - 25 * 3600, iat = exp - 3600, keys = [newIdentity().id, newIdentity().id];
+  const recovered = { ...rowFor(files.instanceId), endpoint: files.endpoint, exp }, revoked = { ...recovered, credentialId: mintLifecycleUid(), credentialKey: keys[1]!, iat };
+  const at = (row: EpServeLedgerRow) => epcredRowKey(files.endpoint, files.instanceId, row.credentialId);
+  await provisionEndpointGateOpen(kv, { ...files, principal: recovered.holderPrincipal });
+  for (const row of [recovered, revoked]) await issuance.stage(row);
+  await recordLedgerRowKey(kv, at(recovered), keys[0]!, iat);
+  await markLedgerRowRevoked(kv, at(revoked));
+  const released: string[] = [];
+  const removed = await removeExpiredArtifactsRows(kv, files.instanceId, async (key) => { released.push(key); return true; }).catch((e: Error) => e.message);
+  const left = (await Promise.all([recovered, revoked].map(async (row) => (await kv.get(at(row)))?.operation))).filter((operation) => operation !== "PURGE");
+  check(`a removal asks once for the key of each row as it stands now, and removes it (removed: ${removed}, asked: ${released.length})`,
+    removed === 2 && released.join() === keys.join() && left.length === 0);
 }
 
 /** The age of an `artifacts` row is measured by the broker's clock: on a host two days ahead, a credential the broker
@@ -461,7 +481,7 @@ try {
   if (evidence) writeFileSync(join(dir, "OUTCOME.json"), JSON.stringify({ passed, port, brokerExited: true }) + "\n", { mode: 0o600 });
   else rmSync(dir, { recursive: true, force: true });
 }
-assert.equal(passed, 65, "all family scan cells ran");
+assert.equal(passed, 66, "all family scan cells ran");
 // A tally the shard runner reads, so `smoke:ep-serve-gate`, which runs this after its own tally,
 // does not end on check rows that no tally covers.
 console.log(`ENDPOINT FAMILY SCAN: ${passed} checks passed`);
