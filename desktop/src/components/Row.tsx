@@ -35,7 +35,8 @@ export interface RowProps {
   children?: ReactNode;
   /** The row's buttons while nothing runs. How something failed has its own. */
   actions?: ReactNode;
-  /** What stands at the end of the row whatever runs, such as its switch. */
+  /** What stands in the row whatever runs, such as its switch. It keeps its place when the other buttons go, so the second click of a
+   *  double click never meets it: at the end of the row, and before the others where they stand under a long text. */
   control?: ReactNode;
   operation?: Operation;
   /** Whose sign-in a failure may ask for. */
@@ -80,7 +81,7 @@ export function Row({ name, title, id, media, children, actions, control, operat
         <div className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
-      <div className="flex flex-wrap items-center gap-2 empty:hidden">{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{control}</div>
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">{long && control}{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{!long && control}</div>
       {operation?.state === "failed" && <Failed operation={operation} provider={provider} space={space} rescue={rescue} instead={instead} />}
       {below && <div className="basis-full">{below}</div>}
     </li>
