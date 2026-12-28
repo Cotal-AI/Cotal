@@ -1,5 +1,5 @@
 import { basename, dirname, join } from "node:path";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { mkSecretDir, processRuntime, writeSecretFileAtomic } from "@cotal-ai/core";
 import {
@@ -44,7 +44,7 @@ interface PiRuntime {
   /** Whether tool calls wait for the owner (options.ts). */
   askGate: AskGate;
   controlServer?: ReturnType<typeof startControlServer>;
-  personaCleaned: boolean;
+  persona?: string;
   sessionId?: string;
   expectedSessionId?: string;
   events?: PiEvents;
@@ -136,19 +136,19 @@ export async function supervisedProjectTrust(cwd: string): Promise<ProjectTrustE
   return { trusted: "no" };
 }
 
-function cleanPersonaFile(runtime: PiRuntime): void {
-  if (runtime.personaCleaned) return;
-  runtime.personaCleaned = true;
+/** Read the persona the launcher left in a private file, and remove that file. A file that can't be read ends the start, so no agent runs
+ *  without its own instructions. Only a folder of the launcher's own shape is removed here. */
+function takePersona(): string | undefined {
   const file = process.env.COTAL_PI_PERSONA_FILE;
+  delete process.env.COTAL_PI_PERSONA_FILE;
   if (!file) return;
+  const persona = readFileSync(file, "utf8").trim() || undefined;
   const dir = dirname(file);
-  if (basename(file) !== "persona.md" || !basename(dir).startsWith("cotal-persona-") || dirname(dir) !== tmpdir())
-    return;
-  try {
-    rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // A pre-start crash can leave the OS-temp file behind; normal cleanup remains best-effort.
+  if (basename(file) === "persona.md" && basename(dir).startsWith("cotal-persona-") && dirname(dir) === tmpdir()) {
+    try { rmSync(dir, { recursive: true, force: true }); }
+    catch { /* The launcher still owns cleanup after exit. */ }
   }
+  return persona;
 }
 
 function createRuntime(
@@ -158,6 +158,7 @@ function createRuntime(
   supervisedCwd?: string,
   eventsArmed = false,
 ): PiRuntime {
+  const persona = takePersona();
   let runtime: PiRuntime | undefined;
   // The seat's one session setting, asking before tools (options.ts), held across reloads.
   const askGate: AskGate = { asking: config.askPermissions === true };
@@ -204,7 +205,7 @@ function createRuntime(
     native,
     supervisedCwd,
     skills: piSeatSkills(piVersion, () => runtime?.commandHost, () => runtime?.session, () => driver.skillIdle),
-    personaCleaned: false,
+    persona,
   };
 
   mesh.on("incoming", () => driver.onIncoming());
@@ -328,6 +329,10 @@ function bindSessionHooks(
   },
 ): void {
   const { freshManagedSession, startupSessionId, expectedSessionId, supervisedCwd, key, runtimes } = startup;
+  // Pi assembles its base system prompt again after a resource reload. Add the cached launch
+  // persona to that turn's prompt, ahead of the Cotal tool guidance and the owner's limits.
+  const { persona } = runtime;
+  if (persona) pi.on("before_agent_start", (event) => ({ systemPrompt: `${persona}\n\n${event.systemPrompt}` }));
   if (supervisedCwd) {
     pi.on("project_trust", (event) => supervisedProjectTrust(event.cwd));
   }
@@ -335,7 +340,6 @@ function bindSessionHooks(
   pi.on("session_start", async (_event, context) => {
     runtime.session = context;
     runtime.native?.bind(context);
-    cleanPersonaFile(runtime);
     runtime.sessionId = context.sessionManager.getSessionId();
     if (runtime.expectedSessionId && runtime.sessionId !== runtime.expectedSessionId)
       throw new Error(`pi connector: expected session ${runtime.expectedSessionId}, host opened ${runtime.sessionId}`);

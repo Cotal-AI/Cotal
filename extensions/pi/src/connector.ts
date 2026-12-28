@@ -250,7 +250,7 @@ export const piConnector: Connector = {
         throw new Error("pi connector: an initial prompt cannot start with '-' or '@' (pi reads those as an option or a file reference); reword it");
     }
     // The persona rides a private file the launcher removes once the child has exited (core
-    // launch-artifacts). The extension also removes it at session start, once Pi has read it.
+    // launch-artifacts). The extension consumes it before the first turn and keeps it across reloads.
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, and the
     // extension drops even that once it has read it, so a shell this seat runs inherits neither. Its
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
@@ -270,11 +270,7 @@ export const piConnector: Connector = {
     // so neither the source path nor its Pi id reaches the seat's record.
     const resumeRecordSource = approved !== undefined ? `pfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (approved !== undefined) args.push("--fork", writeLaunchArtifact(artifacts, "cotal-pi-fork-", "source.jsonl", approved));
-    if (persona) {
-      const file = writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona);
-      env.COTAL_PI_PERSONA_FILE = file;
-      args.push("--append-system-prompt", file);
-    }
+    if (persona) env.COTAL_PI_PERSONA_FILE = writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona);
     if (opts.model) {
       env.COTAL_MODEL = opts.model;
       args.push("--model", opts.model);
