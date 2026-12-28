@@ -6,7 +6,7 @@ import { windowsDirSecurity, windowsUserSid } from "@cotal-ai/seat";
 import { acquireLockAsync, checkIdpUrl, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
 
-export const INCOMPATIBLE_SIGN_IN = "This version of Cotal can't read the shared sign-in file. Cotal kept the file. Update Cotal and try again.";
+export const INCOMPATIBLE_SIGN_IN = "A newer version of Cotal may have written the saved sign-in (idp-sessions.json), so Cotal kept the file. Update Cotal and try again. If that doesn't help, the file is damaged: rename it and sign in again.";
 export const SIGN_IN_FILE_KEPT = "Cotal couldn't delete the file. Nothing was changed.";
 export const SIGN_IN_FILE_TITLE = "Cotal can't read your saved sign-in";
 

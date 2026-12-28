@@ -303,7 +303,7 @@ export const scenes = [
     await page.getByRole("button", { name: "Sign out on this computer only", exact: true }).waitFor();
     if (await page.getByRole("button", { name: "Delete it: Saved sign-in" }).count()) throw new Error("the whole file is offered for deletion");
   } },
-  { name: "settings-incompatible-sign-in-file", native: { ...damagedWindow, status: { ...damagedWindow.status, signInFile: { kind: "incompatible" } } }, act: settings, expect: waitForText("Cotal kept the file. Update Cotal and try again.") },
+  { name: "settings-incompatible-sign-in-file", native: { ...damagedWindow, status: { ...damagedWindow.status, signInFile: { kind: "incompatible" } } }, act: settings, expect: waitForText("Update Cotal and try again. If that doesn't help, the file is damaged: rename it and sign in again.") },
   { name: "home-damaged-sign-in-cancelled", native: damagedWindow, act: steps(signInAgain, press("button", "Cancel")), expect: waitForText("Spaces that are connected keep working."), waits: true },
   { name: "home-damaged-sign-in-deleting", native: { ...damagedWindow, hold: ["logout"] }, act: steps(signInAgain, deleteAndSignIn), expect: waitForText("Checking the saved sign-in file…") },
   { name: "home-damaged-sign-in-kept", native: { ...damagedWindow, refusals: { logout: { code: "DEPENDENCY_UNAVAILABLE", detail: { damagedSessionKept: true } } } }, act: steps(signInAgain, deleteAndSignIn), expect: waitForText("Cotal couldn't delete the file. Nothing was changed.") },
