@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CommandEntry, CommandTarget, ModelChoice, SetModelOutput } from "@cotal-ai/core";
+import { reportedCondition, type CommandEntry, type CommandTarget, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
 import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
@@ -233,7 +233,7 @@ export class StructuredSeat implements CommandDispatcher {
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
     if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
-    if (frame.is_error === true && typeof frame.result === "string") target.failure = frame.result.trim() || undefined;
+    if (frame.is_error === true) target.failure = reportedCondition("failed", { status: frame.api_error_status }).message;
     if (target.compact && frame.local_command !== "compact") return;
     if (typeof frame.uuid === "string") {
       if (this.terminals.has(frame.uuid)) return;

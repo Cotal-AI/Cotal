@@ -23,6 +23,9 @@ permit a release.
    back. Advice from a review is not a new hurdle by itself. If a check fails or a required way is not
    proven, say exactly that. Do not stop a service, restart running work or move data to make a check
    pass.
+5. **Read the holds again right before the step that makes the version live.** Someone may have set one
+   since your first check. If there is one, that step waits, and you tell whoever does the release. If a
+   hold came too late, say so, with both times, and name the agreed way to go back.
 
 ## Before you finish
 

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { drainAndClose } from "@cotal-ai/core";
 import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
+import { clearMoveNote } from "./manager-move-note.js";
 import type { Live, ProbeSession } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import type { ManagerInvocation } from "./manager-withdrawal.js";
@@ -162,6 +163,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     if (!child) return;
     // Entering retirement is not a new Manager observation.
     l.view = { ...l.view, state: "stopping" };
+    clearMoveNote(l, notify);
     // Retirement and deregistration need broker round trips even with no seats. Observe over
     // parent IPC before disconnecting, then allow five seconds per seat, capped at one minute.
     let seats: number | undefined;

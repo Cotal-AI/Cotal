@@ -657,7 +657,7 @@ class CotalSeat {
             this.noteTurnEnd();
             await this.safeStatus("idle");
           } else if (s.type === "retry") {
-            await this.safeStatus("working", `retrying: ${s.message}`);
+            await this.safeStatus("working", "retrying");
           }
           break;
         }

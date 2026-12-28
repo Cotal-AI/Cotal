@@ -702,8 +702,10 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
 - **Failed turns set a presence condition.** A turn that failed reads `idle` with a `condition`, so
   no observer reads it as a turn that finished. `condition.source` is OpenCode's own error kind,
   verbatim: the 1.x `session.error` name (`ProviderAuthError`, `APIError`, ...) or the 2.x
-  `session.execution.failed` type (`provider.auth`, ...). `condition.message` is OpenCode's message,
-  on one line and cut to 500 characters. The provider's raw response body is not relayed. Only kinds
+  `session.execution.failed` type (`provider.auth`, ...). `condition.message` is a fixed sentence
+  for the code, with the HTTP status when OpenCode reports one. OpenCode's own message stays in its
+  session and in its log, `log/opencode.log` in OpenCode's data folder, for as long as that folder
+  exists: a managed agent's own data folder is removed when the agent is stopped or retired. Only kinds
   that name one category get a specific code: `ProviderAuthError` and `provider.auth` are `auth`,
   `MessageOutputLengthError` is `context`, `provider.rate-limit` is `rate_limit`,
   `provider.budget-limit` and `provider.model-budget-limit` are `budget`, `provider.invalid-request`

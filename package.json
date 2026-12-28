@@ -1019,6 +1019,7 @@
     "smoke:recoverable-error-channel": "tsx packages/core/smoke/recoverable-error-channel.smoke.ts",
     "smoke:principal-channel-witness": "tsx packages/core/smoke/principal-channel-witness.smoke.ts",
     "smoke:part-renderer": "tsx packages/core/smoke/part-renderer.smoke.ts",
+    "smoke:reported-condition": "tsx packages/core/smoke/reported-condition.smoke.ts",
     "smoke:run-journal-auth": "tsx packages/core/smoke/run-journal-auth.smoke.ts",
     "smoke:run-journal": "tsx packages/core/smoke/run-journal.smoke.ts",
     "smoke:consumer-already-exists": "tsx packages/core/smoke/consumer-already-exists.smoke.ts",

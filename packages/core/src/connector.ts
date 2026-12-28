@@ -676,6 +676,9 @@ export interface Connector extends Extension {
    *  in the way. It is no permission, and {@link launchUnavailable} still decides. */
   launchObstacle?(): LaunchObstacle | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
+  /** Optional nonblocking builder for a Manager. It receives the same trusted input and honors
+   *  `validateOnly`; direct launchers still use {@link buildLaunch}. */
+  buildManagedLaunch?(opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec>;
   /** Whether this launch starts in a mode where the harness asks for nothing, and has no terminal to
    *  show its own warning about that in. The Manager then decides whether it may, and `buildLaunch`
    *  must refuse such a launch without {@link LaunchOpts.fullAccess}. Absent: no launch does. */

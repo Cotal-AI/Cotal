@@ -509,6 +509,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
       ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     };
   }
+  const unconfirmedSpaces = Array.isArray(r.unconfirmedSpaces) ? r.unconfirmedSpaces.filter((s): s is string => typeof s === "string") : [];
   const unconfirmed: unknown[] = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations : [];
   const allMemberSpaces = unconfirmed.length > 0 && memberSpaces
     && unconfirmed.every(item => item && typeof item === "object" && "space" in item && typeof item.space === "string" && memberSpaces.has(item.space));
@@ -518,6 +519,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
     ...(typeof r.localLoginCleared === "boolean" ? { localLoginCleared: r.localLoginCleared } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...(unconfirmedSpaces.length ? { unconfirmedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
     ...(unconfirmed.length ? { unconfirmedConversationCount: unconfirmed.length } : {}),
     ...(r.conversationCleanupRetried === true ? { conversationCleanupRetried: true } : {}),
@@ -695,6 +697,7 @@ async function desktopLogout(
         stopAgents: req.stopAgents,
         fixPermissions: req.fixPermissions,
         localOnly: req.localOnly,
+        finishHere: true,
         reviewed: req.reviewed,
         onConversationCleanup,
       });
@@ -708,7 +711,10 @@ async function desktopLogout(
   if (!desktopProtocolMatches(status.result, version)) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
-  const reply = await exchangeDesktopRequest(client, req, status.result.logoutCleanupProgress ? onConversationCleanup : undefined);
+  const progress = status.result.logoutCleanupProgress ? onConversationCleanup : undefined;
+  let reply = await exchangeDesktopRequest(client, { ...req, finishHere: true }, progress);
+  // A service from before `finishHere` refuses the field and has done nothing. It signs out as it always did.
+  if (!reply.ok && reply.error.code === "UNKNOWN_FIELD") reply = await exchangeDesktopRequest(client, req, progress);
   if (!reply.ok) {
     if ((req.reviewed && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code)) || unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
@@ -1299,7 +1305,9 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
 /** What only setup sends: take back what its own request turned on. */
 type SwitchUndo = { readonly op: "space-intent"; readonly space: string; readonly enabled: false; readonly undoes: string };
-type DesktopExchangeRequest = SwitchUndo | Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
+/** What the bridge adds to the window's sign-out, which ends on this computer also where the account's server doesn't confirm it. */
+type FinishedSignOut = Extract<DesktopRequest, { readonly op: "logout" }> & { readonly finishHere: true };
+type DesktopExchangeRequest = SwitchUndo | FinishedSignOut | Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
 type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult | ServiceDisconnectReview> } : Frame : never;
 
 /** `id` names a request that another one speaks of later. */

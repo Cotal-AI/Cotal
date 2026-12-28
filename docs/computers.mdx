@@ -52,7 +52,9 @@ If a space needs something from you, its row says what and has one button for it
 When the background service has a problem, Cotal looks for the cause by itself. **Home** then shows what it found and a button that names the change, such as **Restart background service**. If agents would stop, it lists them and asks first.
 
 When you switch accounts, Cotal removes the previous account's space credentials it can verify and safely delete. Desktop tells you if it left files in place.
-To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, the conversation may still be able to use its space. Cotal checks again after you sign in to the same account.
+To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, a chat that is still connected may go on using its space. Cotal ends the conversation when you sign in to the same account again, and it then needs a new approval.
+
+Signing out also works when the account's server is gone or doesn't confirm it. After at most 20 seconds, Desktop signs out on this computer and says that the sign-in may stay valid at the server until it expires. It names a space that didn't confirm, since that space may still list this computer. It stays signed in only if something on this computer couldn't be finished, such as an agent host that didn't stop.
 
 <ScreenshotPlaceholder title="Spaces on this computer" description="Cotal Desktop showing a connected space with its switch on and another space with its switch off." screen="Cotal Desktop" />
 

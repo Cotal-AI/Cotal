@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -372,8 +372,9 @@ export class SeatStart {
         { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
     if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
+      await buildManagedLaunch(connector, { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
         prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
+      this.seatCustody.assertPlacementAllowed();
     }
     return reopenSession;
   }
@@ -1214,9 +1215,9 @@ export class SeatStart {
         }
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
-        spec = await connector.buildLaunch(launchOpts);
+        spec = await buildManagedLaunch(connector, launchOpts);
         buildingLaunch = false;
-        clearStagedForkSource(launchOpts, hostFields, opts);
+        this.finishBuiltLaunch(name, spec, launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
       }
@@ -1453,6 +1454,11 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private finishBuiltLaunch(name: string, spec: LaunchSpec, launch: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
+    this.seatCustody.assertPlacementAllowed({ name, spec });
+    clearStagedForkSource(launch, hostFields, opts);
   }
 
   private retainControlRecord(name: string, lifecycleUid: string, control: LaunchSpec["control"], provisioned?: TeardownTarget): string | undefined {
