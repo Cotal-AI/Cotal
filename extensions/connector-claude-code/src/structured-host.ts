@@ -6,7 +6,7 @@ import {
   MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, registerOnceExit, scrubLaunchMaterial, startControlServer,
   type AgentCommand, type AgentTurn, type CommandDispatcher, type McpDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
-import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
+import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText, type StructuredLaunchPlan } from "./structured-launch.js";
 import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
@@ -46,9 +46,6 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
     },
   };
 }
-
-/** What the agent is told where Claude runs without the folder's own settings. Nothing else shows it that rules are missing. */
-const WITHOUT_FOLDER_SETTINGS = `Cotal couldn't verify that the person accepted this folder in Claude Code. Claude Code started without project and local settings, including their deny and ask rules, and without what else the folder brings: its CLAUDE.md and rules, skills, agents, commands, hooks and MCP servers. If your work depends on one of them, say so. The person can open Claude Code in this folder and accept it there. In a repository Cotal also asks Git which folders belong to it, so Git has to be installed. Both are checked again when you are started again.`;
 
 function checkInitialization(reply: Record<string, unknown>, plan: StructuredLaunchPlan): void {
   const refusal = structuredHandshakeRefusal(reply, plan.permissionMode, plan.permissionFallback);
@@ -150,7 +147,7 @@ async function runStructuredHost(): Promise<void> {
     if (stopping) { tools.close(); return; }
     transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(named ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
       (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
-    const reply = await transport.initialize([briefing(config, "claude-code"), ...(plan.folderSettings === false ? [WITHOUT_FOLDER_SETTINGS] : [])].join("\n\n"));
+    const reply = await transport.initialize(structuredSystemText(plan, briefing(config, "claude-code")));
     checkInitialization(reply, plan);
     await waitForCotalTools(transport);
     if (stopping) return;

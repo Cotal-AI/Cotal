@@ -26,27 +26,70 @@
     }
   ],
   "paths": {
-    "/managed-lifecycle/retained-expiry": {
+    "/managed-lifecycle/retained-status": {
       "post": {
-        "operationId": "auth-host-retained-expiry",
-        "summary": "Read a retained credential expiry",
-        "description": "Validate a retained managed agent in this space and read its root credential expiry from the running auth service's lifecycle registry. A reply without an expiry does not establish a safe sleep deadline.",
+        "operationId": "auth-host-retained-status",
+        "summary": "Check a retained grant",
+        "description": "Validate a retained managed agent in this space. Refuses a known expired or revoked root credential. This check does not require sleep custody or return an expiry timestamp. A successful response without an expiry reader does not establish a safe sleep deadline.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["space", "owner", "actor", "actorToken", "sentinelCreds"],
-                "properties": {
-                  "space": { "type": "string" },
-                  "owner": { "type": "string" },
-                  "actor": { "type": "string" },
-                  "actorToken": { "type": "string" },
-                  "sentinelCreds": { "type": "string" }
+              "schema": { "$ref": "#/components/schemas/RetainedAgentProof" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The retained lifecycle UID.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["lifecycleUid"],
+                  "properties": { "lifecycleUid": { "type": "string" } }
                 }
               }
+            }
+          },
+          "403": {
+            "description": "A known expired or revoked root credential is refused with outcome not-executed and code expired or permission-denied.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "503": {
+            "description": "The authority is unavailable. The response carries the reason and outcome not-executed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "default": {
+            "description": "The auth service could not validate the retained grant.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/managed-lifecycle/retained-expiry": {
+      "post": {
+        "operationId": "auth-host-retained-expiry",
+        "summary": "Read a retained credential expiry",
+        "description": "Validate a retained managed agent held by the named Manager instance and read its root credential expiry from the auth service's lifecycle registry. A reply without an expiry does not establish a safe sleep deadline.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RetainedAgentProof" }
             }
           }
         },
@@ -1290,6 +1333,19 @@
       }
     },
     "schemas": {
+      "RetainedAgentProof": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["space", "owner", "actor", "actorToken", "sentinelCreds", "instanceId"],
+        "properties": {
+          "space": { "type": "string" },
+          "owner": { "type": "string" },
+          "actor": { "type": "string" },
+          "actorToken": { "type": "string" },
+          "sentinelCreds": { "type": "string" },
+          "instanceId": { "type": "string", "pattern": "^[a-z0-9]{26,32}$", "description": "The Manager instance ID." }
+        }
+      },
       "Error": {
         "type": "object",
         "properties": {

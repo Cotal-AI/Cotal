@@ -288,7 +288,7 @@ other non-empty value when it starts, naming the variable. A blank value uses th
 | `COTAL_NAME` | connector session | Presence name / identity | required (or via `COTAL_AGENT_FILE` / `COTAL_LINK`) |
 | `COTAL_DISPLAY_NAME` | connector session | The display name the card starts with when it differs from `COTAL_NAME`. A manager sets it when it relaunches a seat that `set-name` renamed; `COTAL_NAME`, and in user mode the actor, stay the launch name. An invalid name is refused when the session starts | `COTAL_NAME` |
 | `COTAL_AUTO_NAME` | connector session | `1` labels the seat from its first message: its launch prompt, else its first live direct message or mention from its own owner. The label is `meta["ai.cotal.label"]`, and the seat keeps its launch name. A manager sets it for a `spawn` with `autoName: true`, and never on a relaunch. Ignored when `COTAL_DISPLAY_NAME` is set, and on a connector that cannot ask its model for a label | off |
-| `COTAL_ROLE` | connector session | Role | agent file's `role:`, else none |
+| `COTAL_ROLE` | connector session | Role; an empty value clears it | agent file's `role:` if unset |
 | `COTAL_SERVERS` | connector session | Broker URL(s). Hand-driven sessions only: a launcher-spawned seat gets this in its launch material instead (see below). A URL with a user name or password is refused when the session starts; pass the credential in `COTAL_CREDS`, `COTAL_TOKEN` or `COTAL_LINK` | the default local broker (or the link's) |
 | `COTAL_CREDS` | connector session | Path to a NATS creds file (auth mode). Hand-driven sessions only, same as above | none (open mode) |
 | `COTAL_LINK` | connector session | `cotal://token@host/space` join link: supplies server, auth, space | none |
@@ -300,7 +300,7 @@ other non-empty value when it starts, naming the variable. A blank value uses th
 | `COTAL_KIND` | connector session | Endpoint kind | agent file's `kind:`, else `agent` |
 | `COTAL_TLS` | connector session | Connect over TLS (`1`); off keeps the join link's choice | off (or the link's) |
 | `COTAL_TOKEN` | connector session | Auth token (token / open modes) | none |
-| `COTAL_CAPABILITIES` | connector session | Control-plane capabilities (e.g. `spawn`) that gate manager tools | agent file's `capabilities:` |
+| `COTAL_CAPABILITIES` | connector session | Capabilities resolved by the launcher; an empty value clears the list | agent file's `capabilities:` if unset |
 | `COTAL_ENDPOINTS` | connector session | Endpoint commands the seat was handed at launch, as the JSON list of `{ endpoint, commands, instanceId? }` entries the launcher writes, `[]` when the launch names none; the orientation card lists them. A value that is not a list, empty or `null` included, is refused when the session starts | for a session started with no such variable, the agent file's `endpoints:` |
 | `COTAL_QUIET` / `COTAL_MUTED` | connector session | Per-channel attention defaults (never-wake / drop-on-receive) | agent file's, else none |
 | `COTAL_CHANNEL` | Claude connector | Force channel wake-nudges on (`1`) / off; set to `1` by the Claude launcher | on when the MCP client declares the `claude/channel` capability in `initialize` |
