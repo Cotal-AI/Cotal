@@ -82,7 +82,8 @@ export function startInTurn<T>({ space, id }: { readonly space: string; readonly
   const unlessCancelled = (start: () => Promise<HostedManager>) => admitted(async () => {
     const cancelled = asked?.aborted ? asked : reconciler.switches.signal(space, id);
     if (cancelled?.aborted) return managers.status(space);
-    try { return await unlessStopped(start(), cancelled); }
+    // Cancel ends this reply; take-back decides separately whether the actual start ends.
+    try { return await unlessStopped(reconciler.queue.track(start()), cancelled); }
     catch (error) { if (cancelled?.aborted) return managers.status(space); throw error; }
   });
   // The space can be turned off before this one is admitted. Then it starts nothing either.

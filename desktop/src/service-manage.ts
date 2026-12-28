@@ -105,11 +105,10 @@ function heldCount(portrait: ServicePortrait | undefined): Part[] {
 export function serviceRuns(portrait: ServicePortrait): Part[] {
   const { availability, lines, heldAgents: held } = portrait;
   if (availability !== "running" && availability !== "stopped") return [];
-  const unread = "Cotal couldn\u2019t check which agents are running.";
-  if (!lines) return [...availability === "running" || held?.state === "unknown" ? [{ text: unread }] : [], ...heldCount(portrait)];
+  const more = heldCount(portrait), unread = { text: `Cotal couldn\u2019t check ${lines?.length || more.length ? "whether other" : "which"} agents are running.` };
+  if (!lines) return [...more, ...availability === "running" || held?.state === "unknown" ? [unread] : []];
   const parts: Part[] = [
-    ...named(lines, "Running now:", "Still connecting:"), ...heldCount(portrait),
-    ...held?.state === "unknown" ? [{ text: lines.length ? "Cotal couldn\u2019t check whether other agents are running." : unread }] : [],
+    ...named(lines, "Running now:", "Still connecting:"), ...more, ...held?.state === "unknown" ? [unread] : [],
   ];
   return parts.length || availability === "stopped" ? parts : [{ text: "No agents are running." }];
 }

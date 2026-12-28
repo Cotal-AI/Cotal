@@ -99,6 +99,15 @@ export const NOT_ALL_CONNECTED = {
   "apps-failed": "No agent can run here yet. Each space below shows how it stands.",
 } as const;
 
+export const APP_RETRY_COPY = {
+  running: "Setting up agent apps…",
+  title: "Trying to get your agent apps ready",
+  description: "Cotal is reconnecting a space to try setting up its agent apps again.",
+  failed: "Your agent apps still aren't ready",
+  stillFailed: "Cotal tried setting up the agent apps again, but they still can't run agents here.",
+  waitsForWorkflow: "A workflow is running in this space, so Cotal hasn't set up the agent apps again. Try again when the workflow has finished.",
+} as const;
+
 /** The title when some spaces are not connected yet and the others are. */
 export const WAITING_TITLE = {
   unreachable: (count: number): string => count === 1 ? "Can't reach one of your spaces" : `Can't reach ${count} of your spaces`,
@@ -130,6 +139,7 @@ export const ROW_COPY = {
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
   unlisted: "The background service doesn't say whether this space is on this computer. Restart it to find out.",
+  spacesUnreadable: "Some of your spaces couldn't be read on this computer, so there may be more than these.",
   waitsForService: "Waiting for the background service.",
   serviceStopped: "No agent can run here while the background service is stopped.",
   serviceNotSetUp: "No agent can run here until the background service is set up.",
