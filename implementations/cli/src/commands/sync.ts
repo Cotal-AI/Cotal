@@ -211,7 +211,7 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   // One warning per outage: a failure that continues one an earlier command already warned about
   // stays quiet until the catalog answers again. A failing target still refuses above.
   for (const failure of failures.filter((r) => !r.ongoing)) {
-    const note = failure.account.sub ? "; its last snapshot stays in use, and this warning is not repeated while it keeps failing" : "";
+    const note = failure.snapshot !== undefined ? "; its last snapshot stays in use, and this warning is not repeated while it keeps failing" : "";
     console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}${note}`));
   }
 }
@@ -276,9 +276,9 @@ export async function sync(args: ParsedArgs): Promise<void> {
     const action = rejected ? signIn : `check the IdP is reachable and you are signed in (${codeSpan(`${launcher} whoami`)})`;
     throw new CommandFailure("refused", rejected === failed.length ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", failure, { remedy: `${action}, then run ${codeSpan(retry)} again` });
   }
-  // A sign-in whose account isn't known has no stored list, so its warning names none.
+  // An account that never had a list has no snapshot to keep, so its warning names none.
   const warnings: OutputWarning[] = accounts.flatMap((a, i) => a.error === null ? [] : [{ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp },
-    message: `space catalog for ${a.idp} failed: ${a.error}${results[i]!.account.sub ? "; its last snapshot stays applied" : ""}` }]);
+    message: `space catalog for ${a.idp} failed: ${a.error}${results[i]!.snapshot !== undefined ? "; its last snapshot stays applied" : ""}` }]);
   const result: SyncResult = { kind: "sync", accounts };
   writeResult(
     presentation,

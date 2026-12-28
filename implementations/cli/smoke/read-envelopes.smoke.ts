@@ -204,7 +204,7 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
     writeFileSync(join(store, "space-catalogs.json"), JSON.stringify({
       ver: 1, accounts: { [ownerKey]: { ownerKey, idpUrl, issuer, sub, advertised: true, advertisementCheckedAt: new Date(0).toISOString() } },
     }), { mode: 0o600 });
-    expectedStderr = `space catalog for ${idpUrl} failed: idp request to ${idpUrl}/token failed: fetch failed; its last snapshot stays in use, and this warning is not repeated while it keeps failing`;
+    expectedStderr = `space catalog for ${idpUrl} failed: idp request to ${idpUrl}/token failed: fetch failed`;
   }
   const refusal = run(["ps", "--json"]);
   const remedies = ["cotal", "cotal.cmd", "pnpm cotal"].map((cli) => generalTargetRemedy.replaceAll("`cotal ", `\`${cli} `));
