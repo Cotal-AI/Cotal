@@ -20,7 +20,8 @@
  * `command-state` reads how far each command got. A listed command and a listed skill each run under
  * that name as an idle turn of their own; the persona is verified on the session before a turn when
  * that turn is a command; a command sent while a turn runs is queued and can be cancelled, and after
- * that turn a waiting message goes before the next queued command, which then runs; an unknown name
+ * that turn a waiting message goes before the next queued command, which then runs, also when a turn's end holds every
+ * prompt back while the session is read for that message; an unknown name
  * ends `refused` with `not-found`, another 4xx `refused` with `failed-precondition` and a 5xx `unknown`
  * with `internal`; a failed list is `unavailable`, never an empty list; a command OpenCode accepts
  * without starting a turn reads `started` and frees the session 5 s after OpenCode answered, and that
@@ -779,6 +780,9 @@ const MODELS = [
 let sessionModel: unknown; // what `POST /api/session/:id/model` last set
 let ranOn: unknown; // the session model when the last prompt came in, which its turn runs on
 let refuseModel = false;
+let refuseMessages = false; // the session's messages cannot be read
+/** Each held answer to a read of the session's messages, and to an owner's `session-steer`, until it is let go. */
+let heldReads: (() => void)[] | undefined, heldSteers: (() => void)[] | undefined;
 let turnRunning = false; // a turn the fake holds open, which only an interrupt ends
 const calls: string[] = [];
 const bodies: Record<string, unknown>[] = [];
@@ -810,7 +814,7 @@ const oc = createServer((req, res) => {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });
       return json(res, 200, { location, data: answerList(req.url, SKILLS) });
     }
-    const body = (raw ? JSON.parse(raw) : {}) as { name?: string; text?: string; skills?: { id: string }[]; model?: unknown };
+    const body = (raw ? JSON.parse(raw) : {}) as { id?: string; name?: string; text?: string; delivery?: string; skills?: { id: string }[]; model?: unknown };
     if (req.method === "POST" && req.url === `/api/session/${SID}/command`) {
       calls.push(`command ${body.name}`);
       bodies.push(body);
@@ -840,6 +844,11 @@ const oc = createServer((req, res) => {
     }
     if (req.method === "POST" && req.url === `/api/session/${SID}/prompt`) {
       const skill = body.skills?.[0]?.id;
+      if (body.delivery === "steer" && heldSteers) {
+        calls.push("steer");
+        bodies.push(body);
+        return void heldSteers.push(() => json(res, 200, { data: { id: body.id, sessionID: SID, type: "user", delivery: "steer", payload: { text: body.text } } }));
+      }
       calls.push(skill === undefined ? "prompt" : `skill ${skill}`);
       bodies.push(body);
       ranOn = sessionModel;
@@ -856,7 +865,10 @@ const oc = createServer((req, res) => {
       return void res.writeHead(204).end();
     }
     if (req.method === "GET" && req.url === `/api/session/${SID}`) return json(res, 200, { data: { id: SID, cost: sessionCost } });
-    if (req.method === "GET" && req.url === `/api/session/${SID}/message?limit=200&order=desc`) return json(res, 200, { data: records, cursor: null });
+    if (req.method === "GET" && req.url === `/api/session/${SID}/message?limit=200&order=desc`) {
+      const answer = (): void => refuseMessages ? json(res, 500, { message: "the session cannot be read" }) : json(res, 200, { data: records, cursor: { next: null } });
+      return heldReads ? void heldReads.push(answer) : answer();
+    }
     if (req.method === "GET" && req.url === "/api/model") {
       calls.push("models");
       return json(res, 200, { data: MODELS });
@@ -873,6 +885,7 @@ const ctx = fakeOpenCode2Context();
 let dispose: (() => Promise<void>) | void = undefined;
 let seq = 0;
 const feed = (type: string) => ctx.feed({ type, durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID } } as never);
+const failTurn = () => ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID, error: { type: "unknown", message: "stand-in failure" } } } as never);
 const runAndEndTurn = async () => { feed("session.execution.started"); feed("session.execution.succeeded"); await sleep(300); };
 /** A DM turn replies before it ends, as a model would, so its clean end drives no reply reminder. */
 const replyAndEndTurn = async () => {
@@ -1176,6 +1189,67 @@ try {
   await replyAndEndTurn();
   await until(() => calls.length > held + 1);
   await replyAndEndTurn();
+
+  {
+    // A message whose turn failed waits while the session cannot be read. An owner's command does not wait behind it.
+    const from = calls.length;
+    refuseMessages = true;
+    await webEp.unicast(`${A}.cody`, "a turn that fails");
+    await until(() => calls.length > from);
+    feed("session.execution.started");
+    failTurn();
+    await sleep(300);
+    const commands: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      commands.push((await run({ target: "command", name: "review" })).label);
+      await runAndEndTurn();
+    }
+    check("an owner's commands run while a failed turn's message waits for a session that cannot be read",
+      same(commands, ["started", "started"]) && same(calls.slice(from), ["prompt", "command review", "command review"]), { commands, calls: calls.slice(from) });
+    refuseMessages = false;
+    await webEp.unicast(`${A}.cody`, "sent after it could be read");
+    await until(() => calls.length > from + 3);
+    const carried = String((bodies.at(-1) as { text?: string }).text);
+    check("the message goes out once the session can be read", calls.at(-1) === "prompt" && carried.includes("a turn that fails") && carried.includes("sent after it could be read"), carried);
+    await replyAndEndTurn();
+  }
+
+  {
+    // The session can be read here. While it is, a turn OpenCode ran for somebody else ends, with the owner's words on
+    // their way into the session: no prompt may go out until OpenCode answered those.
+    const from = calls.length;
+    await webEp.unicast(`${A}.cody`, "another turn that fails");
+    await until(() => calls.length > from);
+    feed("session.execution.started");
+    failTurn();
+    await sleep(300);
+    await run({ target: "command", name: "review" });
+    feed("session.execution.started");
+    const second = await queue({ target: "command", name: "review" });
+    const reads: (() => void)[] = heldReads = [], steers: (() => void)[] = heldSteers = [];
+    feed("session.execution.succeeded");
+    const reading = await until(() => reads.length > 0);
+    feed("session.execution.started");
+    const steer = call(webEp, "session-steer", { text: "the owner's words", key: "steer-during-a-read" });
+    const steering = await until(() => steers.length > 0);
+    feed("session.execution.succeeded");
+    await sleep(100);
+    heldReads = heldSteers = undefined;
+    for (const answer of reads) answer();
+    await sleep(300);
+    const meanwhile = calls.slice(from);
+    for (const answer of steers) answer();
+    const told = verdict(await steer);
+    await until(() => calls.length > from + 3);
+    check("no prompt goes out while a turn's end waits for the owner's words, also when it began to wait during the read",
+      reading && steering && told === "ok" && same(meanwhile, ["prompt", "command review", "steer"]), { reading, steering, told, meanwhile });
+    check("then the waiting message still goes before the next queued command",
+      calls[from + 3] === "prompt" && String((bodies[from + 3] as { text?: string }).text).includes("another turn that fails"), calls.slice(from));
+    await replyAndEndTurn();
+    const last = await settle(second.id);
+    check("and that command runs after it", last.label === "started" && same(calls.slice(from + 4), ["command review"]), [last.label, calls.slice(from)]);
+    await runAndEndTurn();
+  }
 
   {
     const beforeHang = calls.length;

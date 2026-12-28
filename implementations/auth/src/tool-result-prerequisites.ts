@@ -21,6 +21,10 @@ export function toolResultSnapshotReaderGrants(space: string, connId: string) {
     subscribe: [`_INBOX_${assertInboxConnId(connId)}.>`] };
 }
 
+export function toolResultStoreCreationGrants(space: string, id: string) {
+  return { publish: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.KV_${epAuthBucket(space)}`], subscribe: [`_INBOX_${assertInboxConnId(id)}.>`] };
+}
+
 type SnapshotValue = ToolResultServingMaterial["snapshot"];
 export interface ToolResultSnapshotWitness { readonly snapshot: Readonly<SnapshotValue>; }
 export interface ToolResultRevocationCustody { readonly space: string; readonly accountPublicKey: string; close(): Promise<void>; }
@@ -134,7 +138,7 @@ export async function createToolResultRevocationCustody(opts: Pick<AuthorityClie
     try { await jsm.streams.info(stream); fail("unavailable", "existing auth store has no qualified custody history"); }
     catch (error) { if (!isJetStreamMissing(error, 10059)) throw error; }
     phase = "fresh native create";
-    const provisioning = await open("cotal:tool-result-create", (space, id) => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.KV_${epAuthBucket(space)}`], subscribe: [`_INBOX_${assertInboxConnId(id)}.>`] }));
+    const provisioning = await open("cotal:tool-result-create", toolResultStoreCreationGrants);
     const manager = await jetstreamManager(provisioning.nc);
     await manager.streams.add({ name: stream, subjects: [`$KV.${bucket}.>`], storage: StorageType.File, retention: RetentionPolicy.Limits,
       num_replicas: 1, max_msgs_per_subject: 1, max_msgs: -1, max_bytes: -1, max_age: 0, discard: DiscardPolicy.New,

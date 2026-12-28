@@ -66,6 +66,7 @@ import { grantCommandLine } from "./grant-command.js";
 import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertAttestedRestriction, attestedGrantWithin, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
+import { eventReadAcl } from "./managed-event-reads.js";
 import { assertRecordedStartChain, recordedStartChain, sameStartChain, type StartEntry } from "./spawner-chain.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { grantReadFailure, GrantUnreadable } from "./grant-unreadable.js";
@@ -1093,7 +1094,7 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
     const parentHasRun = parent !== null && parent.owner === row.owner && parent.actor !== row.actor
       && findActorUnified(dir, parent.owner, parent.actor)?.scope.includes("run") === true;
     return {
-      allowSubscribe: row.allowSubscribe,
+      ...(row.kind === "managed-agent" ? eventReadAcl((owner, actor) => findActorUnified(dir, owner, actor), row) : { allowSubscribe: row.allowSubscribe }),
       allowPublish: row.allowPublish,
       ...(row.eventPayloads === false ? { eventPayloads: false as const } : {}),
       ...(row.role ? { role: row.role } : {}),

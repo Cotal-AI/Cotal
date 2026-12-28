@@ -43,13 +43,17 @@ function seat(name: string) {
   const agent = new MeshAgent(config);
   agent.on("error", () => {});
   const received: string[] = [];
+  /** The words Codex keeps in the thread: every turn's, and every steer it took. */
+  const thread: string[] = [];
   /** What Codex is being asked to steer in, with whether its message was held at that moment. */
   const steered: [text: string, held: boolean][] = [];
   const state = { busy: false, takesSteer: true };
   const driver = {
     get busy() { return state.busy; },
-    startTurn: async (text: string) => { received.push(text); state.busy = true; return "turn"; },
-    steer: async (text: string) => { received.push(text); steered.push([text, agent.inboxPreview().some((item) => text.includes(item.text) && agent.isInFlight(item.recvKey))]); return state.takesSteer; },
+    thread: "thread",
+    nativeRequest: async () => ({ data: [{ items: thread.map((text) => ({ type: "userMessage", content: [{ type: "text", text }] })) }], nextCursor: null }),
+    startTurn: async (text: string) => { received.push(text); thread.push(text); state.busy = true; return "turn"; },
+    steer: async (text: string) => { received.push(text); if (state.takesSteer) thread.push(text); steered.push([text, agent.inboxPreview().some((item) => text.includes(item.text) && agent.isInFlight(item.recvKey))]); return state.takesSteer; },
   };
   const surface = { driver, isStopping: () => false, isReady: () => true, log: () => {}, onLatchCleared: () => {} } as unknown as CodexSupervisorSurface;
   const loop = new CodexTurnLoop({ agent, surface, safeStatus: async () => {}, safeCondition: async () => {} });
@@ -111,7 +115,9 @@ try {
     await until(() => first.row("REFUSED-STEER") !== undefined && !first.held("REFUSED-STEER")) && heldInTurn && first.held("SECOND-TURN"), first.received);
   first.end("failed");
   check("a failed turn ends the hold and keeps the message", await until(() => first.row("SECOND-TURN") !== undefined && !first.held("SECOND-TURN")), first.received);
-  check("the next turn carries the message again and holds it", await until(() => first.got("SECOND-TURN") === 2 && first.held("SECOND-TURN")), first.received);
+  check("the next turn goes on with the message, without its words again, and holds it",
+    await until(() => first.got("Go on where it stopped") === 1 && first.held("SECOND-TURN")) && first.got("SECOND-TURN") === 1, first.received);
+  check("and carries the message whose steer Codex refused", first.got("REFUSED-STEER") === 2 && first.received.at(-1)!.includes("REFUSED-STEER"), first.received);
   first.state.busy = false;
   first.loop.resetForCrash();
   check("a crash of the app-server ends the hold and keeps the message", first.row("SECOND-TURN") !== undefined && !first.held("SECOND-TURN"));
@@ -157,8 +163,9 @@ try {
   await other.tool("cotal_dm", { to: "Op", text: "on it", replyTo: carried });
   const reached = await until(() => answers.length === 5) && answers[4] === carried;
   other.end("failed");
-  check("a message that a failed turn carried comes again, also when it was answered in that turn",
-    again.includes("ONLY-PEEKED") && reached && await until(() => other.got("ONLY-PEEKED") === 2), { again: again.slice(0, 300), answers });
+  check("an answer in a turn that then failed does not settle the message: the next turn goes on with it",
+    again.includes("ONLY-PEEKED") && reached && await until(() => other.got("Go on where it stopped") === 1 && other.held("ONLY-PEEKED")) && other.got("ONLY-PEEKED") === 1,
+    { again: again.slice(0, 300), answers, last: other.received.at(-1)?.slice(0, 300) });
   other.state.busy = false;
   other.end("completed");
   await until(() => other.agent.inboxPreview().length === 0);

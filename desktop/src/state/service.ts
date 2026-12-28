@@ -46,6 +46,8 @@ const NO_ANSWER = ["OPERATION_FAILED", "OPERATION_UNKNOWN", "NOT_ANSWERING", "DA
 
 /** It is certain that no service runs, whoever ended it. */
 export const notRunning = (error: unknown): boolean => error instanceof DaemonRefusal && error.code === "NOT_RUNNING";
+/** Nothing runs, nobody stopped it, and the package it is registered with was removed from a folder that is still there. */
+export const programRemoved = (error: unknown): boolean => notRunning(error) && (error as DaemonRefusal).detail?.programRemoved === true;
 
 /** Whether the service that answered runs another version than the app, and doesn't change over by itself. */
 export const anotherVersion = (status: Status | undefined, { version }: Pick<Facts, "version">): boolean =>

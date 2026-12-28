@@ -36,6 +36,7 @@ import { checkedEviction } from "./barrier-evict.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
 import { findInteractiveActor, findManagedActor, loadActorLedger, withManagedGrantTransaction, type ActorRow } from "./ledger.js";
+import { unsupportedEventReads } from "./managed-event-reads.js";
 import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
@@ -575,8 +576,17 @@ async function evictRevokedPrincipal(space: string, principal: string, rootOverr
   }
 }
 
-function publicActor(row: ActorRow & { kind?: string }) {
-  return { owner: row.owner, actor: row.actor, kind: row.kind, role: row.role ?? null, label: row.label ?? null, parent: row.parent ?? null, scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish };
+function publicActor(row: ActorRow & { kind?: string }, activityOnlySubscribe: string[] = []) {
+  return { owner: row.owner, actor: row.actor, kind: row.kind, role: row.role ?? null, label: row.label ?? null, parent: row.parent ?? null, scope: row.scope, allowSubscribe: row.allowSubscribe, allowPublish: row.allowPublish,
+    ...(activityOnlySubscribe.length ? { activityOnlySubscribe } : {}) };
+}
+
+function listedActors(dir: string, owner?: string) {
+  const rows = loadActorLedger(dir);
+  const byPrincipal = new Map<string, ActorRow>(rows.map(row => [`${row.owner}.${row.actor}`, row] as const));
+  return rows.filter(row => owner === undefined || row.owner === owner)
+    .sort((a, b) => (a.owner + a.actor).localeCompare(b.owner + b.actor))
+    .map(row => publicActor(row, row.kind === "managed-agent" ? unsupportedEventReads((owner, actor) => byPrincipal.get(`${owner}.${actor}`), row) : []));
 }
 
 /** The ledger rows of one IdP subject, as `--sub` names them: the ledger keeps no subject, so the
@@ -585,10 +595,12 @@ type SubjectRows = { subject: string; owner: string };
 
 function grantView(space: string, rows: readonly ReturnType<typeof publicActor>[], only?: SubjectRows) {
   const title = only ? `Rows for ${oneLine(boundedValue(only.subject, SHOWN_VALUE_MAX))} (owner ${only.owner})` : "Recorded actor grants";
+  const reads = (row: ReturnType<typeof publicActor>) => row.allowSubscribe
+    .map(channel => row.activityOnlySubscribe?.includes(channel) ? `${channel} (activity only)` : channel).join(", ") || "none";
   return { sections: [{ title, blocks: [
     { kind: "fields" as const, rows: [["Space", space], ["Source", "local authoritative actor ledger"]] as [string, string][] },
     // A re-grant replaces the whole row, so every field it must spell again is shown.
-    rows.length ? { kind: "table" as const, columns: [{ key: "principal", label: "Principal" }, { key: "kind", label: "Kind" }, { key: "scope", label: "Capabilities" }, { key: "read", label: "May read" }, { key: "post", label: "May post" }, { key: "role", label: "Role" }, { key: "label", label: "Label" }, { key: "parent", label: "Parent" }], rows: rows.map((row) => ({ principal: `${row.owner}.${row.actor}`, kind: row.kind ?? "not recorded", scope: row.scope.join(", ") || "none", read: row.allowSubscribe.join(", ") || "none", post: row.allowPublish.join(", ") || "none", role: row.role ?? "none", label: row.label ?? "none", parent: row.parent ?? "none" })) } : { kind: "lines" as const, lines: [only ? "No rows for this owner in this authoritative ledger snapshot." : "No rows in this authoritative ledger snapshot."] },
+    rows.length ? { kind: "table" as const, columns: [{ key: "principal", label: "Principal" }, { key: "kind", label: "Kind" }, { key: "scope", label: "Capabilities" }, { key: "read", label: "May read" }, { key: "post", label: "May post" }, { key: "role", label: "Role" }, { key: "label", label: "Label" }, { key: "parent", label: "Parent" }], rows: rows.map((row) => ({ principal: `${row.owner}.${row.actor}`, kind: row.kind ?? "not recorded", scope: row.scope.join(", ") || "none", read: reads(row), post: row.allowPublish.join(", ") || "none", role: row.role ?? "none", label: row.label ?? "none", parent: row.parent ?? "none" })) } : { kind: "lines" as const, lines: [only ? "No rows for this owner in this authoritative ledger snapshot." : "No rows in this authoritative ledger snapshot."] },
     { kind: "lines" as const, lines: [{ text: "Recorded grants are not proof of current connections, task progress or the authority of a cached account session.", tone: "hint" as const }] },
   ] }] };
 }
@@ -690,7 +702,7 @@ async function runActor(args: ParsedArgs, target: AuthTarget, command: "auth" | 
       if (!(await loadOwnerSecret(st.store, space)) || !loadPinnedIdp(dir)) throw noLedger(st, "an empty grant list was not inferred");
       // `--sub` derives its owner as a grant does, so a subject's rows are found with no subject stored.
       const only = values.sub === undefined ? undefined : { subject: values.sub, owner: await resolveGrantOwner(st, { sub: values.sub }, "an empty grant list was not inferred") };
-      const items = loadActorLedger(dir).filter((row) => !only || row.owner === only.owner).sort((a, b) => (a.owner + a.actor).localeCompare(b.owner + b.actor)).map(publicActor);
+      const items = listedActors(dir, only?.owner);
       writeResult(presentationOf(args.values), { command, target: only ? { space, owner: only.owner } : { space }, result: { kind: "actor-grants", ...only, items } }, (result) => grantView(space, result.items, only));
       return;
     }

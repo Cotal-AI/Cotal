@@ -1,5 +1,32 @@
 # @cotal-ai/connector-core
 
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+### Patch Changes
+
+- ff4268f: Claude Code agents with a terminal now get all of Cotal's instructions. Claude Code keeps only about 4,100 characters of what a tool server says, so the rules of an agent's Operating Model, its owner's limits and how to answer other agents were cut off. The tool server's text now fits and says how to answer first. For an agent that Cotal starts, the rest and its Operating Model's rules stand in the file that already carries its own instructions.
+- 65070b7: When an agent sends a file to one agent that is offline or asleep, the reply now says that delivery is not confirmed, as it does for a direct message.
+
+## 0.242.0
+
+### Minor Changes
+
+- 071654a: A helper that an agent starts with `cotal_spawn` gets the file permission of the agent that starts it when its persona names no `capabilities`: `artifacts` to send and open files, or `artifacts-read` where the agent can only open them. Before, it got none unless the persona listed it. A persona with a list gets what the list names, and `capabilities: []` gets nothing. The Manager checks what the starting agent holds. Which files a helper can send or open still depends on its channels. Saving a persona with `capabilities: []` now keeps the empty list. `cotal spawn`, manifests, workflows and agents that already run are unchanged.
+
+### Patch Changes
+
+- 61b9130: Three texts that agents read no longer send them to the `cotal` command line. An agent that gets a checkpoint is told how to answer it with its own tools, as it already was for an ask. The two `cotal_inbox` notes about dropped posts say to ask the user. The example of `cotal_spawn` now shows a helper for a single job with `once: true`.
+- 342f474: After a lost network comes back, agents on your computer reconnect as soon as the Manager that started them is connected again. Before, an agent could wait up to a minute more.
+- 3ef65fb: A direct message that an agent read with `cotal_inbox` and `peek` and then answered by its id is not given to it again. Until now it came once more when the running turn was over, marked as an earlier handoff that was not confirmed, and the agent could do the work twice. A message that was only peeked at, or answered without `replyTo`, still comes.
+- fb7f792: An unread preview of a long incoming message no longer blocks later short messages in a conversation you connected yourself. The long message stays available in the inbox.
+- ac5d3ca: An agent that reports the result of a workflow turn the run has already ended is told how it ended. The refusal said only "already settled by the run", also when the run had been cancelled or had failed long before the turn's deadline. It now says that the run withdrew the turn, that the turn already has a result on record, or names its final state.
+- 4e9c70b: When a `cotal_persona` save gets no answer, the agent is told how to go on. It was told not to save the persona again and not to start it, and that a persona missing from the catalog proves nothing, so the name stayed blocked. The answer now says to look at the catalog and, if the persona isn't there, to send the same definition again. That is safe when the first save lands late: the second one writes the same file, or is refused because the file is there.
+- fb7f792: Ordinary channel posts stay in the inbox when another message wakes a personal conversation in do-not-disturb or focus mode.
+
 ## 0.241.0
 
 ### Minor Changes
