@@ -227,8 +227,9 @@ not which attempt settled it. Success records a still-active turn, so this retry
 read-only check.
 A `handoff` names another seat the same run spawned: the next `turn` in the same scope to that seat records the
 link, a handoff to a name the run never spawned is the catchable L4005, and one to a seat bound
-to a different worktree is L4004. The deadline elapsing before any yield is the catchable L4003:
-the acceptance names the instant, the manager's goal-bound hold denies at it, and the run arms its
+to a different worktree is L4004. A turn that is refused, for example by a permit, leaves the link
+to the turn after it. The deadline elapsing before any yield is the catchable L4003: the
+acceptance names the instant, the manager's goal-bound hold denies at it, and the run arms its
 own pause on that same instant, so either side outliving the other still converges on the same
 answer. A seat that pulled the turn earlier stops showing it to its session at that same
 instant. A seat can answer in time while its manager fails to save the answer, for example because

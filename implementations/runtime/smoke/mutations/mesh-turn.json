@@ -28,8 +28,8 @@
     {
       "name": "the scope's handoff memo never rides the submission",
       "file": "implementations/runtime/src/mesh-turn-ask.ts",
-      "find": "      const memo = this.handoffMemos.get(scope);\n      this.handoffMemos.delete(scope);\n      const handoffFrom = memo !== undefined && memo !== \"ambiguous\" && memo.to === name ? memo.fromGoalId : undefined;",
-      "replace": "      const memo = this.handoffMemos.get(scope);\n      this.handoffMemos.delete(scope);\n      void memo;\n      const handoffFrom = undefined as string | undefined;",
+      "find": "      const memo = this.handoffMemos.get(scope);\n      const handoffFrom = memo !== undefined && memo !== \"ambiguous\" && memo.to === name ? memo.fromGoalId : undefined;",
+      "replace": "      const memo = this.handoffMemos.get(scope);\n      void memo;\n      const handoffFrom = undefined as string | undefined;",
       "expectRed": "the honoring submission carries the goal-chain link: handoffFrom is the previous turn's goalId",
       "cell": "the honoring submission carries the goal-chain link: handoffFrom is the previous turn's goalId",
       "note": "Honoring gone at the source: no link, no mirror, no owner move, and the adopted memo has nothing to ride. Measured 2026-09-02: four reds — the link, the conversation-owner move, the terminal mirror, and the adoption-seeded link; 30 passed, 4 failed."
@@ -37,11 +37,11 @@
     {
       "name": "the memo spend is dropped, so honoring stops being immediate-only",
       "file": "implementations/runtime/src/mesh-turn-ask.ts",
-      "find": "      const memo = this.handoffMemos.get(scope);\n      this.handoffMemos.delete(scope);",
-      "replace": "      const memo = this.handoffMemos.get(scope);",
+      "find": "      this.turnsTaken.set(`${name}#${uid}`, taken + 1);\n      this.handoffMemos.delete(scope);",
+      "replace": "      this.turnsTaken.set(`${name}#${uid}`, taken + 1);",
       "expectRed": "a handoff not honored by the NEXT turn in the scope links nothing",
       "cell": "a handoff not honored by the NEXT turn in the scope links nothing",
-      "note": "Lang §5.3's immediate-only rule: the begin spends the memo, honored or not. Unspent, a stale handoff links a LATER turn it never addressed. Measured 2026-09-02: exactly one named red; 33 passed, 1 failed."
+      "note": "Lang §5.3's immediate-only rule: the next recorded turn spends the memo, honored or not. Unspent, a stale handoff links a LATER turn it never addressed."
     },
     {
       "name": "the L4005 roster validation of a handoff addressee is dropped",
