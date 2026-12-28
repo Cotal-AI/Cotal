@@ -230,7 +230,7 @@ export async function registerRemoteManagerAuthority(args: {
       let registered: Awaited<ReturnType<typeof register>>;
       try {
         contentionDeadline ??= Date.now() + CONTENTION_MS;
-        registered = await registerAfterContention(register, Math.min(contentionDeadline, (expiry ?? Infinity) * 1000));
+        registered = await registerAfterContention(register, contentionDeadline);
       } catch (error) {
         // Only a holder still at the slot stamp needs guarded host reconciliation.
         const held = foreignSlotHeldFrom(error);
