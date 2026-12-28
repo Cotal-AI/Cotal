@@ -172,7 +172,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
       events: agent.events,
       capabilities,
       capabilitySource,
-      starterFiles: agent.capabilities === undefined && takesStarterFiles(persona ?? {}),
+      // Under `reject` a persona hands on nothing, `fileAccess` included. A list it names still switches the default off.
+      starterFiles: agent.capabilities === undefined && takesStarterFiles(agent.personaPermissions === "include" ? persona ?? {} : { capabilities: persona?.capabilities }),
       policy,
       inherited,
     },
