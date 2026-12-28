@@ -13,6 +13,8 @@ The same holds for an agent that you start with `cotal spawn`: it gets your own 
 
 An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. The team keeps what it got at its start, also when your own permission is taken away later. A team that already runs keeps what it has, and this makes none of its agents stale.
 
+A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
+
 A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
 
 ## The default persona's channel access

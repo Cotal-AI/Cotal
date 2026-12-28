@@ -25,7 +25,7 @@ import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } 
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
-  resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
+  EpEnvelopeError, resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
   type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
   type RunStatusView, type EndpointReply, type RemoteManagedAgentEnrollmentRequest,
@@ -86,6 +86,8 @@ const names = [
   "U1 the signerless Manager becomes ready while its run inventory credential is pending",
   "an enrolled child with verified original delegation adds a display label and the stored record names it as an agent",
   "U1 a run's helper wider than the grant its admission froze is refused with one message and status 403 on the verify door and on enrollment",
+  "U1 a run's helper gets its starter's file permission, and after the starter loses some of it only what is left",
+  "U1 a run's helper holds no file permission after its starter's capabilities were taken away, and a run whose starter is revoked starts none",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -148,7 +150,7 @@ registry.register(observingHost);
 async function post<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
   const result = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`);
+  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`), { status: response.status });
   return result;
 }
 const authority = (request: import("@cotal-ai/core").RemoteManagerAuthorityRequest) => post<RemoteManagerAuthorityMaterial>("/manager-service-authority", { idpToken, request });
@@ -230,7 +232,11 @@ try {
     agentBearerExchangeUrl: service.publicUrl!,
     enrollManagedAgent: async ({ target, spawn }) => {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
-      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      // A refusal reaches the Manager as `enrollRemoteManagedAgent` passes it on.
+      const answer = await post<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult>("/manager-service-authority", { idpToken, request }).catch((error: Error & { status?: number }) => {
+        throw error.status !== undefined && error.status < 500 && error.status !== 409 ? new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed") : error;
+      });
+      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(answer, request);
       if (target.actor === "attested") {
         const retried = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
         assert.equal(retried.lifecycleUid, enrolled.lifecycleUid);
@@ -592,6 +598,50 @@ try {
     }
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:pinwiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
+  });
+  const filePersona = (name: string, list = "") => writeFileSync(join(managerRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: u1-fixture\n${list}---\n`);
+  const hold = (row: NonNullable<ReturnType<typeof findManagedActor>>, scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, scope, tokenHash: row.tokenHash! });
+  await cell(31, async () => {
+    assert.ok(d && caller);
+    for (const name of ["files_all", "files_read", "files_none"]) filePersona(name);
+    const row = findManagedActor(a.stateDir, owner, "runner")!, held = (name: string) => findManagedActor(a.stateDir, owner, name)?.scope;
+    hold(row, [...row.scope, "artifacts"]);
+    try {
+      const started = await call(d, caller, "run-start", { source: 'await spawn("files_all", { events: false }); await checkpoint("narrow", "Only opening files?"); await spawn("files_read", { events: false }); await checkpoint("lose", "No files?"); await spawn("files_none", { events: false });' });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      // The admission keeps `artifacts` throughout. Only the starter's current row changes.
+      for (const [step, scope] of [["narrow", [...row.scope, "artifacts-read"]], ["lose", row.scope]] as const) {
+        await readyStatus(d, caller, runId, "pending", `/checkpoint:${step}#0`);
+        hold(row, [...scope]);
+        assert.ok((await call(d, caller, "run-answer", { runId, stepKey: `/checkpoint:${step}#0`, value: true })).ok);
+      }
+      await readyStatus(d, caller, runId, "completed");
+      assert.deepEqual([held("files_all"), held("files_read"), held("files_none")], [["artifacts"], ["artifacts-read"], []]);
+    } finally { hold(row, row.scope); }
+  });
+  await cell(32, async () => {
+    filePersona("leaver", "capabilities: [spawn, run, artifacts]\n");
+    const human = await dial("cli");
+    const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const leaver = await manager!.startAgent({ name: "leaver", events: false }, `${owner}.cli`);
+    assert.ok(leaver.ok, leaver.error);
+    const row = findManagedActor(a.stateDir, owner, "leaver")!;
+    const dialed = await dial("leaver", readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "leaver", row.lifecycleUid!).actorToken, "utf8"));
+    const starter = await issuedUserCaller(dialed.nc, a.space, dialed.nonce, { owner, actor: "leaver", uid: row.lifecycleUid! });
+    for (const [name, lose] of [["files_stripped", () => hold(row, ["tags"])], ["files_revoked", () => revokeManagedActor(a.stateDir, owner, "leaver")]] as const) {
+      filePersona(name);
+      hold(row, row.scope);
+      const started = await call(dialed, starter, "run-start", { source: `await checkpoint("lose", "Take it away?"); await spawn("${name}", { events: false });` });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:lose#0");
+      lose();
+      assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:lose#0", value: true })).ok);
+      if (name === "files_revoked") await assert.rejects(readyStatus(human, humanCaller, runId, "completed"), new RegExp(`the real run failed.*spawn\\(${name}\\) was refused`));
+      else await readyStatus(human, humanCaller, runId, "completed");
+      assert.deepEqual(findManagedActor(a.stateDir, owner, name)?.scope, name === "files_revoked" ? undefined : []);
+    }
   });
   await cell(20, async () => {
     assert.ok(d && caller);

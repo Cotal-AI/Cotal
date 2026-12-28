@@ -181,7 +181,8 @@ A persona with a list gets what the list names. `capabilities: []` gets nothing,
 With `fileAccess: starter` a persona keeps its list and takes the starter's file permission as well. The shipped default persona does that. A `define-persona` prompt cannot set it, and redefining the persona with `capabilities` removes it.
 `cotal spawn --no-files` starts an agent without a file permission, whatever the file says.
 A start in your terminal on a mesh that runs elsewhere is the exception: that mesh alone decides what the agent may do, so `--no-files` is refused there. Use it with `--detach`.
-A workflow adds nothing, and an agent that runs already keeps what it has.
+A helper that a [workflow](workflows.mdx) starts normally takes the file permission of the run's starter. If the starter loses it during the run, the next helper normally starts with what is left. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh.
+An agent that runs already keeps what it has.
 
 ### The manager role
 
