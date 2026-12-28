@@ -624,9 +624,8 @@ export class SeatStart {
     }
     // A persona that names no capabilities gets its spawner's file permission. A list it does name, `[]`
     // included, stands as it is, and a manifest is its own authority.
-    const filesByDefault = !opts.resolved && capabilities === undefined;
     try {
-      if (filesByDefault) capabilities = await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode);
+      if (!opts.resolved && capabilities === undefined) capabilities = await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode);
     } catch (e) {
       return { ok: false, code: "unavailable", outcome: "not-executed", error: `spawn: the spawner's grant could not be read: ${rejectionText(e)}` };
     }
@@ -996,7 +995,7 @@ export class SeatStart {
           allowSubscribe,
           allowPublish,
           role,
-          capabilities, filesByDefault,
+          capabilities,
           label: configPath === undefined ? ref : agentEnrollmentLabel(this.config.workspaceRoot, configPath, name),
           lifecycleUid,
           enrollmentCaller: authenticatedCaller ? { owner: authenticatedCaller.owner, actor: authenticatedCaller.actor } : undefined,
@@ -1024,7 +1023,6 @@ export class SeatStart {
         userLaunch = prep.launch;
         userOwner = prep.owner;
         enrolled = prep.enrolled;
-        if (filesByDefault && enrolled) capabilities = enrolled.capabilities;
         provisioned = { id: principalKey(prep.owner, name).key, name, lifecycleUid, userOwner: prep.owner, ...(opts.delegatedIntent ? { delegated: true as const } : {}), secretPaths: prep.files, ...(custody ? { runtime: custody } : {}) };
         if (hostedEnrollment) {
           try {

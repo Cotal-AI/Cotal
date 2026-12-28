@@ -926,9 +926,9 @@ try {
       try { grantManagedActor(ledger, { owner, actor: "files_child", parent: principalKey(owner, actor).key, scope, allowSubscribe, allowPublish: [], lifecycleUid: mintLifecycleUid(), tokenHash: newActorToken().tokenHash, custody: { kind: "foreground" } }); return "granted"; }
       catch (e) { return (e as Error).message; }
     };
-    const words = { sending: ledgerSays("files_open", ["spawn", "artifacts"], ["review"]), opening: ledgerSays("files_none", ["artifacts-read"], ["review"]), channel: ledgerSays("files_open", ["artifacts-read"], ["other"]), other: ledgerSays("files_all", ["admin"], ["review"]) };
+    const words = { sending: ledgerSays("files_open", ["spawn", "artifacts"], ["review"]), opening: ledgerSays("files_none", ["artifacts-read"], ["review"]), channel: ledgerSays("files_open", ["artifacts-read"], ["other"]), other: ledgerSays("files_all", ["admin"], ["review"]), role: ledgerSays("files_all", ["role:artifacts"], ["review"]) };
     check("the ledger's refusal of a file permission is told apart from every other one", refusesFilePermission(words.sending) && refusesFilePermission(words.opening) &&
-      [words.channel, words.other].every((w) => /delegation only narrows/.test(w) && !refusesFilePermission(w)), words);
+      [words.channel, words.other, words.role].every((w) => /delegation only narrows/.test(w) && !refusesFilePermission(w)), words);
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = {};
     const remote = { reported: await asks("files_unknown", report), silent: await asks("files_unknown", ["spawn"]) };
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;

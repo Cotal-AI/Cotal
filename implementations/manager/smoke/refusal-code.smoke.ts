@@ -205,7 +205,7 @@ try {
       }
     }
 
-    await cell("a default file permission lost after an unanswered enrollment: the refusal says so, and the same start goes on with less", async () => {
+    await cell("a file permission lost after an unanswered enrollment: the kept enrollment stays as it was sent, and nothing says that nothing was done", async () => {
       const name = freshEnrollmentPersona(), seen: { capabilities: string[] | undefined; tokenHash: string; requestId?: string }[] = [];
       const host = hostState.config.remoteAuthority, answers = [new Error("no answer"), new EpEnvelopeError("permission-denied", "scope [artifacts] beyond [spawn]", undefined, "not-executed")];
       hostState.config.remoteAuthority = { owner, authorizeAdmin: async () => true, enrollManagedAgent: async (request: { target: { capabilities?: string[]; tokenHash: string }; requestId?: string }) => {
@@ -215,12 +215,11 @@ try {
       try {
         const asks = (callerCapabilities?: string[]) => manager.startAgent({ name, agent: "refusal-code", events: false, ...(callerCapabilities ? { callerCapabilities } : {}) });
         const unanswered = await asks(["artifacts"]), refused = await asks(["artifacts"]);
-        await asks(["artifacts-read"]);
-        await asks();
-        assert.equal(unanswered.code, undefined);
-        assert.equal(refused.code, "permission-denied");
+        const less = [await asks(["artifacts-read"]), await asks()];
+        for (const reply of [unanswered, refused, ...less]) assert.deepEqual([reply.ok, reply.code, reply.outcome], [false, undefined, undefined]);
         assert.match(refused.error ?? "", /is held by this manager's earlier enrollment/);
-        assert.deepEqual(seen.map((s) => s.capabilities), [["artifacts"], ["artifacts"], ["artifacts-read"], undefined]);
+        for (const reply of less) assert.match(reply.error ?? "", /earlier enrollment with different launch authority/);
+        assert.deepEqual(seen.map((s) => s.capabilities), [["artifacts"], ["artifacts"]]);
         assert.equal(new Set(seen.map((s) => `${s.tokenHash} ${s.requestId}`)).size, 1);
       } finally { hostState.config.remoteAuthority = host; }
     });

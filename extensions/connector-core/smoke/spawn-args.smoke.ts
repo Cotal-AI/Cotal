@@ -448,14 +448,19 @@ check("an agent without a file permission does not report its capabilities", !("
   /** A spawn by `who` whose requests with the argument `key` meet `refuse`. */
   const refusing = async (key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>, who = opener) => {
     const asking = new MeshAgent(who), sent = record(asking);
+    meeting(asking, key, refuse);
+    const reply = await asking.spawn("helper");
+    const args = sent.filter((c) => c.command === "spawn").map((c) => c.args ?? {});
+    return { ok: reply.ok, spawns: args.map((a) => "callerCapabilities" in a), args, error: reply.error, notice: reply.fileNotice, told: async () => (await spawnTool!.run(asking, who, { name: "helper" })).text };
+  };
+  /** Let the spawns of `asking` that carry the argument `key` meet `refuse`. */
+  const meeting = (asking: MeshAgent, key: string, refuse: (args: Record<string, unknown>) => Promise<unknown>) => {
     const raw = asking as unknown as { invokeEndpointRaw: MeshAgent["invokeEndpoint"] }, answer = raw.invokeEndpointRaw;
     raw.invokeEndpointRaw = (endpoint, command, args, opts) => {
       const answered = answer(endpoint, command, args, opts);
       return command === "spawn" && args !== undefined && key in args ? answered.then(async (reply) => await refuse(args) ?? reply) as typeof answered : answered;
     };
-    const reply = await asking.spawn("helper");
-    const args = sent.filter((c) => c.command === "spawn").map((c) => c.args ?? {});
-    return { ok: reply.ok, spawns: args.map((a) => "callerCapabilities" in a), args, error: reply.error, notice: reply.fileNotice, told: async () => (await spawnTool!.run(asking, who, { name: "helper" })).text };
+    return asking;
   };
   /** Core's own check of the args against the contract of a manager that does not know `key`. It throws before it
    *  touches the connection, which is why there is none here. */
@@ -489,7 +494,17 @@ check("an agent without a file permission does not report its capabilities", !("
     /^Your file permission was not handed on: the mesh refused it \(/.test(lost.notice ?? "") && /older Cotal/.test(older.notice ?? ""), { still: still.notice, narrowed: narrowed.notice, lost: lost.notice, older: older.notice });
   const told = { still: await still.told(), narrowed: await narrowed.told() };
   check("and cotal_spawn's answer carries it", !told.still.includes("handed on") && told.narrowed.includes(narrowed.notice ?? "missing"), told);
-  const others = { notAboutFiles: await refusing("callerCapabilities", () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "the bearer expired", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } })), maybeStarted: await refusing("callerCapabilities", denied("unknown")), anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
+  // The same narrowed agent, where the pin of its helper cannot be read or the helper is still starting.
+  const narrower = (spawned?: Record<string, unknown>) => meeting(auditFails(new MeshAgent(sender), new Error("timeout"), spawned), "callerCapabilities", hostWhere("artifacts-read"));
+  const stillStarting = { id: "g", ok: false, error: { code: "uncertain", message: "rev did not join within its readiness window" }, data: accepted };
+  const sayings = await Promise.all([[undefined, PIN], [stillStarting, PIN], [stillStarting, undefined]].map(async ([spawned, model]) => await spawnTool!.run(narrower(spawned as Record<string, unknown> | undefined), sender, { name: "rev", ...(model ? { model } : {}) }) as Result));
+  check("so do the answers for a helper whose pin was not read and for one that is still starting, in the text and in the structured message",
+    JSON.stringify(sayings.map((s) => s.structured?.status)) === JSON.stringify(["partial", "partial", "starting"]) && sayings.every((s) => s.text.endsWith(narrowed.notice ?? "missing") && s.structured?.message === s.text), sayings);
+  // The helper that was not started carries no notice, whichever request was refused for another reason.
+  const failing = (at: number) => { let asked = 0; return async (args: Record<string, unknown>) => ++asked === at ? { reply: { ok: false, error: { code: "unavailable", message: "no seat is free", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } } : "callerCapabilities" in args ? denied("not-executed")() : undefined; };
+  const unstarted = [await refusing("name", failing(2), sender), await refusing("name", failing(3), sender)];
+  check("a spawn that failed after the file permission was refused carries no notice", unstarted.every((r) => !r.ok && r.error === "no seat is free" && r.notice === undefined) && JSON.stringify(unstarted.map((r) => r.spawns.length)) === "[2,3]", unstarted);
+  const others = { roleOfThatName: await refusing("callerCapabilities", () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "agent \"helper\" would exceed its spawner's grant - delegation only narrows: scope [role:artifacts] beyond [spawn, artifacts]", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } }), sender), notAboutFiles: await refusing("callerCapabilities", () => Promise.resolve({ reply: { ok: false, error: { code: "permission-denied", message: "the bearer expired", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } })), maybeStarted: await refusing("callerCapabilities", denied("unknown")), anotherArg: await refusing("name", unknownTo("name")), returned: await refusing("callerCapabilities", returned), thrown: await refusing("callerCapabilities", thrown("not-executed")), unknown: await refusing("callerCapabilities", thrown("unknown")) };
   check("a refusal that does not name the file permission or after which the helper may run, another refused argument, and the same words returned by the manager or raised after the send, are not asked again",
     Object.values(others).every((r) => !r.ok && r.spawns.length === 1), JSON.stringify(others));
 }
@@ -633,7 +648,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 100;
+const EXPECTED_CHECKS = 102;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);

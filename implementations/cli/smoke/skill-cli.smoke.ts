@@ -116,8 +116,9 @@ try {
   assert.throws(() => run("library", "remove", "example@1"), (error) => answer(error).includes("an exact version"));
   assert.equal(run("library", "remove", "example@1.0.0").packages[0].name, "example");
   assert.throws(() => run("library", "remove", "example"), (error) => answer(error).includes('"code":"OPERATION_FAILED","message":"no added package example'));
-  for (const previous of ["0.230.0", "0.240.0", undefined, "not-a-version"]) assert.deepEqual(updateNotice(previous, "0.241.0"), [SKILLS_FROM_CLOUD_NOTICE, HELPER_FILES_NOTICE], String(previous));
-  for (const [previous, current, code] of [["0.241.0", "0.241.0", 0], ["0.241.0", "0.242.0", 0], ["0.240.0", "0.241.0", 1]] as const)
+  for (const previous of ["0.230.0", "0.240.0", undefined, "not-a-version"]) assert.deepEqual(updateNotice(previous, "0.242.0"), [SKILLS_FROM_CLOUD_NOTICE, HELPER_FILES_NOTICE], String(previous));
+  assert.deepEqual(updateNotice("0.241.0", "0.242.0"), [HELPER_FILES_NOTICE]);
+  for (const [previous, current, code] of [["0.242.0", "0.242.0", 0], ["0.242.0", "0.243.0", 0], ["0.241.0", "0.242.0", 1]] as const)
     assert.deepEqual(updateNotice(previous, current, code), [], `${previous} to ${current}, exit ${code}`);
   console.log("skill CLI smoke: library commands, local selection, removals and personal reports passed");
   emitSentinel({ passed: 26, failed: 0 });

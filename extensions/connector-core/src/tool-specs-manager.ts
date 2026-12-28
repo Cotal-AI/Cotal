@@ -202,7 +202,7 @@ type SpawnData = {
   once?: { goalId: string; deadlineAt?: number }; waitingFor?: string; startupNotice?: string;
 };
 
-function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: string | undefined, pending: boolean, canInvoke: boolean): ToolResult | undefined {
+function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: string | undefined, pending: boolean, canInvoke: boolean, files: string): ToolResult | undefined {
   if (!data.pinAudit) return undefined;
   // Only the pin read failed. Report the allocated seat so the caller does not launch another.
   const { requested, error: auditError, unreported } = data.pinAudit;
@@ -220,7 +220,7 @@ function spawnPinAudit(lead: string, name: string, data: SpawnData, manager: str
   const followUp = pending
     ? `An identical retry in this session while it is starting returns the same goal. ${checkSeat}`
     : `It is running, so spawning it again would start a second agent. ${checkModel}`;
-  const message = `${lead} (id ${id}, manager ${manager}${agent ? `, harness ${agent}` : ""}${mode ? `, runtime ${mode}` : ""})${goalId ? `, accepted goal "${goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ${followUp}`;
+  const message = `${lead} (id ${id}, manager ${manager}${agent ? `, harness ${agent}` : ""}${mode ? `, runtime ${mode}` : ""})${goalId ? `, accepted goal "${goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ${followUp}${files}`;
   return {
     text: message,
     structured: {
@@ -385,11 +385,11 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           const lead = actual !== name ? `"${name}" was taken — spawning ${who} instead` : `Spawning ${who}`;
           const pin = d?.model ? ` recorded model ${JSON.stringify(d.model)}` : "";
           const files = reply.fileNotice === undefined ? "" : ` ${reply.fileNotice}`;
-          const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke);
+          const partial = d && spawnPinAudit(lead, actual, d, d.executor?.lifecycleUid ?? reply.instanceId, pending, canInvoke, files);
           if (partial) return partial;
           if (pending) {
             const goalId = d?.goalId;
-            const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.`;
+            const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.${files}`;
             return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
           }
           // A once spawn names its task and says how the result can reach the spawner.

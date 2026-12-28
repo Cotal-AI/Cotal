@@ -200,20 +200,21 @@ export class AgentSupervision {
    *  A host refuses a helper more than its spawner holds now, before anything starts. When that refusal names the
    *  file permission, the same spawn goes again with only opening files, and then without a report. A manager of an earlier release
    *  does not take the report, which is refused here with nothing sent. No other refusal is asked again. A helper
-   *  that started with less than this agent's permission carries a notice that says so. */
+   *  that started, or may still be starting, with less than this agent's permission carries a notice that says so. */
   private async invokeSpawn(args: Record<string, unknown>, opts: Parameters<MeshAgent["managerInvoke"]>[2]): ReturnType<MeshAgent["managerInvoke"]> {
     const own = this.config.capabilities;
     const reports = !mayFetchArtifacts(own) ? [] : own!.includes(ARTIFACTS_CAPABILITY) ? [own, [ARTIFACTS_READ_CAPABILITY]] : [own];
     let why: string | undefined;
+    const noticed = (reply: ManagerReply, lost: string, left: string): ManagerReply =>
+      why === undefined || !(reply.ok || reply.code === "uncertain") ? reply : { ...reply, fileNotice: `${lost} was not handed on: ${why}. ${left}` };
     for (const callerCapabilities of reports) {
       const reply = await this.managerInvoke("spawn", { ...args, callerCapabilities }, opts);
       if (reply.unsentArg === "callerCapabilities") { why = "this manager runs an older Cotal that does not hand it on"; break; }
       if (reply.ok || reply.code !== "permission-denied" || reply.outcome !== "not-executed" || !refusesFilePermission(reply.error))
-        return why === undefined ? reply : { ...reply, fileNotice: `Your permission to send files was not handed on: ${why}. Unless its persona lists capabilities, it can only open files.` };
+        return noticed(reply, "Your permission to send files", "Unless its persona lists capabilities, it can only open files.");
       why = `the mesh refused it (${reply.error})`;
     }
-    const reply = await this.managerInvoke("spawn", args, opts);
-    return why === undefined ? reply : { ...reply, fileNotice: `Your file permission was not handed on: ${why}. It can send or open files only if its persona lists that.` };
+    return noticed(await this.managerInvoke("spawn", args, opts), "Your file permission", "It can send or open files only if its persona lists that.");
   }
 
   /** The manager's recorded model pin for a managed seat (`inspect.model`). Absence is a real

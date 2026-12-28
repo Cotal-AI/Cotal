@@ -46,24 +46,6 @@ assert.equal(await store.get(first.key), await workspaceSecretStore(root).get(fi
 const relabelled = await pendingEnrollment({ ...args, input: { ...input, target: { ...target, label: "other" } }, authority: { ...authority, target: { ...target, label: "other" } } });
 assert.deepEqual(request(relabelled), request(first));
 
-// A file permission that the launch took from its spawner may be less by now. The same launch goes on with the lesser
-// one, under the same token and request id, and the record keeps that. Nothing else may differ, and a list that the
-// persona names stays exact.
-const withFiles = (files: string | undefined, more: string[] = []) => {
-  const wanted = { ...target, actor: "files", ...(files || more.length ? { capabilities: [...more, ...(files ? [files] : [])] } : {}) };
-  return { ...args, actor: "files", input: { ...input, target: wanted }, authority: { ...authority, target: wanted } };
-};
-const sends = await pendingEnrollment({ ...withFiles("artifacts"), filesByDefault: true });
-await assert.rejects(pendingEnrollment(withFiles("artifacts-read")), /earlier enrollment with different launch authority/);
-await assert.rejects(pendingEnrollment({ ...withFiles("artifacts-read", ["spawn"]), filesByDefault: true }), /earlier enrollment with different launch authority/);
-const wider = withFiles("artifacts-read");
-await assert.rejects(pendingEnrollment({ ...wider, filesByDefault: true, authority: { ...wider.authority, target: { ...wider.authority.target, ...{ allowSubscribe: ["other"] } } } }), /earlier enrollment with different launch authority/);
-for (const [asks, kept] of [["artifacts", ["artifacts"]], ["artifacts-read", ["artifacts-read"]], ["artifacts", ["artifacts-read"]], [undefined, undefined], ["artifacts", undefined]] as const) {
-  const next = await pendingEnrollment({ ...withFiles(asks), filesByDefault: true }), sent = next.record.input.target as { capabilities?: string[] };
-  assert.deepEqual([next.created, sent.capabilities, next.record.requestId, next.record.actorToken], [false, kept, sends.record.requestId, sends.record.actorToken]);
-  assert.deepEqual((JSON.parse((await store.get(sends.key))!) as typeof sends.record).input, next.record.input);
-}
-
 // Another instance and another space cannot acquire this instance's token.
 const otherInstance = await pendingEnrollment({ ...args, instanceId: mintLifecycleUid() });
 const otherSpace = await pendingEnrollment({ ...args, space: "other-space" });
