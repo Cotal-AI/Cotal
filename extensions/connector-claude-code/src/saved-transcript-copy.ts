@@ -6,23 +6,35 @@ import { assertClaudeTranscriptDigest, claudeTranscriptDeadline, claudeTranscrip
  * together in the new session; nested references and message text keep their original bytes.
  * `recordedCwd` is given for a session of another computer: the folder there, which every message has
  * to name. The copy names `cwd` in its place, and in place of any other folder a record is headed with. */
-export function copyClaudeSavedTranscript(input: number, size: bigint, output: number, cwd: string, source: string, destination: string, expectedRevision?: string, recordedCwd?: string): void {
+export function copyClaudeSavedTranscript(input: number, size: bigint, output: number, cwd: string, source: string, destination: string,
+  expectedRevision?: string, local?: { checkOwner?: () => void }, recordedCwd?: string): void {
+  const deadline = local ? null : claudeTranscriptDeadline();
+  const checkOwner = local?.checkOwner;
   const hash = createHash("sha256");
-  const deadline = claudeTranscriptDeadline();
+  const pending: Buffer[] = [];
+  let pendingBytes = 0;
   let exact = false;
-  for (const line of claudeTranscriptLines(input, size, hash, deadline)) {
+  for (const line of claudeTranscriptLines(input, size, hash, deadline, undefined, checkOwner)) {
     const row = line ? JSON.parse(line) as Record<string, unknown> | null : null;
     const matches = claudeRowScope(row, recordedCwd ?? cwd, source);
     if (matches === false) throw new Error("a Claude message belongs to another session or directory");
     exact ||= matches === true;
     let next = row?.sessionId === source ? changeField(line, "sessionId", source, destination) : line;
     if (recordedCwd !== undefined && typeof row?.cwd === "string") next = changeField(next, "cwd", row.cwd, cwd);
-    writeTranscriptBytes(output, Buffer.from(`${next}\n`));
+    const bytes = Buffer.from(`${next}\n`);
+    pending.push(bytes);
+    pendingBytes += bytes.length;
+    if (pendingBytes >= 256 * 1024) {
+      writeTranscriptBytes(output, Buffer.concat(pending, pendingBytes));
+      pending.length = 0;
+      pendingBytes = 0;
+    }
   }
   if (!exact) throw new Error("the Claude transcript has no message for this session and directory");
+  if (pendingBytes) writeTranscriptBytes(output, Buffer.concat(pending, pendingBytes));
   const revision = hash.digest("hex");
   if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error("the live Claude transcript no longer matches the approved revision");
-  assertClaudeTranscriptDigest(input, size, revision, deadline);
+  assertClaudeTranscriptDigest(input, size, revision, deadline, checkOwner);
 }
 
 /** Locate the top-level field in already valid JSON so a fork does not reserialize the rest of the record. */

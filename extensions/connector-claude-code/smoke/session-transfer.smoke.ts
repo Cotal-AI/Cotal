@@ -6,9 +6,11 @@
  */
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { LaunchOpts } from "@cotal-ai/core";
+import { retainClaudeLocalForkInChild } from "../src/retained-picker-fork.js";
 import { claudeLocalStore, claudeRecordRevision } from "../src/saved-session-record.js";
 import { copyClaudeSavedTranscript } from "../src/saved-transcript-copy.js";
 import { exportClaudeSession, readReceivedClaudeSession } from "../src/session-transfer.js";
@@ -94,7 +96,7 @@ try {
     const origin = await read(file.path);
     assert.deepEqual(origin, { sessionId: id, revision: sha(before), recordedCwd: there });
     const to = out(), fd = openSync(file.path, "r"), fork = randomUUID();
-    try { copyClaudeSavedTranscript(fd, BigInt(file.size), to.fd, here, id, fork, origin.revision, there); } finally { closeSync(fd); closeSync(to.fd); }
+    try { copyClaudeSavedTranscript(fd, BigInt(file.size), to.fd, here, id, fork, origin.revision, undefined, there); } finally { closeSync(fd); closeSync(to.fd); }
     const rows = readFileSync(to.path, "utf8").trimEnd().split("\n");
     assert.equal(rows.length, lines.length);
     rows.forEach((row, i) => {
@@ -104,9 +106,26 @@ try {
     assert.equal(rows[0], lines[0]);
   });
 
+  await cell("a Manager's launch makes the same fork in a child process, and one that fails leaves no file", async () => {
+    const file = await send(id), origin = await read(file.path), fd = openSync(file.path, "r");
+    const opts = { cwd: here, resume: id, resumeFromHandle: true, name: "mover", lifecycleUid: "l".repeat(26) } as unknown as LaunchOpts;
+    const approved = { fd, size: file.size, revision: origin.revision, recordedCwd: there };
+    mkdirSync(claudeLocalStore(here, env)!.project, { recursive: true, mode: 0o700 });
+    const kept = () => readdirSync(claudeLocalStore(here, env)!.project);
+    try {
+      for (const wrong of [{ revision: "0".repeat(64) }, { recordedCwd: home }])
+        await assert.rejects(retainClaudeLocalForkInChild(opts, env, { ...approved, ...wrong }), /move the session again/);
+      assert.deepEqual(kept(), []);
+      const fork = await retainClaudeLocalForkInChild(opts, env, approved);
+      const rows = readFileSync(fork.path, "utf8").trimEnd().split("\n").map((row) => JSON.parse(row));
+      assert.equal(rows.length, lines.length);
+      assert.ok(rows.every((row, i) => { const was = JSON.parse(lines[i]!); return (row.cwd === undefined || row.cwd === here) && (row.sessionId === undefined || (row.sessionId !== id && fork.path.includes(row.sessionId))) && JSON.stringify(Object.keys(row)) === JSON.stringify(Object.keys(was)); }));
+    } finally { closeSync(fd); }
+  });
+
   await cell("a fork refuses a file whose messages name another folder than the one it was given", async () => {
     const path = received(lines), fd = openSync(path, "r"), to = out();
-    try { assert.throws(() => copyClaudeSavedTranscript(fd, BigInt(statSync(path).size), to.fd, here, id, randomUUID(), undefined, home), /another session or directory/); }
+    try { assert.throws(() => copyClaudeSavedTranscript(fd, BigInt(statSync(path).size), to.fd, here, id, randomUUID(), undefined, undefined, home), /another session or directory/); }
     finally { closeSync(fd); closeSync(to.fd); }
   });
 

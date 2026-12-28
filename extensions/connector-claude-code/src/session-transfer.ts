@@ -9,23 +9,21 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { launchEnv } from "@cotal-ai/connector-core";
 import type { ReceivedSession, SavedSessionExportOpts, SavedSessionFile } from "@cotal-ai/core";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
-import { claudeLocalStore, claudeProjectGap, claudeRowScope, isClaudeSessionId, openClaudeForkRecord, openClaudeProject } from "./saved-session-record.js";
+import { claudeLocalStore, claudeProjectGap, claudeRowScope, isClaudeSessionId, openClaudeProject, withClaudeForkRecord } from "./saved-session-record.js";
 import { claudeTranscriptLines, writeTranscriptBytes } from "./transcript-file.js";
 
-/** How long one read of a whole session may take. It gives way to the Manager's other work, so it is longer
- *  than the limit of a copy that does not. */
-const WHOLE_READ_MS = 5 * 60_000;
-/** How long it works before it gives way. */
+/** How long a read works before it gives way to the Manager's other work. */
 const TURN_MS = 25;
 const MAX_FOLDER_BYTES = 4096;
 
 type Row = Record<string, unknown> | null;
 
-/** Read every record, in order, and give way between them. Returns the SHA-256 of all bytes read. */
+/** Read every record, in order, and give way between them. Only `signal` limits how long that takes. Returns the
+ *  SHA-256 of all bytes read. */
 async function readRecords(fd: number, size: number, take: (row: Row) => void, opts: { signal?: AbortSignal; copy?: (chunk: Uint8Array) => void }): Promise<string> {
   const hash = createHash("sha256");
   let turn = performance.now();
-  for (const line of claudeTranscriptLines(fd, BigInt(size), hash, performance.now() + WHOLE_READ_MS, opts.copy)) {
+  for (const line of claudeTranscriptLines(fd, BigInt(size), hash, null, opts.copy)) {
     take(line ? JSON.parse(line) as Row : null);
     if (performance.now() - turn < TURN_MS) continue;
     await nextTurn();
@@ -45,20 +43,18 @@ export async function exportClaudeSession(opts: SavedSessionExportOpts, source?:
   const project = openClaudeProject(store.project);
   try {
     if (claudeProjectGap(project, opts.folderWriterGap) !== undefined) throw new Error("the Claude project store is not writable only by the host user");
-    const record = openClaudeForkRecord(store, `/proc/self/fd/${project}`, opts.cwd, opts.id, opts.revision);
-    try {
-      const size = Number(record.entry.size);
+    return await withClaudeForkRecord(store, `/proc/self/fd/${project}`, opts.cwd, opts.id, opts.revision, async (fd, entry) => {
+      const size = Number(entry.size);
       opts.begin?.(size);
       let exact = false;
-      const sha256 = await readRecords(record.fd, size, (row) => {
+      const sha256 = await readRecords(fd, size, (row) => {
         const matches = claudeRowScope(row, opts.cwd, opts.id);
         if (matches === false) throw new Error("a Claude message belongs to another session or directory");
         exact ||= matches === true;
       }, { signal: opts.signal, copy: (chunk) => writeTranscriptBytes(opts.fd, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)) });
       if (!exact) throw new Error("the Claude transcript has no message for this session and directory");
-      record.assertUnchanged();
       return { size, sha256 };
-    } finally { closeSync(record.fd); }
+    });
   } finally { closeSync(project); }
 }
 

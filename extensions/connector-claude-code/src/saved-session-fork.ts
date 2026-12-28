@@ -9,7 +9,7 @@ import { claudeSeatMode } from "./structured-launch.js";
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
 
 /** Whether a source is a session file that another computer sent, checked and held open by the Manager. */
-const isReceived = (source: SavedSessionSource): boolean =>
+export const isReceivedClaudeSession = (source: SavedSessionSource): boolean =>
   source.store.startsWith(RECEIVED_SESSION_STORE) && source.snapshotFile !== undefined && source.recordedCwd !== undefined;
 
 /** A live seat's transcript, as the Manager captured it from that seat at the approved revision. */
@@ -54,15 +54,17 @@ export function captureClaudeSavedSessionFork(opts: LaunchOpts): string | Approv
   if (opts.resumeFromHandle !== true) return undefined;
   const { cwd, resume, resumeSource } = opts;
   if (!cwd || !isClaudeSessionId(resume) || !resumeSource || resumeSource.cwd !== cwd ||
-      (resumeSource.recordedCwd !== undefined && !isReceived(resumeSource)) ||
+      (resumeSource.recordedCwd !== undefined && !isReceivedClaudeSession(resumeSource)) ||
       (resumeSource.snapshot !== undefined && resumeSource.snapshotFile !== undefined) ||
-      ((resumeSource.snapshot !== undefined || resumeSource.snapshotFile !== undefined) && !LIVE_STORE.test(resumeSource.store) && !isReceived(resumeSource)))
+      ((resumeSource.snapshot !== undefined || resumeSource.snapshotFile !== undefined) && !LIVE_STORE.test(resumeSource.store) && !isReceivedClaudeSession(resumeSource)))
     throw new Error("A Claude saved-session handle has no approved local source; list the saved sessions again.");
   if (opts.validateOnly) return undefined;
   if (resumeSource.snapshotFile !== undefined)
     return approvedFile(resumeSource.snapshotFile, resumeSource.revision, cwd, resumeSource.recordedCwd);
   if (resumeSource.snapshot !== undefined) {
-    const text = realpathSync(cwd) === cwd ? approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume) : undefined;
+    let text: string | undefined;
+    try { if (realpathSync(cwd) === cwd) text = approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume); }
+    catch { /* use the same refusal for an unavailable working directory */ }
     if (text === undefined) throw new Error("The approved live Claude session does not match this launch; open the source session again.");
     return text;
   }

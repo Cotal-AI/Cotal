@@ -21,8 +21,8 @@ const text = (run: () => unknown): string => { try { run(); return "given"; } ca
 
 const dir = mkdtempSync(join(tmpdir(), "cotal-transfer-names-"));
 try {
-  const owner = deriveOwnerToken("a".repeat(64), "https://idp.example", "person"), space = "transfer-names";
-  const instanceId = mintLifecycleUid(), custody = { v: 1 as const, kind: "remote-manager" as const, instanceId };
+  const owner = deriveOwnerToken("a".repeat(64), "person"), space = "transfer-names";
+  const instanceId = mintLifecycleUid(), custody = { kind: "remote-manager" as const, instanceId };
   grantActor(dir, { owner, actor: "person", scope: ["spawn", "artifacts", "artifacts-read"], allowSubscribe: ["general"], allowPublish: ["general"] });
   const parent = `${owner}.person`;
   const give = (actor: string, more: object) => {

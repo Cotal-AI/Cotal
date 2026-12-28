@@ -41,6 +41,10 @@ Set `supportsLaunchValidation: true` if `buildLaunch` can validate arguments wit
 When `opts.validateOnly` is true, run the same argument checks but create no launch files or session state.
 Return `{ command: "", args: [] }` after validation. The CLI uses this mode before provisioning
 and when previewing a direct launch. The returned spec is not executed.
+For preparation that can block the Manager, such as copying a transcript, provide an optional
+`buildManagedLaunch(opts)` that awaits the work outside the Manager's event loop. It takes the same
+input, honors `validateOnly`, and returns a `LaunchSpec` or a promise for it. Direct launchers still
+call `buildLaunch`.
 The resulting process must connect to the broker with the supplied identity and expose the mesh integration inside the agent application.
 Starting an ordinary application process alone does not join it to the mesh.
 

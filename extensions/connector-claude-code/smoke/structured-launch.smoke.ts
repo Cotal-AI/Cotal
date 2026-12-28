@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
@@ -71,6 +72,27 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       finally { discardLaunchArtifacts(built.artifacts); }
     };
     const valueOf = (plan: Plan, flag: string): string | undefined => plan.args.includes(flag) ? plan.args[plan.args.indexOf(flag) + 1] : undefined;
+    if (!windows) {
+      const sessionId = "1d46b8cd-0665-4ba1-b847-db1fee6d47f8";
+      const project = join(cwd, "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
+      const transcript = join(project, `${sessionId}.jsonl`);
+      mkdirSync(project, { recursive: true, mode: 0o700 });
+      writeFileSync(transcript, `${JSON.stringify({ type: "user", cwd, sessionId })}\n`, { mode: 0o600 });
+      let verified = false;
+      const validation = Promise.resolve(claudeConnector.buildManagedLaunch!({ ...structured, continueSession: sessionId, validateOnly: true }))
+        .then(spec => { verified = true; return spec; });
+      await setImmediate();
+      check("managed structured continuation leaves the event loop free while it verifies", !verified);
+      const preflight = await validation;
+      check("structured continuation preflight creates neither a controller nor launch files",
+        preflight.headless === true && preflight.command === "" && preflight.artifacts === undefined);
+      const reopened = await claudeConnector.buildManagedLaunch!({ ...structured, reopenSession: sessionId });
+      try {
+        const plan = JSON.parse(readFileSync(reopened.env![STRUCTURED_PLAN_ENV]!, "utf8")) as Plan;
+        check("managed structured reopen carries the same session and approved transcript path",
+          plan.sessionId === sessionId && valueOf(plan, "--resume") === transcript && !plan.args.includes("--fork-session"));
+      } finally { discardLaunchArtifacts(reopened.artifacts); }
+    }
     // The folder's trust, by Claude Code's own record.
     const git = (...args: string[]): string => {
       const ran = spawnSync("git", ["-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", "-c", "protocol.file.allow=always", ...args], { encoding: "utf8" });
