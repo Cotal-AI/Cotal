@@ -45,12 +45,19 @@ export function orderedApps(apps: readonly AgentApp[]): AgentApp[] {
   return [...apps].sort((a, b) => rank(a.name) - rank(b.name) || a.title.localeCompare(b.title));
 }
 
+/** OpenCode's own uninstaller can leave its program behind, so no removal is offered for Cotal's own OpenCode connector. */
+function offered(app: AgentApp): AgentApp {
+  if (app.name !== "opencode" || app.package) return app;
+  const { remove: _remove, removeAfterUpdate: _afterUpdate, ...kept } = app;
+  return kept;
+}
+
 export function parseApps(result: Record<string, unknown>): AgentApp[] {
   if (!Array.isArray(result.apps)) throw new Error("The agent app list is unsupported.");
   return result.apps.map(raw => {
     const app = raw as AgentApp;
     if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "auth-unknown", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
-    return app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app;
+    return offered(app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app);
   });
 }
 

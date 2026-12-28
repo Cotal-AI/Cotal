@@ -21,6 +21,14 @@ test("the list is refused unless every row has a known shape", () => {
     assert.throws(() => parseApps({ apps } as Record<string, unknown>), /unsupported/);
 });
 
+test("no removal is offered for OpenCode, whose uninstaller can leave its program behind", () => {
+  const offers = { update: true, remove: true, removeAfterUpdate: true } as const, version = "2.1.2";
+  const given = [app("opencode", "installed", { ...offers, version }), app("codex", "installed", offers), app("opencode", "installed", { ...offers, package: "cotal-connector-other" })];
+  const [ours, codex, other] = parseApps({ apps: given });
+  assert.deepEqual(ours, app("opencode", "installed", { update: true, version }));
+  assert.deepEqual([codex, other], given.slice(1), "every other row keeps what the service offers");
+});
+
 test("sign-in pages are only https addresses the CLI printed", () => {
   assert.equal(signInUrl("https://claude.ai/oauth/authorize?code=true&state=abc"), "https://claude.ai/oauth/authorize?code=true&state=abc");
   assert.equal(signInUrl("If the browser didn't open, visit: https://auth.openai.com/x \"quoted\""), "https://auth.openai.com/x");
