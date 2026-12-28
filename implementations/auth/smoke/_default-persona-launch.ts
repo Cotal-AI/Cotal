@@ -50,18 +50,24 @@ export async function checkTeamFilePermission({ cotal, check, home, root, space,
       up.status === 0 && got.default === files && got.none === "", { got, down: down.status, up: up.out });
   }
   // `up -f` starts a team once. A Manager service that is given the saved team starts it again at each of its own starts,
-  // and asks the grant that the permission came from.
+  // and asks the grant that the permission came from. `down` removes the saved team, so it is put back for the service.
   const runs = join(root, ".cotal", "run"), saved = readdirSync(runs).filter((name) => name.endsWith(".json")).map((name) => join(runs, name))
     .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs).at(-1)!;
-  const service = (...args: string[]) => cotal(["service", ...args, "--space", space]);
+  const team = readFileSync(saved), service = (...args: string[]) => cotal(["service", ...args, "--space", space]);
   const down = await cotal(["down", "--yes"]);
   const up = await cotal(["up", "--user-auth", "--idp", idp, "--detach", "--no-manager", "--server", server, "--space", space]);
+  mkdirSync(runs, { recursive: true, mode: 0o700 });
+  writeFileSync(saved, team, { mode: 0o600 });
   const add = await service("add", "team-manager", "--preset", "manager", "--root", root, "--runtime", "pty", "--launch", saved,
-    "--launch-sha256", createHash("sha256").update(readFileSync(saved)).digest("hex"));
+    "--launch-sha256", createHash("sha256").update(team).digest("hex"));
   const starts = async (...args: string[]) => {
-    rmSync(join(home, `${names[0]}.channels.json`), { force: true });
-    const run = await service(...args);
-    return { status: run.status, holds: run.status === 0 ? await seen(names[0]!) : "not started", out: run.out, log: (await service("logs", "team-manager")).out.slice(-3000) };
+    for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
+    let run = await service(...args);
+    // A Manager that still starts an agent refuses to stop, and says to try again once that is done.
+    for (const end = Date.now() + 60_000; run.status !== 0 && run.out.replace(/\s+/g, " ").includes("has pending blockers") && Date.now() < end; run = await service(...args))
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    const [holds, none] = run.status === 0 ? [await seen(names[0]!), await seen(names[1]!)] : ["not started", "not started"];
+    return { status: run.status, holds, none, out: run.out, log: (await service("logs", "team-manager")).out.slice(-3000) };
   };
   const kept = await starts("start", "team-manager");
   check("control: a Manager that starts the saved team again gives its agent the same file permission while the member's grant is the same one",
