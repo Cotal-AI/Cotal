@@ -43,7 +43,7 @@ import {
   type IssuedCaller,
   type LaunchSpec,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, migrateDefaultPersonaFile, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { configFromEnv, MeshAgent } from "@cotal-ai/connector-core";
 import { connect } from "@nats-io/transport-node";
 import { bootBroker } from "./_boot-broker.js";
@@ -837,6 +837,38 @@ try {
     check("a replacement manager resumes the inline seat from its snapshot", resumed.ok && seat?.launch.source.kind === "inline" && seat.launch.source.configPath === path && B.spawned.get("carried") === 1, resumed);
     await exitAndSettle(B.M, B.seats, "carried");
     check("and the resumed seat's retirement removes the snapshot", !existsSync(path));
+  }
+
+  console.log("the shipped persona is updated under an agent");
+  {
+    // `cotal up` and `cotal setup` replace an untouched older copy of the shipped persona. An agent that started from
+    // that copy resumes with the rights it had. A file that is not byte for byte a shipped one stays refused.
+    const spaced = LEGACY_DEFAULT_AGENT.replace("tags: []", "tags:  []");
+    for (const [what, started, now] of [
+      ["the oldest shipped persona", LEGACY_DEFAULT_AGENT, undefined],
+      ["the later shipped persona", LEGACY_WILDCARD_DEFAULT_AGENT, undefined],
+      ["a shipped persona that a person then edited", LEGACY_DEFAULT_AGENT, `${DEFAULT_AGENT}Edited by hand.\n`],
+      ["a copy with one more space", spaced, DEFAULT_AGENT],
+    ] as const) {
+      const root = mkdtempSync(join(scratch, "shipped-")), path = join(root, ".cotal", "agents", "default.md");
+      mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
+      writeFileSync(path, started);
+      const A = managerAt(root, {});
+      stoppable(A.mgr);
+      const d = okData(await A.mgr.startAgent({ name: "default_agent", config: path, agent: "smoke-inline", events: false }));
+      const name = d?.name ?? "", rights = launched.get(name)?.capabilities;
+      let inventory: ManagerResumeInventory | undefined;
+      const cut = await A.mgr.preserveState({ attemptId: "shipped-cut", persistInventory: async (inv) => { inventory = inv; } });
+      await A.mgr.stop({ withAgents: true });
+      const updated = migrateDefaultPersonaFile(path);
+      check(`control: an agent from ${what} was kept, and an update replaces an untouched file only`, cut.ok && inventory !== undefined && rights !== undefined && updated === (started !== spaced), { cut, rights, updated });
+      if (now) writeFileSync(path, now);
+      launched.delete(name);
+      const B = managerAt(root, {}), resumed = await B.mgr.resumePreserved(inventory!);
+      if (now) check(`an agent from ${what} is refused`, !resumed.ok && /launch config changed since it became effective/.test(JSON.stringify(resumed)) && !B.spawned.has(name), resumed);
+      else check(`an agent from ${what} resumes after the update with the rights it had`,
+        resumed.ok && B.spawned.get(name) === 1 && readFileSync(path, "utf8") === DEFAULT_AGENT && JSON.stringify(launched.get(name)?.capabilities) === JSON.stringify(rights), { resumed, rights, now: launched.get(name)?.capabilities });
+    }
   }
 
   console.log("user-auth mesh");
