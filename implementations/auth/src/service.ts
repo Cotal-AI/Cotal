@@ -2,7 +2,7 @@ import { handleExchange, LOOPBACK_POLICY, ManagerSelectionRefusal } from "./serv
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 export type { ExchangePolicy } from "./service-exchange-routes.js";
 import { handleInteractiveLifecycleRetirement, handleManagedLifecycleRetirement, handleManagedLifecycleActivation, handleVerifyManagedAgentEnrollment, handleManagerInstances, handleManagerServiceAuthority, handleLocalRetainedExpiry } from "./service-manager-routes.js";
-import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
+import { LOCAL_RETAINED_EXPIRY_PATH, LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
 import { recordIssuedParentAdmission } from "./managed-parent-admission.js";
 import { isIssuedCaller, parseEpSubject } from "@cotal-ai/core";
 export { dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "./service-manager-routes.js";
@@ -1361,6 +1361,7 @@ const ROUTES = new Map<string, RouteHandler>([
   [MANAGED_ACTIVATE_PATH, handleManagedLifecycleActivation],
   [MANAGED_RETIRE_PATH, handleManagedLifecycleRetirement],
   [LOCAL_RETAINED_EXPIRY_PATH, handleLocalRetainedExpiry],
+  [LOCAL_RETAINED_STATUS_PATH, handleLocalRetainedExpiry],
   [VERIFY_ENROLLMENT_PATH, handleVerifyManagedAgentEnrollment],
   [TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultHumanProof],
   [TOOL_RESULT_CONSENT_PATH, handleToolResultConsent],

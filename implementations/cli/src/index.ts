@@ -15,7 +15,7 @@ import { meshes, meshesComplete, meshesFlags } from "./commands/meshes.js";
 import { space, spaceComplete, spaceFlags, validateSpaceArguments } from "./commands/space.js";
 import { setup, setupFlags, validateSetupArguments } from "./commands/setup.js";
 import { setupStartEntry } from "./commands/setup-start.js";
-import { join } from "./commands/join.js";
+import { join, validateJoinArguments } from "./commands/join.js";
 import { console_ } from "./commands/console.js";
 import { spawn, spawnComplete, spawnFlags, spawnRequiredExtensions, validateSpawnArguments } from "./commands/spawn.js";
 import { refuseRemovedStart } from "./commands/removed-start.js";
@@ -493,6 +493,7 @@ const baseCommands: Command[] = [
       { name: "expires-in", type: "string", value: "<seconds>", description: "static mesh, bare join: end this session's credential after this many seconds; omitted, it has no expiry and ends when you leave" },
       { name: "expires-at", type: "string", value: "<unix-seconds>", description: "static mesh, bare join: end this session's credential at this time; never with --expires-in" },
     ],
+    validate: validateJoinArguments,
     run: join,
   },
   {
