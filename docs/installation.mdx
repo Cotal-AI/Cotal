@@ -170,7 +170,7 @@ Add that folder to your user PATH before the old prefix, then [check the install
 Use the same prefix for later manual npm installs and removals of this copy.
 
 If you have the Cotal app, it already supplies `cotal` and updates it with the app. A global npm install refuses to add a second copy.
-If you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
+If you installed with npm first, opening the app points npm’s launchers at the app. On Windows it keeps the original launchers beside them. On Linux npm's own `cotal` link becomes a small file that runs the app's command while the app is installed and npm's copy otherwise, and nothing is kept beside it, so `npm uninstall -g cotal-ai` takes it away with the package. After `npm install -g cotal-ai` brings npm's link back, the next opening of the app puts the file back.
 If the background service still runs from the npm installation, the launchers stay where they are.
 
 ### Switch from a shell installation

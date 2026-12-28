@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, linkSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { accessSync, chmodSync, constants, existsSync, linkSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import type { DaemonPaths } from "./endpoint.js";
@@ -22,6 +22,7 @@ const INSTALLER_LAUNCHER = "#!/bin/sh\n# Cotal launcher, written by https://get.
 export type CommandLineResult =
   | { readonly state: "app" }
   | { readonly state: "moved"; readonly launcher: string; readonly kept: string }
+  | { readonly state: "moved-npm"; readonly launcher: string; readonly program: string }
   | { readonly state: "service-runs-from-copy"; readonly launcher: string }
   | { readonly state: "service-busy"; readonly launcher: string };
 
@@ -133,7 +134,72 @@ export function launcherFolders(home: string, pathEnv: string): string[] {
  * command instead. Only the installer's own launchers are reported or touched.
  */
 export function adoptInstallerCommands(home: string, appCommand: string, service: ServiceObservation, pathEnv: string): { readonly launchers: readonly CommandLineResult[] } {
-  return { launchers: launcherFolders(home, pathEnv).map(dir => adoptLauncher(join(dir, "cotal"), appCommand, service)).filter(result => result.state !== "app") };
+  return { launchers: launcherFolders(home, pathEnv).map(dir => adoptOne(join(dir, "cotal"), appCommand, service)).filter(result => result.state !== "app") };
+}
+
+/** One launcher: the shell installer's file, or npm's link. Anything else is left. */
+function adoptOne(launcher: string, appCommand: string, service: ServiceObservation): CommandLineResult {
+  const own = adoptLauncher(launcher, appCommand, service);
+  return own.state === "app" && !isNpmForwarder(launcher, appCommand) ? adoptNpmLink(launcher, appCommand, service) : own;
+}
+
+/** The program npm's `cotal` link leads to, when that link is npm's own for this account's `cotal-ai`: `<prefix>/bin/cotal` leading to
+ *  `<prefix>/lib/node_modules/cotal-ai/dist/cotal-npm` (npm's scripts ran) or `dist/cotal.js` (they did not), the package's own name and `bin.cotal`,
+ *  a folder this account owns and can write, and not the installation the service runs from. Anything else is not touched. */
+export function npmLinkProgram(launcher: string): string | undefined {
+  try {
+    const stat = lstatSync(launcher, { throwIfNoEntry: false });
+    if (!stat?.isSymbolicLink()) return undefined;
+    const bin = dirname(launcher), target = resolve(bin, readlinkSync(launcher));
+    const dist = dirname(target), root = dirname(dist), modules = dirname(root);
+    if (basename(launcher) !== "cotal" || basename(bin) !== "bin" || basename(root) !== "cotal-ai" || basename(modules) !== "node_modules" || basename(dirname(modules)) !== "lib" || dirname(dirname(modules)) !== dirname(bin)) return undefined;
+    if (basename(dist) !== "dist" || !["cotal-npm", "cotal.js"].includes(basename(target)) || !statSync(target).isFile()) return undefined;
+    const manifest: unknown = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    if (!manifest || typeof manifest !== "object" || !("name" in manifest) || manifest.name !== "cotal-ai" || !("bin" in manifest) || !manifest.bin || typeof manifest.bin !== "object" || !("cotal" in manifest.bin) || manifest.bin.cotal !== "./dist/cotal.js") return undefined;
+    const folder = statSync(bin);
+    // npm makes the folder group-writable under an ordinary umask, so only a folder that anybody may write is refused.
+    if (folder.uid !== process.getuid?.() || (folder.mode & 0o002) !== 0) return undefined;
+    accessSync(bin, constants.W_OK | constants.X_OK);
+    return target;
+  } catch { return undefined; }
+}
+
+/** The app's command while the app is installed, and npm's own program otherwise. Nothing is kept: npm's link is not a file anybody wrote, and
+ *  `npm uninstall -g` takes the forwarder away with the package, which is what the person expects. */
+function npmForwarder(appCommand: string, program: string): string {
+  return `#!/bin/sh\n# Cotal app command\n# Runs the app's command while the app is installed, and npm's copy otherwise.\n` +
+    `if [ -x ${shellLiteral(appCommand)} ]; then exec ${shellLiteral(appCommand)} "$@"; fi\nexec ${shellLiteral(program)} "$@"\n`;
+}
+
+/** Whether `launcher` is this app's forwarder over npm's program. A later opening finds it and changes nothing. */
+function isNpmForwarder(launcher: string, appCommand: string): boolean {
+  const stat = lstatSync(launcher, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > 4096) return false;
+  const text = readFileSync(launcher, "utf8");
+  const program = /\nexec '((?:[^']|'\\'')*)' "\$@"\n$/.exec(text)?.[1]?.replaceAll("'\\''", "'");
+  return program !== undefined && text === npmForwarder(appCommand, program);
+}
+
+/**
+ * Point npm's `cotal` link at the app's command, with npm's own program as the fallback while the app is gone. The background service keeps
+ * running from wherever it runs: one that runs from npm's copy, or whose record is mid-change, leaves the link as it is. After an npm update
+ * puts its link back, the next opening puts the forwarder back.
+ */
+export function adoptNpmLink(launcher: string, appCommand: string, service: ServiceObservation): CommandLineResult {
+  const program = npmLinkProgram(launcher);
+  if (program === undefined) return { state: "app" };
+  if (service !== undefined && "busy" in service) return { state: "service-busy", launcher };
+  if (service !== undefined && inside(service.entry, dirname(dirname(program)))) return { state: "service-runs-from-copy", launcher };
+  const staged = join(dirname(launcher), `.cotal-app.${process.pid}.${randomBytes(6).toString("hex")}`);
+  writeFileSync(staged, npmForwarder(appCommand, program), { flag: "wx", mode: 0o755 });
+  try {
+    // npm's link could be run by every account; a stricter umask must not take that away.
+    chmodSync(staged, 0o755);
+    // Replace only the link inspected above; another writer's newer file is left alone.
+    if (npmLinkProgram(launcher) !== program) throw new Error(`${launcher} changed while Cotal was moving it onto the app; nothing was replaced`);
+    renameSync(staged, launcher);
+  } catch (error) { rmSync(staged, { force: true }); throw error; }
+  return { state: "moved-npm", launcher, program };
 }
 
 /**
