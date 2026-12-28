@@ -36,6 +36,8 @@ export interface LaunchOpts {
   /** Validate options without creating launch files or changing session state. The returned spec
    * is not executable. Only set when the connector declares {@link Connector.supportsLaunchValidation}. */
   validateOnly?: boolean;
+  /** The host's durable Node executable for a seat that needs to run a package CLI directly. */
+  seatNode?: () => string;
   space: string;
   name: string;
   /** The display name the seat starts with, when `set-name` (SPEC 13.22) gave it one other than

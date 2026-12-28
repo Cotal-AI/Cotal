@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DEV_OWNER, assertLifecycleToken, mintCreds, newIdentity, validateChannelConfig, type MeshLaunchSpec } from "@cotal-ai/core";
 import { acquireMaintenanceLock, recordOperationSpace, brokerAddressForDisplay, canonicalRoot, CommandFailure, connectOrThrow, findMesh, findPreparedSpace, presentationOf, readMaintenanceJournal, releaseMaintenanceLock, writeResult, type Report, resolveControlTarget } from "@cotal-ai/workspace";
-import { buildLaunchSpec, cardOf, genRunId } from "../lib/manifest/apply.js";
+import { buildLaunchSpec, cardOf, genRunId, teamFilePermission } from "../lib/manifest/apply.js";
 import { hashManifestSource, listLedgerFiles } from "../lib/manifest/ledger.js";
 import { loadManifest } from "../lib/manifest/index.js";
 import { cotalRoot } from "../lib/paths.js";
@@ -89,7 +89,7 @@ export async function applyAgentTeam(file: string, values: TeamValues): Promise<
     }
     const deploymentId = genRunId();
     if (legacy.valid.some(({ ledger }) => ledger.runId === deploymentId) || prior.valid.some((row) => row.deploymentId === deploymentId) || boots.valid.some((row) => row.deploymentId === deploymentId) || summaries.valid.some((row) => row.deploymentId === deploymentId)) throw new CommandFailure("refused", "CONFLICT", "the proposed deployment id is already recorded; no alternative was silently allocated", { target });
-    spec = buildLaunchSpec(prepared, deploymentId);
+    spec = buildLaunchSpec(prepared, deploymentId, undefined, await teamFilePermission(selected.mode));
     if (spec.agents.some((agent) => agent.skills !== undefined || agent.operatingModel !== undefined))
       throw new CommandFailure("refused", "UNSUPPORTED", "the remote launch contract does not carry skills or operatingModel; use a local launch file", { target });
     if (Buffer.byteLength(JSON.stringify(spec)) > 256 * 1024) throw new CommandFailure("refused", "SCHEMA_INVALID", "the resolved launch specification exceeds the bounded native submission size", { target });

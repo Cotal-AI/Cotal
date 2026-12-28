@@ -1,6 +1,8 @@
 /** A real OpenCode CLI, private mesh and loopback model. Set COTAL_OPENCODE_BIN and
  * COTAL_OPENCODE_VERSION to test a specific build. Run: pnpm smoke:opencode2-idle:live.
  *
+ * With --reload-model-pin, exercise retained-root resolution against a real unpinned session.
+ *
  * With --config-write-reload=<variant> an idle seat gets one write to a config file of the cell's own temp root. The plugins variant adds a plugin entry ahead of the
  * launcher's plugin, so OpenCode sets the launcher's plugin up again: four cells. Every other variant leaves the plugin list alone: three cells say that OpenCode saw
  * the write (its watch armed and a pass over its plugin list), that the plugin is not set up again, and that the seat is unchanged. A write OpenCode did not see reads
@@ -26,6 +28,7 @@ import { compactOpenCode2 } from "../src/compact2.js";
 import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
+import { resolveOpencode2Root } from "../src/opencode2-launch.js";
 
 const bundle = new URL("../dist/index.js", import.meta.url).href;
 const { opencodeConnector } = await import(bundle) as { opencodeConnector: typeof connectorType };
@@ -36,13 +39,14 @@ const bin = configuredBin ? resolve(configuredBin) : "opencode";
 const expectedVersion = process.env.COTAL_OPENCODE_VERSION || "2.4.3";
 const refuseInstructions = process.argv.includes("--instruction-404");
 const commandFirst = process.argv.includes("--command-first");
+const reloadModelPin = process.argv.includes("--reload-model-pin");
 const configWriteVariant = process.argv.find((arg) => arg.startsWith("--config-write-reload"))?.split("=")[1];
 const configWrite = process.argv.some((arg) => arg.startsWith("--config-write-reload"));
 if (configWrite && configWriteVariant !== undefined && !["same", "global", "project", "rename", "mcp", "plugins"].includes(configWriteVariant)) throw new Error("--config-write-reload takes no value, or =same, =global, =project, =rename, =mcp or =plugins");
 const locationReloadVariant = process.argv.find((arg) => arg.startsWith("--location-reload"))?.split("=")[1];
 const locationReload = process.argv.some((arg) => arg.startsWith("--location-reload"));
 if (locationReload && (configWrite || !["idle", "held"].includes(locationReloadVariant ?? ""))) throw new Error("--location-reload takes =idle or =held, and not with --config-write-reload");
-let result = configWrite || locationReload ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
+let result = configWrite || locationReload || reloadModelPin ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
 const personaMarker = "The violet compass points to Wednesday.";
 const defaultSystem = "You are an AI agent running in OpenCode, a coding agent harness.";
 const compactSummary = [
@@ -296,6 +300,21 @@ async function main(): Promise<void> {
       method, headers: { authorization: auth, "content-type": "application/json" },
       body: body && JSON.stringify(body), signal: AbortSignal.timeout(15_000),
     });
+    if (reloadModelPin) {
+      const native = privateOpenCodeApi(`http://127.0.0.1:${servePort}`, auth);
+      const { data } = await native<{ data: { id: string; model?: unknown; location: { directory: string } } }>("/api/session", {
+        method: "POST", body: JSON.stringify({ title: "Temporary reload fixture" }),
+      });
+      assert.equal(data.model, undefined);
+      const launch = { config: { model: projectConfig.model, variant: "high" },
+        root: Promise.resolve({ id: data.id, directory: data.location.directory }) } as Parameters<typeof resolveOpencode2Root>[0];
+      const resolved = await resolveOpencode2Root(launch, native, "unused");
+      assert.equal(resolved.id, data.id);
+      assert.equal(resolved.model?.variant, "high");
+      assert.equal(`${resolved.model?.providerID}/${resolved.model?.id}`, projectConfig.model);
+      result.passed++;
+      return;
+    }
     async function dm(marker: string) {
       await observer.unicast(row()!.card.id, `${marker}: What sentence does your persona ask you to remember?`);
       try { await until(() => replies.includes(`ack ${marker}`), `${marker} DM reply`); }
@@ -563,7 +582,7 @@ process.once("exit", () => {
     assert.match(output, /\[idle-smoke\] launch custody cleared=true/);
     console.log(`explicit location disposal: roster=absent launcher pid=${child.pid} exit=${child.exitCode}`);
   } catch (error) {
-    console.error(output.slice(-20000));
+    if (!reloadModelPin) console.error(output.slice(-20000));
     throw error;
   } finally {
     openHeld();
