@@ -818,6 +818,8 @@ export interface Connector extends Extension {
    * not an application-health promise: presence still means only that the seat joined the mesh.
    */
   readonly readinessTimeoutMs?: number;
+  /** Whether to leave model-only launch validation to the harness's starting session. */
+  deferModelOnlyPreflight?(opts: ModelCatalogOpts): boolean | Promise<boolean>;
   /** One short clause telling the operator what to expect on a FOREGROUND spawn, appended to the
    *  "spawning <name> on the mesh" line. What happens next differs per harness — one opens on an
    *  interactive gate, another paints a full-screen UI after a pause — and a hint naming the wrong

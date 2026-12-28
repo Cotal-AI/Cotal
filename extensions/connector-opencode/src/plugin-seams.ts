@@ -1,6 +1,7 @@
 // The OpenCode plugin's shared seams, moved verbatim from plugin.ts. plugin.ts re-exports the public
 // names so importers keep their paths.
 import { formatInjection, type MeshAgent } from "@cotal-ai/connector-core";
+import { OPENCODE_MODEL_MISSING } from "./startup.js";
 
 export function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -36,8 +37,11 @@ export async function verifyServerModel(serverUrl: string, serverAuth: string, s
   const slash = selectedModel.indexOf("/");
   const provider = selectedModel.slice(0, slash);
   const model = selectedModel.slice(slash + 1);
-  if (slash < 1 || !model || !listing.all?.some((entry) => entry.id === provider && Object.hasOwn(entry.models ?? {}, model)))
+  if (!Array.isArray(listing.all)) throw new Error("opencode connector: server /provider did not return a model catalog");
+  if (slash < 1 || !model || !listing.all.some((entry) => entry.id === provider && Object.hasOwn(entry.models ?? {}, model))) {
+    process.stderr.write(`${OPENCODE_MODEL_MISSING}\n`);
     throw new Error(modelRefusalSentence(selectedModel, "CLI opencode models --pure --verbose may list it; server /provider does not"));
+  }
 }
 /**
  * How long one swap step may hold the chain, or a teardown may hold the process, before it is

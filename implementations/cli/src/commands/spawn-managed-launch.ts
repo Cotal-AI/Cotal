@@ -297,6 +297,9 @@ export async function launchManagedPersona(
   // A refusal before execution launched nothing, so the launch is sent again once a name held by a
   // lifecycle that is not running is released. A name that runs is not launched a second time.
   let reply: Awaited<ReturnType<typeof start>>;
+  const slowStartNotice = !observer && toStdout && values.agent === "opencode"
+    ? setTimeout(() => console.error(c.dim("OpenCode is still starting. First-time setup can take a few minutes.")), 30_000).unref()
+    : undefined;
   try {
     let mesh: MeshTarget | undefined;
     try { mesh = resolveMeshTarget(process.cwd(), { space: flags.space, server: flags.server }); } catch { /* no registered mesh: nothing to release */ }
@@ -306,6 +309,8 @@ export async function launchManagedPersona(
     if (!(e instanceof AgentAlreadyRunning)) throw e;
     if (observer) throw new CommandFailure("refused", "CONFLICT", `${e.message}; nothing new was launched`, { target: { space: t.space, agent: e.agent, managerInstanceId: e.manager?.instanceId ?? null } });
     return reportAlreadyRunning(e, values, t.space, t.server);
+  } finally {
+    clearTimeout(slowStartNotice);
   }
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, managerEpoch: reply.managerEpoch ?? null, ...(reply.intent ? { requestId: reply.intent.requestId, requestedGoalId: reply.intent.requestedGoalId ?? null } : {}), ...(reply.request ? { acceptedGoalId: reply.request.goalId ?? null } : {}) };
   // A launch whose process the manager reports running is starting: one that waits for the operator at

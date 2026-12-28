@@ -89,8 +89,8 @@ Omit `--variant` if you want the default. The model list isn't a launch guarante
 
 If OpenCode stops listing the model after the launch, the agent's next turn ends with Model unavailable and the agent shows a model condition.
 
-Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
-On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
+On OpenCode 1, the first agent can take a few minutes while OpenCode installs its own dependencies. Cotal waits up to 400 seconds while the server is responding, and you can stop the agent while it starts. If the server never responds, the wait ends after two minutes. OpenCode 2 keeps its two-minute startup limit.
+OpenCode 1 checks a launch that names only a model in the agent's own session. Choosing a variant or listing models can still start a separate catalog lookup.
 Each launch keeps its server boot output in `<workspace>/.cotal/opencode-boot/<name>.<token>.log`, including failed launches.
 If OpenCode exits during startup, the launch failure names the retained boot log and the connector's last message. OpenCode's own output goes only to that private boot log, because it can repeat an MCP server's settings.
 If startup fails, read that log on the execution host, correct any setup error, then launch again.

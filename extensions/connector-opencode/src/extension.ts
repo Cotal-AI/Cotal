@@ -98,16 +98,25 @@ function parseModels(stdout: string): ModelInfo[] {
   return models;
 }
 
-async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
+function modelCatalogProgram(opts: ModelCatalogOpts) {
   const env = seatProviderEnv(opts.envAllow, opts.resolvedPath);
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. A later
   // PATH change cannot pick a different file.
   const bin = npmProgram(process.env.COTAL_OPENCODE_BIN?.trim() || opts.resolvedBinaries?.opencode || "opencode", env);
+  return { bin, env };
+}
+
+async function modelCatalogLine(bin: string, env: Record<string, string>) {
+  const version = (await runCatalogCommand(bin, ["--version"], env, CATALOG_VERSION_TIMEOUT_MS, 1024 * 1024)).trim();
+  return opencodeLine(version, "opencode");
+}
+
+async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
+  const { bin, env } = modelCatalogProgram(opts);
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
   // real catalog.
-  const versionRaw = (await runCatalogCommand(bin, ["--version"], env, CATALOG_VERSION_TIMEOUT_MS, 1024 * 1024)).trim();
-  const line = opencodeLine(versionRaw, "opencode");
+  const line = await modelCatalogLine(bin, env);
   if (line === 2) return listOpenCode2Models(bin, env);
   const args = ["models", "--pure", "--verbose"];
   if (opts.refresh) args.push("--refresh");
@@ -189,6 +198,12 @@ export const opencodeConnector: Connector = {
   // OpenCode can spend longer than the generic 30s window bootstrapping a cold server before
   // loading the plugin; readiness also checks that server's provider list before mesh presence.
   readinessTimeoutMs: OPENCODE_READINESS_TIMEOUT_MS,
+  // OpenCode 1 starts dependency installation even in a pure catalog read. The seat checks the
+  // model itself, so a model-only launch need not start a second installer immediately before it.
+  async deferModelOnlyPreflight(opts) {
+    const { bin, env } = modelCatalogProgram(opts);
+    return await modelCatalogLine(bin, env) === 1;
+  },
   // Both plugins wake the session for a run turn and hand a once task over at most once.
   supportsTurnRelay: true,
   listModels: listOpenCodeModels,
@@ -366,9 +381,8 @@ export function buildLaunch(opts: LaunchOpts): LaunchSpec {
     };
     const pinned = process.env.COTAL_OPENCODE_BIN?.trim();
     if (pinned) env.COTAL_OPENCODE_BIN = npmProgram(pinned, env);
-    else if (opts.resolvedBinaries?.opencode || process.platform === "win32") {
-      env.COTAL_OPENCODE_RESOLVED_BIN = npmProgram(opts.resolvedBinaries?.opencode || "opencode", env);
-    }
+    const found = opts.resolvedBinaries?.opencode || (!pinned && process.platform === "win32" ? "opencode" : undefined);
+    if (found) env.COTAL_OPENCODE_RESOLVED_BIN = npmProgram(found, env);
     // The AG-UI event plane. Supporting connectors arm by default; `events: false` is the explicit
     // opt-out. `COTAL_EVENTS` arms the emitter, and arming is not authorization: a
     // publish grant on a channel is not a request to publish to it, so an agent file that can write
