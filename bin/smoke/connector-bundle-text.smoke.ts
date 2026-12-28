@@ -26,29 +26,29 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
 /** Each package whose bundles load into a long-running process, with how many bundles it emits. */
 const PACKAGES: ReadonlyArray<readonly [string, number]> = [
-  ["extensions/connector-claude-code", 7],
-  // index, host and the personal-session entry.
-  ["extensions/connector-codex", 3],
+  ["extensions/connector-claude-code", 8],
+  // index, host, the host's worker and the personal-session entry.
+  ["extensions/connector-codex", 4],
   ["extensions/connector-hermes", 3],
   ["extensions/connector-jcode", 3],
-  ["extensions/connector-opencode", 4],
-  // index, standalone, and the four transpile-only files named in TRANSPILE_ONLY.
-  ["extensions/pi", 6],
+  ["extensions/connector-opencode", 7],
+  // index, extension, standalone, and the five transpile-only files named in TRANSPILE_ONLY.
+  ["extensions/pi", 8],
 ];
-const EXPECTED_BUNDLES = 26;
+const EXPECTED_BUNDLES = 33;
 
 /** A step that copies one of connector-core's prebuilt docs data files beside the bundles. It emits
  *  no JavaScript, so it is neither a bundle nor a way for another bundler to slip in. */
 const DOCS_DATA_COPY = /^node -e "require\('node:fs'\)\.copyFileSync\('\.\.\/connector-core\/src\/docs-(?:index|bundle)\.bin','[^']+\.bin'\)"$/;
 
 /** The one esbuild call that transpiles without bundling or minifying, with the files it writes. The
- *  pi connector loads these four small files unbundled, as an extension and as a Node preload. The
+ *  pi connector loads these five small files unbundled, as an extension and as a Node preload. The
  *  call is matched whole, so any change to it, or any other call without the flag, is still a problem.
  *  Its outputs are read for characters above U+00FF like every bundle's, so the exemption is not a
  *  way around the check. */
 const TRANSPILE_ONLY = new Map<string, readonly string[]>([
-  ["esbuild src/spawn-entry.ts src/spawn-discovery.ts src/trust-entry.ts src/trust.ts --platform=node --format=esm --target=node22 --outdir=dist",
-    ["dist/spawn-entry.js", "dist/spawn-discovery.js", "dist/trust-entry.js", "dist/trust.js"]],
+  ["esbuild src/spawn-entry.ts src/spawn-discovery.ts src/skill-session.ts src/trust-entry.ts src/trust.ts --platform=node --format=esm --target=node22 --outdir=dist",
+    ["dist/spawn-entry.js", "dist/spawn-discovery.js", "dist/skill-session.js", "dist/trust-entry.js", "dist/trust.js"]],
 ]);
 
 /** Every esbuild call in a package's `bundle` script: its `--outfile`, plus what is wrong with it. */

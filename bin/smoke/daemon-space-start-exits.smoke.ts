@@ -1,8 +1,7 @@
-/** The account's row for a space whose agent host is being started reports the host's own state. The
- *  machine status service is a separate thing: its unapproved state is reported beside it, and is never
- *  taken for the state of the space while a host is starting. Every other host state keeps reading the
- *  service's state, so a space with no host that really waits for approval still says so. Drives the real
- *  createAccountReconciler with stub services and Managers, so nothing is hosted. */
+/** The account's row for a space reports its agent host's own state. The machine status service is a
+ *  separate thing: its unapproved state is reported beside it, and is never taken for the state of the
+ *  space. Only a space that was left, and whose old service records couldn't be removed, reads that.
+ *  Drives the real createAccountReconciler with stub services and Managers, so nothing is hosted. */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,16 +21,17 @@ const check = (name: string, ok: boolean, detail?: unknown) => {
   else console.log(`ok   ${name}`);
 };
 
-// One space per host state. The first four have a host row; "no-host" has none.
+// One space per host state. "no-host" has no host row.
 const HOST_STATE: Record<string, string> = { starting: "starting", restarting: "restarting", refused: "refused", stopping: "stopping", stopped: "stopped" };
 const spaces = [...Object.keys(HOST_STATE), "no-host"].map(name => `${name}-proof`);
 const owner = "0".repeat(64);
 writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: Object.fromEntries(spaces.map(slug => [slug, { owner, id: `stable-${slug}`, revision: 1 }])) }));
 
 // The machine status service waits for the space owner's approval, for every space.
+let serviceState = "approval-pending";
 const services = {
   register: async () => ({ outcome: "refused" }), connect: async () => ({ state: "approval-pending" }),
-  disconnect: async () => ({ state: "not-requested" }), status: () => ({ state: "approval-pending" }),
+  disconnect: async () => ({ state: "not-requested" }), status: () => ({ state: serviceState }),
   resume: async () => [], close: async () => {},
 };
 const managers = {
@@ -51,8 +51,12 @@ try {
   check("a space whose agent host is starting reads starting, not the machine service's state", row("starting")?.observed === "starting", row("starting"));
   check("a space whose agent host is restarting between two exits reads starting", row("restarting")?.observed === "starting", row("restarting"));
   check("the machine service's own state stays beside it", row("starting")?.machineService === "approval-pending", row("starting"));
-  for (const name of ["refused", "stopping", "stopped", "no-host"])
-    check(`a space whose host is ${name} keeps reading the machine service's state`, row(name)?.observed === "approval-pending", row(name));
+  for (const name of ["refused", "stopping", "stopped"])
+    check(`a space whose host is ${name} reads ${name}`, row(name)?.observed === name, row(name));
+  check("a space without a host reads stopped, with the machine service's state beside it", row("no-host")?.observed === "stopped" && row("no-host")?.machineService === "approval-pending", row("no-host"));
+  serviceState = "local-state-error";
+  const left = createAccountReconciler(home, services as never, managers as never).view().find(item => item.space === "stopped-proof");
+  check("a space that was left says that its old service records couldn't be removed", left?.desired === false && left.observed === "local-state-error", left);
 } finally {
   if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
   if (previousTelemetry[0] === undefined) delete process.env.DO_NOT_TRACK; else process.env.DO_NOT_TRACK = previousTelemetry[0];

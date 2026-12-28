@@ -6,6 +6,7 @@ export * from "./auth-paths.js";
 export * from "./agent-secrets.js";
 export * from "./agent-health.js";
 export * from "./bin-path.js";
+export * from "./desktop-app-copy.js";
 export * from "./codex-selection.js";
 export * from "./cloud-login.js";
 export * from "./colors.js";
@@ -15,6 +16,7 @@ export * from "./display-label-seal-owed.js";
 export * from "./cotal-config.js";
 export * from "./control-target.js";
 export * from "./default-agent.js";
+export * from "./default-persona.js";
 export * from "./official-connectors.js";
 export * from "./official-runtimes.js";
 export * from "./extensions.js";
@@ -63,6 +65,8 @@ export * from "./provenance.js";
 export * from "./mesh-registry.js";
 export * from "./cotal-home.js";
 export * from "./mcp-consent.js";
+export * from "./skills-consent.js";
+export * from "./full-access.js";
 export * from "./prepared-spaces.js";
 export * from "./trusted-projects.js";
 export * from "./join-target.js";
@@ -89,8 +93,10 @@ export * from "./system-rotation.js";
 export * from "./telemetry.js";
 export * from "./win-cmd.js";
 export * from "./pid.js";
+export { bootIdentity, isBootIdentity } from "./connector-holder-identity.js";
+export { STOPPED_WAKE_WORK_WARNING } from "./stopped-wake.js";
 export { darwinProcessBinding, type DarwinProcess, type DarwinProcessBinding } from "./darwin-process.js";
-export { endProcessTreeWith, endWindowsProcessTree, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_END_HELPER_MS, win32ProcessBinding, win32ProcessBindingFromCopy, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
+export { endProcessTreeWith, endWindowsProcessTree, WINDOWS_TREE_END_DEADLINE_MS, WINDOWS_TREE_END_HELPER_MS, win32ProcessBinding, win32ProcessBindingFromCopy, windowsAccountPath, withWindowsUpdateIdentity, windowsCommandLine, windowsEnvironmentBlock, type Win32ProcessBinding, type Win32ProcessPin, type Win32TreePin } from "./win32-process.js";
 export { managerMachineId, osMachineId, SYSTEM_ID_SOURCES, type OsMachineId, type Win32SystemIdSource } from "./machine-identity.js";
 export { custodyRequest, custodyStatus, isCustodyPipe, startWin32Custodian, type CustodyRequest, type CustodyStatus, type Win32Custody } from "./win32-custody.js";
 export * from "./progress.js";
@@ -122,19 +128,21 @@ export {
   type ResumeInventory,
 } from "./resume-inventory.js";
 export * from "./launch-persona.js";
-export * from "./skill-stacks.js";
+export * from "./skill-library.js";
+export * from "./seat-skills.js";
 
 export {
   LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath,
   localRecordName, protectedFileAccessAvailable, assertProtectedFileAccess, prepareCotalHomeForWrite,
   assertCotalHomeWriteProtection, localRecordObject, localRecordText, privateGroupGap, protectedPathPolicy,
-  localWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory,
+  localWriterGap, openFolderWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory,
   protectedLocalEntry, protectedLocalEntries, protectedCredentialReference, credentialFileExposure,
   assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
   type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,
 } from "./protected-records.js";
 export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
 export { localWriterGapWin32 } from "./windows-writer-check.js";
+export { keepPrivateDir, keepSecretFile, lookBeforeHardening } from "./private-dir.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";

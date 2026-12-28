@@ -35,9 +35,10 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
   const refused = (stderr: string) => ({ ...ok(), status: 1, stderr });
   childProcess.spawnSync = ((file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
     switch (basename(file).toLowerCase()) {
-      case "whoami.exe": return ok(`"fixture","${task.sid}"`);
-      case "powershell.exe": {
-        assert.equal(options.env?.COTAL_DAEMON_TASK, task.unit);
+      case basename(process.execPath).toLowerCase(): {
+        const name = JSON.parse(args.at(-1)!) as string | null;
+        if (name === null) return ok(JSON.stringify({ sid: task.sid }));
+        assert.equal(name, task.unit);
         if (state.failReadAfterEnable && state.mutations.at(-1) === "/ENABLE") {
           state.failReadAfterEnable = false;
           state.failedReads++;
@@ -63,6 +64,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
           state.onRun?.();
         }
         else if (action === "/Delete") state.present = false;
+        else if (action === "/Create") { state.present = true; state.enabled = true; state.instances = 0; }
         else if (action === "/End" && state.end) state.end();
         else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
         else assert.fail("unexpected daemon task mutation");

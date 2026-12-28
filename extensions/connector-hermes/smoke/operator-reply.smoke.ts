@@ -48,6 +48,8 @@ check("the error the gateway sends when the model never answered is journaled", 
 check("progress and interim text before the model's answer are not journaled", kinds("progress_answered") === "start | assistant:checking | assistant:all done | done", kinds("progress_answered"));
 check("a run that gives up after a tool step journals only the gateway's last reply", kinds("progress_gave_up") === "start | assistant:checking | reply:API call failed | done", kinds("progress_gave_up"));
 check("a cancelled turn journals no progress line", kinds("cancelled") === "start | assistant:checking | done", kinds("cancelled"));
+check("a peer or a channel gets the reply and none of the gateway's status lines", JSON.stringify(out.peer_status!.mesh) === JSON.stringify([{ target: { peerId: "u_peer.ada" }, text: "hello ada" }]), out.peer_status!.mesh);
+check("a status line in the operator's chat is taken as before", kinds("operator_status") === "start | reply:API call failed after 3 retries | done", kinds("operator_status"));
 check("a peer's answered run does not count as the operator's answer", kinds("peer_answered") === "start | assistant:peer work | reply:API call failed | done", kinds("peer_answered"));
 check("no operator reply reaches the mesh with a target", Object.values(out).every((s) => s.mesh.every((m) => m.target.peerId === "u_peer.ada" || Object.keys(m.target).length === 0)));
 check("a completed operator turn sends one checkpoint hint with the new busy count", out.model!.checkpointHints.join() === "0");

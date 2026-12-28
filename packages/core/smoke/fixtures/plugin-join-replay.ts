@@ -73,15 +73,16 @@ export async function checkPluginJoinReplay(check: Check): Promise<void> {
       if (args[0] !== pluginChannelStream(space)) return consumer;
       const fetch = consumer.fetch.bind(consumer);
       consumer.fetch = (opts) => {
-        if (shortened || !opts || (opts.max_messages ?? 0) < 2) return fetch(opts);
+        // The replay pulls by bytes. The one message the frontier asks for is pulled by count.
+        if (shortened || !opts || !("max_bytes" in opts)) return fetch(opts);
         shortened = true;
-        return fetch({ ...opts, max_messages: 1 });
+        return fetch({ max_messages: 1, expires: opts.expires });
       };
       return consumer;
     };
     try {
       const joined = await reader.joinChannel(channel);
-      check("plugin join re-counts pending after a short pull and delivers the remaining rows", shortened && joined.joined &&
+      check("plugin join goes on after a pull that brought one of three rows, and delivers the others", shortened && joined.joined &&
         joined.backfilled === 3 && received.length === 3 && received.every((row) => row.historical), received);
     } finally { api.get = get; }
     const live = await writer.multicast("live before a pressured recovery", { channel });

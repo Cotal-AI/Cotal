@@ -17,8 +17,8 @@ import { adoptPipe, daemonPaths, daemonPathsFor, DAEMON_PROTOCOL_VERSION, type D
 import { watchDaemonGeneration } from "../daemon/generation.js";
 import { applyMove, applyUninstall, daemonServeArgv, restartInstalled } from "../daemon/install.js";
 import { renderScheduledTask, scheduledTaskName } from "../daemon/install-win32.js";
-import { holdLifetime, processBirth } from "../daemon/lifetime.js";
-import { restartDesktopService } from "../daemon/service-manage.js";
+import { holdLifetime, observeLifetimeRecord, processBirth } from "../daemon/lifetime.js";
+import { manageDesktopService, restartDesktopService } from "../daemon/service-manage.js";
 import { startInstalled, stopInstalled } from "../daemon/service-stop.js";
 import { windowsGenerationLifecycle } from "../daemon/update-generation-win32.js";
 import { cleanWindowsUpdate, renderWindowsUpdateTask } from "../daemon/update-windows.js";
@@ -117,21 +117,80 @@ async function serializeWithStop() {
 }
 
 /** A real process that holds the service's lifetime lock and pipe and never ends by itself. */
+async function startStubborn(home: string, answers: string, leaves = "") {
+  const service = spawn(process.execPath, [...oldExec, fileURLToPath(new URL("./fixtures/windows-stubborn-daemon.ts", import.meta.url)), home, answers, leaves], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+  const ended = once(service, "exit");
+  await Promise.race([once(service.stdout, "data"), ended.then(() => { throw new Error("the stubborn service did not start"); })]);
+  return { pid: service.pid!, lives: () => processBirth(service.pid!) !== undefined, end: async () => { service.kill(); await ended; } };
+}
+
 async function stubbornService(answers: boolean) {
   const home = join(root, answers ? "lives-on" : "never-answers");
   const paths = daemonPathsFor(home);
   const task = serviceFixture(paths, home);
-  const service = spawn(process.execPath, [...oldExec, fileURLToPath(new URL("./fixtures/windows-stubborn-daemon.ts", import.meta.url)), home, String(answers)], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
-  const ended = once(service, "exit");
+  const service = await startStubborn(home, String(answers));
   try {
-    await Promise.race([once(service.stdout, "data"), ended.then(() => { throw new Error("the stubborn service did not start"); })]);
     return await withTaskScheduler(task, async scheduler => {
       // Task Scheduler says the task ended, and its process is still there.
       scheduler.end = () => { scheduler.instances = 0; };
       const stopped = await stopInstalled(paths, home);
-      return { gone: processBirth(service.pid!) === undefined, enabled: scheduler.enabled, mutations: [...scheduler.mutations], autostart: stopped.autostart, marker: existsSync(join(paths.state, "service-stopped-by-you")) };
+      return { gone: !service.lives(), enabled: scheduler.enabled, mutations: [...scheduler.mutations], autostart: stopped.autostart, marker: existsSync(join(paths.state, "service-stopped-by-you")) };
     });
-  } finally { service.kill(); await ended; }
+  } finally { await service.end(); }
+}
+
+const refusal = (outcome: unknown) => isCommandFailure(outcome) ? outcome.native?.code : undefined;
+
+/** A Restart that the person confirmed while the service gave no answer. Reading how the service is takes 20 s of silence, a look at
+ *  whether it hangs at least 5 s, and the wait for the service lock at most 10 s. */
+async function restartOfHungService(what: "the same" | "another change runs" | "another process" | "answers again" | "its task is gone" | "it ends by itself" | "its record becomes unreadable") {
+  const name = what.replaceAll(" ", "-"), home = join(root, name), paths = daemonPathsFor(home), speaks = join(root, `${name}.speaks`), leaves = join(root, `${name}.leaves`);
+  const task = serviceFixture(paths, home), service = await startStubborn(home, speaks, leaves);
+  let close: (() => Promise<void>) | undefined;
+  try {
+    return await withTaskScheduler(task, async scheduler => {
+      scheduler.end = () => { scheduler.instances = 0; };
+      scheduler.onRun = () => { close = fixtureDaemon(paths, []); };
+      if (what === "its task is gone") { scheduler.present = false; scheduler.instances = 0; }
+      const run = what === "answers again" ? "none" as const : { version: sourceVersion, pid: what === "another process" ? process.pid : service.pid, startedAt: new Date().toISOString() };
+      const began = performance.now(), restart: Promise<unknown> = restartDesktopService({ confirm: true, agents: [], run }, paths, home, {}).catch(error => error);
+      let waited = 0;
+      if (what === "another change runs" || what === "answers again" || what === "it ends by itself" || what === "its record becomes unreadable") {
+        await delay(2_000);
+        const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
+        // One that decided before it had the lock has decided by now that the service hangs.
+        if (what === "another change runs") { await restart; waited = performance.now() - began; }
+        else { await delay(25_000); writeFileSync(what === "answers again" ? speaks : leaves, what === "its record becomes unreadable" ? "unreadable" : ""); }
+        lock.release();
+      }
+      const outcome = await restart;
+      return { state: (outcome as { state?: string }).state, refused: refusal(outcome), said: outcome instanceof Error ? outcome.message : undefined, lives: service.lives(), waited, record: observeLifetimeRecord(paths.lock), present: scheduler.present, enabled: scheduler.enabled, mutations: [...scheduler.mutations] };
+    });
+  } finally { await close?.(); await service.end(); }
+}
+
+/** Remove, confirmed for a service that no record describes any more. While it waits for its turn, a run may start that answers, or one
+ *  that says nothing. */
+async function removeLeftover(starts?: "one that answers" | "a silent one") {
+  const home = join(root, starts ? `leftover-${starts.replaceAll(" ", "-")}` : "leftover"), paths = daemonPathsFor(home), task = serviceFixture(paths, home);
+  rmSync(join(paths.state, "service-unit.json"));
+  let service: Awaited<ReturnType<typeof startStubborn>> | undefined;
+  try {
+    return await withTaskScheduler(task, async scheduler => {
+      scheduler.instances = 0;
+      const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
+      // This process is not the service, so a service that runs now is not the one that was asked about. Nothing ran when the silent one
+      // was asked about.
+      const run = starts === "one that answers" ? { version: sourceVersion, pid: process.pid, startedAt: new Date().toISOString() } : "none" as const;
+      const removal: Promise<unknown> = manageDesktopService({ op: "remove-service", confirm: true, agents: [], run }, paths, home, {}).catch(error => error);
+      await delay(1_000);
+      if (starts) service = await startStubborn(home, String(starts === "one that answers"));
+      lock.release();
+      const outcome = await removal;
+      return { state: (outcome as { state?: string }).state, refused: refusal(outcome), said: outcome instanceof Error ? outcome.message : undefined, lives: service?.lives(), present: scheduler.present,
+        definition: existsSync(join(paths.state, "service-task.xml")), mutations: [...scheduler.mutations] };
+    });
+  } finally { await service?.end(); }
 }
 
 function fixtureDaemon(paths: DaemonPaths, requests: string[]) {
@@ -341,6 +400,24 @@ try {
   await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the lock a Stop holds", serializeWithStop, early => early.length === 0);
   for (const answers of [true, false]) await cell(`a Stop ends a service that ${answers ? "confirms its end and lives on" : "never answers"}, and turns automatic start off`, () => stubbornService(answers),
     result => result.gone && !result.enabled && result.marker && result.autostart === "off" && result.mutations[0] === "/DISABLE" && result.mutations.includes("/End"));
+  await cell("a confirmed Restart ends a service that gives no answer and starts it again", () => restartOfHungService("the same"),
+    result => result.state === "restarted" && !result.lives && result.enabled && result.mutations[0] === "/DISABLE" && result.mutations.includes("/End") && result.mutations.at(-1) === "/Run");
+  await cell("it starts that service again also where its task was deleted, as the person's Start does", () => restartOfHungService("its task is gone"),
+    result => result.state === "restarted" && !result.lives && result.present && result.enabled && result.mutations.slice(-2).join() === "/Create,/Run");
+  await cell("a service that ended by itself in the meantime is started again, and not taken for another run", () => restartOfHungService("it ends by itself"),
+    result => result.state === "restarted" && !result.lives && result.enabled && result.mutations.at(-1) === "/Run");
+  await cell("a service whose record nobody can read any more is neither taken for ended nor for another run, and nothing is changed", () => restartOfHungService("its record becomes unreadable"),
+    result => result.refused === "SERVICE_RUN_UNREAD" && result.lives && !result.record.empty && !result.record.record && result.enabled && result.mutations.length === 0);
+  await cell("while another change to the service runs, that Restart waits, is refused as busy and changes nothing", () => restartOfHungService("another change runs"),
+    result => result.refused === "LIFECYCLE_BLOCKED" && result.waited > 25_000 && result.lives && result.enabled && result.mutations.length === 0);
+  await cell("where another process holds the service's place than the person was asked about, it is not ended", () => restartOfHungService("another process"),
+    result => result.refused === "SERVICE_CHANGED" && result.lives && result.enabled && result.mutations.length === 0);
+  await cell("a service that answers by the time Restart has its turn is not ended for having been silent before", () => restartOfHungService("answers again"),
+    result => result.refused === "SERVICE_CHANGED" && result.lives && result.enabled && result.mutations.length === 0);
+  await cell("Remove takes away a service that lost its record", () => removeLeftover(),
+    result => result.state === "removed" && !result.present && !result.definition && result.mutations.includes("/Delete"));
+  for (const starts of ["one that answers", "a silent one"] as const) await cell(`Remove leaves a service alone that started while Remove waited: ${starts}`, () => removeLeftover(starts),
+    result => result.refused === "SERVICE_CHANGED" && result.lives === true && result.present && result.definition && result.mutations.length === 0);
   await cell("s5-4: automatic activation does not ask a live daemon to stop or change its task", () => automaticActivation(home),
     result => !result.failed && result.activation !== "pending" && result.activation !== "ready" && result.stopRequests === 0
       && result.enabled && result.instances === 1 && result.mutations.length === 0);

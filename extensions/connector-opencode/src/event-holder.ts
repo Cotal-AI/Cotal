@@ -65,6 +65,7 @@ export function newEventHolder(deps: EventHolderDeps): AguiEmitterHolder<Merged<
     },
   );
   deps.deltaStreams.set(holder, stream);
+  deps.agent.eventHolder = holder;
   return holder;
 }
 

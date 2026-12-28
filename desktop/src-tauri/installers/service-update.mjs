@@ -68,8 +68,9 @@ async function load() {
   lastStep = 'load';
   process.argv = [process.execPath, join(root, 'runtime', 'dist', 'cotal.js')];
   process.execArgv = [];
-  const get = name => import(pathToFileURL(join(root, 'runtime', 'dist', 'daemon', `${name}.js`)).href);
-  const [endpoint, client, lifetime] = await Promise.all(['endpoint', 'client', 'lifetime'].map(get));
+  // Written out, because the build of the app keeps only the modules it finds by name.
+  const get = name => import(pathToFileURL(join(root, 'runtime', 'dist', 'daemon', name)).href);
+  const [endpoint, client, lifetime] = await Promise.all(['endpoint.js', 'client.js', 'lifetime.js'].map(get));
   return modules = { endpoint, client, lifetime, paths: endpoint.daemonPaths() };
 }
 // This helper talks to the installed runtime, which may predate reply correlation.
@@ -325,6 +326,8 @@ async function finish(rollback = false, quiet = false) {
   lastStep = rollback ? 'rollback' : 'finish';
   state = JSON.parse(readFileSync(stateFile, 'utf8'));
   if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || !['preparing', 'copying', 'ready'].includes(state.phase)) throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
+  // An earlier run may have got as far as `ready`. Everything is checked again, and until then nothing may start from these files.
+  if (!rollback && state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }
   const native = task('inspect');
   if (Boolean(native.installed) !== state.installed || state.installed && native.receiptDigest !== state.receiptDigest) throw new Error('The owned installation changed during setup. No task was started.');
   const version = JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version;
@@ -463,7 +466,8 @@ try {
     // A refused prepare already released its fence, and a retaining stop's hold ends with this connection.
     if (prepared && !committed && socket && !keeping) await request('managers-abort-restart');
     if (paused && !committed && state.taskEnabled) task('enable');
-    if (!committed && state?.phase === 'preparing') rmSync(stateFile, { force: true });
+    // Only the run that wrote it takes it back. For a later one that couldn't finish, the setup is still open.
+    if (mode === 'prepare' && !committed && state?.phase === 'preparing') rmSync(stateFile, { force: true });
     if (committed && mode === 'prepare') { await waitDead(); await finish(true); recovery = ' The previous service was restored.'; }
   } catch (rollback) { recovery = ` Recovery was not confirmed: ${rollback.message}. Run the installer again.`; }
   const unsupported = error.code === 'UNKNOWN_OP' ? ' This older service has no graceful stop request. After stopping its agents, run cotal daemon uninstall --yes with the old installed CLI, then run setup again.' : '';

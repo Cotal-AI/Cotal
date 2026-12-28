@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/core";
 import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
+import { ptyPlatformRefusal } from "./pty-platform.js";
 import { HostedPtyRuntime } from "./hosted-pty.js";
 import { unsupportedTransport } from "@cotal-ai/seat";
 import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
@@ -97,9 +98,7 @@ export interface CustodialRuntime extends Runtime {
   reap(reference: RuntimeReference): Promise<RuntimeReapEvidence>;
 }
 
-/** Whether this backend custodies its own processes. Both methods are required together: a runtime
- *  that could mint references but never prove them gone would have the manager record references no
- *  successor can act on, which is worse than recording none. */
+/** Whether this backend can hand off process custody. */
 export function isCustodialRuntime(runtime: Runtime): runtime is CustodialRuntime;
 export function isCustodialRuntime(runtime: ExecutionRuntime): runtime is ExecutionRuntime & { reserve: NonNullable<ExecutionRuntime["reserve"]>; reap: CustodialRuntime["reap"] };
 export function isCustodialRuntime(runtime: ExecutionRuntime): boolean {
@@ -128,8 +127,7 @@ export async function requireRuntimeReap(
 /**
  * The built-in `pty` runtime on every platform. It spawns in-process and never starts a custodian
  * (#1391). On Linux it still adopts and reaps seats that an earlier `CustodialPtyRuntime` launched,
- * so a manager can drain custody records left by a pre-repair manager. It has no `reserve`, so the
- * manager records no custody reference for a new spawn.
+ * so a manager can drain custody records left by a pre-repair manager.
  */
 class PtyRuntime extends LegacyPtyRuntime {
   private custodial?: CustodialPtyRuntime;
@@ -159,23 +157,8 @@ export type RuntimeMode = RuntimeKind | "auto";
 export function createRuntime(mode: RuntimeMode, session: string, hosted?: { space: string; managerInstanceId: string }): Runtime {
   const backend = ownLaunchArtifacts(createBackend(mode, session));
   // A Manager in a service unit of its own keeps its terminal seats under custodians outside it.
-  if (hosted && process.platform === "linux" && (mode === "auto" || mode === "pty")) return new HostedPtyRuntime(backend, hosted);
+  if (hosted && process.platform === "linux" && backend instanceof PtyRuntime) return new HostedPtyRuntime(backend, hosted);
   return backend;
-}
-
-/** The bundled Linux node-pty can import on musl but crash the manager on its first spawn. */
-export function ptyPlatformRefusal(): string | undefined {
-  if (process.platform !== "linux") return undefined;
-  const report = process.report as NodeJS.ProcessReport & { excludeNetwork: boolean };
-  const { excludeNetwork } = report;
-  report.excludeNetwork = true;
-  try {
-    const { header } = report.getReport() as { header: { glibcVersionRuntime?: string; glibcVersionCompiler?: string } };
-    // A statically linked glibc Node may only report the compiler's glibc version.
-    const glibc = header.glibcVersionRuntime ?? header.glibcVersionCompiler;
-    if (typeof glibc === "string" && /^\d+\.\d+(?:\.\d+)*$/.test(glibc)) return undefined;
-  } finally { report.excludeNetwork = excludeNetwork; }
-  return "Cotal's built-in PTY runtime requires glibc on Linux. Alpine and other musl distributions cannot start this runtime. Use a glibc distribution or container such as Debian, Ubuntu, or Fedora.";
 }
 
 function createBackend(mode: RuntimeMode, session: string): Runtime {
@@ -212,7 +195,7 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
  * holds for every backend: a spec's private files are removed only once the runtime has proved its
  * child gone.
  *
- * - A custodial runtime (one with `reserve` and `reap`; the built-in pty is not one) hands the files
+ * - A runtime that launches under a custodian hands the files
  *   to the seat's custodian, the parent of the child: it removes them when it sees that child exit,
  *   so they go on exit, stop and the custodian's own unattended timeout whether or not any manager
  *   is still alive. The runtime removes them on a refusal made before any process existed. The end
@@ -360,13 +343,15 @@ export function pollProvedExit(handle: AgentHandle, onExit: () => void, watching
  *  runs, while `status()` throws, or when the handle has no `waitForExit`. */
 export function exitProof(handle: AgentHandle): Promise<void> | undefined {
   const wait = handle.waitForExit?.bind(handle);
-  if (!wait) return undefined;
-  let exited: boolean;
-  try {
-    exited = handle.status() === "exited";
-  } catch {
-    return undefined;
-  }
   // Called from a continuation so a wait that throws becomes a rejection.
-  return exited ? Promise.resolve().then(wait) : undefined;
+  return wait && saysExited(handle) ? Promise.resolve().then(wait) : undefined;
+}
+
+/** Whether `handle`'s `status()` says that its child exited. A status that throws says nothing. */
+export function saysExited(handle: AgentHandle): boolean {
+  try {
+    return handle.status() === "exited";
+  } catch {
+    return false;
+  }
 }

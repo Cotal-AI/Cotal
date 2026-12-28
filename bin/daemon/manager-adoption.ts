@@ -64,7 +64,9 @@ export async function attachHostedManagerUnits(spaces: string[], attach: (space:
   }));
 }
 
-export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<string, string>, linux?: { paths: DaemonPaths; home: string }): Promise<boolean> {
+/** `ahead` is what runs for a first Manager before there is one. It writes the same files, so the next service waits for it as well. */
+export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<string, string>, ahead: () => Promise<void> | undefined, linux?: { paths: DaemonPaths; home: string }): Promise<boolean> {
+  await ahead();
   await assertManagerUserService();
   await Promise.all([...live.values()].flatMap(l => [l.starting, l.stopTask, l.healthTask]));
   if (blocked.size) throw new Error("a retained Manager could not be verified; the service will retry without stopping it");

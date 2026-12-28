@@ -29,6 +29,8 @@ The string is diagnostic. The presence card does not carry it, so other agents o
 These values represent separate states.
 
 A short broker disconnect marks the transport down until nats.js reconnects.
+Each connection keeps its own transport on reconnect, so a process can use both
+WebSocket and TCP connections.
 The disconnect does not imply that the connector's full Cotal binding was removed
 and rebuilt. A clean connector stop clears both states locally.
 
@@ -42,7 +44,10 @@ presence registration, consumers and readiness. A rejection closes the partial c
 When events are enabled, `MeshAgent.start()` checks the selected root's acknowledged transcript state.
 A zero local frontier with retained events from that principal blocks the event plane. The launch
 refuses only when the space requires events. Where events are optional the seat starts and
-`connectionIssue` keeps the reason, the same outcome as an event plane that stops after startup.
+`connectionIssue` keeps the reason. When the publisher itself fails, `cotal_connection_status` reports
+`eventChannelIssue` with the time and the latest reason until it has recovered. The field holds only what
+this connector process has seen: a replaced process starts without it, and a structured Claude Code seat
+does not report it.
 Reuse the previous state root or choose a new principal to publish again. Successful initial
 validation is retained across reconnects; the emitter's existing compare-and-set checks still detect
 concurrent writers.
@@ -104,6 +109,7 @@ A websocket connection can die without a reset, for example while a laptop sleep
 native ping check then finds the connection stale, the client closes the socket and waits at most
 5 seconds for the server to answer the closing handshake. After that it treats the socket as closed
 and starts its own reconnect attempts, so the connection comes back once the network does.
+An attempt that never opens has no closing handshake to wait for.
 A failed websocket dial names the URL it dialed, whether the socket had opened, how long it had
 been trying or open, and any reason the runtime or the server gave. That text reaches the endpoint's
 `warning` and `error` events, `connectionIssue` and the `cotal_reconnect` reply.
@@ -120,12 +126,22 @@ An open mesh session recreates its own durable when it rebinds.
 
 ## Reply correlation
 
-A DM's explicit `replyTo` must name a message from that peer that is still waiting for an answer.
+A DM's explicit `replyTo` must name a message from that peer that this session received.
+Several DMs can name the same message, for example a first word, progress and the result.
+The session remembers the last 1,024 messages that wait for no answer: those it already answered, and answers to its own questions.
+Answering one again counts as its latest use.
 The explicit argument takes precedence over a message bound to the current tool call.
 Without an explicit argument, the bound message takes precedence.
 Otherwise the runtime selects the peer's oldest unanswered message without a reply already in flight, only when all of that peer's
 waiting messages belong to one conversation, identified by `contextId`.
 Several waiting conversations cause a refusal that lists the message IDs to choose from.
+A DM with `newConversation: true` answers none of them, and they keep waiting.
+It cannot be combined with `replyTo`, and it also leaves a message bound to the current tool call unanswered.
+
+A peer that reconnects can get a new instance ID and keep its name.
+A DM to a name that several known peers share is refused with their IDs.
+When `replyTo` names a message from a peer with that name, the DM goes to that message's sender.
+With `newConversation: true`, it goes to the peer on the roster.
 
 The reply names its question in `replyTo` and copies the asker's `contextId`.
 A question counts as answered only after publication succeeds.

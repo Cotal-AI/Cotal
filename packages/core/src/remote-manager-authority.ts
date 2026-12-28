@@ -201,6 +201,7 @@ export interface RemoteRetainedAgentValidationRequest {
   target: { owner: string; actor: string; lifecycleUid: string };
   actorToken: string;
   sentinelCreds: string;
+  includeRootExpiresAt?: boolean;
 }
 
 /** Closed refusal reasons returned by retained-agent validation when the host confirms the target
@@ -306,6 +307,17 @@ export interface RemoteManagerAdminAuthorizationResult {
   serveEpoch: number;
   identities: RemoteManagerAuthorityRequest["identities"];
   caller: RemoteManagerAdminAuthorizationRequest["caller"];
+  authorized: boolean;
+}
+
+/** Fresh approval for the issued subject of a skills command on a registered computer. */
+export interface RemoteManagerSkillsAuthorizationRequest extends Omit<RemoteManagerAdminAuthorizationRequest, "kind" | "caller"> {
+  kind: "manager-skills-authorization";
+  subject: string;
+}
+
+export interface RemoteManagerSkillsAuthorizationResult extends RemoteManagerSkillsAuthorizationRequest {
+  owner: string;
   authorized: boolean;
 }
 

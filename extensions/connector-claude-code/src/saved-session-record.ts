@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats, type Stats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import type { FolderWriterCheck } from "@cotal-ai/core";
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const PREFIX_BYTES = 64 * 1024;
@@ -31,9 +32,64 @@ export interface ClaudeLocalStore {
   readonly initialized: boolean;
 }
 
-/** A picker destination may be written only inside a project directory the host user controls. */
-export function ownsClaudeProject(info: BigIntStats): boolean {
-  return info.isDirectory() && Number(info.uid) === process.getuid?.() && (info.mode & 0o022n) === 0n;
+const dirIdentity = (stat: BigIntStats): string => [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+
+const ABSENT = "absent";
+
+/** Which folder stands at the project path now, to compare with the one {@link checkClaudeProject} judged. */
+export function claudeProjectIdentity(project: string): string {
+  const info = lstatSync(project, { bigint: true, throwIfNoEntry: false });
+  return info ? dirIdentity(info) : ABSENT;
+}
+
+/** Open the project folder itself. A link in its place is refused. */
+export const openClaudeProject = (project: string): number =>
+  openSync(project, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+
+/** Why a project folder is not one that only the host user can write, as text that follows its path, or
+ *  nothing when it is. Claude Code makes the folder under the user's umask, so on a system with user
+ *  private groups its group can write it. The host's own rule then decides about that same open folder;
+ *  without the rule, the folder is refused. Throws when the rule could not read its evidence. */
+export function claudeProjectGap(fd: number, folderWriterGap?: FolderWriterCheck): string | undefined {
+  const info = fstatSync(fd);
+  const gap = entryGap(info);
+  if (gap || (info.mode & 0o020) === 0) return gap;
+  return folderWriterGap ? folderWriterGap(fd) : "is writable by its group";
+}
+
+function entryGap(info: Stats | BigIntStats): string | undefined {
+  if (!info.isDirectory()) return "is not a folder";
+  if (Number(info.uid) !== process.getuid?.()) return "is owned by another account";
+  return (Number(info.mode) & 0o002) !== 0 ? "is writable by every local account" : undefined;
+}
+
+/** {@link claudeProjectGap} for the folder at `project`, with the identity of the folder that was judged, so
+ *  that a reader compares against that one. Only a folder its group can write is opened, so the others need no
+ *  right to list them. An absent folder has no gap. */
+export function checkClaudeProject(project: string, folderWriterGap?: FolderWriterCheck): { folder: string; gap?: string } {
+  const info = lstatSync(project, { bigint: true, throwIfNoEntry: false });
+  if (!info) return { folder: ABSENT };
+  const gap = entryGap(info);
+  if (gap || (info.mode & 0o020n) === 0n) return { folder: dirIdentity(info), gap };
+  let fd: number;
+  try { fd = openClaudeProject(project); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EACCES") throw error;
+    return { folder: dirIdentity(info), gap: "is writable by its group and cannot be opened to check who else can write it" };
+  }
+  try { return { folder: dirIdentity(fstatSync(fd, { bigint: true })), gap: claudeProjectGap(fd, folderWriterGap) }; }
+  finally { closeSync(fd); }
+}
+
+/** The host's rule for a launch, which refuses the folder as well when the rule could not read its evidence. */
+export const launchFolderRule = (rule: FolderWriterCheck | undefined): FolderWriterCheck | undefined => rule && ((fd) => {
+  try { return rule(fd); }
+  catch (error) { return (error instanceof Error && error.message) || "could not be checked for other writers"; }
+});
+
+/** A launch refused because another account could write the project folder, or because that could not be told. */
+export class ClaudeProjectRefused extends Error {
+  constructor(gap: string) { super(`the Claude project folder ${gap}, and only this user may write it`); }
 }
 
 /** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated
@@ -53,9 +109,8 @@ export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLoc
     const projects = join(root, "projects");
     const info = lstatSync(projects, { bigint: true, throwIfNoEntry: false });
     if (info && !info.isDirectory()) return undefined;
-    const dirIdentity = (stat: BigIntStats): string => [stat.dev, stat.ino, stat.birthtimeNs].join(":");
     return {
-      identity: digest([root, dirIdentity(configInfo), info ? dirIdentity(info) : "absent"]),
+      identity: digest([root, dirIdentity(configInfo), info ? dirIdentity(info) : ABSENT]),
       project: join(projects, projectKey),
       initialized: info !== undefined,
     };

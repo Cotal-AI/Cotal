@@ -1,5 +1,87 @@
 # @cotal-ai/seat
 
+## 0.240.0
+
+### Patch Changes
+
+- 4978eb8: An agent start that fails after the runtime returned its process ends that process before the agent's credentials are retired, and the Manager's log names the reason and the lifecycle. The process could stay without an agent in the list. A hard stop of a seat with a custodian also ends the helpers in the program's process group and reports the end once they are gone, after three seconds at most. When the broker does not confirm the agent's slot on a static mesh, the start tries once more before it fails.
+- d7fb508: An agent start on Linux is refused with a reason when `systemd-run` gives no readable answer about its options.
+- 8761db6: Stopping an agent on Linux no longer fails now and then because one of its processes ended while Cotal was reading it.
+
+## 0.239.1
+
+### Patch Changes
+
+- 7a3131e: Agents start again on Linux computers with systemd 258 or newer, such as Ubuntu 26.04. In 0.239.0 an agent there could stop during its start, and an argument with a dollar sign could reach it changed.
+
+## 0.239.0
+
+### Patch Changes
+
+- 013ec99: A stopped agent can be started again in the same conversation without restarting the computer. Each run of an agent gets a systemd scope on Linux, a launchd job on macOS or a job object on Windows of its own. Before the agent starts again, the Manager ends what earlier runs left there and checks that nothing is left. If it cannot check, the agent stays stopped and the refusal says what is missing. Work handed to another service on the computer may still be running.
+- 013ec99: A supported managed agent keeps its identity and conversation after an unexpected stop. An explicit restart reopens the saved conversation without replaying interrupted workflow turns.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+No changes in this release.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+No changes in this release.
+
+## 0.234.0
+
+No changes in this release.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+No changes in this release.
+
+## 0.232.0
+
+No changes in this release.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+No changes in this release.
+
+## 0.229.1
+
+### Patch Changes
+
+- 6b2d7bc: An attach to a seat whose program has already exited now gets the saved output before the exit is reported, also on a busy computer. Two attaches that start at the same moment each get their own output, and an attach that is ended early gets nothing more.
+- 66d4bb2: An attach to an agent's terminal no longer shows the oldest saved output again on top of the current screen. When an agent had printed a lot, that also cost live output and showed a false "bytes dropped" notice.
+
+## 0.229.0
+
+### Patch Changes
+
+- e6a4673: On Linux with Node 22, an agent program that printed more than 4 KB and exited at once could lose the end of its output, which is usually the error message. The Linux seat custodian now keeps that output.
+
+## 0.228.1
+
+No changes in this release.
+
 ## 0.228.0
 
 No changes in this release.

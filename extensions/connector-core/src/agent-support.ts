@@ -1,3 +1,4 @@
+import type { EventEmitter } from "node:events";
 import { hostname } from "node:os";
 import {
   AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type McpConsent, type Presence,
@@ -16,6 +17,22 @@ import type { PromptAnswerers } from "./prompt-desk.js";
  *  repeats it to the user as fact. Waiting the window out is the honest answer; the bound is what
  *  keeps a genuinely dead broker from becoming a hang instead of an error. */
 export const CONNECT_GRACE_MS = 10_000;
+
+/** True once `reached` holds, read now and with every `event` of `source`; false when the window closes
+ *  first. It listens before it reads, so an edge between a caller's own check and this wait is not missed. */
+export function awaitEdge(source: EventEmitter, event: string, reached: (edge?: { connected: boolean }) => boolean, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const finish = (ok: boolean): void => {
+      clearTimeout(timer);
+      source.off(event, onEdge);
+      resolve(ok);
+    };
+    const onEdge = (edge?: { connected: boolean }): void => { if (reached(edge)) finish(true); };
+    const timer = setTimeout(() => finish(false), Math.max(1, timeoutMs));
+    source.on(event, onEdge);
+    onEdge();
+  });
+}
 
 /** The card key that says whether this session arms its event plane. Namespaced, because SPEC §11
  *  reserves bare meta keys to the spec. */

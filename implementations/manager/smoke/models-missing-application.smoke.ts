@@ -8,6 +8,7 @@
  *
  * An application whose program is not on PATH has no catalog to list. It is reported with
  * `supported: false` and the reason in `unavailable`, is not a failed read and adds no warning.
+ * So is an installed one whose agents a Manager can't start on this system.
  * A logged-out or broken application whose program is installed stays a failed read: exit 4 with one
  * `MODEL_CATALOG_UNREADABLE` warning naming it. A catalog read that throws the same words as the
  * PATH reason is still a failed read, because the manager decides from its own lookup, not the text.
@@ -56,14 +57,15 @@ const program = (name: string): void => {
 process.env.PATH = [apps, process.env.PATH ?? ""].join(delimiter);
 const absentProgram = (tag: string) => `cotal-fixture-${tag}-${randomUUID().slice(0, 8)}`;
 
-const fixture = (name: string, requires: string, listModels: () => ModelCatalog): Connector =>
-  ({ kind: "connector", name, requires: [requires], buildLaunch: () => ({ command: requires, args: [] }), listModels });
+const fixture = (name: string, requires: string, listModels: () => ModelCatalog, unmanagedOn?: Connector["unmanagedOn"]): Connector =>
+  ({ kind: "connector", name, requires: [requires], buildLaunch: () => ({ command: requires, args: [] }), listModels, unmanagedOn });
 const ABSENT_A = absentProgram("absent-a"), ABSENT_B = absentProgram("absent-b");
-for (const name of ["mm-present-bin", "mm-broken-bin", "mm-mimic-bin"]) program(name);
+for (const name of ["mm-present-bin", "mm-limited-bin", "mm-broken-bin", "mm-mimic-bin"]) program(name);
 registry.register(
   fixture("mm-present", "mm-present-bin", () => ({ source: "fixture catalog", models: [{ id: "mm-model" }] })),
   fixture("mm-absent-a", ABSENT_A, () => ({ models: [{ id: "never-read" }] })),
   fixture("mm-absent-b", ABSENT_B, () => ({ models: [{ id: "never-read" }] })),
+  fixture("mm-limited", "mm-limited-bin", () => ({ models: [{ id: "never-read" }] }), { [process.platform as "linux"]: "never" }),
   fixture("mm-broken", "mm-broken-bin", () => { throw new Error("mm-broken is not signed in; sign in to it, then list again"); }),
   fixture("mm-mimic", "mm-mimic-bin", () => { throw new Error("mm-mimic harness needs mm-mimic-bin on PATH - not found"); }),
 );
@@ -111,11 +113,12 @@ try {
   const all = await models("--json");
   const env = envelope(all);
   const row = (agent: string) => env?.result?.items.find((item) => item.agent === agent);
-  check("the read lists every application", ["mm-present", "mm-absent-a", "mm-absent-b", "mm-broken", "mm-mimic"].every((agent) => row(agent)), env?.result?.items.map((item) => item.agent));
+  check("the read lists every application", ["mm-present", "mm-absent-a", "mm-absent-b", "mm-limited", "mm-broken", "mm-mimic"].every((agent) => row(agent)), env?.result?.items.map((item) => item.agent));
   check("an application that is not installed is supported: false with its PATH reason in unavailable and no error",
     ([["mm-absent-a", ABSENT_A], ["mm-absent-b", ABSENT_B]] as const).every(([agent, bin]) => row(agent)?.supported === false && row(agent)?.error === undefined
       && row(agent)?.unavailable?.includes(bin) === true && row(agent)?.models.length === 0),
     [row("mm-absent-a"), row("mm-absent-b")]);
+  check("so is an installed one whose agents can't start on this system", row("mm-limited")?.supported === false && row("mm-limited")?.error === undefined && row("mm-limited")?.unavailable?.startsWith("Cotal can't run mm-limited agents on ") === true, row("mm-limited"));
   check("an installed application still lists its catalog", row("mm-present")?.supported === true && row("mm-present")?.models[0]?.id === "mm-model", row("mm-present"));
   check("an installed application that is not signed in is still a failed read", row("mm-broken")?.error?.includes("not signed in") === true, row("mm-broken"));
   check("a catalog read that throws the PATH words is still a failed read: the manager decides from its own lookup",
@@ -123,7 +126,7 @@ try {
   check("the read stays partial, exit 4, because of the failed reads", all.status === 4 && env?.outcome === "partial" && env.error?.code === "OPERATION_PARTIAL", { status: all.status });
   check("MODEL_CATALOG_UNREADABLE names only the failed reads, never an application that is not installed",
     JSON.stringify(unreadable(env)) === JSON.stringify(["mm-broken", "mm-mimic"]), unreadable(env));
-  check("the partial message counts only the failed reads", /2 of 5 model catalogs could not be read/.test(all.stdout), all.stdout.slice(-600));
+  check("the partial message counts only the failed reads", /2 of 6 model catalogs could not be read/.test(all.stdout), all.stdout.slice(-600));
 
   console.log("2. only applications that are installed or not installed: a complete read");
   registry.unregister("connector", "mm-broken");
@@ -148,6 +151,7 @@ try {
 
   console.log("4. no application installed");
   registry.unregister("connector", "mm-present");
+  registry.unregister("connector", "mm-limited");
   const none = await models("--json");
   const noneEnv = envelope(none);
   check("with every application missing the read is complete, exit 0, every row supported: false with its reason and no warning",
@@ -168,7 +172,7 @@ try {
   rmSync(dir, { recursive: true, force: true });
   releaseBroker();
 }
-const EXPECTED_CELLS = 13;
+const EXPECTED_CELLS = 14;
 if (passed + failed !== EXPECTED_CELLS) { console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CELLS} cells`); failed++; }
 console.log(`\n${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });

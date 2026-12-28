@@ -1,4 +1,5 @@
 /** @module index */
+export { checkRecordedReads, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage } from "./recorded-reads.js";
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
 export { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
@@ -97,6 +98,7 @@ export {
   IdpUnreachableError,
   IdpDeviceAuthorizationRefusedError,
   IdpSessionRejectedError,
+  SavedAccountsUnreadableError,
   IdpRateLimitedError,
   IdpTokenServerError,
   type IdpSession,
@@ -147,6 +149,9 @@ export {
   findActorUnified,
   grantActor,
   grantManagedActor,
+  narrowAttestedManagedChild,
+  restoreAttestedManagedChannels,
+  StoredGrantChanged,
   ledgerAclResolver,
   ledgerActorSourceIsLive,
   ledgerAuthorizeConnect,
@@ -162,6 +167,7 @@ export {
   type ActorKind,
   type ActorRow,
 } from "./ledger.js";
+export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
 export {
   snapshotManagedGrantSubtree,
   commitManagedGrantSubtreeRevoke,

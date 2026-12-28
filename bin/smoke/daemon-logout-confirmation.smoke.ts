@@ -735,7 +735,7 @@ async function removalReview(f: Fixture, space = disconnectSpace) {
 
 const removalCases: [string, HostedAgent[] | null, HostedAgent[] | null][] = [
   ["agent started", [agent("life-1")], [agent("life-1"), agent("life-2")]],
-  ["agent ended", [agent("life-1")], []],
+  ["agent ended and the list can't be read", [agent("life-1")], null],
   ["inventory became readable", null, [agent("life-1")]],
 ];
 for (const [label, before, after] of removalCases) await cell(`space removal refuses when ${label}`, async () => {
@@ -757,6 +757,38 @@ for (const [label, before, after] of removalCases) await cell(`space removal ref
     assert.equal(f.signedIn(), true);
   });
   return `stops=0 disconnects=0; control stops=${stopped} disconnects=1`;
+});
+
+for (const [label, before] of [["the agents it showed have ended", [agent("life-1")]], ["the list can be read now and is empty", null]] as [string, HostedAgent[] | null][])
+  await cell(`space removal goes on when ${label}`, async () => {
+    const none = /No agent was running when Cotal checked, so there was none to stop\.$/;
+    await fixture([[disconnectSpace, before]], async f => {
+      const shown = await removalReview(f);
+      assert.equal(shown.agents?.length, before?.length);
+      f.spaces.set(disconnectSpace, []);
+      const gone = await serviceViaDaemon({ paths: f.paths, op: "service-disconnect", space: disconnectSpace, reviewed: { agents: shown.agents?.map(agent => agent.id) ?? null } });
+      assert.ok(gone.ok && gone.result.state === "disconnected"); assert.match(gone.result.message, none);
+      assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, 0);
+    });
+    await fixture([[disconnectSpace, before]], async f => {
+      const control = await serviceViaDaemon({ paths: f.paths, op: "service-disconnect", space: disconnectSpace, reviewed: { agents: before?.map(({ lifecycleUid }) => lifecycleUid!) ?? null } });
+      assert.ok(control.ok && control.result.state === "disconnected"); assert.doesNotMatch(control.result.message, none);
+      assert.equal(f.effects.disconnects, 1); assert.equal(f.effects.stops, before?.length ?? 0);
+    });
+    return `disconnects=1 stops=0; control disconnects=1 stops=${before?.length ?? 0}`;
+  });
+
+await cell("a list that can't be read is unknown for every space, not empty", async () => {
+  await fixture([], async f => {
+    f.hooks.inventory = async () => { throw new Error("the list can't be read"); };
+    assert.equal((await removalReview(f)).agents, null);
+    const refused = await serviceViaDaemon({ paths: f.paths, op: "service-disconnect", space: disconnectSpace, reviewed: { agents: ["life-1"] } });
+    assert.ok(!refused.ok && refused.code === "REVIEW_REQUIRED" && refused.review?.agents === null);
+    assert.equal(f.effects.disconnects, 0);
+    f.hooks.inventory = undefined;
+    assert.deepEqual((await removalReview(f)).agents, []);
+  });
+  return "unknown=1 refusals=1 disconnects=0; control empty=1";
 });
 
 await cell("space removal distinguishes no consent, no agents and another space", async () => {

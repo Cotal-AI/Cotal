@@ -1,5 +1,6 @@
 import type { AttentionMode, ChannelMode } from "@cotal-ai/core";
 import type { RecallMark } from "./agent-inbox-model.js";
+import { MAX_CORRELATIONS, type AgentMessaging } from "./agent-messaging.js";
 import type { ActiveTurn, SettledTurn } from "./agent-turns.js";
 
 /** Private serializable inbox bookkeeping handed across an in-process worker swap. */
@@ -21,6 +22,8 @@ export interface AgentHandoffState {
   readonly v: 1;
   inbox: AgentInboxHandoffState;
   unanswered: Array<[string, { fromId: string; contextId?: string; text?: string; pending?: boolean }]>;
+  /** Absent from a connector that did not keep them. */
+  answered?: Array<[string, { fromId: string; contextId?: string }]>;
   activeTurns: ActiveTurn[];
   settledTurns: Array<[string, SettledTurn]>;
   contextId?: string;
@@ -39,6 +42,9 @@ export function parseAgentHandoff(raw: unknown): AgentHandoffState | undefined {
     !pluginFocusSince.every((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&
       Number.isSafeInteger(row[1]) && row[1] >= 0))) return undefined;
   if (!Array.isArray(r.unanswered) || !Array.isArray(r.activeTurns) || !Array.isArray(r.settledTurns)) return undefined;
+  if (r.answered !== undefined && (!Array.isArray(r.answered) ||
+    !r.answered.every((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&
+      typeof row[1]?.fromId === "string" && (row[1].contextId === undefined || typeof row[1].contextId === "string")))) return undefined;
   return r as AgentHandoffState;
 }
 
@@ -48,7 +54,7 @@ export interface AgentHandoffParts {
   readonly unanswered: ReadonlyMap<string, AgentHandoffState["unanswered"][number][1]>;
   readonly activeTurns: ReadonlyMap<string, ActiveTurn>;
   readonly settledTurns: ReadonlyMap<string, SettledTurn>;
-  readonly messaging: { readonly contextId: string | undefined };
+  readonly messaging: Pick<AgentMessaging, "contextId" | "answered">;
   readonly presence: { exportSwitchedModel(): AgentHandoffState["switchedModel"] };
 }
 
@@ -58,6 +64,7 @@ export function exportAgentHandoff(parts: AgentHandoffParts, surfacedIds: readon
     v: 1,
     inbox: parts.inbox.exportHandoffState(surfacedIds),
     unanswered: [...parts.unanswered.entries()].map(([k, v]) => [k, { ...v }]),
+    answered: [...parts.messaging.answered.entries()].map(([k, v]) => [k, { ...v }]),
     activeTurns: [...parts.activeTurns.values()].map((t) => ({ ...t })),
     settledTurns: [...parts.settledTurns.entries()].map(([k, v]) => [k, { ...v }]),
     contextId: parts.messaging.contextId,
@@ -71,7 +78,7 @@ export interface AgentRestoreTargets {
   readonly unanswered: Map<string, AgentHandoffState["unanswered"][number][1]>;
   readonly activeTurns: Map<string, ActiveTurn>;
   readonly settledTurns: Map<string, SettledTurn>;
-  readonly messaging: { setContextId(contextId: string | undefined): void };
+  readonly messaging: Pick<AgentMessaging, "setContextId" | "answered">;
   readonly presence: { restoreSwitchedModel(switched: AgentHandoffState["switchedModel"]): void };
 }
 
@@ -81,6 +88,7 @@ export function applyAgentHandoff(raw: unknown, targets: AgentRestoreTargets): v
   if (!restored) return;
   targets.inbox.importHandoffState(restored.inbox);
   restoreMap(targets.unanswered, restored.unanswered);
+  restoreMap(targets.messaging.answered, (restored.answered ?? []).slice(-MAX_CORRELATIONS));
   restoreActiveTurns(targets.activeTurns, restored.activeTurns);
   restoreMap(targets.settledTurns, restored.settledTurns);
   if (restored.contextId) targets.messaging.setContextId(restored.contextId);

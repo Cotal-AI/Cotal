@@ -32,7 +32,6 @@ import {
   type RunHost,
   type RunHostDrive,
   type RunHostDriveRequest,
-  type RunHostOutcome,
   type RunHostPlanes,
   type RunHostAnswerRequest,
   type RunHostLocateRequest,
@@ -67,7 +66,7 @@ function outcomeOf(out: DriveOutcome): Awaited<RunHostDrive["done"]> {
     ...(out.brokerInterrupted ? { brokerInterrupted: true } : {}) };
 }
 
-function failureOf(e: unknown): RunHostOutcome {
+function failureOf(e: unknown): Awaited<RunHostDrive["done"]> {
   const err = e as { name?: unknown; message?: unknown; code?: unknown };
   return {
     status: "failed",
@@ -348,7 +347,7 @@ export const cotalLangRunHost: RunHost = {
     const cancellationObserved = () => req.cancellationObserved?.() ?? cancellation.reason;
     if (mediator === undefined || mediator.nc === planes.nc || mediator.space !== planes.space)
       throw new Error("a hosted run requires a separate trusted mediator connection in the same space");
-    const authority = createRunScopeAuthority(mediator, req.runId, req.lease);
+    const authority = createRunScopeAuthority(mediator, req.runId, req.lease, req.restorationCloseSignal);
     // The admission the HOST loaded is pinned to this drive's coordinates; every channel effect
     // then re-reads it leader-served over the mediator (SPEC 14.8), so a revocation marker lands
     // within one effect and a store that cannot be read refuses rather than proceeding.
@@ -360,7 +359,7 @@ export const cotalLangRunHost: RunHost = {
       space: planes.space, endpoint: req.endpoint, runId: req.runId,
       caller: runDriverCaller(req.runId, admitted.caller.owner), instanceId: req.instanceId, epoch: req.epoch,
       holder: req.holder, defaultCheckpointTimeout: req.defaultCheckpointTimeout,
-    }, authority, admission, cancellationObserved, pause);
+    }, authority, admission, cancellationObserved, pause, req.mode === "existing");
     const records = createRunRecordHost(mediator, req.endpoint, req.runId);
     const driveReq = {
       space: planes.space,
@@ -374,6 +373,8 @@ export const cotalLangRunHost: RunHost = {
       pause,
       cancellation,
       cancellationObserved,
+      ...(req.onJournalActivated !== undefined ? { onJournalActivated: req.onJournalActivated } : {}),
+      ...(req.restorationCloseSignal !== undefined ? { diagnosticCloseSignal: req.restorationCloseSignal } : {}),
       ...(req.file !== undefined ? { file: req.file } : {}),
       ...(req.resultBytes !== undefined ? { resultBytes: req.resultBytes } : {}),
       ...(req.onLog !== undefined ? { onLog: (line: { readonly scope: string; readonly values: readonly unknown[] }) => req.onLog!(logLineText(line)) } : {}),
@@ -390,7 +391,7 @@ export const cotalLangRunHost: RunHost = {
       },
       releaseForHandover: (reason: string, attemptId: string) => {
         if (!handler.releaseForHandover(reason, attemptId)) return false;
-        pause.pause(reason);
+        pause.handOver(reason);
         return true;
       },
       handoverArmedAttempt: () => handler.handoverArmedAttempt(),

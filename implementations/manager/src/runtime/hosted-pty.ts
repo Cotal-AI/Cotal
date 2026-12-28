@@ -5,6 +5,8 @@ import { discardLaunchArtifacts, SpawnRefused, rejectionText, type AgentHandle, 
 import { MAX_SOCKET_PATH, seatId, socketPath } from "@cotal-ai/seat";
 import { CustodialPtyRuntime, custodyRoot } from "./custodial-pty.js";
 import type { CustodialRuntime, RuntimeReapEvidence } from "./index.js";
+import type { LegacyPtyRuntime } from "./pty.js";
+import type { ScopedLaunchSpec } from "./work-scope.js";
 
 /** Why a seat on the hosted runtime starts in the Manager's own process, which ends it when the
  *  Manager stops. A seat with no reason in its spawn is held by a custodian of its own. */
@@ -87,13 +89,16 @@ export class HostedPtyRuntime implements CustodialRuntime {
   private readonly counts = new Map<NotCarried, number>();
 
   constructor(
-    private readonly inProcess: { spawn(name: string, spec: LaunchSpec, cwd: string): AgentHandle },
+    private readonly inProcess: Pick<LegacyPtyRuntime, "spawn" | "closeWorkScope" | "workScopes" | "workScope">,
     assignment: { space: string; managerInstanceId: string },
     env: NodeJS.ProcessEnv = process.env,
   ) {
     this.custodial = new CustodialPtyRuntime(this.root, assignment);
     this.scope = userScopeRunner(env);
   }
+
+  get workScope(): LegacyPtyRuntime["workScope"] { return this.inProcess.workScope; }
+  closeWorkScope(reference: RuntimeReference): Promise<void> { return this.inProcess.closeWorkScope(reference); }
 
   /** How many seats this runtime started in-process, by reason. */
   notCarried(): ReadonlyMap<NotCarried, number> {
@@ -111,7 +116,7 @@ export class HostedPtyRuntime implements CustodialRuntime {
     return handle;
   }
 
-  spawn(name: string, spec: LaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
+  spawn(name: string, spec: ScopedLaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
     if (spec.headless) return this.spawnInProcess(name, spec, cwd, "headless");
     const lifecycleUid = spec.env?.COTAL_LIFECYCLE_UID;
     if (this.scope === undefined || lifecycleUid === undefined || reference === undefined)
@@ -129,12 +134,16 @@ export class HostedPtyRuntime implements CustodialRuntime {
       throw error;
     }
     const scope = this.scope;
+    let work;
+    try { work = this.inProcess.workScopes.prepareCustody(spec, reference); }
+    catch (error) { discardLaunchArtifacts(spec.artifacts); throw error; }
     try {
-      return this.custodial.spawnWrapped(name, spec, cwd, reference, {
+      const handle = this.custodial.spawnWrapped(name, spec, cwd, reference, {
         program: scope.runner,
-        args: ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, "--"],
+        args: ["--user", "--scope", "--quiet", "--collect", `--unit=${unit}`, "--description=Managed terminal custody", "--"],
         env: scope.env,
-      }, lifecycleUid);
+      }, lifecycleUid, work?.runner);
+      return work ? Object.assign(handle, { workReference: work.reference }) : handle;
     } catch (error) {
       if (error instanceof SpawnRefused) throw error;
       throw new Error(`${name} was not started: systemd-run could not start its custodian in a scope of its own (${rejectionText(error)}).`, { cause: error });
@@ -142,7 +151,9 @@ export class HostedPtyRuntime implements CustodialRuntime {
   }
 
   adopt(reference: RuntimeReference): AgentHandle {
-    return this.custodial.adopt(reference);
+    const handle = this.custodial.adopt(reference);
+    const workReference = this.inProcess.workScopes.readCustody(reference);
+    return workReference ? Object.assign(handle, { workReference }) : handle;
   }
 
   reap(reference: RuntimeReference): Promise<RuntimeReapEvidence> {

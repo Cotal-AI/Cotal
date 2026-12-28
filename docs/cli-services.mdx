@@ -90,6 +90,7 @@ The manager preset does not support `--new-instance`, so `cotal service start ma
 omits it. Generic `cotal service start --help` lists it for services that support it.
 Named start help lists `--idle-exit` only for `manager` or a saved manager definition.
 When a preset option has the wrong numeric type or falls outside its range, the error gives the required type or bound without printing the supplied value.
+`cotal service start <preset> --help` shows the range each numeric option takes.
 A preset that needs something only you can give, such as the intake's keys, refuses with those flags
 named, and takes them on the start line. If you gave `--new-instance`, the retry tells you to remove
 it before adding the missing flags. If the space lacks a preset file such as the dashboard's `web.creds`, the refusal names the file locally and shows how to inspect the intended project. To supply its file, add the named option to the original command and keep flags such as `--dry-run`. Preset options cannot accompany `--new-instance`; omit it only if you intend to configure a first start. A start refused before anything launched forgets the definition it saved. A preset name acts on the
@@ -630,10 +631,12 @@ does not read or parse whole is reported and the lanes already open are kept. A 
 store connection or the broker closes on its own and the other lanes keep answering; the host
 reopens it, retrying every 5 seconds while it fails.
 
-Multi-space hosts admit at most four lane opens at once. The ready line distinguishes `queued`
-spaces from failed spaces being retried and opens still running past their deadline. A queued
+Multi-space hosts admit at most four lane opens at once, and the next space starts as soon as one of
+the four settles. The ready line waits for the first four only, until each has settled or its
+30-second deadline has passed. It names the spaces whose open is running then as `still opening`, the
+ones waiting for a slot as `queued`, and the failed ones as `retrying`. A queued
 space's 30-second opening deadline starts only when its open begins. An overdue open keeps its
-slot until it settles; if all four are stuck, queued spaces wait. Each batch rereads the manifest,
+slot until it settles; if all four are stuck, queued spaces wait. Every admission rereads the manifest,
 so a queued removal never opens and a changed entry uses its current settings. Failed attempts
 return behind spaces still waiting for a first turn, after the existing 5-second retry wait.
 Authentication and connection budgets are unchanged.
@@ -646,7 +649,7 @@ from every manifest that names it and wait until each host's `<manifest>.applied
 you wrote; from then on no lane for that space is left in those processes. A lane that does not
 confirm its close holds the acknowledgment back, and the host retries that close every 5 seconds
 without opening the space again until it does. So does a space the manifest no longer names whose
-open is still running past its deadline: that open would come up as a lane after you were told
+open is still running: that open would come up as a lane after you were told
 there was none, so the host names the space and acknowledges nothing until the open has settled and
 any lane it brought up is closed. Other spaces keep serving, and queued spaces open as slots become
 available. A host writes

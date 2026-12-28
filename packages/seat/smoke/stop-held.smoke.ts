@@ -11,7 +11,8 @@
  *  - S2 after it, the custodian has exited and hold.json remains as an ended record of the seat's lifecycle, no longer held;
  *  - S3 guard: `stop-held` on a seat that is held by a live controller (not released) is refused and the child runs;
  *  - S4 guard: `stop-held` with a wrong token never authenticates, and the held child runs;
- *  - S5 guard: `stop-held` on a seat launched without a hold lifecycle, after its release, is refused.
+ *  - S5 guard: `stop-held` on a seat launched without a hold lifecycle, after its release, is refused;
+ *  - S6 the ended seat reads as stopped on request, also when its exit record is missing.
  * A line after a failed one it depends on is NOT REACHED, which fails the suite.
  *
  * Cleanup signals only the pids the custody records name, after re-reading their start tokens.
@@ -21,7 +22,7 @@ import { connect, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { readHoldDisplay } from "../src/hold.js";
 import { FrameReader, encodeFrame } from "../src/protocol.js";
-import { launchSeat, processStartToken, recordPath, type SeatRecord } from "../src/index.js";
+import { launchSeat, processStartToken, readRecordedSeatExit, recordPath, type SeatRecord } from "../src/index.js";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") {
@@ -35,6 +36,7 @@ const LINES = [
   "S3 guard: stop-held on a seat held by a live controller is refused and the child runs",
   "S4 guard: stop-held with a wrong token never authenticates, and the held child runs",
   "S5 guard: stop-held on a released seat launched without a hold lifecycle is refused",
+  "S6 the ended seat reads as stopped on request, also when its exit record is missing",
 ] as const;
 type Line = typeof LINES[number];
 const graded = new Map<Line, boolean>();
@@ -131,6 +133,10 @@ async function heldStop(): Promise<void> {
   try { raw = JSON.parse(readFileSync(holdPath(rec), "utf8")) as Record<string, unknown>; } catch { raw = undefined; }
   grade(LINES[1], display?.ended === true && display.lifecycleUid === LIFECYCLE && raw !== undefined && raw.held !== true && exited,
     { display: display ?? null, rawHeld: raw?.held ?? null, custodianExited: exited });
+  const recorded = readRecordedSeatExit(root, rec.id)?.requested === true;
+  rmSync(join(dirname(recordPath(root, rec.id)), "exit.json"));
+  const missing = readRecordedSeatExit(root, rec.id)?.requested === true;
+  grade(LINES[5], recorded && missing, { recorded, missing });
 }
 
 async function guards(): Promise<void> {

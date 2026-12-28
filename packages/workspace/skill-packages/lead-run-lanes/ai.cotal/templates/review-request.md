@@ -1,0 +1,7 @@
+- **Exact version:** <identifier>, found at <where>. Please look it up yourself.
+- **Question:** What does this accept that it should not, and what does it refuse that it should accept?
+- **Included:**
+- **Not included:**
+- **Your place to work:** <where>. The version is ready there, and you can run it. Do not change the work itself.
+- **Send your result to:** <where>. Please send it yourself, and put your evidence <where>.
+- **Form:** "accepted", or a list of problems with place, effect and how to see it. If you can check it, say whether the unchanged version has the problem too. Say what you tried out, what you only read and what you could not check.

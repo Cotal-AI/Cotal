@@ -1,55 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accountHost, installerLink, installerName, newerVersion, releaseUrl, updateNotice, updatePolicy, updateSummary, type UpdateStatus } from "../src/updates";
+import { installerLink, installerName, lastChecked, newerVersion, releaseUpdateRow, releaseUrl } from "../src/updates.ts";
 
-test("account labels recognize both Cloud auth URLs without branding custom providers", () => {
-  assert.equal(accountHost("https://cotal.cloud/api/auth"), "Cotal Cloud, cotal.cloud");
-  assert.equal(accountHost("https://cloud.cotal.ai/api/auth"), "Cotal Cloud, cloud.cotal.ai");
-  assert.equal(accountHost("https://example.com/api/auth"), "example.com");
-  assert.equal(accountHost("https://cotal.cloud/other"), "cotal.cloud");
-  assert.equal(accountHost(undefined), "No account selected");
-});
-
-const status: UpdateStatus = { channel: "desktop", current: "0.160.5", latest: "0.161.0", automatic: true, notify: true, lastCheck: "2026-11-11T22:00:00Z", lastResult: "available" };
-
-for (const [result, current, summary] of [
-  ["version 0.161.0 failed twice; waiting for a newer version or manual update", "0.160.5", "Cotal couldn't install version 0.161.0 automatically and won't try this version again. Open the release page to install it yourself."],
-  ["automatic updates paused: installed 0.161.0; reconcile failed: diagnostic", "0.161.0", "Cotal 0.161.0 is installed, but setup didn't finish. Choose Repair to check the background service."],
-  ["Windows automatic update refused: updater exited with 1; inspect update-attempt.log; retrying automatically", "0.160.5", "Cotal couldn't install version 0.161.0 automatically. It will try again."],
-  // The person installed it another way since.
-  ["version 0.161.0 failed twice; waiting for a newer version or manual update", "0.161.0", "You are up to date."],
-  ["registry latest unavailable", "0.161.0", "The update check failed. Try again."],
-]) test(`daemon update summary on ${current}: ${result.split(";")[0]}`, () => {
-  assert.equal(updateSummary({ ...status, channel: "npm", current, lastResult: result }, current), summary);
-});
-test("desktop notice tracks app version and Later hides only that release", () => {
-  assert.equal(updateNotice(status, "0.160.5"), "0.161.0");
-  assert.equal(updateNotice(status, "0.160.5", "0.161.0"), undefined);
-  assert.equal(updateNotice({ ...status, latest: "0.161.1" }, "0.160.5", "0.161.0"), "0.161.1");
-  assert.equal(updateNotice(status, "0.161.0"), undefined);
-  assert.equal(updateNotice({ ...status, notify: false }, "0.160.5"), undefined);
-  assert.equal(updateNotice({ ...status, channel: "npm" }, "0.160.5"), undefined);
-});
-test("update summary covers available current unchecked and failed", () => {
-  assert.equal(updateSummary(status, "0.160.5"), "Version 0.161.0 is available.");
-  assert.equal(updateSummary({ ...status, latest: "0.160.5" }, "0.160.5"), "You are up to date.");
-  assert.equal(updateSummary({ ...status, latest: undefined, lastResult: "check failed" }, "0.160.5"), "The update check failed. Try again.");
-  assert.equal(newerVersion("0.9.0", "0.10.0"), false);
-  assert.equal(newerVersion("0.10.1", "0.10.0"), true);
-});
-test("each platform explains the control that can actually work", () => {
-  for (const platform of ["darwin", "win32", "linux"]) {
-    assert.equal(updatePolicy("desktop", platform).label, "Notify me about updates");
-    assert.equal(updatePolicy("desktop", platform, true).label, "Install updates automatically");
-    assert.match(updatePolicy("desktop", platform, true).description, /downloads verified desktop updates/);
-  }
-  assert.equal(updatePolicy("npm", "linux").label, "Install updates automatically");
-  for (const platform of ["darwin", "win32"]) assert.equal(updatePolicy("npm", platform).label, "Notify me about updates");
-  for (const automatic of [true, false]) {
-    const observed = { ...status, automatic };
-    assert.equal(updateNotice(observed, "0.160.5"), status.latest);
-  }
-});
 test("installer links require an observed matching release asset", () => {
   for (const [platform, arch, name, linuxPackage] of [["darwin", "arm64", "Cotal_0.161.0_aarch64.dmg"], ["darwin", "x64", "Cotal_0.161.0_x64.dmg"], ["win32", "x64", "Cotal_0.161.0_x64-setup.exe"], ["linux", "x64", "Cotal_0.161.0_amd64.deb", "deb"], ["linux", "x64", "Cotal-0.161.0-1.x86_64.rpm", "rpm"]] as const) {
     const url = `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}`;
@@ -65,4 +17,18 @@ test("installer links require an observed matching release asset", () => {
   assert.equal(installerLink("0.161.0", "linux", "arm64", []).url, releaseUrl("0.161.0"));
   assert.equal(installerLink("0.161.0", "win32", "arm64", []).label, "Open release page");
   assert.throws(() => releaseUrl("../latest"));
+});
+
+test("a version is newer only when it is a plain higher version", () => {
+  assert.equal(newerVersion("0.10.0", "0.9.9"), true);
+  for (const [latest, current] of [["0.9.9", "0.9.9"], ["0.9.8", "0.9.9"], [undefined, "0.9.9"], ["1.0.0-beta", "0.9.9"], ["1.0.0", "unknown"]] as const) assert.equal(newerVersion(latest, current), false, `${latest} over ${current}`);
+});
+
+test("a failed check is said beside the version that is already known", () => {
+  const at = Date.UTC(2026, 11, 25);
+  assert.equal(releaseUpdateRow({ version: "0.161.0", checkedAt: at }, "0.160.5", "0.161.0").summary, "Version 0.161.0 is available.");
+  assert.deepEqual(releaseUpdateRow({ version: "0.161.0", failure: "Cotal could not check for updates.", checkedAt: at }, "0.160.5", "0.161.0"), { summary: "Version 0.161.0 is available.", lastCheck: "Cotal could not check for updates." });
+  assert.equal(releaseUpdateRow({ failure: "x", checkedAt: at }, "0.160.5", undefined).summary, "The update check failed.");
+  assert.equal(releaseUpdateRow({ version: "0.160.5", checkedAt: at }, "0.160.5", "0.160.5").summary, "You are up to date.");
+  assert.equal(lastChecked(undefined), "Not checked yet");
 });

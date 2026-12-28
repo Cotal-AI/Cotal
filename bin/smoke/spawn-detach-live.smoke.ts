@@ -54,9 +54,15 @@ const TSX = join(import.meta.dirname, "..", "..", "node_modules", ".bin", "tsx")
 
 let pass = 0;
 const kids: ChildProcess[] = [];
+/** What the terminal of each launch printed, shown when a cell fails. */
+const terminals = new Map<string, string>();
 let releaseBroker: (() => void) | undefined;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
-  if (!cond) throw new Error(`FAIL: ${name}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
+  if (!cond) {
+    const last = [...terminals].at(-1);
+    if (last) console.error(`--- terminal of ${last[0]}\n${last[1].slice(-6000)}\n---`);
+    throw new Error(`FAIL: ${name}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
+  }
   pass++;
   console.log(`  ✓ ${name}`);
 };
@@ -243,6 +249,15 @@ try {
 
   mgr = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot });
   await mgr.start();
+  const { runtime } = mgr as unknown as { runtime: { spawn(name: string, ...rest: unknown[]): AgentHandle } };
+  const spawnSeat = runtime.spawn.bind(runtime);
+  runtime.spawn = (name, ...rest) => {
+    const handle = spawnSeat(name, ...rest);
+    terminals.delete(name);
+    terminals.set(name, "");
+    handle.attach().onData((data) => terminals.set(name, terminals.get(name)! + data.toString("utf8")));
+    return handle;
+  };
 
   // Exercise the real wrapper connectors through the CLI, manager and PTY, without provider calls.
   const fakeBin = join(workspaceRoot, "fake-bin");
@@ -896,7 +911,7 @@ try {
       ok("and its Next names the seat's space and broker, never a reattach", scopedHints(refusal?.remedy ?? "") && !/reattach/.test(refusal?.remedy ?? ""), said);
       for (const name of ["pane", "pane2", "ptyseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
-      await mgr2.stop().catch(() => {});
+      await mgr2.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -994,7 +1009,7 @@ try {
       for (const name of ["oldpane0", "oldpane1", "oldpane2", "oldpane3", "brokenseat"]) await capture(() => run("stop", ["--name", name, "--space", SPACE]));
     } finally {
       process.exitCode = exitBefore;
-      await mgr3.stop().catch(() => {});
+      await mgr3.stop({ withAgents: true }).catch(() => {});
     }
   }
 
@@ -1119,7 +1134,7 @@ try {
 
   console.log(`\nspawn-detach live e2e: ${pass} checks passed`);
 } finally {
-  await mgr?.stop().catch(() => {});
+  await mgr?.stop({ withAgents: true }).catch(() => {});
   console.log("spawn-detach:live manager-stop-returned");
   await Promise.all(kids.map((k) => {
     k.kill("SIGKILL");

@@ -4,12 +4,13 @@ import { loginViaDaemon, type LoginOptions, type LoginReply } from "./client.js"
 import { createLoginCoordinator } from "./login.js";
 import type { LoginResult } from "./protocol.js";
 
-async function withLoginSignals<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function withLoginSignals<T>(run: (signal: AbortSignal) => Promise<T>, stop?: AbortSignal): Promise<T> {
   const abort = new AbortController();
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  const removeHandlers = () => { for (const signal of signals) process.off(signal, onSignal); };
+  const removeHandlers = () => { for (const signal of signals) process.off(signal, onSignal); stop?.removeEventListener("abort", onSignal); };
   const onSignal = () => { removeHandlers(); abort.abort(); };
   for (const signal of signals) process.once(signal, onSignal);
+  if (stop?.aborted) onSignal(); else stop?.addEventListener("abort", onSignal, { once: true });
   try {
     return await run(abort.signal);
   } finally {
@@ -42,9 +43,9 @@ export function refuseSignInWithoutInput(): void {
 }
 
 /** Keep the command alive until the daemon answers cancellation, then restore signal handling. */
-export async function loginFromCli(opts: Omit<LoginOptions, "signal">) {
+export async function loginFromCli(opts: LoginOptions) {
   refuseSignInWithoutInput();
-  const reply: LoginReply = await withLoginSignals(signal => loginViaDaemon({ ...opts, signal }));
+  const reply: LoginReply = await withLoginSignals(signal => loginViaDaemon({ ...opts, signal }), opts.signal);
   if (!reply.ok && reply.code === "ABANDONED") {
     throw new CommandFailure("refused", "USAGE_INVALID", reply.message, { selfContained: true, native: { code: reply.code } });
   }

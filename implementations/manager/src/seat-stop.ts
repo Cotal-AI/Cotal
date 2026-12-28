@@ -9,6 +9,7 @@ import { noteModelSet } from "./seat-model.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { FreeSlotCause, Manager } from "./manager.js";
 import type { TeardownTarget } from "./retirement.js";
+import type { FailedReplacement } from "./sleep.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -33,8 +34,8 @@ export const DEPROVISION_TIMEOUT_MS = 15_000;
  *  discipline: a new stop kind without a renderer is a type error too. */
 const FREE_SLOT_CAUSE_TEXT: Record<Exclude<FreeSlotCause, FreeSlotStopCause>, string> = {
   "process-exit": "its own process exited and this manager did not stop it",
-  "pi-crash-loop": "this manager retired it after a Pi crash loop",
-  "pi-recovery-failed": "this manager retired it after Pi session recovery failed",
+  "pi-crash-loop": "this manager retired it after a crash loop",
+  "pi-recovery-failed": "this manager retired it after its session recovery failed",
   "supervise-crash-loop": "this manager retired it after its supervise restart budget was spent",
   "supervise-recovery-failed": "this manager retired it after a supervised restart failed",
   "session-bind-failed": "this manager stopped it: its host session could not be bound at launch",
@@ -312,8 +313,9 @@ export class SeatStop {
     void this.awaitHandleExit(a.handle)
       .then(() => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
-        this.freeSlot(a, floor, cause, true);
-      }) // no-op once an accepted stop already freed it
+        this.freeSlot(a, floor, cause, true); // no-op once an accepted stop already freed it
+        this.retirement.seatExited(a);
+      })
       .catch((e) => {
         this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
         const detail = provesRecordedProcesses(a) ? this.recordedStopRefusal(a, e) : `accepted stop could not prove exit: ${rejectionText(e)}`;
@@ -478,13 +480,16 @@ export class SeatStop {
       if (child.spawner !== parentId) continue;
       this.reapChildrenOf(this.managedPrincipal(child));
       const cause = { kind: "stopped-reap", parent: parentId } as const;
+      // A child that is already being stopped has its start ended by whoever stops it.
+      const ending = child.terminalizing === true;
       this.stopHandle(child, false, cause);
       this.trackStoppedHandle(child, true, cause, true);
+      if (!ending) void this.cancelAgentGoal(child.name, "terminate", cause);
     }
   }
 
   /** A managed agent's process exited: on its own (crash, /exit, finished), or after a stop this
-   *  manager started, whose recorded cause then frees the slot. Continuation-capable Pi seats
+   *  manager started, whose recorded cause then frees the slot. Continuation-capable seats
    *  restart in place after readiness; a spawn carrying `supervise` restarts any connector the same
    *  way, without classifying a session-state file. Every other exit follows the existing terminal
    *  path. */
@@ -502,21 +507,44 @@ export class SeatStop {
     // A Linux pty seat whose stop was requested is freed by that stop, once the processes it recorded
     // have ended, and not by the launcher's own exit.
     if (a.terminalizing && provesRecordedProcesses(a)) return;
+    // Without a runtime-owned work-exit proof, keep an exited Hermes seat for an explicit wake.
+    if (!a.terminalizing && a.agent === "hermes" && a.restart?.armed && a.restart.sessionStatePath && !a.handle.waitForWorkExit) {
+      this.retireAfterExit(a, a.stopCause ?? "process-exit");
+      return;
+    }
     if (a.restart?.armed && !a.terminalizing) {
       if (a.restart.policy !== undefined) {
         this.recoverManagedSession(a);
         return;
       }
+      let status: ReturnType<SeatStopDeps["readManagedSessionState"]>["status"] | undefined;
       try {
-        if (this.readManagedSessionState(a).status === "running") {
-          this.recoverManagedSession(a);
-          return;
-        }
+        status = this.readManagedSessionState(a).status;
       } catch (error) {
-        console.error(`! ${a.name}: cannot classify Pi process exit for recovery: ${rejectionText(error)} - retiring the seat`);
+        console.error(`! ${a.name}: cannot tell from its session state whether to recover it: ${rejectionText(error)}`);
+      }
+      if (status === "quit") {
+        this.reapExitedAgent(a, "process-exit");
+        return;
+      }
+      if (status === "running") {
+        this.recoverManagedSession(a);
+        return;
       }
     }
-    this.freeSlot(a, true, a.stopCause ?? "process-exit");
+    this.retireAfterExit(a, a.stopCause ?? "process-exit");
+  }
+
+  retireAfterExit(a: ManagedAgent, cause: FreeSlotCause, replacement?: FailedReplacement, stoppedSessionId?: string): void {
+    const retire = (refusal?: string): void => {
+      if (refusal) console.error(`! ${a.name}: not kept after exit: ${refusal}`);
+      this.reapExitedAgent(a, cause);
+    };
+    if (!this.deps.sleep().keepAfterExit(a, retire, replacement, stoppedSessionId)) retire();
+  }
+
+  private reapExitedAgent(a: ManagedAgent, cause: FreeSlotCause): void {
+    this.freeSlot(a, true, a.stopCause ?? cause);
     this.reapChildrenOf(this.managedPrincipal(a));
   }
 
@@ -573,14 +601,13 @@ export class SeatStop {
     if (windows || recorded || sleep.needsStopProof(a)) {
       const stop = windows ? this.stopWindowsSeat(a, graceful, trackNonAdmin, cause)
         : this.stopWithExitProof(a, graceful, trackNonAdmin, cause, `${a.name}'s stop did not prove exit; custody was kept`, recorded);
-      return stop.then(() => {
-        void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate");
-        return { ok: true, data: { name: a.name, stopped: true, graceful } };
-      });
+      // A start this stop cut short ends when the stop does, also when its exit was not proved.
+      return stop.finally(() => { void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate", cause); })
+        .then(() => ({ ok: true, data: { name: a.name, stopped: true, graceful } }));
     }
     this.stopHandle(a, graceful, cause);
     this.trackStoppedHandle(a, trackNonAdmin, cause);
-    void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate"); // Cancel a live spawn goal
+    void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate", cause); // Cancel a live spawn goal
     return { ok: true, data: { name: a.name, stopped: true, graceful } };
   }
 
@@ -649,22 +676,24 @@ export class SeatStop {
     return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
   }
 
-  /** Settle race: a despawn MID-GOAL drives the goal's cancel terminal - transition to
+  /** Settle race: a stop MID-GOAL drives the goal's cancel terminal - transition to
    *  `cancelling`, then commit the `cancel` cause on the goal-writer connection. First-terminal-fact
    *  wins: if the readiness outcome already committed (succeeded/failed/uncertain) the transition or
    *  the create-only commit loses gracefully and the readiness terminal stands. Fire-and-forget from
-   *  despawn (the process teardown is authoritative for the agent; this settles the GOAL honestly).
-   *  Cancel rides the despawn's own authorizeNamed reach - there is no cancel-by-goalId. */
-  async cancelAgentGoal(name: string, mode: "graceful" | "terminate"): Promise<void> {
+   *  the stop (the process teardown is authoritative for the agent; this settles the GOAL honestly).
+   *  Cancel rides the stop's own authorization - there is no cancel-by-goalId. The start it ends says
+   *  nothing itself, so the first stop of a seat calls this; one nobody asked for by name says why. */
+  async cancelAgentGoal(name: string, mode: "graceful" | "terminate", cause: FreeSlotStopCause): Promise<void> {
     const gw = this.parts.goalWriter.goalWriter;
     const ref = this.agentGoals.get(name);
     if (!gw || !ref) return;
     this.agentGoals.delete(name);
     const epoch = this.parts.servePlane.serviceServe?.grant.epoch ?? 0;
+    const data = cause.kind === "stopped-reap" || cause.kind === "stopped-self" ? { cancelledBy: "manager", reason: onceStopReason(cause) } : { cancelledBy: "despawn" };
     try {
       await this.assertGoalWriterEpochCurrent(epoch); // a superseded corpse never commits a cancel terminal either
       await transitionGoal(gw.ctx, ref, "cancelling", { fields: { cancelMode: mode } });
-      const r = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data: { cancelledBy: "despawn" }, committer: { instanceId: this.managerInstanceId, epoch } });
+      const r = await commitGoalResult(gw.ctx, { ref, now: Date.now(), cause: "cancel", data, committer: { instanceId: this.managerInstanceId, epoch } });
       this.parts.spawnGoal.expireGoalAcceptance(ref);
       this.emitGoalProgress(ref, epoch, { phase: "terminal", state: r.fact.state, ...(r.fact.data !== undefined ? { data: r.fact.data } : {}) });
       await clearGoalIndex(gw.ctx, ref); // terminal reached - the successor never reconciles it
@@ -678,15 +707,17 @@ export class SeatStop {
    *  hold or a RETIRED static incarnation refuses even with a tier-valid JWT (the
    *  copied-credential vector — its subject can never collide with a successor's, so this match
    *  is non-forgeable); any OTHER principal is not a managed lifecycle (an operator instrument:
-   *  the credential tier governs, exactly as before). Never name alone, never a payload field. */
-  lifecycleMembershipRefusal(caller: string): string | undefined {
+   *  the credential tier governs, exactly as before). Never name alone, never a payload field.
+   *  With `lifecycleUid` only that lifecycle of the principal counts, so an earlier agent of the
+   *  same name whose retirement is pending says nothing about this one. */
+  lifecycleMembershipRefusal(caller: string, lifecycleUid?: string): string | undefined {
     for (const a of this.agents.values()) {
-      if (this.managedPrincipal(a) === caller)
+      if (this.managedPrincipal(a) === caller && (lifecycleUid ?? a.lifecycleUid) === a.lifecycleUid)
         return a.terminalizing
           ? `the caller's lifecycle ${a.lifecycleUid} is terminalizing; control is refused from the first terminal step`
           : undefined;
     }
-    return this.retirement.membershipRefusal(caller);
+    return this.retirement.membershipRefusal(caller, lifecycleUid);
   }
 
   /** Purge the space's retained message backlog (chat, optionally DMs). Privileged — the manager mints a

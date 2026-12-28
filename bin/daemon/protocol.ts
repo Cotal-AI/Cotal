@@ -4,7 +4,8 @@
  * A request names `{ v, id, op }` plus exactly the fields its op declares. Any other key, any other
  * version, an unknown op, a field of the wrong shape, a line that is not a JSON object, or a line
  * over {@link MAX_LINE_BYTES} is refused before any effect, with a typed error. Responses echo the
- * request id when one could be read. An oversized line closes the connection after its refusal,
+ * request id when one could be read. A `space-intent` that takes a turn-on back names it by its id, so
+ * another turn-on of that space is refused under the same id for ten minutes. An oversized line closes the connection after its refusal,
  * including an incomplete tail after earlier valid requests. The limit includes the newline.
  *
  * Sign-in and status streams: `login-start` answers with one `login-prompt` event, then one
@@ -16,11 +17,13 @@
  */
 import { computerName } from "./name-validation.js";
 import type { AccountComputerStatus } from "./account-state.js";
-import { normalizeIdpUrl, type DaemonLogoutCoordinator } from "@cotal-ai/auth";
+import type { DaemonLogoutCoordinator } from "@cotal-ai/auth";
+import { normalizeIdpUrl } from "@cotal-ai/auth/provider";
 import type { UnconfirmedConversation } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
+import type { ManagerStartStep } from "./manager-start-progress.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 
 const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-disconnect-review", "service-status", "daemon-handoff", "ack"] as const;
@@ -50,7 +53,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "service-hold-admission": { required: [], optional: [] },
   "restore-lifetime": { required: [], optional: [] },
   "space-recover": { required: ["space", "candidate", "holder"], optional: [] },
-  "space-intent": { required: ["space", "enabled"], optional: [] },
+  "space-intent": { required: ["space", "enabled"], optional: ["undoes"] },
   "agent-stop": { required: ["space", "lifecycleUid"], optional: [] },
   "agent-terminal": { required: ["space", "lifecycleUid"], optional: [] },
   name: { required: [], optional: ["name"] },
@@ -69,7 +72,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "logout-repair": { required: ["idp", "targets"], optional: [] },
   logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress", "reviewed"] },
   "login-cancel": { required: ["attempt"], optional: [] },
-  "connect-check": { required: ["space"], optional: [] },
+  "connect-check": { required: ["space"], optional: ["hosting"] },
   register: { required: ["space"], optional: ["repair"] },
   "register-again": { required: ["space"], optional: [] },
   "service-connect": { required: ["space"], optional: [] },
@@ -190,7 +193,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-hold-admission" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "restore-lifetime" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-intent"; readonly space: string; readonly enabled: boolean; /** The request that turned the space on, which is cancelled. */ readonly undoes?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-start"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string; readonly withdrawnOnly?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string; readonly afterRemoval?: true }
@@ -205,7 +208,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "status-watch" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-start"; readonly idp: string; readonly clientId?: string; readonly discoveryPins?: { url: string; issuer: string; audience: string } }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-cancel"; readonly attempt: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connect-check"; readonly space: string }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connect-check"; readonly space: string; readonly hosting?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string; readonly repair?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register-again"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-connect"; readonly space: string }
@@ -294,6 +297,8 @@ export interface HostedAgent {
   readonly cwd: string;
   readonly startedAt: string;
   readonly state: "running" | "exited";
+  /** Present for an agent that runs without a terminal, so there is none to open. */
+  readonly terminal?: false;
 }
 
 export type HostedAgents = { readonly space: string; readonly observedAt: string } & (
@@ -327,8 +332,13 @@ export interface HostedManager {
   readonly restarts: number;
   /** How many times in a row the agent host exited at start since it last answered. Present only while it is starting or restarting. */
   readonly exitsInARow?: number;
-  readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
-  readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
+  /** How far this start is. `step` is the part that it is in, and `done` of `total` how far that part is. `startedAt` is when this attempt began. */
+  readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string; readonly startedAt?: string;
+    readonly step?: ManagerStartStep; readonly done?: number; readonly total?: number };
+  /** When the service starts this agent host again by itself. Present only while it waits to do that. */
+  readonly nextTryAt?: string;
+  /** What a start waits for before the agent host's program runs. `connectors` and `program` stand there once that takes more than a moment. */
+  readonly startupPhase?: { readonly kind: "connector-repair" | "connectors" | "program"; readonly startedAt: string };
   readonly unitUnconfirmedSince?: number;
   readonly reason?: string;
   readonly lastRefusal?: string;
@@ -379,6 +389,11 @@ export type ConnectCheckResult =
   | { readonly outcome: "local-state-error"; readonly space: string; readonly message: string; readonly remedy?: string; readonly reason?: "saved-service-identity" | "saved-service-request" }
   | { readonly outcome: "account-mismatch"; readonly space: string; readonly pinnedAccountPublicKey: string; readonly observedAccountPublicKey: string; readonly message: string }
   | { readonly outcome: "ready-to-register"; readonly space: string; readonly endpoint: string; readonly instanceId: string; readonly accountPublicKey: string; readonly message: string };
+
+/** The answer to `connect-check` with `hosting`: whether this machine may run an agent host in the space. It never writes anything. */
+export type HostingCheckResult =
+  | Exclude<ConnectCheckResult, { outcome: "ready-to-register" }>
+  | { readonly outcome: "ready-to-host"; readonly space: string; readonly accountPublicKey: string; readonly message: string };
 
 /** The answer to `register`: the stock registration answer for the daemon's own service. None of these
  *  means connected; `registered` is not activated or serving. A readiness outcome other than
@@ -432,11 +447,11 @@ export type AgentAppVersions = { apps: Array<{ name: string } & (
 )> };
 export type AgentAppApproval = { readonly kind: "device-code"; readonly url: string; readonly userCode: string };
 export type DaemonResponse =
-  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | LogoutReview | FileAccessResult | CancelResult | ConnectCheckResult | RegisterResult | ServiceConnectionResult | ServiceDisconnectReview | { readonly argv: readonly string[] } })
+  | (Envelope & { readonly ok: true; readonly result: AgentAppVersions | AgentAppResult | HostedManager | DaemonSpaces | DaemonStatus | ServiceHoldResult | LogoutResult | LogoutReview | FileAccessResult | CancelResult | ConnectCheckResult | HostingCheckResult | RegisterResult | ServiceConnectionResult | ServiceDisconnectReview | { readonly argv: readonly string[] } })
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown>; readonly review?: LogoutReview | ServiceDisconnectReview; readonly repair?: { readonly targets: readonly FileAccessTarget[] } } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
-  /** `attempt` comes on a service sign-in's first progress frame: the id `agent-app-sign-in-cancel` names. */
+  /** `attempt` comes on the first progress frame of every agent-app change the service runs: the id `agent-app-sign-in-cancel` names. */
   | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string } & (
     { readonly attempt?: string; readonly approval?: never } | { readonly attempt: string; readonly approval: AgentAppApproval }
   ))
@@ -550,7 +565,8 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
   }
   if (op === "space-intent") {
     if (!isDaemonSpaceName(obj.space) || typeof obj.enabled !== "boolean") return bad(id, "space and enabled must name a space and a boolean");
-    return { ok: true, request: { v, id, op, space: obj.space, enabled: obj.enabled } };
+    if (obj.undoes !== undefined && (obj.enabled || typeof obj.undoes !== "string" || !ID_PATTERN.test(obj.undoes))) return bad(id, "undoes must name the request that turned the space on");
+    return { ok: true, request: { v, id, op, space: obj.space, enabled: obj.enabled, ...(obj.undoes !== undefined ? { undoes: obj.undoes } : {}) } };
   }
   if (op === "agent-stop" || op === "agent-terminal") {
     if (!isDaemonSpaceName(obj.space) || !isAgentLifecycleUid(obj.lifecycleUid)) return bad(id, "invalid local agent selection");
@@ -604,6 +620,10 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     if (op === "manager-repair-cleanup" && obj.withdrawnOnly !== undefined) {
       if (obj.withdrawnOnly !== true) return bad(id, "withdrawnOnly must be true when present");
       return { ok: true, request: { v, id, op, space: obj.space, withdrawnOnly: true } };
+    }
+    if (op === "connect-check" && obj.hosting !== undefined) {
+      if (obj.hosting !== true) return bad(id, "hosting must be true when present");
+      return { ok: true, request: { v, id, op, space: obj.space, hosting: true } };
     }
     if (op === "register" && obj.repair !== undefined) {
       if (obj.repair !== true) return bad(id, "repair must be true when present");

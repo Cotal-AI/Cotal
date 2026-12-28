@@ -1499,6 +1499,8 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 `, { mode: 0o700 });
+  // Without an answer about the login a launch always asks for a scope, also when the suite runs over SSH.
+  writeFileSync(join(bin, "loginctl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   const runtime = mkdtempSync(join(tmpdir(), "unit-")), socket = createServer();
   const ready = once(socket, "listening");
   const close = async () => {

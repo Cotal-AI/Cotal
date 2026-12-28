@@ -3,11 +3,13 @@
  *  remembers who asked what. The mesh agent keeps one forwarder per public member. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  normalizeMentions, principalKey, assertLifecycleToken,
+  normalizeMentions, parsePrincipalKey, principalKey, assertLifecycleToken,
   isConcreteChannel,
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
   type AnycastStatus,
+  type ArtifactsShareRecipient,
+  type ChannelAccess,
   assertValidRole,
   type Part,
   type Presence,
@@ -18,11 +20,16 @@ import type { MeshAgentOptions } from "./agent-support.js";
 import type { InboxItem } from "./agent-inbox.js";
 import type { Correlation, MeshAgent } from "./agent.js";
 import type { LogicPort } from "./agent-port.js";
+import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
+import { channelAccessNotice, defaultPostChannel, outsideChannelAccess, PostRefused } from "./channel-access.js";
 
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
-const MAX_CORRELATIONS = 1024;
+export const MAX_CORRELATIONS = 1024;
 const MAX_REPLY_EXCERPT = 120;
+/** Which of the peer's messages a DM answers: the one `replyTo` names, none with `newConversation`,
+ *  else see {@link AgentMessaging.answering}. */
+export interface DmOptions { replyTo?: string; newConversation?: boolean }
 /** A copy of an excerpt that holds only its own text. V8 keeps a slice as a view of the whole message
  *  and an appended string as a chain of its parts. UTF-16 keeps half a surrogate pair as it is. */
 const ownCopy = (excerpt: string): string => Buffer.from(excerpt, "utf16le").toString("utf16le");
@@ -81,8 +88,25 @@ export interface AgentMessagingDeps {
   id: () => MeshAgent["id"];
   readRoster: (...args: Parameters<MeshAgent["readRoster"]>) => ReturnType<MeshAgent["readRoster"]>;
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
+  settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
   roleHolders: (...args: Parameters<MeshAgent["roleHolders"]>) => ReturnType<MeshAgent["roleHolders"]>;
   unanswered: () => MeshAgent["unanswered"];
+}
+
+/** `parts` builds the message's parts once the recipient is known and before anything is sent, so a file is
+ *  shared first. If it throws, no DM goes out. */
+export interface DmOptions { replyTo?: string; parts?: (recipient: ArtifactsShareRecipient) => Promise<Part[]> }
+
+/** The peer was started again after it was picked, so the message was held back before it was published. */
+export class PeerStartedAgain extends Error {
+  constructor(name: string) { super(`"${name}" was started again in the meantime, so the message was not sent`); }
+}
+
+/** The recipient of a DM, with the lifecycle it shows in its presence. One that is away shows none. */
+function asRecipient(id: string, lifecycleUid: string | undefined): ArtifactsShareRecipient {
+  const who = parsePrincipalKey(id);
+  if (who === null) throw new Error(`"${id}" names no agent of a signed-in space, so no file can be shared with it`);
+  return { owner: who.owner, actor: who.actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) };
 }
 
 /** The messaging members of a mesh agent, over the agent's own inputs. */
@@ -100,6 +124,9 @@ export class AgentMessaging {
   private roleHolders(...args: Parameters<MeshAgent["roleHolders"]>): ReturnType<MeshAgent["roleHolders"]> { return this.deps.roleHolders(...args); }
   private get unanswered() { return this.deps.unanswered(); }
   private _contextId: string | undefined;
+  /** By message id, oldest first: messages from peers that wait for no answer and can still be named in
+   *  `replyTo` (bounded). One got its answer, or answered a question of ours. */
+  readonly answered = new Map<string, { fromId: string; contextId?: string }>();
   /** The per-call correlation a {@link withCorrelation} scope binds for the sends inside it. */
   private readonly correlation = new AsyncLocalStorage<Correlation>();
   /** By sender id, least recently heard first: the display name of each peer that sent us a DM or
@@ -166,17 +193,23 @@ export class AgentMessaging {
 
   /** The correlation a send carries, and the question it asks (a `contextId` the caller's scope
    *  owns, which {@link recordQuestion} remembers). `answered` is the message a DM answers: a reply
-   *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
-  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
+   *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). A DM that
+   *  starts a `newConversation` leaves the message the scope answers alone. */
+  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string, newConversation = false): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
-    const bound = recipientId !== undefined && c?.replyTo ? this.unanswered.get(c.replyTo) : undefined;
+    const bound = recipientId !== undefined && c?.replyTo ? this.known(c.replyTo) : undefined;
     // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
-    if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
+    if (!newConversation && c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
     if (answered?.contextId) return { stamp: { replyTo: answered.id, contextId: answered.contextId } };
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
     const own = c?.replyTo ? undefined : c?.contextId;
     return { stamp: { replyTo: answered?.id, contextId: own ?? this._contextId }, own };
+  }
+
+  /** A message from a peer that a DM can still name, whether or not it waits for an answer. */
+  private known(id: string): { fromId: string; contextId?: string } | undefined {
+    return this.unanswered.get(id) ?? this.answered.get(id);
   }
 
   /** Remember a question this seat asked, so {@link answersQuestion} can recognize its answer. */
@@ -187,23 +220,24 @@ export class AgentMessaging {
     if (this.asked.size > MAX_CORRELATIONS) this.asked.delete(this.asked.keys().next().value!);
   }
 
-  /** The unanswered message a DM to `peerId` answers. `replyTo` names it, and must be a message
-   *  from that peer that is still waiting for an answer. Otherwise the scope's `replyTo` names it if
-   *  it is that peer's, else it is the oldest one from that peer no other DM in flight is answering.
+  /** The message a DM to `peerId` answers. `replyTo` names it, and must be a message from that peer. It
+   *  can already have an answer, because an answer can take several DMs. Otherwise the scope's
+   *  `replyTo` names it if it is that peer's, else it is the oldest one from that peer that still
+   *  waits and that no other DM in flight is answering.
    *  The oldest is taken only while all of that peer's waiting messages, including those a DM in
    *  flight is answering, share one conversation (`contextId`): across several, a guess could put
    *  the answer in the wrong conversation, so the DM is refused with the list to choose from. A
    *  caller with its own `contextId` answers only in the conversation its scope names. */
   private answering(peerId: string, replyTo?: string): { id: string; contextId?: string } | undefined {
     if (replyTo) {
-      const e = this.unanswered.get(replyTo);
+      const e = this.known(replyTo);
       if (!e || e.fromId !== peerId)
-        throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that is waiting for an answer`);
+        throw new Error(`replyTo "${attributionSafe(replyTo)}" is not a message from this peer that this session knows`);
       return { id: replyTo, contextId: e.contextId };
     }
     const c = this.correlation.getStore();
     if (c?.replyTo) {
-      const e = this.unanswered.get(c.replyTo);
+      const e = this.known(c.replyTo);
       return e && e.fromId === peerId ? { id: c.replyTo, contextId: e.contextId } : undefined;
     }
     if (c?.contextId && c.peerId !== peerId) return undefined;
@@ -213,7 +247,7 @@ export class AgentMessaging {
       const list = waiting.map(([id, e]) => `  • replyTo: ${attributionSafe(id)} — "${attributionSafe(e.text ?? "")}"`);
       throw new Error(
         `this peer has messages from more than one conversation waiting for an answer. Re-send with ` +
-          `"replyTo" set to the id of the one this answers:\n${list.join("\n")}`,
+          `"replyTo" set to the id of the one this answers, or with "newConversation": true when it answers none of them:\n${list.join("\n")}`,
       );
     }
     const first = waiting.find(([, e]) => !e.pending);
@@ -224,21 +258,33 @@ export class AgentMessaging {
    *  and it waits for an answer unless it answers our own question. */
   noteDirected(item: InboxItem): void {
     if (item.kind !== "dm" && item.kind !== "anycast") return;
-    this.senders.delete(item.fromId);
-    this.senders.set(item.fromId, item.fromName);
-    if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
-    if (!item.historical && item.id !== "" && !this.answersQuestion(item)) {
-      // A DM back to this peer answers it (see dm()). An answer to our own question needs none.
+    // A role request of this session can come back to it. That makes it no peer.
+    if (item.fromId !== this.id) {
+      this.senders.delete(item.fromId);
+      this.senders.set(item.fromId, item.fromName);
+      if (this.senders.size > MAX_CORRELATIONS) this.senders.delete(this.senders.keys().next().value!);
+    }
+    if (item.historical || item.id === "") return;
+    // An answer to our own question needs none.
+    if (this.answersQuestion(item)) this.noteAnswered(item.id, item);
+    else {
+      // A DM back to this peer answers it (see dm()).
       this.unanswered.set(item.id, { fromId: item.fromId, contextId: item.contextId, text: ownCopy(item.text.slice(0, 80)) });
       if (this.unanswered.size > MAX_CORRELATIONS) this.unanswered.delete(this.unanswered.keys().next().value!);
     }
   }
 
+  private noteAnswered(id: string, { fromId, contextId }: { fromId: string; contextId?: string }): void {
+    this.answered.delete(id);
+    this.answered.set(id, { fromId, contextId });
+    if (this.answered.size > MAX_CORRELATIONS) this.answered.delete(this.answered.keys().next().value!);
+  }
+
   // ---- sending -------------------------------------------------------------
 
-  private async requireSendConnection(): Promise<void> {
+  private async requireSendConnection(): Promise<ChannelAccess> {
     try {
-      await this.requireConnected();
+      return await this.deps.settledChannelAccess();
     } catch (error) {
       throw new Error(`${(error as Error).message}. The message was not sent.`, { cause: error });
     }
@@ -248,16 +294,34 @@ export class AgentMessaging {
     await this.requireSendConnection();
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
-    const msg = await this.port.publish.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    const access = await this.requireSendConnection();
+    const target = channel ?? this.defaultSendTarget(access);
+    if (target !== undefined) this.requirePostChannel(target, access);
+    const msg = await this.port.publish.multicast(text, { channel: target, mentions: clean, ...this.stamp().stamp });
     this.recordSentExcerpt(msg, text);
     return msg;
   }
 
   async sendChatParts(channel: string, text: string, parts: Part[]): Promise<number> {
-    await this.requireSendConnection();
+    this.requirePostChannel(channel, await this.requireSendConnection());
     const { msg, seq } = await this.port.publish.multicastWithAck(text, { channel, parts, chatOnly: true, ...this.stamp().stamp });
     this.recordSentExcerpt(msg, text);
     return seq;
+  }
+
+  private defaultSendTarget(access: ChannelAccess): string | undefined {
+    const target = defaultPostChannel(access, this.port.read.joinedChannels(), this.port.read.channelRoutingMode());
+    if (target === undefined && access.state !== "open")
+      throw new Error(`no default channel you may post to; name a channel explicitly.${channelAccessNotice(access)}`);
+    return target;
+  }
+
+  private requirePostChannel(channel: string, access: ChannelAccess): void {
+    if (access.state === "open") return;
+    const route = this.port.read.channelRoutingMode();
+    if (hasPluginRoot(channel) && route === undefined) throw new PostRefused(ROUTING_UNKNOWN);
+    if (!access.canPost(channel, route === "isolated"))
+      throw new PostRefused(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}`);
   }
 
   /**
@@ -385,6 +449,18 @@ export class AgentMessaging {
     return resolvePeerInRoster(this.port.read.roster(), target, { selfId: this.id });
   }
 
+  /** The sender of the message `replyTo` names, when `target` is that sender's name: the one on `roster`, or
+   *  without a row there the one its last message carried. The id is authenticated, so the answer reaches it
+   *  whoever else has or had the name. */
+  private repliedSender(target: string, replyTo: string | undefined, roster: Presence[]): string | undefined {
+    const fromId = replyTo && this.known(replyTo)?.fromId, want = target.trim().toLowerCase();
+    if (!fromId || fromId === this.id) return undefined;
+    // An instance id is never read as another peer's name.
+    if (this.senders.has(target) || roster.some((p) => p.card.id === target)) return undefined;
+    const name = roster.find((p) => p.card.id === fromId)?.card.name ?? this.senders.get(fromId);
+    return name?.toLowerCase() === want ? fromId : undefined;
+  }
+
   /** #384: a peer that sent us a DM or anycast and has no roster row, by its exact id or, when the
    *  roster read succeeded, by a display name only one such sender carried. A one-shot
    *  `cotal send` never registers presence, so without this a reply to it could not be addressed. */
@@ -395,16 +471,23 @@ export class AgentMessaging {
     const want = target.trim().toLowerCase();
     // A sender rostered again under a new name has a row now, so its old name must not collide here.
     const rostered = new Set(this.port.read.roster().map((p) => p.card.id));
-    const matches = [...this.senders].filter(([id, n]) => !rostered.has(id) && n.toLowerCase() === want);
+    const matches = [...this.senders].filter(([id, n]) => !rostered.has(id) && n.toLowerCase() === want).reverse();
     // A roster row cannot hide another authenticated sender that has no presence row.
-    if (peer) matches.unshift([peer.card.id, peer.card.name]);
-    if (matches.length > 1)
+    const known = matches.length + (peer ? 1 : 0);
+    if (known > 1) {
+      const shown = (id: string, n: string) => `${shownPeerName(n, id)} (${id})`;
+      const more = matches.length > NAMED_SIMILAR ? ` and ${matches.length - NAMED_SIMILAR} more` : "";
       throw new Error(
-        `"${target}" is ambiguous - ${matches.length} known peers share that name; ` +
-          `DM by instance id instead: ${matches.map(([id, n]) => `${shownPeerName(n, id)} (${id})`).join("; ")}`,
+        `"${target}" is ambiguous - ${known} known peers share that name, so nothing was sent. ` +
+          (peer ? `On the roster: ${shown(peer.card.id, peer.card.name)}. ` : "") +
+          `Senders to this session without a roster row, newest first: ${matches.slice(0, NAMED_SIMILAR).map(([id, n]) => shown(id, n)).join("; ")}${more}. ` +
+          `To answer a message, set "replyTo" to its id. ` +
+          (peer ? `To write to the one on the roster about something else, set "newConversation": true. ` : "") +
+          `An instance id always works.`,
       );
+    }
     const match = matches[0];
-    return match && match[0] !== peer?.card.id ? { id: match[0], name: match[1] } : undefined;
+    return match && { id: match[0], name: match[1] };
   }
 
   /** Why a DM target resolved to no one, under a roster read that succeeded. A target that names this
@@ -428,7 +511,7 @@ export class AgentMessaging {
   async dm(
     target: string,
     text: string,
-    opts: { replyTo?: string } = {},
+    opts: DmOptions = {},
   ): Promise<{
     msg: CotalMessage;
     /** The roster row the target resolved to; absent when it resolved to an unrostered sender. */
@@ -438,17 +521,26 @@ export class AgentMessaging {
     /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384). */
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved";
   }> {
+    if (opts.newConversation && opts.replyTo?.trim())
+      throw new Error(`"replyTo" names the message this DM answers, and "newConversation" says it answers none. Set only one of them. Nothing was sent.`);
     await this.requireConnected();
+    // Neither can be a peer, also where one has this session's id or nothing as its display name.
+    if (!target.trim() || target.trim() === this.id) throw new Error(this.noPeer(target.trim()));
     // #384: a sender's exact id is as unambiguous as a roster id, so it is never read as a roster
     // display name; a peer that took that id as its name would otherwise receive the reply.
     // #1229: a miss is only a real "no peer" when the roster read succeeded; under a failed read the
     // target refuses naming the read's error (never "no peer"), and the DM does not go out.
     const { roster, failure } = await this.readRoster();
+    const sender = this.repliedSender(target, opts.replyTo?.trim(), roster);
+    // After a failed read only the last roster can show that the sender still has the name.
+    if (failure && sender && !roster.some((p) => p.card.id === sender)) throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
+    target = sender ?? target;
     const peer = this.senders.has(target) ? roster.find((p) => p.card.id === target) : this.resolvePeer(target);
     // #384: a target with no roster row may still be a peer that messaged us (its id is
     // authenticated), which a one-shot `cotal send` always is. The DM goes to that identity and the
     // space's DM stream keeps it, instead of refusing a reply nothing could ever deliver.
-    const held = peer?.card.id === target
+    // A DM that answers no message has no sender to miss, so the peer on the roster takes it.
+    const held = peer && (peer.card.id === target || opts.newConversation)
       ? undefined
       : this.heldSender(target, !failure, peer);
     if (!peer && !held) {
@@ -472,20 +564,32 @@ export class AgentMessaging {
     return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
   }
 
-  private async publishDm(recipient: { id: string; name: string }, text: string, opts: { replyTo?: string },
+  /** Refuse when presence shows that a peer was started again since it was picked: what was made for the run it
+   *  had then is no use to the new one. */
+  private async requireSameRun({ id, name }: { id: string; name: string }, lifecycleUid: string): Promise<void> {
+    const now = (await this.readRoster()).roster.find((p) => p.card.id === id)?.lifecycleUid;
+    if (now !== undefined && now !== lifecycleUid) throw new PeerStartedAgain(name);
+  }
+
+  private async publishDm(recipient: { id: string; name: string }, text: string, opts: DmOptions,
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
     // so a failed send leaves it to the retry.
-    const answered = this.answering(recipient.id, opts.replyTo?.trim() || undefined);
+    const answered = opts.newConversation ? undefined : this.answering(recipient.id, opts.replyTo?.trim() || undefined);
     const entry = answered && this.unanswered.get(answered.id);
-    const { stamp, own } = this.stamp(answered, recipient.id);
+    const { stamp, own } = this.stamp(answered, recipient.id, opts.newConversation);
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
-      const { msg, ack } = await this.port.publish.unicast(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
+      const parts = await opts.parts?.(asRecipient(recipient.id, addressFence?.lifecycleUid ?? peer?.lifecycleUid));
+      if (parts && peer?.lifecycleUid) await this.requireSameRun(recipient, peer.lifecycleUid);
+      const { msg, ack } = await this.port.publish.unicast(recipient.id, text, { ...stamp, ...(parts ? { parts } : {}), ...(addressFence ? { addressFence } : {}) });
       this.recordSentExcerpt(msg, text);
-      if (answered) this.unanswered.delete(answered.id);
+      if (answered) {
+        this.unanswered.delete(answered.id);
+        this.noteAnswered(answered.id, { fromId: recipient.id, contextId: answered.contextId });
+      }
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {
       if (entry) entry.pending = false;

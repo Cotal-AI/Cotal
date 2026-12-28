@@ -52,9 +52,12 @@ The host implements `GatewayHost`:
   hide or add an item, and a connection without it prints what it printed before.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
 - Optional `overview(account, agent?)` reads presence visible to the authenticated account without
-  opening or selecting a connection. Return agent rows with `name`, `status` and optional `activity`
-  (`OverviewPresence`). Filter by the display name if supplied. The gateway limits and formats the
-  reply. Throw if live presence cannot be read. Omit the method if no viewer is available.
+  opening or selecting a connection. Return a row for each participant with `name`, `status` and
+  optional `activity` (`OverviewPresence`). Set `id` to its instance ID, and `kind` to `chat session`
+  or `endpoint` for one that is no agent. `agent` is a display name or an instance ID. If you filter by
+  it, return every row that has it as its name or its ID. A row without `id` is found by name only. The
+  gateway limits and formats the reply. Throw if live presence cannot be read. Omit the method if no
+  viewer is available.
 
 `cotal_overview` with `connection_id` uses only the connection that the account owns. If the host
 implements `overview`, the caller may omit `connection_id`, and the call returns presence and activity
@@ -72,8 +75,26 @@ the service endpoint tools `cotal_endpoints`, `cotal_describe` and `cotal_invoke
 tool grants nothing: the endpoint decides each call from its caller grant for the connection's own
 identity. The MCP tool list is shared
 across connections. Each connection can call only the registered tools its host lists in
-`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
-reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
+`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The separate
+read-only tools below use their parent tool's entry in that list. The briefing
+and spawn results reflect that narrower set. The shared tool descriptions reflect what the gateway
+registers. Without `cotal_invoke`, the conversation cannot read the result of a single-job spawn.
+If a report is needed, the task prompt asks the helper to send a summary to an authorized recipient or
+channel. Starting the job again does not retrieve it.
+
+To offer separate read-only tools, add the names you want from `GATEWAY_READ_TOOLS` to `options.tools`:
+`cotal_inbox_peek`, `cotal_run_status`, `cotal_run_list`, `cotal_anycast_status` or `cotal_get_status`.
+Each call requires an owned `connection_id` and the same tool access and permissions as its parent.
+The inbox preview shows a bounded view of buffered messages and counts available role requests without
+taking them. It leaves messages and notices unread and does not recall messages held back in focus.
+The existing calls still work; `peek: true` on `cotal_inbox` can still take a role request.
+
+A new `cotal_connect` request can replace a pending request, and the host may close an older idle
+connection. `cotal_docs` uses the bundled docs by default; `refresh: true` on a page read can fetch
+from the public documentation site. `cotal_spawn` and `cotal_run` can start agents that act with the
+access their computer allows.
+
+With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
 builds a canonical proposal with core's `conversationSelection`, and hands it to `open`. Its
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the
@@ -165,7 +186,7 @@ a connection whose approved grant includes the capability each tool needs, such 
 `AgentConfig.capabilities` from the approved grant, too. Registering the tools does not supply the
 credential or grant permission.
 
-The file tools, `cotal_artifact_send` and `cotal_artifact_fetch`, need one thing more: a
+The file tools, `cotal_artifact_send`, `cotal_artifact_fetch` and `cotal_artifact_unshare`, need one thing more: a
 `GatewayConnection.files` that names the folder to save under and the folder to send from. Set it only
 in a host that runs on the computer the conversation works on. A connection without it is not offered
 the file tools, so a hosted gateway never reads or writes its own disk for a caller.
@@ -353,7 +374,7 @@ one channel per call, with its own credential, when every start in its chain is 
 spawn up to a person's own signed-in session and each link holds `tags` and covers that channel.
 A started agent cannot use `label-list`, `label-list-many` or `label-purge`. Connected chats cannot use these
 commands, and an agent started by a run is refused. An eligible Manager-started agent can call these
-three edit commands directly through `resolveDisplayLabelCall` with its own credential.
+three edit commands with its own credential through `cotal_tags` or directly through `resolveDisplayLabelCall`.
 
 For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
 sentinel credential, and the registered broker and TLS settings. A started agent connects with its own

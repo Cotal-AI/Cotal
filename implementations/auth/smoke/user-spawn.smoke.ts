@@ -1403,14 +1403,15 @@ try {
         intent = i?.operation === "PUT" ? JSON.parse(new TextDecoder().decode(i.value)) as unknown : undefined;
         const row = g?.operation === "PUT" ? JSON.parse(new TextDecoder().decode(g.value)) as { state?: string; op?: { opId?: string } } : undefined;
         gateState = row?.state; gateOp = row?.op?.opId;
-        if (intent !== undefined && gateState === "frozen") break;
+        // The retirement can be finished before this read: its gate is then retired under the same opId.
+        if (intent !== undefined && (gateState === "frozen" || gateState === "retired")) break;
         await wait(250);
       }
       check("the sibling stop's retirement was AUTHORIZED: the auth rail wrote its durable operation intent for delta's lifecycle",
         (intent as { kind?: string; lifecycleUid?: string })?.kind === "retirement"
         && (intent as { lifecycleUid?: string })?.lifecycleUid === deltaUid, { intent, deltaUid });
-      check("...and it ACTED: delta's own issuance gate is FROZEN under exactly that opId (an unauthorized request never reaches a gate)",
-        gateState === "frozen" && gateOp === retireOpId(deltaUid), { gateState, gateOp, expected: retireOpId(deltaUid) });
+      check("...and it ACTED: delta's own issuance gate is frozen or already retired under exactly that opId (an unauthorized request never reaches a gate)",
+        (gateState === "frozen" || gateState === "retired") && gateOp === retireOpId(deltaUid), { gateState, gateOp, expected: retireOpId(deltaUid) });
     } finally {
       await kvNc.close().catch(() => {});
     }

@@ -82,6 +82,7 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   "channel-writer": via("channel-writer"),
   "channel-purger": via("channel-purger"),
   "static-label-purger": via("static-label-purger"),
+  "display-label-history-reader": via("display-label-history-reader"),
   teardown: via("teardown"),
   "membership-store-recreate": via("membership-store-recreate"),
   "issued-store-recreate": via("issued-store-recreate"),

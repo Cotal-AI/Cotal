@@ -1,5 +1,287 @@
 # @cotal-ai/manager
 
+## 0.240.0
+
+### Patch Changes
+
+- 4978eb8: An agent start that fails after the runtime returned its process ends that process before the agent's credentials are retired, and the Manager's log names the reason and the lifecycle. The process could stay without an agent in the list. A hard stop of a seat with a custodian also ends the helpers in the program's process group and reports the end once they are gone, after three seconds at most. When the broker does not confirm the agent's slot on a static mesh, the start tries once more before it fails.
+- 64069ec: Stopping an agent that runs without a terminal no longer fails now and then on Linux although the agent has ended.
+- 1d96bf3: Waking a sleeping Pi agent after a Manager restart keeps its saved conversation, including in custom Pi session folders. A wake starts a new conversation only when the Manager can confirm the saved file is missing.
+- 4b3c546: Workflow resume now releases the attempt if it times out reading the journal to diagnose a missing run record or to restore pauses or migrated seats. If the broker recorded and acknowledged activation before the Manager's wait ended, the Manager reports that activation even when the attempt's status remains unconfirmed.
+- 8761db6: Stopping an agent on Linux no longer fails now and then because one of its processes ended while Cotal was reading it.
+- Updated dependencies [64ce5bd]
+- Updated dependencies [9dd6a51]
+- Updated dependencies [1e19bc4]
+- Updated dependencies [6c753c6]
+- Updated dependencies [4978eb8]
+- Updated dependencies [64ca9a9]
+- Updated dependencies [73077bd]
+- Updated dependencies [4b3c546]
+- Updated dependencies [7fe8f42]
+- Updated dependencies [d7fb508]
+- Updated dependencies [8761db6]
+- Updated dependencies [cd77ad0]
+- Updated dependencies [b6dc3b4]
+  - @cotal-ai/workspace@0.240.0
+  - @cotal-ai/core@0.240.0
+  - @cotal-ai/seat@0.240.0
+
+## 0.239.1
+
+### Patch Changes
+
+- 5fc407d: Members with limited channel grants can start the standard agent with their own channel permissions. The agent joins no channels at startup. Cotal updates untouched copies of the old standard persona when it can write them, and keeps edited files as written. Hosted foreground launches use the host's returned permissions. If a Manager's grant check fails, the launch tells you when to sign in again or how to retry. `cotal persona show` describes starter-based access, and `cotal spawn --dry-run` checks explicit read overrides.
+- 93c79cb: A `once` task now also runs on a Claude Code agent in a terminal that starts without Channels, for example on an account billed through the API. Cotal's command module wakes the agent for the task, as it already does for its messages. The start still fails when the module can't attach either, and the error names what to do. A start that is stopped while it waits for the module now ends at once and says that it was stopped. A start that ends because its parent agent left or because the agent stopped itself is now reported as cancelled with that reason; before, its caller never got a result.
+- 7a3131e: Agents start again on Linux computers with systemd 258 or newer, such as Ubuntu 26.04. In 0.239.0 an agent there could stop during its start, and an argument with a dollar sign could reach it changed.
+- d6cb005: When a Manager of a signed-in space stops an agent, or an agent ends by itself, while the service can't be reached, the Manager now goes on until the service has retired that agent, also after the Manager restarts. The retirement was tried once, and after a restart it was forgotten: the agent stayed active at the service, and its name could not be used again. The name now stays reserved until the retirement is confirmed and the agent's process has ended, also after a restart.
+  
+  When a Manager ends an agent of a space whose sign-in service runs on the same computer, it now revokes only that agent's own access, and only while that Manager holds it. It revoked by name, so a late repeat, or a start that was refused, could take the access of another agent with the same name.
+- Updated dependencies [5fc407d]
+- Updated dependencies [24e3da3]
+- Updated dependencies [93c79cb]
+- Updated dependencies [7a3131e]
+- Updated dependencies [b608a24]
+- Updated dependencies [d6cb005]
+  - @cotal-ai/core@0.239.1
+  - @cotal-ai/workspace@0.239.1
+  - @cotal-ai/seat@0.239.1
+
+## 0.239.0
+
+### Minor Changes
+
+- 013ec99: Put a managed agent to sleep and wake it again without ending its lifecycle. The commands use the same target and authority as `stop`. Sleep checks when a user-auth agent's credential will expire before it stops the process.
+
+### Patch Changes
+
+- 013ec99: A stopped agent can be started again in the same conversation without restarting the computer. Each run of an agent gets a systemd scope on Linux, a launchd job on macOS or a job object on Windows of its own. Before the agent starts again, the Manager ends what earlier runs left there and checks that nothing is left. If it cannot check, the agent stays stopped and the refusal says what is missing. Work handed to another service on the computer may still be running.
+- 013ec99: Managed Hermes agents can sleep and wake with all their conversations on Linux and macOS. Their private profile survives restarts, and wake refuses if the Manager's recorded profile cannot be reopened.
+- 013ec99: Managed Jcode agents on Linux and macOS can sleep and wake in the same conversation. Crash recovery and wake attach the seat's recorded Jcode session and refuse if it cannot be verified. Ordinary sleep requires the Jcode terminal view to be closed by running the seat headless.
+- 013ec99: A supported managed agent keeps its identity and conversation after an unexpected stop. An explicit restart reopens the saved conversation without replaying interrupted workflow turns.
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [013ec99]
+- Updated dependencies [9d0fc8d]
+- Updated dependencies [b5d5e5d]
+- Updated dependencies [013ec99]
+  - @cotal-ai/seat@0.239.0
+  - @cotal-ai/workspace@0.239.0
+  - @cotal-ai/core@0.239.0
+
+## 0.238.0
+
+### Patch Changes
+
+- d2bd210: A Manager that starts again takes back the agents it left running. When it could not read one of their records, or the folder that holds them, it did not look again until its next start, and the agent ran on without appearing in the list. It now tries again after a growing pause of up to five minutes, and says the same error once.
+- Updated dependencies [5c8b17f]
+- Updated dependencies [a8130b6]
+- Updated dependencies [15a432d]
+- Updated dependencies [de95c84]
+  - @cotal-ai/workspace@0.238.0
+  - @cotal-ai/core@0.238.0
+  - @cotal-ai/seat@0.238.0
+
+## 0.237.0
+
+### Patch Changes
+
+- 91197f6: `cotal spawn` in a terminal now runs the Claude Code inside the Claude desktop app, or the Codex inside the ChatGPT desktop app, when no command is installed. `cotal up -f` starts such agents too, and `cotal status` counts the program as there. An installed command always comes first. On Windows, the ChatGPT app isn't used.
+- 4758407: When an agent can't take a `once` task because its startup did not show channels on, the error now says that the agent does not keep running. The `role` parameter of `cotal_spawn` says which roles you can hand on.
+- dcdffee: A Manager that takes back the agents of an earlier Manager now stops an agent whose sign-in service answers that it is revoked, retired, superseded or unknown. It kept such an agent running and asked again about it, at most once an hour. The agent's record stays until its exit is proved, so a failed stop is tried again.
+- Updated dependencies [e7b2833]
+- Updated dependencies [fbc869c]
+- Updated dependencies [91197f6]
+- Updated dependencies [d2c72bd]
+- Updated dependencies [760c568]
+- Updated dependencies [e910333]
+- Updated dependencies [039c4e5]
+  - @cotal-ai/core@0.237.0
+  - @cotal-ai/workspace@0.237.0
+  - @cotal-ai/seat@0.237.0
+
+## 0.236.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.236.1
+  - @cotal-ai/seat@0.236.1
+  - @cotal-ai/workspace@0.236.1
+
+## 0.236.0
+
+### Minor Changes
+
+- e9965e6: If Codex isn't installed, agents in your spaces now run the one inside the ChatGPT desktop app, on macOS and Linux. The app must be installed for all users, which is `/Applications` on macOS. If the Codex row under **Agent apps** in the Cotal desktop app says that you aren't signed in, choose **Sign in** there.
+  
+  - An installed `codex` command always comes first. With `COTAL_CODEX_BIN` set, the app's Codex isn't used.
+  - `cotal spawn` without `--detach` or `--on`, `cotal up -f` and `cotal status` still look for the installed command only.
+  - After an update of Codex in the same place, a launch is checked against the models of the new one.
+- 3978317: Managers with a long credential history can start faster on repeat boots. The Manager checks its local copy against the broker before using it, and reads the full history if the copy cannot be verified.
+
+### Patch Changes
+
+- b9fef34: A manager checks an agent's enrollment request before it saves it. A request that can't be sent no longer leaves a saved one behind that keeps the agent's name from being used.
+- a5cdbd9: An agent started from a file is listed by its name. A file in the persona catalog counts as that catalog persona, also when it is given by its path.
+- a647e3d: `cotal down --preserve-state` keeps the agents that a manager is bringing back after a crash. When a manager starts after a crash, it brings back the agents the crashed one left, one after another. A preserving stop that began during this retired the agents whose turn had not come, and it left one whose process was starting running and unsaved. The stop now waits until each of them has had its turn, then saves and stops them. If the manager is stopped or fails before that, it refuses the waiting stop. A stop that begins after such a failure saves only the agents this manager has, as before.
+- 64f67a1: An update of the background service is no longer blocked by a restart request that a Manager refused. When a Manager with more than 50 agents did not answer for a while, the background service asked it to prepare a restart, and the Manager refused. The service could not take that request back, so its updates were refused with "another lifecycle operation holds a hosted Manager" until that Manager restarted.
+- ac542c8: Managers wait longer before checking released agents that the service cannot validate. A rate limit pauses checks for all released seats.
+- b04ec7a: An agent with a restart policy survives a manager that is stopped while it brings agents back. When a manager starts after a crash, it restarts the agents the crashed one left. If it was stopped at that moment, it refused the restart it was working on and also dropped that agent's restart record, so the next manager ended the agent instead of restarting it. The record is kept now.
+- Updated dependencies [e9965e6]
+- Updated dependencies [a5cdbd9]
+- Updated dependencies [436444d]
+- Updated dependencies [90ed26d]
+- Updated dependencies [3978317]
+  - @cotal-ai/workspace@0.236.0
+  - @cotal-ai/core@0.236.0
+  - @cotal-ai/seat@0.236.0
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+- ea289f5: If Claude Code isn't installed, agents in your spaces now run the copy inside the Claude desktop app, on Windows, macOS and Linux. Open **Code** in the Claude app once so that it downloads Claude Code, then choose **Sign in** for Claude Code under **Agent apps** in the Cotal desktop app.
+  
+  - An installed `claude` command always comes first.
+  - `cotal spawn` without `--detach` or `--on`, `cotal up -f` and `cotal status` still look for the installed command only.
+  - The Claude app replaces its copy when it updates. If that happens in the moment a new agent's program starts, the error says so, and starting the agent again runs the new one.
+
+### Patch Changes
+
+- 4d4a630: When an accepted agent start fails, its result now also names the cause, where the manager knows one, as one fixed word, such as `launch-error` or `ended-in-start`, in an entry of `details` with the kind `ai.cotal.manager.start-failed`. The sentence for the person is unchanged. A very long one goes out without the cause.
+- ea3c496: On Windows, Cotal no longer offers to install agent apps that your spaces can't use there. **Agent apps** now says that Cotal can't run Jcode agents on Windows, and that Hermes agents run only in a terminal there. A Manager on Windows lists both as unavailable with that reason, also when they are installed, so nobody picks one for a new agent and sees it fail.
+- 8752ba9: When all terminal sessions of a Manager are in use, it now ends sessions whose viewer has lost its connection and not come back, so the next attach finds a place. Before, such a session could hold its place until the agent or the Manager stopped. The agent keeps running, and a viewer that is connected keeps its session. A viewer that comes back in the moment its session ends can attach again.
+- Updated dependencies [db33f59]
+- Updated dependencies [ea3c496]
+- Updated dependencies [120f035]
+- Updated dependencies [ea289f5]
+- Updated dependencies [49349e7]
+- Updated dependencies [6b64741]
+- Updated dependencies [f4006bb]
+  - @cotal-ai/core@0.235.0
+  - @cotal-ai/workspace@0.235.0
+  - @cotal-ai/seat@0.235.0
+
+## 0.234.0
+
+### Patch Changes
+
+- fb8eeae: If a connection interruption causes an access record scan to miss records, Cotal now reports an error instead of returning an incomplete list.
+- 58f4b73: On Windows, a Codex agent gets your saved Codex sign-in through a link, and for most accounts Windows allows one only when Developer Mode is on. When Windows confirms that it won't allow the link, Cotal now refuses the agent and says why. A start through the Manager is refused before the agent is created. Before, the agent was created and then ended with `EPERM: operation not permitted, symlink`. Cotal changes no Windows setting. The Codex plugin for your own conversations needs no such link.
+  
+  A Manager whose agents start on another computer no longer asks its own computer whether Windows allows the sign-in link there. The other computer checks that itself.
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+- a8f2cc5: When an update or a move of Cotal stopped partway, the message for a refused new agent says what to do for each: after an update, run the Cotal installer again. After a move, run `cotal daemon repair` and apply the plan it shows. That plan is for finishing the move or going back to the previous background service, and it says when it couldn't confirm either.
+- d5f1bfd: One damaged workflow journal no longer keeps a restarted manager from taking back the other runs. The manager reads each run's journal before it takes any run back. A run with a record missing before the last one, or with a record that is not a journal record in a format the manager knows, now stays parked and is named in the manager's log. Before, the first such journal ended the whole scan on every start, and none of the running workflows continued.
+- Updated dependencies [fd4f16e]
+- Updated dependencies [026ce86]
+- Updated dependencies [0dfd0fd]
+- Updated dependencies [d5f1bfd]
+  - @cotal-ai/workspace@0.234.0
+  - @cotal-ai/core@0.234.0
+  - @cotal-ai/seat@0.234.0
+
+## 0.233.0
+
+### Minor Changes
+
+- cafb738: Claude Code agents without a terminal, which is how they run on Windows, can now start with Full access. Allow it once on each computer with `cotal host full-access allow`: it shows Claude Code's whole warning and what your answer covers, and takes a yes that you type. Until you decide, agents and workflow runs of that computer can start such agents, and a start by a person is refused with that command. `cotal host full-access never` refuses everybody, and `reset` goes back.
+  
+  Such an agent doesn't start in a folder whose own Claude Code settings limit what an agent may do, unless you accepted that folder in Claude Code.
+
+### Patch Changes
+
+- bc82ae3: `cotal down --preserve-state` no longer refuses with "unmanaged endpoints are live" because of an agent the manager holds asleep.
+- 7ffc212: When the Manager cannot recover an agent after a crash, its log and the recorded reason no longer say "Pi" for a Codex, OpenCode or other agent. They speak of the agent's session recovery or crash loop without naming a program.
+- Updated dependencies [cafb738]
+- Updated dependencies [5ad5d54]
+  - @cotal-ai/core@0.233.0
+  - @cotal-ai/workspace@0.233.0
+  - @cotal-ai/seat@0.233.0
+
+## 0.232.1
+
+### Patch Changes
+
+- Updated dependencies [882eac8]
+- Updated dependencies [ca3528d]
+  - @cotal-ai/core@0.232.1
+  - @cotal-ai/workspace@0.232.1
+  - @cotal-ai/seat@0.232.1
+
+## 0.232.0
+
+### Patch Changes
+
+- e9fdbc0: Claude Code conversations can be listed and reopened on systems that give every user a private group, such as Ubuntu.
+  
+  Claude Code makes its project folder writable by the user's group there, and the launch refused every such folder. The Manager now applies the rule it has for other local folders: the user's own private group is accepted, read again for each launch. A folder its group can write is still refused when that group has another member or the folder has an extended access list. So is a folder of another owner, or one that every account can write. A refused launch says why, and for a refused list the Manager's log does. When an agent reopens its own conversation, the file of that conversation still has to be writable only by its user. A crashed agent still comes back only where its runtime can prove that the old run ended.
+- Updated dependencies [737ed99]
+- Updated dependencies [e9fdbc0]
+  - @cotal-ai/core@0.232.0
+  - @cotal-ai/workspace@0.232.0
+  - @cotal-ai/seat@0.232.0
+
+## 0.231.0
+
+### Patch Changes
+
+- 2be9634: A remote Manager that starts in a space at the same moment as another Manager could stop with "a concurrent registration for endpoint "manager" took the governance slot first". A remote Manager that loses the slot before it publishes its spec now reads the registration again and tries again, within the 15 seconds it already had for a registration in progress. Other Managers still stop. Core throws this refusal as the new `GovernanceSlotCasLost`, still with the code `conflict`.
+- Updated dependencies [b4c93cc]
+- Updated dependencies [2be9634]
+  - @cotal-ai/workspace@0.231.0
+  - @cotal-ai/core@0.231.0
+  - @cotal-ai/seat@0.231.0
+
+## 0.230.0
+
+### Patch Changes
+
+- 1575ff8: `cotal doctor auth` and `cotal manager seats` no longer fail when the Manager record of another space on this computer is damaged. That space is listed as unknown, with its folder, and the rest of the report is printed. Both commands now ask only the Manager the folder records, so another Manager that serves the same space is not reported in its place. Looking for the Managers no longer moves a record from its older place or removes a registration.
+- 35571ae: A manager that cannot read its note of interrupted workflow runs now leaves the file in place and logs why. Before, it took the file for an empty one: the next start deleted it, or the next interrupted run replaced it, and the runs it named were no longer continued on their own.
+- Updated dependencies [1575ff8]
+  - @cotal-ai/workspace@0.230.0
+  - @cotal-ai/core@0.230.0
+  - @cotal-ai/seat@0.230.0
+
+## 0.229.1
+
+### Patch Changes
+
+- 18eb69c: `cotal who`, `ps`, `send`, `history`, `whoami`, `stop` and `input` start more than a third faster. They no longer load most of the CLI's other commands, the Manager, the delivery and feedback servers, the workflow engine or the computer service. With an installed extension that adds a command of its own, such as `linear`, they load all of these as before.
+- Updated dependencies [6b2d7bc]
+- Updated dependencies [66d4bb2]
+  - @cotal-ai/seat@0.229.1
+  - @cotal-ai/core@0.229.1
+  - @cotal-ai/workspace@0.229.1
+
+## 0.229.0
+
+### Patch Changes
+
+- 7d19386: Claude Code agents start on Windows. Cotal used to launch Claude's terminal there and wait for a startup question that Claude draws differently on Windows, so no agent started in a folder that was new to Claude. A managed agent now runs without that terminal, can start in Ask, Auto-approve edits, Auto or Plan, and sends its permission requests to its owner. It starts in a folder you have trusted in Claude Code. For any other folder the launch says what to do. `--opt seat-mode=interactive` keeps the terminal.
+  
+  A structured Claude Code session, on Linux too, can now start with a prompt, a once task or a copy of an earlier conversation, and takes turns from workflows. On Linux it can also start with a first command. Its permission mode is read from Claude Code each time you look, and a mode Claude Code does not confirm is no longer shown as set. It joins without the wait of about half a minute that it used to add.
+- Updated dependencies [e6a4673]
+  - @cotal-ai/seat@0.229.0
+  - @cotal-ai/core@0.229.0
+  - @cotal-ai/workspace@0.229.0
+
+## 0.228.1
+
+### Patch Changes
+
+- 9aac466: A process with both a WebSocket and a TCP connection, for example to a Cotal Cloud space and a local one, now reconnects both after a broker restart or a network break. Before, the connection opened first redialed with the other one's transport and stayed offline for about three minutes. The NATS client packages move together from 3.4.0 to 3.5.0, which ties the transport to each connection.
+- 28f485c: On Windows, stopping an agent no longer fails, or leaves some of its programs running, because one of them started or ended at that moment.
+- Updated dependencies [be910f8]
+- Updated dependencies [9aac466]
+- Updated dependencies [43fc42c]
+- Updated dependencies [28f485c]
+  - @cotal-ai/core@0.228.1
+  - @cotal-ai/workspace@0.228.1
+  - @cotal-ai/seat@0.228.1
+
 ## 0.228.0
 
 ### Patch Changes

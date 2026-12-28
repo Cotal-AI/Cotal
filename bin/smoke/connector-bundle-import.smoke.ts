@@ -8,8 +8,9 @@
  * its first seed and exited. Typecheck and the source-level suites run the unbundled modules, where
  * the order is different, so only the BUILT entry shows it.
  *
- * Each entry is imported in its own fresh node process, the way the seed meets it. Run after a
- * build: `pnpm smoke:connector-bundle-import`.
+ * Each entry is imported in its own fresh node process, the way the seed meets it. The CLI and the
+ * Manager also import these entries, `cotal status` all of them, so an entry must leave out the tool
+ * schemas that only a running agent uses. Run after a build: `pnpm smoke:connector-bundle-import`.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -29,6 +30,10 @@ const PACKAGES = [
   "extensions/pi",
 ] as const;
 
+/** The error class every bundled copy of zod names. */
+const hasToolSchemas = (file: string): boolean => readFileSync(file, "utf8").includes('"ZodError"');
+check("control: the bundled pi extension carries the tool schemas", hasToolSchemas(join(repoRoot, "extensions/pi/dist/extension.js")));
+
 let imported = 0;
 for (const pkg of PACKAGES) {
   const dir = join(repoRoot, pkg);
@@ -39,6 +44,7 @@ for (const pkg of PACKAGES) {
     check(`${manifest.name} has a built package entry`, false, { entry, hint: "build the workspace first" });
     continue;
   }
+  check(`${manifest.name} entry ${entry} leaves out the tool schemas`, !hasToolSchemas(join(dir, entry)));
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(entry)})`], { cwd: dir, encoding: "utf8", timeout: 60_000 });
   const ok = run.status === 0;
   if (ok) imported++;

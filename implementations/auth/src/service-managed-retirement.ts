@@ -7,7 +7,7 @@ import {
   retirementFrontierStreams,
 } from "@cotal-ai/core";
 import { joinOrStartRetirement, type RetirementFlights } from "./auth-admin.js";
-import { findManagedActor, withManagedGrantTransaction } from "./ledger.js";
+import { findManagedActorForRetirement, withManagedGrantTransaction } from "./ledger.js";
 import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { authorizeRemoteManagedAgentPrepareRetirement, type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import type { RetirementDeps } from "./retirement-barrier.js";
@@ -39,7 +39,7 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
       const lifecycleUid = assertLifecycleToken(args.lifecycleUid);
       // The `prepareAgentRetirement` contract: the host revokes the managed grant FIRST. Only a
       // grant still live AT THIS uid blocks; a row at another uid is a successor the head decides.
-      if (findManagedActor(opts.dir, owner, actor)?.lifecycleUid === lifecycleUid)
+      if (findManagedActorForRetirement(opts.dir, owner, actor)?.lifecycleUid === lifecycleUid)
         throw new EpEnvelopeError("conflict", `managed actor "${owner}/${actor}" is still granted at lifecycle ${lifecycleUid}; revoke the grant before retiring it`);
       const head = await readLifecycleHeadForOperation(barrierReg, owner, actor);
       if (head === undefined)
@@ -69,7 +69,7 @@ export function managedRetirementAuthority(deps: ManagedRetirementDeps): Pick<Au
       await serializedForAlias(opts.dir, owner, actor, async () => {
         // Only a grant still at the target uid is this lifecycle's. A row at another uid belongs to a
         // successor, and an absent row means an earlier attempt already released both halves.
-        const row = findManagedActor(opts.dir, owner, actor);
+        const row = findManagedActorForRetirement(opts.dir, owner, actor);
         if (row?.lifecycleUid === lifecycleUid) {
           // Footprint before grant: while the row stands, a retry still knows which channels to purge.
           // The footprint work is async, so it runs outside the grant lock.

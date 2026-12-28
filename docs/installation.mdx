@@ -81,7 +81,7 @@ The app supplies and updates Cotal. The installer leaves shell configuration alo
 replace an unrelated or edited launcher file or install a different version alongside the app.
 On macOS, the installer skips apps on read-only disk images. If it finds no usable app, it installs the command in your home directory.
 If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
-If the background service still runs from the shell installation, use **Repair** in the app's Settings to move the service before moving the launcher. On Linux, if the system command belongs to another installation, the shell installer leaves it in place and tells you how to run the app's command using the user launcher.
+If the background service still runs from the shell installation, choose **Use this app** in the app to move the service before moving the launcher. On Linux, if the system command belongs to another installation, the shell installer leaves it in place and tells you how to run the app's command using the user launcher.
 
 To install and open guided setup in one command instead, omit `--no-setup`:
 
@@ -132,6 +132,7 @@ If neither executable can run Cotal, restore a supported Node to PATH and reinst
 Cotal includes a `nats-server` binary for its local broker.
 If you put your own `nats-server` on PATH, Cotal uses it when its folder is not writable by other accounts.
 Otherwise it uses the bundled binary. `cotal up` refuses a selected broker older than 2.12 and names its path and version.
+Cotal Desktop does not include the binary, so a local space started from the app's own `cotal` needs a `nats-server` on PATH.
 `cotal status --verbose` shows which binary Cotal will run in the `NATS` row of the `Machine` section.
 An older deployment with a file-backed presence bucket needs 2.14.5 or newer to avoid a known write failure.
 See [Diagnose an unresponsive agent](operate-and-upgrade.mdx#diagnose-an-unresponsive-agent) before reusing an existing broker.

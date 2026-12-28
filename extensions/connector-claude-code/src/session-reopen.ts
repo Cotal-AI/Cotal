@@ -9,9 +9,9 @@
  *  seats sharing an account, and do not fix which bytes Claude later reads. */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import type { LaunchOpts } from "@cotal-ai/core";
+import type { FolderWriterCheck, LaunchOpts } from "@cotal-ai/core";
 import { assertRetainedForkKept } from "./retained-picker-fork.js";
-import { claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, ownsClaudeProject } from "./saved-session-record.js";
+import { checkClaudeProject, claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, launchFolderRule } from "./saved-session-record.js";
 
 /** Bound on the transcript read that proves it belongs to this session and folder. */
 const MAX_REOPEN_BYTES = 64 * 1024 * 1024;
@@ -35,29 +35,37 @@ export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
   if (!cwd) return refuse("the launch names no working folder");
   const store = claudeLocalStore(cwd, env);
   if (!store?.initialized) return refuse(`Claude Code keeps no project folder for ${cwd} that this connector can pin`);
+  const path = join(store.project, `${id}.jsonl`);
+  const checked = (check: () => void): void => {
+    try { check(); }
+    catch (e) {
+      if ((e as Error).message.startsWith("claude connector:")) throw e;
+      refuse(`${path} cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
+    }
+  };
+  checked(() => assertOwnProject(store.project, cwd, path, launchFolderRule(opts.folderWriterGap), refuse));
   assertRetainedForkKept(opts, env, id);
-  return ["--resume", transcriptFor(store.project, cwd, id, refuse)];
+  checked(() => assertOwnTranscript(path, cwd, id, refuse));
+  return ["--resume", path];
 }
 
-/** The transcript to resume, checked under the account's trust as the module comment says. */
-function transcriptFor(project: string, cwd: string, id: string, refuse: (why: string) => never): string {
-  const path = join(project, `${id}.jsonl`);
-  try {
-    if (realpathSync(cwd) !== cwd) return refuse(`${cwd} is not a canonical folder`);
-    const folder = lstatSync(project, { bigint: true, throwIfNoEntry: false });
-    if (!folder) return refuse(`no transcript at ${path}`);
-    if (realpathSync(project) !== project) return refuse(`${project} is not the seat's own project folder`);
-    if (!ownsClaudeProject(folder)) return refuse(`${project} is not a folder only this user can write`);
-    const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-    if (!entry) return refuse(`no transcript at ${path}`);
-    if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
-    if (entry.size === 0n || entry.size > BigInt(MAX_REOPEN_BYTES)) return refuse(`${path} is empty or larger than ${MAX_REOPEN_BYTES} bytes`);
-    if (!exactClaudeTranscript(readExact(path, entry.size), cwd, id)) return refuse(`${path} is not a conversation of this session in ${cwd}`);
-    return path;
-  } catch (e) {
-    if ((e as Error).message.startsWith("claude connector:")) throw e;
-    return refuse(`${path} cannot be read (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`);
-  }
+/** The folder of the transcript to resume, checked under the account's trust as the module comment says. */
+function assertOwnProject(project: string, cwd: string, path: string, folderWriterGap: FolderWriterCheck | undefined, refuse: (why: string) => never): void {
+  if (realpathSync(cwd) !== cwd) return refuse(`${cwd} is not a canonical folder`);
+  if (!lstatSync(project, { throwIfNoEntry: false })) return refuse(`no transcript at ${path}`);
+  if (realpathSync(project) !== project) return refuse(`${project} is not the seat's own project folder`);
+  // The reason comes first: the Manager cuts a long refusal, and a path alone can fill it.
+  const { gap } = checkClaudeProject(project, folderWriterGap);
+  if (gap !== undefined) return refuse(`the project folder ${gap}, and only this user may write it: ${project}`);
+}
+
+/** The transcript itself, checked the same way. */
+function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why: string) => never): void {
+  const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!entry) return refuse(`no transcript at ${path}`);
+  if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
+  if (entry.size === 0n || entry.size > BigInt(MAX_REOPEN_BYTES)) return refuse(`${path} is empty or larger than ${MAX_REOPEN_BYTES} bytes`);
+  if (!exactClaudeTranscript(readExact(path, entry.size), cwd, id)) return refuse(`${path} is not a conversation of this session in ${cwd}`);
 }
 
 /** The whole file through one descriptor that refuses a link swapped in after the check, read only

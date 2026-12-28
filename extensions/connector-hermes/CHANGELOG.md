@@ -1,5 +1,105 @@
 # @cotal-ai/connector-hermes
 
+## 0.240.0
+
+### Patch Changes
+
+- 64ce5bd: A computer that can't reach the npm registry can connect its first space. The connectors that come with Cotal are installed without the registry. Saved Claude chats, the history of structured Claude agents and forks of Claude sessions need one more package. Cotal says when it couldn't get that, and `cotal ext seed --repair` tries again.
+- b890398: A busy Hermes agent keeps every message. When several of them waited behind a turn, Hermes overwrote one after every fourth turn, and it dropped everything after the 32nd waiting message of one peer or channel, although Cotal had already counted them as delivered. Now Hermes gets one waiting message at a time for each peer or channel. The later ones stay in the agent's Cotal inbox until their turn, in order, and a gateway that stops does not take them with it.
+
+## 0.239.1
+
+### Patch Changes
+
+- c48fc05: A Hermes agent no longer posts its gateway's notices to the mesh. Provider retries and context compression go to the gateway log, and the managed profile turns off "Interrupting current task" and "Working" notices. Each of them reached the peer that asked, or everyone in the channel, as one more message. For a profile you adopt with `COTAL_HERMES_ADOPT_HOME`, the docs name the two settings to add.
+- a1c49f4: When the Hermes gateway quits while an agent starts, the start now ends with the gateway's own error. Before, a later note about the gateway's process replaced it.
+
+## 0.239.0
+
+### Patch Changes
+
+- 013ec99: Managed Hermes agents can sleep and wake with all their conversations on Linux and macOS. Their private profile survives restarts, and wake refuses if the Manager's recorded profile cannot be reopened.
+- d4bd2aa: `cotal_inbox` of a Pi or Hermes agent that Cotal runs now takes `peek`, as on the other connectors. A peek shows the messages that wait for automatic delivery and clears nothing. The tool's reply told the agent to peek, but these two connectors offered no such argument, so an agent could not read a waiting message during a long turn.
+
+## 0.238.0
+
+No changes in this release.
+
+## 0.237.0
+
+### Patch Changes
+
+- e910333: Changing an agent's skills handles five small cases better:
+  
+  - A skill you choose and take off again before the agent could take it is no longer reported as still listed when the program has a skill of its own by that name.
+  - A change of a Claude Code agent's skills that Claude Code confirmed is no longer reported as failed when the folder of the earlier set cannot be removed, for example because a program on Windows has it open.
+  - An agent gets the templates of its Operating Model also when the guidance file of its role is blank.
+  - When you take the persona and the limits of a Hermes agent away, the profile it keeps for a continued conversation no longer holds the old text in `SOUL.md`.
+  - A skill package whose `plugin.json` has `"displayName": null` is refused, as it is for any other value that is not text.
+
+## 0.236.1
+
+No changes in this release.
+
+## 0.236.0
+
+No changes in this release.
+
+## 0.235.0
+
+### Minor Changes
+
+- db33f59: Each agent now has its own list of skills, and you can change the list while the agent runs. `cotal library` shows, checks and adds skill packages, and `cotal agent selection <agent>` adds a skill, changes its version, switches it off or chooses an Operating Model. The change takes effect between turns, and Cotal says a skill is gone only when the application's own list no longer shows it. Your own skills stay as they are. An application that cannot change its skills while it runs asks for a restart of the agent. The list survives sleep and restart, so a skill you switched off stays off. `stacks: [coding]` in an agent file keeps working.
+
+### Patch Changes
+
+- ea3c496: On Windows, Cotal no longer offers to install agent apps that your spaces can't use there. **Agent apps** now says that Cotal can't run Jcode agents on Windows, and that Hermes agents run only in a terminal there. A Manager on Windows lists both as unavailable with that reason, also when they are installed, so nobody picks one for a new agent and sees it fail.
+- 1db34c9: On Linux and macOS, a stop that arrives while a Hermes agent's gateway is being started now ends the gateway too. Before, the launcher could end at once in that moment and leave the gateway running.
+
+## 0.234.0
+
+### Patch Changes
+
+- fd4f16e: Takes in the published security fixes of the npm packages Cotal uses: MCP SDK 1.32.3, `zod` 4.6.7, `ws` 8.23.4 and `semver` 7.8.6. In Claude Code and Codex, arguments that don't fit the input schema of a `cotal_*` tool are now refused in plain words, such as `Unrecognized key: "owner"`, instead of a JSON list. An agent that was already running shows this after its next start.
+
+## 0.233.0
+
+No changes in this release.
+
+## 0.232.1
+
+### Patch Changes
+
+- 1482b24: A question or request with a long text can be answered from Cotal also when an emoji stands where its title is cut. Before, the title ended in half an emoji and Cotal opened no prompt: Codex cancelled the MCP server's request, Hermes told the model to ask in its reply, and OpenCode asked only in its own dialog.
+
+## 0.232.0
+
+### Minor Changes
+
+- 3e6e932: `cotal_connection_status` reports `eventChannelIssue` when the session's event publisher has failed and has not finished recovering: when the failure was first seen, and the latest reason, cut at 300 characters. Before, the status said `ready` with no sign of it. The field is not a health check, so activity can still go unpublished without it. A structured Claude Code seat does not report it.
+
+## 0.231.0
+
+No changes in this release.
+
+## 0.230.0
+
+### Patch Changes
+
+- 5a54b0d: `cotal status` is about a quarter of a second faster once the connectors are installed. The CLI and the Manager load a connector's entry without the tool code that only a running agent uses.
+
+## 0.229.1
+
+No changes in this release.
+
+## 0.229.0
+
+No changes in this release.
+
+## 0.228.1
+
+No changes in this release.
+
 ## 0.228.0
 
 No changes in this release.

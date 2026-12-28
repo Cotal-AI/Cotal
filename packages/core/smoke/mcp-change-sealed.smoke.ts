@@ -6,6 +6,7 @@
  *
  * Run: pnpm smoke:mcp-change-sealed
  */
+import { isIP } from "node:net";
 import type { Msg, NatsConnection } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_MCP_CHANGE_DETAIL } from "../src/agent-endpoint.js";
@@ -111,6 +112,9 @@ check("the caller's own schema refusal of mcp-change names the rule only (contro
 
 check("the configured-list rule: a remote plaintext broker is not protected, the same broker over TLS and a loopback one are",
   !protectedBroker("nats://broker.example.test:4222", false) && protectedBroker("nats://broker.example.test:4222", true) && protectedBroker("nats://127.0.0.1:4222", false));
+const hosts = ["127.0.0.0", "127.9.8.7", "127.255.255.255", "127.0.0.256", "127.0.0.01", "127.0.0", "127.0.0.1.2", "127.0.0.1.example.test", "127.evil.test", "128.0.0.1", "10.127.0.1", "0177.0.0.1"];
+const wrong = hosts.filter(host => protectedBroker(`nats://${host}:4222`, false) !== (isIP(host) === 4 && host.startsWith("127.")));
+check("an IPv4 host counts as loopback only as a full address in 127.0.0.0/8, as Node reads it", wrong.length === 0, wrong);
 
 // The live connection decides, not the configured list: NATS can reconnect to an advertised peer.
 // The agent's configured list here is loopback, so the remote server below stands for a gossiped one.

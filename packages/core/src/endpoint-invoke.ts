@@ -26,9 +26,11 @@ import { contractStoreContext, fetchContractClosure, contractRefToHex, contractA
 import { parseClusterDocument, type ClusterCommand, type ClusterDocument } from "./endpoint-cluster.js";
 import { epScatterService, type EpAttributedReply, type EpScatterResult, type EpInstanceLiveness } from "./endpoint-verbs.js";
 import { assertCommandToken, type EpCaller } from "./endpoint-subjects.js";
+import { MANAGER_SKILL_COMMANDS } from "./endpoint-grants.js";
 import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, describeEndpoint as describeDirect, invokeCommand } from "./endpoint-caller.js";
 import { discoverEndpoint, type EndpointDiscovery, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
 import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract.js";
+import { withServiceReplyTracking } from "./endpoint-service-replies.js";
 export { BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
 export type { ResolvedCommand, ResolvedService } from "./endpoint-caller.js";
 
@@ -87,6 +89,7 @@ export async function discoverService(
  *
  * A pinned handle is never repaired: it names its instance, so a refusal from it is that instance
  * answering about itself, and re-resolving on the class rail would reach another one.
+ * `trackReplies` keeps each dispatched reply subscribed when the connection retires.
  */
 export async function invokeRepairingSplit(
   nc: NatsConnection,
@@ -94,7 +97,7 @@ export async function invokeRepairingSplit(
   service: ResolvedService,
   command: string,
   args: Record<string, unknown> | undefined,
-  opts: Parameters<typeof invokeCommand>[5],
+  opts: Parameters<typeof invokeCommand>[5] & { trackReplies?: boolean },
   reresolve: () => Promise<ResolvedService> = () =>
     resolveService(nc, space, service.endpoint, service.caller, { deadlineMs: opts.deadlineMs ?? 10_000, commands: [command], ...(opts.signal ? { signal: opts.signal } : {}) }),
 ): Promise<EpAttributedReply> {
@@ -103,7 +106,8 @@ export async function invokeRepairingSplit(
   // which says nothing, so a call that runs out of re-issues surfaces the latest such refusal.
   let unmapped: EpAttributedReply | undefined;
   for (let reissues = 0; ; reissues += 1) {
-    const r = await invokeCommand(nc, space, handle, command, args, opts);
+    const invoke = () => invokeCommand(nc, space, handle, command, args, opts);
+    const r = await (opts.trackReplies ? withServiceReplyTracking(nc, invoke) : invoke());
     if (replyTargetUnmapped(r.reply.error)) unmapped = r;
     else if (r.reply.ok !== false || !replyRefusedBeforeEffect(r.reply.error)) return r;
     if (handle.pinnedInstanceId !== undefined) return r;
@@ -269,7 +273,9 @@ async function resolveDescription(
   for (const command of requested) {
     if (visible.has(command)) continue;
     if (optional.has(command)) { requested.delete(command); continue; }
-    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`);
+    if (endpoint === "manager" && projectedCalls === undefined && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command))
+      throw new EpEnvelopeError("unimplemented", "Use the skill selection and library commands on this computer.", undefined, "not-executed");
+    throw new EpEnvelopeError("not-found", `command "${command}" is not in ${endpoint}'s visible surface; describe lists ${[...visible].sort().join(", ") || "(none)"}`, undefined, "not-executed");
   }
   // The store reads dominate a resolve's wall time and are all caller->broker round-trips, so they
   // are issued CONCURRENTLY and deduped through one memo rather than queued one behind another (a

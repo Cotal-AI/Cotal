@@ -1295,6 +1295,7 @@ export interface HandlerCtx {
   prepareManagedAgentRetirement: AuthAuthorityPlane["prepareManagedAgentRetirement"];
   scanManagerGoalIndex: (args: HumanHolder & { request: import("@cotal-ai/core").RemoteManagerGoalIndexScanRequest }) => ReturnType<AuthAuthorityPlane["scanManagerGoalIndex"]>;
   authorizeManagerAdmin: (args: HumanHolder & { request: RemoteManagerAdminAuthorizationRequest }) => ReturnType<AuthAuthorityPlane["authorizeManagerAdmin"]>;
+  authorizeManagerSkills: AuthAuthorityPlane["authorizeManagerSkills"];
   authorizeManagerParticipation?: (args: HumanHolder & { request: import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest }) => ReturnType<AuthAuthorityPlane["authorizeManagerParticipation"]>;
   admitManagerRun: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["admitManagerRun"]>;
   submitManagerRun?: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["submitManagerRun"]>;
@@ -1449,20 +1450,31 @@ export function makePublicHandler(
       },
     ],
   ]);
-  let inFlight = 0;
+  // Oldest first.
+  const admitted = new Set<{ req: IncomingMessage; cut(error: string): void }>();
   return (req, res) => {
     // Global concurrent-admission cap: total public work is bounded regardless of source — and
-    // (its own counter) can never consume the loopback face's capacity.
-    if (inFlight >= PUBLIC_MAX_IN_FLIGHT) return send(res, 503, { error: "busy - retry shortly" });
-    inFlight++;
+    // (its own set) can never consume the loopback face's capacity. At the cap, the request that has
+    // been arriving longest gives its place: only a request that is here whole is work to protect.
+    if (admitted.size >= PUBLIC_MAX_IN_FLIGHT) {
+      const slowest = [...admitted].find((other) => !other.req.complete);
+      if (!slowest) return send(res, 503, { error: "busy - retry shortly" });
+      slowest.cut("busy - retry shortly");
+    }
+    const place = {
+      req,
+      cut: (error: string): void => {
+        admitted.delete(place);
+        if (!res.headersSent) send(res, 503, { error });
+        req.destroy();
+      },
+    };
+    admitted.add(place);
     // Hard request deadline: a stalled or slow-dripping request is answered and cut, never held.
-    const deadline = setTimeout(() => {
-      if (!res.headersSent) send(res, 503, { error: "request deadline exceeded" });
-      req.destroy();
-    }, PUBLIC_DEADLINE_MS);
+    const deadline = setTimeout(() => place.cut("request deadline exceeded"), PUBLIC_DEADLINE_MS);
     res.on("close", () => {
       clearTimeout(deadline);
-      inFlight--;
+      admitted.delete(place);
     });
     void (async () => {
       try {

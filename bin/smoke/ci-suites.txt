@@ -797,3 +797,8 @@ smoke:signal-exits:live
 # handoff. The first possible context frame and first inbox read both preserve unknown handling when
 # no separate handoff evidence exists. Appended so existing shard assignments remain unchanged.
 smoke:broker-redelivery-framing
+
+# The stock persona starts via foreground CLI, Manager and agent tool on a user-auth mesh.
+smoke:default-persona-launch:live
+# A signerless Manager after daemon setup uses the host's current interactive grant.
+smoke:hosted-default-persona:live

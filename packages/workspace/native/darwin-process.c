@@ -14,6 +14,9 @@
 #include <unistd.h>
 #include <uuid/uuid.h>
 
+int darwin_coalition_exports(napi_env env, napi_value exports);
+int darwin_work_io_exports(napi_env env, napi_value exports);
+
 static napi_value undefined_value(napi_env env) {
   napi_value value;
   if (napi_get_undefined(env, &value) != napi_ok) return NULL;
@@ -169,5 +172,7 @@ NAPI_MODULE_INIT() {
     {"hostIdentity", NULL, host_identity, NULL, NULL, NULL, napi_enumerable, NULL},
   };
   if (napi_define_properties(env, exports, sizeof(functions) / sizeof(functions[0]), functions) != napi_ok) return NULL;
+  if (!darwin_coalition_exports(env, exports)) return NULL;
+  if (!darwin_work_io_exports(env, exports)) return NULL;
   return exports;
 }

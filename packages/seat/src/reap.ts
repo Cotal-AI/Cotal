@@ -24,14 +24,23 @@ function recordedExit(file: string): { exit?: SeatExit; unreadable?: string } {
     return (e as NodeJS.ErrnoException).code === "ENOENT" ? {} : { unreadable: (e as Error).message };
   }
   if (typeof raw !== "object" || raw === null) return { unreadable: "not a JSON object" };
-  const { code, signal, diagnostic } = raw as Record<string, unknown>;
+  const { code, signal, diagnostic, requested } = raw as Record<string, unknown>;
   return {
     exit: {
       ...(Number.isInteger(code) ? { code: code as number } : {}),
       ...(Number.isInteger(signal) ? { signal: signal as number } : {}),
       ...(typeof diagnostic === "string" ? { diagnostic } : {}),
+      ...(requested === true ? { requested } : {}),
     },
   };
+}
+
+export function readRecordedSeatExit(root: string, id: string): SeatExit | undefined {
+  const path = recordPath(root, id);
+  const exit = recordedExit(exitPath(path)).exit;
+  // The hold says that a person ended this seat, also when its exit could not be recorded.
+  if (readHoldDisplay(path)?.ended === true) return { ...exit, requested: true };
+  return exit;
 }
 
 /** A pid's standing against a recorded start identity. `live` only when the process exists AND
@@ -56,6 +65,12 @@ function groupMembers(pgid: number): number[] {
     if (processGroupOf(pid) === pgid) out.push(pid);
   }
   return out;
+}
+
+/** Wait until no process is left in the group `pgid`, at most `limitMs`. It blocks the caller's thread. */
+export function awaitGroupEnd(pgid: number, limitMs: number): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const end = Date.now() + limitMs; Date.now() < end && groupMembers(pgid).length > 0; ) Atomics.wait(pause, 0, 0, 20);
 }
 
 function signal(pid: number, sig: NodeJS.Signals): "signalled" | "gone" {

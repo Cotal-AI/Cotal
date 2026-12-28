@@ -43,6 +43,7 @@ import {
   assertManagedGrantCustody,
   assertValidChannel,
   assertValidOwnerToken,
+  canonicalJson,
   capabilityWithin,
   EpEnvelopeError,
   eventChannel,
@@ -56,13 +57,15 @@ import {
   sameManagedGrantCustody,
   TAGS_CAPABILITY,
   writeSecretFile,
+  writeSecretFileAtomic,
   type IssuedSourceRef,
   type ManagedGrantCustody,
   type RunDelegation,
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
-import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
+import { assertAttestedRestriction, attestedGrantWithin, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
 import { assertRecordedStartChain, recordedStartChain, sameStartChain, type StartEntry } from "./spawner-chain.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { grantReadFailure, GrantUnreadable } from "./grant-unreadable.js";
@@ -77,6 +80,7 @@ const ACTORS_DIR = "actors";
 const MANAGED_DIR = "managed-actors";
 const LEDGER_VER = 1;
 const LINKED_LEDGER_VER = 2;
+const RESTRICTED_LEDGER_VER = 3;
 
 /** The two row spaces. The KIND is the directory — never a field a partial write could flip. */
 export type ActorKind = "interactive" | "managed-agent";
@@ -122,6 +126,8 @@ export interface ActorRow {
    *  row written before it was recorded and on a child of a starter with no recorded chain: never a
    *  partial chain. */
   startChain?: StartEntry[];
+  /** Present only after an attested grant was narrowed. The original edge is unchanged. */
+  restrictionRevision?: number;
   /** Operator-chosen display label for `list` legibility (e.g. "david laptop"). NEVER the IdP
    *  subject/email — the ledger stays as non-PII as the wire. */
   label?: string;
@@ -155,7 +161,7 @@ interface RowFile extends ActorRow {
   serviceTenure?: string;
 }
 
-type ActorGrantInput = Omit<ActorRow, "grantedAt" | "agentUid" | "linkOperationId" | "originalDelegation" | "startChain">;
+type ActorGrantInput = Omit<ActorRow, "grantedAt" | "agentUid" | "linkOperationId" | "originalDelegation" | "startChain" | "restrictionRevision">;
 
 function spaceDir(dir: string, kind: ActorKind): string {
   return join(dir, kind === "interactive" ? ACTORS_DIR : MANAGED_DIR);
@@ -189,6 +195,7 @@ function managedRowAuthorityPin(dir: string, owner: string, actor: string): "lin
       if (!fstatSync(fd).isFile()) return undefined;
       const current = JSON.parse(readFileSync(fd, "utf8")) as RowFile | null;
       if (current?.ver === LINKED_LEDGER_VER) return "linked";
+      if (current?.ver === RESTRICTED_LEDGER_VER) return "delegation";
       if (current !== null && Object.hasOwn(current, "originalDelegation")) return "delegation";
       return undefined;
     } finally {
@@ -204,15 +211,17 @@ function managedRowAuthorityPin(dir: string, owner: string, actor: string): "lin
  *  unknown-version/wrong-shape throws a sentence naming the file — never a skip, never a
  *  reclassification (an interactive row carrying a token hash was written by the wrong path; a
  *  managed row without a valid one has a corrupted grant — both deny with the repair). */
-function readRow(path: string, kind: ActorKind) {
+function readRow(dir: string, path: string, kind: ActorKind) {
   let parsed: RowFile;
   let fd: number | undefined;
+  let readIdentity: string | undefined;
   try {
     if (lstatSync(path).isSymbolicLink()) throw new Error("actor grant must be a regular non-symlink file");
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     if (!fstatSync(fd).isFile()) throw new Error("actor grant must be a regular non-symlink file");
     parsed = JSON.parse(readFileSync(fd, "utf8")) as RowFile;
-    if (parsed?.ver === LEDGER_VER) {
+    if (parsed?.ver === RESTRICTED_LEDGER_VER) readIdentity = grantFileIdentity(fstatSync(fd, { bigint: true }));
+    if (parsed?.ver === LEDGER_VER || parsed?.ver === RESTRICTED_LEDGER_VER) {
       assertUnlinkedRow(parsed);
     } else if (parsed?.ver === LINKED_LEDGER_VER) {
       if (kind !== "managed-agent" || parsed.custody === undefined || !isAgentUid(parsed.agentUid)
@@ -225,8 +234,8 @@ function readRow(path: string, kind: ActorKind) {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-  if (parsed === null || typeof parsed !== "object" || (parsed.ver !== LEDGER_VER && parsed.ver !== LINKED_LEDGER_VER))
-    throw new GrantUnreadable(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER} or ${LINKED_LEDGER_VER}) - refusing to guess at an authorization row`);
+  if (parsed === null || typeof parsed !== "object" || ![LEDGER_VER, LINKED_LEDGER_VER, RESTRICTED_LEDGER_VER].includes(parsed.ver))
+    throw new GrantUnreadable(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} - refusing to guess at an authorization row`);
   assertDerivedOwnerToken(parsed.owner);
   if (parsed.eventPayloads !== undefined && parsed.eventPayloads !== false)
     throw new GrantUnreadable(`${path}: eventPayloads restriction must be false`);
@@ -243,17 +252,35 @@ function readRow(path: string, kind: ActorKind) {
     try { assertManagedGrantCustody(parsed.custody); }
     catch (e) { throw new GrantUnreadable(`${path}: managed-agent grant has a malformed custody record (${e instanceof Error ? e.message : String(e)}) - respawn the agent to rewrite it`); }
   }
-  if (Object.hasOwn(parsed, "originalDelegation")) {
-    if (kind !== "managed-agent" || parsed.custody?.kind !== "remote-manager")
-      throw new Error("original delegation requires hosted managed custody");
-    assertManagedParentEdge(parsed.originalDelegation, parsed);
-  }
+  assertAttestedRowAsRead(parsed, kind, path);
   if (Object.hasOwn(parsed, "startChain")) {
     try { assertRecordedStartChain(parsed, kind); }
     catch (e) { throw new GrantUnreadable(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`); }
   }
   const { ver: _ver, serviceTenure, ...row } = parsed;
-  return { row, serviceTenure };
+  return { row, serviceTenure, occurrenceConfirmed: parsed.ver !== RESTRICTED_LEDGER_VER ||
+    captureGrantOccurrence(dir, { owner: parsed.owner, actor: parsed.actor, uid: parsed.lifecycleUid! }, readIdentity)?.grantOccurrence === parsed.originalDelegation!.grantOccurrence };
+}
+
+function assertAttestedRowAsRead(row: RowFile, kind: ActorKind, path: string): void {
+  const restricted = row.ver === RESTRICTED_LEDGER_VER;
+  if (restricted ? !Number.isSafeInteger(row.restrictionRevision) || row.restrictionRevision! < 1 : Object.hasOwn(row, "restrictionRevision"))
+    throw new GrantUnreadable(`${path}: invalid attested grant restriction revision`);
+  if (!restricted && !Object.hasOwn(row, "originalDelegation")) return;
+  if (kind !== "managed-agent" || row.custody?.kind !== "remote-manager")
+    throw new GrantUnreadable(`${path}: original delegation requires hosted managed custody`);
+  const edge = row.originalDelegation;
+  if (!restricted) return assertManagedParentEdge(edge, row);
+  if (!edge?.ceiling) throw new GrantUnreadable(`${path}: restricted grant is missing its original delegation ceiling`);
+  try {
+    assertManagedParentEdge(edge, { ...row, ...edge.ceiling, role: edge.ceiling.role });
+    assertGrantRowAsRead({ owner: row.owner, actor: row.actor, ...edge.ceiling });
+  } catch {
+    throw new GrantUnreadable(`${path}: restricted grant has an invalid original delegation or ceiling`);
+  }
+  try { assertGrantRowAsRead(row); }
+  catch { throw new GrantUnreadable(`${path}: restricted grant has malformed effective fields`); }
+  if (!attestedGrantWithin(edge.ceiling, row)) throw new GrantUnreadable(`${path}: the restriction exceeds the original grant`);
 }
 
 /** Every granted row in BOTH spaces, read fresh, tagged with its kind. Missing dirs = EMPTY ledger
@@ -268,7 +295,8 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
     let names: string[];
     try { names = readdirSync(d); } catch (e) { throw grantReadFailure(e); }
     for (const f of names.filter((f) => f.endsWith(".json")).sort()) {
-      const { row } = readRow(join(d, f), kind);
+      const { row, occurrenceConfirmed } = readRow(dir, join(d, f), kind);
+      if (!occurrenceConfirmed) throw new GrantUnreadable(`${f}: the restricted grant's original occurrence is unconfirmed`);
       const expected = ledgerRowFilename(row.owner, row.actor);
       if (f !== expected)
         throw new Error(`${join(d, f)}: actor grant filename does not match its principal (expected ${expected}) - refusing a ledger state runtime lookup would ignore`);
@@ -290,7 +318,7 @@ function findStored(dir: string, kind: ActorKind, owner: string, actor: string) 
   let present: Stats | undefined;
   try { present = lstatSync(p, { throwIfNoEntry: false }); } catch (e) { throw grantReadFailure(e); }
   if (!present) return undefined;
-  const stored = readRow(p, kind);
+  const stored = readRow(dir, p, kind);
   const { row } = stored;
   if (row.owner !== owner || row.actor !== actor)
     throw new GrantUnreadable(
@@ -299,8 +327,11 @@ function findStored(dir: string, kind: ActorKind, owner: string, actor: string) 
   return stored;
 }
 
-function findIn(dir: string, kind: ActorKind, owner: string, actor: string): ActorRow | undefined {
-  return findStored(dir, kind, owner, actor)?.row;
+function findIn(dir: string, kind: ActorKind, owner: string, actor: string, forRevocation = false): ActorRow | undefined {
+  const stored = findStored(dir, kind, owner, actor);
+  if (stored && !stored.occurrenceConfirmed && !forRevocation)
+    throw new GrantUnreadable(`The restricted grant of ${owner}.${actor} has an unconfirmed original occurrence.`);
+  return stored?.row;
 }
 
 /** Read both coordinates from one file snapshot, never from the managed parent sidecar. */
@@ -317,6 +348,11 @@ export function findInteractiveActor(dir: string, owner: string, actor: string):
 
 export function findManagedActor(dir: string, owner: string, actor: string): ActorRow | undefined {
   return findIn(dir, "managed-agent", owner, actor);
+}
+
+/** Retirement only: a structurally valid restricted row can be removed without its occurrence pin. */
+export function findManagedActorForRetirement(dir: string, owner: string, actor: string): ActorRow | undefined {
+  return findIn(dir, "managed-agent", owner, actor, true);
 }
 
 /** The CONNECT boundary's unified read — a bearer minted by EITHER exchange path authorizes here,
@@ -382,6 +418,7 @@ function assertRowInputs(row: ActorGrantInput): void {
   assertUnlinkedRow(row);
   if (Object.hasOwn(row, "serviceTenure")) throw new Error("service tenure is authority-written");
   if (Object.hasOwn(row, "originalDelegation")) throw new Error("original delegation is authority-written");
+  if (Object.hasOwn(row, "restrictionRevision")) throw new Error("restriction revision is authority-written");
   if (row.eventPayloads !== undefined && row.eventPayloads !== false)
     throw new Error("grantActor: eventPayloads restriction must be false");
   if (row.parent !== undefined) {
@@ -438,8 +475,30 @@ export function assertGrantRowAsRead(row: Pick<ActorRow, "owner" | "actor" | "sc
  *  function; user-authored delegation belongs in the managed space, where the chain walk enforces
  *  the envelope (an interactive row that carries a parent still gets link-checked when a managed
  *  chain passes THROUGH it). */
-export function grantActor(dir: string, row: ActorGrantInput): ActorRow {
-  return withManagedGrantTransaction(dir, (tx) => tx.grantInteractive(row));
+export function grantActor(dir: string, row: ActorGrantInput, expected?: ActorRow | null): ActorRow {
+  return withManagedGrantTransaction(dir, (tx) => {
+    assertStoredGrant(dir, "interactive", row, expected);
+    return tx.grantInteractive(row);
+  });
+}
+
+/** The stored grant is not the one the caller read, or there is none any more. Nothing was written. */
+export class StoredGrantChanged extends Error {}
+
+/** A caller that decided on a row it read earlier passes that row as `expected`, or `null` when it read none. The
+ *  write then replaces only exactly that row, grant time included, so it can't undo a revoke, a new start or a
+ *  narrower grant in between. It compares what is stored, not its history: a row written again with the same fields in
+ *  the same millisecond is the same row. Left out or `undefined`, nothing is expected and the write is unconditional. */
+function assertStoredGrant(dir: string, kind: ActorKind, row: Pick<ActorRow, "owner" | "actor">, expected: ActorRow | null | undefined): void {
+  if (expected === undefined) return;
+  const stored = findIn(dir, kind, row.owner, row.actor);
+  // The fields as the file holds them: none that is undefined, and not the kind, which is the directory.
+  const fields = ({ kind: _kind, ...read }: ActorRow & { kind?: ActorKind }) => canonicalJson(JSON.parse(JSON.stringify(read)));
+  const same = stored === undefined || expected === null
+    ? stored === undefined && expected === null
+    : ((expected as { kind?: ActorKind }).kind ?? kind) === kind && fields(stored) === fields(expected);
+  if (!same)
+    throw new StoredGrantChanged(`the grant of ${row.owner}.${row.actor} is no longer the one this change was made for, so nothing was written; read it again`);
 }
 
 function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
@@ -486,6 +545,7 @@ export function assertWithinSpawnerGrant(
   row: Pick<ActorRow, "owner" | "actor" | "scope" | "allowSubscribe" | "allowPublish" | "parent" | "role">,
   boundary: "spawn" | "exchange",
   pluginChannelsEnabled = false,
+  observeParent?: (row: ActorRow) => void,
 ): void {
   // Walk the WHOLE delegation chain, not just the immediate link: per-link containment composes
   // transitively (child ⊆ parent at every hop ⇒ leaf ⊆ root), and every link must still EXIST — a
@@ -516,13 +576,14 @@ export function assertWithinSpawnerGrant(
           ? `spawner "${parentKey}"${deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${pActor}" under owner "${pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
           : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
       );
+    observeParent?.(parent);
     const admin = parent.scope.includes("admin");
     if (admin && !pluginChannelsEnabled) return;
     if (!admin && child.owner !== pOwner)
       throw new SpawnerGrantRefusal(
         `agent "${childKey}" cannot be delegated by spawner "${parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
       );
-    // A spawner whose recorded parent link no longer verifies is issued its scope without `tags`, so it cannot hand `tags` to a new child either.
+    // A spawner whose recorded parent link does not verify is issued its scope without `tags`, so it cannot hand `tags` to a new child either.
     if (boundary === "spawn" && !deep && !admin && child.scope.includes(TAGS_CAPABILITY) && parent.scope.includes(TAGS_CAPABILITY) &&
         !edgeVerifies((owner, actor) => findActorUnified(dir, owner, actor), dir, parent, pluginChannelsEnabled))
       throw new SpawnerGrantRefusal(
@@ -634,8 +695,11 @@ type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string;
  *  with the secret hash and custody REQUIRED — and never shadowing an interactive row. Takes the
  *  managed-grant lock for this one write; a caller that must decide on a read first uses
  *  {@link withManagedGrantTransaction} instead. */
-export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginChannelsEnabled = false): ActorRow {
-  return withManagedGrantTransaction(dir, (tx) => tx.grantManaged(row, pluginChannelsEnabled));
+export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginChannelsEnabled = false, expected?: ActorRow | null): ActorRow {
+  return withManagedGrantTransaction(dir, (tx) => {
+    assertStoredGrant(dir, "managed-agent", row, expected);
+    return tx.grantManaged(row, pluginChannelsEnabled);
+  });
 }
 
 /** The chain this write records. The authority computes it from the starter's row read under the
@@ -660,6 +724,7 @@ function admittedStartChain(dir: string, row: ManagedGrantInput): StartEntry[] |
 
 function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnabled: boolean, originalDelegation?: ManagedParentEdge): ActorRow {
   assertRowInputs(row);
+  if (row.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
   assertNotChatAlias(dir, row.owner, row.actor, "grantManagedActor");
   if (!/^[0-9a-f]{64}$/.test(row.tokenHash))
     throw new Error("grantManagedActor: tokenHash must be a sha256 hex digest");
@@ -696,6 +761,86 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   return full;
 }
 
+type AttestedGrantTarget = { owner: string; actor: string; lifecycleUid: string };
+type AttestedChannelRestoration = Pick<AttestedGrantRestriction, "allowSubscribe" | "allowPublish">;
+
+/** Persist a take-away-only restriction on the expected attested lifecycle. The caller must
+ *  authorize the edit. The returned row describes stored authority, not broker eviction. */
+export function narrowAttestedManagedChild(dir: string, target: AttestedGrantTarget, expected: ActorRow, restriction: AttestedGrantRestriction): ActorRow {
+  return withManagedGrantTransaction(dir, tx => tx.narrowAttestedManagedChild(target, expected, restriction));
+}
+
+function rawNarrowAttestedManagedChild(dir: string, target: AttestedGrantTarget, expected: ActorRow, restriction: AttestedGrantRestriction): ActorRow {
+  assertAttestedRestriction(restriction);
+  const { row, edge } = expectedAttestedGrant(dir, target, expected);
+  const next = restrictAttestedGrant(row, restriction);
+  assertGrantRowAsRead(next);
+  const removedRoleScope = next.role !== undefined && row.scope.includes(`role:${next.role}`) && !next.scope.includes(`role:${next.role}`);
+  if (!attestedGrantWithin(row, next) || removedRoleScope)
+    throw new EpEnvelopeError("permission-denied", "An attested grant restriction must stay within the current grant and role scope.");
+  return persistAttestedGrant(dir, target, row, edge, next);
+}
+
+/** Restore channels within the original admission and current starter authority. This can neither
+ *  restore a capability nor repair a broken starter link. The trusted caller authorizes the edit. */
+export function restoreAttestedManagedChannels(dir: string, target: AttestedGrantTarget, expected: ActorRow, channels: AttestedChannelRestoration, pluginChannelsEnabled: boolean): ActorRow {
+  return withManagedGrantTransaction(dir, tx => tx.restoreAttestedManagedChannels(target, expected, channels, pluginChannelsEnabled));
+}
+
+function rawRestoreAttestedManagedChannels(dir: string, target: AttestedGrantTarget, expected: ActorRow, channels: AttestedChannelRestoration, pluginChannelsEnabled: boolean): ActorRow {
+  if (typeof pluginChannelsEnabled !== "boolean")
+    throw new EpEnvelopeError("bad-request", "An attested channel restoration requires the space's current plugin channel mode.");
+  if (!channels || typeof channels !== "object" || Array.isArray(channels) ||
+      Reflect.ownKeys(channels).some(field => field !== "allowSubscribe" && field !== "allowPublish"))
+    throw new EpEnvelopeError("bad-request", "An attested channel restoration can name only channel lists.");
+  const ownChannels = {
+    ...(Object.hasOwn(channels, "allowSubscribe") ? { allowSubscribe: channels.allowSubscribe } : {}),
+    ...(Object.hasOwn(channels, "allowPublish") ? { allowPublish: channels.allowPublish } : {}),
+  };
+  assertAttestedRestriction(ownChannels);
+  const { row, edge } = expectedAttestedGrant(dir, target, expected);
+  if (row.restrictionRevision === undefined)
+    throw new EpEnvelopeError("failed-precondition", "The attested agent has no stored restriction to restore.");
+  const next = restrictAttestedGrant(row, ownChannels);
+  assertGrantRowAsRead(next);
+  if (!attestedGrantWithin(next, row) || !attestedGrantWithin(edge.ceiling, next))
+    throw new EpEnvelopeError("permission-denied", "Restored channels must keep the current grant and stay within the original ceiling.");
+  assertManagedParentContinuity((owner, actor) => owner === target.owner && actor === target.actor
+    ? { ...next, kind: "managed-agent" } : findActorUnified(dir, owner, actor),
+  edge.space, edge, pluginChannelsEnabled, assertWithinRunDelegation, dir);
+  return persistAttestedGrant(dir, target, row, edge, next);
+}
+
+function expectedAttestedGrant(dir: string, target: AttestedGrantTarget, expected: ActorRow): { row: ActorRow; edge: ManagedParentEdge } {
+  const lifecycleUid = assertLifecycleToken(target.lifecycleUid);
+  if (!expected || expected.owner !== target.owner || expected.actor !== target.actor || expected.lifecycleUid !== lifecycleUid)
+    throw new StoredGrantChanged("The expected grant does not name this agent lifecycle.");
+  const current = findActorUnified(dir, target.owner, target.actor);
+  if (current?.kind !== "managed-agent" || current.lifecycleUid !== lifecycleUid || !current.originalDelegation)
+    throw new StoredGrantChanged("The target is not the held attested agent lifecycle.");
+  if (current.agentUid !== undefined || current.linkOperationId !== undefined)
+    throw new EpEnvelopeError("failed-precondition", "A linked managed grant cannot be edited by the attested grant writer.");
+  assertStoredGrant(dir, "managed-agent", target, expected);
+  const { kind: _kind, ...row } = current;
+  return { row, edge: current.originalDelegation };
+}
+
+function persistAttestedGrant(dir: string, target: AttestedGrantTarget, row: ActorRow, edge: ManagedParentEdge, next: ActorRow): ActorRow {
+  const caller = { ...target, uid: target.lifecycleUid };
+  const pin = captureGrantOccurrence(dir, caller);
+  if (pin?.grantOccurrence !== edge.grantOccurrence)
+    throw new EpEnvelopeError("failed-precondition", "The attested agent's original grant occurrence cannot be confirmed.");
+  if (canonicalJson(next) === canonicalJson(row)) return row;
+  next.restrictionRevision = (row.restrictionRevision ?? 0) + 1;
+  if (!Number.isSafeInteger(next.restrictionRevision)) throw new EpEnvelopeError("resource-exhausted", "The grant revision cannot advance.");
+  const file = rowPath(dir, "managed-agent", target.owner, target.actor);
+  writeSecretFileAtomic(file, JSON.stringify({ ...next, ver: RESTRICTED_LEDGER_VER } satisfies RowFile, null, 2));
+  recordGrantOccurrence(dir, pin, file);
+  if (captureGrantOccurrence(dir, caller)?.grantOccurrence !== pin.grantOccurrence)
+    throw new EpEnvelopeError("unavailable", "The grant change is stored, but the original grant occurrence could not be confirmed.");
+  return next;
+}
+
 /** Revoke a row in one space. Returns false when there was nothing to revoke. NOTE: this stops NEW
  *  bearer mints and NEW connects immediately (both boundaries read fresh); an ALREADY-LIVE
  *  connection dies at its bearer-bound JWT expiry — live eviction is the D5 lever, not the ledger's. */
@@ -724,7 +869,7 @@ export function rollbackManagedActorIf(dir: string, owner: string, actor: string
 }
 
 function rawRevokeManagedAt(dir: string, owner: string, actor: string, lifecycleUid: string): boolean {
-  if (findIn(dir, "managed-agent", owner, actor)?.lifecycleUid !== lifecycleUid) return false;
+  if (findIn(dir, "managed-agent", owner, actor, true)?.lifecycleUid !== lifecycleUid) return false;
   return revokeIn(dir, "managed-agent", owner, actor);
 }
 
@@ -736,7 +881,7 @@ function rawRevokeManagedIf(
   writeTombstone = true,
 ): ManagedRevokeIfResult {
   assertManagedGrantCustody(expected.custody);
-  const row = findIn(dir, "managed-agent", owner, actor);
+  const row = findIn(dir, "managed-agent", owner, actor, true);
   if (row === undefined) return "absent";
   if (row.lifecycleUid !== expected.lifecycleUid) return "superseded";
   if (row.custody === undefined || !sameManagedGrantCustody(row.custody, expected.custody)) return "custody-mismatch";
@@ -747,7 +892,7 @@ function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, wr
   const p = rowPath(dir, kind, owner, actor);
   if (!existsSync(p)) return false;
   if (kind === "managed-agent" && writeTombstone) {
-    const row = findIn(dir, "managed-agent", owner, actor);
+    const row = findIn(dir, "managed-agent", owner, actor, true);
     if (row?.lifecycleUid) writeRevocationTombstone(dir, { owner, actor, lifecycleUid: row.lifecycleUid });
   }
   clearGrantOccurrence(dir, owner, actor);
@@ -769,6 +914,8 @@ export interface ManagedGrantTransaction {
    *  {@link findActorUnified}. */
   read(owner: string, actor: string): (ActorRow & { kind: ActorKind }) | undefined;
   grantManaged(row: ManagedGrantInput, pluginChannelsEnabled?: boolean, originalDelegation?: ManagedParentEdge): ActorRow;
+  narrowAttestedManagedChild(target: AttestedGrantTarget, expected: ActorRow, restriction: AttestedGrantRestriction): ActorRow;
+  restoreAttestedManagedChannels(target: AttestedGrantTarget, expected: ActorRow, channels: AttestedChannelRestoration, pluginChannelsEnabled: boolean): ActorRow;
   grantInteractive(row: ActorGrantInput): ActorRow;
   /** Set an interactive row's display label and keep every other field, its lifecycle UID and grant
    *  time included. The label is outside the authorization digest, so a bearer issued under the row
@@ -815,6 +962,10 @@ export function withManagedGrantTransaction<T>(dir: string, body: (tx: ManagedGr
     read: live((owner: string, actor: string) => findActorUnified(dir, owner, actor)),
     grantManaged: live((row: ManagedGrantInput, pluginChannelsEnabled: boolean = false, originalDelegation?: ManagedParentEdge) =>
       rawGrantManaged(dir, row, pluginChannelsEnabled, originalDelegation)),
+    narrowAttestedManagedChild: live((target: AttestedGrantTarget, expected: ActorRow, restriction: AttestedGrantRestriction) =>
+      rawNarrowAttestedManagedChild(dir, target, expected, restriction)),
+    restoreAttestedManagedChannels: live((target: AttestedGrantTarget, expected: ActorRow, channels: AttestedChannelRestoration, pluginChannelsEnabled: boolean) =>
+      rawRestoreAttestedManagedChannels(dir, target, expected, channels, pluginChannelsEnabled)),
     grantInteractive: live((row: Omit<ActorRow, "grantedAt">) => rawGrantInteractive(dir, row)),
     relabelInteractive: live((owner: string, actor: string, label: string) => {
       const row = findIn(dir, "interactive", owner, actor);
@@ -888,7 +1039,7 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
 /** The callout's `authorizeActor` hook (CONNECT boundary): the row must still exist — in EITHER
  *  space (bearers from both exchange paths connect here) — and the bearer's `act.scope` must sit
  *  within the row's CURRENT scope — a bearer minted before a scope narrowing is refused at
- *  connect, not honored until expiry. A row whose recorded parent edge no longer verifies is held to the scope the exchange issues for it, so a bearer minted
+ *  connect, not honored until expiry. A row whose recorded parent edge does not verify is held to the scope the exchange issues for it, so a bearer minted
  *  before the break does not keep the right the edge carried. A linked grant connects only a bearer naming the same agent ID,
  *  and only while `links` reads that link as current. */
 export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouting: () => Promise<{ enabled: boolean }> = async () => ({ enabled: false })): (t: ValidatedUserToken) => Promise<void> {
@@ -918,7 +1069,9 @@ export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouti
 
 /** A grant and a bearer are linked together or not at all, and a linked pair holds only while its
  *  link is the current one. */
-async function assertLinkedGrant(links: LinkReader, row: ActorRow, t: ValidatedUserToken): Promise<void> {
+async function assertLinkedGrant(links: LinkReader, row: ActorRow,
+  t: { owner: string; act: Pick<ValidatedUserToken["act"], "actor" | "agentUid"> },
+): Promise<void> {
   if (row.agentUid === undefined && t.act.agentUid === undefined) return;
   if (row.agentUid !== t.act.agentUid)
     throw new Error("callout: the bearer's permanent agent link is not its grant's");
@@ -932,24 +1085,7 @@ async function assertLinkedGrant(links: LinkReader, row: ActorRow, t: ValidatedU
 export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
   return async (t, pluginChannelsEnabled = false) => {
     const occurrence = t.act.lifecycleUid && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: t.act.lifecycleUid });
-    const row = findActorUnified(dir, t.owner, t.act.actor);
-    if (!row) throw new Error(`actor "${t.act.actor}" has no ledger row - no channel ACL to mint`);
-    // The row's recorded lifecycle UID is what the callout mints the agent's lifecycle-keyed
-    // dm/dlv/chathist grants from (SPEC 13.1) — a row without one cannot mint an agent credential
-    // (core's permissionsFor("agent") refuses), the v0.4 hard cut for pre-cut rows: re-grant.
-    if (!row.lifecycleUid)
-      throw new Error(`actor "${t.act.actor}" has no lifecycleUid on its ledger row - re-grant (respawn) it; agent grants are lifecycle-keyed (SPEC 13.1)`);
-    // Mint from the VALIDATED BEARER CLAIM, never an independent current-row re-resolve: resolving
-    // the row's uid regardless of the bearer is exactly the stale-bearer crossover (a predecessor's
-    // bearer minted the successor's authority). ledgerAuthorizeConnect already enforced equality at
-    // the connect boundary; this re-assert keeps the resolver safe for any other composition.
-    if (t.act.lifecycleUid === undefined)
-      throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
-    if (t.act.lifecycleUid !== row.lifecycleUid)
-      throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
-    // The link is read again here, at the mint, so a link that ended after the connect check mints nothing.
-    await assertLinkedGrant(links, row, t);
-    if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true);
+    const row = await readCurrentActorGrant(dir, links, t.act, t.owner, pluginChannelsEnabled);
     const scope = exchangeScope(dir, row, pluginChannelsEnabled);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.
@@ -961,7 +1097,7 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
       allowPublish: row.allowPublish,
       ...(row.eventPayloads === false ? { eventPayloads: false as const } : {}),
       ...(row.role ? { role: row.role } : {}),
-      lifecycleUid: t.act.lifecycleUid,
+      lifecycleUid: row.lifecycleUid,
       // The CURRENT grant's capabilities, so the mint re-contains the bearer against the row
       // as of THIS read (the callout's fresh-row re-check), not only as of the connect gate.
       scope,
@@ -974,6 +1110,22 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
       ...(row.kind === "managed-agent" ? { parentHasRun } : {}),
     };
   };
+}
+
+/** Read the same current grant and permanent link the callout uses to mint channel rights. */
+export async function readCurrentActorGrant(dir: string, links: LinkReader,
+  claim: Pick<ValidatedUserToken["act"], "actor" | "lifecycleUid" | "agentUid">, owner: string, pluginChannelsEnabled: boolean,
+  observeParent?: (row: ActorRow) => void,
+): Promise<ActorRow & { kind: ActorKind; lifecycleUid: string }> {
+  const row = findActorUnified(dir, owner, claim.actor);
+  if (!row) throw new Error(`actor "${claim.actor}" has no ledger row - no channel ACL to mint`);
+  if (!row.lifecycleUid) throw new Error(`actor "${claim.actor}" has no lifecycleUid on its ledger row - re-grant (respawn) it; agent grants are lifecycle-keyed (SPEC 13.1)`);
+  if (claim.lifecycleUid === undefined) throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
+  if (claim.lifecycleUid !== row.lifecycleUid)
+    throw new Error(`bearer lifecycle ${claim.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
+  await assertLinkedGrant(links, row, { owner, act: claim });
+  if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true, observeParent);
+  return { ...row, lifecycleUid: row.lifecycleUid };
 }
 
 /** Is an actor-ledger source live? True only when the ledger holds a row for the source's owner and

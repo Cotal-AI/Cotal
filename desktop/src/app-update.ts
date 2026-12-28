@@ -1,4 +1,3 @@
-import { progressCopy } from "./action-progress";
 import { agentInventory } from "./agents";
 import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
@@ -286,9 +285,9 @@ export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | 
   if (managers.length === 1 && agents.every(item => item.space === managers[0]!.space && item.now === "absent")) {
     const manager = managers[0]!;
     const tail = agents.length === 1 ? `, and ${agents[0]!.name} stopped with it` : agents.length > 1 ? `, and ${agents.length} agents (${agents.map(item => item.name).join(", ")}) stopped with it` : "";
-    return `${prefix}the agent host for ${manager.space} ${manager.now === "restarted" ? "was restarted" : "stopped"} while it was installing${tail}.`;
+    return `${prefix}${manager.space} ${manager.now === "restarted" ? "had to connect again" : "was disconnected"} while it was installing${tail}.`;
   }
-  if (managers.length) return `${prefix}these stopped or were restarted while it was installing: ${lost.map(item => item.kind === "manager" ? `the agent host for ${item.space}` : item.name).join(", ")}.`;
+  if (managers.length) return `${prefix}these stopped or were restarted while it was installing: ${lost.map(item => item.kind === "manager" ? `the connection to ${item.space}` : item.name).join(", ")}.`;
   if (agents.length === 1) return `${prefix}${agents[0]!.name} ${agents[0]!.now === "restarted" ? "was restarted" : "stopped"} while it was installing.`;
   if (agents.length > 1) {
     const states = new Set(agents.map(item => item.now));
@@ -296,7 +295,7 @@ export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | 
   }
 }
 
-/** What Repair is told while an installed update may still be handing the service over, or nothing. */
+/** What a fix is told while an installed update may still be handing the service over, or nothing. */
 export function handoverFact(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, now: number): { target: string; until: number } | undefined {
   if (receipt?.phase !== "installed" || receipt.target !== appVersion || typeof receipt.handoverUntil !== "number" || !Number.isSafeInteger(receipt.handoverUntil) || receipt.handoverUntil <= now) return undefined;
   return { target: receipt.target, until: receipt.handoverUntil };
@@ -371,7 +370,7 @@ export function connectorRepairProgress(status: Record<string, unknown> | undefi
   const managers = Array.isArray(status?.managers) ? status.managers : [];
   if (managers.some(manager => manager?.state === "refused" && manager.hostingIntent !== false)) return;
   const manager = managers.find(item => item?.hostingIntent !== false && item?.startupPhase?.kind === "connector-repair" && typeof item.space === "string" && Number.isFinite(Date.parse(item.startupPhase.startedAt)));
-  if (manager) return { text: `Updating agent app connectors for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
+  if (manager) return { text: `Updating the connections to your agent apps for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
 }
 
 const RESTARTING = "Restarting the background service…";
@@ -433,9 +432,9 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
 export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed" || continuityLoss(receipt)) return;
-  if (!statusRead && !status) return { text: progressCopy.readService };
+  if (!statusRead && !status) return { text: "Checking the background service…" };
   if (serviceNotConfirmed(receipt) && !status) {
-    return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
+    return { text: `Cotal ${receipt.target} is installed, but its background service has not answered.`, failed: true };
   }
   const progress = appliedUpdateProgress(receipt, status);
   if (!status && progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
@@ -476,21 +475,6 @@ export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePre
   return automatic === "unreadable" && !["checking", "downloading", "download-failed", "installing", "unconfigured"].includes(state.phase)
     ? `${summary} Could not read the automatic update preference.`
     : summary;
-}
-
-export function homeAppUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, action: string, platform?: string): string | undefined {
-  if (platform === "linux") {
-    if (state.phase !== "available" || action !== "Update") return;
-    return appUpdateSummary(state, automatic, "linux");
-  }
-  if (state.moveRequired || (state.phase !== "available" && state.phase !== "ready")) return;
-  const expectedAction = state.phase === "available" ? "Download update" : "Restart to update";
-  if (action !== expectedAction) return;
-  const otherAction = state.phase === "available" ? /\bRestart to update\b/i : /\bDownload update\b/i;
-  const reason = state.reason ?? "";
-  // Native reasons can direct the person to actions outside the banner.
-  if (otherAction.test(reason) || /\b(?:Settings|installer|Repair|Try again|Install again|Retry download|Check now|Check again|Move to Applications|Open Cotal from Applications|stop them|stop the seats|stop the agents)\b/i.test(reason)) return;
-  return appUpdateSummary(state, automatic);
 }
 
 function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
@@ -540,10 +524,4 @@ export function appUpdateNotice(state: AppUpdate, dismissed?: string, platform?:
     return state.phase === "available" && state.version && state.version !== dismissed ? state.version : undefined;
   }
   return state.version && state.version !== dismissed && ["available", "downloading", "download-failed", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
-}
-
-export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying = false, platform?: string): void {
-  const message = retrying ? "Trying the update again…" : appUpdateSummary(state, automatic, platform);
-  if (node.textContent !== message) node.textContent = message;
-  node.dataset.updateState = retrying ? "retrying" : state.phase;
 }

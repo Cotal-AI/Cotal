@@ -7,13 +7,13 @@
  */
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
+import { mayFetchArtifacts, type ConversationApprovalPending, type ConversationGrant, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import type { CommandDispatcher } from "./agent-commands.js";
 import { MeshAgent } from "./agent.js";
 import { personalAgentOptions } from "./agent-support.js";
 import { configFromEnv, eventPlaneArmed, type AgentConfig } from "./config.js";
 import { JsonlFileSource } from "./durable-source.js";
-import { appIdentityDiagnostic, ApprovalRequired, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, NameTaken, type GatewayConnection, type GatewayHost } from "./gateway.js";
+import { alreadyConnected, appIdentityDiagnostic, ApprovalRequired, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, NameTaken, type GatewayConnection, type GatewayHost } from "./gateway.js";
 
 const PLUMBING_MS = 60_000;
 const JOIN_MS = 20_000;
@@ -134,7 +134,7 @@ function grantedTools(grant: ConversationGrant): ReadonlySet<string> {
     "cotal_reconnect",
     ...(grant.scope.includes("spawn") ? ["cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn"] : []),
     ...(grant.scope.includes("run") ? ["cotal_run"] : []),
-    ...(grant.scope.includes("artifacts") ? GATEWAY_FILE_TOOLS : []),
+    ...(grant.scope.includes("artifacts") ? GATEWAY_FILE_TOOLS : mayFetchArtifacts(grant.scope) ? ["cotal_artifact_fetch"] : []),
   ]);
 }
 
@@ -269,7 +269,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     if (approvalId !== undefined && watched && watched.approval.id !== approvalId)
       throw new Error("approval_id does not name this conversation's pending request; nothing was connected. Call cotal_connect with the approval_id from this conversation's own pending result, or without one");
     const prior = [...held.values()].find((h) => h.thread === thread);
-    if (prior && !prior.stopped) throw new Error(`this ${label} conversation already has a connection; disconnect it before connecting again`);
+    if (prior && !prior.stopped) throw alreadyConnected(`this ${label} conversation`, prior.conn);
     if (prior) await close(prior.conn.id);
     const facts = await o.thread(thread);
     lastCwd = facts.cwd;

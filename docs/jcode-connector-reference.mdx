@@ -71,6 +71,16 @@ seat used stays launchable. Jcode itself gets the home by its real path as `JCOD
 alias names only its runtime directory and sockets, because from Jcode 1.1 a shell command fails
 when any part of its home's path is a symlink.
 
+On Linux and macOS a managed seat reports its session ID to the Manager over its authenticated
+control socket. It also writes an owner-only session record inside its private home for that
+lifecycle. A once seat has no session record. Wake and crash recovery name the session to attach.
+Jcode must list it in that seat's private home for the same working directory. A missing, archived,
+or mismatched session refuses the launch. The launch applies its model and reasoning effort without
+sending the briefing or first prompt again.
+
+Ordinary sleep requires an idle host with no pending deliveries, recovery, or open Jcode terminal.
+After the host accepts quiesce, mesh deliveries cannot start a turn until the Manager lifts the gate.
+
 `cotal spawn --resume <id>` forks session `<id>` from your own Jcode home (`JCODE_HOME`, or the
 default Jcode home) into the seat's private home before the seat's instance starts. The Harness API
 has no fork call, so the connector does what Jcode's own split does: it writes a new session whose
@@ -484,9 +494,6 @@ authentication details and response text remain private.
 The following fail loud before a new session is provisioned where the manager can preflight them,
 or at connector launch as a backstop:
 
-- **Exact-session continuation:** a Cotal seat owns a new private Jcode instance. Attaching it to
-  a session an operator or another seat still owns would violate that ownership boundary. Use
-  `--resume`, which gives the seat its own fork.
 - **Tool sharing:** Jcode resolves its MCP configuration from several global and project sources.
   The connector owns a private configuration containing only `cotal`, rather than claim a chosen
   subset can be safely merged.
@@ -609,7 +616,15 @@ ack wait while the handover or containing turn is active, so a healthy long turn
 same role request to another peer. A failed handover, failed turn, stop or private Harness replacement
 releases that hold without acknowledging the batch. Delivery remains at-least-once if ownership
 expires or the holder fails after acting. A failed Cotal-owned turn or private Harness replacement leaves
-those ids unacknowledged for mesh redelivery. When the Harness reports the failure itself, such as a
+those ids unacknowledged for mesh redelivery. The host remembers which messages a failed turn was given and
+reads the session's history before it sends one of them again. A message the session already holds is not
+repeated: the next prompt says that an earlier turn stopped on an error and asks the agent to go on. A message
+the session does not hold is sent in full. A turn that comes in between, of the owner or of the TUI, changes
+nothing about that, and these messages are not handed to it. While the history cannot be read nothing is
+sent, because it could be a second copy: that counts as one more failed turn, and the next try reads the
+history again. A message without a message id cannot be found in the history. The host reads nothing for it and
+treats it as an ordinary one: it can be sent again or handed to a turn in between. The seat's first task carries
+no message, so it is sent without that reading too. When the Harness reports the failure itself, such as a
 provider `rate_limit`, the host relays its error code as the presence `condition`, so the roster and
 `cotal ps` read `waiting (rate_limit for 2m)`. A turn the TUI owns is covered too: its failure arrives as an
 unsolicited Harness error frame, and the host relays that the same way. A code outside the closed
@@ -636,6 +651,10 @@ accepts that message, so the seat can `cotal_yield` it during the turn that carr
 Harness never accepts leaves it unshown, and the next turn carries it again. The connector finishes
 the previous turn's terminal status write before it accepts another goal, so that earlier idle cannot
 complete a goal the next native turn is still processing.
+
+Jcode can start a turn of its own right after one ends. Jcode 0.99.0's terminal does so to remind it of
+open todos. The next goal, an owner's turn and everything else that needs a new turn then wait until
+that turn has ended too. A directed message still enters the soft-interrupt queue meanwhile.
 
 ## Unsupported operations
 

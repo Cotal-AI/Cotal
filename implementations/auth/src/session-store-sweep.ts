@@ -1,7 +1,7 @@
 /**
  * The §13.6 EXPIRY SWEEP over the dedicated sessions store, run by the AUTH SERVICE.
  *
- * The sweep exists for the case the serving manager can no longer collect its own session: it
+ * The sweep exists for the case where the serving manager cannot collect its own session: it
  * crashed, was killed, or lost its connection. A manager-side pass would never run in that case,
  * so the party that sweeps is the auth service, which is already the session authority (the
  * exchange, the callout and the session-connection pass all read these rows) and the only party

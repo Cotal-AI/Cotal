@@ -47,6 +47,12 @@ Hermes uses `uv` to prepare its environment at launch, so the service leaves the
 unreported. The read does not sign in, open chats or install anything. `--full` alone does not
 include this scope.
 
+Grant `agent-skills` explicitly to a signed-in client that needs to read and change skills for its
+owner's agents. The grant works on a `manager-caller` view pinned to the owner's computer. A grant
+whose whole scope is `agent-skills` signs in only that way and reaches only the skill commands: no
+agent list, no control of an agent and no messages.
+See [skill selection](skills-and-operating-models.mdx#from-cloud).
+
 `cotal login` also records a handle from what the IdP gives: its preferred user name, else the part
 of its email before the `@`, else its name, the first that is a valid chat name. A
 [chat session](cli-messaging-reference.mdx#chat) appears under it unless you choose another name. The email
@@ -360,8 +366,14 @@ gives you a fresh agent cleanly. This is what makes reusing an agent's name safe
 fully torn down before the new one takes the alias. A local file that cannot be removed does not
 stop the rest of the teardown: the broker footprint is still deleted, the failure is reported, and
 the name stays held. If the auth service is unreachable or the standing-authority revoke fails,
-the despawn still stops the agent and *holds* the name. **A
-same-name `cotal spawn` re-drives the whole teardown** and finishes it. While the name stays held, the
+the despawn still stops the agent and *holds* the name. The manager writes the pending retirement to
+a private file and tries the whole teardown again by itself, with growing pauses of up to five
+minutes, or up to an hour while the service refuses it. A manager that restarts goes on with it and
+holds the name too, unless another agent of that manager already has it: one that runs, sleeps or was
+released when the manager stopped. The name also stays held while the agent's
+process is not proved to have ended, even when the service has confirmed the retirement.
+**A same-name `cotal spawn` re-drives the whole teardown** at once, unless the service has confirmed
+the retirement and only the process is left. While the name stays held, the
 refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no
 effect because the agent is already stopped. The operator copy tells you to recover the stack
 (`cotal supervise`) rather than reusing the name over an unretired predecessor.

@@ -26,6 +26,7 @@ type GenerationManager = Pick<
   | "holdServiceAdmission"
   | "preparePreservation"
   | "abortPreservation"
+  | "preservationAttemptId"
 >;
 
 const GENERATION_OPS = ["inspect", "hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"] as const;
@@ -114,7 +115,11 @@ export function parentGenerationHandler(mgr: GenerationManager, send: (frame: ob
           const before = mgr.hostedRunId();
           if (before) { reply(false, mgr.hostedSeatCount(), before); return; }
           preservation = attemptId;
-          const plan = await mgr.preparePreservation(attemptId);
+          const plan = await mgr.preparePreservation(attemptId).catch((error: unknown) => {
+            // Refused before the fence closed, the Manager has no such attempt and an abort has nothing to take back.
+            if (mgr.preservationAttemptId !== attemptId) preservation = undefined;
+            throw error;
+          });
           const runId = mgr.hostedRunId();
           if (!plan.ok || plan.inventory.agents.length !== 0 || runId) {
             mgr.abortPreservation(attemptId);

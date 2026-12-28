@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
 import { assertNativeInputsMatch, completeNativeArtifacts, nativeArtifacts, trustedNativeRun } from "./native-artifact-source.mjs";
+import { sourceFiles } from "../packages/workspace/scripts/native-contract.mjs";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
@@ -28,6 +29,13 @@ test("refuses expired artifact", () => assert.equal(completeNativeArtifacts([{ .
 test("refuses unknown expiry", () => assert.equal(completeNativeArtifacts([{ name: artifacts[0].name }, ...artifacts.slice(1)]), false));
 test("refuses duplicate artifact names", () => assert.equal(completeNativeArtifacts([...artifacts, artifacts[0]]), false));
 test("allows unrelated pack artifacts", () => assert.equal(completeNativeArtifacts([...artifacts, { name: "release-candidate", expired: false }]), true));
+
+// A build receipt records the hash of each source file as checked out. A CRLF checkout on Windows gives another hash.
+test("checks out every workspace native source with LF on every platform", () => {
+  const paths = sourceFiles.map((path) => `packages/workspace/${path}`);
+  const attributes = execFileSync("git", ["check-attr", "eol", "--", ...paths], { cwd: repo, encoding: "utf8" }).trim().split("\n");
+  assert.deepEqual(attributes, paths.map((path) => `${path}: eol: lf`));
+});
 
 test("compares immutable git fixture snapshots, not edited product source", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "native-input-fixture-"));

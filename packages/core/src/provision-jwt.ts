@@ -111,6 +111,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   "channel-writer": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "channel registry mutation command" },
   "channel-purger": { class: "mixed", note: "one-shot for CLI, standing inside web; split or renewal required before default exp" },
   "static-label-purger": { class: "mixed", note: "one-shot for CLI and workspace, standing inside web" },
+  "display-label-history-reader": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "host-only read of one space's whole label store" },
   teardown: { class: "one-shot", note: "space teardown can be long/destructive; needs TTL budget/remint guard before default exp" },
   "membership-store-recreate": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one stopped-space conversion of the derived membership stream from File to Memory; exact stream info/delete only" },
   "issued-store-recreate": { class: "one-shot", defaultTtlSeconds: 30 * 60, note: "one `up --recreate-issued-stores` step: snapshot and delete the two pre-retention issued-authority stores of one space; 30 minutes bounds a large store's snapshot" },
@@ -487,6 +488,8 @@ export interface MintOpts {
    *  `agent` mint, the trusted launcher-selected instance that replaces the six baseline self
    *  lifecycle class routes with exact instance routes. Ignored by every other profile. */
   managerInstanceId?: string;
+  /** Omit these rows when a local instrument narrows a standing credential that lacks them. */
+  omitManagerSleepWake?: boolean;
   /** The caller's lifecycle UID (SPEC §13.1), minted by the managing authority BEFORE the
    *  entity is reachable. REQUIRED with `endpointCapabilities` — every endpoint-rail row
    *  forge-locks it as the third caller token. */

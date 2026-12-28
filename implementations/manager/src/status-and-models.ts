@@ -174,13 +174,13 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    // An application whose programs are not on PATH has no catalog to list. Across all applications it
-    // reads as unavailable; a read of that one application keeps the refusal.
+    // An application whose programs are not on PATH, or whose agents can't run on this system, has no catalog
+    // to list. Across all applications it reads as unavailable; a read of that one application keeps the refusal.
     const one = async (connector: ExecutionConnector, all = false): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
-      if ("refusal" in harness && all && harness.notInstalled) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
+      if ("refusal" in harness && all && (harness.notInstalled || this.parts.connectorInventory.isUnmanaged(connector.name))) return { agent: connector.name, supported: false, models: [], unavailable: harness.refusal };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
         const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh, held, harness.path);
@@ -261,10 +261,10 @@ export class StatusAndModels {
   hostedSeatCount(): number { return this.agents.size; }
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
-  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
+  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited"; terminal?: false }[] {
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
-      cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
+      cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(), ...(a.handle.headless ? { terminal: false as const } : {}),
     }));
   }
 

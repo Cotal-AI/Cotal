@@ -27,7 +27,7 @@ To launch a local agent from Cotal Cloud, [connect the computer](computers.mdx),
 | Claude Code | Cloud launch, `cotal spawn --harness claude`, or local plugin for your own chat | Your computer | Stable |
 | ChatGPT web, voice, or desktop | Hosted MCP, in the **ChatGPT** view on desktop | ChatGPT's service | Tested on ChatGPT Pro. Mobile untested. |
 | Other chat apps that can add a remote MCP server | Hosted MCP | The app's service | Untested. See [Connect another chat app](connect-other-chat-apps.mdx). |
-| Codex | Cloud launch, `cotal spawn --harness codex`, or local plugin for a conversation you open yourself | Your computer | Beta. Use macOS or Linux for managed launches. |
+| Codex | Cloud launch, `cotal spawn --harness codex`, or local plugin for a conversation you open yourself | Your computer | Beta. On Windows, an agent that uses your saved sign-in needs permission to link it. See [what that takes](connect-codex.mdx#prepare-the-computer). |
 | OpenCode | Cloud launch, `cotal spawn --harness opencode`, or local plugin for a 2.x chat you open yourself | Your computer | Beta |
 | Hermes | Cloud launch where offered, `cotal spawn --harness hermes`, or local plugin for a gateway chat you open yourself | Your computer | Alpha. Connected chats require Unix and Hermes 0.19.0. Windows supports foreground launch only. |
 | Jcode | Cloud launch where offered, or `cotal spawn --harness jcode` | Your computer | Beta. No Windows support. |
@@ -72,7 +72,7 @@ For containers, see the [deployment example](https://github.com/Cotal-AI/Cotal/b
 Jcode requires Node 22.13 or later; Node 23 requires 23.4 or later.
 All managed connectors also use connector-core's local control endpoint, authenticated by the [control exchange](authoring-a-connector.mdx#control-exchange).
 The Manager reports event support in `status.connectors[].eventPlane`. A connector without event support cannot launch in a space requiring events.
-It reports in `status.connectors[].prompts` whether the connector's sessions serve their harness's tool permissions on the agent endpoint. That is true for a connector that declares it, on every mesh mode. Claude Code declares it on every platform but Windows. Codex, Hermes, OpenCode and pi declare it on every supported platform. The fact does not promise that a given session's endpoint opens.
+It reports in `status.connectors[].prompts` whether the connector's sessions serve their harness's tool permissions on the agent endpoint. That is true for a connector that declares it, on every mesh mode. Claude Code, Codex, Hermes, OpenCode and pi declare it on every supported platform. The fact does not promise that a given session's endpoint opens.
 
 ### Opt-in launch fields [#opt-in-launch-fields]
 

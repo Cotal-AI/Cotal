@@ -10,7 +10,8 @@ export { isLocalServer } from "./agent-channels.js";
 export { closeChannelNames, presenceReadCondition } from "./agent-messaging.js";
 export * from "./runtime.js";
 export * from "./launch.js";
-export * from "./stacks.js";
+export * from "./skill-links.js";
+export * from "./skill-sync.js";
 export * from "./agui.js";
 export * from "./agui-compaction.js";
 export * from "./agui-emitter.js";
@@ -57,7 +58,7 @@ export { TURN_NOW_DEFAULT_DEADLINE_MS, TURN_NOW_KEY_TAIL_MS, TURN_NOW_MIN_BUDGET
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
 export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, STEER_PENDING_MAX, SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerObserver, type SteerPending, type SteerSettled } from "./steer-lane.js";
 export { SESSION_STEER_SIGNAL_MS, SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "./session-steer-lane.js";
-export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, type OptionDispatcher, type OptionRead, type OptionValue, type SessionOption } from "./option-lane.js";
+export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, trackedWriteNotExecuted, type OptionDispatcher, type OptionRead, type OptionValue, type OptionWriteLifecycle, type SessionOption } from "./option-lane.js";
 export {
   NATIVE_HARNESS_MS, NativeLane, NativeRefused, nativeFlags,
   type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement,
@@ -68,7 +69,7 @@ export { MCP_CONSENT_ENV, launchConsent, materialConsent } from "./mcp-consent.j
 export { protectedBroker } from "@cotal-ai/core";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
-  PROMPT_SUMMARY_MAX_BYTES,
+  PROMPT_SUMMARY_MAX_BYTES, promptTitle,
   type Delivery, type Evidence, type PromptDesk, type PromptHold, type PromptHooks, type PromptSpec, type PromptVerdict,
 } from "./prompt-desk.js";
 export { registerOnceExit } from "./once.js";

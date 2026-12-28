@@ -9,15 +9,16 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { delimiter, isAbsolute, join, relative } from "node:path";
 import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry, type Connector, type ConnectorSetupProvider, type LaunchOpts } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
 import { MANAGER_CONTRACTS, type ManagerStatus } from "../src/manager-service-contract.js";
-import { connectorMetadataStale, extensionsDir, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
+import { connectorMetadataStale, extensionsDir, loadExtensionsManifest, OFFICIAL_CONNECTORS, saveExtensionsManifest, trustProject } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { CHATGPT, placed } from "../../../packages/workspace/smoke/placed-app.js";
 import { armManagerServiceObserver } from "../src/service-child.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -279,7 +280,7 @@ try {
   };
   const instrumentManager = (target: Manager, expectedCommand: string) => {
     const view = target as unknown as TrackedManager;
-    const stats = { spawnCalls: 0, reserveCalls: 0, uniqueNameCalls: 0, lastCommand: "", lastError: "" };
+    const stats = { spawnCalls: 0, reserveCalls: 0, uniqueNameCalls: 0, lastCommand: "", lastError: "", lastStatus: null as number | null };
     const origReserve = view.namesCapacity.reserve.bind(view.namesCapacity);
     const origUniqueName = view.namesCapacity.uniqueName.bind(view.namesCapacity);
     view.namesCapacity.reserve = (name: string, owner: string) => { stats.reserveCalls++; origReserve(name, owner); };
@@ -291,6 +292,7 @@ try {
         stats.lastCommand = spec.command;
         const exec = spawnSync(spec.command, spec.args, { cwd, env: spec.env, encoding: "utf8" });
         stats.lastError = exec.error?.message ?? "";
+        stats.lastStatus = exec.status;
         let state = spec.command === expectedCommand && exec.status === 0 ? "exited" : "running";
         return { name, kind: "fake", status: () => state, stop: () => { state = "exited"; }, waitForExit: async () => state === "exited", interrupt: () => {}, attach: () => fakeSession };
       },
@@ -302,6 +304,260 @@ try {
     unavailable: rows.filter((r) => r.state === "unavailable").length,
   });
 
+  {
+    // Claude Code that only the Claude desktop app brings. The app replaces its copy when it updates, so no path of it may be kept.
+    const manifest = loadExtensionsManifest();
+    const kept = { HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+    const home = join(root, "claude-app-home"), ownBin = join(root, "claude-own-bin");
+    const data = process.platform === "win32" ? join(home, "Claude-Data")
+      : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(configHome, "Claude");
+    const program = (path: string) => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      if (process.platform === "win32") copyFileSync(process.execPath, path);
+      else writeFileSync(path, script, { mode: 0o700 });
+      return path;
+    };
+    const copy = (version: string) => {
+      const folder = join(data, "claude-code", version, "0123456789ab");
+      const path = program(join(folder, ...(process.platform === "win32" ? ["claude.exe"] : process.platform === "darwin" ? ["claude.app", "Contents", "MacOS", "claude"] : ["claude"])));
+      writeFileSync(join(folder, ".verified"), "");
+      return path;
+    };
+    // An installed package that says it is Cotal's own Claude connector. The stand-in program never joins, so what a launch ran is
+    // read here and not its reply.
+    const pkg = OFFICIAL_CONNECTORS.claude!, pkgDir = join(extensionsDir(), "node_modules", ...pkg.split("/"));
+    const asked = { setUp: [] } as { listed?: string; setUp: string[]; meanwhile?: () => void };
+    (globalThis as unknown as { claudeFixture?: typeof asked }).claudeFixture = asked;
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.179.0", type: "module", main: "index.mjs", peerDependencies: { "@cotal-ai/core": "*" } }));
+    writeFileSync(join(pkgDir, "index.mjs"), `import { registry } from "@cotal-ai/core";
+registry.register({
+  kind: "connector", name: "claude", requires: ["claude"], readinessTimeoutMs: 200, setup: { kind: "connector-setup", name: "claude-app-wake" },
+  listModels: (opts) => { globalThis.claudeFixture.listed = opts?.resolvedBinaries?.claude; return { models: [] }; },
+  buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "claude", args: [] }),
+});
+registry.register({
+  kind: "connector-setup", name: "claude-app-wake",
+  connector: { name: "claude-app-wake", title: "Fixture wake setup", explain: "Notes the program it is given",
+    run: async ({ resolvedBinaries }) => { globalThis.claudeFixture.setUp.push(resolvedBinaries.claude); globalThis.claudeFixture.meanwhile?.(); return "set up"; } },
+});
+`);
+    mkdirSync(ownBin);
+    writeFileSync(join(workspaceRoot, ".cotal", "agents", "claude-probe.md"), "---\nname: claude-probe\nagent: claude\n---\n");
+    const declare = (from: string) => saveExtensionsManifest({ extensions: [{
+      pkg: from, version: "0.179.0", spec: "./claude", provides: [{ kind: "connector", name: "claude" }, { kind: "connector-setup", name: "claude-app-wake" }], commands: [],
+      connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }],
+    }] });
+    process.env.HOME = process.env.LOCALAPPDATA = home;
+    process.env.PATH = ownBin;
+    // This Manager is up before the connector is installed, so it has no row for it.
+    const earlier = new Manager({ space: "desktop-app-earlier", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const E = instrumentManager(earlier, "none: each agent stays up");
+    await earlier.start();
+    const first = copy("2.1.340");
+    declare("@elsewhere/claude");
+    const elsewhere = new Manager({ space: "desktop-app-elsewhere", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    try {
+      await elsewhere.start();
+      const row = (elsewhere as unknown as TrackedManager).managerStatusData().connectors.find((r) => r.agent === "claude");
+      check("another package's connector of that name doesn't get the desktop app's copy", row?.state === "unavailable" && row.reason === "claude harness needs claude on PATH - not found", row);
+    } finally {
+      await elsewhere.stop({ withAgents: true });
+    }
+    declare(pkg);
+    const desktop = new Manager({ space: "desktop-app-program", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const D = instrumentManager(desktop, "none: each agent stays up");
+    const run = async (on = desktop, { stats } = D) => {
+      stats.lastCommand = ""; stats.lastStatus = null;
+      const result = await on.startAgent({ name: "claude-probe", agent: "claude", events: false });
+      return { ok: result.ok, error: result.error, command: stats.lastCommand, ended: stats.lastStatus };
+    };
+    const claudeRow = ({ view }: typeof D) => view.managerStatusData().connectors.find((r) => r.agent === "claude");
+    const status = () => claudeRow(D);
+    /** The app puts `next` in the place of `version` after Cotal chose that one for a start: `spawn` is what the runtime does then. */
+    const losing = async (version: string, next: string, spawn: () => unknown) => {
+      const runtime = D.view.runtime as { spawn: unknown }, before = runtime.spawn;
+      let spawned = 0;
+      runtime.spawn = () => {
+        if (!spawned++) { rmSync(join(data, "claude-code", version), { recursive: true }); copy(next); }
+        return spawn();
+      };
+      try { return { ...await run(), spawned }; } finally { runtime.spawn = before; }
+    };
+    const gone = "The copy of Claude Code that this start used is no longer there. Claude's app replaces its copy when it updates. Start the agent again.";
+    try {
+      await desktop.start();
+      check("Claude Code that only the desktop app brings is available at boot", status()?.state === "available" && status()?.binaries.claude === first, status());
+      const started = await run();
+      check("a launch runs the copy inside the desktop app", started.command === first && started.ended === 0, started);
+      const late = await run(earlier, E);
+      check("a connector that was installed after the Manager started looks on PATH only", late.ok === false && late.command === "" && late.error?.includes("claude harness needs claude on PATH - not found") === true, late);
+      await (desktop as unknown as { opModels(args: Record<string, unknown>): Promise<unknown> }).opModels({ agent: "claude" });
+      check("the connector is asked for the models of that same copy", asked.listed === first, asked);
+      rmSync(join(data, "claude-code", "2.1.340"), { recursive: true });
+      const second = copy("2.1.341");
+      const updated = await run();
+      check("after the desktop app replaced its copy, the next launch runs the new one without a restart", updated.command === second && updated.ended === 0 && status()?.binaries.claude === second, updated);
+      const refused = await losing("2.1.341", "2.1.342", () => { throw new Error("spawn claude ENOENT"); });
+      check("a start whose program the desktop app took away says so, and is not tried again by itself",
+        refused.ok === false && refused.error === `${gone} spawn claude ENOENT` && refused.spawned === 1, refused);
+      const ended = { name: "claude-probe", kind: "fake", status: () => "exited", stop: () => {}, waitForExit: async () => true, interrupt: () => {},
+        attach: () => ({ ...fakeSession, onExit: (done: () => void) => { setImmediate(done); return () => {}; } }) };
+      const exited = await losing("2.1.342", "2.1.343", () => ended);
+      check("so does one that had started and ended on it", exited.ok === false && exited.error?.startsWith(`${gone} claude-probe`) === true && exited.error.endsWith(" exited on launch") && exited.spawned === 1, exited);
+      const third = copy("2.1.343"), next = await run();
+      check("the next start runs the new copy", next.command === third && next.ended === 0, next);
+      // A library's Manager declares no packages, so it can't tell whose connector it was given.
+      const library = new Manager({ space: "desktop-app-library", servers, runtime: "pty", workspaceRoot });
+      const L = instrumentManager(library, "none: each agent stays up");
+      try {
+        await library.start();
+        check("a Manager that takes its connectors from the registry looks on PATH only", claudeRow(L)?.state === "unavailable" && claudeRow(L)?.reason === "claude harness needs claude on PATH - not found", claudeRow(L));
+      } finally { await library.stop({ withAgents: true }); }
+      // The wake setup writes one entry that every copy reads, so a copy that comes during it needs none of its own.
+      let fourth = "";
+      asked.meanwhile = () => { rmSync(join(data, "claude-code", "2.1.343"), { recursive: true }); fourth = copy("2.1.344"); delete asked.meanwhile; };
+      const waking = new Manager({ space: "desktop-app-wake", servers, runtime: "pty", workspaceRoot, installedExtensions: true, machineSetupCommand: "cotal daemon setup" });
+      const W = instrumentManager(waking, "none: each agent stays up");
+      try {
+        await waking.start();
+        const after = await run(waking, W);
+        check("a copy that the app replaced during the wake setup is not run, and the new one needs no second setup", asked.setUp.join() === third && after.command === fourth && after.ended === 0
+          && claudeRow(W)?.state === "available", { setUp: asked.setUp, after, row: claudeRow(W) });
+        // Without the app's copy the row is off. Then a command is installed, and another one takes its place during the wake setup.
+        rmSync(join(data, "claude-code", "2.1.344"), { recursive: true });
+        const none = await run(waking, W), name = process.platform === "win32" ? "claude.exe" : "claude";
+        const chosen = program(join(ownBin, name)), otherBin = join(root, "claude-other-bin");
+        process.env.PATH = [ownBin, otherBin].join(delimiter);
+        let other = "";
+        asked.meanwhile = () => { rmSync(chosen); other = program(join(otherBin, name)); delete asked.meanwhile; };
+        const swapped = await run(waking, W);
+        rmSync(other);
+        process.env.PATH = ownBin;
+        copy("2.1.344");
+        check("an installed command that another one replaces during the wake setup is refused, as at any other time", none.ok === false && swapped.ok === false && swapped.command === ""
+          && swapped.error === `claude harness needs pinned claude (${chosen}) on PATH - found ${other} instead (restart this Manager to use it)`, { none, swapped });
+      } finally { await waking.stop({ withAgents: true }); }
+      if (process.platform !== "win32") {
+        // A folder that links to itself can't be read by anyone, root included.
+        const store = join(data, "claude-code");
+        fs.renameSync(store, `${store}-aside`);
+        symlinkSync(store, store);
+        const unread = await run(), shown = status();
+        rmSync(store);
+        fs.renameSync(`${store}-aside`, store);
+        check("a desktop app whose folder can't be read is refused with that reason", unread.ok === false && unread.command === ""
+          && shown?.reason === `claude harness needs claude on PATH - not found; Cotal can't tell whether the Claude app brings Claude Code: ${store} can't be read (ELOOP)`, { unread, shown });
+      }
+      const own = program(join(ownBin, process.platform === "win32" ? "claude.exe" : "claude"));
+      const installedLater = await run();
+      check("a command that is installed later is what the next start runs", installedLater.command === own, installedLater);
+      rmSync(own);
+      const removed = await run();
+      check("an installed command that is gone is refused, not swapped for the desktop app's copy", removed.ok === false && removed.command === ""
+        && removed.error === `claude harness needs pinned claude (${own}) on PATH - not found (no fallback to another copy on PATH)`, removed);
+      if (process.platform !== "win32") {
+        symlinkSync(fourth, own);
+        const linked = await run();
+        check("a link to the desktop app's copy that a person put on PATH is an installed command", linked.command === own && linked.ended === 0, linked);
+        rmSync(join(data, "claude-code", "2.1.344"), { recursive: true });
+        copy("2.1.345");
+        const dangling = await run();
+        check("when the desktop app replaces the copy that such a link leads to, the start is refused and the new copy is not taken for it", dangling.ok === false && dangling.command === ""
+          && dangling.error === `claude harness needs pinned claude (${own}) on PATH - not found (no fallback to another copy on PATH)`, dangling);
+      }
+    } finally {
+      await desktop.stop({ withAgents: true });
+      await earlier.stop({ withAgents: true });
+      registry.unregister("connector", "claude");
+      registry.unregister("connector-setup", "claude-app-wake");
+      rmSync(pkgDir, { recursive: true, force: true });
+      saveExtensionsManifest(manifest);
+      for (const [key, value] of Object.entries(kept)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+
+  if (process.platform !== "win32") {
+    // Codex that only the ChatGPT desktop app brings. The app is installed for everyone, so a stand-in answers for its folder, and what a
+    // launch ran is read here and not its end. An update of the app puts the next Codex at the same path.
+    const manifest = loadExtensionsManifest();
+    const pkg = OFFICIAL_CONNECTORS.codex!, pkgDir = join(extensionsDir(), "node_modules", ...pkg.split("/"));
+    const app = join(fs.realpathSync.native(root), "chatgpt-app"), inside = join(app, CHATGPT.codex.slice(CHATGPT.folder.length + 1)), ownBin = join(root, "codex-own-bin");
+    // The caller's own choice of a Codex is not this computer's.
+    const chosen = ["COTAL_CODEX_BIN", "CODEX_HOME"].map(name => [name, process.env[name]] as const);
+    for (const [name] of chosen) delete process.env[name];
+    const asked = { models: ["first"], listed: [] as string[] };
+    (globalThis as unknown as { codexFixture?: typeof asked }).codexFixture = asked;
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.179.0", type: "module", main: "index.mjs", peerDependencies: { "@cotal-ai/core": "*" } }));
+    writeFileSync(join(pkgDir, "index.mjs"), `import { registry } from "@cotal-ai/core";
+registry.register({
+  kind: "connector", name: "codex", requires: ["codex"], readinessTimeoutMs: 200,
+  listModels: (opts) => { globalThis.codexFixture.listed.push(opts?.resolvedBinaries?.codex); return { source: "fixture", models: globalThis.codexFixture.models.map(id => ({ id, provider: "openai" })) }; },
+  buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.codex ?? "codex", args: [] }),
+});
+`);
+    mkdirSync(ownBin);
+    writeFileSync(join(workspaceRoot, ".cotal", "agents", "codex-probe.md"), "---\nname: codex-probe\nagent: codex\n---\n");
+    saveExtensionsManifest({ extensions: [{ pkg, version: "0.179.0", spec: "./codex", provides: [{ kind: "connector", name: "codex" }], commands: [], connectors: [{ name: "codex", requires: ["codex"], eventPlane: false }] }] });
+    process.env.PATH = ownBin;
+    /** The app as an update leaves it, with the models that its Codex lists. */
+    const install = (release: string, models: string[]) => {
+      mkdirSync(join(inside, ".."), { recursive: true });
+      writeFileSync(inside, `${script}# ${release}\n`, { mode: 0o700 });
+      asked.models = models;
+    };
+    const chatgpt = new Manager({ space: "chatgpt-app-program", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+    const C = instrumentManager(chatgpt, "none: each agent stays up");
+    const run = async (model?: string) => {
+      C.stats.lastCommand = "";
+      const { ok, error } = await chatgpt.startAgent({ name: "codex-probe", agent: "codex", events: false, ...(model ? { model } : {}) });
+      return { ok, error, command: C.stats.lastCommand };
+    };
+    const codexRow = (view: TrackedManager) => view.managerStatusData().connectors.find((r) => r.agent === "codex");
+    try {
+      await placed(CHATGPT.folder, app, async () => {
+        install("one", ["first"]);
+        await chatgpt.start();
+        const started = await run();
+        check("Codex that only the ChatGPT app brings is available at boot, and a launch runs it", codexRow(C.view)?.state === "available" && codexRow(C.view)?.binaries.codex === CHATGPT.codex
+          && started.command === CHATGPT.codex, { row: codexRow(C.view), started });
+        const unlisted = await run("second"), listed = await run("first"), reads = asked.listed.length;
+        install("two, with another model", ["first", "second"]);
+        const updated = await run("second");
+        check("after the app was updated in its place, a launch is checked against the models of the new Codex", unlisted.command === "" && unlisted.error?.includes("second") === true
+          && listed.command === CHATGPT.codex && reads === 1 && updated.command === CHATGPT.codex && asked.listed.join() === [CHATGPT.codex, CHATGPT.codex].join(), { unlisted, listed, reads, updated, asked });
+        const runtime = C.view.runtime as { spawn: unknown }, spawnAgain = runtime.spawn;
+        runtime.spawn = () => { rmSync(app, { recursive: true }); throw new Error("spawn codex ENOENT"); };
+        const gone = await run();
+        runtime.spawn = spawnAgain;
+        check("a start whose Codex the app took away says so", gone.ok === false
+          && gone.error === "The copy of Codex that this start used is no longer there. ChatGPT's app replaces its copy when it updates. Start the agent again. spawn codex ENOENT", gone);
+        install("three", ["first"]);
+        // Every Codex start runs what COTAL_CODEX_BIN names, so the app's doesn't stand in for it.
+        process.env.COTAL_CODEX_BIN = join(root, "no-such-codex");
+        const named = new Manager({ space: "chatgpt-app-named", servers, runtime: "pty", workspaceRoot, installedExtensions: true });
+        try {
+          await named.start();
+          const row = codexRow(named as unknown as TrackedManager);
+          check("with COTAL_CODEX_BIN the app's Codex doesn't count", row?.state === "unavailable" && row.reason === "codex harness needs codex on PATH - not found", row);
+        } finally { delete process.env.COTAL_CODEX_BIN; await named.stop({ withAgents: true }); }
+        const own = join(ownBin, "codex");
+        writeFileSync(own, script, { mode: 0o700 });
+        const installedLater = await run();
+        rmSync(own);
+        const removed = await run();
+        check("a Codex that is installed later is what the next start runs, and once it is gone the app's isn't taken for it", installedLater.command === own && removed.command === ""
+          && removed.error === `codex harness needs pinned codex (${own}) on PATH - not found (no fallback to another copy on PATH)`, { installedLater, removed });
+      });
+    } finally {
+      await chatgpt.stop({ withAgents: true });
+      for (const [name, value] of chosen) if (value !== undefined) process.env[name] = value;
+      registry.unregister("connector", "codex");
+      rmSync(pkgDir, { recursive: true, force: true });
+      saveExtensionsManifest(manifest);
+    }
+  }
   {
     const space = "uninstall-recheck";
     process.env.PATH = uninstallBin;
@@ -1406,5 +1662,6 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-if (pass !== 60) throw new Error(`expected 60 checks, ran ${pass}`);
+const expected = process.platform === "win32" ? 74 : 82;
+if (pass !== expected) throw new Error(`expected ${expected} checks, ran ${pass}`);
 console.log(`\n${pass} checks passed`);

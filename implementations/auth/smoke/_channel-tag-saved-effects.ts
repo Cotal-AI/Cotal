@@ -219,7 +219,7 @@ function composition() {
     { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
   const manifests = Object.fromEntries(tracked("package.json", "**/package.json").map(file => [file, JSON.parse(readFileSync(join(root, file), "utf8")) as unknown]));
   const auth = manifests["implementations/auth/package.json"] as { exports: Record<string, unknown> };
-  assert.deepEqual(Object.keys(auth.exports).sort(), [".", "./agent-bearer", "./provider"]);
+  assert.deepEqual(Object.keys(auth.exports).sort(), [".", "./agent-bearer", "./provider", "./service-adapter"]);
   const files = tracked("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs");
   assert(files.length > 1000, "the scan sees the repository");
   assert.deepEqual(privateNames.filter(name => !files.includes(`implementations/auth/src/${name}.ts`)), [], "every private name is a source of the auth package");

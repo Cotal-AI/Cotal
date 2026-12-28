@@ -117,13 +117,13 @@ export function seatExitWord(raw) {
   return `code ${code} / signal ${signal}`;
 }
 
-// The error classes the stand-in's endpoint can raise: Node's own, @nats-io/nats-core and jetstream 3.4.0's, and core's named
+// The error classes the stand-in's endpoint can raise: Node's own, @nats-io/nats-core and jetstream 3.5.0's, and core's named
 // errors. Anything else is "other"; no message is read.
 const seatErrorNames = new Set([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'AggregateError', 'AbortError',
   'AuthorizationError', 'UserAuthenticationExpiredError', 'PermissionViolationError', 'ClosedConnectionError', 'DrainingConnectionError',
   'ConnectionError', 'ProtocolError', 'RequestError', 'TimeoutError', 'NoResponders', 'InvalidSubjectError', 'InvalidArgumentError',
-  'InvalidOperationError', 'JetStreamError', 'JetStreamApiError', 'JetStreamStatusError', 'JetStreamNotEnabled', 'ConsumerNotFoundError',
+  'InvalidOperationError', 'UnhandledCallbackError', 'JetStreamError', 'JetStreamApiError', 'JetStreamStatusError', 'JetStreamNotEnabled', 'ConsumerNotFoundError',
   'StreamNotFoundError', 'ServiceAccessNotYetValidError', 'ServiceAuthorityTransportError', 'PresenceWriteStuckError', 'DmBindRefusedError',
   'DmDurableMissingError', 'EpEnvelopeError', 'TlsMaterialError', 'RegistryDiscoveryError', 'ReconnectBusyError',
 ]);
@@ -139,7 +139,7 @@ const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
 export const seatFrameFiles = {
   core: new Set([
     'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
-    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js',
+    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agent-selection.js',
     'agent-session-steer-schema.js', 'agui-kind.js',
     'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-source.js', 'artifact-store.js', 'artifact.js',
     'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
@@ -150,17 +150,18 @@ export const seatFrameFiles = {
     'connection-cleanup.js', 'connector-config.js', 'connector-setup.js', 'connector.js', 'contract-manifest.js',
     'contract-validator.js', 'control-exchange.js', 'conversation-approval.js', 'conversation-selection.js',
     'creds-authenticator.js', 'deadline.js', 'delegated-recovery.js', 'deprovision.js', 'digest-id.js',
-    'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-kv.js',
+    'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-history.js', 'display-label-kv.js',
     'display-label-record.js', 'display-label-reply.js', 'dm-address-fence.js', 'endpoint-action.js', 'endpoint-anycast.js',
     'endpoint-auth-digest.js', 'endpoint-binding.js', 'endpoint-boot-memberships.js', 'endpoint-call.js', 'endpoint-caller.js',
-    'endpoint-capability-policy.js', 'endpoint-channel-discovery.js', 'endpoint-channel-registry-state.js',
+    'endpoint-capability-policy.js', 'endpoint-channel-access.js', 'endpoint-channel-discovery.js', 'endpoint-channel-positions.js',
+    'endpoint-channel-registry-state.js',
     'endpoint-channel-route.js', 'endpoint-checkpoint.js', 'endpoint-cluster.js', 'endpoint-connection-state.js',
     'endpoint-connection.js', 'endpoint-consumers.js', 'endpoint-contract-store.js', 'endpoint-control-plane.js',
     'endpoint-coverage.js', 'endpoint-credential-state.js', 'endpoint-credentials.js', 'endpoint-delivery-frame.js',
     'endpoint-delivery-lease.js', 'endpoint-delivery-plane.js', 'endpoint-delivery-state.js', 'endpoint-deregister.js',
     'endpoint-describe-observation.js', 'endpoint-dial.js', 'endpoint-discovery.js', 'endpoint-durable-backstop.js',
     'endpoint-durable.js', 'endpoint-effects.js', 'endpoint-envelope.js', 'endpoint-epname.js', 'endpoint-error.js',
-    'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
+    'endpoint-family-copy.js', 'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
     'endpoint-history.js', 'endpoint-identity.js', 'endpoint-inbound.js', 'endpoint-invoke.js', 'endpoint-journal.js',
     'endpoint-lifecycle-state.js', 'endpoint-liveness.js', 'endpoint-messages.js', 'endpoint-messaging.js',
     'endpoint-options.js', 'endpoint-parts.js', 'endpoint-presence.js', 'endpoint-principal-serve.js', 'endpoint-provenance.js',
@@ -171,7 +172,7 @@ export const seatFrameFiles = {
     'endpoint-subscriptions.js', 'endpoint-supervisor.js', 'endpoint-traits.js', 'endpoint-verbs.js', 'endpoint-virtual.js',
     'endpoint-work.js', 'endpoint.js', 'environment-manager-grants.js', 'environment.js', 'event-channel.js',
     'event-payloads.js', 'event-state.js', 'evict.js', 'fixed-options.js', 'fs-safe.js', 'goal-result-fact.js', 'grant-bound.js',
-    'identity.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
+    'identity.js', 'inbox-reader.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
     'jetstream-missing.js', 'kv-read-view.js', 'kv-scan.js', 'launch-artifacts.js', 'launch-choice.js', 'launch-material.js',
     'launch.js', 'lease.js', 'lifecycle-saga.js', 'lifecycle-state.js', 'link.js', 'liveness.js', 'local-consumer-custody.js',
     'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'members.js', 'membership-feed.js',
@@ -180,14 +181,14 @@ export const seatFrameFiles = {
     'plugin-channel-space-state.js', 'presence-ages.js', 'presence-heartbeat.js', 'presence-text.js', 'private-tool-results.js',
     'process-runtime.js', 'provision-jwt.js', 'provision-observer-permissions.js', 'provision-permission-builders.js',
     'provision-permissions.js', 'provision-resources.js', 'provision-server-config.js', 'provision-service-permissions.js',
-    'provision.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
+    'provision.js', 'pull-window.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
     'registry.js', 'remote-endpoint-deregister.js', 'remote-manager-authority.js', 'remote-service-authority.js',
     'renewal-overlap.js', 'renewal.js', 'request-account.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
     'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
     'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
     'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',
     'service-authority-limits.js', 'service-gate.js', 'session-browser.js', 'session-terminal-frames.js', 'settled-adds.js',
-    'signing-key-rotation.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
+    'signing-key-rotation.js', 'skill-package.js', 'slow-connects.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
     'space-initialization-observation.js', 'space-quiescence-resources.js', 'space-resource-creation.js',
     'space-resource-definitions.js', 'space-schema-diff.js', 'space-schema-observation.js', 'spaces.js', 'standalone-connect.js',
     'startup-confirm.js', 'stream-read-config.js', 'stream-read.js', 'stream-schema-diff.js', 'streams.js', 'subject-grammar.js',
@@ -213,20 +214,32 @@ export const seatFrameFiles = {
 };
 
 // Where each package's files sit in a stack: core's dist under packages/core/dist or @cotal-ai/core/dist, and an @nats-io
-// package under node_modules/@nats-io/<name>/lib, by any link or store path.
+// package under node_modules/@nats-io/<name>/lib, or lib/esm where it was imported, by any link or store path.
 const framePlaces = [['core', /[\\/](?:packages[\\/]core|@cotal-ai[\\/]core)[\\/]dist[\\/]([^\\/:]+\.js):(\d+):\d+\)?$/],
-  ...['nats-core', 'jetstream', 'kv', 'transport-node'].map(pkg => [pkg, new RegExp(`[\\\\/]@nats-io[\\\\/]${pkg}[\\\\/]lib[\\\\/]([^\\\\/:]+\\.js):(\\d+):\\d+\\)?$`)])];
+  ...['nats-core', 'jetstream', 'kv', 'transport-node'].map(pkg => [pkg, new RegExp(`[\\\\/]@nats-io[\\\\/]${pkg}[\\\\/]lib[\\\\/](?:esm[\\\\/])?([^\\\\/:]+\\.js):(\\d+):\\d+\\)?$`)])];
 
 /**
  * The first stack frame inside core or an @nats-io package, as { pkg, file, line }, or null. The message line is never read.
+ * The app's packages have many modules in one file, each below a line with its name. There `file` is that module, `line` stays
+ * the one in the packed file, and `packed` says so. The packed file is read as it is now, so the name counts only for a program whose
+ * files were not replaced since it started.
  * Self-contained, with its places as an argument, so the stand-in seat runs this same function on its own stack.
  */
 export function seatCrashFrame(stack, places = framePlaces) {
   if (typeof stack !== 'string') return null;
+  const packedModule = (row, line) => {
+    const [, opened] = /(?:^at (?:async )?| \()((?:file:\/\/|[A-Za-z]:[\\/]|[\\/]).*):\d+:\d+\)?$/.exec(row) ?? [];
+    try {
+      const above = process.getBuiltinModule('node:fs').readFileSync(opened.startsWith('file:') ? new URL(opened) : opened, 'utf8').split('\n').slice(0, line);
+      return above.reverse().map(text => /^\/\/ (?:\S*\/)?(?:dist|lib)\/(?:esm\/)?(\S+\.js)$/.exec(text)?.[1]).find(Boolean);
+    } catch { return undefined; }
+  };
   for (const row of stack.split('\n').slice(1)) {
     for (const [pkg, place] of places) {
       const match = place.exec(row.trim());
-      if (match) return { pkg, file: match[1], line: Number(match[2]) };
+      if (!match) continue;
+      const line = Number(match[2]), module = packedModule(row.trim(), line);
+      return module ? { pkg, file: module, line, packed: true } : { pkg, file: match[1], line };
     }
   }
   return null;
@@ -509,7 +522,7 @@ const consumerOpWords = new Set(['INFO', 'CREATE', 'DURABLE.CREATE', 'DELETE', '
 function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
   const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
-  return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}` : 'other';
+  return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}${frame.packed === true ? ' of the packed file' : ''}` : 'other';
 }
 
 /** What crashed the stand-in and which errors its endpoint emitted, as closed words from its own record. */
@@ -567,11 +580,12 @@ function emittedWord(emitted) {
  */
 export const reapCauseSentences = [
   ['process-exit', 'its own process exited and this manager did not stop it'],
-  ['pi-crash-loop', 'this manager retired it after a Pi crash loop'],
-  ['pi-recovery-failed', 'this manager retired it after Pi session recovery failed'],
+  ['pi-crash-loop', 'this manager retired it after a crash loop'],
+  ['pi-recovery-failed', 'this manager retired it after its session recovery failed'],
   ['supervise-crash-loop', 'this manager retired it after its supervise restart budget was spent'],
   ['supervise-recovery-failed', 'this manager retired it after a supervised restart failed'],
   ['session-bind-failed', 'this manager stopped it: its host session could not be bound at launch'],
+  ['idle-wake-unavailable', 'this manager stopped it: startup proved no path could wake it while idle'],
   ['resume-session-rebind-failed', 'this manager stopped it: its host session could not be rebound on resume'],
   ['carried-fork-refused', 'this manager stopped it: it recorded no fork of the carried transcript'],
   ['resume-custody-unrecorded', 'this manager stopped it: its custody reference could not be recorded on resume'],

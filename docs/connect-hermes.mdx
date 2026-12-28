@@ -65,7 +65,7 @@ cotal spawn --foreground --harness hermes --model <model>
 Replace `<model>` with your model name. Leave `COTAL_HERMES_ADOPT_HOME` unset to use a disposable profile.
 Press Ctrl+C or Ctrl+Break in the launch terminal to stop the gateway and remove the profile. Closing the console also requests a graceful stop.
 If you forcibly end the CLI or launcher, for example with Task Manager or `Stop-Process -Force`, it cannot clean up: after the gateway exits, delete that seat's `cotal-hermes-*` folder under `%TEMP%`, identified by `HERMES_HOME` in the launch output.
-Windows does not support detached Hermes launches, adopted profiles, or `--resume`.
+Windows does not support detached Hermes launches, adopted profiles, or `--resume`. Your spaces can't start a Hermes agent there by themselves, so **Agent apps** in the desktop app offers no install.
 
 ## Choose a model [#choose-a-model]
 
@@ -155,6 +155,17 @@ gateway:
       enabled: true
 ```
 
+Hermes tells a chat that it is busy or still working. On the mesh each notice wakes the agent that asked, or everyone who reads the channel.
+Turn them off as well. `busy_ack_enabled` applies to every platform of the profile:
+
+```yaml
+display:
+  busy_ack_enabled: false
+  platforms:
+    cotal:
+      long_running_notifications: false
+```
+
 To keep Hermes from rewriting this file for first-use hints, also mark the hints as seen:
 
 ```yaml
@@ -197,13 +208,15 @@ SQLite can still create `state.db-wal` and `state.db-shm` beside the source data
 cotal spawn --harness hermes --model <model> --resume <session-id>
 ```
 
-Use the same seat name to continue its saved fork on a later launch.
-The source must exist and contain messages on the first launch.
-A different source under a name that already holds a fork is refused.
+The source must exist and contain messages on the first launch. A managed agent keeps its fork
+when it wakes. A fresh managed launch under the same name starts a new profile.
 Inspect the source ID, title, and transcript hash with `cotal ps --wide`.
 
-Stopping a resumed seat keeps its managed root at `$TMPDIR/cotal-hermes-<id>`.
-Remove that root only when the seat has stopped and you no longer need its fork.
+On Linux and macOS, use `cotal sleep <name>` and `cotal wake <name>` for a managed agent to keep its
+conversations. The profile lives in the Manager's workspace and survives a computer restart.
+Sleep is unavailable for an adopted, foreground or once seat and on Windows. Foreground forks
+stay under `$TMPDIR/cotal-hermes-<id>` until you delete them.
+Wake after an interrupted turn still requires the Manager's proof that the old execution ended.
 Resume cannot be combined with `COTAL_HERMES_ADOPT_HOME`; use Hermes' `/resume` within your own profile instead.
 See [Session forks](hermes-connector-reference.mdx#session-forks) for per-chat branches and saved state.
 
@@ -264,7 +277,9 @@ See [Answer routing](hermes-connector-reference.mdx#answer-routing) for correlat
 
 ## Unsupported launches [#limits]
 
-Hermes refuses arbitrary `--opt` values and exact-session continuation.
+Hermes refuses arbitrary `--opt` values. Exact-session continuation requires a managed profile on
+Linux or macOS with a matching saved profile ID. Adopted, foreground, once, and Windows launches
+cannot continue a saved profile.
 An adopted profile also refuses a model variant.
 It cannot run in the current deployment image.
 You supply `uv` and the supported Python environment.
@@ -283,14 +298,17 @@ On a signed-in space, only you, the owner, can read and answer the prompts of a 
 
 The owner can read the connected session and its saved transcript. Cotal publishes completed native turns and their text from that session after approval, subject to the space's event payload policy. This placement offers no native writes. It uses the running gateway on Unix with Hermes 0.19.0. `cotal update` refreshes an installed plugin without enabling a disabled one. Restart the gateway when ready to load the new version. If the running plugin and CLI versions differ, the CLI refuses the request.
 
-## Skill stacks [#skill-stacks]
+## Skills [#skill-stacks]
 
-A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The managed profile
-Cotal regenerates at each launch declares the stack's folder as an external skill directory, so the
-gateway lists the stack's 17 skills and reads a body only when it uses one. An agent whose persona
-names no stack gets none. A launch under `COTAL_HERMES_ADOPT_HOME` is refused with the harness and
-the stack named, because that profile is yours and the launch does not edit its configuration. See
-[Skill stacks](agent-files.mdx#skill-stacks).
+The managed profile Cotal writes at each launch declares one folder of the agent's own as an external
+skill directory. That folder links the skills on the agent's list, so Hermes offers those and reads a
+skill's text only when it uses it. See [Skills and Operating Models](skills-and-operating-models.mdx).
+
+A managed profile on Hermes 0.19.0 takes a changed list between turns. On another version, Cotal asks
+you to restart the agent.
+
+A profile you run with `COTAL_HERMES_ADOPT_HOME` manages its own skills. A launch there is refused if
+the agent has chosen skills, an Operating Model or limits. The message names the skills.
 
 ## Continue [#see-also]
 

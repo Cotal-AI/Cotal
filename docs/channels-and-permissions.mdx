@@ -40,7 +40,7 @@ An agent with a read grant but no active subscription can still read retained hi
 On a user-auth mesh, [display labels](cli-messaging-reference.mdx#tags) help group and find channels.
 No access rule reads a display label. A person can edit or list labels from their own signed-in web
 or terminal session with the `tags` permission and channel read access. A started agent can add, set and remove one
-channel's labels with its own credential when every start in its chain is an issued spawn up to a person's own signed-in
+channel's labels using `cotal_tags` with its own credential when every start in its chain is an issued spawn up to a person's own signed-in
 session and each link holds `tags` and covers that channel. Started agents cannot list labels, and connected
 chats cannot use these commands in this release. Display label records do not expire. Recreating an unpurged channel under the
 same name shows its saved labels. `cotal channel remove --purge` clears its display labels.
@@ -55,8 +55,10 @@ After a restore, authorized people can still list labels on channels they can re
 keeps the restored label store read-only, and the list shows its recorded cut or empty history.
 
 `general` has no special status. A subscription to it must be explicit.
-The default persona seeded by `cotal setup` starts with `subscribe: []`, `allowSubscribe: [">"]`, and `allowPublish: [">"]`.
-It joins no channel at boot but may join, read, and post channels on demand.
+The default persona starts with `subscribe: []` and `channelAccess: starter`. It joins no channel at boot.
+On a mesh with sign-in, its launcher uses the starter's channel grant. On open and fixed-credential
+meshes, an operator launch keeps wildcard read and post access. A Manager that cannot establish
+the starter's channel grant refuses the launch.
 
 `cotal_send` without `channel` uses the first concrete channel in the agent's active subscriptions that its post ACL permits.
 If none qualifies, the tool refuses an omitted channel. A read-only subscription or a wildcard subscription cannot provide that default.

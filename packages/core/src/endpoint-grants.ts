@@ -207,7 +207,7 @@ export const BASELINE_SELF_LIFECYCLE_COMMANDS = Object.freeze(["stop", "turn-par
  *  caller's `spawn` would launch, which a `spawn` holder already learns by spawning, and a
  *  detached resume needs the answer before it carries the session. */
 export const SPAWN_CREATE_COMMANDS = Object.freeze(["spawn", "resolve-agent"] as const);
-export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "attach"] as const);
+export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze(["despawn", "sleep", "wake", "attach"] as const);
 /** The commands that WRITE INTO a seat, granted into operator-authorized credentials and never to an
  *  agent; a person's own manager view holds `input` and `interrupt` in owner mode through
  *  {@link PERSON_SEAT_COMMANDS} (see the note above for why `input` is not in the spawn set; `interrupt` writes one key into the
@@ -228,7 +228,7 @@ export const OPERATOR_SEAT_COMMANDS = Object.freeze(["input", "interrupt", "turn
  *  own owner, and the auth callout mints them from the ledger row's kind, never from a scope token,
  *  so a person cannot hand them to the agents they spawn. `turn` stays with the run driver's
  *  operator instrument. */
-export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "attach", "input", "interrupt"] as const);
+export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "sleep", "wake", "attach", "input", "interrupt"] as const);
 /** Untargeted manager endpoint additions for the `spawn` capability: persona writes, persona-catalog
  *  reads, per-agent inspection, and goal outcome reads. Each command's responder enforces its
  *  caller scope. */
@@ -255,6 +255,13 @@ export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
 /** Dedicated scope and command for a single computer's application inventory. */
 export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
+export const MANAGER_AGENT_SKILLS_SCOPE = "agent-skills" as const;
+export const MANAGER_SKILL_COMMANDS = Object.freeze(["skill-packages", "add-skill-package", "agent-skills", "change-agent-skills"] as const);
+/** A row whose whole scope is {@link MANAGER_AGENT_SKILLS_SCOPE} serves the skill commands of one Manager and
+ *  nothing else: its only view is `manager-caller`, with `describe` and {@link MANAGER_SKILL_COMMANDS} (SPEC 13.22). */
+export function isSkillsOnlyScope(scope: readonly string[] | undefined): boolean {
+  return scope !== undefined && scope.length > 0 && scope.every((token) => token === MANAGER_AGENT_SKILLS_SCOPE);
+}
 export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
@@ -417,6 +424,16 @@ export function hasPinnedBaselineTurnPendingRoute(rows: readonly string[], manag
  *  by default is not decided here. */
 export const ARTIFACTS_CAPABILITY = "artifacts";
 
+/** The part of {@link ARTIFACTS_CAPABILITY} that opens a file: the caller rows for `fetch-begin` and `fetch-chunk`,
+ *  and no row that stores, lists, attaches or shares one. The endpoint checks each fetch against the caller's live
+ *  read rule, so the token opens no file outside what its holder can read. */
+export const ARTIFACTS_READ_CAPABILITY = "artifacts-read";
+
+/** Whether a credential minted with `capabilities` can open a file. */
+export function mayFetchArtifacts(capabilities: readonly string[] | undefined): boolean {
+  return capabilities?.some((c) => c === ARTIFACTS_CAPABILITY || c === ARTIFACTS_READ_CAPABILITY) ?? false;
+}
+
 export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE } from "./display-label-commands.js";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
@@ -424,6 +441,11 @@ export { TAGS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPL
  *  lets the request be sent. */
 export function artifactsCallerCapabilities(): EpCapability[] {
   return ARTIFACTS_COMMANDS.map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
+}
+
+/** The {@link ARTIFACTS_READ_CAPABILITY} rows. */
+export function artifactsReadCallerCapabilities(): EpCapability[] {
+  return ["fetch-begin", "fetch-chunk"].map((command) => ({ endpoint: ARTIFACTS_ENDPOINT, command }));
 }
 
 /** The `spawn` capability's addition (Appendix B): the manager endpoint's lifecycle commands.

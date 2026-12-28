@@ -2,9 +2,9 @@
 // MCP config, relay server and env scrub. host.ts re-exports the public names so importers keep their paths.
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError } from "@1jehuang/jcode-sdk";
 import { hardenPrivate, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
@@ -135,16 +135,7 @@ export function isJcodeBusyRefusal(error: unknown): boolean {
 export function privateAgentHome(space: string, name: string): string {
   const root = process.env.COTAL_JCODE_HOME?.trim();
   if (!root) throw new Error("COTAL_JCODE_HOME is not set — the connector must pin the agent's Jcode home");
-  const managedRoot = join(root, ".cotal", "jcode");
   const home = jcodeSeatHome(root, space, name);
-  if (!resolve(home).startsWith(resolve(managedRoot) + sep)) throw new Error(`jcode home ${home} escapes ${managedRoot} — refusing`);
-  for (const path of [join(root, ".cotal"), managedRoot, home]) {
-    try {
-      if (lstatSync(path).isSymbolicLink()) throw new Error(`refusing symlinked managed path: ${path}`);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
   mkdirSync(home, { recursive: true, mode: 0o700 });
   hardenPrivate(home, "dir");
   return home;
@@ -298,8 +289,7 @@ export async function startRelay(
           const spec = specs.get(frame.name)!;
           const args = parseToolArgs(spec, frame.args);
           // The Jcode host owns automatic inbox delivery, so this bridge pulls only its buffered
-          // ambient queue. Unlike the other host-owned variants, Jcode still exposes the shared
-          // `peek` control and must carry it through to the spec rather than replacing it.
+          // ambient queue. The caller's `peek` goes through to the spec.
           const result: ToolResult = await spec.run(
             agent,
             config,

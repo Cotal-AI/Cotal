@@ -6,12 +6,12 @@ import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { findInteractiveActor, ledgerAuthorizeGrant } from "./ledger.js";
 import { ManagerAuthorityDenied } from "./manager-authority-denial.js";
-import { settleRetainedAgentValidation } from "./retained-agent-settlement.js";
+import { retainedRootExpiry, settleRetainedAgentValidation } from "./retained-agent-settlement.js";
 import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, RequestBodyError, send, sendRequestError } from "./service-http.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
 
-type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
 
 /** Dispatch one already-authenticated manager-authority body through the fixed host validator. */
 export async function dispatchManagerAuthorityRequest(
@@ -42,12 +42,17 @@ export async function dispatchManagerAuthorityRequest(
       scope: row.scope ?? [],
       request: body.request as RemoteRetainedAgentValidationRequest,
     });
-    return settleRetainedAgentValidation({ store: ctx.secrets, dir: ctx.dir, space: ctx.space, readLifecycleHead: ctx.readRetainedLifecycleHead, log: line => console.error(line) }, retained, owner);
+    return settleRetainedAgentValidation({
+      store: ctx.secrets, dir: ctx.dir, space: ctx.space, readLifecycleHead: ctx.readRetainedLifecycleHead,
+      readRootExpiry: ctx.readRetainedRootExpiresAt, log: line => console.error(line),
+    }, retained, owner);
   }
   if (request.kind === "manager-goal-index-scan")
     return ctx.scanManagerGoalIndex({ owner, scope: row.scope ?? [], request: body.request as import("@cotal-ai/core").RemoteManagerGoalIndexScanRequest });
   if (request.kind === "manager-admin-authorization")
     return ctx.authorizeManagerAdmin({ owner, scope: row.scope ?? [], request: body.request as RemoteManagerAdminAuthorizationRequest });
+  if (request.kind === "manager-skills-authorization")
+    return ctx.authorizeManagerSkills({ owner, scope: row.scope ?? [], request: body.request });
   if (request.kind === "manager-participation-authorization")
     return ctx.authorizeManagerParticipation
       ? ctx.authorizeManagerParticipation({ owner, scope: row.scope ?? [], request: body.request as import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest })
@@ -157,21 +162,33 @@ export async function handleManagedLifecycleRetirement(
 const MANAGED_ACTIVATE_KEYS = new Set(["accountPublicKey", "owner", "actor", "lifecycleUid"]);
 
 /** Local sleep validation uses the same auth store and the authority's already-open registry. */
-export async function handleLocalRetainedExpiry(req: IncomingMessage, res: ServerResponse, ctx: HandlerCtx): Promise<void> {
+export async function handleLocalRetainedExpiry(req: IncomingMessage, res: ServerResponse, ctx: Pick<HandlerCtx, "space" | "dir" | "secrets" | "cap" | "badCaps" | "readRetainedRootExpiresAt">): Promise<void> {
   if (req.method !== "POST") return send(res, 405, { error: "POST only" });
   if (req.headers.origin !== undefined) return send(res, 403, { error: "browser-origin requests are not served here" });
   if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) return send(res, 415, { error: "content-type must be application/json" });
   if (req.headers.authorization !== `Bearer ${ctx.cap}`) return refuseCapability(res, ctx, "missing/invalid exchange capability");
   const body = await readJsonBody(req);
-  if (body === null || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 5)
-    return send(res, 400, { error: "expected a retained agent proof" });
-  const { space, owner, actor, actorToken, sentinelCreds } = body as Record<string, unknown>;
-  if (space !== ctx.space || typeof owner !== "string" || typeof actor !== "string" || typeof actorToken !== "string" || typeof sentinelCreds !== "string")
-    return send(res, 400, { error: "expected a retained agent proof for this space" });
-  if (!ctx.readRetainedRootExpiresAt) return send(res, 501, { error: "local retained expiry is unavailable" });
-  const retained = await validateRetainedManagedAgent({ store: ctx.secrets, dir: ctx.dir, space, owner, actor, actorToken, sentinelCreds });
-  const rootExpiresAt = await ctx.readRetainedRootExpiresAt(retained);
-  return send(res, 200, { lifecycleUid: retained.lifecycleUid, rootExpiresAt });
+  const before = { outcome: "not-executed" } as const;
+  const malformed = () => send(res, 400, { error: "expected a retained agent proof for this space with a valid Manager instance id", code: "bad-request", ...before });
+  // An older Manager sends five fields and is refused here. The old route also rejects the new six-field body.
+  if (body === null || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 6)
+    return malformed();
+  const { space, owner, actor, actorToken, sentinelCreds, instanceId: rawInstance } = body as Record<string, unknown>;
+  if (space !== ctx.space || typeof owner !== "string" || typeof actor !== "string" || typeof actorToken !== "string" || typeof sentinelCreds !== "string" || typeof rawInstance !== "string")
+    return malformed();
+  let instanceId: string;
+  try { instanceId = assertLifecycleToken(rawInstance, "Manager instance id"); }
+  catch { return malformed(); }
+  if (!ctx.readRetainedRootExpiresAt) return send(res, 501, { error: "local retained expiry is unavailable", code: "unimplemented", ...before });
+  try {
+    const { lifecycleUid } = await validateRetainedManagedAgent({ store: ctx.secrets, dir: ctx.dir, space, owner, actor, actorToken, sentinelCreds });
+    const rootExpiresAt = await retainedRootExpiry(ctx.dir, { target: { owner, actor, lifecycleUid }, actorToken, instanceId }, "local-manager", ctx.readRetainedRootExpiresAt);
+    return send(res, 200, { lifecycleUid, rootExpiresAt });
+  } catch (e) {
+    if (e instanceof EpEnvelopeError && e.outcome === "not-executed")
+      return send(res, REFUSAL_STATUS[e.code] ?? 500, { error: e.message, code: e.code, ...before });
+    throw e;
+  }
 }
 
 /** The separate host process's exact activation door. The capability selects this running auth

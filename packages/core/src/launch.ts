@@ -7,6 +7,8 @@
  * untrusted input at load.
  */
 
+import type { PersonaOperatingModel } from "./agent-file.js";
+
 /** One agent's effective, resolved launch form. (`Mesh`-prefixed to avoid the connector's
  *  process-launch {@link LaunchSpec}/recipe — this is the deployment-manifest launch.) */
 export interface MeshLaunchAgent {
@@ -24,6 +26,9 @@ export interface MeshLaunchAgent {
   variant?: string;
   /** Opaque connector-specific launch options (see {@link LaunchOpts.launchOptions}). */
   launchOptions?: Record<string, unknown>;
+  /** Local launch file only. The remote launch contract does not carry these fields. */
+  skills?: string[];
+  operatingModel?: PersonaOperatingModel;
   description?: string;
   /** Persona body — materialized to a transient, non-authoritative file the connector reads. */
   body?: string;

@@ -133,6 +133,8 @@ export class CodexTurnLoop {
     let resolveDrive!: () => void;
     this.driveSettled = new Promise<void>((done) => { resolveDrive = done; });
     try {
+      await driver.prepareTurn?.();
+      if (this.surface.isStopping() || this.swapDraining || driver.busy || this.awaitingTurnEnd) return;
       this.pruneFailedTurns();
       const parts: string[] = [];
       let ids: string[] = [];
@@ -158,6 +160,8 @@ export class CodexTurnLoop {
       }
       if (turnPeek) { turnIds = turnPeek.goalIds; parts.push(turnPeek.text); }
       if (parts.length === 0) return;
+      // The broker redelivers what a turn carries unless it is held until the turn's end.
+      if (!this.agent.holdInFlight(ids)) return;
       if (!this.briefed) {
         this.briefed = true;
         const brief = this.agent.channelBriefing();
@@ -170,8 +174,7 @@ export class CodexTurnLoop {
       if (override && override === this.pendingPullHint) this.pendingPullHint = undefined;
       if (turnIds.length) this.agent.commitSurfacedTurns(turnIds);
     } catch (e) {
-      this.surfaced = [];
-      this.surfacedEmptyId = false;
+      this.dropSurfaced();
       this.awaitingTurnEnd = false;
       this.surface.log(`drive failed: ${(e as Error).message}`);
       this.scheduleErrorRetry();
@@ -193,17 +196,30 @@ export class CodexTurnLoop {
           preview.filter((i) => !this.paused(i) && !surfacedSet.has(i.recvKey) && (i.kind !== "channel" || i.mentionsMe)));
         if (this.swapDraining || items.length === 0 || !driver.busy || !this.awaitingTurnEnd) return;
         const inj = formatInjection(items);
-        if (!inj) return;
-        const rpc = driver.steer(inj);
-        this.steerSettled = rpc.catch(() => false);
-        if (!(await rpc)) return;
-        if (!this.awaitingTurnEnd) return;
-        this.surfaced.push(...items.map((i) => i.recvKey));
+        const keys = items.map((i) => i.recvKey);
+        if (!inj || !this.agent.holdInFlight(keys)) return;
+        let carried = false;
+        try {
+          const rpc = driver.steer(inj);
+          this.steerSettled = rpc.catch(() => false);
+          carried = (await rpc) && this.awaitingTurnEnd;
+        } finally {
+          if (!carried) this.agent.releaseInFlight(keys);
+        }
+        if (!carried) return;
+        this.surfaced.push(...keys);
         if (items.some((i) => i.id === "")) this.surfacedEmptyId = true;
       }
     } finally {
       this.steering = false;
     }
+  }
+
+  /** Empty the record of what the turn carries and end its hold on those messages. A commit goes first. */
+  private dropSurfaced(): void {
+    this.agent.releaseInFlight(this.surfaced);
+    this.surfaced = [];
+    this.surfacedEmptyId = false;
   }
 
   private completeUnownedTurn(): void {
@@ -226,10 +242,9 @@ export class CodexTurnLoop {
       const wasOpen = this.awaitingTurnEnd;
       this.awaitingTurnEnd = false;
       const ids = this.surfaced;
-      this.surfaced = [];
-      this.surfacedEmptyId = false;
       const dismissed = status === "completed" || (status === "interrupted" && !this.surface.isStopping());
       if (wasOpen && ids.length > 0 && dismissed) this.agent.drainInboxDeliveries(ids);
+      this.dropSurfaced();
       if (wasOpen && status === "failed") this.recordFailures(ids);
       if (dismissed) for (const id of ids) this.failedTurns.delete(id);
       if (status === "failed") this.scheduleErrorRetry();
@@ -305,8 +320,7 @@ export class CodexTurnLoop {
   resetForCrash(): void {
     this.driving = false;
     this.awaitingTurnEnd = false;
-    this.surfaced = [];
-    this.surfacedEmptyId = false;
+    this.dropSurfaced();
     this.boundaryGen++;
     this.clearErrorRetry(true);
   }

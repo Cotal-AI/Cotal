@@ -14,6 +14,8 @@ import type {
   Delivery,
   DeliveryClass,
   DeliveryLeaseInfo,
+  SessionDisplayLabelCommand,
+  SessionDisplayLabelReply,
   EpArgsFit,
   EpAttributedReply,
   EpCaller,
@@ -117,6 +119,7 @@ export interface LogicPort {
     deliveryLeaseHolder(shard: number): Promise<string | undefined>;
     chatFrontier(): Promise<number>;
     channelRoutingMode(): "legacy" | "isolated" | undefined;
+    channelAccess(): import("@cotal-ai/core").ChannelAccess;
     channelFrontier(channel: string): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */
@@ -133,6 +136,7 @@ export interface LogicPort {
       args?: Record<string, unknown>,
       opts?: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string; fitArgs?: EpArgsFit },
     ): Promise<EpAttributedReply>;
+    displayLabels<Command extends SessionDisplayLabelCommand>(command: Command, args: Record<string, unknown>): Promise<SessionDisplayLabelReply<Command>>;
     followServiceGoal(
       endpoint: string,
       submit: (signal?: AbortSignal) => Promise<EpAttributedReply>,

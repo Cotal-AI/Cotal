@@ -24,6 +24,8 @@
  *    notice + queued DM.
  *  - Cell 18: Sleep a seat that spawned a child refuses `LIFECYCLE_BLOCKED` without ending the child;
  *    stop the child and sleep the parent -> succeeds.
+ *  - Cell 22: An agent that needs Full access, started by a parent that keeps running: a person's wake
+ *    and one nobody asks for refuse until this computer allows it, and the parent's own wake goes ahead.
  *  - Cell 19: Sleep a Pi seat on an open mesh refuses `UNSUPPORTED` before any effect.
  *  - Cell 20: Static auth: sleep, expire seat credential while Manager is stopped, start Manager,
  *    wake -> Manager renews seat credential before probe and wakes cleanly.
@@ -40,10 +42,10 @@ import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, watch, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, watch, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
@@ -79,6 +81,8 @@ import {
   staticSlotKey,
   type AgentHandle,
   type Connector,
+  type ControlReply,
+  type EpCaller,
   type LaunchSpec,
   type LifecycleStateTransport,
   type Presence,
@@ -87,16 +91,20 @@ import {
 } from "@cotal-ai/core";
 import "../../../extensions/pi/dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
-import "../../../extensions/connector-hermes/dist/index.js";
 import {
   SEAT_CAP_UNLIMITED,
+  STOPPED_WAKE_WORK_WARNING,
   agentSecretKeyForFile,
   authDir,
+  changeSeatSkills,
   clearUpdateRecovery,
   makeManagerEndpointHolderEvictor,
   readUpdateRecovery,
+  recordMesh,
   retainConnectorConfig,
   saveSpaceAuth,
+  seatSkillsDir,
+  setFullAccess,
   workspaceSecretStore,
   writeUpdateRecovery,
 } from "@cotal-ai/workspace";
@@ -110,6 +118,7 @@ import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { Manager, type ManagerOptions } from "../dist/index.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { readSeatRecord, seatRecordPath } from "../src/resume.js";
+import { quiesceRefusedText } from "../src/sleep.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
@@ -134,6 +143,46 @@ function check(label: string, cond: unknown, extra?: unknown): void {
   } else {
     failed++;
     console.log(`FAIL ${label}${extra === undefined ? "" : ` — ${typeof extra === "string" ? extra : JSON.stringify(extra)}`}`);
+  }
+}
+
+function runLifecycleCommand(root: string, space: string, command: "sleep" | "wake", name: string, flags: string[] = [], nodeFlags: string[] = []) {
+  return new Promise<{ exit: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || key === "COTAL_HOME"));
+    const child = spawnProcess(process.execPath, [...nodeFlags, join(repoRoot, "bin", "dist", "cotal.js"), command, name, "--space", space, ...flags], {
+      cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_SKIP_ASSIST: "1", COTAL_NO_UPDATE_CHECK: "1" },
+      stdio: ["ignore", "pipe", "pipe"], timeout: 90_000,
+    });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (value) => { stdout += String(value); });
+    child.stderr.on("data", (value) => { stderr += String(value); });
+    child.once("error", reject);
+    child.once("close", (exit) => resolve({ exit, stdout, stderr }));
+  });
+}
+
+async function checkOlderManager(root: string, space: string, servers: string) {
+  const variant = mkdtempSync(join(root, "older-manager-"));
+  const dist = join(variant, "dist");
+  cpSync(join(repoRoot, "implementations", "manager", "dist"), dist, { recursive: true });
+  writeFileSync(join(variant, "package.json"), '{"type":"module"}');
+  symlinkSync(join(repoRoot, "implementations", "manager", "node_modules"), join(variant, "node_modules"), "dir");
+  const contractFile = join(dist, "manager-service-contract.js");
+  const source = readFileSync(contractFile, "utf8");
+  const old = source.replace(/^\s*\{ name: "(?:sleep|wake)", capability:.*\n/gm, "");
+  assert.equal((source.match(/^\s*\{ name: "(?:sleep|wake)", capability:/gm) ?? []).length, 2);
+  assert.ok(source.includes("buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS)"));
+  writeFileSync(contractFile, old.replace("buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS)", "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));
+  const { Manager: OlderManager } = await import(pathToFileURL(join(dist, "manager.js")).href) as { Manager: typeof Manager };
+  const manager = new OlderManager({ space, servers, workspaceRoot: root, runtime: "pty" });
+  await manager.start();
+  try {
+    for (const command of ["sleep", "wake"] as const) {
+      const reply = await runLifecycleCommand(root, space, command, "absent", ["--on", manager["managerInstanceId"], "--json"]);
+      check(`${command} refuses before submission when an older Manager lacks it`, reply.exit === 2 && /Update that Manager/.test(reply.stdout), reply);
+    }
+  } finally {
+    await manager.stop({ withAgents: true });
   }
 }
 
@@ -623,8 +672,7 @@ async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, 
     if (obstructScanInHome !== undefined) {
       const entry = manager["sleepComponent"].asleep.get(name);
       assert.ok(entry?.record.sleep.sessionDigest && findPiSessionFile(obstructScanInHome, sessionId));
-      // A Manager restarted from this record has the digest but no cached session path.
-      entry.sessionFile = undefined;
+      assert.equal(entry.record.sleep.sessionFile, findPiSessionFile(obstructScanInHome, sessionId));
     }
     assert.ok(await until(() => seatHolders(holders, name) === 0));
     fault = true;
@@ -932,9 +980,75 @@ async function prepareWakeFaultSleeper(manager: Manager, peer: CotalEndpoint, wo
   return (slept.data as { sessionId: string }).sessionId;
 }
 
-async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
-  const name = "wake-managed-entry";
+async function checkStoppedWakeWarning(manager: FixtureManager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+  const name = "stopped-wake-warning";
+  writePersona(workspace, name);
+  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(started.ok, JSON.stringify(started));
+  assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+  const slept = await manager.sleep(name, undefined, { now: true });
+  assert.ok(slept.ok, JSON.stringify(slept));
+  const entry = manager["sleepComponent"].asleepEntry(name);
+  assert.ok(entry?.record.stopped?.reason === "requested");
+  const lifecycleUid = entry.record.agent.identity.lifecycleUid;
+  const prior = entry.record.priorProcesses;
+  const list = manager["list"];
+  const wake = manager.wake;
+  const marker = join(workspace, "stopped-wake-warning.stderr");
+  const warningPrinted = (text: string) => text.replace(/\s+/g, " ").includes(STOPPED_WAKE_WORK_WARNING);
+  const stderrProbe = `import { writeFileSync } from 'node:fs';
+    const write = process.stderr.write;
+    process.stderr.write = function (chunk, ...args) {
+      const written = write.call(this, chunk, ...args);
+      if (String(chunk).includes('Work the earlier run handed off')) writeFileSync(${JSON.stringify(marker)}, 'printed');
+      return written;
+    };`;
+  const nodeFlags = ["--import", `data:text/javascript,${encodeURIComponent(stderrProbe)}`];
+  try {
+    for (const flags of [[], ["--json"], ["--plain"]]) {
+      rmSync(marker, { force: true });
+      let wakeCalls = 0, rowReads = 0, printedBeforeWake = false;
+      // The advance warning also applies when the record has no work reference and wake would
+      // depend on later-boot proof. A waking row carries neither proof in its public shape.
+      entry.record.priorProcesses = flags.includes("--plain") && prior ? { boot: prior.boot, host: prior.host } : prior;
+      manager["list"] = (...args) => { rowReads++; return list.apply(manager, args); };
+      // Check the marker at the wire handler before it answers. The crash-keep smoke covers launch.
+      manager.wake = async (target, caller) => {
+        if (target !== name) return wake.call(manager, target, caller);
+        wakeCalls++;
+        printedBeforeWake = existsSync(marker);
+        return { ok: true, data: { name, lifecycleUid, conversation: "same", asleepForMs: 1 } };
+      };
+      const reply = await runLifecycleCommand(workspace, space, "wake", name, ["--on", manager["managerInstanceId"], ...flags], nodeFlags);
+      const json = flags.includes("--json") && reply.exit === 0;
+      const warning = json ? (JSON.parse(reply.stdout) as { warnings: { code: string; message: string }[] }).warnings : [];
+      check(`stopped wake warns before the request in ${flags[0] ?? "terminal"} output and reads the Manager row once`,
+        printedBeforeWake && warningPrinted(reply.stderr) && reply.exit === 0 && wakeCalls === 1 && rowReads === 1 &&
+        (json ? warning.some((item) => item.code === "STOPPED_WAKE_WORK_MAY_REMAIN" && item.message === `${name}: ${STOPPED_WAKE_WORK_WARNING}`)
+          : !warningPrinted(reply.stdout) && reply.stdout.includes(`${name} is awake`)),
+        { printedBeforeWake, wakeCalls, rowReads, reply });
+    }
+    let unreadWakeCalls = 0;
+    manager["list"] = (...args) => list.apply(manager, args).filter((row) => row.name !== name);
+    manager.wake = async (...args) => { unreadWakeCalls++; return wake.apply(manager, args); };
+    const unread = await runLifecycleCommand(workspace, space, "wake", name, ["--on", manager["managerInstanceId"], "--json"]);
+    const unreadResult = JSON.parse(unread.stdout) as { warnings: { code: string }[] };
+    check("wake warns when the Manager row cannot be read and sends no wake request",
+      unread.exit === 2 && unreadWakeCalls === 0 && warningPrinted(unread.stderr) &&
+      unreadResult.warnings.some(({ code }) => code === "STOPPED_WAKE_WORK_MAY_REMAIN"), unread);
+  } finally {
+    entry.record.priorProcesses = prior;
+    manager["list"] = list;
+    manager.wake = wake;
+    rmSync(marker, { force: true });
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
+async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, refuseStop: boolean): Promise<void> {
+  const name = refuseStop ? "wake-managed-entry-held" : "wake-managed-entry";
   const cause = "smoke: returned launch spec\ncannot report    its control";
+  const stopRefusal = "smoke: could not stop the child";
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
   const connector = registry.resolve<Connector>("connector", "pi");
   const buildLaunch = connector.buildLaunch;
@@ -943,6 +1057,7 @@ async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, wo
   const children: AgentHandle[] = [];
   let personaDir: string | undefined;
   let faulted = 0;
+  let restoreStop: (() => void) | undefined;
   connector.buildLaunch = function (opts) {
     const spec = buildLaunch.call(this, opts);
     if (opts.name !== name || opts.validateOnly) return spec;
@@ -960,30 +1075,47 @@ async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, wo
   };
   runtime.spawn = async function (alias, spec, cwd, ref) {
     const handle = await spawn.call(this, alias, spec, cwd, ref);
-    if (alias === name) children.push(handle);
+    if (alias === name) {
+      children.push(handle);
+      if (refuseStop) {
+        const stop = handle.stop;
+        restoreStop = () => { handle.stop = stop; };
+        handle.stop = () => { throw new Error(stopRefusal); };
+      }
+    }
     return handle;
   };
   try {
     const reply = await manager.wake(name);
-    const state = readSeatRecord(workspace, space, name)?.state;
+    const record = readSeatRecord(workspace, space, name);
+    const state = record?.state;
     const keeper = manager["sleepComponent"].asleep.get(name)?.keeper;
     const childStatus = children[0]?.status();
     const pid = children[0]?.pid;
     const childStart = pid === undefined ? undefined : processStartToken(pid);
     const personaGone = personaDir !== undefined && !existsSync(personaDir);
-    // On the base, the first reply wrongly frees the seat for another launch.
-    const second = reply.code === "OPERATION_UNKNOWN" ? await manager.wake(name) : undefined;
-    const stop = reply.code === "OPERATION_UNKNOWN" ? await manager["opStop"]({ name }, "operator", true) : undefined;
-    const held = `${name}'s wake process has not confirmed exit; custody was kept`;
-    check("Cell 22j: a post-start managed-entry fault keeps custody and blocks wake and stop",
-      !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.outcome === undefined &&
-      reply.error === `could not confirm ${name}'s wake; custody was kept (smoke: returned launch spec cannot report its control)` &&
-      state === "waking" && keeper === undefined && personaGone && childStatus === "running" && childStart !== undefined &&
-      second?.ok === false && second.code === "OPERATION_UNKNOWN" && second.outcome === undefined && second.error === held &&
-      stop?.ok === false && stop.code === "OPERATION_UNKNOWN" && stop.outcome === undefined && stop.error === held &&
-      faulted === 1 && children.length === 1 && readSeatRecord(workspace, space, name)?.state === "waking",
-      { reply, state, keeper: Boolean(keeper), personaGone, childStatus, pid, childStart, second, stop, faulted, children: children.length });
+    const expectedCause = "smoke: returned launch spec cannot report its control";
+    const oneChild = faulted === 1 && children.length === 1 && personaGone;
+    if (refuseStop && !reply.ok && reply.code === "OPERATION_UNKNOWN") {
+      const second = await manager.wake(name);
+      const stop = await manager["opStop"]({ name }, "operator", true);
+      const held = `${name}'s wake process has not confirmed exit; custody was kept`;
+      check("Cell 22j: a post-start fault without exit proof keeps custody and blocks wake and stop",
+        reply.outcome === undefined && reply.error === `${expectedCause}; custody was kept because exit was not confirmed (${stopRefusal})` &&
+        state === "waking" && keeper === undefined && childStatus === "running" && childStart !== undefined &&
+        second.ok === false && second.code === "OPERATION_UNKNOWN" && second.error === held &&
+        stop.ok === false && stop.code === "OPERATION_UNKNOWN" && stop.error === held &&
+        oneChild && readSeatRecord(workspace, space, name)?.state === "waking",
+        { reply, state, keeper: Boolean(keeper), childStatus, pid, childStart, second, stop, faulted, children: children.length });
+    } else {
+      check("Cell 22j: a post-start fault restores sleep only after the replacement exits",
+        !refuseStop && !reply.ok && reply.code === "OPERATION_FAILED" && reply.outcome === undefined &&
+        reply.error === `${expectedCause}; its process has exited and it stays asleep` && state === "asleep" &&
+        Boolean(keeper) && childStatus === "exited" && childStart === undefined && oneChild,
+        { reply, state, keeper: Boolean(keeper), personaGone, childStatus, pid, childStart, faulted, children: children.length });
+    }
   } finally {
+    restoreStop?.();
     runtime.spawn = spawn;
     connector.buildLaunch = buildLaunch;
     await retireWakeFaultSeat(manager, name, children);
@@ -1120,7 +1252,7 @@ async function checkWakeSessionScanFault(manager: Manager, home: string): Promis
       writeFileSync(path, "not a directory");
       return { ...spec, command: process.execPath, args: ["-e", "process.exit(17)"], confirm: undefined };
     });
-    check("Cell 29b: a failed session scan preserves the proved-exit reply",
+    check("Cell 29b: an unverifiable session path preserves the proved-exit reply",
       !result.reply.ok && result.reply.code === "OPERATION_FAILED" &&
       result.reply.error === `${name} exited on launch; its process has exited and it stays asleep` &&
       result.attempts === 1 && result.children === 1 && result.state === "asleep", result);
@@ -1154,9 +1286,9 @@ async function checkInitialWakeSessionScanFault(manager: Manager, workspace: str
   }
   const state = readSeatRecord(workspace, space, name)?.state;
   const retry = await manager.wake(name);
-  check("Cell 29f: a failed initial session scan after restart leaves the seat asleep and lets it wake again",
+  check("Cell 29f: an unverifiable session path after restart leaves the seat asleep and lets it wake again",
     first?.ok === false && first.code === "DEPENDENCY_UNAVAILABLE" && first.outcome === "not-executed" &&
-    first.error === wakeRefusalSays(name, `ENOTDIR: not a directory, scandir '${path}'`) && state === "asleep" &&
+    first.error === wakeRefusalSays(name, "could not verify whether its saved conversation is still there") && state === "asleep" &&
     retry.ok && (retry.data as { sessionId?: string } | undefined)?.sessionId === sessionId,
     { first, thrown, state, retry });
   await manager["opStop"]({ name }, "operator", true);
@@ -1167,11 +1299,12 @@ async function checkRefusedWakeSkipsSessionScan(manager: Manager, workspace: str
   const saved = `${path}.smoke-saved`;
   const entry = manager["sleepComponent"].asleep.get(name);
   const sessionFile = findPiSessionFile(home, sessionId);
-  assert.ok(entry?.record.sleep.sessionDigest && entry.sessionFile === undefined && sessionFile);
+  assert.ok(entry?.record.sleep.sessionDigest && sessionFile);
+  assert.equal(entry.record.sleep.sessionFile, sessionFile);
   let obstructed = false;
   try {
     const result = await checkWakeRelaunchFault(manager, name, (spec) => {
-      // The initial scan has succeeded. A scan after the refusal would now throw ENOTDIR.
+      // The initial file check succeeded. The path cannot be verified after this refusal.
       renameSync(path, saved);
       obstructed = true;
       writeFileSync(path, "not a directory");
@@ -1181,7 +1314,7 @@ async function checkRefusedWakeSkipsSessionScan(manager: Manager, workspace: str
     const state = readSeatRecord(workspace, space, name)?.state;
     const cause = "startup confirmation prompt is empty after ANSI and whitespace normalization";
     const savedSession = obstructed && existsSync(join(saved, relative(path, sessionFile)));
-    check("Cell 29g: a refusal after restart skips the obstructed session scan",
+    check("Cell 29g: a refusal after restart leaves the conversation and sleeper alone",
       !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
       reply.error === wakeRefusalSays(name, cause) && state === "asleep" && result.state === "asleep" &&
       savedSession && attempts === 1 && children === 0 && !manager["agents"].has(name),
@@ -1630,6 +1763,55 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
   );
 }
 
+/** Full access is decided at every wake, by who asks for that wake. `parentName` started the agent and
+ *  still runs, which says nothing about a wake that somebody else asks for. */
+async function checkFullAccessWake(manager: Manager, peer: CotalEndpoint, provider: LocalPiProvider, parentName: string, name: string): Promise<void> {
+  const agents = (manager as unknown as { agents: Map<string, { id: string; lifecycleUid: string; issued?: { generation: string }; handle: AgentHandle }> }).agents;
+  const parent = agents.get(parentName)!;
+  const parentCaller = { owner: DEV_OWNER, actor: parent.id, uid: parent.lifecycleUid, generation: parent.issued!.generation } as EpCaller;
+  const person: EpCaller = { owner: DEV_OWNER, actor: newIdentity().id, uid: mintLifecycleUid() };
+  const asks = (epCaller: EpCaller, admin: boolean) => ({ caller: principalKey(epCaller.owner, epCaller.actor).key, admin, epCaller });
+  const idle = () => until(() => peer.getRoster().find((p) => p.card.name === name && p.status === "idle"), 25_000);
+  const pi = registry.resolve<Connector>("connector", "pi"), buildLaunch = pi.buildLaunch, given: unknown[] = [];
+  try {
+    pi.needsFullAccess = () => true;
+    pi.buildLaunch = (opts) => { if (!opts.validateOnly) given.push(opts.fullAccess); return buildLaunch.call(pi, opts); };
+    const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false }, principalKey(DEV_OWNER, parent.id).key, undefined, parentCaller);
+    check("Cell 22a: while nobody decided, an agent of this computer starts one with Full access", started.ok && given.join() === "true", { started, given });
+    await idle();
+    const turns = provider.turns.length;
+    await sendPeerDm(peer, name, "Persist this session before sleep");
+    await until(() => provider.turns.slice(turns).find((t) => t.allText.includes("Persist this session before sleep")), 25_000);
+    await idle();
+    const slept = await manager.sleep(name);
+    assert.equal(slept.ok, true, JSON.stringify(slept));
+
+    const refused = async (label: string, reason: RegExp, caller?: ReturnType<typeof asks>): Promise<void> => {
+      const before = given.length, reply = await manager.wake(name, caller);
+      check(`${label}, and starts nothing`, !reply.ok && reason.test(String(reply.error)) && given.length === before && !agents.has(name) && parent.handle.status() === "running", { reply, given });
+    };
+    await refused("Cell 22b: a person's wake is refused while the parent that started it runs", /Nobody has allowed Full access/, asks(person, true));
+    await refused("Cell 22c: so is a wake that nobody asks for", /Nobody has allowed Full access/);
+    const byParent = await manager.wake(name, asks(parentCaller, false));
+    check("Cell 22d: the parent's own wake goes ahead", byParent.ok && given.join() === "true,true", { byParent, given });
+    await idle();
+    const again = await manager.sleep(name);
+    assert.equal(again.ok, true, JSON.stringify(again));
+
+    setFullAccess("never");
+    await refused("Cell 22e: Never also refuses the parent's wake", /set to Never/, asks(parentCaller, false));
+    setFullAccess("allowed");
+    const byPerson = await manager.wake(name, asks(person, true));
+    check("Cell 22f: once this computer allows it, a person's wake goes ahead", byPerson.ok && given.join() === "true,true,true", { byPerson, given });
+  } finally {
+    setFullAccess("undecided");
+    delete pi.needsFullAccess;
+    pi.buildLaunch = buildLaunch;
+    await manager["opStop"]({ name, graceful: true }, "operator", true);
+    await until(() => !agents.has(name), 15_000);
+  }
+}
+
 async function wakeCrashHost(): Promise<void> {
   const [workspaceRoot, space, servers, custodyRoot] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
@@ -1674,13 +1856,11 @@ process.env.USERPROFILE = sandboxHome;
 process.env.XDG_CONFIG_HOME = sandboxConfig;
 process.env.COTAL_HOME = sandboxCotalHome;
 
-// Cell 4 needs the hermes connector available, and the Manager's boot inventory finds its `uv` on
-// PATH; the claude connector is registered too and finds `claude` the same way. Stand-ins first on
-// PATH make that so on every host and keep installed programs out. Cell 4 replaces the launch, so
-// nothing should run either; if anything does, it fails loudly.
+// The Manager's boot inventory finds the registered Claude connector's binary on PATH. It must not
+// run a real installation in this suite.
 const standInBin = join(scratch, "stand-in-bin");
 mkdirSync(standInBin, { recursive: true, mode: 0o700 });
-for (const program of ["claude", "uv"]) {
+for (const program of ["claude"]) {
   writeFileSync(
     join(standInBin, process.platform === "win32" ? `${program}.cmd` : program),
     process.platform === "win32" ? `@echo sleep-wake stand-in ${program}: not runnable 1>&2\r\n@exit /b 2\r\n` : `#!/bin/sh\necho 'sleep-wake stand-in ${program}: not runnable' >&2\nexit 2\n`,
@@ -1710,12 +1890,13 @@ try {
   const staticBroker = await bootBroker(staticAuth);
   const staticWs = realpathSync(mkdtempSync(join(scratch, "ws-static-")));
   saveSpaceAuth(authDir(staticWs), staticAuth);
-  for (const alias of ["sleeper-a", "claude-seat", "parent-seat", "child-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat", "timeout-exit-seat", "timeout-despawn-seat", "crash-seat", "fail-start-seat", "ambiguous-seat"]) {
-    writePersona(staticWs, alias, alias === "parent-seat" ? "capabilities: [spawn]\n" : "");
+  recordMesh({ space: staticSpace, server: staticBroker.servers, root: staticWs, mode: "auth", ts: new Date().toISOString() });
+  for (const alias of ["sleeper-a", "claude-seat", "parent-seat", "child-seat", "full-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat", "timeout-exit-seat", "timeout-despawn-seat", "crash-seat", "fail-start-seat", "ambiguous-seat"]) {
+    writePersona(staticWs, alias, alias === "parent-seat" ? "capabilities: [spawn]\n" : alias === "sleeper-a" ? "skills: [general-skills, coding-skills]\n" : "");
   }
   writeFileSync(
     join(staticWs, ".cotal", "agents", "claude-seat.md"),
-    "---\nname: claude-seat\nagent: hermes\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n",
+    "---\nname: claude-seat\nagent: no-continuation-fixture\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nSleep refusal fixture.\n",
   );
 
   let staticDelivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
@@ -1813,19 +1994,25 @@ try {
     await sendPeerDm(peerA, "sleeper-a", "Warmup message before sleep");
     const warmupTurn = await until(() => provider.turns.slice(turnsBeforeWarmup).find((t) => t.allText.includes("Warmup message before sleep")), 25_000);
     check("Cell 1c: Pi seat completes an initial turn and persists its session file", Boolean(warmupTurn));
+    check("Pi offers the chosen package before sleep", warmupTurn?.allText.includes("find-out-what-happened") === true, warmupTurn?.allText);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
 
-    const sleep1 = await mgr.sleep("sleeper-a");
-    const sleep1Data = sleep1.data as { name?: string; lifecycleUid?: string; sessionId?: string; asleepAt?: number; wakeBy?: number } | undefined;
-    check("Cell 1d: sleep('sleeper-a') succeeds and returns { name, lifecycleUid, sessionId, asleepAt } with no wakeBy on static auth",
-      sleep1?.ok === true &&
+    const sleep1 = await runLifecycleCommand(staticWs, staticSpace, "sleep", "sleeper-a", ["--json"]);
+    const sleep1Data = sleep1.exit === 0 ? (JSON.parse(sleep1.stdout) as { result: { name?: string; lifecycleUid?: string; asleepAt?: number; wakeBy?: number } }).result : undefined;
+    check("Cell 1d: sleep returns the lifecycle and time without exposing the conversation ID",
+      sleep1.exit === 0 &&
       sleep1Data?.name === "sleeper-a" &&
       sleep1Data?.lifecycleUid === initialUid &&
-      typeof sleep1Data?.sessionId === "string" &&
+      !Object.hasOwn(sleep1Data, "sessionId") &&
       typeof sleep1Data?.asleepAt === "number" &&
       sleep1Data?.wakeBy === undefined,
       sleep1);
-    const initialSessionId = String(sleep1Data?.sessionId ?? "");
+    const initialSessionId = mgr["sleepComponent"].asleep.get("sleeper-a")?.record.sleep.sessionId;
+    assert.ok(initialSessionId);
+    assert.ok(!sleep1.stdout.includes(initialSessionId));
+    const skillDir = seatSkillsDir(staticWs, initialUid);
+    const edit = changeSeatSkills(skillDir, undefined, { remove: [{ package: "general-skills" }] });
+    check("the local skill list can change while the agent sleeps", edit.ok, edit);
 
     // Wait for keeper's asleep presence to propagate before reading ps so mesh='asleep' is observed
     const peerASeesAsleep = await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "asleep"), 10_000);
@@ -1894,6 +2081,16 @@ try {
     const beforeFence = await keeperRows();
     assert.ok(beforeFence > 0);
 
+    const selectionFile = join(skillDir, "selection.json");
+    const validSelection = readFileSync(selectionFile);
+    writeFileSync(selectionFile, '{"selection":null}');
+    try {
+      const before = [selectionFile, join(skillDir, "view.json"), seatRecordPath(staticWs, staticSpace, sleeperName)].map((path) => readFileSync(path, "utf8"));
+      const refusal = await mgr.wake(sleeperName);
+      const after = [selectionFile, join(skillDir, "view.json"), seatRecordPath(staticWs, staticSpace, sleeperName)].map((path) => readFileSync(path, "utf8"));
+      check("wake refuses a damaged skill list by name before it writes anything", !refusal.ok && /sleeper-a.*selection.json/s.test(refusal.error ?? "") && isDeepStrictEqual(before, after), refusal);
+    } finally { writeFileSync(selectionFile, validSelection); }
+
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
     allowEviction = false;
     try {
@@ -1946,16 +2143,21 @@ try {
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
 
     const turnsBeforeWake = provider.turns.length;
-    const wake1 = await mgr.wake("sleeper-a");
-    const wake1Data = wake1.data as { name?: string; lifecycleUid?: string; sessionId?: string; conversation?: string; asleepForMs?: number } | undefined;
-    check("Cell 1i: wake('sleeper-a') succeeds with same lifecycleUid, same sessionId, and conversation='same'",
-      wake1?.ok === true &&
+    const wake1 = await runLifecycleCommand(staticWs, staticSpace, "wake", "sleeper-a", ["--json"]);
+    const wake1Data = wake1.exit === 0 ? (JSON.parse(wake1.stdout) as { result: { name?: string; lifecycleUid?: string; conversation?: string; asleepForMs?: number } }).result : undefined;
+    check("Cell 1i: wake keeps the lifecycle and conversation without exposing the conversation ID",
+      wake1.exit === 0 &&
       wake1Data?.name === "sleeper-a" &&
       wake1Data?.lifecycleUid === initialUid &&
-      wake1Data?.sessionId === initialSessionId &&
+      !Object.hasOwn(wake1Data, "sessionId") && !wake1.stdout.includes(initialSessionId) &&
+      !wake1.stderr.replace(/\s+/g, " ").includes(STOPPED_WAKE_WORK_WARNING) && !wake1.stdout.includes("STOPPED_WAKE_WORK_MAY_REMAIN") &&
+      mgr["agents"].get("sleeper-a")?.launch.sessionId === initialSessionId &&
       wake1Data?.conversation === "same" &&
       typeof wake1Data?.asleepForMs === "number",
       wake1);
+    const wakeAgain = await runLifecycleCommand(staticWs, staticSpace, "wake", "sleeper-a", ["--plain"]);
+    check("wake prints a plain receipt for an agent already awake", wakeAgain.exit === 0 && wakeAgain.stdout.includes("sleeper-a is awake"), wakeAgain);
+    await checkStoppedWakeWarning(mgr, peerA, staticWs, staticSpace);
 
     const firstTurnAfterWake = await until(() => provider.turns.slice(turnsBeforeWake).find((t) =>
       t.allText.includes("DM_FROM_PEER_A_WHILE_ASLEEP") && t.allText.includes("DM_FROM_PEER_B_WHILE_ASLEEP"),
@@ -1963,6 +2165,7 @@ try {
     check("Cell 1j: First turn after wake carries both queued DMs and 'You were asleep from ... to ...' notice",
       Boolean(firstTurnAfterWake) && /You were asleep from .+ to .+\./.test(firstTurnAfterWake!.allText),
       firstTurnAfterWake?.allText);
+    check("Pi's first request after wake does not offer the skill switched off during sleep", !!firstTurnAfterWake && !firstTurnAfterWake.allText.includes("find-out-what-happened"), firstTurnAfterWake?.allText);
 
     await until(() =>
       provider.inFlightRequests === 0 &&
@@ -1971,6 +2174,9 @@ try {
         return p?.status === "idle" && (p.activeAt ?? 0) >= firstTurnAfterWake!.at;
       })(),
     20_000);
+
+    check("the sentence for an owner's change does not say the agent is in a turn",
+      quiesceRefusedText("sleeper-a", "an owner's change is in flight") === "sleeper-a is taking a change from its owner; it can sleep once that is settled");
 
     // --- Cell 2: Sleep mid-turn ---
     const midTurnBefore = provider.turns.length;
@@ -2012,16 +2218,12 @@ try {
     }
 
     // --- Cell 4: Sleep a seat whose connector cannot continue its conversation ---
-    // Hermes declares no sleep: its gateway starts a fresh agent for each message. Claude Code's own
-    // sleep and wake are in claude-sleep-wake.smoke.ts.
-    const claudeCon = registry.resolve<Connector>("connector", "hermes");
-    const origClaudeBuild = claudeCon.buildLaunch.bind(claudeCon);
     const connectorCorePath = join(repoRoot, "extensions", "connector-core", "dist", "index.js");
-    const stubClaudeScript = `
+    const stubSeatScript = `
       import { readFileSync } from 'node:fs';
       import { pathToFileURL } from 'node:url';
       const { MeshAgent } = await import(pathToFileURL(${JSON.stringify(connectorCorePath)}).href);
-      const o = JSON.parse(process.env.SMOKE_CLAUDE_LAUNCH);
+      const o = JSON.parse(process.env.SMOKE_NO_CONTINUATION_LAUNCH);
       const agent = new MeshAgent({
         space: o.space, servers: o.servers, creds: readFileSync(o.creds, 'utf8'),
         lifecycleUid: o.lifecycleUid, id: o.id, name: o.name, kind: 'agent', tls: false,
@@ -2032,31 +2234,32 @@ try {
       await agent.start();
       setInterval(() => {}, 60_000);
     `;
-    claudeCon.buildLaunch = (opts) => {
+    const refusalConnector: Connector = { kind: "connector", name: "no-continuation-fixture", buildLaunch(opts) {
       if (opts.validateOnly) return { command: "", args: [] };
       const cleanEnv = { ...process.env };
       for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
       return {
         command: process.execPath,
-        args: ["--input-type=module", "-e", stubClaudeScript],
-        env: { ...cleanEnv, SMOKE_CLAUDE_LAUNCH: JSON.stringify({ space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid, id: opts.id, name: opts.name, managerInstanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId }) } as Record<string, string>,
+        args: ["--input-type=module", "-e", stubSeatScript],
+        env: { ...cleanEnv, SMOKE_NO_CONTINUATION_LAUNCH: JSON.stringify({ space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid, id: opts.id, name: opts.name, managerInstanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId }) } as Record<string, string>,
       };
-    };
+    } };
+    registry.register(refusalConnector);
     try {
-      const claudeSpawn = await mgr.startAgent({ name: "claude-seat", agent: "hermes", events: false });
-      check("Cell 4a: Hermes seat spawns for connector refusal probe", claudeSpawn.ok, claudeSpawn);
-      const claudeSleep = await mgr.sleep("claude-seat");
-      check("Cell 4b: Sleep a Hermes seat refuses UNSUPPORTED by connector name",
+      const claudeSpawn = await mgr.startAgent({ name: "claude-seat", agent: refusalConnector.name, events: false });
+      check("Cell 4a: a seat without continuation spawns for the refusal probe", claudeSpawn.ok, claudeSpawn);
+      const claudeSleep = await ask("sleep", { name: "claude-seat" });
+      check("Cell 4b: Sleep refuses UNSUPPORTED by connector name",
         claudeSleep?.ok === false &&
-        claudeSleep.code === "UNSUPPORTED" &&
-        String(claudeSleep.error).includes("hermes cannot continue the same conversation after a restart, so claude-seat cannot sleep; stop it instead if it should end"),
+        claudeSleep.code === "unimplemented" && claudeSleep.nativeOutcome === "not-executed" &&
+        String(claudeSleep.error).includes("no-continuation-fixture cannot continue the same conversation after a restart, so claude-seat cannot sleep; stop it instead if it should end"),
         claudeSleep);
       await until(() => peerA!.getRoster().find((p) => p.card.name === "claude-seat" && p.status === "idle"), 15_000);
       const stopClaude = await mgr["opStop"]({ name: "claude-seat", graceful: true }, "operator", true);
       assert.equal(stopClaude.ok, true, `stop claude-seat failed: ${JSON.stringify(stopClaude)}`);
       await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("claude-seat"), 15_000);
     } finally {
-      claudeCon.buildLaunch = origClaudeBuild;
+      registry.unregister("connector", refusalConnector.name);
     }
 
     // --- Cell 18: Sleep a seat that spawned a child, then stop the child and sleep the parent ---
@@ -2080,6 +2283,8 @@ try {
     const stopChild = await ask("stop", { name: "child-seat", graceful: true });
     check("Cell 18d: Stopping child-seat succeeds", stopChild.ok, stopChild);
     await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("child-seat"), 15_000);
+
+    await checkFullAccessWake(mgr, peerA, provider, "parent-seat", "full-seat");
 
     const parentSleepOk = await mgr.sleep("parent-seat");
     check("Cell 18e: After child stops, parent-seat sleeps cleanly", parentSleepOk?.ok === true, parentSleepOk);
@@ -2116,8 +2321,26 @@ try {
       stopRetried.ok && Boolean(retriedRespawn) &&
       (mgr as unknown as { agents: Map<string, unknown> }).agents.has("stopper-seat") &&
       readSeatRecord(staticWs, staticSpace, "stopper-seat")?.state !== "asleep");
+    const replacement = mgr["agents"].get("stopper-seat")!;
+    const oldUid = (stopperSleep.data as { lifecycleUid: string }).lifecycleUid;
+    assert.notEqual(replacement.lifecycleUid, oldUid);
+    const currentInstrument = await mintControlInstrument({ server: staticBroker.servers, space: staticSpace, auth: staticAuth, tlsRequired: false }, "admin", mgr["managerInstanceId"]);
+    const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds: currentInstrument.creds, tls: false }) });
+    try {
+      const service = await resolveService(nc, staticSpace, MANAGER_ENDPOINT, currentInstrument.epCaller, { instanceId: mgr["managerInstanceId"], commands: ["sleep", "wake"] });
+      for (const command of ["sleep", "wake"] as const) {
+        const target = { mode: "any" as const, owner: DEV_OWNER, actor: replacement.id, lifecycleUid: oldUid };
+        const { reply } = await invokeCommand(nc, staticSpace, service, command, {}, { target, deadlineMs: 10_000 });
+        check(`${command} refuses a stale lifecycle and leaves the replacement running`, !reply.ok && reply.error?.code === "expired" &&
+          reply.error.outcome === "not-executed" && mgr["agents"].get(replacement.name) === replacement && replacement.handle.status() === "running", reply);
+      }
+    } finally { await nc.close(); }
     await mgr["opStop"]({ name: "stopper-seat", graceful: true }, "operator", true);
     await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("stopper-seat") && !(mgr as unknown as { retirement: { retiring: Map<string, unknown> } }).retirement.retiring.has("stopper-seat"), 15_000);
+    const olderRoot = mkdtempSync(join(scratch, "ws-older-"));
+    saveSpaceAuth(authDir(olderRoot), staticAuth);
+    recordMesh({ space: staticSpace, server: staticBroker.servers, root: olderRoot, mode: "auth", ts: new Date().toISOString() });
+    await checkOlderManager(olderRoot, staticSpace, staticBroker.servers);
 
     // --- Cell 13: Delete the Pi session file while asleep, DM the seat, wake ---
     const freshSpawn = await mgr.startAgent({ name: "fresh-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -2399,7 +2622,8 @@ try {
       }
     }
 
-    await checkPostStartWakeFault(mgr, peerA, staticWs, staticSpace);
+    await checkPostStartWakeFault(mgr, peerA, staticWs, staticSpace, false);
+    await checkPostStartWakeFault(mgr, peerA, staticWs, staticSpace, true);
     const clearFaultBoot = await checkWakeRefusals(mgr, peerA, staticWs, staticSpace, sandboxHome);
 
     await checkWakeRefusalDiagnostics(mgr, staticWs, staticSpace, (hook) => { onEviction = hook; });
@@ -2614,7 +2838,7 @@ try {
 
     const userRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-")));
     const controlRoot = realpathSync(mkdtempSync(join(scratch, "ws-user-ctl-")));
-    for (const alias of ["user_short", "user_unknown_exp", "user_wakeby", "user_regrant"]) {
+    for (const alias of ["user_short", "user_unknown_exp", "user_wakeby", "user_regrant", "user_lifecycle"]) {
       writePersona(userRoot, alias);
     }
 
@@ -2623,6 +2847,10 @@ try {
     authPkg.grantActor(acc.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise"], allowSubscribe: ["general"], allowPublish: ["general"] });
     authPkg.grantActor(acc.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
     const idpToken = await signIdp("owner");
+    const otherOwner = authPkg.deriveOwnerForIdpSubject(ownerSecret, origin, "other");
+    const otherUid = mintLifecycleUid();
+    authPkg.grantActor(acc.stateDir, { owner: otherOwner, actor: "launcher", lifecycleUid: otherUid, scope: [], allowSubscribe: [], allowPublish: [] });
+    const otherToken = await signIdp("other");
 
     const controlState = (await import("../src/remote-authority.js")).loadOrCreateRemoteManagerIdentity(controlRoot, acc.space);
     const assignment = { v: 1 as const, space: acc.space, accountPublicKey: acc.accountPublicKey, instanceId: controlState.instanceId, lifecycleUid: controlState.lifecycleUid, assignmentRevision: 1, state: "assigned" as const };
@@ -2701,19 +2929,7 @@ try {
         return (userMgr!.manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents.get(name)!.lifecycleUid;
       };
 
-      // Keep the remote v1 assertion and exercise the real local provider's loopback read.
       const baseValidateRetained = userMgr.remote.validateRetainedAgent;
-      userMgr.remote.validateRetainedAgent = async (input) => {
-        const retained = await baseValidateRetained(input);
-        assert.equal(retained.rootExpiresAt, undefined, "v1 request did not opt into an expiry field");
-        return authPkg.cotalAuthProvider.validateRetainedAgent({
-          ...input,
-          store: acc.store,
-          dir: acc.stateDir,
-          space: acc.space,
-          includeRootExpiry: true,
-        });
-      };
 
       const setRootCredentialExp = async (actor: string, lifecycleUid: string, newExpMs: number) => {
         const execCreds = await mintCreds(acc.auth, newIdentity(), "lifecycle-executor", {
@@ -2737,7 +2953,51 @@ try {
         }
       };
 
-      // --- Addendum 3: a 0.192.0-shaped loopback service has no retained expiry route ---
+      const lifecycleUid = await spawnUserSeat("user_lifecycle");
+      await setRootCredentialExp("user_lifecycle", lifecycleUid, Date.now() + 72 * 60 * 60_000);
+      const lifecycleTarget = { mode: "owner" as const, owner, actor: "user_lifecycle", lifecycleUid };
+      const deniedView = await fetch(`${authService.publicUrl}/exchange`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ idpToken: otherToken, actor: "launcher", view: "manager-caller", managerInstanceId: userMgr.state.instanceId }),
+      });
+      const deniedBody = await deniedView.json() as { token?: string };
+      check("another owner cannot obtain the view for these commands", !deniedView.ok && deniedBody.token === undefined);
+      const foreign = { owner: otherOwner, actor: "launcher", uid: otherUid };
+      const foreignCreds = await mintCreds(acc.auth, newIdentity(), "manager-caller", {
+        principal: { owner: foreign.owner, actor: foreign.actor }, lifecycleUid: foreign.uid,
+        managerInstanceId: userMgr.state.instanceId, capabilities: ["admin"],
+      });
+      const foreignNc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: foreignCreds, tls: false }) });
+      try {
+        const foreignService = await resolveService(foreignNc, acc.space, MANAGER_ENDPOINT, foreign, { instanceId: userMgr.state.instanceId, commands: ["sleep", "wake"] });
+        for (const command of ["sleep", "wake"] as const) {
+          const { reply } = await invokeCommand(foreignNc, acc.space, foreignService, command, {}, {
+            target: { ...lifecycleTarget, mode: "any" }, deadlineMs: 15_000,
+          });
+          check(`${command} checks the other owner's current authority`, !reply.ok && reply.error?.code === "permission-denied", reply);
+        }
+        assert.equal(userMgr.manager["agents"].get("user_lifecycle")?.handle.status(), "running");
+      } finally { await foreignNc.close(); }
+      const slept = await invokeCommand(callerNc, acc.space, svc, "sleep", {}, { target: lifecycleTarget, deadlineMs: 45_000 });
+      const sleepReceipt = slept.reply.data as { lifecycleUid?: string; wakeBy?: number } | undefined;
+      const retainedSession = userMgr.manager["sleepComponent"].asleep.get("user_lifecycle")?.record.sleep.sessionId;
+      check("the owner sleeps the exact lifecycle with a deadline", slept.reply.ok && sleepReceipt?.lifecycleUid === lifecycleUid &&
+        typeof sleepReceipt.wakeBy === "number" && !Object.hasOwn(sleepReceipt, "sessionId"), slept.reply);
+      assert.ok(retainedSession);
+      userMgr.remote.validateRetainedAgent = async () => { throw new Error(`cannot reopen ${retainedSession}`); };
+      try {
+        const { reply } = await invokeCommand(callerNc, acc.space, svc, "wake", {}, { target: lifecycleTarget, deadlineMs: 15_000 });
+        check("a wake refusal preserves its outcome and withholds the conversation ID",
+          !reply.ok && reply.error?.code === "unavailable" && reply.error.outcome === "not-executed" &&
+          reply.error.message.includes("cannot reopen the recorded conversation") && !JSON.stringify(reply).includes(retainedSession), reply);
+      } finally { userMgr.remote.validateRetainedAgent = baseValidateRetained; }
+      const woke = await invokeCommand(callerNc, acc.space, svc, "wake", {}, { target: lifecycleTarget, deadlineMs: 45_000 });
+      const wakeReceipt = woke.reply.data as { lifecycleUid?: string; conversation?: string } | undefined;
+      check("the owner wakes the same lifecycle into a fresh conversation when Pi never saved one", woke.reply.ok && wakeReceipt?.lifecycleUid === lifecycleUid &&
+        wakeReceipt.conversation === "fresh" && !Object.hasOwn(wakeReceipt, "sessionId") &&
+        userMgr.manager["agents"].get("user_lifecycle")?.launch.sessionId !== retainedSession, woke.reply);
+
       const { createServer: createNetServer } = await import("node:net");
       const unknownUid = await spawnUserSeat("user_unknown_exp");
       const unknownManaged = (userMgr.manager as unknown as {
@@ -2764,35 +3024,27 @@ try {
       const origHandlePause = handleWithPauseProbe.pause;
       unknownManaged.handle.stop = (opts) => { stopAttempts++; origHandleStop(opts); };
       handleWithPauseProbe.pause = async () => { pauseAttempts++; };
-      let legacyExpiryReads = 0;
-      const legacyService = createServer((req, res) => {
-        if (req.method === "POST" && req.url === "/managed-lifecycle/retained-expiry") legacyExpiryReads++;
-        req.resume();
-        res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "unknown path - /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /manager-service-authority/verify-enrollment, /interactive-lifecycle/retire, /managed-lifecycle/activate, /managed-lifecycle/retire, /chat-session/open, /chat-session/bearer, /chat-session/retire" }));
-      });
-      await new Promise<void>((r) => legacyService.listen(0, "127.0.0.1", r));
-      const legacyUrl = `http://127.0.0.1:${(legacyService.address() as { port: number }).port}`;
       try {
-        authPkg.saveAuthServiceInfo(acc.stateDir, { url: legacyUrl, cap: authService.cap, pid: process.pid });
-        const unknownSleep = await userMgr.manager.sleep("user_unknown_exp", {
-          caller: principalKey(owner, "launcher").key,
-          admin: false,
-          epCaller: { owner, actor: "launcher", uid: epCaller.uid },
-        });
-        check("Addendum 3: 0.192.0-shaped auth service refuses sleep with DEPENDENCY_UNAVAILABLE before quiesce/pause/stop",
-          legacyExpiryReads === 1 && unknownSleep?.ok === false &&
-          unknownSleep.code === "DEPENDENCY_UNAVAILABLE" &&
-          String(unknownSleep.error).includes("this Manager cannot tell when user_unknown_exp's credential expires, so it cannot sleep it safely; update the auth service") &&
-          quiesceAttempts === 0 &&
-          pauseAttempts === 0 &&
-          stopAttempts === 0 &&
-          unknownManaged.lifecycleUid === unknownUid &&
-          unknownManaged.handle.status() === "running",
-          { unknownSleep, legacyExpiryReads, quiesceAttempts, pauseAttempts, stopAttempts });
+        for (const oldParser of [true, false]) {
+          let requests = 0;
+          userMgr.remote.validateRetainedAgent = async ({ includeRootExpiresAt, ...input }) => {
+            assert.equal(includeRootExpiresAt, true);
+            requests++;
+            if (oldParser) throw new Error('manager retained-agent validation request carries unknown field "includeRootExpiresAt"');
+            return baseValidateRetained(input);
+          };
+          const { reply } = await invokeCommand(callerNc, acc.space, svc, "sleep", {}, { target: { ...lifecycleTarget, actor: "user_unknown_exp", lifecycleUid: unknownUid }, deadlineMs: 15_000 });
+          check("unknown expiry refuses sleep before touching the agent",
+            requests === 1 && !reply.ok && reply.error?.code === "unavailable" && reply.error.outcome === "not-executed" &&
+            reply.error.message.includes("this Manager cannot tell when user_unknown_exp's credential expires, so it cannot sleep it safely; update the auth service") &&
+            quiesceAttempts === 0 && pauseAttempts === 0 && stopAttempts === 0 && unknownManaged.handle.status() === "running", reply);
+        }
+        const { reply } = await invokeCommand(callerNc, acc.space, svc, "sleep", { now: true }, { target: { ...lifecycleTarget, actor: "user_unknown_exp", lifecycleUid: unknownUid }, deadlineMs: 15_000 });
+        check("unknown expiry refuses forced sleep before touching the agent",
+          !reply.ok && reply.error?.code === "unavailable" && reply.error.outcome === "not-executed" &&
+          /try again, or remove/.test(reply.error.message) && quiesceAttempts === 0 && stopAttempts === 0 && unknownManaged.handle.status() === "running", reply);
       } finally {
-        authPkg.saveAuthServiceInfo(acc.stateDir, { url: authService.url, cap: authService.cap, pid: process.pid });
-        await new Promise<void>((r) => legacyService.close(() => r()));
+        userMgr.remote.validateRetainedAgent = baseValidateRetained;
         unknownManaged.handle.stop = origHandleStop;
         handleWithPauseProbe.pause = origHandlePause;
         unknownManaged.control = origControl;
@@ -2814,6 +3066,39 @@ try {
         String(shortSleep.error).includes("user_short cannot sleep: its credential expires at") &&
         (userMgr.manager as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("user_short")?.handle.status() === "running",
         shortSleep);
+      const shortStop = await invokeCommand(callerNc, acc.space, svc, "sleep", { now: true }, {
+        target: { ...lifecycleTarget, actor: "user_short", lifecycleUid: shortUid }, deadlineMs: 15_000,
+      });
+      check("a near-expiry root refuses forced sleep and keeps the agent running",
+        !shortStop.reply.ok && shortStop.reply.error?.code === "failed-precondition" && shortStop.reply.error.outcome === "not-executed" &&
+        /try again or remove/.test(shortStop.reply.error.message) && userMgr.manager["agents"].get("user_short")?.handle.status() === "running", shortStop.reply);
+      const localRootCheck = authPkg.cotalAuthProvider.validateRetainedAgent;
+      const localReplies: ControlReply[] = [];
+      let localReads = 0;
+      const localAgent = userMgr.manager["agents"].get("user_short")!;
+      const { checkUserSleepExpiry } = await import("../src/presence-keeper.js");
+      try {
+        // The local provider branch uses the same managed seat and lifecycle; vary only expiry evidence.
+        const baseValidation = userMgr.remote.validateRetainedAgent;
+        const expiryValues = [undefined, Date.now() + 64 * 60_000, Date.now() + 48 * 60 * 60_000];
+        for (const rootExpiresAt of expiryValues) {
+          authPkg.cotalAuthProvider.validateRetainedAgent = async (input) => {
+            assert.equal(input.includeRootExpiry, true);
+            assert.equal(input.managerInstanceId, userMgr!.manager["managerInstanceId"]);
+            localReads++;
+            const validated = await baseValidation({ owner: input.owner, actor: input.actor, lifecycleUid: localAgent.lifecycleUid,
+              actorToken: input.actorToken, sentinelCreds: input.sentinelCreds });
+            return { ...validated, rootExpiresAt };
+          };
+          const result = await checkUserSleepExpiry(userMgr.manager as unknown as Parameters<typeof checkUserSleepExpiry>[0], { ...userMgr.manager["config"], remoteAuthority: undefined }, localAgent);
+          localReplies.push(result.ok ? { ok: true, data: result.wakeBy } : result.reply);
+        }
+        check("local authority distinguishes missing, near and usable expiry before a forced stop",
+          localReads === 3 && localReplies[0]?.code === "DEPENDENCY_UNAVAILABLE" && localReplies[1]?.code === "LIFECYCLE_BLOCKED" &&
+          localReplies[2]?.ok && localReplies[2].data === expiryValues[2]! - 3_600_000 && localAgent.handle.status() === "running", localReplies);
+      } finally {
+        authPkg.cotalAuthProvider.validateRetainedAgent = localRootCheck;
+      }
 
       // --- Cell 8b: A root with time remaining sleeps with wakeBy = rootExpiresAt - 1h; once past wakeBy, wake refuses ---
       const wakeByUid = await spawnUserSeat("user_wakeby");
@@ -2869,7 +3154,7 @@ try {
       check("Cell 8c: Wake past wakeBy refuses LIFECYCLE_BLOCKED without starting a process and keeps seat asleep",
         pastWakeBy?.ok === false &&
         pastWakeBy.code === "LIFECYCLE_BLOCKED" &&
-        String(pastWakeBy.error).includes("user_wakeby slept past its wake deadline at") &&
+        String(pastWakeBy.error).includes("user_wakeby is past its wake deadline at") &&
         !(userMgr.manager as unknown as { agents: Map<string, unknown> }).agents.has("user_wakeby") &&
         readSeatRecord(userRoot, acc.space, "user_wakeby")?.state === "asleep",
         pastWakeBy);
@@ -2887,6 +3172,29 @@ try {
       check("Cell 21a: User-auth sleep caps wakeBy at the configured maximum duration",
         regrantSleep.ok && cappedWakeBy >= startSleep + maxDurationMs && cappedWakeBy <= Date.now() + maxDurationMs,
         regrantSleep);
+
+      await setRootCredentialExp("user_short", shortUid, Date.now() + 2 * maxDurationMs);
+      const forcedAt = Date.now();
+      const forced = await invokeCommand(callerNc, acc.space, svc, "sleep", { now: true }, {
+        target: { ...lifecycleTarget, actor: "user_short", lifecycleUid: shortUid }, deadlineMs: 30_000,
+      });
+      const forcedData = forced.reply.data as { wakeBy?: number } | undefined;
+      const stopped = userMgr.manager["sleepComponent"].asleepEntry("user_short");
+      check("forced sleep records the capped verified deadline and the requested stop",
+        forced.reply.ok && (forcedData?.wakeBy ?? 0) >= forcedAt + maxDurationMs && stopped?.record.stopped?.reason === "requested", forced.reply);
+      assert.ok(stopped);
+      const checkedAuthority = userMgr.remote.validateRetainedAgent;
+      let wakeAuthorityReads = 0;
+      userMgr.remote.validateRetainedAgent = async (input) => { wakeAuthorityReads++; return checkedAuthority(input); };
+      try {
+        stopped.record.sleep.wakeBy = Date.now() - 1;
+        const { reply } = await invokeCommand(callerNc, acc.space, svc, "wake", {}, {
+          target: { ...lifecycleTarget, actor: "user_short", lifecycleUid: shortUid }, deadlineMs: 15_000,
+        });
+        check("a stopped agent's elapsed cap refuses wake before reading its still-good authority",
+          !reply.ok && reply.error?.code === "failed-precondition" && reply.error.outcome === "not-executed" &&
+          /past its wake deadline/.test(reply.error.message) && wakeAuthorityReads === 0 && !userMgr.manager["agents"].has("user_short"), reply);
+      } finally { userMgr.remote.validateRetainedAgent = checkedAuthority; }
 
       // The host evicts for a registered Manager only, so a retired registration refuses the keeper's fence.
       const gateKey = epgateKey(MANAGER_ENDPOINT, userMgr.state.instanceId);
@@ -2975,7 +3283,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 125;
+const EXPECTED_CHECKS = 158;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

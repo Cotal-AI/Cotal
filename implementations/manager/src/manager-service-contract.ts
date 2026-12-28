@@ -42,6 +42,8 @@ import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
 import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
+import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
   RUN_START_INPUT_SCHEMA,
   RUN_RESUME_INPUT_SCHEMA,
@@ -888,6 +890,10 @@ const SET_LIMITS_OUTPUT = {
 
 const ROWS: CommandRow[] = [
   { name: "agent-apps", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
+  { name: "skill-packages", capability: "manager.skills.read", input: SKILL_PACKAGES_INPUT, output: SKILL_PACKAGES_OUTPUT, targeted: false, handler: "skillPackages" },
+  { name: "add-skill-package", capability: "manager.skills.write", input: ADD_SKILL_PACKAGE_INPUT, output: ADD_SKILL_PACKAGE_OUTPUT, targeted: false, handler: "addSkillPackage" },
+  { name: "agent-skills", capability: "manager.skills.read", input: AGENT_SKILLS_INPUT, output: AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "agentSkills" },
+  { name: "change-agent-skills", capability: "manager.skills.write", input: CHANGE_AGENT_SKILLS_INPUT, output: CHANGE_AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "changeAgentSkills" },
   { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
   { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
   { name: "ps", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
@@ -905,6 +911,8 @@ const ROWS: CommandRow[] = [
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
   { name: "despawn", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
+  { name: "sleep", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
+  { name: "wake", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
   { name: "attach", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
   // `input` rides the SAME row shape as `attach` (capability, targeted, both modes) because it
   // rides the same authorization: writing into a seat's terminal is what an attach session already
@@ -1191,9 +1199,14 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  66 = `agent-apps` reads installed application versions from the owning service.
  *
  *  67 = `ps` and `inspect` agent rows add optional non-secret `startupDiagnostics`. The row schema
- *  is closed, so a revision-66 contract rejects a row that carries the field. */
+ *  is closed, so a revision-66 contract rejects a row that carries the field.
+ *
+ *  68 = `sleep` and `wake` use the same target and authority as `despawn`. `sleep` accepts
+ *  optional `now: true`. `ps` and `inspect` accept an optional `stopped` field on asleep rows.
+ *
+ *  69 = the owner can read and change the skills of their own agents on their computer. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1246,6 +1259,10 @@ export function managerBrowserContractSource(): BrowserContractSource {
  *  Kept as a narrow interface so the contract module stays broker-free. */
 interface ManagerServiceHandlers {
   agentApps(ctx: EpServeContext): Promise<unknown>;
+  skillPackages(ctx: EpServeContext): Promise<unknown>;
+  addSkillPackage(ctx: EpServeContext): Promise<unknown>;
+  agentSkills(ctx: EpServeContext): Promise<unknown>;
+  changeAgentSkills(ctx: EpServeContext): Promise<unknown>;
   vitals(ctx: EpServeContext): ManagerVitals | Promise<ManagerVitals>;
   status(ctx: EpServeContext): ManagerStatus | Promise<ManagerStatus>;
   ps(ctx: EpServeContext): unknown | Promise<unknown>;
@@ -1259,6 +1276,8 @@ interface ManagerServiceHandlers {
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
+  sleep(ctx: EpServeContext): unknown | Promise<unknown>;
+  wake(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;
   input(ctx: EpServeContext): unknown | Promise<unknown>;
   interrupt(ctx: EpServeContext): unknown | Promise<unknown>;

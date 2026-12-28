@@ -122,7 +122,8 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     return this.sweeperJsm;
   }
 
-  /** The commit record, or `undefined` when the digest has no live meta. A last-by-subject direct get. */
+  /** The commit record, or `undefined` when the digest has no live meta. A last-by-subject direct get. The record is
+   *  written once and purged once, so its message's stream sequence is its `commitId`. */
   async stat(digest: string): Promise<ArtifactStoreRecord | undefined> {
     const stored = await this.stored(digest);
     const found = typeof stored === "string" ? undefined : stored;
@@ -139,7 +140,7 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     if (typeof o !== "object" || o === null || o.deleted === true || o.digest !== digest || !Number.isSafeInteger(o.size) || !Number.isSafeInteger(o.chunks)
       || typeof o.name !== "string" || typeof o.mediaType !== "string") return "unreadable";
     if (o.upload !== undefined && (typeof o.upload !== "string" || !UPLOAD_ID.test(o.upload))) return "unreadable";
-    return { record: { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType }, upload: o.upload };
+    return { record: { digest, size: o.size!, blocks: o.chunks!, name: o.name, mediaType: o.mediaType, commitId: String(m.seq) }, upload: o.upload };
   }
 
   /** The commit record of `digest` as far as it is proven to be the current one. A direct get can be answered by a
@@ -253,7 +254,7 @@ export class ArtifactObjects implements ArtifactStoreSpace {
   /** Publish the meta record create-only. One already there must describe the same bytes, and is kept. */
   private async writeRecord(record: ArtifactStoreRecord, stored: object, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord> {
     guard("the meta record");
-    try { await jetstream(this.nc).publish(metaSubject(this.space, record.digest), JSON.stringify(stored), { headers: createOnly() }); }
+    try { return { ...record, commitId: String((await jetstream(this.nc).publish(metaSubject(this.space, record.digest), JSON.stringify(stored), { headers: createOnly() })).seq) }; }
     catch (e) {
       if (!isCasLoss(e)) throw e;
       const there = await this.stat(record.digest);
@@ -261,7 +262,6 @@ export class ArtifactObjects implements ArtifactStoreSpace {
         throw new Error(`the meta record of ${record.digest} already describes ${there ? `${there.size} bytes in ${there.blocks} chunks` : "something unreadable"}; nothing was committed over it`);
       return there;
     }
-    return record;
   }
 
   /** Uploads written as they arrive. The delete side and the inventory use the sweeper connection. */

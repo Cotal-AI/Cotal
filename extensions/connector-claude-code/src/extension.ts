@@ -1,8 +1,9 @@
 import { resolve } from "node:path";
+import { skillPluginArgs } from "./skill-plugins.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, stackPluginDirs } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, skillsEnv } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
@@ -16,9 +17,10 @@ import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
 import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
 import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picker-fork.js";
+import { assertForkPackage } from "./session-package.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
-import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
+import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
 import { applyPin } from "./session-state.js";
 import { reopenArgs } from "./session-reopen.js";
 
@@ -146,10 +148,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   // here would be a second place the subject is decided, and the two would drift the first time
   // either changed.
   eventChannel,
-  // A launched session serves Claude's tool permissions on the agent endpoint (prompts.ts), except on
-  // Windows, where the hook answers each one itself until serving there is built (hook.ts).
-  // askPermissions launches in the mode that asks, so it is declared only where the prompts are served.
-  ...(process.platform === "win32" ? {} : { prompts: true as const, supportsAskPermissions: true }),
+  // A launched session serves Claude's tool permissions on the agent endpoint: a structured seat, which
+  // is what Windows starts unless a launch asks for the terminal, in structured-prompts.ts, and a
+  // terminal seat in prompts.ts. A terminal seat on Windows does not (hook.ts), so it refuses askPermissions.
+  prompts: true as const,
+  supportsAskPermissions: true,
   supportsReasoningEvents: true, // thinking summaries on, and the mapper's reasoning option
   // The seat's command mod runs every listed entry as a `command` (commands.ts). Windows seats run
   // none yet (command-feed.ts).
@@ -183,10 +186,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsModes: true, // fast and ultracode, rendered as claude's `--settings`
   supportsResume: true, // renders `--resume <id> --fork-session` (fork-from, never hijack) — see buildLaunch
   // A seat's launch pins its session id and records it; sleep and a crash relaunch reopen that same
-  // conversation by its transcript (session-reopen.ts), and refuse when it is missing.
+  // conversation by its transcript (session-reopen.ts), and refuse when it is missing. On Windows a
+  // transcript cannot be proven the seat's own yet, so a seat there does not sleep.
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
-  supportsSleep: true,
+  supportsSleep: process.platform !== "win32",
   sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
@@ -194,8 +198,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
   interruptKey: "\x1b", // Escape ends the live turn ("Interrupted · What should Claude do instead?")
-  // A once task still requires confirmed channels. Standing seats can also wake through the command
-  // mod when its reader attaches; the one wake policy chooses that route over the channel.
+  // Without channels, a seat wakes through the command mod when its reader attaches, for a once task
+  // too; the one wake policy chooses that route over the channel.
   supportsTurnRelay: true,
   onceNeedsConfirmed: "its startup did not show channels on (Claude's development-channels prompt and its notice that server:cotal messages reach the session)",
   idleWakeProofRequired: "channels are off for this session, so startup needs an attached command reader to wake it while idle",
@@ -208,13 +212,15 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsLaunchValidation: true,
   seatModes: claudeSeatModes,
   fixedOptions: [PERMISSION_MODE_ID],
+  needsFullAccess: claudeNeedsFullAccess,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     assertClaudeSavedSessionFork(opts);
-    if (claudeSeatMode(opts.launchOptions?.["seat-mode"]) === "structured") {
+    if (claudeSeatMode(opts) === "structured") {
       if (opts.model) assertServableModel(opts.model);
       return buildStructuredLaunch(opts, STRUCTURED_ENTRY);
     }
     if (opts.fixedOptions && Object.keys(opts.fixedOptions).length) throw new Error("Claude Code permission-mode policy requires a structured seat.");
+    if (opts.askPermissions && process.platform === "win32") throw new Error("Claude Code's terminal on Windows cannot send its permission requests to Cotal. Launch without seat-mode=interactive to be asked.");
     if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant))
       throw new Error(`claude connector: effort level ${JSON.stringify(opts.variant)} is not one claude accepts (${CLAUDE_EFFORT_LEVELS.join(", ")})`);
     // Operator MCP servers shared with this agent: the cotal config's list (see the --mcp-config block).
@@ -246,7 +252,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       ...launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, mcpKeys: [...mcpServerEnvKeys(shared), ...nativeEnvKeys, ...CLAUDE_MCP_KEYS], envAllow: opts.envAllow }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
-      ...nameEnv(opts),
+      ...nameEnv(opts), ...skillsEnv(opts.skills),
       // Force the connector to emit channel wake-nudges: Claude doesn't advertise the
       // `claude/channel` capability back over MCP, so auto-detection would see it "off".
       COTAL_CHANNEL: "1",
@@ -324,11 +330,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       ? [` ${prompt}`, "--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT]
       : ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT];
 
-    // One more plugin directory per skill stack the persona asked for, after the connector's own.
-    // Claude Code lists each stack skill's name and description and reads a body only when it uses
-    // one, so nothing of the bundle enters the prompt and nothing is copied into the person's own
-    // skills. A persona that named no stack adds no directory here, on this harness like any other.
-    for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
+    // Keep the parent on the command line so a reload can discover packages added after launch.
+    args.push(...skillPluginArgs(opts.skills));
 
     // Pre-allow fetching the public Cotal docs so a doc-grounded persona (e.g. david)
     // can look something up under `npx` (no repo on disk) without prompting the operator
@@ -352,6 +355,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
     const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
+    if (opts.resumeFromHandle === true) assertForkPackage(ISOLATED_SESSION_HELPER);
     const retainedPath = reopenClaudePickerFork(opts, env);
     // Checked here, before the validate-only return, so a session that cannot be continued refuses
     // its whole batch before the Manager starts any seat of it.

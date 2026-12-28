@@ -7,7 +7,8 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -157,7 +158,8 @@ try {
   await queueAfterRefusedInitialize();
   checks += 6;
 } finally {
-  // Windows keeps the folder until the controller's stopped process, which ran in it, is gone.
-  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  // Windows keeps the folder until the controller's stopped process, which ran in it, is gone. Node 22's rmSync does
+  // not retry a busy folder, whatever maxRetries says.
+  await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
 console.log(`codex-parent-binary smoke: ${checks} passed`);

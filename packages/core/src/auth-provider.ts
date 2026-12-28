@@ -341,6 +341,9 @@ export interface AuthProvider extends Extension {
     dir: string;
     request: RemoteManagerAdminAuthorizationRequest;
   }): Promise<RemoteManagerAdminAuthorizationResult>;
+  authorizeRemoteManagerSkills?(opts: { store: SecretStore; dir: string;
+    request: import("./remote-manager-authority.js").RemoteManagerSkillsAuthorizationRequest;
+  }): Promise<import("./remote-manager-authority.js").RemoteManagerSkillsAuthorizationResult>;
   /** Fresh host decision for one exact active native personal caller lifecycle. */
   authorizeRemoteManagerParticipation?(opts: {
     store: SecretStore;
@@ -514,8 +517,10 @@ export interface AuthProvider extends Extension {
    *  connects die immediately (both boundaries read the ledger fresh); an already-live
    *  connection dies at its bearer-bound JWT expiry (live eviction is a separate lever).
    *  `expectCustody` revokes only while the row still names both `lifecycleUid` (then required)
-   *  and exactly that custody, read under the same lock as the removal. */
-  revokeAgent(opts: { dir: string; owner: string; actor: string; lifecycleUid?: string; actorToken?: string; expectCustody?: ManagedGrantCustody }): Promise<boolean>;
+   *  and exactly that custody, read under the same lock as the removal. `heldBy` is for the holder's own
+   *  cleanup, also pinned to `lifecycleUid`: a row from before rows recorded their custody counts as held,
+   *  and a row that another custody holds is left and throws, so that it never reads as gone. */
+  revokeAgent(opts: { dir: string; owner: string; actor: string; lifecycleUid?: string; actorToken?: string; expectCustody?: ManagedGrantCustody; heldBy?: ManagedGrantCustody }): Promise<boolean>;
   /**
    * Read-only FRESH capability-scope read for one granted principal — `undefined` when the
    * principal holds no grant (for an authorization read, unknowable is "no grant": fail-closed).
@@ -563,10 +568,13 @@ export interface AuthProvider extends Extension {
     space: string;
     owner: string;
     actor: string;
+    lifecycleUid?: string;
     actorToken: string;
     sentinelCreds: string;
     /** Include the current root's expiry from the local auth service, when supported. */
     includeRootExpiry?: boolean;
+    /** The persisted local Manager instance whose custody must be verified for the expiry read. */
+    managerInstanceId?: string;
   }): Promise<RetainedAgentAuthority>;
   /**
    * Registry name of the provider's self-registered {@link Command} that prints ONE fresh agent

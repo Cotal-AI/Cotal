@@ -51,6 +51,7 @@
  *
  * COTAL_HOME is sandboxed; kills only what it starts. Needs nats-server on PATH.
  * Run: pnpm smoke:user-auth-launch:live   (pnpm build first — the subprocesses run built dist)
+ * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
@@ -67,6 +68,7 @@ import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
+import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, installLaunchWitness } from "./_default-persona-launch.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
@@ -118,6 +120,7 @@ const SPACE = `ua-launch-${Math.floor(Math.random() * 1e6)}`;
 const CLIENT_ID = "cotal-cli";
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 const CLAUDE = join(import.meta.dirname, "..", "..", "..", "extensions", "connector-claude-code");
+const personaOnly = process.argv.includes("--default-persona");
 
 /** Run the REAL binary (built dist through bin/cotal.ts) in the sandboxed workspace. ASYNC on
  *  purpose: a sync child would block this process's event loop — and the in-process IdP with it —
@@ -188,7 +191,41 @@ let other: { root: string; home: string; env: Record<string, string>; sandbox: S
 let second: { home: string; env: Record<string, string>; roots: { root: string; sandbox: SmokeSandboxAnchor }[]; bare?: string } | undefined;
 // E5's TLS host, its proxy and the participant that joined it, likewise.
 let caRig: { hostRoot: string; hostHome: string; hostEnv: Record<string, string>; sandbox: SmokeSandboxAnchor; joinRoot: string; joinHome: string; joinEnv: Record<string, string>; proxy: HttpsServer } | undefined;
+async function defaultPersonaScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  childEnv.PATH = `${installLaunchWitness(home)}:${childEnv.PATH}`;
+  const ext = await cotal(["ext", "add", CLAUDE]);
+  if (ext.status !== 0) throw new Error(ext.out);
+  const { sub } = await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: p => approve(p.userCode) });
+  const up = await cotal(["up", "--user-auth", "--idp", base, "--detach", "--server", SERVER, "--space", SPACE]);
+  if (up.status !== 0 && up.status !== 4) throw new Error(up.out);
+  const grant = async (channels: string[]) => {
+    const result = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", ...channels]);
+    if (result.status !== 0) throw new Error(result.out);
+  };
+  await grant(["--allow-subscribe", "general", "--allow-publish", "general"]);
+  const manager = await cotal(["manager", "start", "--space", SPACE]);
+  if (manager.status !== 0) throw new Error(manager.out);
+  await checkDefaultPersonaLaunches({ cotal, check, home, root, space: SPACE, grantFull: () => grant([]),
+    readGrant: actor => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor),
+  });
+  await cotal(["down", "--yes"]);
+  for (const [mode, flags] of [["open", ["--open"]], ["fixed", []]] as const) {
+    const localRoot = mkdtempSync(join(tmpdir(), "cotal-default-local-"));
+    const localSandbox = recordSmokeSandbox({ root: localRoot, cotalHome: home, xdgConfigHome: configDir });
+    try {
+      await checkLocalDefaultPersona(args => cotal(args, { cwd: localRoot, sandbox: localSandbox }), check, home, `${SPACE}-${mode}`, SERVER, [...flags]);
+    } finally { rmSync(localRoot, { recursive: true, force: true }); }
+  }
+  console.log(`DEFAULT PERSONA LAUNCH: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 16 ? 1 : 0;
+}
+
 try {
+  if (personaOnly) await defaultPersonaScenario();
+  else {
   // ---------- A. up --user-auth ----------
   console.log("A) cotal up --user-auth --idp <real IdP> --auth-timeout 3 --detach");
   const malformed = await cotal(["up", "--user-auth", "--idp", `${origin}/bad-key`, "--detach", "--no-manager", "--space", SPACE, "--server", SERVER]);
@@ -323,7 +360,7 @@ try {
       broker: { server: SERVER },
       owner: cliRow!.owner, actor: defaultIdentity.id, lifecycleUid: defaultLifecycle,
       scope: shippedDefault.capabilities ?? [], role: shippedDefault.role,
-      allowSubscribe: shippedDefault.allowSubscribe ?? [], allowPublish: shippedDefault.allowPublish ?? [],
+      allowSubscribe: shippedDefault.allowSubscribe ?? cliRow!.allowSubscribe, allowPublish: shippedDefault.allowPublish ?? cliRow!.allowPublish,
       parent: `${cliRow!.owner}.cli`, custody: { kind: "foreground" }, fresh: true,
     });
     defaultGranted = true;
@@ -366,9 +403,6 @@ try {
   await cotal(["actor", "revoke", "widenprobe", "--sub", sub]);
   mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
   writeFileSync(join(root, ".cotal", "agents", "probe.md"), "---\nname: probe\nsubscribe: [general]\nallowPublish: [general]\n---\nprobe persona.\n");
-  // Isolated XDG + skip-seed: this suite is not a first-run seeder. Foreground
-  // spawn still materializes the default `claude` connector, so install THIS
-  // WORKTREE's connector into the sandbox prefix, never the operator store.
   const extAdd = await cotal(["ext", "add", CLAUDE]);
   check("sandbox ext add of the worktree claude connector succeeds", extAdd.status === 0, extAdd.out);
   const nativeBin = join(home, "bin");
@@ -1198,6 +1232,7 @@ try {
 
   console.log(`\nUSER-AUTH LAUNCH SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
   if (fail) process.exitCode = 1;
+  }
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);

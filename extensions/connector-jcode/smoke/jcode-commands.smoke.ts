@@ -63,7 +63,7 @@ const session = {
     return { v: 1, ...runtime };
   },
 };
-type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">;
+type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "isQuiesced" | "reconnecting">;
 const host = { client: session, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
 const commands = jcodeCommands(host, async (turn) => { ownerTurns.push(turn); });
 const run = (name: string, args = "") => commands.dispatch({ target: "command", name, args } satisfies AgentCommand);
@@ -293,6 +293,10 @@ console.log("Jcode set-model");
   check("a switch while Jcode's connection is replaced is refused",
     (await switchTo("gpt-6")) === "failed-precondition: Jcode's session is not ready" && calls.length === 0, calls);
   host.reconnecting = false;
+  host.isQuiesced = () => true;
+  check("a quiesced host refuses a model and effort switch without calling Jcode",
+    (await switchTo("gpt-6", "high")) === "failed-precondition: this agent is about to sleep" && calls.length === 0, calls);
+  delete host.isQuiesced;
 }
 
 console.log("Jcode options, agent mode and owner steer refusals");

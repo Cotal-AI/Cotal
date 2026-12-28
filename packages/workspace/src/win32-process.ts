@@ -4,6 +4,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { copyVerifiedBinding } from "./win32-binding-copy.js";
 
+/** One running process. Windows keeps the number of an ended parent on its children, and may give it to another process. */
+export interface Win32ProcessRow { readonly pid: number; readonly parent: number; readonly name: string }
+
 /** What one job launch starts: an absolute executable, its full command line (see
  *  {@link windowsCommandLine}), its directory, its environment block (see
  *  {@link windowsEnvironmentBlock}) and the existing log file its output appends to. */
@@ -14,21 +17,47 @@ export interface Win32ProcessPin { readonly token: string; exited(): boolean; cl
 /** One retained member of the subtree captured at stop time, not historical custody. */
 export interface Win32TreePin extends Win32ProcessPin { readonly pid: number; terminate(): void }
 
+export interface Win32WorkHolder { pid: bigint; token: bigint; handle: bigint }
+export interface Win32WorkJobCounts { active: number; assigned: number; listed: number }
+export interface Win32WorkJobPin { counts(): Win32WorkJobCounts; terminate(): void; close(): void }
+
+/** A task of Windows' Task Scheduler, as it is registered. `runs` holds each running instance: its process, Windows' own id for it, and the
+ *  session of that process, which is 0 when the process is gone. `userId` is a SID. */
+export interface Win32ScheduledTask {
+  readonly state: string; readonly enabled: boolean; readonly instances: number; readonly runs: readonly { readonly pid: number; readonly id: string; readonly session: number }[];
+  readonly triggers: number; readonly restartCount: number; readonly multipleInstances: number; readonly executionTimeLimit: string; readonly allowDemandStart: boolean;
+  readonly actions: number; readonly actionType: number; readonly execute: string; readonly arguments: string; readonly workingDirectory: string;
+  readonly userId: string; readonly logonType: number; readonly runLevel: number;
+}
+
 /** The shipped Windows binding. `launch` starts one process inside a new job that kills every
  *  member when its last handle closes and allows no breakaway; the job and the launched process
  *  stay held until this process exits, so a process launches at most once. */
 export interface Win32ProcessBinding {
   creationToken(pid: number): string | undefined;
   pinProcess(pid: number): Win32ProcessPin;
+  processes(): Win32ProcessRow[];
   processTree(pid: number, token: string): Win32TreePin[];
   userSid(): string;
   /** One path's owner and access list, read on the entry itself without following a link. */
   securityInfo(path: string): import("./windows-writer-gap.js").WindowsSecurity;
+  /** The PATH Windows keeps for the computer and for this account, read where it is stored. */
+  accountPath(): { machine?: string; user?: string };
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
    *  0 none, 1 TPM, 2 UEFI, 3 registry. */
   systemId(): { id: string; source: number };
+  /** One task of the root folder. Names ignore case. Undefined only when Windows says there is none; any other failure throws. */
+  scheduledTask(name: string): Win32ScheduledTask | undefined;
   /** OS-loader boot sequence, independent of wall-clock changes. Unknown readers throw. */
   bootId(): number;
+  createWorkJob(name: string, userSid: string): bigint;
+  joinWorkJob(name: string, keeper: Win32WorkHolder): bigint;
+  openWorkJob(name: string, keeper: Win32WorkHolder, launcher: Win32WorkHolder): Win32WorkJobPin;
+  ownedWorkJobCounts(): Win32WorkJobCounts;
+  runWorkCommand(application: string, commandLine: string, cwd: string, environment: string): number;
+  exitWorkLauncher(code: number): never;
+  workParentPid(): number;
+  publishWorkRecord(source: string, dest: string): boolean;
   /** Exact retained-job accounting and complete native process-list counts. */
   accounting(): { active: number; assigned: number; count: number };
   /** Terminate this job and release root references, then require accounting/list zero by deadline. */
@@ -50,6 +79,9 @@ export function withWindowsUpdateIdentity<T>(run: () => T): T {
   return process.platform === "win32" ? outsideInstall.run(true, run) : run();
 }
 
+/** Whether this call may load the installed binding: never while it may be about to be replaced. */
+export const installedBindingMayLoad = (): boolean => outsideInstall.getStore() === undefined;
+
 /** Load the shipped Node-API binding once. A broken installation is a loud failure, not an unreadable process. */
 export function win32ProcessBinding(): Win32ProcessBinding {
   if (process.platform !== "win32" || (process.arch !== "x64" && process.arch !== "arm64"))
@@ -66,7 +98,7 @@ export function win32ProcessBinding(): Win32ProcessBinding {
 }
 
 function checkedBinding(loaded: unknown): Win32ProcessBinding {
-  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processes", "processTree", "userSid", "securityInfo", "accountPath", "systemId", "scheduledTask", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
     throw new Error("the shipped Windows creation identity binding is missing a reader");
   return loaded as Win32ProcessBinding;
 }
@@ -86,7 +118,7 @@ export function nativeWin32CreationToken(pid: number): string | undefined {
   if (outsideInstall.getStore()) {
     const script = "const token = require(process.argv[1]).creationToken(Number(process.argv[2])); if (token !== undefined) process.stdout.write(token);";
     const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), String(pid)], {
-      timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: helperEnvironment(),
     });
     if (result.error || result.status !== 0 || (result.stdout !== "" && !/^\d{1,20}$/.test(result.stdout)))
       throw new Error("could not read the Windows update process creation token");
@@ -104,13 +136,33 @@ export function windowsHolderEvidence(pid: number): { boot: number; start: strin
   }, pid);
 }
 
-/** A self-contained native call. Self-update runs it in a helper so npm can replace the addon.
- * The callback must close over no values and return JSON data. */
+/** Every running process. None is opened for it, so other accounts' processes are listed too. */
+export function windowsProcesses(): Win32ProcessRow[] {
+  return readWindowsBinding((binding) => binding.processes(), null);
+}
+
+/** The PATH Windows keeps for the computer and for this account, each with the variables in it filled in. */
+export function windowsAccountPath(): { machine?: string; user?: string } {
+  return readWindowsBinding((binding) => binding.accountPath(), null);
+}
+
+/** What a helper process gets of this one's environment: all but the options for Node, which can load code into it or keep it from starting. */
+const helperEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "NODE_OPTIONS"));
+
+/** The program, arguments and environment of a short helper process that makes one self-contained native call and prints its answer as
+ * JSON. The callback must close over no values and return JSON data. */
+export function windowsBindingHelper<A>(read: (binding: Win32ProcessBinding, args: A) => unknown, args: A): [program: string, args: string[], env: NodeJS.ProcessEnv] {
+  // A bundler that keeps the names of functions wraps those inside this one in calls of `__name`.
+  const script = `const __name = (value) => value, binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
+  return [process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], helperEnvironment()];
+}
+
+/** A self-contained native call, as for {@link windowsBindingHelper}. Self-update runs it in that helper so npm can replace the addon. */
 export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A, helperMs = 5_000): T {
   if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
-  const script = `const binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
-  const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
-    timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  const [program, argv, env] = windowsBindingHelper(read, args);
+  const result = spawnSync(program, argv, {
+    timeout: helperMs, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env,
   });
   if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
   return JSON.parse(result.stdout) as T;
@@ -127,7 +179,7 @@ const WINDOWS_TREE_CAPTURES = 3;
  *  name. With no `token`, the root's token is read here, which is safe only while the caller holds the root as a child it has not
  *  reaped. A capture that fails, as when a member exits or is born during it, is tried again up to `tries` times; one that still fails
  *  ends nothing. True only when every captured member exited within `deadlineMs`. It runs in a self-update helper through its source
- *  text, so it closes over nothing; that text must come from tsc output, since a loader that adds name helpers would break it. */
+ *  text, so it closes over nothing. */
 export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationToken" | "processTree">, [pid, token, deadlineMs, tries]: [number, string | null, number, number]): boolean {
   const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   const root = token ?? binding.creationToken(pid);
@@ -139,7 +191,8 @@ export function endProcessTreeWith(binding: Pick<Win32ProcessBinding, "creationT
   }
   if (tree === undefined) return false;
   try {
-    for (const member of [...tree].reverse()) if (!member.exited()) member.terminate();
+    // Windows refuses to end a process that is already ending, so what counts is whether it is gone below.
+    for (const member of [...tree].reverse()) try { if (!member.exited()) member.terminate(); } catch { continue; }
     const end = Date.now() + deadlineMs;
     while (!tree.every((member) => member.exited()) && Date.now() < end) pause(20);
     return tree.every((member) => member.exited());

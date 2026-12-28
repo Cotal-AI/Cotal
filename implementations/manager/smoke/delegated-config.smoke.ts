@@ -48,8 +48,10 @@ for (const [actor, scope] of Object.entries(actors)) grantActor(a.stateDir, { ow
 grantActor(a.stateDir, { owner: otherOwner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
 grantActor(a.stateDir, { owner: otherOwner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
 const token = await jwt("owner"), otherToken = await jwt("other");
-// A connector that reports a catalog and is never launched.
+// A connector that reports a catalog and is never launched. It can be told that this computer can't run it.
+let onlyElsewhere: string | undefined, askedHere = 0;
 registry.register({ kind: "connector", name: "launch-probe", requires: ["node"], listModels: () => ({ models: [{ id: "probe-model" }] }),
+  launchUnavailable: () => { askedHere++; return onlyElsewhere; },
   buildLaunch: () => { throw new Error("launch-reads: nothing is launched"); } } as import("@cotal-ai/core").Connector);
 let runtimeSpawnCalls = 0;
 const neverSpawn = (): never => { runtimeSpawnCalls++; throw new Error("launch-reads: nothing is launched"); };
@@ -187,6 +189,14 @@ try {
     const manifest = await observed(() => delegated!.manager.startAgent({ name: "probe", agent: "launch-probe", config: file, resolved, events: false, cwd: outside }));
     cell("trusted resolved manifest retains its resource path instead of the config-override refusal",
       !manifest.result.ok && manifest.result.error !== expectedMessage && /user-mode registry record|cannot run in a directory on this host/.test(manifest.result.error ?? "") && manifest.reads > 0, manifest.result.error);
+    // What a connector says about this computer counts only for an agent that starts on it. The last refusal above is the control:
+    // the delegated start comes just as far as before.
+    onlyElsewhere = "launch-probe can't run on this computer"; askedHere = 0;
+    const elsewhere = await delegated!.manager.startAgent({ name: "probe", agent: "launch-probe", config: file, resolved, events: false, cwd: outside });
+    cell("a connector that can't run here doesn't refuse an agent that starts elsewhere, and isn't asked", !elsewhere.ok && elsewhere.error === manifest.result.error && askedHere === 0, { error: elsewhere.error, askedHere });
+    const here = await participant!.manager.startAgent({ name: "probe", agent: "launch-probe", config: file, resolved, events: false });
+    cell("the same connector refuses one that starts here", !here.ok && here.error === onlyElsewhere && askedHere === 1, { error: here.error, askedHere });
+    onlyElsewhere = undefined;
     for (const command of configDoors) {
       const result = await observed(() => call(delegatedCaller, command, { name: "probe", config: file, resolved: { name: "probe" } }));
       cell(`${command}: wire cannot inject resolved-manifest authority`, result.result.kind === "error" && result.reads === 0, result.result);

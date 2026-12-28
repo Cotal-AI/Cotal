@@ -27,7 +27,7 @@ registry.register({
   kind: "connector", name: "supervise-crash-stub", requires: ["node"], supportsAskPermissions: true,
   ...(readinessTimeoutMs !== undefined ? { readinessTimeoutMs } : {}),
   buildLaunch: (o): LaunchSpec => {
-    appendFileSync(join(root, "payload-launches.jsonl"), `${JSON.stringify({ name: o.name, eventPayloads: o.eventPayloads, askPermissions: o.askPermissions })}\n`);
+    appendFileSync(join(root, "payload-launches.jsonl"), `${JSON.stringify({ name: o.name, eventPayloads: o.eventPayloads, askPermissions: o.askPermissions, skills: o.skills?.view.skills.map((skill) => skill.name) })}\n`);
     return { command: process.execPath, args: [...delay.args, stub, space], env: { ...envFor(o), ...delay.env } };
   },
 } as Connector);

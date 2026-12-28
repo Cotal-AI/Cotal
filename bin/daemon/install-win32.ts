@@ -16,9 +16,9 @@
  * daemon's own state directory, as UTF-16 with a byte order mark, and records the digest of. The
  * task name carries the user's SID, so two users of one machine never collide. `uninstall` acts
  * only while that file is unchanged and the task registered under its name still runs that file's
- * exact command and arguments. That read uses `Get-ScheduledTask` through a fixed PowerShell script
- * that takes the task name from its environment, because `schtasks /Query /XML` does not reliably
- * state the encoding of what it prints.
+ * exact command and arguments. That read asks the Task Scheduler's own COM interface through the
+ * shipped native binding, in a short helper process, so one that never answers ends as a refusal.
+ * `schtasks /Query /XML` does not reliably state the encoding of what it prints.
  *
  * The desktop package uses its GUI-subsystem launcher to keep Node hidden. An unpackaged CLI
  * uses Node directly and can show a console window. The headless
@@ -30,12 +30,11 @@ import { lstatSync, rmSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, join, win32 } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
-import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
+import { CommandFailure, readLocalRecordSource, windowsBindingHelper, type Win32ProcessBinding } from "@cotal-ai/workspace/local-observation";
 import { xmlText } from "./install-xml.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 import { leftoverChanged, removing } from "./install-native-run.js";
-import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
 export function system32(...segments: string[]): string {
@@ -130,27 +129,15 @@ interface RegisteredTask {
   readonly runLevel?: number;
 }
 
-/** Fixed: the task name arrives only through `COTAL_DAEMON_TASK`, never as script text. It lists
- *  every task and filters, because a filtered `Get-ScheduledTask` that matches nothing is an error
- *  rather than an empty answer. */
-const READ_TASK = [
-  windowsPowerShellModules("Utility", "Management", "ScheduledTasks"),
-  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
-  "$task = @(Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\\' -and $_.TaskName -ceq $env:COTAL_DAEMON_TASK })",
-  "if ($task.Count -eq 0) { '{\"present\":false}'; exit 0 }",
-  "$actions = @($task[0].Actions)",
-  "$principal = $task[0].Principal",
-  "$principalSid = [string]$principal.UserId",
-  "if ($principalSid -notmatch '^S-1-') { $principalSid = ([System.Security.Principal.NTAccount]::new($principalSid)).Translate([System.Security.Principal.SecurityIdentifier]).Value }",
-  "$enabled = $null; $instances = $null; $engines = $null",
-  "if ($env:COTAL_DAEMON_TASK_INSTANCES -eq '1') {",
-  "$scheduler = New-Object -ComObject 'Schedule.Service'",
-  "$scheduler.Connect()",
-  "$registered = $scheduler.GetFolder('\\').GetTask($env:COTAL_DAEMON_TASK)",
-  "$enabled = [bool]$registered.Enabled; $engines = @(foreach ($run in $registered.GetInstances(0)) { [int]$run.EnginePID }); $instances = [int]$engines.Count",
-  "}",
-  "ConvertTo-Json -Compress -InputObject @{ enabled = $enabled; instances = $instances; engines = $engines; present = $true; state = [string]$task[0].State; actions = $actions.Count; execute = [string]$actions[0].Execute; arguments = [string]$actions[0].Arguments; workingDirectory = [string]$actions[0].WorkingDirectory; userId = $principalSid; logonType = [int]$principal.LogonType; runLevel = [int]$principal.RunLevel }",
-].join("\n");
+/** The task registered under this name or, without one, the SID of this account. It runs in a helper process through its source text, so
+ *  it closes over nothing. Task names ignore case, so a task in another case is this one too. */
+export function readTask(binding: Win32ProcessBinding, name: string | null): object {
+  try {
+    if (name === null) return { sid: binding.userSid() };
+    const task = binding.scheduledTask(name);
+    return task === undefined ? { present: false } : { present: true, ...task };
+  } catch (error) { return { failure: error instanceof Error ? error.message : String(error) }; }
+}
 
 /** Windows refresh pauses the owned task without deleting its installation. */
 interface WindowsTaskService extends NativeService {
@@ -390,22 +377,31 @@ function moveTaskControls(
   };
 }
 
+/** What `readTask` answered in a helper process of its own and, where it answered nothing usable, why. */
+function taskRow(run: NativeRun, name: string | null): { r?: Record<string, unknown>; why: string } {
+  const out = run(...windowsBindingHelper(readTask, name));
+  let o: unknown;
+  try { o = out.status === 0 ? JSON.parse(out.stdout) : undefined; } catch { o = undefined; }
+  const r = o && typeof o === "object" ? o as Record<string, unknown> : undefined;
+  return { r, why: typeof r?.failure === "string" ? r.failure : out.detail };
+}
+
 export function scheduledTaskService(run: NativeRun): WindowsTaskService {
+  // Windows never moves a running process to another account, so its SID is read once.
+  let user: string | undefined;
   const sid = (): string => {
-    const out = run(system32("whoami.exe"), ["/user", "/fo", "csv", "/nh"]);
-    const value = out.status === 0 ? out.stdout.trim().split(",").pop()?.replace(/^"|"$/g, "").trim() : undefined;
-    if (!value || !/^S-1-[0-9]+(?:-[0-9]+)+$/.test(value)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `whoami did not name the current user's SID (${out.detail}); nothing was changed`);
-    return value;
+    if (user !== undefined) return user;
+    const { r, why } = taskRow(run, null);
+    if (typeof r?.sid !== "string" || !/^S-1-[0-9]+(?:-[0-9]+)+$/.test(r.sid)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `Windows did not name the current user's SID (${why}); nothing was changed`);
+    return user = r.sid;
   };
-  const registered = (name: string, requireInstances = false, timeoutMs?: number): RegisteredTask => {
-    const out = run(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(READ_TASK, "utf16le").toString("base64")], { ...process.env, COTAL_DAEMON_TASK: name, COTAL_DAEMON_TASK_INSTANCES: requireInstances ? "1" : "0" }, timeoutMs);
-    let o: unknown;
-    try { o = out.status === 0 ? JSON.parse(out.stdout.replace(/^\uFEFF/, "").trim()) : undefined; } catch { o = undefined; }
-    const r = o && typeof o === "object" ? o as Record<string, unknown> : undefined;
+  const registered = (name: string, requireInstances = false): RegisteredTask => {
+    const { r, why } = taskRow(run, name);
     if (r?.present === false) return { present: false };
-    if (r?.present !== true || typeof r.state !== "string" || typeof r.actions !== "number" || typeof r.execute !== "string" || typeof r.arguments !== "string" || typeof r.workingDirectory !== "string" || typeof r.userId !== "string" || typeof r.logonType !== "number" || typeof r.runLevel !== "number") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `Task Scheduler did not answer for ${name} (${out.detail}); nothing was changed`);
+    if (r?.present !== true || typeof r.state !== "string" || typeof r.actions !== "number" || typeof r.execute !== "string" || typeof r.arguments !== "string" || typeof r.workingDirectory !== "string" || typeof r.userId !== "string" || typeof r.logonType !== "number" || typeof r.runLevel !== "number") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `Task Scheduler did not answer for ${name} (${why}); nothing was changed`);
     if (requireInstances && (typeof r.enabled !== "boolean" || !Number.isSafeInteger(r.instances) || (r.instances as number) < 0)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Task Scheduler did not confirm enabled state and running instances; nothing was inferred");
-    const engines = Array.isArray(r.engines) && r.engines.every(pid => Number.isSafeInteger(pid) && pid > 0) ? r.engines as number[] : undefined;
+    const runs = Array.isArray(r.runs) ? (r.runs as { pid?: unknown }[]).map(run => run?.pid) : [undefined];
+    const engines = runs.every(pid => Number.isSafeInteger(pid) && (pid as number) > 0) ? runs as number[] : undefined;
     return { present: true, enabled: r.enabled as boolean | undefined, instances: r.instances as number | undefined, ...(engines ? { engines } : {}), state: r.state, actions: r.actions, execute: r.execute, arguments: r.arguments, workingDirectory: r.workingDirectory, userId: r.userId, logonType: r.logonType, runLevel: r.runLevel };
   };
   const step = (args: readonly string[]): void => {
@@ -486,8 +482,7 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
       const unit = scheduledTaskName(daemonHome, user);
       const unitPath = join(paths.state, "service-task.xml");
       const { text, bytes, sha256 } = renderScheduledTask({ sid: user, argv, workingDirectory: homedir() });
-      // The first PowerShell launch can be slow. Wait for the read before publishing a definition.
-      const found = foundTask(unit, unitPath, user, daemonHome, () => registered(unit, false, 60_000));
+      const found = foundTask(unit, unitPath, user, daemonHome, () => registered(unit));
       const same = found?.digest === sha256 && (!found.task.present || runsDefinition(found.task, text));
       return { mechanism: "scheduled-task", unit, unitPath, bytes, sha256, ...(found ? { leftover: { same, seen: found.seen } } : {}), user: userInfo().username,
         restart: `every ${element(text, "Interval")} unless running (${element(text, "MultipleInstancesPolicy")})`, wantedBy: `logon of ${element(text, "UserId")}` };

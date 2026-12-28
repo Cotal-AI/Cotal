@@ -13,7 +13,7 @@ import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { discoverService, resolveService, invokeCommand, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
+import { discoverService, resolveService, invokeCommand, invokeRepairingSplit, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
 import { RegistryDiscoveryError } from "./endpoint-discovery.js";
 import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
@@ -26,10 +26,27 @@ import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
+import { assertDeadline } from "./endpoint-call.js";
+import { prepareDisplayLabelCall, type SessionDisplayLabelCommand, type SessionDisplayLabelReply } from "./display-label-client.js";
 
 /** True for an `unavailable` answer that says the command never ran (nobody was listening). */
 function notExecutedUnavailable(e: unknown): boolean {
   return e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed";
+}
+
+/** What the first lookup of a call threw. One that ran out of time says that the command was not sent (SPEC 13.3): no
+ *  attempt has run yet. Any other is as it was, since `unavailable` or `permission-denied` with that outcome would make
+ *  the call try again or reconnect. */
+function outOfTimeUnsent(e: unknown): unknown {
+  if (!(e instanceof EpEnvelopeError) || e.code !== "deadline-exceeded" || e.outcome !== undefined) return e;
+  const Kind = e instanceof RegistryDiscoveryError ? RegistryDiscoveryError : EpEnvelopeError;
+  return Object.assign(new Kind(e.code, e.message, e.details, "not-executed"), { cause: e });
+}
+
+function displayLabelPreflightError(error: unknown): EpEnvelopeError {
+  if (error instanceof EpEnvelopeError)
+    return error.outcome === "not-executed" ? error : new EpEnvelopeError(error.code, error.message, error.details, "not-executed");
+  return new EpEnvelopeError("unavailable", error instanceof Error ? error.message : String(error), undefined, "not-executed");
 }
 
 /** What the control plane reads from its endpoint. State is read when it is used, never copied, and
@@ -414,6 +431,48 @@ export class EndpointControlPlane {
     return exp === undefined ? undefined : { connId: this.identity.connId, exp };
   }
 
+  displayLabels<Command extends SessionDisplayLabelCommand>(command: Command, args: Record<string, unknown>, opts?: { deadlineMs?: number }): Promise<SessionDisplayLabelReply<Command>>;
+  async displayLabels(command: SessionDisplayLabelCommand, args: Record<string, unknown>, opts: { deadlineMs?: number } = {}): Promise<EpAttributedReply> {
+    const expired = () => new EpEnvelopeError("deadline-exceeded", "The display label request expired before it was sent.", undefined, "not-executed");
+    let release: (() => void) | undefined;
+    try {
+      let budget = assertDeadline(opts.deadlineMs ?? CONNECTION_RECOVERY_MS);
+      const rebuilding = this.lifecycle.rebuildPromise;
+      if (rebuilding) {
+        const deadline = Date.now() + budget;
+        await this.waitServiceRecovery(rebuilding, deadline, undefined, expired);
+        budget = deadline - Date.now();
+        if (budget <= 0) throw expired();
+      }
+      const nc = this.conn.nc;
+      if (!nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
+      const listing = this.listingCoordinates();
+      if (!listing) throw new EpEnvelopeError("permission-denied", "This session has no listing binding for display labels.", undefined, "not-executed");
+      const assertCurrent = () => {
+        if (nc !== this.conn.nc || this.conn.retiringConnection?.nc === nc)
+          throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
+      };
+      assertCurrent();
+      release = this.beginServiceInvocation(nc);
+      const { space } = this.identity;
+      const { service, caller, resolve, remaining } = await prepareDisplayLabelCall(nc, space, {
+        caller: this.serviceCaller(), ...listing,
+      }, command, budget);
+      const left = () => { assertCurrent(); return remaining(); };
+      // Only preparation failures reach the catch; an invocation failure may follow a send.
+      return invokeRepairingSplit(nc, space, service, command, args, {
+        caller, get deadlineMs() { return left(); }, noInstanceRepair: true, trackReplies: true,
+      }, async () => {
+        const fresh = await resolve(left());
+        left();
+        return fresh;
+      }).finally(release);
+    } catch (error) {
+      release?.();
+      throw displayLabelPreflightError(error);
+    }
+  }
+
   /** One page of the registry's `endpoints` answer (SPEC 13.20) over this connection
    *  ({@link listRegistryEndpoints}). The describe rides this connection's own caller; the question
    *  rides the listing caller on an authed mesh. `unbound`: this credential carries no listing
@@ -489,7 +548,7 @@ export class EndpointControlPlane {
       opts = { ...opts, deadlineMs: deadline - Date.now() };
     }
     const nc = this.conn.nc;
-    if (!nc) throw new Error(this.notLiveMsg());
+    if (!nc) throw new EpEnvelopeError("unavailable", this.notLiveMsg(), undefined, "not-executed");
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
@@ -726,7 +785,7 @@ export class EndpointControlPlane {
     // the caller still returns on the real outcome (UX unchanged); every other command replies directly.
     const release = this.beginServiceInvocation(nc);
     try {
-      if (!opts.follow) return await doInvoke(await resolveFirst());
+      if (!opts.follow) return await doInvoke(await resolveFirst().catch((e: unknown) => { throw e === opts.signal?.reason ? e : outOfTimeUnsent(e); }));
       // Resolve and confirm observation before submission. Hold the barrier continuously across
       // both phases, then release when the command answers so accepted goals can outlive recovery.
       let service: ResolvedService;

@@ -9,6 +9,7 @@ import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-a
 import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import type { ManagerInvocation } from "./manager-withdrawal.js";
 
 /** What the child-control helpers read from createHostedManagers. Both are bound once before the
  *  helpers are built and never reassigned. */
@@ -76,6 +77,22 @@ async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolea
   finally { if (timer) clearTimeout(timer); }
 }
 
+/** The retained Manager that a removal of its space is about, confirmed by the system. Where none runs, there is nothing to wait for: a caller
+ *  that waits anyway gives one the time to begin. */
+export function hostToWithdraw(l: Live | undefined): Promise<ManagerInvocation | undefined> | undefined {
+  return l?.child instanceof ManagerUnit ? confirmedHost(l, l.child) : undefined;
+}
+
+/** A stop that is already under way can end the Manager while the system is asked, and then there is none. */
+async function confirmedHost(l: Live, unit: ManagerUnit): Promise<ManagerInvocation | undefined> {
+  try { return await unit.withdrawalTarget(); }
+  catch (error) {
+    await l.stopTask?.catch(() => {});
+    if (l.child) throw error;
+    return undefined;
+  }
+}
+
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */
 export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedManagerChildren {
   const { home, notify } = deps;
@@ -139,6 +156,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     return l.stopTask ??= stopChildOnce(l, deadline).finally(() => { l.stopTask = undefined; });
   }
   async function stopChildOnce(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
+    l.asking?.abort();
     closeProbeSession(l);
     const child = l.child;
     if (!child) return;

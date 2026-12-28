@@ -3,14 +3,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
-import { agentAppReceiptFile, runningAgentCount } from "../daemon/agent-app-maintenance.js";
+import { agentAppReceiptFile, recordAgentAppInstall, runningAgentCount } from "../daemon/agent-app-maintenance.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -29,7 +29,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string } };
+type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
 function fixture(name: string) {
   const dir = join(root, name);
   for (const leaf of ["home", "cotal", "config", "native", "cache", "data", "state", "installers"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
@@ -54,6 +54,7 @@ function fixture(name: string) {
   writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath,
     unitSha256: createHash("sha256").update(unit).digest("hex"), installedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
   writeFileSync(join(dir, "native", "systemctl"), `#!/bin/sh
+[ ! -e "$HOME/.slow-service-manager" ] || sleep 12
 case "$*" in
  "--user show-environment") printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME";;
  "--user show --no-pager --property=ActiveState --value cotal-daemon.service") printf 'active\\n';;
@@ -125,6 +126,63 @@ async function removalRefusals(): Promise<void> {
   } finally { await target.stop(); }
 }
 
+/** Claude Code that comes with the Claude desktop app belongs to that app, so Cotal neither updates nor removes it. What Cotal
+ *  installed is updated and removed as if that copy weren't there. */
+async function claudeDesktopApp(): Promise<void> {
+  const target = fixture("claude-desktop-app"); await ready(target);
+  try {
+    const folder = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code", "2.1.340", "0123456789ab"), touched = join(target.dir, "copy-updated");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, ".verified"), "");
+    writeFileSync(join(folder, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) echo "2.1.340 (Claude Code)";;\n  update) touch "${touched}";;\n  auth) echo '{"loggedIn":false,"authMethod":"none"}'; exit 1;;\nesac\n`, { mode: 0o700 });
+    const receipt = agentAppReceiptFile(target.paths, "claude"), command = join(target.env.HOME!, ".local", "bin", "claude");
+    const recorded = () => existsSync(receipt) ? (JSON.parse(readFileSync(receipt, "utf8")) as { version: string }).version : undefined;
+    const update = last(await request(target, "agent-app-update"));
+    assert.deepEqual([update.error?.code, existsSync(touched)], ["DEPENDENCY_UNAVAILABLE", false], `an update of the desktop app's copy is refused, and runs nothing: ${JSON.stringify(update)}`); checks++;
+    const installed = last(await request(target, "agent-app-install"));
+    assert.deepEqual([installed.result?.app?.version, recorded()], ["1.0.0", "1.0.0"], "an installed copy comes first"); checks++;
+    // An update that ends well and leaves no command behind. The version of the desktop app's copy must not pass for the result.
+    const kept = readFileSync(command, "utf8"), leavesNone = kept.replace(/^(\s*)update\) .*$/m, '$1update) rm "$0";;');
+    assert.notEqual(leavesNone, kept);
+    writeFileSync(command, leavesNone, { mode: 0o700 });
+    const lost = last(await request(target, "agent-app-update"));
+    assert.deepEqual([lost.error?.code, existsSync(command), recorded()], ["OPERATION_UNKNOWN", false, "1.0.0"], `an update that left no command is not confirmed by the copy, and the receipt stays: ${JSON.stringify(lost)}`); checks++;
+    writeFileSync(command, kept, { mode: 0o700 });
+    const removed = last(await request(target, "agent-app-remove"));
+    assert.deepEqual([removed.ok, removed.result?.app?.state, recorded(), existsSync(join(folder, "claude")), existsSync(touched)], [true, "missing", undefined, true, false],
+      `removing the installed copy says so and leaves the desktop app's alone: ${JSON.stringify(removed)}`); checks++;
+    // A link that a person put on PATH. Agents run what it leads to, so the receipt is there to show that it gives no right to change that.
+    symlinkSync(join(folder, "claude"), command);
+    recordAgentAppInstall(target.paths, "claude", "2.1.340");
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const refused = last(await request(target, op));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(touched), readlinkSync(command), existsSync(join(folder, "claude")), recorded()],
+        ["UNSUPPORTED", "This copy of Claude Code belongs to the Claude desktop app, which updates it itself. Cotal doesn't change it.", false, join(folder, "claude"), true, "2.1.340"],
+        `${op} doesn't reach the desktop app's copy through a link: ${JSON.stringify(refused)}`); checks++;
+    }
+    // The control: a link to a copy elsewhere is followed as before.
+    const elsewhere = join(target.dir, "elsewhere"), elsewhereTouched = join(target.dir, "elsewhere-updated");
+    writeFileSync(elsewhere, readFileSync(join(folder, "claude"), "utf8").replace(touched, elsewhereTouched), { mode: 0o700 });
+    rmSync(command); symlinkSync(elsewhere, command);
+    const followed = last(await request(target, "agent-app-update"));
+    assert.deepEqual([followed.ok, existsSync(elsewhereTouched), existsSync(touched)], [true, true, false], `an update through a link to another copy runs there: ${JSON.stringify(followed)}`); checks++;
+    // The app's own folder can't be read: it is a link to itself, which stops everybody, root included. What the command leads to may be the app's.
+    const store = join(target.env.XDG_CONFIG_HOME!, "Claude", "claude-code"), moved = join(target.dir, "moved"), linked = join(moved, "2.1.340", "0123456789ab", "claude"), before = recorded();
+    renameSync(store, moved); symlinkSync(store, store);
+    rmSync(command); symlinkSync(linked, command);
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const refused = last(await request(target, op));
+      assert.deepEqual([refused.error?.code, refused.error?.message, existsSync(touched), readlinkSync(command), existsSync(linked), recorded()],
+        ["DEPENDENCY_UNAVAILABLE", "Cotal can't tell whether this copy of Claude Code belongs to the Claude desktop app, because a folder can't be read. Nothing was changed.", false, linked, true, before],
+        `${op} changes nothing while Cotal can't tell whose copy it is: ${JSON.stringify(refused)}`); checks++;
+    }
+    // The control: the same link, once the folder is gone.
+    rmSync(store);
+    const known = last(await request(target, "agent-app-update"));
+    assert.deepEqual([known.ok, existsSync(touched)], [true, true], `with nothing of the app there, the link is followed: ${JSON.stringify(known)}`); checks++;
+  } finally { await target.stop(); }
+}
+
 function runningAgentGuard(): void {
   assert.equal(runningAgentCount([{ state: "read", agents: [{ state: "running", application: "claude" }] }], "claude"), 1,
     "a running Claude seat is counted before declared removal"); checks++;
@@ -149,10 +207,135 @@ esac
   } finally { await target.stop(); }
 }
 
+/** One request whose input stays open, as the app holds it. */
+function open(target: ReturnType<typeof fixture>, op: string) {
+  const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "ignore"] });
+  let out = "";
+  child.stdout.on("data", chunk => { out += chunk; });
+  child.stdin.on("error", () => {});
+  const ended = new Promise<Frame>(resolve => child.once("close", () => resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame).at(-1) ?? {})));
+  child.stdin.write(`${JSON.stringify({ op, name: "claude" })}\n`);
+  return { ended, stop: () => { child.stdin.write('{"cancel":true}\n'); }, quitApp: () => { child.kill("SIGKILL"); } };
+}
+
+/** An update the service runs, held until `release`. */
+async function heldUpdate(target: ReturnType<typeof fixture>, version: string) {
+  const file = (name: string) => join(target.env.HOME!, name);
+  for (const name of [".update-pid", ".release-update"]) rmSync(file(name), { force: true });
+  writeFileSync(file(".next-version"), version);
+  const update = open(target, "agent-app-update");
+  await until(() => existsSync(file(".update-pid")) && readFileSync(file(".update-pid"), "utf8").trim() !== "", "the update to start");
+  const pid = Number(readFileSync(file(".update-pid"), "utf8"));
+  return {
+    ...update, running: () => { try { process.kill(pid, 0); return true; } catch { return false; } },
+    release: () => writeFileSync(file(".release-update"), ""),
+  };
+}
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (const deadline = Date.now() + 30_000; !done(); await delay(50)) if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+}
+
+/** The person stops an update that the service runs: the answer is what became of the update. */
+async function stoppedUpdate(): Promise<void> {
+  const target = fixture("stop"); await ready(target);
+  const installed = () => (JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8")) as { version: string }).version;
+  try {
+    await request(target, "agent-app-install");
+    writeFileSync(join(target.env.HOME!, ".local", "bin", "claude"), `#!/bin/sh
+case "$1" in
+ --version) cat "$HOME/.claude-version";;
+ update) echo "$$" > "$HOME/.update-pid"; while [ ! -e "$HOME/.release-update" ]; do sleep 0.1; done; printf '%s (Claude Code)\\n' "$(cat "$HOME/.next-version")" > "$HOME/.claude-version";;
+ auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;
+esac
+`, { mode: 0o700 });
+
+    const first = await heldUpdate(target, "2.0.0");
+    // The service manager is slow to answer from here on, as it is on Windows. A stop goes to the process that was checked before the update.
+    writeFileSync(join(target.env.HOME!, ".slow-service-manager"), "");
+    const wasRunning = first.running(), asked = Date.now();
+    first.stop();
+    const stopped = await first.ended;
+    rmSync(join(target.env.HOME!, ".slow-service-manager"));
+    console.log(`  COUNT stop_update ms=${Date.now() - asked} code=${stopped.error?.code}:${stopped.error?.native?.code}`);
+    assert.deepEqual([stopped.error?.code, stopped.error?.native?.code, stopped.error?.message], ["USAGE_INVALID", "CANCELLED", "You stopped the update of Claude Code."], "a stopped update says so"); checks++;
+    assert.ok(wasRunning && !first.running(), "the update the service ran has ended by then"); checks++;
+    assert.equal(installed(), "1.0.0", "the version Cotal recorded stays"); checks++;
+
+    const second = await heldUpdate(target, "2.0.0");
+    second.quitApp();
+    await second.ended; await delay(500);
+    assert.ok(second.running(), "an update goes on when the app that asked for it goes away"); checks++;
+    second.release();
+    await until(() => installed() === "2.0.0", "that update to finish");
+
+    const third = await heldUpdate(target, "3.0.0");
+    target.service.kill("SIGSTOP");
+    let unheard: Frame, waited: number, untouched: boolean;
+    try {
+      const from = Date.now();
+      third.stop();
+      unheard = await third.ended; waited = Date.now() - from; untouched = third.running();
+    } finally { target.service.kill("SIGCONT"); }
+    console.log(`  COUNT stop_update_unheard ms=${waited} code=${unheard.error?.code}`);
+    assert.ok(untouched && waited < 10_000, "the service did not hear the stop, and the answer came within the app's ten seconds"); checks++;
+    assert.equal(unheard.error?.code, "OPERATION_UNKNOWN", "an update whose end nobody saw is not called stopped"); checks++;
+    // The stop was sent all the same, so the service acts on it as soon as it runs again.
+    await until(() => !third.running(), "the late stop to end the update"); checks++;
+    await delay(500);
+    assert.equal(installed(), "2.0.0", "an update that a late stop ended records no new version"); checks++;
+  } finally { await target.stop(); }
+}
+
+/** The person stops a removal or an update while Cotal still reads the app before it. Nothing is changed after that. */
+async function stoppedBeforeItBegan(): Promise<void> {
+  const target = fixture("stop-early"); await ready(target);
+  const file = (...name: string[]) => join(target.env.HOME!, ...name);
+  const program = file(".local", "bin", "claude"), data = file(".local", "share", "claude", "owned"), receipt = agentAppReceiptFile(target.paths, "claude");
+  try {
+    await request(target, "agent-app-install");
+    writeFileSync(program, `#!/bin/sh
+case "$1" in
+ --version) if [ -e "$HOME/.hold-version" ]; then touch "$HOME/.version-held"; while [ ! -e "$HOME/.release-version" ]; do sleep 0.1; done; fi; cat "$HOME/.claude-version";;
+ update) touch "$HOME/.update-started"; printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;
+ auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;
+esac
+`, { mode: 0o700 });
+    const seen: { op: string; answered: boolean; answer: Frame; state: Record<"app" | "receipt" | "started", boolean> }[] = [];
+    for (const op of ["agent-app-update", "agent-app-remove"]) {
+      const recorded = readFileSync(receipt, "utf8");
+      for (const name of [".version-held", ".release-version", ".update-started"]) rmSync(file(name), { force: true });
+      writeFileSync(file(".hold-version"), "");
+      const change = open(target, op);
+      await until(() => existsSync(file(".version-held")), `${op} to read the version`);
+      const asked = Date.now();
+      change.stop();
+      const answered = await Promise.race([change.ended.then(() => true), delay(3_000, false)]), waited = Date.now() - asked;
+      writeFileSync(file(".release-version"), "");
+      const answer = await change.ended;
+      await delay(1_000);
+      const state = { app: existsSync(program) && existsSync(data), receipt: existsSync(receipt) && readFileSync(receipt, "utf8") === recorded, started: existsSync(file(".update-started")) };
+      console.log(`  COUNT stop_before_${op.slice(10)} ms=${waited} during_read=${Number(answered)} code=${answer.error?.code}:${answer.error?.native?.code} app=${Number(state.app)} receipt=${Number(state.receipt)} started=${Number(state.started)}`);
+      seen.push({ op, answered, answer, state });
+    }
+    for (const { op, answered, answer, state } of seen) {
+      assert.deepEqual(state, { app: true, receipt: true, started: false }, `${op} that was stopped before it began changes nothing`); checks++;
+      assert.deepEqual([answer.error?.code, answer.error?.native?.code], ["USAGE_INVALID", "CANCELLED"], `${op} that was stopped before it began says so`); checks++;
+      assert.ok(answered, `${op} is stopped without waiting for the app to say its version`); checks++;
+    }
+  } finally {
+    writeFileSync(file(".release-version"), "");
+    await target.stop();
+  }
+}
+
 try {
   await installedLifecycle();
   await removalRefusals();
+  await claudeDesktopApp();
   runningAgentGuard();
   await unreadableAfterStart();
+  await stoppedUpdate();
+  await stoppedBeforeItBegan();
   console.log(`daemon-desktop-agent-app-maintenance: ${checks} reason-named checks passed`);
 } finally { rmSync(root, { recursive: true, force: true }); }

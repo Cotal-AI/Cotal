@@ -29,7 +29,7 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, streams
+from . import approvals, clarify, hooks, journal, mcp_control, model_switch, models, native, replies, session_controls, skills, sleep_check, streams
 from .bridge_client import get_client
 from .commands import operator_commands
 from .permissions import widening_turn
@@ -101,6 +101,7 @@ class CotalAdapter(BasePlatformAdapter):
         self._operator_resumed = False
         self._listing_models = False
         self._session_control = asyncio.Lock()
+        self._skill_prompts_ready = False
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect the bridge and start receiving.
@@ -217,6 +218,15 @@ class CotalAdapter(BasePlatformAdapter):
             _target_for(chat_id), content.strip(), answered, self._answering.get(answered) if answered else None
         )
         return SendResult(success=True, message_id=uuid.uuid4().hex)
+
+    async def send_or_update_status(self, chat_id: str, status_key: str, content: str, metadata: Any = None) -> SendResult:
+        """A line about the gateway's own state, such as a provider retry or a compressed context. A peer
+        or a channel gets the turn's reply, which says so when the model could not answer. A status line
+        there is one more message that wakes whoever reads it, so it goes to the gateway log."""
+        if chat_id == OPERATOR_CHAT:
+            return await self.send(chat_id, content, metadata=metadata)
+        logger.info("cotal: status for %s kept off the mesh (%s): %s", chat_id, status_key, content)
+        return SendResult(success=True)
 
     def supports_draft_streaming(self, chat_type: Any = None, metadata: Any = None, **_: Any) -> bool:
         """Hermes streams a reply here as drafts when its streaming is on (streams.py). Hermes 0.21
@@ -339,6 +349,21 @@ class CotalAdapter(BasePlatformAdapter):
             chat_id=OPERATOR_CHAT, chat_name=OPERATOR_CHAT, chat_type="dm", user_id=OPERATOR_CHAT, user_name=OPERATOR_CHAT
         )
 
+    def _prepare_skill_prompts(self) -> None:
+        if self._skill_prompts_ready or not skills.live():
+            return
+        skills.refresh(self.gateway_runner)
+        self._skill_prompts_ready = True
+
+    async def _skill_request(self, kind: str) -> dict:
+        if kind == "skills_apply":
+            if self._busy or self._session_control.locked():
+                raise native.NativeRefused("failed-precondition", "Wait for the Hermes turn to finish.")
+            skills.refresh(self.gateway_runner)
+            self._skill_prompts_ready = True
+            return {}
+        return skills.listed(self._operator_source())
+
     async def _inject_turn(self, text: str, images: list) -> None:
         # The base adapter drops a message it has no handler for yet, and a dropped turn would hold
         # the seat busy for good.
@@ -356,7 +381,7 @@ class CotalAdapter(BasePlatformAdapter):
         source = self._operator_source()
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
         if fork and not self._operator_resumed:
-            seed_chat(getattr(self, "_session_store", None), source, fork)
+            self._seed_chat(source, fork)
         event = MessageEvent(
             text=text,
             message_type=MessageType.PHOTO if paths else MessageType.TEXT,
@@ -365,6 +390,8 @@ class CotalAdapter(BasePlatformAdapter):
             media_types=[i["mimeType"] for i in images],
         )
         # Busy from here, so the sidecar holds the next turn until this one is done.
+        if fork:
+            self._prepare_skill_prompts()
         self._set_busy(event, None)
         try:
             await self.handle_message(event)
@@ -391,12 +418,26 @@ class CotalAdapter(BasePlatformAdapter):
             work = lambda: self._fork_source(frame)  # noqa: E731
         elif frame.get("t") in ("session_command", "busy_mode"):
             work = lambda: self._session_request(frame)  # noqa: E731
+        elif frame.get("t") in ("skills_apply", "skills_list"):
+            work = lambda: self._skill_request(str(frame["t"]))  # noqa: E731
+        elif frame.get("t") == "sleep_check":
+            work = self._sleep_check
+        elif frame.get("t") == "room":
+            work = lambda: self._room(frame.get("msg") or {})  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
             return
         fut = asyncio.run_coroutine_threadsafe(work(), loop)
         fut.add_done_callback(lambda f: self._client.answer(request_id, *_outcome(f)))
+
+    async def _sleep_check(self) -> dict:
+        return sleep_check.gateway_idle(self)
+
+    def _seed_chat(self, source: Any, fork: str) -> None:
+        seed_chat(getattr(self, "_session_store", None), source, fork,
+                  preserve_existing=os.environ.get("COTAL_HERMES_EXACT_PROFILE") == "1",
+                  key=self._session_key(source))
 
     async def _interrupt(self) -> dict:
         """Stop every session that has a Cotal message in progress with the gateway's own ``/stop``,
@@ -492,7 +533,7 @@ class CotalAdapter(BasePlatformAdapter):
                 raise native.NativeRefused("failed-precondition", "Hermes does not authorize the operator chat")
             fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
             if fork and not self._operator_resumed:
-                seed_chat(getattr(self, "_session_store", None), source, fork)
+                self._seed_chat(source, fork)
             before = native.current_session(runner, source)
             result = await session_controls.run(runner, source, frame)
             after = native.current_session(runner, source)
@@ -562,13 +603,32 @@ class CotalAdapter(BasePlatformAdapter):
             # Not taken: free the bridge's in-flight slot without an ack, so the answer is kept.
             self._client.deferred(recv_key)
 
-    async def _inject(self, msg: dict) -> None:
-        # A profile-level MCP write stays exclusive until its registry read-back finishes.
-        if self._session_control.locked():
-            raise InjectionRefused("the gateway is applying an owner control")
+    async def _room(self, msg: dict) -> dict:
+        """The chat a message runs in, whether a turn runs there, and whether there is no place behind that
+        turn. The gateway holds one message there, and from Hermes 0.18 to 0.21 it can lose any further one."""
+        asker = self._asker(msg)
+        if asker and "session_key" in asker:
+            return {"chat": asker["session_key"], "turn": False, "next": False}
+        key = self._session_key(self._source(msg, asker))
+        listed, task = key in self._active_sessions, self._session_tasks.get(key)
+        # After a `/stop` the next message already runs while its chat counts as free, and one handed over
+        # then would run beside it.
+        unlisted = not listed and task is not None and not task.done()
+        return {
+            "chat": key,
+            "turn": listed or unlisted,
+            "next": unlisted or key in self._pending_messages or self._session_control.locked(),
+        }
+
+    def _asker(self, msg: dict) -> Optional[dict]:
+        """The session that a message answers: the answer to a question one of our sessions asked runs in
+        that session. The sidecar has checked that its sender is the peer the question went to."""
+        return replies.asking_session(msg.get("contextId")) if msg.get("answersQuestion") is True else None
+
+    def _source(self, msg: dict, asker: Optional[dict]) -> Any:
+        """Where the gateway runs a message: in the session it answers, or in the chat it came from."""
         kind = msg.get("kind")
         sender = shown_sender(msg)
-
         if kind == "channel":
             ch = msg.get("channel") or "general"
             chat_id, chat_name = f"channel:{ch}", f"#{ch}"
@@ -576,11 +636,24 @@ class CotalAdapter(BasePlatformAdapter):
             chat_id, chat_name = f"notice:{msg['notice']}", f"{msg['notice']} notices"
         else:  # dm / anycast → a turn whose reply goes straight back to the sender
             chat_id, chat_name = f"dm:{msg.get('fromId')}", sender
-        chat_type = chat_type_for(chat_id)
+        source_fields = asker or dict(
+            chat_id=chat_id,
+            chat_name=chat_name,
+            chat_type=chat_type_for(chat_id),
+            user_id=msg.get("fromId"),
+            user_name=sender,
+        )
+        # Hermes keys groups on the alternate participant ID first. Use the channel for that
+        # part of the key, including answers routed back here, and keep the real sender for auth.
+        if source_fields["chat_type"] == "group":
+            source_fields["user_id_alt"] = source_fields["chat_id"]
+        return self.build_source(**source_fields)
 
-        # The answer to a question one of our sessions asked runs in that session. The sidecar has
-        # checked that its sender is the peer the question went to.
-        asker = replies.asking_session(msg.get("contextId")) if msg.get("answersQuestion") is True else None
+    async def _inject(self, msg: dict) -> None:
+        # A profile-level MCP write stays exclusive until its registry read-back finishes.
+        if self._session_control.locked():
+            raise InjectionRefused("the gateway is applying an owner control")
+        asker = self._asker(msg)
         if asker and "session_key" in asker:  # a session on another platform
             try:
                 taken = replies.inject(format_injection(msg), asker["session_key"])
@@ -600,25 +673,11 @@ class CotalAdapter(BasePlatformAdapter):
                 asker["session_key"],
             )
             raise InjectionRefused(asker["session_key"])
-        if asker:
-            source_fields = asker
-        else:
-            if msg.get("id"):
-                self._answering[msg["id"]] = msg.get("contextId")
-                if len(self._answering) > MAX_ANSWERING:
-                    del self._answering[next(iter(self._answering))]
-            source_fields = dict(
-                chat_id=chat_id,
-                chat_name=chat_name,
-                chat_type=chat_type,
-                user_id=msg.get("fromId"),
-                user_name=sender,
-            )
-        # Hermes keys groups on the alternate participant ID first. Use the channel for that
-        # part of the key, including answers routed back here, and keep the real sender for auth.
-        if source_fields["chat_type"] == "group":
-            source_fields["user_id_alt"] = source_fields["chat_id"]
-        source = self.build_source(**source_fields)
+        if not asker and msg.get("id"):
+            self._answering[msg["id"]] = msg.get("contextId")
+            if len(self._answering) > MAX_ANSWERING:
+                del self._answering[next(iter(self._answering))]
+        source = self._source(msg, asker)
         event = MessageEvent(
             # A PEER NAMES ITSELF AND WRITES ITS OWN BODY, so neither is framing. This text is
             # auto-injected into a turn rather than returned when the model asks, so the model never
@@ -638,7 +697,8 @@ class CotalAdapter(BasePlatformAdapter):
         # check and the switch inside seed_chat, so a second message for the same chat sees it done.
         fork = os.environ.get("COTAL_HERMES_FORK_SESSION")
         if fork:
-            seed_chat(getattr(self, "_session_store", None), source, fork)
+            self._seed_chat(source, fork)
+            self._prepare_skill_prompts()
         await self.handle_message(event)
 
 

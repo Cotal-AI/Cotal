@@ -16,9 +16,10 @@
     "ever printing the assertion registered for it. A red here is not a kill, and a reader who",
     "takes it for one records coverage this platform does not have.",
     "",
-    "Run it on macOS or a BSD, where the pin actually executes. No CI job can run it: the smoke",
-    "lanes are ubuntu-latest and windows-latest, and the only macos-latest job, in installer.yml,",
-    "runs install.sh with no smoke suite."
+    "Run it on macOS or a BSD, where the pin actually executes. CI runs the suite on macOS, in the",
+    "`platforms` job of ci.yml, but no job there runs a mutation config. scripts/mutation-reproof.mjs",
+    "selects configs by changed file and not by platform, so on Linux it can select this one, and the",
+    "result says nothing about the pin."
   ],
   "mutations": [
     {

@@ -28,6 +28,7 @@ import {
   type EpErrorCode, type NativeActionInput, type NativeActionName, type NativeActionOutput, type NativeActionState, type NativeCatalogItem,
   type NativeControlsInput, type NativeControlsOutput, type NativeKind, type NativeRefusalCode, type NativeRow, type NativeRuntime,
 } from "@cotal-ai/core";
+import { AGENT_ASLEEP } from "./agent-asleep.js";
 
 /** How long a read or an action's hand-over may take before the lane answers. */
 export const NATIVE_HARNESS_MS = 10_000;
@@ -207,11 +208,17 @@ export class NativeLane {
   private readonly cursors = new Map<string, Cursor>();
   private readonly records = new Map<string, ActionRecord>();
   private slot: ActionRecord | undefined;
+  private asleep: () => boolean = () => false;
   private readonly listeners = new Set<(seq: number) => void>();
 
   constructor(private readonly opts: NativeLaneOptions = {}) {
     this.now = opts.now ?? (() => performance.now());
     this.wall = opts.wall ?? (() => Date.now());
+  }
+
+  /** An owner's change is with the harness and has not settled. A preview changes nothing. */
+  get changing(): boolean {
+    return this.slot !== undefined && this.slot.action !== AGENT_NATIVE_PREVIEW_ACTION;
   }
 
   /** The counter presence shows now. */
@@ -232,10 +239,12 @@ export class NativeLane {
   /** A serve attaches once the broker accepted it, with its connector, whether its connection
    *  authenticates the owner, and a listener for the counter; it detaches when its close starts.
    *  While nothing is attached the lane admits nothing. Records and the slot outlive a detach, so a
-   *  re-serve of the same runtime shows the same states. */
-  attach(dispatcher: NativeDispatcher | undefined, authed: boolean, onSeq?: (seq: number) => void): () => void {
+   *  re-serve of the same runtime shows the same states. While `asleep` answers true, the
+   *  agent agreed to sleep and no action but a preview is taken. */
+  attach(dispatcher: NativeDispatcher | undefined, authed: boolean, onSeq?: (seq: number) => void, asleep: () => boolean = () => false): () => void {
     this.attached++;
     this.dispatcher = dispatcher;
+    this.asleep = asleep;
     this.authed = authed;
     if (onSeq) this.listeners.add(onSeq);
     if (dispatcher && this.watched !== dispatcher) {
@@ -540,6 +549,7 @@ export class NativeLane {
       return fail("failed-precondition", "this MCP server belongs to Cotal and is not changed from here");
     const args = this.argsRefusal(input, row);
     if (args) return args;
+    if (this.asleep() && input.action !== AGENT_NATIVE_PREVIEW_ACTION) return fail("unavailable", AGENT_ASLEEP);
     if (this.slot) return fail("unavailable", "another native action is still with the harness; read its state and try again once it settled");
     if (this.remaining(budget) < NATIVE_HARNESS_MS + NATIVE_REPLY_RESERVE_MS) return fail("unavailable", "too little of the request's time is left to hand the action over");
     return undefined;

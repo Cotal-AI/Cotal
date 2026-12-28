@@ -19,7 +19,7 @@
  */
 import { decodeProtectedHeader, errors, jwtVerify } from "jose";
 import type { CryptoKey, JWTVerifyGetKey } from "jose";
-import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, credentialLifetime, SERVICE_ACCESS_TTL_SECONDS, parseServiceRegistrationWitness, type ServiceRegistrationWitness } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, credentialLifetime, isSkillsOnlyScope, SERVICE_ACCESS_TTL_SECONDS, parseServiceRegistrationWitness, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { isAgentUid } from "./agent-uid-check.js";
 
 /** Token-shape version used for minting. */
@@ -77,6 +77,16 @@ export const VIEW_REQUIRED_SCOPE: Record<UserTokenView, "admin" | "spawn" | "sup
   // the profile reads only the principal's own DM durable. Loopback-only (not public).
   "dm-reader": undefined,
 };
+
+/** Refuse a skills-only row ({@link isSkillsOnlyScope}) every sign-in but a `manager-caller` view, at the exchange
+ *  and again at the mint. An agent credential would carry its inbox and the person's own-agent rows. The mint also
+ *  names what the bearer was `signed` with: one from before the row became skills-only would get a person's commands. */
+export function assertViewServesScope(view: UserTokenView | undefined, scope: readonly string[] | undefined, signed = scope): void {
+  if (view !== "manager-caller" && isSkillsOnlyScope(scope))
+    throw new Error('a grant whose whole scope is "agent-skills" signs in only as "manager-caller" for one Manager');
+  if (isSkillsOnlyScope(scope) && !isSkillsOnlyScope(signed))
+    throw new Error('the current grant is only "agent-skills", and this bearer was signed before that - re-exchange for a fresh bearer');
+}
 
 /** The longest a bearer of `view` may live. A transfer-writer bearer is the user-mode form of the
  *  one-shot `transfer-writer` credential, so it carries that profile's five minutes, and so does the

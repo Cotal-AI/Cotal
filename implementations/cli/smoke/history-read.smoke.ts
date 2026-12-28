@@ -158,6 +158,7 @@ async function checkHistoryReaderDial(): Promise<void> {
   let connections = 0;
   let forwarded = Infinity;
   let holdRead = false;
+  let closeAtSignIn = false;
   let heldRead = 0;
   const readSubject = `$JS.API.CONSUMER.CREATE.${chatStream(openSpace)}`;
   const peers = new Set<Socket>();
@@ -166,7 +167,13 @@ async function checkHistoryReaderDial(): Promise<void> {
     peers.add(socket);
     socket.on("error", () => {});
     socket.once("close", () => peers.delete(socket));
-    if (forwarded-- <= 0) { socket.resume(); return; }
+    if (forwarded-- <= 0) {
+      if (closeAtSignIn) {
+        socket.write('INFO {"server_id":"closing","version":"2.14.0","proto":1,"headers":true,"max_payload":1048576}\r\n');
+        socket.once("data", () => socket.end());
+      } else socket.resume();
+      return;
+    }
     const upstream = connectTcp(openPort, "127.0.0.1");
     upstream.on("error", () => socket.destroy());
     upstream.once("close", () => socket.destroy());
@@ -239,6 +246,23 @@ async function checkHistoryReaderDial(): Promise<void> {
         (fixture.message === undefined || records[0]?.data.message === fixture.message) && records[1]?.data.reason === fixture.reason,
         { connections, ...shown(followed) });
     }
+    // The reader's broker greets it and then closes the connection without admitting or refusing it.
+    closeAtSignIn = true;
+    for (const [label, words, reader] of [
+      ["history reader", ["history", "general"], "the history reader's"],
+      ["membership reader", ["channel", "members", "general"], "the membership reader's"],
+      ["watch", ["watch"], "the observer's"],
+    ] as const) {
+      connections = 0;
+      forwarded = 2;
+      const closed = await run([...words, "--json", ...target], shell, {}, 45_000);
+      const error = label === "watch"
+        ? (JSON.parse(closed.stdout.split("\n")[0] || "{}") as { data?: { code?: string; message?: string } }).data : closed.envelope?.error;
+      check(`a ${label} connection closed before it was admitted returns unavailable`,
+        connections === 3 && closed.status === 2 && error?.code === "TARGET_UNAVAILABLE" &&
+        error.message === `${reader} broker connection closed before it was admitted`, { connections, ...shown(closed) });
+    }
+    closeAtSignIn = false;
     connections = 0;
     forwarded = 2;
     const plain = await run(["watch", "--plain", ...target], shell, {}, 45_000);

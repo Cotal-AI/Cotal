@@ -30,6 +30,12 @@ const LaunchAgentSchema = z.strictObject({
   model: z.string().refine((s) => s.trim() !== "", "must not be empty").optional(),
   variant: z.string().refine((s) => s.trim() !== "", "must not be empty").optional(),
   launchOptions: z.record(z.string(), z.unknown()).optional(),
+  skills: z.array(z.string().trim().min(1)).optional(),
+  operatingModel: z.strictObject({
+    use: z.string().trim().min(1), role: z.string().trim().min(1),
+    values: z.record(z.string(), z.string()).optional(),
+    choices: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  }).optional(),
   description: z.string().optional(),
   body: z.string().optional(),
   prompt: z.string().min(1).optional(),
@@ -61,11 +67,13 @@ const LaunchSpecSchema = z.strictObject({
 /** Parse + strictly validate a launch spec from untrusted JSON (a file OR an inline control-op
  *  payload). Throws on any deviation — including an agent name that isn't a safe mesh/file token
  *  (no path traversal). */
-export function parseLaunchSpec(json: unknown, label: string): MeshLaunchSpec {
+export function parseLaunchSpec(json: unknown, label: string, local = false): MeshLaunchSpec {
   const r = LaunchSpecSchema.safeParse(json);
   if (!r.success)
     throw new Error(`${label}: ${r.error.issues.map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`).join("; ")}`);
   for (const a of r.data.agents) {
+    if (!local && (a.skills !== undefined || a.operatingModel !== undefined))
+      throw new Error(`${label}: the remote launch contract does not carry skills or operatingModel (${a.name}); use a local launch file`);
     assertValidName(a.name); // names the transient file → must be safe
     validateLaunchPolicy(a); // don't let --launch be a looser second manifest format
   }
@@ -80,7 +88,7 @@ export function loadLaunchSpec(path: string): MeshLaunchSpec {
   } catch (e) {
     throw new Error(`launch spec ${path}: ${(e as Error).message}`);
   }
-  return parseLaunchSpec(json, `launch spec ${path}`);
+  return parseLaunchSpec(json, `launch spec ${path}`, true);
 }
 
 /** Persist a PUSHED (inline) launch spec under this manager's own `.cotal/run/<runId>.json`, so a
@@ -127,8 +135,8 @@ export function launchSpecForRun(root: string, runId: string): MeshLaunchSpec {
 // deliberately NOT accepted from a manifest: a hand-editable file must not be what mints an
 // authority-root agent. An unknown capability is inert downstream, so reject it at the boundary
 // rather than carry a no-op grant. `artifacts` (A1, draft) grants the `artifacts` endpoint's request
-// rows and nothing else.
-const isKnownCapability = (c: string): boolean => c === "spawn" || c === "run" || c === "artifacts" || c === "tags" || /^role:[A-Za-z0-9_-]+$/.test(c);
+// rows and nothing else, `artifacts-read` the two of them that open a file.
+const isKnownCapability = (c: string): boolean => c === "spawn" || c === "run" || c === "artifacts" || c === "artifacts-read" || c === "tags" || /^role:[A-Za-z0-9_-]+$/.test(c);
 
 /** Re-enforce the v1 manifest's policy constraints at the manager boundary so a hand-edited/malicious
  *  launch spec can't smuggle in what the CLI schema would reject: concrete channels only (no wildcard
@@ -148,7 +156,7 @@ function validateLaunchPolicy(a: MeshLaunchAgent): void {
   const missing = a.subscribe.filter((c) => !a.allowSubscribe.includes(c));
   if (missing.length) throw new Error(`${where}: subscribe [${missing.join(", ")}] not within allowSubscribe`);
   for (const cap of a.capabilities ?? [])
-    if (!isKnownCapability(cap)) throw new Error(`${where}: unknown capability "${cap}" (known: spawn, run, artifacts, tags, role:<r>)`);
+    if (!isKnownCapability(cap)) throw new Error(`${where}: unknown capability "${cap}" (known: spawn, run, artifacts, artifacts-read, tags, role:<r>)`);
 }
 
 /** Materialize one resolved agent's persona to a transient file the connector reads, and return its
@@ -160,8 +168,8 @@ export function materializePersona(root: string, runId: string, a: MeshLaunchAge
   const dir = ensureDirNoSymlink(root, ".cotal", "run", runId, "agents");
   const path = resolve(dir, `${a.name}.md`);
   if (dirname(path) !== dir) throw new Error(`unsafe agent name "${a.name}" - persona path escapes ${dir}`);
-  const { name, role, model, variant, description } = a;
-  const fm = stringifyYaml({ name, role, model, variant, description }, {
+  const { name, role, model, variant, description, skills, operatingModel } = a;
+  const fm = stringifyYaml({ name, role, model, variant, description, skills, operatingModel }, {
     defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN", lineWidth: 0, doubleQuotedMinMultiLineLength: Infinity,
   });
   const src = a.personaPath ?? "the manifest";

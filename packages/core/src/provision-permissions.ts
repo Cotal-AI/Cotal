@@ -5,7 +5,7 @@ import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
 import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow, pinBaselineSelfLifecycleCapabilities, type EpCapability } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, artifactsReadCallerCapabilities, mayFetchArtifacts, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow, pinBaselineSelfLifecycleCapabilities, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant, issuedHorizon } from "./issued-authority.js";
@@ -18,7 +18,7 @@ import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
-import { channelHistoryRows, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
+import { channelHistoryRows, displayLabelHistoryReaderPermissions, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
 
@@ -52,6 +52,7 @@ export type Profile =
   | "channel-writer" // channel-registry value-writes (channels set/default, spawn -f seed)
   | "channel-purger" // channel-writer + STREAM.PURGE.CHAT (web channel-delete)
   | "static-label-purger" // direct label-store cleanup on a space without an Auth service
+  | "display-label-history-reader" // host-only reader of one space's whole label store
   | "teardown" // the space-wide STREAM.DELETE holder (down -f space teardown)
   // Explicit legacy derived-membership File -> Memory conversion. The only other membership
   // STREAM.DELETE holder, exact to that backing stream and never standing.
@@ -144,12 +145,13 @@ export function capabilityRole(token: string): string | undefined {
   return ROLE_CAPABILITY.exec(token)?.[1];
 }
 
-/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, for an agent
- *  minted with this token only, appended without duplicates. The baseline never carries them, so a
+/** The `artifacts` capability (A1, draft): the `artifacts` endpoint's request rows, or with
+ *  `artifacts-read` alone the two that open a file. For an agent minted with one of the tokens only, appended without duplicates. The baseline never carries them, so a
  *  credential without the token is byte-identical to one minted before the endpoint existed. */
 function addArtifactsCapabilityRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[], sub: string[]): void {
-  if (!opts.capabilities?.includes(ARTIFACTS_CAPABILITY)) return;
-  const rows = epCallerGrantRows(space, artifactsCallerCapabilities(), caller);
+  if (!mayFetchArtifacts(opts.capabilities)) return;
+  const all = opts.capabilities!.includes(ARTIFACTS_CAPABILITY);
+  const rows = epCallerGrantRows(space, all ? artifactsCallerCapabilities() : artifactsReadCallerCapabilities(), caller);
   for (const p of rows.pub) if (!pub.includes(p)) pub.push(p);
   for (const s of rows.sub) if (!sub.includes(s)) sub.push(s);
 }
@@ -285,11 +287,18 @@ function checkSeeSwap(profile: Profile, opts: MintOpts, seeActivation: SeeActiva
     throw new Error("mintPermissionsFor: an activated profile cannot add explicit registry resolve or unpinned describe grants");
 }
 
+function refuseSkillCommands(opts: MintOpts): void {
+  if (opts.endpointCapabilities?.some(({ endpoint, command }) => endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
+      (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command)))
+    throw new Error("Skills commands require a signed-in person's explicit Manager scope.");
+}
+
 function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
   // Guard the connId BEFORE any profile builds `_INBOX_<connId>.>`: in user mode connId is a client-
   // chosen nonce (untrusted), so a metacharacter here would escalate the inbox grant to every inbox.
   // Assert once, for all profiles (each early-returning profile builds its own inbox from pr.connId).
   assertInboxConnId(pr.connId);
+  refuseSkillCommands(opts);
   // Extraneous serve-artifact refusal, hoisted ABOVE the profile dispatch: every early-return
   // profile (delivery/supervisor/observer/...) must refuse it too, not just the agent tail, or a
   // misconfigured sensitive mint is silently masked (MintOpts: every other profile refuses it).
@@ -460,6 +469,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "channel-writer") return channelWriterPermissions(space, pr); // channel-registry writes
   if (profile === "channel-purger") return channelPurgerPermissions(space, pr, opts.listing);
   if (profile === "static-label-purger") return staticLabelPurgePermissions(space, pr);
+  if (profile === "display-label-history-reader") return displayLabelHistoryReaderPermissions(space, pr);
   if (profile === "teardown") return teardownPermissions(space, pr, opts.transferStreams ?? []); // space-wide STREAM.DELETE holder
   if (profile === "membership-store-recreate") return membershipStoreRecreatePermissions(space, pr);
   if (profile === "issued-store-recreate") return issuedStoreRecreatePermissions(space, pr); // the two issued-authority stores only

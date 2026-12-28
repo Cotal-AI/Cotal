@@ -86,7 +86,8 @@ runJcodeHost().catch((error) => {
   } else if (error instanceof JcodeConnectorError && error.code === "model_prefix_rejected") {
     const logPath = jcodeDiagnosticLogPath();
     writeJcodeDiagnostic(`[cotal-jcode] fatal: Jcode launch failed (${error.code}): ${logPath ? `Workspace log: ${resolve(logPath)}. ` : ""}${error.message}\n`);
-  } else if (error instanceof JcodeModelMismatch || error instanceof JcodeCursorStateUnreadable || error instanceof JcodeProjectMcpConfig) {
+  } else if (error instanceof JcodeModelMismatch || error instanceof JcodeCursorStateUnreadable || error instanceof JcodeProjectMcpConfig ||
+      (error instanceof JcodeConnectorError && error.code === "session_refused")) {
     // These classes construct bounded diagnostics from selected fields, never downstream messages.
     writeJcodeDiagnostic(`[cotal-jcode] fatal: Jcode host startup failed (${error.code}): ${error.message}\n`);
   } else if (error instanceof EnvFlagError) {

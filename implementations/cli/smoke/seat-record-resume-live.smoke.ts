@@ -1,18 +1,19 @@
-/** Run with `pnpm --filter @cotal-ai/cli smoke:seat-record-resume:live` after building the CLI. */
+/** A stack with sleeping agents goes through a preserving stop and comes back. Run with `pnpm smoke:seat-record-resume:live` after a build. */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
-import { DEV_OWNER, drainAndClose, epAuthBucket, isReachable, mintCreds, mintLifecycleUid, newIdentity, recordsBucket, standaloneConnectOpts, type StaticManagedSlotRow } from "@cotal-ai/core";
+import { DEV_OWNER, drainAndClose, epAuthBucket, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceAsleepKeySubject, principalKey, recordsBucket, standaloneConnectOpts, type Presence, type StaticManagedSlotRow } from "@cotal-ai/core";
 import { getSpaceAuth, loadManagerInstanceIdentity, loadSeatWriterGeneration, maintenancePaths, readMaintenanceJournal, readMaintenanceResumeDocument, seatCheckpointDir, seatRecordPath, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { assertScratchHeld, makeScratch } from "../../../bin/smoke/_scratch.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot, staticLifecycleTransport } from "../../manager/src/static-lifecycle.js";
-import { managerLogPath } from "../src/lib/manager-proc.js";
 import { captureSeatCheckpoint } from "../src/lib/seat-capture.js";
+import { heldAsleep } from "../src/commands/down.js";
 
 const binary = join(import.meta.dirname, "../../../bin/dist/cotal.js");
 assert.ok(existsSync(binary), "build cotal-ai and its dependencies before running this smoke");
@@ -37,6 +38,14 @@ const run = (args: string[]) => {
   const options = { cwd: root, env, encoding: "utf8" as const, timeout: 120_000 };
   assertSmokeSandboxDown(sandbox, args, options);
   return spawnSync(process.execPath, [binary, ...args], options);
+};
+/** The same command without blocking this process. */
+const runAside = async (args: string[]): Promise<{ status: unknown; output: string }> => {
+  const options = { cwd: root, env, encoding: "utf8" as const, timeout: 120_000 };
+  assertSmokeSandboxDown(sandbox, args, options);
+  const ended = await promisify(execFile)(process.execPath, [binary, ...args], options)
+    .then((said) => ({ ...said, code: 0 }), (error: { stdout: string; stderr: string; code: unknown }) => error);
+  return { status: ended.code, output: `${ended.stdout}${ended.stderr}`.replace(/\s+/g, " ") };
 };
 const mustRun = (args: string[], description: string) => {
   const result = run(args);
@@ -121,19 +130,44 @@ try {
 
   mustRun(["up", "--detach"], "static preserved resume");
   check("the CLI finalized the preserved cut", readMaintenanceJournal(root) === undefined);
-  const roster = mustRun(["ps", "--json"], "resumed roster");
-  const result = JSON.parse(roster.stdout).result;
-  check("the resumed manager roster contains neither sleeper", result.managers.length === 1 && result.items.length === 0);
+  const listed = () => JSON.parse(mustRun(["ps", "--json"], "resumed roster").stdout).result;
+  let result = listed();
+  for (let i = 0; i < 20 && result.items[0]?.presenceIdentityVerified !== true; i++) result = listed();
+  check("the resumed manager lists the exact seat as asleep and does not list the mismatched one",
+    result.managers.length === 1 && result.items.length === 1 && result.items[0].name === exact.alias && result.items[0].status === "asleep" && result.items[0].lifecycleUid === exact.uid, result.items);
+  check("its presence is live, so the next stop has to account for it", result.items[0]?.presenceIdentityVerified === true);
   const after = await slots(exact, mismatch);
   check("the exact asleep record still holds its original active slot", after[0]?.phase === "active" && after[0].lifecycleUid === exact.uid && after[0].actor === exact.actor);
   check("the mismatched asleep record does not hold the original slot", after[1]?.phase === "retired" && after[1].lifecycleUid === mismatch.uid && after[1].actor === mismatch.actor);
-  check("resume leaves both sleeping records on disk unchanged", readSeatFile(exact.alias) === exactBytes && readSeatFile(mismatch.alias) === mismatchBytes);
-  const log = readFileSync(managerLogPath(space, root), "utf8").split("\n");
-  check("up's manager reports the exact seat as asleep, not the mismatched record", log.some((line) => line.includes(seatRecordPath(root, space, exact.alias)) && line.includes("asleep seat")) &&
-    !log.some((line) => line.includes(seatRecordPath(root, space, mismatch.alias)) && line.includes("asleep seat")));
+  // The manager adds the credential it shows the sleeper with, and changes nothing else in the record.
+  const withoutKeepers = (bytes: string) => {
+    const record = JSON.parse(bytes);
+    delete record.sleep.keepers;
+    return record;
+  };
+  check("resume keeps the exact record asleep with its conversation, and the mismatched file as it was",
+    isDeepStrictEqual(withoutKeepers(readSeatFile(exact.alias)), JSON.parse(exactBytes)) && readSeatFile(mismatch.alias) === mismatchBytes);
+
+  // Another manager's sleeping agent. Presence shows it like the one held here, so only this manager can tell them apart.
+  const foreign = { actor: newIdentity().id, uid: mintLifecycleUid() };
+  const foreignKey = principalKey(DEV_OWNER, foreign.actor).key;
+  const keeper = await dial(await mintCreds(auth, newIdentity(), "presence-keeper", { presenceKeeper: { owner: DEV_OWNER, actor: foreign.actor, lifecycleUid: foreign.uid } }));
+  const show = () => keeper.publish(presenceAsleepKeySubject(space, DEV_OWNER, foreign.actor), JSON.stringify({
+    card: { id: foreignKey, name: "foreign-sleeper", kind: "agent" }, lifecycleUid: foreign.uid, status: "asleep", sleep: { at: Date.now() }, ts: Date.now(),
+  } satisfies Presence));
+  show();
+  const beat = setInterval(show, 1_000);
+  const mixed = await runAside(["down", "--preserve-state", "--yes"]).finally(() => { clearInterval(beat); return drainAndClose(keeper); });
+  check("a sleeping agent this manager doesn't hold refuses the stop, and is the only one named",
+    mixed.status === 2 && mixed.output.includes(`unmanaged endpoints are live: foreign-sleeper (${foreignKey}) (manager lease holder: `), { status: mixed.status });
+  const row = (status: Presence["status"]) => ({ card: { id: "local.held", name: "held", kind: "agent" }, status, ts: 0 }) as Presence;
+  check("a held sleeper whose row shows it running isn't kept, and without the manager's list no row is",
+    heldAsleep(row("asleep"), { asleep: ["local.held"] }) && !heldAsleep(row("working"), { asleep: ["local.held"] }) && !heldAsleep(row("asleep"), {}) && !heldAsleep(row("asleep"), { asleep: "local.held" }));
 
   await plant(linked);
   mustRun(["down", "--preserve-state", "--yes"], "second preserved stop");
+  check("an agent the manager shows as asleep does not refuse a preserving stop, and stays asleep on disk",
+    isDeepStrictEqual(withoutKeepers(readSeatFile(exact.alias)), JSON.parse(exactBytes)));
   const futureCut = readMaintenanceJournal(root);
   assert.equal(futureCut?.state, "ready");
   const original = readMaintenanceResumeDocument(root, futureCut!.resume);
@@ -173,5 +207,5 @@ try {
   check("the isolated stack stops before the sandbox is removed", stopped);
   if (stopped) rmSync(scratch, { recursive: true, force: true });
 }
-assert.equal(suite.passed() + suite.failed(), 13, "all live assertions must run");
+assert.equal(suite.passed() + suite.failed(), 16, "all live assertions must run");
 suite.finish();

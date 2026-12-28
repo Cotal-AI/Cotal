@@ -132,8 +132,9 @@ A removed channel stays out only while your host keeps two conditions. Cotal che
   from different moments, with no edit marked as pending. Call `narrowGrantedReads` for each living agent
   before a delivery daemon or your host serves the space again.
 
-Cotal's own commands don't call `narrowGrantedReads` and pass no `currentReads`. A host that does neither
-writes the same records as before.
+Cotal's auth service passes `currentReads` when it enrolls an agent for a Manager. Cotal's own commands,
+and a Manager that holds the space's signing key, pass none. Nothing in Cotal calls `narrowGrantedReads`. A
+host that does neither writes the same records as before.
 
 Both keep plugin channels apart from chat wildcards. In a space whose plugin route is off, pass
 `pluginChannelsEnabled: false`.

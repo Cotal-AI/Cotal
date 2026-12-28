@@ -3,8 +3,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, personalAgentOptions, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
-import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
+import { alreadyConnected, appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, personalAgentOptions, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { mayFetchArtifacts, type ConversationApprovalPending, type ConversationGrant, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
 import type { CommandFeed } from "./command-feed.js";
@@ -121,7 +121,7 @@ function grantedTools(grant: ConversationGrant, signedIn: boolean): Set<string> 
     "cotal_reconnect",
     ...(grant.scope.includes("spawn") ? ["cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn"] : []),
     ...(grant.scope.includes("run") ? ["cotal_run", "cotal_turn_participate", "cotal_yield"] : []),
-    ...(grant.scope.includes("artifacts") ? GATEWAY_FILE_TOOLS : []),
+    ...(grant.scope.includes("artifacts") ? GATEWAY_FILE_TOOLS : mayFetchArtifacts(grant.scope) ? ["cotal_artifact_fetch"] : []),
   ]);
 }
 
@@ -336,7 +336,9 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (selection === undefined && watched.selection !== undefined) { selection = watched.selection; suggest = watched.suggest === true; }
     }
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
-    if (prior && !prior[1].stopped) throw new Error("this native conversation already has a connection; disconnect it before connecting again");
+    // With several conversations bound, only the caller's own argument says which one asks, so none is named.
+    if (prior && !prior[1].stopped) throw bindings.size === 1 ? alreadyConnected("this native conversation", prior[1].conn)
+      : new Error("this native conversation already has a connection; disconnect it before connecting again");
     // Retry the stopped connection's original cleanup without turning release into retirement.
     if (prior) await close(prior[0], !prior[1].retireRequested);
     const previous = context ? pending.get(context) : undefined;
@@ -373,6 +375,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     const dir = reply.retire?.dir;
     let agent: MeshAgent | undefined;
     let plane: ReturnType<typeof createClaudeEventPlane> | undefined;
+    let id: string | undefined;
     try {
       // Approval can take minutes. Do not publish the conversation's pre-approval transcript later.
       const transcriptBoundary = binding ? await new JsonlFileSource(binding.path).end() : undefined;
@@ -415,6 +418,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // Only a Code conversation has a folder of its own. Claude Desktop's is no project, and it is not bound.
       const files = binding && env.COTAL_WORKSPACE_ROOT ? { save: env.COTAL_WORKSPACE_ROOT, send: o.cwd } : undefined;
       const conn: GatewayConnection = { id: randomUUID(), agent, config, tools, ...(files ? { files } : {}) };
+      id = conn.id;
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding) await offerPrompts(conn.id, binding, config.space, config.name, images);
@@ -431,6 +435,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (config.userAuth) reap(config.space);
       return conn;
     } catch (error) {
+      // The conversation never got this connection's id, so it could not disconnect it either.
+      if (id !== undefined) { held.get(id)?.prompts?.close(); held.delete(id); }
       await closePlane(plane);
       await agent?.stop().catch(() => {});
       try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir); }

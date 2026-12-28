@@ -4,9 +4,9 @@ import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
 import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
 import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
-import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
+import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, HostingCheckResult, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
-import { connectCheck } from "./connect.js";
+import { connectCheck, hostingCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { serviceIdentityRepairSpaces } from "./service-records.js";
 import { hasCheckableServiceRegistration } from "./register.js";
@@ -18,16 +18,17 @@ import { HostedWorkflowsActive } from "./manager-children.js";
 import { daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { writeDirectory } from "./write-observation.js";
-import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest } from "./service-request.js";
+import { serviceDisconnectReview, ServiceDisconnectAccountChanged, ServiceDisconnectReviewRequired, serviceRequest, startInTurn, takeBackSpace } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
-import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { SwitchUnknown } from "./space-switch.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
-import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, withAppChange } from "./agent-app-admission.js";
 import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in-attempts.js";
+import { isCancelled } from "./cancelled.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
@@ -53,6 +54,7 @@ function inferGenerationMeta(waiting: string, meta?: DaemonGenerationMeta): Daem
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
   if (error instanceof ServiceDisconnectReviewRequired) return { code: "REVIEW_REQUIRED" as const, outcome: "refused" as const, message: error.message, review: error.review };
+  if (error instanceof SwitchUnknown) return { code: "OPERATION_UNKNOWN" as const, outcome: "unknown" as const, message: error.message };
   if (error instanceof ServiceDisconnectAccountChanged) return { code: "DISCONNECT_ACCOUNT_CHANGED" as const, outcome: "refused" as const, message: error.message };
   if (isDiskFull(error)) return diskFullRefusal(op);
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
@@ -87,11 +89,18 @@ function managerUnavailable(op: string, cause: string) {
   return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
 }
 
+/** The first line of a change, which carries its name. A sign-in on another device sends its approval first instead. */
+const STARTING = {
+  "agent-app-sign-in": "Starting the sign-in", "agent-app-update": "Starting the update",
+  "agent-app-remove": "Starting the removal", "agent-app-setup": "Starting the setup",
+} as const;
+
 async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
   { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
-  const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
-  const stopWatching = attempt && watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt));
+  // Every change has a name, so the app can stop it, and hear how it ended, while its request goes on.
+  const attempt = req.op === "agent-apps" ? undefined : signIns.begin();
+  const stopWatching = attempt && req.op === "agent-app-sign-in" ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -103,35 +112,40 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: "UNKNOWN_OP", message: "The desktop app must run the installer through its bridge." } });
       return;
     }
+    // The first progress frame names the attempt. It goes out before the change waits for its turn; for another device it waits
+    // for the provider's first approval.
+    let named = attempt === undefined;
+    const progress = (line: string) => {
+      void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
+      named = true;
+    };
+    if (req.op !== "agent-apps" && !elsewhere) progress(STARTING[req.op]);
     const run = async () => {
       const owner = await opts.stopAllowed?.();
       if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
       }
-      // The first progress frame of a sign-in names its attempt. On this computer it goes out before the provider's login
-      // starts; for another device it waits for the provider's first approval.
-      let named = attempt === undefined;
-      const progress = (line: string) => {
-        void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
-        named = true;
-      };
-      if (attempt && !elsewhere) progress("Starting the sign-in");
       const approve = elsewhere && attempt ? (approval: AgentAppApproval) => {
         void write({ ...base, ok: true, event: "agent-app-progress", line: "Finish signing in on your other device.", attempt: attempt.attempt, approval });
       } : undefined;
       return agentAppRequest(req, "service", progress, {
-        paths: opts.paths,
+        paths: opts.paths, signal: attempt?.signal,
         runningAgents: async app => {
           const inventory = await managers.agents(false);
           return runningAgentCount(inventory, app);
         },
       }, attempt, approve);
     };
-    const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
+    const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
     await write({ ...base, ok: true, result });
   } catch (error) {
     if (error instanceof AppChangeRunning) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: APP_CHANGE_RUNNING } } });
+      return;
+    }
+    if (isCancelled(error) || attempt && isCommandFailure(error) && error.native?.code === "TIMED_OUT") {
+      if (isCancelled(error)) attempt?.stoppedByCancel();
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: error.native!.code } } });
       return;
     }
     if (elsewhere && error instanceof ElsewhereSignInFailure) {
@@ -146,10 +160,6 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
     }
     if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") {
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
-      return;
-    }
-    if (attempt && isCommandFailure(error) && (error.native?.code === "CANCELLED" || error.native?.code === "TIMED_OUT")) {
-      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: error.native.code } } });
       return;
     }
     if (req.op === "agent-app-setup" && isCommandFailure(error) && (error.code === "OPERATION_FAILED" || error.code === "TARGET_NOT_FOUND")) {
@@ -270,6 +280,7 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
     background?.(started.settled);
     counters.loginsStarted++;
     loginStarted(started.attempt);
+    managers.prepare(); // The person takes a while to approve, and the first space waits for less after it.
   };
 }
 
@@ -278,7 +289,8 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
   return (req: ServiceRequest, write: WorkerConnection["write"], replyTask: WorkerConnection["replyTask"], managerResult: RunManagerResult): void => {
     if (req.op === "connect-check") {
-      replyTask(connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull).catch((error: unknown): ConnectCheckResult => {
+      const check: Promise<ConnectCheckResult | HostingCheckResult> = req.hosting ? hostingCheck(req.space, machineHome) : connectCheck(req.space, machineHome, undefined, undefined, observeDiskFull);
+      replyTask(check.catch((error: unknown): ConnectCheckResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the check" };
         })
@@ -365,18 +377,15 @@ function workerRequests(deps: WorkerRequestDependencies) {
       }));
     };
     if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-      managerResult(() => req.op === "manager-start" ? reconciler.serial(async () => {
+      const admitted = async (start: () => HostedManager | Promise<HostedManager>) => {
         // The owner decides remote admission. An in-process request has no permit
         // exchange, so check its socket as it reaches the same queue boundary.
-        const admitted = connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed();
-        if (!admitted) {
-          counters.requestsRefused++;
-          return;
-        }
-        clearCompletedLocalWithdrawal(machineHome, req.space);
-        return managers.start(req.space);
-      }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
-        : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
+        if (connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed()) return start();
+        counters.requestsRefused++;
+        return undefined;
+      };
+      managerResult(() => req.op === "manager-start" ? startInTurn(req, admitted, { home: machineHome, managers, reconciler }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        : req.afterRemoval ? reconciler.serial(async () => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }
     if (req.op === "managers-stop" || req.op === "connectors-repair") {
@@ -445,7 +454,9 @@ function workerRequests(deps: WorkerRequestDependencies) {
     }
     if (req.op === "space-intent" || req.op === "agent-stop" || req.op === "agent-terminal") {
       managerResult(() => req.op === "agent-terminal" ? managers.terminalAgent(req.space, req.lifecycleUid)
-        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
+        : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid)
+          : req.undoes !== undefined ? takeBackSpace(req.space, req.undoes, { home: machineHome, managers, reconciler })
+            : account.intent(req.space, req.enabled, req.enabled ? req.id : undefined)).then(() => status()));
       return;
     }
     if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-disconnect-review" || req.op === "service-status") {

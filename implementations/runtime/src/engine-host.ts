@@ -53,6 +53,8 @@ import {
   type RunPins,
   type EffectCeilings,
   type RunResult,
+  type RunOptions,
+  type WorkerRun,
   type WorkerRunFailed,
 } from "@cotal-ai/lang";
 
@@ -85,6 +87,7 @@ interface EngineHostRequest {
   /** The journal's result bound (L5006). The journal it bounds is built in the thread, so it crosses as data. */
   readonly resultBytes?: number;
   readonly shouldStop: () => string | undefined;
+  readonly beforeEffect?: RunOptions["beforeEffect"];
   readonly cancellation?: RootCancellationSource;
   readonly file?: string;
   readonly seed?: string;
@@ -120,43 +123,21 @@ export function resolveWorkerEntry(): URL {
   return capturedWorkerEntry;
 }
 
-/**
- * A store wrapper that remembers the failure it threw, so the class the thread reports back as
- * L5010 can be rebuilt from the facts THIS process witnessed rather than parsed out of a message.
- */
-class WitnessedStore implements JournalStore {
-  failure?: { entry: JournalEntry; reason: Error };
-
-  /** `beforeAppend` is the stop check riding the append: every effect begins with a pending append
-   *  and ends with a settled one, so asking here is the walker's own between-effects granularity. */
-  constructor(
-    private readonly inner: JournalStore,
-    private readonly beforeAppend: () => void,
-  ) {}
-
-  async append(entry: JournalEntry): Promise<void> {
-    this.beforeAppend();
-    try {
-      await this.inner.append(entry);
-    } catch (e) {
-      this.failure = { entry, reason: e as Error };
-      throw e;
-    }
-  }
-}
-
-function rehydrate(failed: WorkerRunFailed, store: WitnessedStore): Error {
+function rehydrate(failed: WorkerRunFailed, worker: WorkerRun): Error {
   switch (failed.class) {
-    case "rejected":
-      // The append that failed happened in this process; the thread's L5010 is its reflection. A
-      // reflection with no witnessed failure behind it means the two sides disagree about what
-      // happened, and that is said rather than papered over with a parsed message.
-      if (store.failure === undefined) {
+    case "rejected": {
+      // The append that failed happened in this process; the thread's L5010 is its reflection. A run can
+      // lose several, and the thread says which one ended it. A reflection with no refused append
+      // behind it means the two sides disagree about what happened, and that is said rather than
+      // papered over with a parsed message.
+      const refused = failed.append === undefined ? undefined : worker.refused(failed.append);
+      if (refused === undefined) {
         return new Error(
-          `the engine thread reported L5010 (journal append rejected) but this host's store recorded no failed append; the run cannot be graded: ${failed.message}`,
+          `the engine thread reported L5010 (journal append rejected) but this host's store recorded no such failed append; the run cannot be graded: ${failed.message}`,
         );
       }
-      return new JournalAppendRejected(journalEntryKeyString(store.failure.entry), store.failure.entry.state, store.failure.reason);
+      return new JournalAppendRejected(journalEntryKeyString(refused.entry), refused.entry.state, refused.reason, refused.entry.status);
+    }
     case "too-large":
       return new EffectResultTooLarge(failed.stepKey, failed.bytes, failed.bound);
     case "cancelled":
@@ -189,10 +170,15 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
   // fire before the assignment. Publishing is idempotent and the reason is read where the run has
   // always read it.
   let publish: (reason: string) => void = () => {};
-  const store = new WitnessedStore(req.store, () => {
-    const reason = req.shouldStop();
-    if (reason !== undefined) publish(reason);
-  });
+  // The stop check rides the append: every effect begins with a pending append and ends with a
+  // settled one, so asking here is the walker's own between-effects granularity.
+  const store: JournalStore = {
+    append: async (entry) => {
+      const reason = req.shouldStop();
+      if (reason !== undefined) publish(reason);
+      await req.store.append(entry);
+    },
+  };
 
   const worker = runInWorker(
     {
@@ -209,7 +195,7 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
       ...(req.ceilings !== undefined ? { ceilings: req.ceilings } : {}),
       ...(req.stepBudget !== undefined ? { stepBudget: req.stepBudget } : {}),
     },
-    { entry, bridge: { handler: req.handler, store }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
+    { entry, bridge: { handler: req.handler, store, ...(req.beforeEffect !== undefined ? { beforeEffect: req.beforeEffect } : {}) }, ...(req.onLog !== undefined ? { onLog: req.onLog } : {}) },
   );
   publish = (reason) => worker.stop(reason);
   const unsubscribe = req.cancellation?.subscribe((reason) => worker.cancel(reason));
@@ -241,7 +227,7 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
   try {
     const result = await worker.done;
     if (pollFault !== undefined) throw pollFault;
-    if (!result.ok) throw rehydrate(result, store);
+    if (!result.ok) throw rehydrate(result, worker);
     return {
       value: result.value,
       journal: new Journal({ run: req.runId, entries: result.entries }),

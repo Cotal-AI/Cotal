@@ -28,6 +28,8 @@ import {
   type Identity,
   type RemoteManagerAdminAuthorizationRequest,
   type RemoteManagerAdminAuthorizationResult,
+  type RemoteManagerSkillsAuthorizationRequest,
+  type RemoteManagerSkillsAuthorizationResult,
   type RemoteManagerParticipationAuthorizationRequest,
   type RemoteManagerParticipationAuthorizationResult,
   type RemoteManagerAuthorityMaterial,
@@ -290,6 +292,25 @@ export function remoteManagerAdminAuthorized(
   return result.authorized;
 }
 
+export function remoteManagerSkillsAuthorizationRequest(
+  state: RemoteManagerIdentityState, proof: string, epoch: number, subject: string,
+): RemoteManagerSkillsAuthorizationRequest {
+  return { v: 1, kind: "manager-skills-authorization", space: state.space, actor: "cli", instanceId: state.instanceId,
+    managerLifecycleUid: state.lifecycleUid, requestId: mintLifecycleUid(), registrationProof: proof, serveEpoch: epoch,
+    identities: publicIdentities(state), subject };
+}
+
+export function remoteManagerSkillsAuthorized(
+  result: RemoteManagerSkillsAuthorizationResult, request: RemoteManagerSkillsAuthorizationRequest, owner: string,
+): boolean {
+  exactKeys(result, [...Object.keys(request), "owner", "authorized"], "skills authorization");
+  for (const key of Object.keys(request) as (keyof RemoteManagerSkillsAuthorizationRequest)[]) {
+    if (JSON.stringify(result[key]) !== JSON.stringify(request[key])) throw new Error("Skills authorization returned different request coordinates.");
+  }
+  if (result.owner !== owner || typeof result.authorized !== "boolean") throw new Error("Skills authorization returned an invalid decision.");
+  return result.authorized;
+}
+
 export function remoteManagerParticipationAuthorizationRequest(
   state: RemoteManagerIdentityState,
   actor: string,
@@ -490,6 +511,7 @@ export function remoteRetainedAgentValidationRequest(
   target: { owner: string; actor: string; lifecycleUid: string },
   actorToken: string,
   sentinelCreds: string,
+  includeRootExpiresAt?: boolean,
 ): RemoteRetainedAgentValidationRequest {
   return {
     v: 1,
@@ -505,6 +527,7 @@ export function remoteRetainedAgentValidationRequest(
     target,
     actorToken,
     sentinelCreds,
+    ...(includeRootExpiresAt !== undefined ? { includeRootExpiresAt } : {}),
   };
 }
 
@@ -579,6 +602,8 @@ export function retainedAgentValidationAnswer(
       (authority.parent !== undefined && typeof authority.parent !== "string"))
     throw new Error("manager retained-agent validation returned an invalid or replacement authority");
   parseOptionalRootExpiresAt(authority.rootExpiresAt, "retained agent authority");
+  if (Object.hasOwn(authority, "rootExpiresAt") && request.includeRootExpiresAt !== true)
+    throw new Error("manager retained-agent validation returned an expiry that was not requested");
   return { ok: true, authority };
 }
 

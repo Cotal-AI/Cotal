@@ -4,24 +4,27 @@ import { createHash, randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
+import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, lookBeforeHardening, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
-import { daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
+import { daemonAnswers, daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { answersAsLeftover } from "./install-leftover.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
-import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
+import { isServiceRun, manageDesktopService, runningAgentNames, type ServiceLine, type ServiceRun } from "./service-manage.js";
 import { heldAgentsForDisplay } from "./held-display.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
+import { redactConsoleLinks } from "./manager-unit-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, isReviewedLogout, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse, type LogoutReview, type ReviewedLogout } from "./protocol.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, DISCONNECT_REVIEW_UNREADABLE, isReviewedServiceDisconnect, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
+import { daemonManagerRoot } from "./manager-root.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
@@ -30,8 +33,10 @@ import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
 import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
-import { cancelServiceSignIn, desktopAppRequest } from "./desktop-app-routing.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { cancelServiceChange, desktopAppRequest } from "./desktop-app-routing.js";
+import { fullAccessFrame, parseFullAccessRequest, type FullAccessRequest } from "./desktop-full-access.js";
+import { withServiceChange } from "./agent-app-admission.js";
+import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
 
 export type DesktopRequest =
   | AgentRowRequest
@@ -40,11 +45,14 @@ export type DesktopRequest =
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
   | { readonly op: "about"; readonly ownership?: boolean }
-  | { [K in "command-line" | "status" | "status-watch" | "log" | "service" | "start"]: { readonly op: K } }["command-line" | "status" | "status-watch" | "log" | "service" | "start"]
+  | { [K in "command-line" | "status" | "status-watch" | "service" | "start"]: { readonly op: K } }["command-line" | "status" | "status-watch" | "service" | "start"]
+  /** The end of the background service's own log, or of one space's agent host. */
+  | { readonly op: "log"; readonly space?: string }
   | { readonly op: "install"; readonly acceptsPending?: true }
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
-  | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[] }
-  | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[] }
+  /** `run`: the run of the service that the person was asked about, or "none" where none answered then. Stop takes whatever runs. */
+  | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[]; readonly run?: ServiceRun | "none" }
+  | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[]; readonly run?: ServiceRun | "none" }
   | { readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
   | { readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
   | { readonly op: "name"; readonly name?: string }
@@ -60,6 +68,7 @@ export type DesktopRequest =
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "agent-app-sign-in-cancel"; readonly attempt: string }
+  | FullAccessRequest
   | AgentAppRequest;
 
 /** The app's report of an update handing the service over: the version and the deadline (epoch ms) its native code set. */
@@ -86,6 +95,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");
     return { op: o.op, idp: normalizeIdpUrl(o.idp), targets: o.targets };
   }
+  if (o.op === "full-access") return parseFullAccessRequest(o);
   if (o.op === "about") {
     if (Object.keys(o).some(key => !["op", "ownership"].includes(key)) || (o.ownership !== undefined && typeof o.ownership !== "boolean")) throw new Error("invalid about request");
     return { op: "about", ...(o.ownership === true ? { ownership: true } : {}) };
@@ -116,10 +126,14 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return o.op === "agent-app-install" ? { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) }
       : { op: o.op, name: o.name };
   }
-  const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
+  if (o.op === "log") {
+    if (Object.keys(o).some(key => !["op", "space"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space))) throw new Error("invalid log request");
+    return { op: "log", ...(o.space !== undefined ? { space: o.space as string } : {}) };
+  }
+  const simple = ["command-line", "status", "status-watch", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout-review" ? ["op", "idp", "localOnly"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly", "reviewed"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents", ...(o.op === "stop" ? [] : ["run"])] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout-review" ? ["op", "idp", "localOnly"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly", "reviewed"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
@@ -155,15 +169,16 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: o.op, name: o.name, ...(space !== undefined ? { space } : {}) };
   }
   if (o.op === "stop" || o.op === "restart" || o.op === "remove-service") {
-    if (o.confirm === undefined && o.agents === undefined) return { op: o.op };
+    if (o.confirm === undefined && o.agents === undefined && o.run === undefined) return { op: o.op };
     if (o.confirm !== true || !Array.isArray(o.agents) || o.agents.some((id) => typeof id !== "string" || id.length === 0 || id.length > 512)) throw new Error("invalid service confirmation");
-    return { op: o.op, confirm: true, agents: o.agents as string[] };
+    if (o.run !== undefined && o.run !== "none" && !isServiceRun(o.run)) throw new Error("invalid service confirmation");
+    return { op: o.op, confirm: true, agents: o.agents as string[], ...(o.run !== undefined ? { run: o.run } : {}) };
   }
   if (o.op === "install") {
     if (Object.hasOwn(o, "acceptsPending") && o.acceptsPending !== true) throw new Error("invalid install request");
     return o.acceptsPending === true ? { op: "install", acceptsPending: true } : { op: "install" };
   }
-  if (simple) return { op: o.op as "command-line" | "status" | "status-watch" | "log" | "service" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "command-line" | "status" | "status-watch" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "register-again" | "service-connect" | "service-status" | "manager-start", space: o.space };
@@ -201,29 +216,67 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   return { op: "login", idp: normalizeIdpUrl(o.idp) };
 }
 
-export async function readDesktopRequest(input: Readable): Promise<DesktopRequest> {
+/** The one line the app may send after its request: stop it. The end of the input is not a stop. */
+const CANCEL_LINE = JSON.stringify({ cancel: true });
+
+/** Reads that line from chunks split anywhere. It keeps no more text than the line has: `other` is anything that isn't it. */
+function stopLine(): (chunk: string) => "part" | "stop" | "other" {
+  let line = "";
+  return chunk => {
+    line += chunk;
+    const end = line.indexOf("\n");
+    const said = (end < 0 ? line : line.slice(0, end)).replace(/\r$/, "");
+    if (end < 0 && CANCEL_LINE.startsWith(said)) return "part";
+    return end >= 0 && said === CANCEL_LINE ? "stop" : "other";
+  };
+}
+
+/** Read the one request. `onCancel` keeps the input open after it and is called once if the app then asks to stop. */
+export async function readDesktopRequest(input: Readable, onCancel?: () => void): Promise<DesktopRequest> {
   let bytes = Buffer.alloc(0);
   const timer = setTimeout(() => input.destroy(new Error("request timed out")), 10_000);
   try {
-    for await (const chunk of input) {
+    for await (const chunk of onCancel ? input.iterator({ destroyOnReturn: false }) : input) {
       bytes = Buffer.concat([bytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
       if (bytes.length > MAX_LINE_BYTES) throw new Error("request too large");
       const newline = bytes.indexOf(10);
       if (newline < 0) continue;
-      if (bytes.subarray(newline + 1).toString().trim()) throw new Error("only one request is accepted");
-      return parseDesktopRequest(JSON.parse(bytes.subarray(0, newline).toString("utf8")));
+      const rest = bytes.subarray(newline + 1).toString();
+      const after = stopLine();
+      const read = onCancel ? after(rest) : "other";
+      if (read === "other" && rest.trim()) throw new Error("only one request is accepted");
+      const request = parseDesktopRequest(JSON.parse(bytes.subarray(0, newline).toString("utf8")));
+      if (read === "stop") onCancel!(); else if (read === "part") watchForCancel(input, after, onCancel!);
+      return request;
     }
     throw new Error("incomplete request");
   } finally { clearTimeout(timer); }
+}
+
+/** Go on reading the line after the request. Once that is something else, nothing more is read: the request runs to its end. */
+function watchForCancel(input: Readable, after: ReturnType<typeof stopLine>, onCancel: () => void): void {
+  const take = (chunk: Buffer | string) => {
+    const read = after(chunk.toString());
+    if (read === "part") return;
+    input.off("data", take);
+    if (read === "stop") onCancel();
+  };
+  input.on("error", () => {}).on("data", take);
 }
 
 interface DesktopBridgeOptions extends Pick<QueryOptions, "peerUid" | "peerPid"> {
   readonly version: string;
   /** Resolve only for a valid request that needs the daemon, inside the framed error boundary. */
   readonly resolveTarget: () => { readonly paths: QueryOptions["paths"]; readonly home?: string };
+  /** The daemon that was named in the call, as it was written. */
+  readonly daemonHome?: string;
   readonly input?: Readable;
   readonly output?: Writable;
+  /** Test hook: how often a watch asks whether the service still answers, and how long it waits for that answer. */
+  readonly watchCheck?: { readonly everyMs: number; readonly replyMs: number };
 }
+
+const WATCH_CHECK = { everyMs: 30_000, replyMs: 20_000 };
 
 function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>, statusRead: boolean): boolean | InvalidServiceReceipt {
   try {
@@ -285,8 +338,18 @@ function attemptStartupRefusal(state: string, attemptStartedAt: number): { messa
   return refusal;
 }
 
+/** The start of a tail of `limit` bytes. A credential or console link that the cut would split is left out in full. */
+function tailStart(bytes: Buffer, limit: number): number {
+  const from = Math.max(0, bytes.length - limit);
+  for (const secret of bytes.toString("latin1").matchAll(/eyJ[A-Za-z0-9_.-]*|https?:\/\/[^\s]+\/#t=\S+/g)) {
+    if (secret.index >= from) break;
+    if (secret.index + secret[0].length > from) return secret.index + secret[0].length;
+  }
+  return from;
+}
+
 /** Read a bounded tail without requiring an active writer to stop appending. */
-function serviceLogTail(file: string): { text: string; truncated: boolean } {
+function logTail(file: string, limit = 8192): { text: string; truncated: boolean } {
   let fd: number;
   try { fd = openSync(file, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK)); }
   catch (error) {
@@ -295,28 +358,60 @@ function serviceLogTail(file: string): { text: string; truncated: boolean } {
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || process.platform !== "win32" && (stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0)) throw new Error("The background service log is not a private regular file.");
-    const start = Math.max(0, stat.size - 8192);
-    const bytes = Buffer.alloc(Math.min(8192, stat.size));
+    if (!stat.isFile() || process.platform !== "win32" && (stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0)) throw new Error("The log is not a private regular file.");
+    const room = limit + 4096, start = Math.max(0, stat.size - room);
+    const bytes = Buffer.alloc(Math.min(room, stat.size));
     let length = 0;
     while (length < bytes.length) { const count = readSync(fd, bytes, length, bytes.length - length, start + length); if (!count) break; length += count; }
-    const text = bytes.subarray(0, length).toString("utf8")
+    const read = bytes.subarray(0, length), from = tailStart(read, limit);
+    const text = redactConsoleLinks(read.subarray(from).toString("utf8")
       .replace(/\u001b\[[0-9;]*[A-Za-z]/g, "")
       .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
-      .replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
-    return { text, truncated: start > 0 };
+      .replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>"));
+    return { text, truncated: start + from > 0 };
   } finally { closeSync(fd); }
 }
 
-/** Show the bounded tails of the previous and current service launches. */
+/** The end of a text in at most `room` bytes, never beginning inside a character. */
+function newestBytes(text: string, room: number): string {
+  const bytes = Buffer.from(text);
+  let from = Math.max(0, bytes.length - room);
+  while (from > 0 && from < bytes.length && (bytes[from]! & 0xc0) === 0x80) from++;
+  return from ? bytes.subarray(from).toString("utf8") : text;
+}
+
+const SERVICE_LOG_VIEW = 8192, PREVIOUS_LAUNCH = "Previous launch:\n", CURRENT_LAUNCH = "\n\nCurrent launch:\n";
+
+/** The newest 8 KB of what the service wrote in its previous and its current launch together. Each launch has half of the room, and
+ *  what one of them leaves goes to the other. */
 function readServiceLogTail(state: string): { text: string; truncated: boolean } {
+  const current = logTail(nativeDaemonLog(state));
   let previous = { text: "", truncated: false };
   if (process.platform !== "darwin") {
-    try { previous = serviceLogTail(previousNativeDaemonLog(state)); } catch { /* Unreadable history must not block the current log. */ }
+    try { previous = logTail(previousNativeDaemonLog(state)); }
+    catch { previous.text = "This log couldn't be read."; }
   }
-  const current = serviceLogTail(nativeDaemonLog(state));
-  const text = previous.text ? `Previous launch:\n${previous.text}${current.text ? `\n\nCurrent launch:\n${current.text}` : ""}` : current.text;
-  return { text, truncated: previous.truncated || current.truncated };
+  const heads = previous.text ? PREVIOUS_LAUNCH + (current.text ? CURRENT_LAUNCH : "") : "", room = SERVICE_LOG_VIEW - heads.length;
+  const before = newestBytes(previous.text, Math.max(Math.floor(room / 2), room - Buffer.byteLength(current.text)));
+  const now = newestBytes(current.text, room - Buffer.byteLength(before));
+  return {
+    text: before ? PREVIOUS_LAUNCH + before + (now ? CURRENT_LAUNCH + now : "") : now,
+    truncated: previous.truncated || current.truncated || before !== previous.text || now !== current.text,
+  };
+}
+
+/** The end of what one space's agent host wrote, without credentials and console links. */
+function readSpaceLogTail(space: string, home: string | undefined): { text: string; truncated: boolean } {
+  return logTail(join(daemonManagerRoot(space, home ?? homeCotalDir()), "manager.log"), 24 * 1024);
+}
+
+/** The app reads one reply line up to 64 KB. A log grows on the way there, by what stands for a hidden credential and by the escapes
+ *  of the line, so its newest part is kept to what fits. */
+function fittingLog({ text, truncated }: { text: string; truncated: boolean }): { text: string; truncated: boolean } {
+  const limit = 60 * 1024;
+  let newest = text;
+  for (let size; (size = Buffer.byteLength(JSON.stringify(newest))) > limit;) newest = newest.slice(Math.ceil(newest.length * (1 - limit / size)) || 1);
+  return { text: newest, truncated: truncated || newest !== text };
 }
 
 /** An app-relative display observation. An interrupted Linux recovery must finish before it can answer. */
@@ -770,7 +865,7 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
-async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void): Promise<void> {
+async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void, check = WATCH_CHECK): Promise<void> {
   const sock = await openVerified({ ...client, timeoutMs: 5000 });
   type WatchOutcome =
     | { readonly kind: "closed" }
@@ -788,6 +883,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
         if (settled) return;
         settled = true;
         clearTimeout(initialTimer);
+        clearTimeout(checkTimer);
         sock.removeAllListeners("data");
         sock.removeAllListeners("end");
         sock.removeAllListeners("close");
@@ -796,6 +892,9 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
         else resolve(value!);
       };
       const initialTimer = setTimeout(() => finish(new Error("timed out waiting for the daemon's reply")), 20_000);
+      // A service that hangs keeps this connection open and says nothing, so it is asked now and then.
+      let checkTimer: ReturnType<typeof setTimeout> | undefined;
+      const checkLater = () => { checkTimer = setTimeout(() => void daemonAnswers(client, check.replyMs).then(() => { if (!settled) checkLater(); }, finish), check.everyMs); };
       sock.setEncoding("utf8");
       sock.on("data", (chunk: string) => {
         buf += chunk;
@@ -821,6 +920,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
           if (!seenFirst) {
             seenFirst = true;
             clearTimeout(initialTimer);
+            checkLater();
             if (!frame.ok) {
               if (frame.error.code === "UNKNOWN_OP" || unsupportedDesktopRequest(frame.error.code)) finish(undefined, { kind: "unknown-op" });
               else finish(undefined, { kind: "refused", frame });
@@ -906,23 +1006,39 @@ function desktopCommandLine(opts: DesktopBridgeOptions) {
   return app ? adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") : { state: "app" };
 }
 
-/** Run one app operation through the stock local client. Closing the UI never stops the service. */
-export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
+/** Run one app operation through the stock local client. Closing the UI never stops the service. `true`: the person stopped it. */
+export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<boolean> {
+  lookBeforeHardening();
   const output = opts.output ?? process.stdout;
   const emit = (frame: unknown) => output.write(`${JSON.stringify(frame)}\n`);
+  const input = opts.input ?? process.stdin;
+  const stop = new AbortController();
   let req: DesktopRequest;
-  try { req = await readDesktopRequest(opts.input ?? process.stdin); }
+  try { req = await readDesktopRequest(input, () => stop.abort()); }
   catch {
+    input.destroy();
     emit({ v: 1, event: "result", ok: false, error: { code: "BAD_REQUEST", message: "The app request was incomplete, oversized or unsupported." } });
-    return;
+    return false;
   }
+  try { await answerDesktopRequest(req, opts, emit, stop.signal); }
+  finally { input.destroy(); }
+  return stop.signal.aborted;
+}
+
+async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOptions, emit: (frame: unknown) => void, signal: AbortSignal): Promise<void> {
   let target: ReturnType<DesktopBridgeOptions["resolveTarget"]> | undefined;
   let startedAt: number | undefined;
   let omittedRelativePathEntries: readonly string[] = [];
-  let terminalPathNote: string | undefined;
+  let pathNote: string | undefined;
   try {
+    stopIfCancelled(signal);
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
+      return;
+    }
+    if (req.op === "full-access") {
+      emit(opts.daemonHome === undefined ? fullAccessFrame(req)
+        : { v: 1, event: "result", ok: false, error: { code: "USAGE_INVALID", message: "This choice is kept in the Cotal folder and not by one background service, so it takes no --daemon-home." } });
       return;
     }
     if (req.op === "about") {
@@ -938,15 +1054,15 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
     const { paths, home } = target;
-    if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
+    if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: fittingLog(req.space === undefined ? readServiceLogTail(paths.state) : readSpaceLogTail(req.space, home)) }); return; }
     if (req.op === "agent-app-sign-in-cancel") {
-      emit({ v: 1, event: "result", ok: true, result: await cancelServiceSignIn({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
+      emit({ v: 1, event: "result", ok: true, result: await cancelServiceChange({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
       return;
     }
     if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
         (line, attempt, approval) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line,
-          ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) }));
+          ...(attempt ? { attempt } : {}), ...(approval ? { approval } : {}) }), signal);
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }
@@ -962,8 +1078,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       const discovered = await discoverDesktopApplicationPath();
       process.env.PATH = discovered.path;
       omittedRelativePathEntries = discovered.omittedRelativeEntries;
-      terminalPathNote = discovered.terminalPathNote;
-      if (terminalPathNote) emit({ v: 1, event: "setup-progress", line: `service: ${terminalPathNote}`, progress: { step: "install", outcome: "running", detail: terminalPathNote } });
+      pathNote = discovered.pathNote;
+      if (pathNote) emit({ v: 1, event: "setup-progress", line: `service: ${pathNote}`, progress: { step: "install", outcome: "running", detail: pathNote } });
       if (omittedRelativePathEntries.length) {
         const detail = `left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}`;
         emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } });
@@ -972,14 +1088,14 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const omittedResult = omittedRelativePathEntries.length ? { omittedRelativePathEntries } : {};
     if (req.op === "setup") {
       startedAt = Date.now();
-      const result = await runSetup({ ...client, daemonHome: home, space: req.space, idp: req.idp, version: opts.version, waitSeconds: 0, ...omittedResult,
+      const result = await runSetup({ ...client, daemonHome: home, space: req.space, idp: req.idp, version: opts.version, waitSeconds: 0, signal, ...omittedResult,
         report: (line, progress) => emit({ v: 1, event: "setup-progress", line, progress }),
         onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }),
       });
       emit({ v: 1, event: "result", ok: true, result: { ...result, ...omittedResult } });
       return;
     }
-    if (req.op === "install") { const acceptsPending = req.acceptsPending === true; return await withAppMutation(paths, async () => {
+    if (req.op === "install") { const acceptsPending = req.acceptsPending === true; return await withServiceChange(paths, async () => {
       await resumeInterruptedServiceChange(paths, home);
       let existing = false;
       try { planUninstall(paths, home); existing = true; }
@@ -995,6 +1111,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
           emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version), ...omittedResult } });
           return;
         }
+        stopIfCancelled(signal);
         const picked = await pickUpOlderService({ ...client, daemonHome: home, version: opts.version, report: () => {} });
         const read = await queryDaemon(client).catch(() => undefined);
         const status = read?.ok ? read.result : answering.result;
@@ -1002,6 +1119,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status, opts.version), serviceRefresh, ...(picked.state === "pending" && picked.owner ? { serviceOwner: picked.owner } : {}), ...omittedResult } });
         return;
       }
+      stopIfCancelled(signal);
       startedAt = Date.now();
       let started;
       if (existing) started = await startInstalled(paths, home, opts.version, detail => emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } }), true);
@@ -1019,10 +1137,10 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
           if (!(e instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(e.code)) throw e;
           if (Date.now() >= deadline) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed daemon did not answer within 15 seconds of being started", { native: { code: "NOT_ANSWERING", detail: { waitSeconds: 15 } } });
         }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await pause(250, signal);
       }
-    }); }
-    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit); return; }
+    }, { signal }); }
+    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit, opts.watchCheck); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     if (req.op === "logout-review") { emit(await desktopLogoutReview(req, client, home, opts.version)); return; }
     if (req.op === "logout-repair") { emit(await desktopLogoutRepair(req, client, home)); return; }
@@ -1040,13 +1158,22 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
     }
     if (req.op === "login") {
-      const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
+      const result = await loginViaDaemon({ ...client, idp: req.idp, signal, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
+      // Before the daemon named the attempt there was no page to approve, and closing the connection ended it.
+      if (signal.aborted && (result.ok ? result.result.outcome === "cancelled" : result.code === "ABANDONED")) throw cancelled("You stopped the sign-in.");
       emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
     const reply = await exchangeDesktopRequest(client, req);
     emit(req.op === "service-disconnect" || req.op === "service-disconnect-review" ? desktopDisconnectReply(req, reply, opts.version) : desktopReply(reply, opts.version));
   } catch (e) {
+    // Stopped, and its work has ended. Whatever else went wrong keeps its own answer, also after a stop.
+    const stopped = isCancelled(e) ? e : signal.aborted && e instanceof CommandFailure && e.native?.code === "ABANDONED" ? cancelled() : undefined;
+    if (stopped) {
+      const { code, message, native } = stopped;
+      emit({ v: 1, event: "result", ok: false, error: { code, message, native } });
+      return;
+    }
     if (e instanceof CommandFailure && e.native && unsupportedDesktopRequest(e.native.code)) { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.
     if (isDiskFull(e)) {
@@ -1069,11 +1196,12 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     // A status read marks installed false only with no service receipt, and nativeDaemonPresence (install.ts) finding no service.
     const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false && noServiceShown(target);
     const stoppedByYou = stoppedService && statusRead && target !== undefined && intentionalStop(target);
-    const stoppedAccount = stoppedService && statusRead ? stoppedServiceAccountDetail(target?.home) : undefined;
+    // The sign-in stays on the computer when its service stops, and when it is removed.
+    const savedAccount = statusRead && code === "NOT_RUNNING" && target !== undefined ? stoppedServiceAccountDetail(target.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
     const endpointConflict = (req.op === "setup" || req.op === "install") && e instanceof EndpointRefusal && ["SOCKET_WRONG_OWNER", "PEER_UID_MISMATCH", "PEER_NOT_LOCK_OWNER"].includes(e.code);
     if (endpointConflict) {
-      emit({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: e.message, native: { code: "SOCKET_IN_USE" }, remedy: "choose Repair." } });
+      emit({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: e.message, native: { code: "SOCKET_IN_USE" }, remedy: "restart this computer, then try again." } });
       return;
     }
     const refusal = notAnswering && target && startedAt !== undefined ? attemptStartupRefusal(target.paths.state, startedAt) : undefined;
@@ -1092,11 +1220,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       : code === "UNSUPPORTED_PLATFORM" ? "This platform does not have the required native daemon support."
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."
-      : "The operation could not be completed, and no success is assumed. Settings shows the background service log.";
-    const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, terminalPathNote].filter(Boolean);
+      : "Cotal couldn't finish this and can't tell why. The log of the background service, in Settings, may say more.";
+    const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, pathNote].filter(Boolean);
     const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
-    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : noService ? { detail: { installed: false } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
+    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : noService || savedAccount ? { detail: { ...(noService ? { installed: false } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "restart the background service." : e.remedy, native } : {}),
     } });
   }
 }
@@ -1124,20 +1252,26 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 }
 
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
-type DesktopExchangeRequest = Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
+/** What only setup sends: take back what its own request turned on. */
+type SwitchUndo = { readonly op: "space-intent"; readonly space: string; readonly enabled: false; readonly undoes: string };
+type DesktopExchangeRequest = SwitchUndo | Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
 type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult | ServiceDisconnectReview> } : Frame : never;
 
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Exclude<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Extract<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>): Promise<DaemonResponse>;
-export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: DesktopExchangeRequest): Promise<DaemonResponse>;
+/** `id` names a request that another one speaks of later. */
+type ExchangeOptions = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly id?: string };
+export const requestId = (): string => randomUUID().replaceAll("-", "");
+
+export function exchangeDesktopRequest(opts: ExchangeOptions, request: Exclude<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
+export function exchangeDesktopRequest(opts: ExchangeOptions, request: Extract<DesktopExchangeRequest, { op: "logout-review" | "service-disconnect-review" }>): Promise<DaemonResponse>;
+export function exchangeDesktopRequest(opts: ExchangeOptions, request: DesktopExchangeRequest): Promise<DaemonResponse>;
 export async function exchangeDesktopRequest(
-  opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
+  opts: ExchangeOptions,
   request: DesktopExchangeRequest,
   onConversationCleanup?: () => void,
 ): Promise<DaemonResponse> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    const id = randomUUID().replaceAll("-", "");
+    const id = opts.id ?? requestId();
     if (request.op === "logout" && onConversationCleanup) {
       sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request, cleanupProgress: true }));
       return await readLogoutReply(sock, id, onConversationCleanup);

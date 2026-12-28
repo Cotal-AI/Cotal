@@ -86,6 +86,8 @@ After a Manager restart, inspect the same run before doing anything else. The Ma
 
 Resume uses the saved program, so omit `--file`. The run reuses recorded results for settled steps. If a start, answer, or resume isn't confirmed, list or inspect runs on the same Manager before trying again.
 
+A resume can record its activation before it restores pauses and migrated seats. If a journal read times out during that restoration, the attempt stops. If the broker recorded and acknowledged activation before the Manager's wait ended, the hosted reply can report it even when the attempt's status remains unconfirmed. Use `cotal run show <runId>` to inspect the journal and recorded status before trying again.
+
 ## An example program [#a-first-program]
 
 This example asks a planner for steps, pauses for a decision, then gives a builder a turn. If the builder reports that it's blocked, the planner gets another turn. To run it live, make sure your Manager can launch agent definitions named `planner` and `builder` and can create the builder's Git worktree `wt-1`. The checkpoint here records the decision but does not gate the build: the builder gets a turn even if the answer is no or the question expires. To require approval, check the result as in `review.js` before giving the builder a turn.
@@ -143,9 +145,11 @@ task's goal in its result, and `goal-result` reads its outcome. A helper with no
 name and its seat slot until its task ends or it is despawned.
 
 Jcode, OpenCode and pi helpers can take a once task. A Claude Code helper takes one when its
-startup shows channels on: Claude's development-channels prompt, then its notice that `server:cotal`
-messages reach the session. Without both, the spawn fails at startup and names the reason, and the
-task is cancelled without running. When a Claude Code helper has to stop itself, it ends the
+startup shows that the task can wake it. With Channels that is Claude's development-channels prompt,
+then its notice that `server:cotal` messages reach the session. Without Channels, Cotal's command
+module has to attach to the session, as for any
+[managed launch](connect-claude.mdx). Otherwise the spawn fails at startup and names the reason, and
+the task is cancelled without running. When a Claude Code helper has to stop itself, it ends the
 `claude` process it was launched as. If it cannot prove that process is still the one launched, it
 leaves it running until a person or its runtime stops it.
 

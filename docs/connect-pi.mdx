@@ -166,6 +166,7 @@ Pi's chat output is not automatically sent to peers; replies use `cotal_dm`, `co
 
 `cotal_inbox` returns and clears quiet ambient traffic.
 The driver keeps ownership of automatic messages, while focus recall remains read-only.
+With `peek: true`, the tool shows the queued automatic messages too and clears nothing.
 A partially configured managed control endpoint is refused.
 MCP sharing and raw launch options are also refused.
 
@@ -176,6 +177,10 @@ stack's folder as a `--skill` directory for that launch, so pi lists the stack's
 and description and reads a body only when the agent uses one. An agent whose persona names no stack
 gets none, and your own skill folders are not touched. See
 [Skill stacks](agent-files.mdx#skill-stacks).
+
+A managed seat reloads skills between turns and keeps its conversation and connection. If its
+session cannot reload, Cotal asks you to restart the agent. A personal skill with the
+same name can still be available after you switch off a package's copy.
 
 ## Continue [#see-also]
 

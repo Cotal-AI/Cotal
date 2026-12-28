@@ -10,7 +10,7 @@ import { assertLifecycleToken } from "@cotal-ai/core/subjects";
 import type { AgentAuthHealth } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } from "@cotal-ai/workspace/conversation-resume";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { exchangeWithRetry, type ExchangeLimits } from "./exchange-retry.js";
+import { exchangeWithRetry, failureCode, type ExchangeLimits } from "./exchange-retry.js";
 import { exchangeRateLimit, readAuthResponseJson } from "./response-json.js";
 import { loadAuthServiceInfo } from "./store-file.js";
 
@@ -120,10 +120,11 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
     try {
       res = await exchangeWithRetry((signal) => fetch(exchangeUrl, { method: "POST", headers, redirect: "manual", body: requestBody, signal }), EXCHANGE_LIMITS);
     } catch (e) {
+      const reason = [e instanceof Error ? e.message : String(e), failureCode(e)].filter((part) => part !== undefined).join(": ");
       throw new Error(
         remote
-          ? `agent-bearer: the pinned exchange did not answer at ${exchangeUrl} (${e instanceof Error ? e.message : String(e)})`
-          : `agent-bearer: the user-auth service did not answer at ${exchangeUrl.replace(/\/exchange$/, "")} (${e instanceof Error ? e.message : String(e)}) - restart it with \`cotal up\``,
+          ? `agent-bearer: the pinned exchange did not answer at ${exchangeUrl} (${reason})`
+          : `agent-bearer: the user-auth service did not answer at ${exchangeUrl.replace(/\/exchange$/, "")} (${reason}) - restart it with \`cotal up\``,
       );
     }
     if (res.status >= 300 && res.status < 400)

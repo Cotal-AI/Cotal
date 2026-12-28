@@ -14,12 +14,18 @@ import { existsSync, rmSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
 import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors } from "./agents.js";
 import { verifyHostedHandoff } from "./manager-adoption.js";
-import type { hostedManagerChildren } from "./manager-children.js";
+import { HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
+import type { GenerationRetries } from "./generation-retry.js";
+import { ownStart } from "./manager-status.js";
 import type { Live } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
-import { ManagerStartupError, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import type { HostedAgents, HostedManager } from "./protocol.js";
+
+export class HostedManagerRefusal extends Error {
+  constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
+}
 
 export async function retainedManagerSpaces(login: { owner: string } | undefined, attachingUnits: Promise<void> | undefined, blockedUnits: ReadonlyMap<string, string>, live: ReadonlyMap<string, Live>): Promise<string[]> {
   await attachingUnits;
@@ -34,13 +40,13 @@ export async function retainedManagerSpaces(login: { owner: string } | undefined
   return spaces;
 }
 
-export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1]): Promise<boolean> {
+export async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Parameters<typeof verifyHostedHandoff>[0], blockedUnits: Parameters<typeof verifyHostedHandoff>[1], ahead: Parameters<typeof verifyHostedHandoff>[2]): Promise<boolean> {
   const layout = await import("./runtime-layout.js");
   if (!independentUnits || layout.linkedLinuxRuntime() || layout.linkedCheckout()) return false;
   if (generationPending()) throw new Error("another generation transition is in progress");
   begin();
   try {
-    if (await verifyHostedHandoff(live, blockedUnits)) return true;
+    if (await verifyHostedHandoff(live, blockedUnits, ahead)) return true;
   } catch (error) { abort(); throw error; }
   abort(); return false;
 }
@@ -67,6 +73,67 @@ export async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, s
     }, () => false).finally(() => { l.refreshingConnectors = undefined; });
   }));
   if (changed.some(Boolean)) notify();
+}
+
+type ApplicationRefresh = {
+  command: (text: string) => string;
+  generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"];
+  generationAttempts: Map<ManagerChild, string>;
+  retries: GenerationRetries;
+  pending: () => boolean;
+  refusal: (space: string) => Error;
+  stopChild: (l: Live) => Promise<unknown>;
+  launch: (l: Live) => Promise<HostedManager>;
+  observe: (l: Live) => void;
+  /** Called once the Manager's new start is under way. */
+  begun: () => void;
+};
+
+export async function refreshHostedApplications(l: Live, child: ManagerChild, deps: ApplicationRefresh): Promise<HostedManager> {
+  const { command, generationCall, generationAttempts, retries, pending, refusal, stopChild, launch, observe, begun } = deps;
+  const { space } = l.view;
+  const work = await generationCall(child, randomUUID(), "inspect");
+  const changed = () => new Error("the hosted Manager changed before its applications could be refreshed");
+  if (work === undefined || l.child !== child) throw changed();
+  if (work.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, work.runId).message };
+  if (work.seats > 0) throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${work.seats} active seat(s); its applications cannot be refreshed`, command(`stop the seats through Manager ${l.view.instanceId} in space ${space}, then run \`cotal daemon setup --space ${space}\``));
+  if (pending() || generationAttempts.has(child) || l.refreshingApplications) throw refusal(space);
+  l.stopping = true;
+  if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
+  // Restart preparation waits for this attempt's rollback or retirement before using the child.
+  return l.refreshingApplications = (async () => {
+    let attempt: string | undefined, relaunched = false;
+    try {
+      await l.healthTask;
+      if (pending() || generationAttempts.has(child)) throw refusal(space);
+      if (l.child !== child) throw changed();
+      attempt = randomUUID();
+      retries.local(attempt); generationAttempts.set(child, attempt); // Holds this space's Manager only.
+      const prepared = await generationCall(child, attempt, "prepare");
+      if (prepared?.workflowsActive) return { ...l.view, reason: new HostedWorkflowsActive(space, prepared.runId).message };
+      if (pending()) throw refusal(space);
+      if (l.child !== child) throw changed();
+      await stopChild(l);
+      generationAttempts.delete(child);
+      l.stopping = false;
+      l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
+      l.starting = ownStart(l, launch(l).catch((error: unknown) => { l.startupFailure = managerStartupCode(error); throw error; }));
+      relaunched = true;
+      begun();
+      return await l.starting;
+    } finally {
+      // From its new start on, `stopping` is set by whoever turns the space off meanwhile.
+      if (!relaunched) l.stopping = false;
+      if (l.child === child) {
+        try {
+          if (attempt !== undefined) {
+            try { await generationCall(child, attempt, "abort"); retries.settle(child, attempt); }
+            catch (error) { retries.keep(child, attempt, error); throw error; }
+          }
+        } finally { observe(l); }
+      }
+    }
+  })().finally(() => { l.refreshingApplications = undefined; });
 }
 
 /** No child alone is insufficient: an earlier or unverified host can leave agents behind. */
@@ -101,7 +168,9 @@ function limitAgentInventory(observations: HostedAgents[]): HostedAgents[] {
 export async function hostedAgentInventory(home: string, cachedOnly: boolean, attachingUnits: Promise<void> | undefined, live: ReadonlyMap<string, Live>, blockedUnits: ReadonlyMap<string, string>): Promise<HostedAgents[]> {
   if (attachingUnits) await attachingUnits;
   const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
-    if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
+    // Until a started Manager answers, the kept list is the one of the Manager before it.
+    const unanswered = l.starting !== undefined && l.view.state !== "answering";
+    if (cachedOnly && l.agents && l.child && !l.stopping && !unanswered) return l.agents;
     const child = l.child;
     const space = l.view.space;
     if (!blockedUnits.has(space) && refusedWithoutHost(home, l)) return { space, observedAt: new Date().toISOString(), state: "read" as const, agents: [] };
@@ -110,15 +179,17 @@ export async function hostedAgentInventory(home: string, cachedOnly: boolean, at
     try {
       // The launch already reads inventory after readiness. A booting child does not
       // answer this IPC, so status must not wait for its inventory timeout.
-      if (!child || (l.starting && l.view.state !== "answering")) throw new Error("Manager unavailable");
+      if (!child || unanswered) throw new Error("Manager unavailable");
       const agents = await readHostedAgents(child);
       if (l.child !== child || l.stopping) throw new Error("Manager changed");
       const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "read" as const, agents };
       l.agents = row;
       return row;
     } catch {
-      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const, message: "Could not read agents for this space.", ...(notRunning ? { starting: true as const } : {}) };
-      l.agents = row;
+      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const,
+        ...(notRunning ? { message: "The Manager of this space is starting. Its agents are listed once it answers.", starting: true as const } : { message: "Could not read agents for this space." }) };
+      // Kept only while it says something about this child. A move that gives up leaves the child and its last list in place.
+      if (l.child === child && !l.stopping) l.agents = row;
       return row;
     }
   }));
@@ -199,7 +270,7 @@ export async function repairHostedManagerCleanup({ home, space, options, attachi
   if (blockedUnits.has(space) || live.get(space)?.child) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager must be verified dead before repairing its registration" } };
   if (!options?.expected && status(space).registrationCleanup === "pending" && !status(space).hostingIntent) {
     try { await disconnect(space); }
-    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Repair could not finish this step.", detail: safeDiagnostic(String(error)) } }; }
+    catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Cotal couldn't finish this step.", detail: safeDiagnostic(String(error)) } }; }
     return { ...status(space), repair: { state: "removed", message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
   }
   const deps = staleCleanupDeps(home, space);

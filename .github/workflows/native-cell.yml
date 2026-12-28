@@ -61,6 +61,50 @@ jobs:
           if errorlevel 1 exit /b 1
           node packages/workspace/scripts/build-native.mjs
           if errorlevel 1 exit /b 1
+      - name: Cache nats-server
+        id: nats
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/nats-bin
+          key: nats-server-v2.12.12-${{ runner.os }}-${{ runner.arch }}-verified
+      # Checksum-pinned, from the release's SHA256SUMS.
+      - name: Install nats-server
+        if: steps.nats.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        run: |
+          NATS_VERSION=v2.12.12
+          case "${{ runner.os }}-${{ runner.arch }}" in
+            Linux-X64) NAME=linux-amd64 SHA256=0ade8c59f966a37b9898e5f9ae408ad47f64e529423d3d07330848f4c3bb9300 ;;
+            macOS-ARM64) NAME=darwin-arm64 SHA256=19981a9c7234fc1182c913f4590c2feb8704eb67dae0d7682c9aeba3b524cc8f ;;
+            *) echo "::error::no pinned nats-server for ${{ runner.os }}-${{ runner.arch }}"; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/nats-server-${NATS_VERSION}-${NAME}.tar.gz" -o "$RUNNER_TEMP/nats-server.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/nats-server.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/nats-server.tar.gz" -C "$RUNNER_TEMP"
+          mkdir -p ~/nats-bin
+          install "$RUNNER_TEMP/nats-server-${NATS_VERSION}-${NAME}/nats-server" ~/nats-bin/nats-server
+      - name: Install nats-server (Windows)
+        if: steps.nats.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ("${{ runner.arch }}" -ne "X64") { Write-Output "::error::no pinned nats-server for Windows-${{ runner.arch }}"; exit 1 }
+          $NatsVersion = "v2.12.12"
+          $Sha256 = "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e"
+          $Name = "nats-server-$NatsVersion-windows-amd64"
+          $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/$NatsVersion/$Name.zip" -OutFile $Zip
+          $Actual = (Get-FileHash $Zip -Algorithm SHA256).Hash
+          if ($Actual -ne $Sha256) { throw "nats-server zip checksum mismatch: got $Actual expected $Sha256" }
+          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
+          New-Item -ItemType Directory -Force -Path "$HOME\nats-bin" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\$Name\nats-server.exe" "$HOME\nats-bin\nats-server.exe" -Force
+      - name: nats-server on PATH
+        if: runner.os != 'Windows'
+        run: echo "$HOME/nats-bin" >> "$GITHUB_PATH"
+      - name: nats-server on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "$HOME\nats-bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter "cotal-ai..." build
       - name: Stage the seeded connectors

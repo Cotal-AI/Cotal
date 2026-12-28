@@ -17,6 +17,7 @@ Var CotalCopyRetry
 Var CotalSkipped
 Var CotalLastCheck
 Var CotalNotOwner
+Var CotalFinishRun
 
 Function CotalSetupMessage
   ClearErrors
@@ -306,10 +307,26 @@ FunctionEnd
     FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"updated$\",$\"code$\":0,$\"message$\":$\"Cotal is installed. No background service was installed.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"${VERSION}$\"}'
     FileClose $0
   ${Else}
+    StrCpy $CotalFinishRun 0
+    cotal_finish:
+    IntOp $CotalFinishRun $CotalFinishRun + 1
     Call CotalClearPhaseResult
     StrCpy $CotalPhase "finish"
+    ; The bar is full by now, and the last line on it is the template's about the folder's size. This step can take a minute.
+    DetailPrint "Checking the new files and the background service."
     nsExec::ExecToLog /TIMEOUT=360000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" finish "$INSTDIR" "${VERSION}"'
     Pop $CotalCode
+    ; The helper always leaves a result. Without one, something on this computer ended it partway, and its exit code can then be 0.
+    ; The files are all in place and this step only checks and starts them, so it runs once more before setup gives up.
+    ${IfNot} ${FileExists} "$LOCALAPPDATA\CotalSetup\result.json"
+      ${If} $CotalFinishRun < 2
+      ${AndIf} $CotalCode != "timeout"
+        Goto cotal_finish
+      ${EndIf}
+      ${If} $CotalCode == "0"
+        StrCpy $CotalCode "0 without a result"
+      ${EndIf}
+    ${EndIf}
     Call CotalHelperExit
     ${If} $CotalCode == "23"
       Call CotalSetupMessage

@@ -70,7 +70,10 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
       if (allowUnattested) return false;
       return deny("no longer names the original parent grant");
     }
-    assertBound(link.grantOccurrence, parent, row, { ...link.child, ...link.ceiling }, enabled);
+    const child = read(link.child.owner, link.child.actor);
+    const grant = child?.restrictionRevision !== undefined && child.lifecycleUid === link.child.lifecycleUid &&
+      child.originalDelegation?.grantOccurrence === link.grantOccurrence ? ceilingOf(child) : link.ceiling;
+    assertBound(link.grantOccurrence, parent, row, { ...link.child, ...grant }, enabled);
     if (isIndependentDelegationRoot(row)) return true;
     if (!row.originalDelegation) {
       if (allowUnattested) return false;

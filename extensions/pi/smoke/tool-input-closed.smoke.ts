@@ -16,7 +16,8 @@
  * WHAT THIS FILE ASSERTS, against the parameters handed to the real `pi.registerTool`:
  *   1. tools with arguments are actually registered   <- the control
  *   2. every one of them carries `additionalProperties: false`
- *   3. a JSON round-trip of every tool's parameters carries only JSON Schema keywords
+ *   3. `cotal_inbox` takes `peek` and nothing else, and a peek shows the queued automatic messages
+ *   4. a JSON round-trip of every tool's parameters carries only JSON Schema keywords
  *      (no `~standard` brand or other vendor member survives stringify — #1835)
  *
  * WHAT IT DOES NOT COVER: the refusal itself. pi's validator is pi's, not ours, and it is not in
@@ -26,7 +27,7 @@
  * Run: pnpm smoke:pi-tool-closed
  */
 import { configFromEnv } from "@cotal-ai/connector-core";
-import type { MeshAgent } from "@cotal-ai/connector-core";
+import type { InboxItem, InboxScope, MeshAgent } from "@cotal-ai/connector-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerCotalTools } from "../src/tools.js";
 
@@ -56,7 +57,7 @@ const check = (label: string, ok: boolean, extra?: unknown): void => {
   console.log(`  FAIL  ${label}${extra !== undefined ? ` — ${JSON.stringify(extra)}` : ""}`);
 };
 
-type Registered = { name: string; parameters: { properties?: Record<string, unknown>; additionalProperties?: unknown } };
+type Registered = { name: string; execute: (id: string, params: unknown) => Promise<{ content: { text?: string }[] }>; parameters: { properties?: Record<string, unknown>; additionalProperties?: unknown } };
 const registered: Registered[] = [];
 const pi = { registerTool: (def: Registered) => { registered.push(def); } } as unknown as ExtensionAPI;
 const agent = new Proxy({} as MeshAgent, {
@@ -76,6 +77,22 @@ check("tools with arguments AND zero-argument tools are both registered, so neit
 const open = registered.filter((d) => d.parameters.additionalProperties !== false);
 check(`EVERY pi tool is registered CLOSED, zero-argument ones included (${registered.length} tools, ${zeroArg.length} zero-argument)`,
   open.length === 0, { open: open.map((d) => d.name) });
+
+{
+  const items: InboxItem[] = [{ id: "dm", recvKey: "dm", ts: 1, fromId: "d", fromName: "Direct", kind: "dm", mentionsMe: false, historical: false, text: "dm body" }];
+  const cleared: string[] = [];
+  const seen = (scope: InboxScope = "all") => scope === "pull-only" ? [] : items;
+  const busy = { attention: "open", connected: true, transportConnected: true, connectionState: "ready", peekInbox: seen, inboxPreview: seen, inboxKeys: (scope?: InboxScope) => seen(scope).map((item) => item.recvKey),
+    takeChosen: async (scope: InboxScope, choose: (preview: InboxItem[]) => readonly InboxItem[]) => choose(seen(scope)), heldTakes: () => ({ count: 0 }), inboxCount: (scope?: InboxScope) => seen(scope).length,
+    drainInboxDeliveries: (keys: readonly string[]) => { cleared.push(...keys); return { items: [], missingKeys: [] }; }, answersQuestion: () => false } as unknown as MeshAgent;
+  const tools: Registered[] = [];
+  registerCotalTools({ registerTool: (def: Registered) => { tools.push(def); } } as unknown as ExtensionAPI, busy, configFromEnv());
+  const inbox = tools.find((tool) => tool.name === "cotal_inbox")!;
+  const ask = async (params: object) => (await inbox.execute("call", params)).content.map((part) => part.text ?? "").join("");
+  const empty = await ask({}), peeked = await ask({ peek: true });
+  check("an empty pull names the queued automatic message and the peek that shows it", Object.keys(inbox.parameters.properties ?? {}).join() === "peek" && empty.includes("1 connector-managed automatic message is still queued; peek to read it now"), { parameters: inbox.parameters, empty });
+  check("a peek shows it and clears nothing", peeked.includes("dm body") && cleared.length === 0, { peeked, cleared });
+}
 
 // JSON Schema keywords at any depth (draft 2020-12 plus the common applicator/validation
 // vocabulary). Everything else in a JSON round-trip is a stray brand or vendor member a strict

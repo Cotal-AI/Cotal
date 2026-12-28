@@ -36,8 +36,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
-import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock } from "@cotal-ai/workspace";
+import { isCredentialTransportUrl, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock, keepPrivateDir } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -185,6 +185,11 @@ export class IdpDeviceApprovalDeniedError extends Error {}
 
 /** The device approval grant expired without a session. An unanswered provider is a separate failure. */
 export class IdpDeviceCodeExpiredError extends Error {}
+
+/** `idp-sessions.json` or `space-catalogs.json` on this computer can't be read or is damaged. No provider said so. */
+export class SavedAccountsUnreadableError extends Error {
+  constructor(message: string, readonly path?: string) { super(message); }
+}
 
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
 export class IdpSessionRejectedError extends Error {
@@ -707,15 +712,15 @@ function readCatalogsFile(dir: string): CatalogsFile {
   try {
     parsed = JSON.parse(readFileSync(path, "utf8")) as CatalogsFile;
   } catch (e) {
-    throw new Error(`${path}: the space catalog cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal sync\``);
+    throw new SavedAccountsUnreadableError(`${path}: the space catalog cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal sync\``, path);
   }
   if (parsed?.ver !== CATALOG_VER || parsed.accounts === null || typeof parsed.accounts !== "object" || Array.isArray(parsed.accounts))
-    throw new Error(`${path}: malformed or unsupported space catalog cache`);
+    throw new SavedAccountsUnreadableError(`${path}: malformed or unsupported space catalog cache`, path);
   return parsed;
 }
 
 function writeCatalogsFile(dir: string, file: CatalogsFile): void {
-  mkSecretDir(dir);
+  keepPrivateDir(dir);
   writeSecretFileAtomic(join(dir, CATALOG_FILE), JSON.stringify(file, null, 2));
 }
 
@@ -825,13 +830,28 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
   });
 }
 
+type AccountMachineMetadata = { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
+/** The most bytes the account host reads in one registration. */
+const REGISTRATION_MAX_BYTES = 16384;
+
+/** The registration, small enough for the host. What the account can do without goes first: the
+ *  message of each Manager start failure, then those failures, then the Repair answer. */
+function registrationBody(metadata: AccountMachineMetadata): { body: string; repairOmitted: boolean } {
+  const { managerStartFailures, repair, ...rest } = metadata;
+  const brief = managerStartFailures?.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
+  const bodies = [metadata, { ...metadata, managerStartFailures: brief }, { ...rest, repair }, { ...rest, managerStartFailures: brief }, rest].map((value) => JSON.stringify(value));
+  const chosen = bodies.findIndex((body) => Buffer.byteLength(body, "utf8") <= REGISTRATION_MAX_BYTES);
+  if (chosen < 0) throw new Error(`invalid computer registration exceeds ${REGISTRATION_MAX_BYTES} bytes`);
+  return { body: bodies[chosen]!, repairOmitted: repair !== undefined && chosen > 2 };
+}
+
 /** Call only the account-computer routes on the signed-in provider's origin. */
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
-  metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
+  metadata?: AccountMachineMetadata;
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
-}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
+}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number; repairOmitted?: true }> {
   const idp = normalizeIdpUrl(opts.idpUrl);
   if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
   const session = requireIdpSession(opts.dir, idp);
@@ -842,23 +862,15 @@ export async function requestAccountMachine(opts: {
   const headers: Record<string, string> = { authorization: `Bearer ${session.token}` };
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.method === "PUT") headers["content-type"] = "application/json";
-  let body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : opts.metadata) : undefined;
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384 && !opts.intent && opts.metadata?.managerStartFailures) {
-    const managerStartFailures = opts.metadata.managerStartFailures.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
-    body = JSON.stringify({ ...opts.metadata, managerStartFailures });
-    if (Buffer.byteLength(body, "utf8") > 16384) {
-      const { managerStartFailures: _, ...original } = opts.metadata;
-      body = JSON.stringify(original);
-    }
-  }
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384) throw new Error("invalid computer registration exceeds 16384 bytes");
+  const registration = opts.method === "PUT" && !opts.intent ? registrationBody(opts.metadata!) : undefined;
+  const body = opts.intent ? JSON.stringify({ enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision }) : registration?.body;
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
   // A refusal can name a removed computer. Other error bodies stay unread.
   const errorBody = !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)
     ? await readAccountRefusal(response) : undefined;
   const retryAfterMs = response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined;
-  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), ...(registration?.repairOmitted ? { repairOmitted: true } : {}) };
 }
 
 /** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */
@@ -960,7 +972,9 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     const results: AuthSpaceCatalogResult[] = [];
     let changed = false;
     for (const idpUrl of idps) {
-      let session = loadIdpSession(opts.dir, idpUrl)!;
+      let session = loadIdpSession(opts.dir, idpUrl);
+      // Signed out by another process since the lock was taken, for example while an account before this one was refreshed.
+      if (!session) { if (requested) throw signedOut(); continue; }
       if (!session.sub) {
         const tokenResult = await fetchIdpJwtResponse(idpUrl, session.token);
         const claims = decodeJwt(tokenResult.jwt);
@@ -1061,12 +1075,16 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
           file.accounts[key] = state;
           changed = true;
         }
+        // A saved record that lost one of these doesn't say which account it is. The failure names it by its sign-in, which writes a new
+        // record in the Cotal home it runs in.
+        const damaged = [state.idpUrl, state.issuer, state.sub, state.ownerKey].some((value) => typeof value !== "string" || value === "");
+        const message = e instanceof Error ? e.message : String(e);
         const result: AuthSpaceCatalogResult = {
-          account: accountView(state),
+          account: damaged ? { idpUrl, issuer: new URL(idpUrl).origin, sub, ownerKey: key } : accountView(state),
           state: "failed",
           ...(state.snapshot !== undefined ? { snapshot: state.snapshot } : {}),
           ...(state.fetchedAt ? { fetchedAt: state.fetchedAt } : {}),
-          error: e instanceof Error ? e.message : String(e),
+          error: damaged ? `the saved record of this account in ${join(opts.dir, CATALOG_FILE)} is damaged (${message}) - run \`${loginRecoveryCommand(idpUrl)}\` to sign in again, with COTAL_HOME set to the file's folder if that isn't your own Cotal folder` : message,
           ...(e instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
           ...(ongoing ? { ongoing: true } : {}),
         };
@@ -1135,19 +1153,19 @@ function readSessionsFile(dir: string): SessionsFile {
     parsed = JSON.parse(readFileSync(f, "utf8")) as SessionsFile;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ver: SESSIONS_VER, sessions: {} };
-    throw new Error(`${f}: the session cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal login\` again`);
+    throw new SavedAccountsUnreadableError(`${f}: the session cache is not valid JSON (${e instanceof Error ? e.message : String(e)}) - delete it and run \`cotal login\` again`, f);
   }
   if (parsed === null || typeof parsed !== "object")
-    throw new Error(`${f}: the session cache is not a JSON object - delete it and run \`cotal login\` again`);
+    throw new SavedAccountsUnreadableError(`${f}: the session cache is not a JSON object - delete it and run \`cotal login\` again`, f);
   if (parsed.ver !== SESSIONS_VER)
-    throw new Error(`${f}: unknown version ${String(parsed.ver)} (expected ${SESSIONS_VER}) - refusing to guess at a credential file`);
+    throw new SavedAccountsUnreadableError(`${f}: unknown version ${String(parsed.ver)} (expected ${SESSIONS_VER}) - refusing to guess at a credential file`, f);
   if (parsed.sessions === null || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions))
-    throw new Error(`${f}: malformed sessions map`);
+    throw new SavedAccountsUnreadableError(`${f}: malformed sessions map`, f);
   for (const [idp, session] of Object.entries(parsed.sessions)) {
-    if (normalizeIdpUrl(idp) !== idp || !session || typeof session !== "object" || Array.isArray(session)
+    if (!checkIdpUrl(idp).ok || normalizeIdpUrl(idp) !== idp || !session || typeof session !== "object" || Array.isArray(session)
       || typeof session.token !== "string" || !session.token
       || typeof session.expiresAt !== "number" || !Number.isFinite(session.expiresAt))
-      throw new Error(`${f}: malformed session record`);
+      throw new SavedAccountsUnreadableError(`${f}: malformed session record`, f);
   }
   return parsed;
 }
@@ -1188,7 +1206,7 @@ const sessionLocks = new Set<string>();
 export function withIdpSessionLock<T>(dir: string, run: () => T): T {
   const path = resolve(dir, "idp-sessions.lock");
   if (sessionLocks.has(path)) return run();
-  mkSecretDir(dir);
+  keepPrivateDir(dir);
   const lock = acquireLock(path, { label: "IdP session cache", waitMs: 5000 });
   sessionLocks.add(path);
   try { return run(); }
@@ -1208,7 +1226,7 @@ function saveIdpSessionLocked(dir: string, idpUrl: string, session: IdpSession):
     ...(session.label ? { label: session.label } : {}),
     ...(session.name ? { name: session.name } : {}),
   };
-  mkSecretDir(dir); // harden the dir BEFORE the secret lands (0700 POSIX, private ACL win32)
+  keepPrivateDir(dir); // harden the dir BEFORE the secret lands (0700 POSIX, private ACL win32)
   writeSecretFileAtomic(join(dir, SESSIONS_FILE), JSON.stringify(file, null, 2));
 }
 
@@ -1223,7 +1241,7 @@ function deleteIdpSessionLocked(dir: string, idpUrl: string): boolean {
   const file = readSessionsFile(dir);
   if (!(key in file.sessions)) return false;
   delete file.sessions[key];
-  mkSecretDir(dir);
+  keepPrivateDir(dir);
   writeSecretFileAtomic(join(dir, SESSIONS_FILE), JSON.stringify(file, null, 2));
   return true;
 }

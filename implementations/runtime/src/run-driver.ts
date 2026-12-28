@@ -43,6 +43,7 @@ import {
   RunNotResumable,
   RunAlreadyStarted,
   RunJournalPrefixTruncated,
+  RunJournalReplayIncomplete,
 } from "@cotal-ai/core";
 import { TimeoutError, RequestError, ConnectionError, type NatsConnection } from "@nats-io/transport-node";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
@@ -66,9 +67,10 @@ import {
   type RunPins,
   type EffectCeilings,
   type RunResult,
+  type RunOptions,
 } from "@cotal-ai/lang";
 import { runOnHostedEngine } from "./engine-host.js";
-import { RunJournalStore, RunJournalUnavailable, replayOwnJournal } from "./journal-store.js";
+import { isJournalReadClose, isJournalReadTimeout, RunJournalStore, RunJournalUnavailable, replayOwnJournal, ResumeJournalReadInterrupted } from "./journal-store.js";
 import type { SeatEnd } from "./mesh-handler-support.js";
 import { releasableSeats } from "./run-scope-authority.js";
 
@@ -89,6 +91,7 @@ interface HostedEngineRequest {
     readonly runId: string;
     readonly handler: EffectHandler;
     readonly shouldStop: () => string | undefined;
+    readonly beforeEffect?: RunOptions["beforeEffect"];
     readonly cancellation?: RootCancellationSource;
     readonly pins: RunPins;
     readonly seed?: string;
@@ -118,6 +121,7 @@ const hostedEngineRun = (r: HostedEngineRequest): Promise<RunResult> =>
     entries: r.entries,
     ...(r.resultBytes !== undefined ? { resultBytes: r.resultBytes } : {}),
     shouldStop: r.options.shouldStop,
+    ...(r.options.beforeEffect !== undefined ? { beforeEffect: r.options.beforeEffect } : {}),
     ...(r.options.cancellation !== undefined ? { cancellation: r.options.cancellation } : {}),
     ...(r.options.file !== undefined ? { file: r.options.file } : {}),
     ...(r.options.seed !== undefined ? { seed: r.options.seed } : {}),
@@ -185,7 +189,12 @@ class RunRecordMalformed extends Error {
  * including on diagnostic paths.
  */
 async function noRecordToResume(js: JetStreamClient, jsm: JetStreamManager, req: DriveRequest): Promise<Error> {
-  const replay = await replayOwnJournal(js, jsm, req.space, req.runId, req.lease.takeoverId);
+  const replay = await replayOwnJournal(js, jsm, req.space, req.runId, req.lease.takeoverId).catch((error: unknown) => {
+    if (isJournalReadTimeout(error) || req.diagnosticCloseSignal?.aborted && isJournalReadClose(error))
+      return new ResumeJournalReadInterrupted(req.runId, "diagnostic", error);
+    throw error;
+  });
+  if (replay instanceof ResumeJournalReadInterrupted) return replay;
   const journalled = replay.records.length !== 0;
   if (!journalled) return new RunNotResumable(req.runId, wfjSubject(req.space, req.runId));
   return new Error(
@@ -255,9 +264,20 @@ export interface RunLease {
  */
 export class PauseToken {
   private why: string | undefined;
+  private moving = false;
 
   pause(reason: string): void {
     this.why ??= reason;
+  }
+
+  /** Pause for a move to another Manager, which takes back the runs it finds recorded `running`. */
+  handOver(reason: string): void {
+    this.moving = true;
+    this.pause(reason);
+  }
+
+  get handover(): boolean {
+    return this.moving;
   }
 
   get reason(): string | undefined {
@@ -311,12 +331,17 @@ export interface DriveRequest {
   readonly workExpiry?: number;
   /** An operator's pause, honoured at the next effect boundary. */
   readonly pause?: PauseToken;
+  /** Releases the run before a chosen kind of live effect. See {@link RunOptions.beforeEffect}. */
+  readonly beforeEffect?: RunOptions["beforeEffect"];
   /** Where the program's `log(...)` lines go. They are not journalled. */
   readonly onLog?: (line: { readonly scope: string; readonly values: readonly unknown[] }) => void;
   /** Root cancellation established by the hosting manager after observing its durable marker. */
   readonly cancellation?: RootCancellationSource;
   /** Shared host observation for classifying a revoked channel effect before root signalling. */
   readonly cancellationObserved?: () => string | undefined;
+  /** Observes the broker acknowledgment of this attempt's journal activation. */
+  readonly onJournalActivated?: () => void;
+  readonly diagnosticCloseSignal?: AbortSignal;
   /**
    * Repair external state bound to the PREVIOUS holder, once this driver holds the run and before
    * the program is resumed.
@@ -591,7 +616,7 @@ async function drive(
     engine = served;
   }
 
-  let appender;
+  let appender, replayed = false;
   try {
     appender = await activateRun(js, jsm, {
       space: req.space,
@@ -603,21 +628,26 @@ async function drive(
       at: req.handler.now(),
       expect,
     }, {
+      beforeRetry: () => { replayed = false; }, // The round before wrote nothing.
       // BETWEEN the replay and the activation, which is the only place this check is worth
       // anything: an activation appended over a rolled-back head is another record written into a
       // journal already known to be wrong, at an ordinal the deleted records already used.
       onReplayed: (replay) => {
+        replayed = true;
         assertJournalTailIntact(req.runId, recordedStatus, lastOrdinal(replay.records));
       },
     });
   } catch (e) {
     // Every one of these means "this driver does not hold this run", and none of them is a fact
     // about the program. A caller that treated them as a run result would be recording a conclusion
-    // about work it never saw.
-    if (isNotOurs(e)) return { status: "released", reason: e as Error };
+    // about work it never saw. A journal that did not arrive whole or in time is the same: nothing
+    // was written. Once it has arrived, a timeout is an activation that may have landed, and is raised.
+    if (isNotOurs(e) || !replayed && (e instanceof RunJournalReplayIncomplete || e instanceof TimeoutError))
+      return { status: "released", reason: e as Error };
     throw e;
   }
 
+  req.onJournalActivated?.();
   const resumed = appender.steps() as readonly JournalEntry[];
   // THE TAIL ANCHOR FOLLOWS EVERY APPEND once the run is noted `running`, so a record appended
   // since this activation is covered before the program acts on it. Unset until then: the spec
@@ -628,28 +658,8 @@ async function drive(
   });
   let flipped: ReadonlySet<string>;
   try {
-    // The explicit callback wins; otherwise a handler that declares `adopted` repairs its own state.
-    // The default is the point: the hook was optional AND unwired, which is indistinguishable at
-    // runtime from a driver that has nothing to repair.
-    const adopt = req.onActivated ?? adoptionOf(req.handler)?.adopted.bind(req.handler);
-    if (adopt !== undefined) await adopt(resumed);
-    // The seats a committed migration kept for this program (`--adopt`), handed to the handler
-    // before the program runs so its next spawn of that persona receives one. Only on a resume: a
-    // fresh run has no migration behind it.
-    if (expect === "existing") {
-      const seats = seatAdoptionOf(req.handler);
-      if (seats !== undefined) {
-        await seats.restoreMigratedSeats(resumed);
-      }
-    }
-
-    // ADOPTION-TIME discharge, the recovery half of the `cancel.issued` stages: a crash between a
-    // scope's cancel record and its discharge leaves the losers' external state live — a seat still
-    // up in its worktree, a pause still armed — for as long as the resumed run keeps running. The
-    // completion sweep alone would wait until the END of a run that may hold the lease for hours,
-    // so recovery re-issues the owed cancellations before the engine performs any new step.
-    // Idempotent by the plane, exactly as the completion sweep is; an empty or fully-issued prefix
-    // is a no-op, so a fresh run pays nothing.
+    await restoreActivatedRun(req, expect, resumed);
+    // Re-issue owed cancellations before the first new step rather than waiting for completion.
     flipped = new Set(await dischargeCancellations(resumed, store, req.handler));
   } catch (e) {
     // The same grading the engine's own failures get below, because these two run on the far side
@@ -658,6 +668,7 @@ async function drive(
     // pause. Both used to escape `drive()` raw, out of a function whose whole contract is that
     // losing a run is an answer; a takeover between the activation and the first note was a crash.
     if (e instanceof JournalAppendRejected || isNotOurs(e)) return { status: "released", reason: e as Error };
+    if (expect === "existing" && e instanceof ResumeJournalReadInterrupted) return { status: "released", reason: e };
     throw e;
   }
   // The prefix the barrier validated and activated on, not a second read of the subject — with
@@ -690,6 +701,7 @@ async function drive(
     runId: req.runId,
     handler: req.handler,
     shouldStop,
+    ...(req.beforeEffect !== undefined ? { beforeEffect: req.beforeEffect } : {}),
     ...(req.cancellation !== undefined ? { cancellation: req.cancellation } : {}),
     pins,
     ...(req.seed !== undefined ? { seed: req.seed } : {}),
@@ -815,6 +827,21 @@ async function drive(
   }
 }
 
+async function restoreActivatedRun(
+  req: DriveRequest,
+  expect: "new" | "existing",
+  resumed: readonly JournalEntry[],
+): Promise<void> {
+  // The explicit callback wins; otherwise a handler that declares `adopted` repairs its own state.
+  const adopt = req.onActivated ?? adoptionOf(req.handler)?.adopted.bind(req.handler);
+  if (adopt !== undefined) await adopt(resumed);
+  // A committed migration can leave seats for the resumed program's next spawn of that persona.
+  if (expect === "existing") {
+    const seats = seatAdoptionOf(req.handler);
+    if (seats !== undefined) await seats.restoreMigratedSeats(resumed);
+  }
+}
+
 function isNotOurs(e: unknown): boolean {
   return (
     e instanceof RunSuperseded ||
@@ -873,6 +900,13 @@ function isBrokerInterruption(e: unknown): boolean {
   return e instanceof TimeoutError || e instanceof ConnectionError || requestError?.isNoResponders() === true;
 }
 
+/** The status to write now. A run that is being handed over stays `running` where its attempt would record
+ *  it `released`, or the next Manager would not take it back. A cancelled run is released all the same. */
+function statusNow(req: DriveRequest, state: RunStatusValue["state"]): RunStatusValue["state"] {
+  const cancelled = req.cancellation?.reason !== undefined || req.cancellationObserved?.() !== undefined;
+  return state === "released" && req.pause?.handover === true && !cancelled ? "running" : state;
+}
+
 /**
  * Persist the terminal projection without replacing the engine's answer with a store error.
  * A hosted attempt retains its connection while transport failures are retried. Every retry
@@ -897,15 +931,20 @@ async function noteFinal(
         if (current?.spec.revision !== observedSpecRevision || status === undefined
           || status.value.holder !== req.lease.holder || status.value.epoch !== req.lease.epoch
           || status.value.fencingToken !== req.lease.fencingToken) return false;
-        // An acknowledged-late terminal write needs no second write. A terminal record is
-        // never reopened, and a higher tail anchor must not be rolled back by this attempt.
-        if (status.value.state !== "running") return status.value.state === state;
+        // An acknowledged-late terminal write needs no second write, unless a move was accepted since
+        // its run was released. A terminal record is never reopened, and a higher tail anchor must
+        // not be rolled back by this attempt.
+        const moved = status.value.state === "released" && statusNow(req, state) === "running";
+        if (status.value.state !== "running" && !moved) return status.value.state === state;
         expectedRevision = status.revision;
         journalHigh = Math.max(journalHigh, status.value.journalHigh);
       }
-      await note(req, state, journalHigh, observedSpecRevision, expectedRevision, failure);
-      if (recovering) console.error(`run ${req.runId}: the "${state}" status was recorded after the broker became available`);
-      return true;
+      const written = statusNow(req, state);
+      expectedRevision = await note(req, written, journalHigh, observedSpecRevision, expectedRevision, failure);
+      if (recovering) console.error(`run ${req.runId}: the "${written}" status was recorded after the broker became available`);
+      // A move that was accepted while this write was on its way needs one more.
+      if (statusNow(req, state) === written) return true;
+      recovering = false;
     } catch (e) {
       const retry = req.statusConnection !== undefined && !req.statusConnection.isClosed()
         && (isBrokerInterruption(e) || isStatusConflict(e));

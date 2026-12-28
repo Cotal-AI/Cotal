@@ -50,12 +50,12 @@ import { registry } from "@cotal-ai/core";
 const ref = { kind: "connector-setup", name: "fakechat" };
 const offRef = { kind: "connector-setup", name: "offchat" };
 registry.register(
-  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "offchat", requires: ["fakechat-bin"], setup: offRef, launchObstacle() { throw Error("no answer"); }, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "offchat", requires: ["fakechat-bin"], available: () => false,
     connector: { name: "chats", title: "Set up chats", explain: "Not offered here.", run() { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ offchat: true }) + "\\n"); return "ran"; } },
     status: () => [{ action: "connector", label: "Chats", state: "off", text: "not supported on this platform" }] });
 registry.register(
-  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, launchObstacle: () => JSON.parse(process.env.CHAT_OBSTACLE ?? "null") ?? undefined, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
     // The window between the handler's one resolution and building the run's input: the daemon asks available() there, so removing the
     // space's record here is what a second lookup would see. Only the fixture's own variable and an existing file trigger it.
@@ -106,15 +106,16 @@ const last = (frames: Frame[]) => frames.at(-1)!;
 const ran = () => (existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : []);
 
 try {
-  // No user-service fixture: on Linux the refusal is the product's, and the provider never runs. Other platforms have no user-service
+  // No user-service fixture: on Linux no service can be asked, so the app runs the provider itself. Other platforms have no user-service
   // stand-in, and the routing's answer there depends on the host's own service manager, so this one cell is skipped there.
   if (process.platform === "linux") {
-    const blocked = last(await request({ op: "agent-app-setup", name: "fakechat" }));
-    check(!blocked.ok && blocked.error?.code === "LIFECYCLE_BLOCKED" && JSON.stringify(blocked).includes("APP_NO_USER_SERVICES"), `with no user services the request is refused, LIFECYCLE_BLOCKED / APP_NO_USER_SERVICES: ${JSON.stringify(blocked)}`);
-    check(ran().length === 0, "a refused request never runs the provider");
+    const alone = last(await request({ op: "agent-app-setup", name: "fakechat" }));
+    check(alone.ok, `with no user services the app sets up the chats itself: ${JSON.stringify(alone)}`);
+    check(ran().length === 1, `the provider ran once: ${ran().length}`);
+    for (const file of [calls, done]) rmSync(file);
     runtimeDir = userServiceFixture(native, config);
     env = baseEnvWithService();
-  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services refusal on ${process.platform}: it is Linux's own refusal, and the routing has no user-service stand-in here`);
+  } else console.log(`daemon-desktop-agent-app-setup: skipped the no-user-services cell on ${process.platform}: the routing has no user-service stand-in here`);
   const listed = last(await request({ op: "agent-apps" }));
   const app = (listed.result?.apps as Array<{ name: string; chats?: { rows?: unknown[] } }> | undefined)?.find(item => item.name === "fakechat");
   check(listed.ok && app, `the list carries the app: ${JSON.stringify(listed)}`);
@@ -126,6 +127,15 @@ try {
   check(rows.find(item => item.name === "fakechat")?.install === undefined, "another connector recorded without an installer offers none");
   await request({ op: "agent-apps", refresh: true });
   check(ran().length === 0, "a refreshed list never runs the provider");
+  // What the connector says is in the way of its agents here. Only a setting that the app knows makes it certain.
+  const said = "A setting is in the way.", standsIn = (apps: unknown) => Object.fromEntries((apps as Array<{ name: string; obstacle?: unknown }>).map(({ name, obstacle }) => [name, obstacle]));
+  check(standsIn(rows).fakechat === undefined && standsIn(rows).offchat === undefined, `an app whose connector knows of nothing, or can't say, lists nothing: ${JSON.stringify(standsIn(rows))}`);
+  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined], [{ reason: " ", setting: "windows-developer-mode" }, undefined]]) {
+    env = { ...baseEnvWithService(), CHAT_OBSTACLE: JSON.stringify(given) };
+    const obstacle = standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat;
+    check(JSON.stringify(obstacle) === JSON.stringify(shown), `the list carries what the connector says is in the way (${Object.keys(given!).join(", ")}): ${JSON.stringify(obstacle)}`);
+  }
+  env = baseEnvWithService();
 
   const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
   check(setup.ok, `agent-app-setup answers ok: ${JSON.stringify(setup)}`);

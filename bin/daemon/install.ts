@@ -639,20 +639,21 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
 }
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
-export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): boolean {
+export function preflightInstalledDaemon(...of: Parameters<typeof installedDaemon>): boolean { return installedDaemon(...of) !== undefined; }
+
+/** The same, with what it read: the service on record, or undefined only when there is none. */
+export function installedDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): ReturnType<typeof installedDaemonIdentity> | undefined {
   try { lstatSync(unitReceiptFile(paths)); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
+    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return undefined;
     const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
     assertNoServiceRepair(paths, undefined, mode ?? startupReconcileChild);
-    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
+    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return undefined;
   }
-  if (expectedArgv) {
-    const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
-    recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);
-  } else installedDaemonIdentity(paths, daemonHome, undefined, mode);
-  return true;
+  if (!expectedArgv) return installedDaemonIdentity(paths, daemonHome, undefined, mode);
+  const { receipt, plan } = recordedUnit(paths, daemonHome, nativeRun, false, mode);
+  return { ...recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]), receiptKey: `${receipt.installedAt}:${receipt.unitSha256}` };
 }
 
 /**
@@ -1312,7 +1313,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     ? { remedy: uninstallUnconfirmedRemedy(daemonHome) }
     : { native: { code: "MOVE_UNCONFIRMED" } });
   // Approved for a stopped service: one that runs again is not covered, and the lifetime taken below keeps it from starting later.
-  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Look at the Repair plan again", { native: { code: "PLAN_CHANGED" } });
+  const runsAgain = () => new CommandFailure("refused", "CONFLICT", "the background service runs again; nothing was changed. Check it again", { native: { code: "PLAN_CHANGED" } });
   try {
     if (stopped && (socket || owner?.start && processBirth(owner.pid) === owner.start)) throw runsAgain();
     if (socket && (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start))
@@ -1350,10 +1351,11 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
       } catch (error) {
         // Native End/bootout may close the pinned transport just before the process
         // disappears. These observed transport losses are not a refusal or absence:
-        // continue to the bounded process + endpoint + lifetime checks below.
+        // continue to the bounded process + endpoint + lifetime checks below. macOS can
+        // report the write to a peer that just closed as ENOTCONN.
         const code = (error as NodeJS.ErrnoException).code;
         const ended = error instanceof Error && error.message === "daemon closed the connection without a reply";
-        if (code !== "EPIPE" && code !== "ECONNRESET" && !ended && processBirth(owner.pid) === owner.start) throw error;
+        if (code !== "EPIPE" && code !== "ECONNRESET" && code !== "ENOTCONN" && !ended && processBirth(owner.pid) === owner.start) throw error;
       }
     }
     socket?.destroy();

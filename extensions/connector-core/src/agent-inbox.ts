@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { channelInAllow, isConcreteChannel, partsToText, type AnycastTakeOutcome, type AttentionMode, type ChannelMode, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
+import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
@@ -473,16 +474,23 @@ export class AgentInbox {
     this.emit("incoming", item);
   }
 
+  /** How many entries the shown inbox has room for. What a running turn holds is shown already, so it
+   *  does not use up the room of what still waits. */
+  private get room(): number {
+    return Math.min(MAX_INBOX + this.inbox.filter((p) => this.inFlightIds.has(p.item.recvKey)).length, MAX_IN_FLIGHT);
+  }
+
   /** Put one entry in the shown inbox at its arrival place, running the overflow valve. */
   private admit(pending: Pending): void {
     let at = this.inbox.length;
     while (at > 0 && this.inbox[at - 1]!.arrival > pending.arrival) at--;
     this.inbox.splice(at, 0, pending);
-    if (this.inbox.length > MAX_INBOX) {
+    const { room } = this;
+    if (this.inbox.length > room) {
       // Prefer sacrificing pull-only backlog so it cannot crowd out DMs/mentions. Overflow is bounded
       // local loss for channel traffic only: an evicted channel item is acked without being marked
       // handled. An evicted directed item is never acked (below).
-      let excess = this.inbox.length - MAX_INBOX;
+      let excess = this.inbox.length - room;
       while (excess-- > 0) {
         // Eviction order, weakest claim first. The tiers below `pullOnly` also protect against live
         // mention floods: `mentionsMe` derives from the payload `mentions` field, forgeable by the
@@ -1207,11 +1215,13 @@ export class AgentInbox {
   async setChannelMode(channel: string, mode: ChannelMode | "normal"): Promise<void> {
     if (!isConcreteChannel(channel))
       throw new Error(`"${channel}" must be a concrete channel (no wildcard) to set its attention`);
-    const route = this.port.read.channelRoutingMode();
-    if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
-    if (!channelInAllow(this.config.allowSubscribe, channel, route === "isolated"))
-      throw new Error(`"${channel}" is not within your read ACL (allowSubscribe) [${this.config.allowSubscribe.join(", ")}]`);
     await this.inOrder(() => {
+      const route = this.port.read.channelRoutingMode();
+      if (reserved(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);
+      const access = this.port.read.channelAccess();
+      // The setting is this session's own and permits no read, so the rights it last had decide while it redials.
+      if (!access.knownRead(channel, route === "isolated"))
+        throw new Error(`cannot set the attention of #${channel}: ${outsideChannelAccess("read", access)}.${channelAccessNotice(access)}`);
       if (mode === "normal") this.channelModes.delete(channel);
       else {
         this.channelModes.set(channel, mode);
@@ -1407,7 +1417,7 @@ export class AgentInbox {
           continue;
         }
         // A full inbox leaves it in the stream for a later call, rather than evict something else.
-        const fresh = this.inbox.length < MAX_INBOX ? this.reserveIdless(digest, channel) : undefined;
+        const fresh = this.inbox.length < this.room ? this.reserveIdless(digest, channel) : undefined;
         if (!fresh) {
           incompleteLocal = true;
           continue;

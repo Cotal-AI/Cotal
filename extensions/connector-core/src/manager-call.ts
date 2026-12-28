@@ -25,6 +25,7 @@ import {
   replyRefusedBeforeEffect,
   resolveService,
   standaloneConnectOpts,
+  unansweredDial,
   type EpAttributedReply,
   type EpCaller,
   type EpVerbTarget,
@@ -442,8 +443,10 @@ export async function invokeUserManager(
       return resolve(signal, remaining());
     }
   };
-  const connect = async (signal = opts.signal, deadline = Date.now() + (opts.deadlineMs ?? 10_000)) => {
+  const connect = async (signal = opts.signal, deadline = opts.deadlineMs === undefined ? undefined : Date.now() + opts.deadlineMs) => {
     const token = await bearer(signal);
+    // The credential may take longer than a connection has. Only a deadline that the caller names covers both.
+    const until = deadline ?? Date.now() + 10_000;
     let credentialId: string | undefined;
     try {
       ({ caller, instanceId, credentialId } = managerCallerBinding(token, {
@@ -454,7 +457,7 @@ export async function invokeUserManager(
     }
     const connectOpts = standaloneConnectOpts({ bearer: token, sentinelCreds: user.sentinelCreds, tls: config.tls });
     signal?.throwIfAborted();
-    const left = deadline - Date.now();
+    const left = until - Date.now();
     if (left <= 0) throw new EpEnvelopeError("deadline-exceeded",
       "the deadline passed before the manager was connected; the manager request WAS NOT RUN", undefined, "not-executed");
     try {
@@ -468,7 +471,8 @@ export async function invokeUserManager(
       signal?.throwIfAborted();
       if (error instanceof EpEnvelopeError) throw error;
       throw new EpEnvelopeError(isAuthRejection(error) ? "permission-denied" : "unavailable",
-        error instanceof Error ? error.message : String(error), undefined, "not-executed");
+        unansweredDial(error) === "timeout" ? "the message server did not answer in time; the manager request WAS NOT RUN"
+          : error instanceof Error ? error.message : String(error), undefined, "not-executed");
     }
     // An in-flight dial has no connection handle to close yet. A late result never publishes, and
     // it is closed here because a follow that stopped or reached its deadline has already returned.

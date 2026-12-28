@@ -22,18 +22,11 @@ import { type EpPrincipalCommandDef } from "./endpoint-serve.js";
 import { epPrincipalCall, type EpArgsFit } from "./endpoint-call.js";
 import type { EndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
-import { issuedPermitsSubject } from "./issued-authority.js";
 import type { RegistryEndpointsInput, RegistryEndpointsOutput } from "./registry-contract.js";
 import { listRegistryEndpoints } from "./registry-client.js";
 import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
-import { isJetStreamMissing } from "./jetstream-missing.js";
 import { assertValidName } from "./resolve.js";
-import {
-  JetStreamApiCodes,
-  type JetStreamManager,
-  type Consumer,
-} from "@nats-io/jetstream";
-import { type PushConsumer } from "@nats-io/jetstream";
+import type { JetStreamManager } from "@nats-io/jetstream";
 
 import type {
   AgentCard,
@@ -79,6 +72,8 @@ import { EndpointLiveness } from "./endpoint-liveness.js";
 import { EndpointCredentials } from "./endpoint-credentials.js";
 import { EndpointReconnect } from "./endpoint-reconnect.js";
 import { EndpointConnection } from "./endpoint-connection.js";
+import type { ChannelAccess } from "./endpoint-channel-access.js";
+export { declaredChannelAccess, type ChannelAccess } from "./endpoint-channel-access.js";
 import { EndpointProvisioning } from "./endpoint-provisioning.js";
 import { EndpointBootMemberships } from "./endpoint-boot-memberships.js";
 import type { EndpointParts } from "./endpoint-parts.js";
@@ -108,7 +103,7 @@ export {
   wsServers,
   defaultProbeTimeoutMs,
   dialerFor, withBrokerStartupDial,
-  isAuthRejection,
+  isAuthRejection, unansweredDial,
   isReachable,
   type ProbeResult,
   probeConnect,
@@ -144,7 +139,7 @@ import {
 export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
-export type { MulticastOptions } from "./endpoint-messaging.js";
+export { OfflineAddressChanged, type MulticastOptions } from "./endpoint-messaging.js";
 export type { PluginChannelPosition } from "./endpoint-channel-positions.js";
 
 export class CotalEndpoint extends EventEmitter {
@@ -189,7 +184,7 @@ export class CotalEndpoint extends EventEmitter {
   }, this.parts);
   private readonly deliveryLease = new EndpointDeliveryLease(this.identity, this.conn, this.lifecycle, {
     notLiveMsg: () => this.notLiveMsg(),
-    deleteWatchConsumer: (iter) => this.deleteOwnConsumer(kvWatchConsumer(iter)),
+    deleteWatchConsumer: (iter) => this.connection.deleteOwnConsumer(kvWatchConsumer(iter)),
     recoverable: (error) => this.emitRecoverable(error),
     emit: (event, error) => this.emit(event, error),
   });
@@ -370,7 +365,6 @@ export class CotalEndpoint extends EventEmitter {
     emitRecoverable: (err) => this.emitRecoverable(err),
     emit: (event, ...args) => this.emit(event, ...args),
     listenerCount: (event) => this.listenerCount(event),
-    deleteOwnConsumer: (consumer) => this.deleteOwnConsumer(consumer),
   }, this.parts);
 
   /** The rebuild and retry pacing of this endpoint. Every dependency is read when it is used, so a field
@@ -713,6 +707,9 @@ export class CotalEndpoint extends EventEmitter {
   /** Read command contracts without binding an invocation. */
   discoverService = this.controlPlane.discoverService.bind(this.controlPlane);
 
+  /** Call an Auth display label command on this session's issued listing generation. */
+  displayLabels = this.controlPlane.displayLabels.bind(this.controlPlane);
+
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
    *  other connection reads the listing generation the issuer bound to the credential it presented,
    *  under the token its connection id and that credential's expiry derive. `undefined`: that
@@ -905,7 +902,7 @@ export class CotalEndpoint extends EventEmitter {
   /**
    * Read the channel registry from the broker now, for a consumer that reads presence on demand. One
    * batched Direct Get that binds no consumer, decoded as the watch decodes; the result replaces the
-   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join or leave
+   * cache, so an entry removed since the last read is gone. {@link listChannels} and a join
    * read through here first; other cache readers see the last read.
    *
    * Calls made while a read is in flight share it, and every other call reads anew. A failed read
@@ -918,6 +915,12 @@ export class CotalEndpoint extends EventEmitter {
   /** This channel's registry config from the local cache (undefined if unset). */
   getChannelConfig(channel: string): ChannelConfig | undefined {
     return this.channelDiscovery.getChannelConfig(channel);
+  }
+
+  /** Every channel's registry config from the local cache, by channel name: what {@link getChannelConfig}
+   *  answers for one. A copy, so it doesn't follow later changes. */
+  channelConfigs(): ReadonlyMap<string, ChannelConfig> {
+    return this.channelDiscovery.channelConfigs();
   }
 
   /** Effective replay-on-join policy for a channel: per-channel override ?? space default ??
@@ -955,7 +958,7 @@ export class CotalEndpoint extends EventEmitter {
     authed: () => this.authed,
     notLiveMsg: () => this.notLiveMsg(),
     armJoin: (channels) => this.positions.armJoin(channels),
-    watchConsumerDeleteDenied: (stream, name, owner) => this.watchConsumerDeleteDenied(stream, name, owner),
+    watchConsumerDeleteDenied: (stream, name, owner) => this.connection.watchConsumerDeleteDenied(stream, name, owner),
     deleteMembershipConsumer: (jsm, stream, name) => this.deleteMembershipConsumer(jsm, stream, name),
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
@@ -1058,26 +1061,6 @@ export class CotalEndpoint extends EventEmitter {
    *  (or absent) surfaces as an `error` event and the dashboard keeps its last snapshot. */
   async watchMembership(onChange: (change: MembershipChange) => void, onClosed?: (err: Error) => void): Promise<{ stop(): Promise<void> }> {
     return this.subscriptions.watchMembership(onChange, onClosed);
-  }
-
-
-  /** Skip only a delete the authenticated connection's well-formed publish claims exclude.
-   *  This is request avoidance, not authority: the broker still enforces every request we send. */
-  private watchConsumerDeleteDenied(stream: string, name: string, owner: object | undefined): boolean {
-    const permission = owner && this.conn.watchDeletePermissions.get(owner)?.();
-    return Boolean(permission && !issuedPermitsSubject(permission, `$JS.API.CONSUMER.DELETE.${stream}.${name}`));
-  }
-
-  /** Delete one of this connection's own KV-watch consumers. A refused delete is the designed
-   *  outcome for a profile without a stream-wide CONSUMER.DELETE (#691): the broker reaps the
-   *  consumer at its inactive threshold. */
-  private async deleteOwnConsumer(consumer: Consumer | PushConsumer): Promise<void> {
-    const { stream_name, name } = await consumer.info(true);
-    if (this.watchConsumerDeleteDenied(stream_name, name, consumer)) return;
-    try { await consumer.delete(); }
-    catch (e) {
-      if (!isJetStreamMissing(e, JetStreamApiCodes.ConsumerNotFound) && !isPublishPermissionDenied(e)) throw e;
-    }
   }
 
   /** Delete one membership-watch consumer, swallowing ONLY already-gone and a refused delete. */
@@ -1922,6 +1905,11 @@ export class CotalEndpoint extends EventEmitter {
   /** The route admitted on the current connection, or undefined while it is unknown. */
   channelRoutingMode(): "legacy" | "isolated" | undefined {
     return this.connection.channelRoutingMode();
+  }
+
+  /** The latest channel access known to this endpoint, with its currency on the resident wire. */
+  channelAccess(): ChannelAccess {
+    return this.connection.channelAccess();
   }
 
   /** Save a position for recall on this isolated plugin channel only. */

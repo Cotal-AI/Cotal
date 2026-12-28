@@ -18,13 +18,13 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { strict as nodeAssert } from "node:assert";
 import { countedAssert, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
-import { chmodSync, chownSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync as nodeStat, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync as nodeStat, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isConnectRefusal, readCredsFile } from "../src/connect.js";
 import { CommandFailure } from "../src/output.js";
 import {
-  assertProtectedEntry, localRecordAccess, privateGroupGap, protectedCredentialReference, protectedFileAccessAvailable,
+  assertProtectedEntry, localRecordAccess, openFolderWriterGap, privateGroupGap, protectedCredentialReference, protectedFileAccessAvailable,
   protectedLocalDirectory, protectedLocalEntries, protectedLocalEntry, protectedPathPolicy, ProtectedRecordStore, readLocalRecordSource, type AccountDatabase, type ProtectedPathPolicy,
 } from "../src/protected-records.js";
 import { validateServiceAdapterPaths } from "../src/service-adapter.js";
@@ -528,6 +528,7 @@ if (process.platform === "linux" && process.getuid?.() !== 0) {
     symlinkSync(getent, join(tools, "getent"));
     const executable = (name: string, body: string) => writeFileSync(join(tools, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
     const check = () => assertProtectedEntry("the path", entry, nodeStat(entry));
+    const openEntry = openSync(entry, constants.O_RDONLY | constants.O_DIRECTORY);
     try {
       process.env.PATH = tools;
       symlinkSync(python.stdout.trim(), join(tools, "python3"));
@@ -541,14 +542,39 @@ if (process.platform === "linux" && process.getuid?.() !== 0) {
       refused(check, /python3 ACL read failed/, `chmod g-w ${entry}, or install acl`, "a failed Python read refuses");
       executable("getfacl", "exit 0");
       assert.doesNotThrow(check, "installed getfacl takes precedence over a failing Python reader");
+      assert.equal(openFolderWriterGap(openEntry), undefined, "an open folder is read with the installed getfacl too");
+      executable("getfacl", `[ "$4" = /proc/self/fd/3 ] && [ /proc/self/fd/3 -ef '${entry}' ] && echo user:1:rwx`);
+      assert.equal(openFolderWriterGap(openEntry), "is group-writable and has an extended ACL", "getfacl reads the folder the descriptor holds");
       executable("getfacl", "exit 1");
       refused(check, /getfacl failed/, `chmod g-w ${entry}, or install acl`, "a failing installed getfacl does not fall back");
+      assert.throws(() => openFolderWriterGap(openEntry), /^Error: is group-writable and the private-group proof is unavailable: getfacl failed/, "a failed read is no answer about an open folder");
       unlinkSync(join(tools, "getfacl")); unlinkSync(join(tools, "python3"));
       refused(check, /python3 is not installed/, `chmod g-w ${entry}, or install acl`, "neither reader installed refuses");
     } finally {
+      closeSync(openEntry);
       if (prior === undefined) delete process.env.PATH; else process.env.PATH = prior;
       rmSync(base, { recursive: true, force: true });
     }
+  }
+}
+
+// 6e. The rule for an open folder describes the folder the descriptor holds, whatever its path names by
+//     then. World write is used, so the answer does not depend on this host's groups.
+{
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "cotal-open-folder-")));
+  const path = join(base, "folder");
+  mkdirSync(path, { mode: 0o700 });
+  const closed = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  renameSync(path, join(base, "moved"));
+  mkdirSync(path);
+  chmodSync(path, 0o777);
+  const open = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    assert.equal(openFolderWriterGap(closed), undefined, "a folder only its owner can write is accepted, although its path now names an open one");
+    assert.equal(openFolderWriterGap(open), "is writable by every local account", "the folder at that path refuses by its own mode");
+  } finally {
+    closeSync(closed); closeSync(open);
+    rmSync(base, { recursive: true, force: true });
   }
 }
 
