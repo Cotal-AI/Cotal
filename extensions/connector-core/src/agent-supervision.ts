@@ -22,9 +22,8 @@ import {
   type PersonaEndpoint,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
-import type { LogicPort } from "./agent-port.js";
+import type { LogicPort, ManagerReply } from "./agent-port.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
-import type { ManagerReply } from "./manager-call.js";
 import { channelAccessNotice, outsideChannelAccess, PostRefused } from "./channel-access.js";
 
 /** Client-side floor for a spawn action's submit + follow. The manager acceptance carries the exact

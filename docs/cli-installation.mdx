@@ -364,7 +364,10 @@ joins one that is already running, and reports its result. See [update the deskt
 
 On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
 left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
-asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is
+asks for the system's approval. Whoever sits at the computer can check and start the plain install without a password, and so
+can one of its administrators (a member of `sudo` or `wheel`) over SSH. For anyone else the command asks for an administrator's
+password in the terminal. Without a terminal nothing starts, and the refusal gives the command an administrator can run. When the setting cannot be read, nothing
+starts and the update is refused. An update that is
 already running is joined. A run the command cannot confirm exits 3, and a check it cannot confirm says "Cotal couldn’t check
 for updates.". A run that failed because another software update held the
 package lock, and that changed nothing, is reported as a failure (exit 5) with "Another software update was running, so Cotal
@@ -889,8 +892,11 @@ your account change it. A link and a folder that another account owns are refuse
 advice. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
 npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
-folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
-check applies POSIX permissions only.
+folder with the same drive-root ownership and access rules. Before writing protected records,
+Cotal checks the Windows home itself (`%LOCALAPPDATA%\Cotal` by default). If another account can
+change the folder, run the PowerShell command from the error, then retry. It replaces the folder's
+access list in one write. Files already inside keep their own access entries. If the folder is a link
+or junction, use a real folder instead.
 
 If connector retention refuses because another account can delete a folder's contents, the npm
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop

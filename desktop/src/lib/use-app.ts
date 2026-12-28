@@ -39,20 +39,29 @@ export function useHeadingFocus(id: string, heading = `#${id} h2`): void {
 }
 
 /** When a row's focused control disappears, keep focus on its title so another key press cannot activate a different control. */
-export function useKeptFocus(ref: RefObject<HTMLElement | null>, title: RefObject<HTMLElement | null>): void {
+export function useKeptFocus(ref: RefObject<HTMLElement | null>, title: RefObject<HTMLElement | null>, removedRowOnly = false): void {
   const inside = useRef(false);
+  const focusedRow = useRef<Element | null>(null);
   useEffect(() => {
     const row = ref.current!;
-    const enter = () => { inside.current = true; };
+    const holds = (focused: Element) => {
+      inside.current = true;
+      if (removedRowOnly) focusedRow.current = focused.closest("[data-row]");
+    };
+    const enter = (event: FocusEvent) => holds(event.target as Element);
     const leave = (event: FocusEvent) => { if (event.relatedTarget && !row.contains(event.relatedTarget as Node)) inside.current = false; };
-    const press = (event: PointerEvent) => { if (!row.contains(event.target as Node)) inside.current = false; };
+    // A press beside the row that had the focus ends that, also when it lands on another row of the same group.
+    const press = (event: PointerEvent) => { if (!(removedRowOnly ? focusedRow.current : row)?.contains(event.target as Node)) inside.current = false; };
+    // A question takes the focus as it appears, which is before a row or group that appears with it listens.
+    if (row.contains(document.activeElement)) holds(document.activeElement!);
     row.addEventListener("focusin", enter);
     row.addEventListener("focusout", leave);
     document.addEventListener("pointerdown", press);
     return () => { row.removeEventListener("focusin", enter); row.removeEventListener("focusout", leave); document.removeEventListener("pointerdown", press); };
-  }, [ref]);
+  }, [ref, removedRowOnly]);
   useLayoutEffect(() => {
     const now = document.activeElement;
-    if (inside.current && (!now || now === document.body)) title.current?.focus();
+    const removedRow = focusedRow.current && !ref.current?.contains(focusedRow.current);
+    if (inside.current && (!now || now === document.body) && (!removedRowOnly || removedRow)) (title.current ?? ref.current)?.focus();
   });
 }

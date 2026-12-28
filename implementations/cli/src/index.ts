@@ -242,11 +242,11 @@ const baseCommands: Command[] = [
     name: "host",
     group: "Manager",
     summary: "what this computer allows for remote skills, MCP servers, and Full access",
-    usage: "cotal host skills [allow | deny] [--json|--plain]\ncotal host mcp [allow | deny] [--json|--plain]\ncotal host full-access [allow | never | reset] [--json|--plain]",
+    usage: "cotal host skills [allow | deny] [--json|--plain]\ncotal host mcp [allow | deny | reset] [--json|--plain]\ncotal host full-access [allow | never | reset] [--json|--plain]",
     positionals: "<skills | mcp | full-access> [<choice>]",
     flags: hostFlags,
     outputs: ["json", "plain"],
-    examples: [{ command: "cotal host skills deny", note: "block adding and changing skills from Cloud" }, { command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to agents started from now on" }, { command: "cotal host full-access allow", note: "read the warning and let Claude Code run without asking" }],
+    examples: [{ command: "cotal host skills deny", note: "block adding and changing skills from Cloud" }, { command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to all agents started from now on" }, { command: "cotal host mcp deny", note: "switch it off, for your own agents too" }, { command: "cotal host mcp reset", note: "back to your own agents only" }, { command: "cotal host full-access allow", note: "read the warning and let Claude Code run without asking" }],
     run: host,
   },
   {

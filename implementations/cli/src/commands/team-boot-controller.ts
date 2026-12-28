@@ -12,7 +12,7 @@ import {
   CommandFailure, acquireMaintenanceLock, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, releaseMaintenanceLock,
   shellPath, workspaceSecretStore, writeResult, type MaintenanceLock, type OutputWarning, type Report,
 } from "@cotal-ai/workspace";
-import { buildLaunchSpec, genRunId, manifestToChannels, writeLaunchSpec } from "../lib/manifest/apply.js";
+import { buildLaunchSpec, genRunId, manifestToChannels, teamFilePermission, writeLaunchSpec } from "../lib/manifest/apply.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
 import { readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
 import { writeFreshTeamAttempt, writeFreshTeamSummary } from "../lib/team-fresh.js";
@@ -174,8 +174,9 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
             try { owner = await resolveAuthProvider().ownerForLogin({ store: workspaceSecretStore(root), dir: user.stateDir, space }); }
             catch (error) { throw new CommandFailure("refused", "AUTH_REQUIRED", "the invoking user's login could not resolve an owner for this space; no launch spec was written and the manager was not started", { target: { space, deploymentId }, native: { code: "OWNER_FOR_LOGIN", outcome: "refused", detail: (error as Error).message }, remedy: "cotal login, then inspect the stack before another boot" }); }
           }
+          const files = await teamFilePermission(mode, user && owner !== undefined ? { provider: resolveAuthProvider(), dir: user.stateDir, owner } : undefined);
           let path: string;
-          try { path = writeLaunchSpec(root, buildLaunchSpec(plan.prepared, deploymentId, owner)); }
+          try { path = writeLaunchSpec(root, buildLaunchSpec(plan.prepared, deploymentId, owner, files)); }
           catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "launch-spec creation did not confirm its outcome; the manager was not started and the intent remains for inspection", { target: { space, deploymentId } }); }
           return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
         },
