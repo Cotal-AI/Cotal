@@ -68,7 +68,7 @@ import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
-import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, installLaunchWitness } from "./_default-persona-launch.js";
+import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, checkTeamFilePermission, installLaunchWitness } from "./_default-persona-launch.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
@@ -208,10 +208,11 @@ async function defaultPersonaScenario(): Promise<void> {
   await grant(["--allow-subscribe", "general", "--allow-publish", "general"]);
   const manager = await cotal(["manager", "start", "--space", SPACE]);
   if (manager.status !== 0) throw new Error(manager.out);
-  await checkDefaultPersonaLaunches({ cotal, check, home, root, space: SPACE, grantFull: () => grant([]),
-    grantScope: scope => grant(["--scope", scope, "--allow-subscribe", "general", "--allow-publish", "general"]),
-    readGrant: actor => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor),
-  });
+  const rig = { cotal, check, home, root, space: SPACE,
+    grantScope: (scope: string) => grant(["--scope", scope, "--allow-subscribe", "general", "--allow-publish", "general"]),
+    readGrant: (actor: string) => loadActorLedger(userAuthStateDir(root, SPACE)).find(row => row.actor === actor) };
+  await checkDefaultPersonaLaunches({ ...rig, grantFull: () => grant([]) });
+  await checkTeamFilePermission({ ...rig, broker: `{ servers: "${SERVER}", auth: user, idp: "${base}" }` });
   await cotal(["down", "--yes"]);
   for (const [mode, flags] of [["open", ["--open"]], ["fixed", []]] as const) {
     const localRoot = mkdtempSync(join(tmpdir(), "cotal-default-local-"));
@@ -221,7 +222,7 @@ async function defaultPersonaScenario(): Promise<void> {
     } finally { rmSync(localRoot, { recursive: true, force: true }); }
   }
   console.log(`DEFAULT PERSONA LAUNCH: ${pass} passed, ${fail} failed`);
-  process.exitCode = fail || pass !== 22 ? 1 : 0;
+  process.exitCode = fail || pass !== 25 ? 1 : 0;
 }
 
 try {

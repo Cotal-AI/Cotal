@@ -1516,7 +1516,8 @@ what the run already records, so a step recorded before its handler bound an age
 changes no other command or grant, and no one who may read a run.
 Revision 71 adds the optional `callerCapabilities`, an array of capability tokens, to the closed
 `spawn` input, and an earlier revision rejects it. It is what the calling agent says it holds, for the
-file permission of a helper whose persona takes its starter's (§13.23). It grants nothing by itself.
+file permission of a helper whose persona takes its starter's (§13.23). From a workflow run it is the most the
+run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
 
@@ -9634,9 +9635,19 @@ Where a remote host is that authority, it decides the whole spawn: one that asks
 longer holds is refused (`permission-denied`, `not-executed`), and the caller may ask again with less.
 One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
 request as it was sent, and it then refuses a request for the same name that asks for anything else.
-When a person starts an agent with such a persona directly, the launcher adds the token that the person's own
-current grant covers; where the launcher cannot read that grant, it adds none. Any other list stands
-unchanged, and an empty one always does. No other grant is made implicitly. A request
+When a person starts an agent with such a persona directly or in a team file, the launcher adds the token that
+the person's own current grant names; `admin` names neither. Where the launcher cannot read that grant, it adds none. A team file that
+rejects its personas' permissions counts only the list a persona names, which can switch the default off and
+grants nothing. For a workflow run's spawn with such a persona, the run's admission (§14.8) sets the most that
+it adds. On a static mesh that is the token whose rows the admission's ceiling carries, or `artifacts` for a
+run that the operator's own credential started, although its ceiling carries no such rows. On a user-auth mesh
+it is the token in the scope of the admission's delegation. Where the manager itself reads the current grant
+under the starter's name, it adds no more than that grant holds. On a
+hosted space the manager reads only the grant of the person's command-line login. Only the host can read the
+grant of any other starter, an agent or another login of the person, so the manager asks it for the admission's
+token. The host does not narrow a starter whose current grant holds `admin`. When the host refuses that token,
+the run asks again with less in `callerCapabilities`, as a direct caller may. Any other list stands unchanged, and an empty one always does.
+No other grant is made implicitly. A request
 whose row the caller does not hold is refused by the broker (`permission-denied`, `not-executed`).
 Neither token decides which files its holder can open: the server checks each fetch against what the
 caller can read at that moment.
@@ -10410,7 +10421,11 @@ a run for a participant manager it writes `delegation: { scope, allowSubscribe, 
 starter's ledger row as it stands at admission, and omits it when the starter has no row. Each
 helper the run spawns is enrolled with the starter as its parent (§13.6) and MUST fall within both
 the starter's current row, through the ledger walk, and `delegation`, by the same per-link rule, so a
-grant the starter gained after the run began is never handed on. A `delegation` whose scope holds
+grant the starter gained after the run began is never handed on. The host MUST refuse to enroll a further
+helper once the starter's current row no longer lets it start an agent, which takes `spawn`, `run` or `admin`; the
+run's step then fails with that refusal, which names the starter and the scope it holds now. The host does not
+end a helper enrolled before that. A run that does not catch the refusal fails, and a failed run ends the helpers it
+still holds, except those spawned with `onFork: "adopt"`. A `delegation` whose scope holds
 `admin` bounds nothing, as an admin spawner bounds nothing in the walk. An admission without the
 field hands on no channel and no capability.
 
@@ -13278,8 +13293,9 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **Cutting an agent and reading access (§10, §13.9, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, §15.9, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see`, `call` and `manage`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. `ai.cotal.auth` Revision 6 also adds `access-outgoing` and `access-incoming`. They report effective access (§15.3) at one committed policy revision and write nothing. In this revision, only an active member acting as a person from their own signed-in session may call these commands. A space owner acting as a person may read any recorded person or agent, any channel name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. A reply MUST NOT carry the ID, selectors, author, effect or count of any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of withheld rows. If the committed revision or store at release differs from the one the page read or the cursor names, the read is refused. |
-| 2026-12-27 | **An agent that a person starts takes that person's file permission by default (§13.23), additive.** The launcher adds `artifacts` or `artifacts-read`, whichever the person's own current grant covers, when the persona omits `capabilities` or asks for its starter's file permission beside a list that is not empty. An agent's spawn follows the same condition. The launcher adds none where it cannot read that grant. Any other list stands unchanged. |
+| 2026-12-27 | **An agent that a person starts takes that person's file permission by default (§13.23), additive.** The launcher adds `artifacts` or `artifacts-read`, whichever the person's own current grant names, when the persona omits `capabilities` or asks for its starter's file permission beside a list that is not empty. An agent's spawn follows the same condition. The launcher adds none where it cannot read that grant. Any other list stands unchanged. |
 | 2026-12-27 | **A helper gets its spawner's file permission by default (§13.23), additive.** On an agent's direct `spawn`, a manager adds `artifacts` or `artifacts-read`, whichever the caller reports, to a helper whose persona omits `capabilities`, when the authority that bounds the spawn permits the delegation. Manager revision 71 adds `callerCapabilities`, the report, to the closed `spawn` input. An explicit list stands unchanged, and no other grant is made implicitly. |
 | 2026-12-27 | **Persona tags can be set and read over the mesh (§6, §13.7), additive.** Manager revision 70 adds `tags` to `define-persona`, the inline `spawn` persona, and the authorized persona catalog replies. Persona tags are a claim by their author and give no access. |
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |

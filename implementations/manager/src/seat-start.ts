@@ -112,6 +112,7 @@ export interface SeatStartLaunch {
   spawnBoundRefusal: (...args: Parameters<SeatLaunch["spawnBoundRefusal"]>) => ReturnType<SeatLaunch["spawnBoundRefusal"]>;
   managedStaticInstanceReads: (...args: Parameters<SeatLaunch["managedStaticInstanceReads"]>) => ReturnType<SeatLaunch["managedStaticInstanceReads"]>;
   defaultCapabilities: (...args: Parameters<SeatLaunch["defaultCapabilities"]>) => ReturnType<SeatLaunch["defaultCapabilities"]>;
+  runFileCapability: (...args: Parameters<SeatLaunch["runFileCapability"]>) => ReturnType<SeatLaunch["runFileCapability"]>;
 }
 
 /** The agent-start path: admission, grant, launch, readiness and the rollback of a failed start. */
@@ -623,17 +624,8 @@ export class SeatStart {
     } catch (e) {
       return { ok: false, error: opts.resolved ? `launch agent: ${rejectionText(e)}` : `persona ${where}: ${rejectionText(e)}` };
     }
-    // A persona that names no capabilities, or asks with `fileAccess: starter`, gets its starter's file permission.
-    // A list it does name, `[]` included, otherwise stands as it is. A manifest is its own authority, and a
-    // workflow's helper is not a direct start.
-    const filesByDefault = def !== undefined && !opts.resolved && takesStarterFiles(def) && run === undefined && opts.files !== false;
     try {
-      // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
-      if (opts.files === false) capabilities = (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
-      else if (filesByDefault) {
-        const files = await this.launch.defaultCapabilities(opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller);
-        if (files) capabilities = [...new Set([...(capabilities ?? []), ...files])];
-      }
+      capabilities = await this.withFilePermission(capabilities, def, opts, run, opts.callerCapabilities, bound, spawner, channelMode, authenticatedCaller);
     } catch (e) {
       return { ok: false, code: "unavailable", outcome: "not-executed", error: `spawn: the spawner's grant could not be read: ${rejectionText(e)}` };
     }
@@ -1464,6 +1456,23 @@ export class SeatStart {
     });
     if (provisioned) provisioned.secretPaths = { ...provisioned.secretPaths, control: controlPath };
     return controlPath;
+  }
+
+  /** The capabilities of a new agent once the file permission is settled. A persona that names none, or asks with
+   *  `fileAccess: starter`, gets its starter's file permission. A list it does name, `[]` included, otherwise stands as it is.
+   *  A manifest is its own authority, and the starter of a workflow's helper is the run's. `files: false` takes the permission away. */
+  private async withFilePermission(
+    capabilities: string[] | undefined, def: AgentDef | undefined, opts: StartAgentOpts,
+    run: Extract<Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>, { admission: unknown }> | undefined,
+    ...starter: Parameters<SeatStartLaunch["defaultCapabilities"]>
+  ): Promise<string[] | undefined> {
+    // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
+    if (opts.files === false) return (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
+    if (def === undefined || opts.resolved || !takesStarterFiles(def)) return capabilities;
+    const [asked, bound, , channelMode] = starter;
+    const files = run === undefined ? await this.launch.defaultCapabilities(...starter)
+      : [await this.launch.runFileCapability(run.admission, bound, channelMode, asked)].filter((token) => token !== undefined);
+    return files?.length ? [...new Set([...(capabilities ?? []), ...files])] : capabilities;
   }
 
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {

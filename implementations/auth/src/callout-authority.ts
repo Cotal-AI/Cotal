@@ -147,6 +147,7 @@ interface CalloutAuthorityDeps {
   recordsJsm: JetStreamManager;
   /** Present only when the service host bootstrapped its caller payload. */
   checkCallerPayload?: () => Promise<void>;
+  admitRequests?: true;
   /** Throws once this process must authorize nothing more: a fenced plane, a stopping replica. */
   refuse: () => void;
 }
@@ -310,7 +311,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         return prepared.permissions;
       });
     },
-    issueListing: async ({ t, connId, mint, seeActivation, defer }) => {
+    issueListing: async ({ t, connId, mint, mintEndpointCalls, seeActivation, defer }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor, uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"),
         source = actorLedgerSource(space, owner, actor, uid);
@@ -318,6 +319,9 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         t.act.view === "channel-purger";
       const credid = labelCaller && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
       const root = credid === undefined ? undefined : { space, bucket: epAuthBucket(space), key: credRowKey(uid, credid) };
+      const endpointCred = deps.admitRequests === true && mintEndpointCalls ? t.act.credentialId : undefined;
+      const extension = endpointCred && mintEndpointCalls ? { mint: mintEndpointCalls,
+        sources: [source, { space, bucket: epAuthBucket(space), key: credRowKey(uid, endpointCred) }] } : undefined;
       const beforeRelease = credid === undefined ? undefined : async () => {
         refuse();
         if ((await observeGate(registry, uid))?.row.state !== "open")
@@ -331,7 +335,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
           space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp, seeActivation,
           // Path A uses core's release seam: check, activation CAS, then the accepted-row write.
           beforeRelease: async () => { await beforeRelease?.(); await beforeCommit(); },
-        }, mint);
+        }, mint, extension);
         return prepared;
       };
       if (defer) return deferredIssue(issuer, prepare);
