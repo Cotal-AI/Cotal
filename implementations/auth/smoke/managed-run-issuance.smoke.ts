@@ -25,19 +25,19 @@ import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } 
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
-  resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
+  EpEnvelopeError, resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
   type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
   type RunStatusView, type EndpointReply, type RemoteManagedAgentEnrollmentRequest,
   registry, RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost,
   identityFromCreds, credsFromJwt,
   CotalEndpoint, type Connector, type LaunchOpts, type RuntimeProvider, type AgentHandle,
-  runDriverCaller, epRequestSubject,
+  runDriverCaller, epRequestSubject, mintConnectionEvictorCreds, mintMembershipObserverCreds,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import {
   deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, loadOwnerSecret, startAuthService,
-  findManagedActor, grantManagedActor, newActorToken, revokeManagedActor, ledgerActorSourceIsLive,
+  findManagedActor, grantManagedActor, newActorToken, revokeActor, revokeManagedActor, ledgerActorSourceIsLive,
   loadCalloutAuth,
   VERIFY_ENROLLMENT_PATH,
   type AuthServiceHandle,
@@ -47,10 +47,11 @@ import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from
 import * as remote from "../../manager/src/remote-authority.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
+import { startDeliveryService } from "../../delivery/src/index.js";
 import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
 import { decode, encodeUser, type AuthorizationRequest, type AuthorizationResponse } from "@nats-io/jwt";
 import { fromCurveSeed, fromPublic, fromSeed } from "@nats-io/nkeys";
-import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey } from "@cotal-ai/workspace";
 import { decodeJwt } from "jose";
 import { decodeDisplayLabelRecord } from "../../../packages/core/src/display-label-record.js";
 
@@ -86,6 +87,9 @@ const names = [
   "U1 the signerless Manager becomes ready while its run inventory credential is pending",
   "an enrolled child with verified original delegation adds a display label and the stored record names it as an agent",
   "U1 a run's helper wider than the grant its admission froze is refused with one message and status 403 on the verify door and on enrollment",
+  "U1 a run's helper gets its starter's file permission, and after the starter loses some of it only what is left",
+  "U1 a run whose starter lost its capabilities, or was revoked, starts no helper, also when it asks for less",
+  "U1 a run starts a helper only while its starter, an agent or a person, may start one",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -105,6 +109,7 @@ const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))
 const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise", "tags"], allowSubscribe: [">"], allowPublish: [">"] });
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" }).setSubject("u1-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 let service: AuthServiceHandle | undefined;
+let delivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
 let manager: Manager | undefined;
 let signedObserver: NatsConnection | undefined;
 const signed = new Map<string, Record<string, unknown>>();
@@ -136,6 +141,8 @@ const state = remote.loadOrCreateRemoteManagerIdentity(join(fx.dir, "mgr"), a.sp
 // injection at a real pause, not an authored run status or a copied interpreter.
 const drives = new Map<string, import("@cotal-ai/core").RunHostDrive>();
 const mediators = new Map<string, import("@cotal-ai/core").RunHostPlanes>();
+/** The enrollment request the manager sent for each helper, as a host platform would send it again. */
+const enrollments = new Map<string, RemoteManagedAgentEnrollmentRequest>();
 const realHost = registry.resolve<RunHost>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 const observingHost: RunHost = { ...realHost, drive: (planes, request, mediator) => {
@@ -148,7 +155,7 @@ registry.register(observingHost);
 async function post<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
   const result = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`);
+  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`), { status: response.status });
   return result;
 }
 const authority = (request: import("@cotal-ai/core").RemoteManagerAuthorityRequest) => post<RemoteManagerAuthorityMaterial>("/manager-service-authority", { idpToken, request });
@@ -187,6 +194,15 @@ try {
   } });
   await signedObserver.flush();
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false } });
+  // A helper's retirement ends only once this service has checked its connections and memberships.
+  for (const [key, creds] of [
+    [deliveryCredsKey, await mintCreds(a.auth, newIdentity(), "delivery")],
+    [membershipRwCredsKey, await mintCreds(a.auth, newIdentity(), "membership-rw")],
+    [membershipObserverCredsKey, await mintMembershipObserverCreds(a.auth, newIdentity())],
+    [connectionEvictorCredsKey, await mintConnectionEvictorCreds(a.auth, newIdentity())],
+  ] as const) await a.store.put(key(a.space, { injected: true }), creds);
+  delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
+  for (const until = Date.now() + 10_000; (await delivery.readiness()).state !== "ready" && Date.now() < until;) await deadline(100);
   const prepared = await authority(remote.remoteManagerAuthorityRequest(state, "cli", "prepare"));
   const registered = await registerRemoteManagerAuthority({ space: a.space, server: fx.servers, owner, instanceId: state.instanceId, serveActor: prepared.actors.serve, prepareCreds: remote.materialCredential(prepared, "executor", state.identities.executor), tlsRequired: false, evict: async () => [] });
   const cluster = managerClusterArtifacts();
@@ -216,8 +232,12 @@ try {
     sessionLedgerCreds: remote.materialCredential(activated, "sessionLedger", state.identities.sessionLedger),
     serveGrant: registered.serveGrant,
     mintSessionServing: async () => { throw new Error("this suite opens no terminal session"); },
-    mintRetirementRequester: async () => { throw new Error("this suite retires no managed process"); },
-    prepareAgentRetirement: async () => { throw new Error("this suite retires no managed process"); },
+    mintRetirementRequester: async ({ identity, target, opId, serveEpoch }) => remote.materialCredential(await authority(
+      remote.remoteManagerAuthorityRequest(state, "cli", "retire", { registrationProof: remoteManagerRegistrationProof(owner, state), retirement: { id: identity.id, target, opId, serveEpoch } })), "retirementRequester", identity),
+    prepareAgentRetirement: async ({ target, opId }) => {
+      const request = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch, target, opId);
+      remote.remoteManagedAgentRetirementPrepared(await post("/manager-service-authority", { idpToken, request }), request);
+    },
     validateRetainedAgent: async () => { throw new Error("this fresh manager retains no seat"); },
     scanGoalIndex: async () => {
       const request = remote.remoteManagerGoalIndexScanRequest(state, "cli", proof, registered.processEpoch);
@@ -230,7 +250,12 @@ try {
     agentBearerExchangeUrl: service.publicUrl!,
     enrollManagedAgent: async ({ target, spawn }) => {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
-      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      enrollments.set(target.actor, request);
+      // A refusal reaches the Manager as `enrollRemoteManagedAgent` passes it on.
+      const answer = await post<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult>("/manager-service-authority", { idpToken, request }).catch((error: Error & { status?: number }) => {
+        throw error.status !== undefined && error.status < 500 && error.status !== 409 ? new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed") : error;
+      });
+      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(answer, request);
       if (target.actor === "attested") {
         const retried = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
         assert.equal(retried.lifecycleUid, enrolled.lifecycleUid);
@@ -593,6 +618,105 @@ try {
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:pinwiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
   });
+  const filePersona = (name: string, list = "") => writeFileSync(join(managerRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: u1-fixture\n${list}---\n`);
+  const hold = (row: NonNullable<ReturnType<typeof findManagedActor>>, scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, scope, tokenHash: row.tokenHash! });
+  await cell(31, async () => {
+    assert.ok(d && caller);
+    for (const name of ["files_all", "files_read", "files_none"]) filePersona(name);
+    const row = findManagedActor(a.stateDir, owner, "runner")!, held = (name: string) => findManagedActor(a.stateDir, owner, name)?.scope;
+    hold(row, [...row.scope, "artifacts"]);
+    try {
+      const started = await call(d, caller, "run-start", { source: 'await spawn("files_all", { events: false }); await checkpoint("narrow", "Only opening files?"); await spawn("files_read", { events: false }); await checkpoint("lose", "No files?"); await spawn("files_none", { events: false }); await checkpoint("end", "Done?");' });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      // The admission keeps `artifacts` throughout. Only the starter's current row changes.
+      for (const [step, scope] of [["narrow", [...row.scope, "artifacts-read"]], ["lose", row.scope]] as const) {
+        await readyStatus(d, caller, runId, "pending", `/checkpoint:${step}#0`);
+        hold(row, [...scope]);
+        assert.ok((await call(d, caller, "run-answer", { runId, stepKey: `/checkpoint:${step}#0`, value: true })).ok);
+      }
+      // A finished run ends its helpers, so their rows are read before.
+      await readyStatus(d, caller, runId, "pending", "/checkpoint:end#0");
+      assert.deepEqual([held("files_all"), held("files_read"), held("files_none")], [["artifacts"], ["artifacts-read"], []]);
+      assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:end#0", value: true })).ok);
+      await readyStatus(d, caller, runId, "completed");
+    } finally { hold(row, row.scope); }
+  });
+  await cell(32, async () => {
+    filePersona("leaver", "capabilities: [spawn, run, artifacts]\n");
+    const human = await dial("cli");
+    const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const leaver = await manager!.startAgent({ name: "leaver", events: false }, `${owner}.cli`);
+    assert.ok(leaver.ok, leaver.error);
+    const row = findManagedActor(a.stateDir, owner, "leaver")!;
+    const dialed = await dial("leaver", readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "leaver", row.lifecycleUid!).actorToken, "utf8"));
+    const starter = await issuedUserCaller(dialed.nc, a.space, dialed.nonce, { owner, actor: "leaver", uid: row.lifecycleUid! });
+    for (const [name, lose, refusal] of [["files_stripped", () => hold(row, ["tags"]), "may not start agents now"], ["files_revoked", () => revokeManagedActor(a.stateDir, owner, "leaver"), ""]] as const) {
+      filePersona(name);
+      hold(row, row.scope);
+      const started = await call(dialed, starter, "run-start", { source: `await checkpoint("lose", "Take it away?"); await spawn("${name}", { events: false });` });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:lose#0");
+      lose();
+      assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:lose#0", value: true })).ok);
+      await assert.rejects(readyStatus(human, humanCaller, runId, "completed"), new RegExp(`the real run failed.*spawn\\(${name}\\) was refused.*${refusal}`));
+      assert.equal(findManagedActor(a.stateDir, owner, name), undefined);
+    }
+  });
+  await cell(33, async () => {
+    const agents = join(managerRoot, ".cotal", "agents");
+    writeFileSync(join(agents, "starting.md"), "---\nname: starting\nagent: u1-fixture\ncapabilities: [run]\n---\n");
+    const human = await dial("cli");
+    const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const launched = await manager!.startAgent({ name: "starting", events: false }, `${owner}.cli`);
+    assert.ok(launched.ok, launched.error);
+    const agent = findManagedActor(a.stateDir, owner, "starting")!;
+    const person = grantActor(a.stateDir, { owner, actor: "startingperson", scope: ["run"], allowSubscribe: [], allowPublish: [] });
+    // Both hold `run` alone, which carries the right to start an agent.
+    for (const [row, token, hold] of [
+      [agent, readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "starting", agent.lifecycleUid!).actorToken, "utf8"),
+        (scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...agent, scope, tokenHash: agent.tokenHash! })],
+      [person, undefined, (scope: string[]) => grantActor(a.stateDir, { ...person, scope })],
+    ] as const) {
+      const dialed = await dial(row.actor, token);
+      const starter = await issuedUserCaller(dialed.nc, a.space, dialed.nonce, { owner, actor: row.actor, uid: row.lifecycleUid! });
+      const [first, second] = [`${row.actor}_first`, `${row.actor}_second`];
+      for (const name of [first, second]) writeFileSync(join(agents, `${name}.md`), `---\nname: ${name}\nagent: u1-fixture\n---\n`);
+      const started = await call(dialed, starter, "run-start", { source: `await spawn("${first}", { events: false }); await checkpoint("cut", "Go on?"); await spawn("${second}", { events: false });` });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:cut#0");
+      assert.equal(findManagedActor(a.stateDir, owner, first)?.parent, `${owner}.${row.actor}`);
+      const served = await observeSpawn(mediators.get(runId)!.nc, runDriverCaller(runId, owner), `doorcut${mintLifecycleUid()}`);
+      const ask = () => verify(remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, next, { served, runId }));
+      const next = { actor: second, tokenHash: newActorToken().tokenHash, label: second, allowSubscribe: [] };
+      for (const scope of [["run"], ["spawn"], ...(row === person ? [["admin"]] : [])]) {
+        hold(scope);
+        assert.equal((await ask()).parent, `${owner}.${row.actor}`, `a starter that holds ${scope} may start a helper`);
+      }
+      hold(["tags"]);
+      // The host platform asks again for the helper that runs: neither door takes that for a further one.
+      const again = enrollments.get(first)!, standing = findManagedActor(a.stateDir, owner, first)!;
+      assert.equal((await verify(again)).parent, `${owner}.${row.actor}`);
+      const enroll = async () => remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request: again }), again).lifecycleUid;
+      // `cotal actor grant` replaced the person's grant, and an attested helper is bound to the grant it was started under.
+      if (row === person) await assert.rejects(enroll(), /^Error: HTTP 403: Managed parent delegation no longer names the original parent grant\.$/);
+      else assert.equal(await enroll(), standing.lifecycleUid);
+      const refusal = `run ${runId}'s starter "${owner}\\.${row.actor}" may not start agents now, so this start is refused - its scope \\[tags\\] holds none of \`spawn\`, \`run\` and \`admin\``;
+      await assert.rejects(ask(), new RegExp(`^Error: HTTP 403: ${refusal}`));
+      assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:cut#0", value: true })).ok);
+      await assert.rejects(readyStatus(human, humanCaller, runId, "completed"),
+        new RegExp(`the real run failed.*spawn\\(${second}\\) was refused.*${refusal}`));
+      assert.equal(findManagedActor(a.stateDir, owner, second), undefined);
+      // The host kept the first helper enrolled. The run did not catch the refusal, so it failed, and that ends its helpers.
+      for (const until = Date.now() + 30_000; findManagedActor(a.stateDir, owner, first) !== undefined && Date.now() < until;) await deadline(100);
+      assert.equal(findManagedActor(a.stateDir, owner, first), undefined, "a failed run ends the helper it started before");
+      if (row !== person) continue;
+      revokeActor(a.stateDir, owner, row.actor);
+      await assert.rejects(ask(), new RegExp(`^Error: HTTP 403: spawner "${owner}\\.${row.actor}" has no grant in this space`));
+    }
+  });
   await cell(20, async () => {
     assert.ok(d && caller);
     // The same digest under another actor is another helper, so the observation it took refuses it.
@@ -782,6 +906,7 @@ try {
   for (const ep of endpoints) await ep.stop();
   for (const nc of conns) await nc.close();
   await service?.close();
+  await delivery?.close();
   await signedObserver?.close();
   await new Promise<void>((resolve) => idp.close(() => resolve()));
   await fx.close();

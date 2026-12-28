@@ -8,7 +8,7 @@
  * `include` a persona's own grants are inherited **only for channels the manifest does not declare**
  * (one authority per channel), concrete-only (wildcards rejected), and surfaced loudly.
  */
-import { isConcreteChannel, resolveReadAcl, type AgentDef } from "@cotal-ai/core";
+import { isConcreteChannel, resolveReadAcl, takesStarterFiles, type AgentDef } from "@cotal-ai/core";
 import { mergeLaunchOptions, personaSkillChoice } from "@cotal-ai/workspace";
 import type { AgentPolicy, ResolvedAgent } from "./model.js";
 import type { ManifestIssue } from "./errors.js";
@@ -58,6 +58,9 @@ export interface PreparedAgent {
   /** Effective merged capabilities. */
   capabilities: string[];
   capabilitySource: "manifest" | "persona" | "none";
+  /** Neither the manifest nor the persona names capabilities, so the agent takes the file permission of the person
+   *  who starts the team. `capabilities: []` in either turns that off. */
+  starterFiles: boolean;
   /** Effective merged per-channel ACLs (manifest + persona-undeclared under `include`). */
   policy: AgentPolicy;
   /** Persona grants outside manifest channels + inherited caps (empty under `reject`/inline). */
@@ -169,6 +172,8 @@ export function prepareAgent(agent: ResolvedAgent, persona: AgentDef | undefined
       events: agent.events,
       capabilities,
       capabilitySource,
+      // Under `reject` a persona hands on nothing, `fileAccess` included. A list it names still switches the default off.
+      starterFiles: agent.capabilities === undefined && takesStarterFiles(agent.personaPermissions === "include" ? persona ?? {} : { capabilities: persona?.capabilities }),
       policy,
       inherited,
     },

@@ -1,12 +1,21 @@
 # Upgrading a running deployment
 
-## The file permission of a helper
+## The file permission of a new agent
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
-To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before.
+To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before, unless it has `fileAccess: starter`, as the shipped default persona now does.
 Earlier releases did not keep an empty list when `cotal_persona` or `save: true` wrote the file, so such a persona has no list on disk. Write `capabilities: []` in it again to keep its helpers without files.
 Where a mesh refuses to hand the permission on and the helper starts with less, `cotal_spawn` says so in its answer.
 Agents that already run keep what they have. With an older Manager or an older connector the helper gets no file permission, and the start still works.
+
+The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
+`cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
+
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. The team keeps what it got at its start, also when your own permission is taken away later. A team that already runs keeps what it has, and this makes none of its agents stale.
+
+A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
+
+A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
 
 ## The default persona's channel access
 
@@ -64,6 +73,14 @@ client can verify the listing generation's resolve permission from its own crede
 `cotal_describe` can display the registry's command contracts without a pinned describe.
 `cotal_invoke` still requires a supported instance that answers a pinned `describe`.
 Explicit instance routes and reserved endpoints keep their direct discovery paths.
+
+## Changing the service request admission setting
+
+When a host enables service request admission, an existing connection keeps its listing and its
+recorded permissions until the caller obtains a new generation. When the host switches it off or
+returns to stock that predates it, a same-name reconnect can lose its listing or be refused if a
+listing is required; the managed endpoint rebuilds with a fresh connection name after a terminal
+close, while a client that keeps reusing the old name should open a fresh connection.
 
 ## Terminal sessions verified against the manager's signing key
 
@@ -430,6 +447,18 @@ unless you pass a mode, and then it asks nothing.
 The Manager cluster advances to revision 52. Every `status.connectors` row carries `prompts`, and
 the closed status schema of revision 51 rejects such a row. Upgrade Managers and their callers
 together.
+
+## Tool details of another person's agent
+
+An agent or signed-in chat session gets the tool inputs and results of another person's agent only
+when that agent's exact event channel is granted at every step of its starter chain, up to an
+administrator or the top of the chain. Otherwise it reads the agent's activity: messages, tool
+names, times and status. The auth callout decides this at each connection, so an agent keeps what
+it has until it reconnects. No start is refused and no stored grant changes.
+
+For user-auth spaces, update and restart the auth callout. If an agent should have the details and
+shows only activity, grant the exact event channel to its starter and to any non-administrator
+starters above it. `cotal actor list` marks such a channel `(activity only)`.
 
 ## Participant payload history after 0.168.0
 
