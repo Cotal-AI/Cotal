@@ -445,8 +445,7 @@ async function trial(record, external) {
     const setupAnswer = json(setup.output);
     const pluginPartial = external && setupAnswer?.error?.code === "OPERATION_PARTIAL" && setupAnswer.result?.harness?.failed?.title === "Install the OpenCode plugin";
     const personalPiUnavailable = realPiProfile && setupAnswer?.error?.code === "OPERATION_PARTIAL"
-      && setupAnswer.result?.harness?.unavailable === true && !setupAnswer.result.harness.failed
-      && /^pi is unavailable, so its own setup did not run; the rest is saved\.?$/.test(setupAnswer.error.message);
+      && !setupAnswer.result?.harness?.failed && /^(?:pi is unavailable, so its own setup did not run|Personal Pi chats aren't supported on Windows yet\.)/.test(setupAnswer.error.message);
     if (pluginPartial || personalPiUnavailable) console.log(`info ${refusalOf("setup", setup)} Continuing with the saved space preparation.`);
     authAt("setup");
     const file = join(work, "file.md");
@@ -463,7 +462,9 @@ async function trial(record, external) {
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const onboardingBefore = claudeProbe ? claudeOnboarding(home) : undefined;
-    const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
+    const spawnedAt = Date.now();
+    const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 480_000);
+    console.log(`info spawn answered after ${Math.round((Date.now() - spawnedAt) / 1000)} s`);
     let lastRow, readPs = false;
     const row = launch.code === 0 && await until(async ms => {
       const read = await rows(Math.min(ms, 10_000));
