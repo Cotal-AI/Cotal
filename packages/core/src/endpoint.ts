@@ -387,6 +387,8 @@ export class CotalEndpoint extends EventEmitter {
     if (!this.lifecycle.stopped && this.lifecycle.reestablishing && !this.lifecycle.rebuildPromise) this.reconnection.kickBackoff();
   }
 
+  retryAfterManagerRecovery(): boolean { return this.credentials.retryAfterManagerRecovery(() => this.retryNow()); }
+
   /** Manual reconnect: retire the current connection and rebuild without stopping. Only
    *  already-sent endpoint requests can keep their reply waits for up to five seconds. Serialized via
    *  {@link EndpointReconnect.rebuild}, and interruptible — if a backoff is in flight, kick it so the attempt
@@ -1172,21 +1174,17 @@ export class CotalEndpoint extends EventEmitter {
   readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined> { return this.history.readPluginMentionHistory(pointer); }
 
   /** Fetch recent DMs (any sender→any recipient) from the space's DM backlog. `signal` cancels the
-   *  active pull and reclaims its ephemeral consumer. God-view only:
-   *  a normal agent/observer's ACL denies CONSUMER.CREATE on DM_<space>, so this throws-and-
-   *  skips for them — only an `admin`-profile cred can read it. Returns `HistoryMessage[]`
-   *  (#1413): every field present on a row was checked by the drain before the row was
-   *  returned — a stored row missing `ts` / `space` / `parts` / `from.name` is dropped, never
-   *  returned with that member silently `undefined`. */
-  async dmHistory(opts?: { limit?: number; signal?: AbortSignal }): Promise<HistoryMessage[]> {
+   *  active pull and reclaims its ephemeral consumer. The read returns an empty page on a broker
+   *  permission refusal unless `throwOnDenied` is true. Invalid stored rows are dropped. */
+  async dmHistory(opts?: { limit?: number; signal?: AbortSignal; throwOnDenied?: boolean }): Promise<HistoryMessage[]> {
     return this.history.dmHistory(opts);
   }
 
   /** The newest `limit` DMs (100 by default) sent to or by any of `principals`, oldest first. Each
    *  principal is a concrete `<owner>.<actor>`; anything else throws, because a wildcard would widen
    *  the read to other principals' DMs. The broker filters on the DM subject, so every row's `to` or
-   *  `from.id` is one of them. Only an `admin` credential may read the DM backlog. Where
-   *  {@link dmHistory} returns an empty list for any other, this returns `denied`. */
+   *  `from.id` is one of them. Only an `admin` credential may read the DM backlog. A broker
+   *  permission refusal returns `denied`. */
   dmHistoryOf(principals: readonly string[], opts?: { limit?: number; signal?: AbortSignal }): Promise<DmHistoryRead> {
     return this.history.dmHistoryOf(principals, opts);
   }

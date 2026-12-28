@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   DEV_OWNER,
+  EpEnvelopeError,
   principalKey,
   registry,
   type AgentHandle,
@@ -15,7 +16,7 @@ import {
 } from "@cotal-ai/core";
 import { controlEndpoint, startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { changeSeatSkills, prepareSeatSkills } from "@cotal-ai/workspace";
-import { Manager } from "../src/manager.js";
+import { Manager, type ManagedAgent } from "../src/manager.js";
 
 /** The control sockets' per-launch directories, removed at the end. */
 const controlDirs: string[] = [];
@@ -206,6 +207,56 @@ for (let attempt = 1; attempt <= 3; attempt++) {
   assert.deepEqual(opts.skills?.view.skills, expectedSkills, `crash ${attempt} keeps general skills off in the recovered session`);
   checks++;
   check(opts.resume === undefined && opts.prompt === undefined, `crash ${attempt} never replays fork source or initial prompt`);
+}
+
+{
+  const owner = "u_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const user: ManagedAgent = Object.assign(managed as ManagedAgent, {
+    userOwner: owner, id: principalKey(owner, "seat").key,
+    secretPaths: { actorToken: "fixture-token", sentinelCreds: "fixture-sentinel", health: "fixture-health" },
+  });
+  user.restart!.crashes = [];
+  const before = spawnedOpts.length;
+  const validate = manager["validateRetainedAuthority"];
+  let expired = false;
+  let answer = { capabilities: ["artifacts"], subscribe: ["general"], allowSubscribe: ["general"], allowPublish: ["general"] };
+  manager["validateRetainedAuthority"] = async (entry, purpose) => {
+    assert.equal(purpose, "restart-in-process");
+    assert.equal(entry.identity.lifecycleUid, user.lifecycleUid);
+    if (expired) throw new EpEnvelopeError("expired", "the retained agent grant expired", undefined, "not-executed");
+    return { access: answer };
+  };
+  try {
+    for (const access of [answer, { capabilities: [], subscribe: [], allowSubscribe: [], allowPublish: [] }]) {
+      answer = access;
+      const count = spawnedOpts.length;
+      handles.at(-1)!.crash();
+      await waitFor(() => spawnedOpts.length === count + 1 && !user.restart!.recovering, "user-auth restart");
+      const opts = spawnedOpts.at(-1)!;
+      assert.deepEqual([opts.capabilities, opts.subscribe, opts.allowSubscribe, opts.allowPublish],
+        [access.capabilities, access.subscribe, access.allowSubscribe, access.allowPublish]);
+      check(agents.get(managed.name) === managed, "a user-auth crash restarts with the current authority");
+    }
+    const launchesBeforeExpiry = spawnedOpts.length;
+    expired = true;
+    const retire = manager["parts"].seatStop.retireAfterExit;
+    let refused = false;
+    manager["parts"].seatStop.retireAfterExit = () => { refused = true; };
+    try {
+      handles.at(-1)!.crash();
+      await waitFor(() => refused, "an expired restart is refused");
+      check(spawnedOpts.length === launchesBeforeExpiry, "an expired root cannot start a replacement");
+    } finally { manager["parts"].seatStop.retireAfterExit = retire; }
+  } finally {
+    manager["validateRetainedAuthority"] = validate;
+    delete user.userOwner;
+    delete user.secretPaths;
+    user.id = "seatid";
+    user.restart!.crashes = [Date.now(), Date.now(), Date.now()];
+    user.handle = makeHandle(user.name, { command: "true", args: [], env: {} });
+    manager["watchExit"](user);
+    spawnedOpts.length = before;
+  }
 }
 
 const inventory = (manager as unknown as { resumeEntry(agent: typeof managed): { launch: { sessionId?: string }; identity: { lifecycleUid: string }; name: string } }).resumeEntry(managed);

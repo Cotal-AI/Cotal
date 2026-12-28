@@ -161,6 +161,7 @@ const SPAWN_INPUT = {
         description: { type: "string" }, save: { type: "boolean" },
         subscribe: { type: "array", items: { type: "string" } }, allowSubscribe: { type: "array", items: { type: "string" } },
         allowPublish: { type: "array", items: { type: "string" } }, capabilities: { type: "array", items: { type: "string" } },
+        tags: { type: "array", items: { type: "string" } },
         endpoints: {
           type: "array",
           items: {
@@ -671,18 +672,18 @@ const journalEntries = async (runId: string, kind: string): Promise<JournalEntry
   receiptRun = "sp-1b";
   const out = await withDeadline(driven({
     space: SPACE, endpoint: EP, kv, runId: "sp-1b", lease: lease(),
-    source: `const d = await spawn({ name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] });\nlog("spawned", d.agent);`,
+    source: `const d = await spawn({ name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }], tags: ["code", "area:billing"] });\nlog("spawned", d.agent);`,
     handler: mk("sp-1b"),
   }), 30_000, "the inline spawning run");
   receiptRun = undefined;
   c("an inline spawn completes", out?.status === "completed", JSON.stringify(out));
   const alloc = allocations.find((a) => a.persona === "inliner");
   c("the manager is asked for the helper by name, with the definition as its persona record",
-    alloc !== undefined && JSON.stringify(spawnPersonas.get(alloc.goalId)) === JSON.stringify({ prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] }),
+    alloc !== undefined && JSON.stringify(spawnPersonas.get(alloc.goalId)) === JSON.stringify({ prompt: "You check diffs.", allowPublish: ["t"], tags: ["code", "area:billing"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] }),
     spawnPersonas.get(alloc?.goalId ?? ""));
   const entries = await journalEntries("sp-1b", "spawn");
   const binds = entries.filter((e) => e.state === "pending" && e.external !== undefined);
-  const definition = { name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] };
+  const definition = { name: "inliner", prompt: "You check diffs.", allowPublish: ["t"], tags: ["code", "area:billing"], endpoints: [{ endpoint: "com.example.orders", commands: ["list"] }] };
   const first = binds[0]?.external as { inline?: { definition?: unknown; digest?: unknown }; goalId?: unknown } | undefined;
   // What the journal held when the manager received the request, so a bind after the submission fails.
   const received = journalAtReceipt.get(alloc?.goalId ?? "")?.find((e) => e.state === "pending" && e.external !== undefined)?.external as { inline?: { digest?: unknown } } | undefined;
@@ -856,6 +857,29 @@ async function checkResolveWait(phase: "first" | "between" | "second" | "timeout
 
 for (const phase of ["first", "between", "second", "timeout", "malformed"] as const)
   await checkResolveWait(phase);
+
+// The directory lookup only reads, so a Manager that is not at the broker again itself is asked again.
+{
+  const own = await connect({ servers: `nats://127.0.0.1:${PORT}`, reconnectTimeWait: 100 });
+  const ownJsm = await jetstreamManager(own);
+  const handler = new MeshHandler(own, await openRecordsBucket(own, SPACE), jetstream(own), ownJsm,
+    { space: SPACE, endpoint: EP, runId: "sp-resolve-away", caller: CALLER, instanceId: "i".repeat(26), epoch: 1, holder: HOLDER, defaultCheckpointTimeout: "1h" },
+    new EpfSettleWatcher(ownJsm, SPACE, 3_000), () => Date.now());
+  const step = stepCtx(token("cwdaway")), asked = resolveRequests.length, submits = spawnInvokes.length;
+  scriptedResolve = async () => {
+    scriptedResolve = undefined;
+    const before = own.info?.client_id;
+    await own.reconnect();
+    // The answer goes out once the caller can receive it. A flush that is under way when a connection ends is refused.
+    while (!await own.flush().then(() => own.info?.client_id !== before, () => false)) await wait(20);
+    throw new EpEnvelopeError("internal", "timeout");
+  };
+  const out = await withDeadline(handler.spawn({ persona: "placed", cwd: preparedRoot, placement: PLACE }, step.ctx).catch((e: unknown) => e), 30_000, "the lookup over a dropped connection");
+  c("a directory lookup whose broker went away is made again, and the spawn is submitted once",
+    out !== undefined && !(out instanceof Error) && resolveRequests.length === asked + 2 && spawnInvokes.length === submits + 1
+      && (step.bound.resolution as { cwd?: string } | undefined)?.cwd === realpathSync(preparedRoot), { out: out instanceof Error ? out.message : out, asked: resolveRequests.length - asked });
+  await own.close();
+}
 
 // ── 3c) malformed and missing placement refuse before allocation, never falling back ──────────
 {
@@ -1645,7 +1669,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 115;
+const EXPECTED_CELLS = 116;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

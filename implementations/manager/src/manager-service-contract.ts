@@ -72,6 +72,7 @@ import {
   INSPECT_INPUT_SCHEMA,
   SPAWN_INPUT_SCHEMA,
   PERSONA_ENDPOINTS_SCHEMA,
+  PERSONA_TAGS_SCHEMA,
   SPAWN_OUTPUT_SCHEMA,
   GRACEFUL_INPUT_SCHEMA,
   STOP_OUTPUT_SCHEMA,
@@ -689,6 +690,7 @@ const PERSONA_INPUT_SCHEMA = {
     allowPublish: CHANNEL_LIST,
     capabilities: { type: "array", items: { type: "string" } },
     endpoints: PERSONA_ENDPOINTS_SCHEMA,
+    tags: PERSONA_TAGS_SCHEMA,
   },
 } as const;
 const PERSONA_OUTPUT_SCHEMA = {
@@ -760,7 +762,7 @@ const CHAT_SESSION_RETIRE_OUTPUT_SCHEMA = {
 } as const;
 
 /** Catalog row for the mesh-side persona read (#402). Content only: name / role / model /
- *  description / owner. Capabilities have no slot — the write path still cannot self-grant spawn. */
+ *  description / tags / owner. Capabilities have no slot — the write path still cannot self-grant spawn. */
 const PERSONA_CATALOG_ROW_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -770,6 +772,7 @@ const PERSONA_CATALOG_ROW_SCHEMA = {
     role: { type: "string" },
     model: { type: "string" },
     description: { type: "string" },
+    tags: CHANNEL_LIST,
     owner: { type: "string" },
     error: { type: "string" },
   },
@@ -792,6 +795,7 @@ const SHOW_PERSONA_OUTPUT_SCHEMA = {
     model: { type: "string" },
     variant: { type: "string" },
     description: { type: "string" },
+    tags: CHANNEL_LIST,
     owner: { type: "string" },
     persona: { type: "string" },
     error: { type: "string" },
@@ -1204,9 +1208,15 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  68 = `sleep` and `wake` use the same target and authority as `despawn`. `sleep` accepts
  *  optional `now: true`. `ps` and `inspect` accept an optional `stopped` field on asleep rows.
  *
- *  69 = the owner can read and change the skills of their own agents on their computer. */
+ *  69 = the owner can read and change the skills of their own agents on their computer.
+ *
+ *  70 = `define-persona` and the inline `spawn` persona accept `tags`, and `list-personas` and
+ *  `show-persona` return them to authorized readers. All four schemas are closed.
+ *  71 = `spawn` takes `callerCapabilities`, what the calling agent says it holds, for the file permission of
+ *  a helper whose persona names no capabilities. The input schema is closed, so an earlier contract rejects
+ *  the field. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 69, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 71, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

@@ -18,7 +18,6 @@ import {
   envFlag,
   hasIdentity,
   prepareInlineDelivery,
-  type GatewayConnection,
   briefing,
   controlFromEnv,
   GATEWAY_CONNECTING,
@@ -108,7 +107,6 @@ async function serveLocal(desktop: boolean): Promise<void> {
       markNeeded(event.session_id, "request", false);
     }
   });
-  let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};
   const gateway: typeof host = holds ? {
     ...host,
     // The host's request ends inside its open (app-host.ts stopWatch), before the connection is
@@ -132,25 +130,25 @@ async function serveLocal(desktop: boolean): Promise<void> {
           // The decision notice names the approval_id the conversation finishes with.
           approvalResume: true,
           wake: {
-            signal(c, preview) {
+            inline(c, check) {
               const session = host.sessionFor(c.id);
-              if (session && feed.supportsInline(session)) {
-                // A prior handoff rearms this connection when it settles. Never turn a second
-                // short arrival into a competing inbox notification while that handoff is open.
-                if (feed.inlinePending(session)) return true;
-                const batch = prepareInlineDelivery(c.agent, {
-                  connectionId: c.id,
-                  fits: (payload) => feed.fitsInline(c.id, session, payload),
-                });
-                if (batch) {
-                  if (feed.sendInline(c.id, session, batch, (delivered) => queueMicrotask(() => rearm(c, delivered)), () => queueMicrotask(() => rearm(c)))) return true;
-                  batch.settle(false);
-                }
-              }
-              return feed.send(c.id, preview, session);
+              if (!session || !feed.supportsInline(session)) return false;
+              if (feed.inlinePending(session)) return true;
+              const batch = prepareInlineDelivery(c.agent, {
+                connectionId: c.id,
+                fits: (payload) => feed.fitsInline(c.id, session, payload),
+                wakeAttention: c.agent.attention,
+              });
+              if (!batch) return false;
+              const recheck = () => queueMicrotask(check);
+              if (feed.sendInline(c.id, session, batch, (delivered) => { if (delivered) recheck(); }, recheck)) return true;
+              batch.settle(false);
+              return false;
+            },
+            signal(c, preview) {
+              return feed.send(c.id, preview, host.sessionFor(c.id));
             },
             attach(rewake) {
-              rearm = rewake;
               feed.onReader(() => rewake());
             },
             inboxNotice(c) {

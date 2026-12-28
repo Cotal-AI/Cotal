@@ -12,7 +12,8 @@ import { join } from "node:path";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
-import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
+import { claudeResumeTranscript } from "../src/carried.js";
+import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText } from "../src/structured-launch.js";
 import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
 if (process.platform === "darwin") skipSuite("Claude Code runs without its terminal on Linux and Windows only");
@@ -21,6 +22,21 @@ const { check, finish } = createSuite();
 // The launches make their private folders under the temp folder, and nothing here starts a child to remove them.
 const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-structured-launch-")));
 for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
+
+{
+  const project = join(scratch, "projects", "workspace");
+  mkdirSync(project, { recursive: true });
+  const id = "a4c26c96-3a92-4178-9d99-a5dc0371bec1";
+  const path = join(project, `${id}.jsonl`);
+  writeFileSync(path, `${JSON.stringify({ type: "custom-title", customTitle: "Fixture conversation" })}\n`);
+  const env = { CLAUDE_CONFIG_DIR: scratch };
+  const found = claudeResumeTranscript.find(id, env);
+  check("resume locates a conversation by ID with native path separators", found?.path === path && found.title === "Fixture conversation");
+  let answer = "";
+  try { claudeResumeTranscript.find("Fixture conversation", env); }
+  catch (error) { answer = (error as Error).message; }
+  check("a conversation name suggests the bare session ID", answer.includes(` ${id} sha256:`) && !answer.includes(project));
+}
 
 {
   const mode = (opts: Parameters<typeof claudeSeatMode>[0], platform: NodeJS.Platform) => claudeSeatMode(opts, platform);
@@ -46,7 +62,7 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       try { claudeConnector.buildLaunch({ ...structured, ...extra, validateOnly: true }); return ""; }
       catch (e) { return (e as Error).message; }
     };
-    type Plan = { folderSettings?: boolean; args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string };
+    type Plan = { folderSettings?: false; args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string; persona?: string };
     const planOf = (extra: object): { plan: Plan; env: Record<string, string | undefined>; first?: unknown } => {
       const built = claudeConnector.buildLaunch({ ...structured, ...extra });
       const first = built.env!.COTAL_FIRST_COMMAND_FILE;
@@ -239,6 +255,14 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       valueOf(planOf({}).plan, "--settings") === '{"fastMode":false,"ultracode":false}');
     check("structured seat refuses attempts to replace its protocol flags", /only seat-mode and permission-mode/.test(refusal({ launchOptions: { "seat-mode": "structured", "output-format": "text" } })));
     check("structured seat refuses an unknown mode", /must be interactive or structured/.test(refusal({ launchOptions: { "seat-mode": "unexpected" } })));
+    const agentFile = join(cwd, "lead.md"), said = "You lead.\n\nAsk before you publish.";
+    writeFileSync(agentFile, `---\nname: lead\n---\n${said}\n`);
+    const lead = planOf({ configPath: agentFile, cwd: plain });
+    // Claude drops a system text its arguments name once its first request brings one, and that request always brings the briefing.
+    check("an agent's own instructions reach Claude in the one system text of its first request, before the briefing",
+      structuredSystemText(lead.plan, "The briefing.").startsWith(`${said}\n\nThe briefing.\n\nCotal couldn't verify`) && !lead.plan.args.some((arg) => arg.startsWith("--append-system-prompt")), lead.plan);
+    check("they are in no argument and no environment value", ![...lead.plan.args, ...Object.values(lead.env)].some((value) => value?.includes("You lead.")), lead.plan.args);
+    check("an agent without a file gets the briefing alone", planOf({}).plan.persona === undefined && structuredSystemText({}, "The briefing.") === "The briefing.");
     const launch = claudeConnector.buildLaunch(structured);
     try {
       const plan = JSON.parse(readFileSync(launch.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };

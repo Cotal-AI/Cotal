@@ -403,9 +403,9 @@ When the updater cannot confirm whether its last install finished, it pauses: th
 automatic installs are on, refuse `unresolved` (exit 2) and change nothing. A check, and the scheduled run while automatic
 installs are off, still report what is available: a newer version, or that the installed one is the newest. Only the administrator
 install continues, and only while no earlier run is still active and the install lock is free; a hold or a pin still stops it. Its
-verified install ends the pause. On RPM, when the installed version is already the newest, the administrator install can't
-reinstall it, so the update stays paused until a newer version is published. An install proves itself only through the updater's
-last-installed record, so a run that ended installed without it is unconfirmed. The app says the updates are paused and offers
+verified install ends the pause. If the installed version is already the newest, the administrator can install it again to end
+the pause. An install is confirmed once its run record has ended and the last-installed pointer names it. If the updater stops
+between those writes, installs stay paused. The app says the updates are paused and offers
 Install as administrator, and offers it too when it can't read the updater's record. When the updater reports an install but the
 command cannot read its last-installed record, `cotal update` reports the update as unconfirmed (exit 3).
 
@@ -427,6 +427,10 @@ On a `.deb` package, the updater installs through `apt-get`, which waits up to f
 release the package lock. If the lock is still held, the run starts no install, writes its receipt and its run record, and
 leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no
 pause. The process holding the lock can still change the installed version afterwards.
+
+On an `.rpm` package, RPM refuses immediately if another transaction holds its lock. Cotal reports `busy` and keeps the
+previous install records when RPM confirms that refusal and a fresh read finds the same installed package. The next scheduled
+run can try again.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
@@ -1104,8 +1108,9 @@ wins in every folder. An automatically adopted selection yields to the folder's 
 A space not registered here is refused before anything is dialed. The default address is never
 assumed for a credential.
 
-A `--creds` join needs a provisioned inbox and a read grant for its landing channel. For `general`,
-the space's owner mints the credential with:
+A `--creds` join needs a nonempty credential path, a provisioned inbox and a read grant for its
+landing channel. An empty path is refused with `USAGE_INVALID` before joining. Omit `--creds` to
+join without supplying a credential file. For `general`, the space's owner mints the credential with:
 
 ```bash
 cotal auth mint <name> --provision --allow-subscribe general --allow-publish general --out <file>
