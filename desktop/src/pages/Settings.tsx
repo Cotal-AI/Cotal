@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Approval } from "../components/Approval";
 import { Ask } from "../components/Ask";
 import { Copy } from "../components/Copy";
@@ -11,13 +11,13 @@ import { computerName } from "../computer-name";
 import { uncertain } from "../lib/bridge";
 import { useStore } from "../lib/react";
 import { useApp, useOperation } from "../lib/use-app";
-import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, shownAccountLabel, type ComputerAccount } from "../model";
+import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, isCotalCloudIdp, shownAccountLabel, type ComputerAccount } from "../model";
 import { serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from "../service-manage";
 import { accountsHere, accountsUnread } from "../space-rows";
 import { accountKey } from "../state/accounts";
 import { serviceTitle, unsureOf } from "../state/service";
 import { surfaceOf } from "../surface-copy";
-import { releaseUrl } from "../updates";
+import { releaseUrl, serviceUpdates, windowsPauseSummary } from "../updates";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { RestartQuestion } from "./Home";
@@ -45,7 +45,7 @@ function ThisComputer() {
       <Row name="Computer name" title={<span id="settings-computer">{computer ?? "This computer"}</span>} operation={name}
         actions={computer && !editing && <Button id="settings-name" size="sm" variant="outline" onClick={() => setEditing(true)}>Rename</Button>}
         below={editing && computer && <Rename name={computer} onClose={() => setEditing(false)} />}>
-        {details}{details && <br />}The dashboard uses this name.
+        {details}{details && <br />}In your spaces, this computer is listed under this name.
       </Row>
       {presence.loaded && (
         <Row name="Open at login" title="Open at login" operation={login}
@@ -87,18 +87,34 @@ function Rename({ name, onClose }: { name: string; onClose: () => void }) {
 // Accounts ------------------------------------------------------------------------------------------------------------------------
 
 function Accounts() {
-  const app = useApp(), { all } = useStore(app.operations), [adding, setAdding] = useState(false);
+  const app = useApp(), { all } = useStore(app.operations), [adding, setAdding] = useState<"cloud" | "server">();
   const service = useStore(app.service), unread = accountsUnread(service.status), accounts = accountsHere(service), known = new Set(accounts.map(account => canonicalProvider(account.idpUrl!))), { questions, outcomes } = useStore(app.accounts);
   // How something ended is said also where the account is gone by then.
   const others = [...new Set([...Object.keys(all).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length)), ...Object.keys(questions), ...Object.keys(outcomes)])].filter(provider => !known.has(provider));
+  const close = () => setAdding(undefined), cloudListed = [...known, ...others].some(isCotalCloudIdp);
   return (
-    <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>Add account</Button>}>
+    <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(cloudListed ? "server" : "cloud")}>Add account</Button>}>
       {unread && !accounts.some(({ message }) => message === unread) && <Row name="Saved accounts" title={surfaceOf("accounts-unread").title} media={<Mark tone="problem" />}>{unread}</Row>}
       {accounts.map(account => <Account key={account.idpUrl} account={account} />)}
       {others.map(provider => <Account key={provider} account={{ idpUrl: provider, mode: "none", hostSupport: "", spaces: [] }} />)}
       {!unread && !accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in, and your spaces can run agents on this computer.</Row>}
-      {adding && !unread && <Row name="Add account" title="Another Cotal host" below={<HostForm onClose={() => setAdding(false)} />} />}
+      {adding === "cloud" && !unread && <AddCloud onServer={() => setAdding("server")} onClose={close} />}
+      {adding === "server" && !unread && <Row name="Add account" title="Another Cotal server" below={<HostForm onClose={close} />} />}
     </Group>
+  );
+}
+
+/** Cotal Cloud comes first where it isn't in the list yet. Another server is one press further. */
+function AddCloud({ onServer, onClose }: { onServer: () => void; onClose: () => void }) {
+  const app = useApp(), title = useRef<HTMLSpanElement>(null);
+  // The button that opened this is gone. Another press of the same key must not sign in.
+  useEffect(() => { title.current?.focus(); }, []);
+  return (
+    <Row name="Add account" title={<span ref={title} tabIndex={-1}>Cotal Cloud</span>} actions={<>
+      <Button size="sm" onClick={() => { onClose(); app.signIn(COTAL_CLOUD_IDP); }}>Sign in</Button>
+      <Button size="sm" variant="ghost" onClick={onServer}>Use another server</Button>
+      <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
+    </>}>Sign in, and your spaces can run agents on this computer.</Row>
   );
 }
 
@@ -111,7 +127,7 @@ function Account({ account }: { account: ComputerAccount }) {
   useStore(app.spaces);
   // A sign-in would be saved in the file that can't be read.
   const unread = accountsUnread(useStore(app.service).status);
-  const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label, account.sub), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
+  const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
   const actions = question ? null : <>
     {signIn && <Button size="sm" aria-label={`Sign in to ${host}`} onClick={() => app.signIn(provider)}>Sign in</Button>}
     {here && <Button size="sm" variant="ghost" aria-label={`Turn off spaces: ${host}`} onClick={() => void app.accounts.askSpaces(provider)}>Turn off spaces</Button>}
@@ -146,20 +162,20 @@ function AppUpdates() {
   const app = useApp(), { all } = useStore(app.operations), { forUpdate } = useStore(app.presence), { asking } = useStore(app.updates), moves = forUpdate && all.move?.state !== "failed" ? all.move : undefined;
   const operation = moves ?? all.update, saving = all["update-policy"], changing = all.service && all.service.state !== "failed";
   useStore(app.facts);
-  useStore(app.service);
+  const service = useStore(app.service), pause = service.phase === "ready" ? windowsPauseSummary(serviceUpdates(service.status)) : undefined;
   const { summary, state, action, fallback, check, lastCheck, before, detail, policy, older, progress } = app.update(), quiet = !operation || operation.state === "failed";
   return (
     <Group title="Updates">
       <Row name="Updates" title={<span id="settings-update-summary" role="status" data-update-state={state}>{summary}</span>} operation={operation} said={state === "downloading"}
         actions={!asking && <>
-          {action && <Button id="restart-update" size="sm" onClick={() => app.updateStep(action.step)}>{action.label}</Button>}
-          {fallback && <Button size="sm" variant="outline" onClick={() => app.updateStep(fallback.step)}>{fallback.label}</Button>}
+          {action && <Button key={action.intent ?? action.step} id="restart-update" size="sm" onClick={() => app.updateStep(action.step)}>{action.label}</Button>}
+          {fallback && <Button key={fallback.step} size="sm" variant="outline" onClick={() => app.updateStep(fallback.step)}>{fallback.label}</Button>}
           {check && <Button id="check-updates" size="sm" variant="outline" onClick={() => void app.updates.check()}>{check}</Button>}
         </>}
         below={asking ? <RestartQuestion /> : detail && quiet ? <Details id="update-result-text">{detail}</Details> : undefined}>
-        {before && <span className="block">{before}</span>}<span id="settings-last-check">{lastCheck || "Not checked yet"}</span>
+        {before && <span className="block">{before}</span>}{pause && <span className="block">{pause}</span>}<span id="settings-last-check">{lastCheck || "Not checked yet"}</span>
       </Row>
-      {older && !progress && <Row name="Background service" title={older.text} actions={older.action && !changing && <Button size="sm" variant="outline" onClick={() => app.updateStep(older.action!.step)}>{older.action.label}</Button>} />}
+      {older && !progress && <Row name="Background service" title={older.text} actions={older.action && !changing && <Button key={older.action.step} size="sm" variant="outline" onClick={() => app.updateStep(older.action!.step)}>{older.action.label}</Button>} />}
       <Row name="Automatic updates" title={policy.label} operation={saving}
         actions={policy.lost ? <Button id="update-preference-on" size="sm" variant="outline" onClick={() => void app.updates.setPolicy(true)}>Turn on automatic updates</Button>
           : policy.known && <Switch id="update-preference" label={policy.label} on={policy.on} onChange={on => void app.updates.setPolicy(on)} />}>
@@ -173,8 +189,8 @@ function AppUpdates() {
 
 /** What each choice means here. A file that can't be opened has no record, so nobody can be asked about it. */
 const FULL_ACCESS = {
-  undecided: ["Not decided", "Agents and workflow runs that Cotal started on this computer can start Claude Code with Full access. A start by you, by anyone else, or by an agent Cotal can't check is refused until you allow it here."],
-  allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflow runs that Cotal started on this computer still can."],
+  undecided: ["Not decided", "Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start, yours included, needs your yes here first."],
+  allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflows that Cotal started on this computer still can."],
   never: ["Never", "Nobody can start Claude Code with Full access."],
   unreadable: ["The saved choice can't be read", "Nobody can start Claude Code with Full access until you choose again."],
   closed: ["The file with this choice can't be opened", "Nobody can start Claude Code with Full access. You can allow it again once the file can be opened."],
@@ -199,7 +215,7 @@ function FullAccess() {
         {note && <span className="block text-foreground">{note}</span>}
         {late && <span className="block text-foreground">An earlier save may still finish and change this.</span>}
         {text}
-        <span className="block">{choice !== "never" && "Never allow refuses every new start, and one that is under way and not yet through its last check. "}Agents that run already keep going until you stop them.</span>
+        <span className="block">{choice !== "never" && "With Never allow, no agent starts with Full access. One that is starting right now may be stopped too. "}Agents that run already keep going until you stop them.</span>
       </Row>
     </Group>
   );
@@ -216,18 +232,18 @@ function BackgroundService() {
   const unsure = unsureOf(service), absent = phase === "not-set-up" && !unsure || portrait?.availability === "absent", stopped = phase === "stopped" || unsure || portrait?.availability === "stopped" && phase !== "ready";
   const line = serviceTitle(service, operation !== undefined && operation.state !== "failed");
   const elsewhere = setUpElsewhere(portrait), runs = portrait && !ask ? serviceRuns(portrait) : [];
-  const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => <Button id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
+  const button = (what: ServiceAction, label: string, variant: "outline" | "ghost" = "outline") => <Button key={what} id={`service-${what}`} size="sm" variant={variant} aria-label={`${label} the background service`} onClick={() => app.ask(what)}>{label}</Button>;
   return (
     <>
       <Group title="Background service" note="It connects your spaces to this computer and runs their agents, also while this window is closed.">
         <Row name="Background service" title={<span id="service-portrait">{line}</span>} operation={operation}
           actions={!ask && (absent ? <Button size="sm" onClick={() => void app.service.start()}>Set up</Button> : <>
             {stopped ? !elsewhere && <Button id="service-start" size="sm" aria-label="Start the background service" onClick={() => void app.service.start()}>Start</Button> : <>{!elsewhere && button("restart", "Restart")}{button("stop", "Stop")}</>}
-            {elsewhere ? !fixing && <Button size="sm" onClick={() => app.takeOver()}>Use this app</Button> : button("remove", "Remove", "ghost")}
+            {elsewhere ? !fixing && <Button key="take-over" size="sm" onClick={() => app.takeOver()}>Use this app</Button> : button("remove", "Remove", "ghost")}
           </>)}
           rescue={!ask && !absent && !stopped && operation?.state === "failed" && uncertain(operation.error) && button("stop", "Stop")}
           below={ask && (expired ? <Ask key={ask} lead="The background service changed in the meantime" parts={CHANGED} confirm="Check again" harmless onConfirm={() => app.askAgain()} onCancel={() => app.ask()} />
-            : <Ask key={ask} lead={QUESTIONS[ask]} parts={serviceQuestion(ask, portrait, looking)} confirm={CONFIRM[ask]} onConfirm={() => app.answer()} onCancel={() => app.ask()} />)}>
+            : <Ask key={ask} lead={QUESTIONS[ask]} parts={serviceQuestion(ask, portrait, looking, ask === "remove" ? app.spacesStillListingComputer() : undefined)} confirm={CONFIRM[ask]} onConfirm={() => app.answer()} onCancel={() => app.ask()} />)}>
           {notice ?? portrait?.location}
           {elsewhere && <span className="block">{stopped ? "Another copy of Cotal set it up. Choose Use this app to run it from here." : "Another copy of Cotal set it up. This app can stop it, but can't restart or remove it."}</span>}
           {runs.map(({ text, items }) => <div key={text}>{text}{items && <ul className="max-h-40 list-disc overflow-auto pl-5">{items.map((item, at) => <li key={at} className="break-words">{item}</li>)}</ul>}</div>)}

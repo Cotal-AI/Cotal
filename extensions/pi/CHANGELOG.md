@@ -1,5 +1,32 @@
 # @cotal-ai/pi
 
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+### Patch Changes
+
+- 30fb620: A Pi chat you connected with `cotal_connect` shows as working while it runs a turn, and a turn that failed shows as failed in the roster until the next one starts. Until now it always showed as idle.
+- 74f55da: The condition of a failed turn no longer holds the model provider's own text. It has a fixed sentence, which names the cause when the agent's application reports one, such as "The model provider refused the sign-in (401).". ACP clients show the sentence, and the roster shows the short code, such as `auth`. For a Codex error that is not tried again, an HTTP status from 400 to 599 now decides the code.
+
+## 0.244.0
+
+### Patch Changes
+
+- 59c2606: A message that an agent has looked at with a `cotal_inbox` peek no longer comes afterwards with the words "an earlier handoff in this session was not confirmed". The broker repeats what waits every minute, and the connector took the peek for a delivery that had failed. This showed most in Codex, where messages wait while a person's own turn runs. The message now says that `cotal_inbox` has shown it already, in every connector but Hermes, which names no delivery count.
+- a497b36: On Windows, Pi agents that you start from the app, the dashboard or with `cotal spawn --detach` work when Pi was installed with its official installer, and Cotal can list that Pi's models and commands. Setup explains that they need no connection of your personal Pi chats, which is not supported on Windows yet.
+- 8f5dea2: Pi agents keep the instructions from their agent file when Pi reloads its resources, for example after a change to the agent's skills or limits.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
 ## 0.242.0
 
 ### Patch Changes

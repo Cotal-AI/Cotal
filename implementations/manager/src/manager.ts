@@ -8,7 +8,7 @@ import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInst
 import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
-import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import type { ManagedAgent, ManagedLaunch, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 export type { ManagedAgent, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { ServePlane, servePlaneDeps } from "./serve-plane.js";
 import { NamesCapacity, namesCapacityDeps, type Occupancy } from "./names-capacity.js";
@@ -187,7 +187,7 @@ export interface ManagerOptions {
   /** Remote manager-service prepare material. The participant owns every private seed; the host
    * returned only scoped JWTs. When present, local signer/static trust is forbidden and the
    * manager follows the remote authority path. */
-  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & {
+  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & import("./other-person.js").RegisteredAccount & {
     owner: string;
     actors: import("@cotal-ai/core").RemoteManagerActors;
     instanceId: string;
@@ -399,7 +399,7 @@ export interface ManagerResumeAgent {
   displayName?: string;
   role?: string;
   identity: ManagerResumeIdentity;
-  launch: {
+  launch: Pick<ManagedLaunch, "seatMode" | "unresolvedLaunchOptionKeys"> & {
     connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
@@ -435,8 +435,6 @@ export interface ManagerResumeAgent {
      *  cut captures it so the destination can reopen the same session; without it the checkpoint
      *  carries no pointer and the continuity class is capped below what the connector declares. */
     sessionStatePath?: string;
-    /** Values are deliberately not persisted: connector launch options are opaque and may be secrets. */
-    unresolvedLaunchOptionKeys?: string[];
   };
   /** Host-local files that must survive the maintenance cut, including `.cotal/run` artifacts. */
   dependencies: string[];
@@ -1044,7 +1042,7 @@ export class Manager {
    * reads `--allow-subscribe` only for the agent profile while the observer arm of `permissionsFor`
    * hardcodes `chat.>`: an operator narrowing a reader to one event plane was handed a reader of every
    * channel in the space. The user half named a bare `cotal actor grant`, and an omitted flag there is
-   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,tags,role:default` scope), so the same
+   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,tags,artifacts,role:default` scope), so the same
    * sentence handed out a full-mesh reader-writer with spawn and workflow scope. The static half was found by RUNNING
    * the printed command and decoding what it produced; the user half was found by READING it against
    * `runActor`'s defaults. Neither is the only way in, and a remedy string is not proved by either
@@ -1085,7 +1083,7 @@ export class Manager {
         return (
           `\`cotal actor grant <reader> --owner ${owner} --scope '' --allow-subscribe '${channel}' ` +
           `--allow-publish ''\`, with every field spelled out: \`actor grant\` is an upsert of the ` +
-          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,tags,role:default\` ` +
+          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,tags,artifacts,role:default\` ` +
           `scope).`
         );
       case "static":

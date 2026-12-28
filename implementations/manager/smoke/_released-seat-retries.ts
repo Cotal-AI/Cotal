@@ -287,7 +287,7 @@ async function measure(mode: Mode) {
     let atMinute = 0;
     for (let second = 1; second <= 600; second++) {
       await tick(1_000);
-      if (second === 10 && (mode.includes("429") || mode === "host 403")) await manager.reclaimReleasedSeats();
+      if (second === 10 && (mode.includes("429") || mode === "host 403" || mode === "unreadable 403")) await manager.reclaimReleasedSeats();
       if (second === 60) atMinute = requests.length;
     }
     const atTenMinutes = requests.length;
@@ -295,7 +295,7 @@ async function measure(mode: Mode) {
       assert(readSeatRecord(root, space, name), "the seat's record stays");
       assert(readReleasedSeatReference(root, space, name));
     }
-    if (mode === "host 403") {
+    if (mode === "host 403" || mode === "unreadable 403") {
       for (const wait of [600, 1_800, 3_600, 3_599, 1]) await tick(wait * 1_000);
       assert.deepEqual(requests.filter(({ actor }) => actor === "one").map(({ at }) => at / 1000), [0, 300, 1_200, 3_000, 6_600, 10_200]);
       assert.equal(logs.filter((line) => line.includes("then respawn it with `cotal spawn` if needed")).length, 2);
@@ -340,7 +340,8 @@ export async function releasedSeatRetries(): Promise<void> {
   process.env.COTAL_HOME = home.dir;
   const counts: readonly [Mode, number, number, number, number][] = [
     ["host 403", 2, 2, 4, 0],
-    ["unreadable 403", 2, 12, 18, 0],
+    // The host's refusal status governs backoff even without a readable body. It does not authorize a claim.
+    ["unreadable 403", 2, 2, 4, 0],
     ["host 403 then 429", 2, 3, 5, 0],
     ["429 with Retry-After", 1, 1, 4, 0],
     ["429 without Retry-After", 1, 2, 4, 0],

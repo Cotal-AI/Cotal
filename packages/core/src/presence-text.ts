@@ -1,5 +1,5 @@
 import { oneLine } from "./one-line.js";
-import type { Presence, PresenceStatus } from "./types.js";
+import type { Presence, PresenceCondition, PresenceConditionCode, PresenceStatus } from "./types.js";
 
 /** Warn about unconfirmed delivery after storing a direct message for a sleeper. */
 export function sleepingDmNotice(status: PresenceStatus | "unrostered" | undefined): string | undefined {
@@ -27,6 +27,36 @@ export function presenceText(text: string): string {
     kept += s;
   }
   return `${kept}…`;
+}
+
+const CONDITION_TEXT: Record<PresenceConditionCode, string> = {
+  rate_limit: "The model provider limits the number of requests",
+  overloaded: "The model provider is overloaded",
+  auth: "The model provider refused the sign-in",
+  billing: "The quota is used up or a payment is due",
+  budget: "The budget is used up",
+  context: "The conversation or the answer is too long for the model",
+  model: "The model was not found",
+  request: "The model provider refused the request",
+  server: "The model provider had an error",
+  retrying: "The turn failed and is tried again",
+  approval: "The agent waits for an approval",
+  input: "The agent waits for an answer",
+  failed: "The turn failed",
+};
+
+/** The condition a connector publishes for what its harness reported, with a sentence chosen by the
+ *  code. Everyone in the space reads presence, and a harness's or provider's own words can hold a
+ *  key, an address or a piece of the conversation. So this takes no such text: the caller keeps it
+ *  in the log or terminal of the computer the agent runs on. A `source` that is no plain name is
+ *  left out, and `status` is the HTTP status the harness reported as a number. */
+export function reportedCondition(
+  code: PresenceConditionCode,
+  { source, status, since = Date.now() }: { source?: unknown; status?: unknown; since?: number } = {},
+): PresenceCondition & { message: string } {
+  const named = typeof source === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(source);
+  const http = typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599;
+  return { code, ...(named ? { source } : {}), message: `${CONDITION_TEXT[code]}${http ? ` (${status})` : ""}.`, since };
 }
 
 /** A sleeping agent remains present and is distinct from a down agent. */

@@ -142,6 +142,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
    *  create-only name binding and the operation and proposal reads). Trusted embedder only: the
    *  caller must authenticate the granter it passes. */
   serviceEndpointHost?: ServiceEndpointHost;
+  admitServiceRequest?: import("./service-request-admission.js").ServiceRequestAdmission;
   /** Clean close (SPEC 13.13). Rejects when the plane did not release its claim; the barrier and
    *  the remaining clients still close. */
   close(): Promise<void>;

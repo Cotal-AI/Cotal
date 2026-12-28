@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/auth";
 import {
   acquireLock,
+  CommandFailure,
   COTAL_CLOUD_IDP,
   isCommandFailure,
   readMeshRegistry,
@@ -24,7 +25,7 @@ import {
   spaceSegment,
   type MeshEntry,
 } from "@cotal-ai/workspace";
-import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
+import { clearSignedOutIdp, saveSignedOutIdp, type createAccountComputer } from "./account.js";
 import { recordLogoutCleanup } from "./logout-cleanup.js";
 import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
@@ -36,7 +37,7 @@ import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js"
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { excludeLifetime } from "./lifetime.js";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
-import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, writeManagerWithdrawal } from "./manager-withdrawal.js";
+import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, within, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import { encode, isAgentLifecycleUid, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type LogoutChange, type LogoutMode, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type ReviewedLogout } from "./protocol.js";
 import { createServiceConnections } from "./service.js";
@@ -633,6 +634,14 @@ function adaptRemedyForDaemonState(remedy: string | undefined, normalized: strin
     .replace(/cotal daemon (?:service-disconnect|setup|status)(?: --daemon-home (?:"[^"]*"|\S+))? --space \S+/g, retryCmd);
 }
 
+/** How long an account's spaces and saved conversations are asked before a sign-out that ends here goes on without them. The
+ *  account's own server has its time after that, so a space that hangs doesn't use it up. */
+const SPACES_LIMIT_MS = 15_000;
+
+/** A space whose server may still list this computer's Manager. */
+interface SkippedManager { readonly space: string; readonly text: string }
+
+/** With `limit`, a space whose server doesn't confirm the withdrawal is left as `--local` leaves it. */
 async function disconnectSpacesForLogout(
   home: string,
   normalized: string,
@@ -641,18 +650,24 @@ async function disconnectSpacesForLogout(
   spaces: readonly string[],
   disconnectedSpaces: string[],
   stoppedAgents: LogoutRunningAgent[],
-  skippedManagerServices: string[],
+  skippedManagerServices: SkippedManager[],
   managers: ReturnType<typeof createHostedManagers>,
   services: ReturnType<typeof createServiceConnections>,
   compareReview?: () => Promise<LogoutReviewObservation>,
+  limit?: AbortSignal,
 ): Promise<LogoutErrorEnvelope | undefined> {
+  const here = new Set(local ? spaces : []);
   const retryCmd = logoutRetryCommand(normalized);
   const preAgents = await runningAgentsBySpace(spaces, managers);
   for (const space of spaces) {
     const recordErr = validateHostedSpaceRecordsForLogout(home, space, normalized);
     if (recordErr) return recordErr;
     try {
-      await managers.preflightDisconnect(space, { local });
+      await within(limit, () => managers.preflightDisconnect(space, { local })).catch(error => {
+        if (!limit) throw error;
+        here.add(space);
+        return managers.preflightDisconnect(space, { local: true });
+      });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const remedy = adaptRemedyForDaemonState(error instanceof HostedManagerRefusal ? error.remedy : undefined, normalized, serviceStopped);
@@ -695,7 +710,7 @@ async function disconnectSpacesForLogout(
     const spaceAgents = preAgents.get(space) ?? [];
     let mgrOut: Awaited<ReturnType<typeof managers.disconnect>>;
     try {
-      mgrOut = await managers.disconnect(space, { account: true, local });
+      mgrOut = await managers.disconnect(space, { account: true, local: here.has(space) || limit?.aborted === true, limit });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const remedy = adaptRemedyForDaemonState(error instanceof HostedManagerRefusal ? error.remedy : undefined, normalized, serviceStopped);
@@ -711,9 +726,9 @@ async function disconnectSpacesForLogout(
     const afterManager = managers.status(space);
     if (afterManager.state === "stopped" && spaceAgents.length) stoppedAgents.push(...spaceAgents);
     if (mgrOut?.skippedRemoteInstanceId) {
-      skippedManagerServices.push(`${space}: local Manager stopped; remote registration ${mgrOut.skippedRemoteInstanceId} stays at the space authority (--local)`);
+      skippedManagerServices.push({ space, text: `${space}: local Manager stopped; remote registration ${mgrOut.skippedRemoteInstanceId} stays at the space authority (--local)` });
     } else if (mgrOut?.registrationMayStay) {
-      skippedManagerServices.push(`${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)`);
+      skippedManagerServices.push({ space, text: `${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)` });
     }
     if (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined) {
       const raw = afterManager.reason ?? `Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}`;
@@ -954,22 +969,29 @@ async function finalizeDaemonIdpSignOut(opts: {
   local: boolean;
   owner: string | undefined;
   sub?: string;
+  finishHere?: AbortSignal;
+  /** A Manager of this sign-in may go on in a space nobody was asked about, so only the server's word makes this sign-out whole. */
+  managerLeft: boolean;
   onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
-  skippedManagerServices: readonly string[];
+  skippedManagerServices: readonly SkippedManager[];
   reconciler: ReturnType<typeof createAccountReconciler>;
   account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn">;
   notifyStatusWatchers: () => void;
 }): Promise<DaemonLogoutOutcome> {
-  const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
+  const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, reconciler, account, notifyStatusWatchers } = opts;
+  const skippedManagerServices = opts.skippedManagerServices.map(row => row.text);
+  const unconfirmed = !local && opts.skippedManagerServices.length ? { unconfirmedSpaces: opts.skippedManagerServices.map(row => row.space) } : {};
   try {
     if (!local) registerConversationSignOut();
-    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, onConversationCleanup: opts.onConversationCleanup }));
+    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
+    if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
-      account.signedIn(normalized);
+      account.signedIn(normalized, !local && !result.serverRevoked);
     }
     notifyStatusWatchers();
     if ("skippedServices" in result) {
@@ -978,6 +1000,7 @@ async function finalizeDaemonIdpSignOut(opts: {
         result: {
           ...result,
           skippedServices: [...result.skippedServices, ...skippedManagerServices],
+          ...unconfirmed,
           ...(disconnectedSpaces.length ? { disconnectedSpaces } : {}),
         },
       };
@@ -1005,7 +1028,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           catch { /* The sign-in is already cleared even if the repair record cannot be written. */ }
         }
         if (owner) reconciler.logoutOwner(owner);
-        account.signedIn(normalized);
+        account.signedIn(normalized, !local && !changed.some(change => change.kind === "idp-session"));
       }
       notifyStatusWatchers();
       return {
@@ -1038,6 +1061,8 @@ export async function runDaemonLogout(opts: {
   fixPermissions?: boolean;
   reviewed?: ReviewedLogout;
   localOnly?: boolean;
+  /** The person's sign-out in the app ends here, also where the account's server doesn't confirm it. */
+  finishHere?: boolean;
   serviceStopped?: boolean;
   onConversationCleanup?: () => void;
   managers: LogoutManagers;
@@ -1076,10 +1101,13 @@ export async function runDaemonLogout(opts: {
     }
     const disconnectedSpaces: string[] = [];
     const stoppedAgents: LogoutRunningAgent[] = [];
-    const skippedManagerServices: string[] = [];
-    const finish = () => {
+    const skippedManagerServices: SkippedManager[] = [];
+    const limit = opts.finishHere && !local ? AbortSignal.timeout(SPACES_LIMIT_MS) : undefined;
+    const finish = async () => {
       const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
+      const managerLeft = limit !== undefined && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
+        .then(spaces => spaces.some(space => !disconnectedSpaces.includes(space)), () => true);
+      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: limit, managerLeft, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
     };
     if (!spaces.length && reviewed) return await reconciler.serial(async () => {
       const fresh = await compareLogoutReview(scope, reviewed);
@@ -1096,7 +1124,7 @@ export async function runDaemonLogout(opts: {
               const fresh = await compareLogoutReview(scope, reviewed);
               if (fresh.ok) session = fresh.session;
               return fresh;
-            } : undefined))));
+            } : undefined, limit))));
       if (disconnectError?.code !== "REVIEW_REQUIRED") notifyStatusWatchers();
       if (disconnectError) return { ok: false, error: disconnectError };
     }
@@ -1159,7 +1187,7 @@ async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: 
       selectedSpaces = new Set(inventory.filter(row => row.target?.binding.owner === login?.owner).map(row => row.space));
       return [...selectedSpaces];
     },
-    async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean; limit?: AbortSignal }) {
       const living = inventory.find(row => row.space === space);
       if (living && (!living.target || (selectedSpaces && !selectedSpaces.has(space)))) throw new Error("Cannot verify the retained Manager belongs to this sign-in");
       const saved = readManagerWithdrawal(home, space);
@@ -1220,6 +1248,7 @@ export async function runStoppedDaemonLogout(opts: {
   fixPermissions?: boolean;
   reviewed?: ReviewedLogout;
   localOnly?: boolean;
+  finishHere?: boolean;
   onConversationCleanup?: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const consentError = logoutConsentRefusal(opts);
@@ -1297,9 +1326,9 @@ export async function runStoppedDaemonLogout(opts: {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
         beginLogout: async () => () => {},
-        signedIn: (signedOutIdp?: string) => { if (signedOutIdp) { try { saveSignedOutIdp(home, signedOutIdp); } catch {} } },
+        signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
-      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
+      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {
       await managers.close();
       await services.close();

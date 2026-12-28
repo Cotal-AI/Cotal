@@ -10,10 +10,10 @@ const Result = { YES: 'yes', AUTH_ADMIN: 'auth_admin', AUTH_ADMIN_KEEP: 'auth_ad
 const rules = [];
 vm.runInNewContext(source, { polkit: { Result, addRule: rule => rules.push(rule) } });
 
-function answer(unit, { local = true, active = true, verb = 'start', id = 'org.freedesktop.systemd1.manage-units' } = {}) {
+function answer(unit, { local = true, active = true, session = '2', groups = ['staff'], verb = 'start', id = 'org.freedesktop.systemd1.manage-units' } = {}) {
   const action = { id, lookup: key => ({ unit, verb })[key] };
   for (const rule of rules) {
-    const result = rule(action, { local, active });
+    const result = rule(action, { local, active, session, isInGroup: group => groups.includes(group) });
     if (result !== undefined) return result;
   }
   return undefined;
@@ -48,11 +48,28 @@ test('the rule answers nothing for any other unit, so polkit keeps its default',
   for (const name of [unit('scheduled'), unit('other'), 'cotal-package-update.timer', 'ssh.service']) assert.equal(answer(name), undefined, name);
 });
 
-test('a session that is not local and active, another verb or another action gets no answer for any unit', () => {
+test('another verb or another action gets no answer for any unit', () => {
   for (const mode of Object.keys(expected)) {
-    for (const context of [{ local: false }, { active: false }, { verb: 'stop' }, { id: 'org.freedesktop.login1.reboot' }]) {
+    for (const context of [{ verb: 'stop' }, { id: 'org.freedesktop.login1.reboot' }]) {
       assert.equal(answer(unit(mode), context), undefined, `${mode} ${JSON.stringify(context)}`);
     }
+  }
+});
+
+const away = [{ local: false }, { active: false }, { local: false, active: false }];
+test('an administrator over SSH or in a session behind another starts the check and the install, and polkit keeps its default for the rest', () => {
+  for (const mode of Object.keys(expected)) for (const context of away) for (const group of ['sudo', 'wheel']) {
+    assert.equal(answer(unit(mode), { ...context, groups: ['staff', group] }), administrator.includes(mode) ? undefined : Result.YES, `${mode} ${group} ${JSON.stringify(context)}`);
+  }
+});
+
+test('an ordinary account over SSH or in a session behind another gets no answer for any unit', () => {
+  for (const mode of Object.keys(expected)) for (const context of away) assert.equal(answer(unit(mode), context), undefined, `${mode} ${JSON.stringify(context)}`);
+});
+
+test("a service or a job, which has no session, gets no answer for any unit, also under an administrator's account", () => {
+  for (const mode of Object.keys(expected)) for (const session of ['', null]) {
+    assert.equal(answer(unit(mode), { local: false, active: false, session, groups: ['sudo', 'wheel'] }), undefined, `${mode} ${session}`);
   }
 });
 

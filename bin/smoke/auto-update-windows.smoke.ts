@@ -1,12 +1,13 @@
 import "../../implementations/cli/smoke/update-isolation.js";
 import strictAssert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
-import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE } from "@cotal-ai/workspace";
+import { windowsBootDisposition, readWindowsUpdatePause, clearWindowsUpdateAfterManualSuccess, windowsUpdateManuallyCleared, WINDOWS_INTERRUPTED_UPDATE, readAutomaticUpdateNotice } from "@cotal-ai/workspace";
+import { handoffAttemptResult, windowsUpdaterExitResult } from "../daemon/update-handoff-attempt.js";
 import { renderAutomaticUpdateTask, renderWindowsUpdateTask, windowsAutomaticPrefix } from "../daemon/update-windows.js";
 import { WINDOWS_TASK_NO_LIMIT } from "../daemon/update-handoff-limit.js";
 import { daemonServeArgv } from "../daemon/install.js";
@@ -27,6 +28,9 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
     import { join } from 'node:path';
     import { mock } from 'node:test';
     import { setTimeout as delay } from 'node:timers/promises';
+    for (const key of Object.keys(process.env)) if (/^(?:path|pathext)$/i.test(key)) delete process.env[key];
+    process.env.PATH = ${JSON.stringify(path ?? empty)};
+    process.env.PATHEXT = '.COM;.EXE;.BAT;.CMD';
     const { automaticUpdates } = await import(${JSON.stringify(pathToFileURL(join(updaterRoot, "dist/daemon/auto-update.js")).href)});
     const entry = realpathSync.native(${JSON.stringify(join(packageRoot, "dist/cotal.js"))});
     Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
@@ -46,7 +50,7 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
       console.log(JSON.stringify({ attempt, cached, status, reports }));
     } finally { await updater.close(); mock.timers.reset(); }
   `;
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "path")), COTAL_HOME: settings, PATH: path ?? empty, DO_NOT_TRACK: "1", npm_config_registry: "http://127.0.0.1:1" };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: settings, DO_NOT_TRACK: "1", npm_config_registry: "http://127.0.0.1:1" };
   const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 90_000, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; });
@@ -75,8 +79,9 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
 function registryNode(root: string): string {
   const bin = join(root, "bin");
   mkdirSync(bin, { recursive: true });
-  const node = join(bin, "node");
-  symlinkSync(process.execPath, node);
+  const node = join(bin, process.platform === "win32" ? "node.exe" : "node");
+  if (process.platform === "win32") copyFileSync(process.execPath, node);
+  else symlinkSync(process.execPath, node);
   return node;
 }
 
@@ -86,7 +91,33 @@ function writeRegistryNpm(root: string, version: string) {
   writeFileSync(join(root, "bin/npm-cli.js"), `if (process.argv.slice(2, 5).join(" ") !== "view cotal-ai@latest version") process.exit(1); console.log(JSON.stringify(${JSON.stringify(version)}));\n`);
 }
 
+/** Use direct package junctions so an absolute target does not depend on resolving a nested pnpm link through the relocated node_modules. */
+function linkRuntimePackages(source: string, target: string): void {
+  if (process.platform !== "win32") { symlinkSync(source, target, "dir"); return; }
+  mkdirSync(target);
+  const linkPackage = (name: string) => {
+    const installed = join(source, name);
+    if (existsSync(join(installed, "package.json"))) symlinkSync(realpathSync.native(installed), join(target, name), "junction");
+  };
+  for (const name of readdirSync(source).filter(name => !name.startsWith("."))) {
+    if (!name.startsWith("@")) { linkPackage(name); continue; }
+    mkdirSync(join(target, name));
+    for (const pkg of readdirSync(join(source, name))) linkPackage(join(name, pkg));
+  }
+}
+
 try {
+  const refusalHome = mkdtempSync(join(home, "runner-refusal-"));
+  const refusal = { version: "2.0.0", failures: 1, next: Date.now() + 60_000,
+    checkRefusal: "config folder protection stopped the update (PERMISSION_DENIED); see update-attempt.log" };
+  const attemptFile = join(refusalHome, "update-attempt.json");
+  writeFileSync(attemptFile, JSON.stringify(windowsUpdaterExitResult(refusal, 1)), { mode: 0o600 });
+  const notice = readAutomaticUpdateNotice("1.0.0", "2.0.0", true, refusalHome);
+  assert.ok(notice?.state === "check");
+  assert.equal(notice.check, "config folder protection");
+  assert.equal(notice.code, "PERMISSION_DENIED");
+  writeFileSync(attemptFile, JSON.stringify(handoffAttemptResult(refusal, "automatic updates disabled before Windows handoff", false)), { mode: 0o600 });
+  assert.equal(readAutomaticUpdateNotice("1.0.0", "2.0.0", true, refusalHome), undefined);
   assert.equal(windowsBootDisposition(8, 8), "same");
   assert.equal(windowsBootDisposition(8, 9), "later");
   for (const pair of [[9, 8], [-1, 1], [1, 0x100000000], [1, NaN]]) assert.throws(() => windowsBootDisposition(pair[0]!, pair[1]!));
@@ -166,6 +197,7 @@ try {
     process.argv[1] = helperEntry;
     assert.throws(() => daemonServeArgv(undefined), /refusing to re-exec this process as `cotal`/);
     process.argv[1] = entry;
+    if (process.platform === "win32") writeFileSync(join(packageRoot, "dist", "daemon-native.js"), "// fixture native entry\n");
     assert.deepEqual(daemonServeArgv(undefined).slice(-3), [entry, "daemon", "serve"]);
   } finally {
     process.argv[1] = savedArgv1!;
@@ -187,9 +219,15 @@ try {
   mkdirSync(desktopHome, { recursive: true, mode: 0o700 });
   mkdirSync(join(fakeSysRoot, "System32"), { recursive: true });
   const schtasksLog = join(home, "schtasks.log");
-  writeFileSync(join(fakeSysRoot, "System32", "schtasks.exe"), "#!/bin/sh\necho \"$@\" >> \"$COTAL_SCHTASKS_LOG\"\nexit 0\n", { mode: 0o755 });
+  const fakeTaskTool = join(fakeSysRoot, "System32", "schtasks.exe");
+  const taskToolControl = join(home, "schtasks-control.log");
+  const taskToolProbe = join(home, "schtasks-probe.log");
+  writeFileSync(fakeTaskTool, "fixture: intercepted before execution\n");
   cpSync(fileURLToPath(new URL("../dist", import.meta.url)), join(desktopRoot, "dist"), { recursive: true });
-  symlinkSync(fileURLToPath(new URL("../node_modules", import.meta.url)), join(desktopRoot, "node_modules"), "dir");
+  const sourceModules = fileURLToPath(new URL("../node_modules", import.meta.url));
+  const desktopModules = join(desktopRoot, "node_modules");
+  const corePath = join(desktopModules, "@cotal-ai", "core");
+  linkRuntimePackages(sourceModules, desktopModules);
   writeFileSync(join(desktopRoot, "package.json"), JSON.stringify({ name: "cotal-ai", bin: { cotal: "./dist/cotal.js" } }));
   writeFileSync(join(desktopRoot, "desktop-runtime.json"), JSON.stringify({ schema: 1, version: "0.0.0-desktop" }));
   assert.throws(() => windowsAutomaticPrefix(desktopEntry), /desktop app runtime/);
@@ -200,7 +238,32 @@ try {
         "--input-type=module",
         "-e",
         [
-          `const { startWindowsUpdate } = await import(${JSON.stringify(pathToFileURL(join(desktopRoot, "dist", "daemon", "update-windows.js")).href)});`,
+          'import processTools from "node:child_process";',
+          'import { appendFileSync, existsSync, readlinkSync } from "node:fs";',
+          'import { syncBuiltinESMExports } from "node:module";',
+          `const fakeTool = ${JSON.stringify(fakeTaskTool)};`,
+          `const toolLog = ${JSON.stringify(schtasksLog)};`,
+          `const controlLog = ${JSON.stringify(taskToolControl)};`,
+          `const probeLog = ${JSON.stringify(taskToolProbe)};`,
+          `const modules = ${JSON.stringify(desktopModules)}, core = ${JSON.stringify(corePath)};`,
+          'const link = path => { try { return readlinkSync(path); } catch (error) { return error.code; } };',
+          'const facts = () => ({ modulesLink: link(modules), coreLink: link(core), coreManifest: existsSync(core + "/package.json") });',
+          'const before = facts();',
+          // Intercept the call itself: a shell script with an .exe suffix would prove nothing on Windows.
+          'processTools.execFileSync = (file, ...args) => {',
+          '  if (file !== fakeTool) { appendFileSync(probeLog, "unexpected call\\n"); throw new Error("fixture refused an unexpected native command"); }',
+          '  appendFileSync(args[0]?.[0] === "fixture-control" ? controlLog : toolLog, "called\\n");',
+          '  throw new Error("fixture intercepted the task tool");',
+          '};',
+          'syncBuiltinESMExports();',
+          'const { execFileSync } = await import("node:child_process");',
+          'try { execFileSync(fakeTool, ["fixture-control"]); } catch (error) { if (error.message !== "fixture intercepted the task tool") throw error; }',
+          'for (const key of Object.keys(process.env)) if (/^systemroot$/i.test(key)) delete process.env[key];',
+          `process.env.SystemRoot = ${JSON.stringify(fakeSysRoot)};`,
+          'let updateModule;',
+          `try { updateModule = await import(${JSON.stringify(pathToFileURL(join(desktopRoot, "dist", "daemon", "update-windows.js")).href)}); }`,
+          'catch (error) { console.error(JSON.stringify({ before, after: facts() })); throw error; }',
+          'const { startWindowsUpdate } = updateModule;',
           'Object.defineProperty(process, "platform", { value: "win32" });',
           "try { startWindowsUpdate(0); console.log(JSON.stringify({ refused: false })); }",
           "catch (e) { console.log(JSON.stringify({ refused: true, message: e instanceof Error ? e.message : String(e) })); }",
@@ -208,10 +271,15 @@ try {
       ],
       {
         cwd: desktopRoot,
-        env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: desktopHome, SystemRoot: fakeSysRoot, COTAL_SCHTASKS_LOG: schtasksLog, COTAL_DAEMON_NATIVE_SERVICE: "1" },
+        env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: desktopHome, COTAL_DAEMON_NATIVE_SERVICE: "1" },
         encoding: "utf8",
       },
     );
+    if (result.status !== 0) {
+      const link = (path: string) => { try { return readlinkSync(path); } catch (error) { return (error as NodeJS.ErrnoException).code; } };
+      console.error(JSON.stringify({ parent: { modulesLink: link(desktopModules), coreLink: link(corePath),
+        coreManifest: existsSync(join(corePath, "package.json")), sourceCoreManifest: existsSync(join(sourceModules, "@cotal-ai", "core", "package.json")) } }));
+    }
     assert.equal(result.status, 0, result.stderr || result.stdout);
     return JSON.parse(result.stdout.trim()) as { refused: boolean; message?: string };
   };
@@ -228,22 +296,30 @@ try {
   writeRegistryNpm(join(bundled, "node_modules/npm"), "1.0.0");
   const path = join(home, "path-npm");
   mkdirSync(path);
-  writeFileSync(join(path, "npm"), '#!/bin/sh\n[ "$1 $2 $3" = "view cotal-ai@latest version" ] || exit 1\necho \'"0.9.0"\'\n', { mode: 0o755 });
-  const nodePrefix = join(home, "node-install"), node = registryNode(nodePrefix);
+  if (process.platform === "win32") {
+    writeFileSync(join(path, "npm.cmd"), '@echo off\r\nif not "%~1 %~2 %~3"=="view cotal-ai@latest version" exit /b 1\r\necho "0.9.0"\r\n');
+  } else {
+    writeFileSync(join(path, "npm"), '#!/bin/sh\n[ "$1 $2 $3" = "view cotal-ai@latest version" ] || exit 1\necho \'"0.9.0"\'\n', { mode: 0o755 });
+  }
   const nodeWithoutNpm = registryNode(join(home, "node-without-npm"));
-  writeRegistryNpm(join(nodePrefix, "lib/node_modules/npm"), "1.0.0");
   const binRoot = fileURLToPath(new URL("../", import.meta.url));
   writeFileSync(join(packageRoot, "package.json"), '{"name":"cotal-ai","bin":{"cotal":"./dist/cotal.js"}}');
   await registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, version: "1.0.0" });
   await registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, path, version: "0.9.0" });
   await registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot, node: nodeWithoutNpm });
   await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node: nodeWithoutNpm });
-  await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" });
+  if (process.platform !== "win32") {
+    const nodePrefix = join(home, "node-install"), node = registryNode(nodePrefix);
+    writeRegistryNpm(join(nodePrefix, "lib/node_modules/npm"), "1.0.0");
+    await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" });
+  }
   rmSync(join(desktopRoot, "desktop-runtime.json"));
   const noMarkerOutcome = runRelocatedStart();
   assert.equal(noMarkerOutcome.refused, true);
   assert.match(noMarkerOutcome.message ?? "", /cannot identify its installed global CLI prefix/);
   assert.equal(readdirSync(desktopHome).length, 0, "prefix refusal must write zero files before any XML or receipt");
   assert.equal(existsSync(schtasksLog), false, "prefix refusal must create zero tasks");
+  assert.equal(readFileSync(taskToolControl, "utf8"), "called\ncalled\n", "the callable control intercepted the task path in both child processes");
+  assert.equal(existsSync(taskToolProbe), false, "both refusals precede all native calls");
   emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally { rmSync(home, { recursive: true, force: true }); }

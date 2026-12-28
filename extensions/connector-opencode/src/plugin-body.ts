@@ -4,7 +4,7 @@ import {
   eventPlaneArmed,
   hasIdentity,
   MeshAgent,
-  formatInjection,
+  formatUnheld,
   fmtFrom,
   fmtChannel,
   briefing,
@@ -18,7 +18,8 @@ import {
 } from "@cotal-ai/connector-core";
 import { OpenCode1DeltaStream } from "./stream1.js";
 import { OwnerMessages } from "./sent-runs.js";
-import type { OpenCodeRecord } from "./agui-source.js";
+import type { OpenCodeMessageWithParts, OpenCodeRecord } from "./agui-source.js";
+import { userTexts1 } from "./user-texts.js";
 import type { Hooks, ToolDefinition, ToolResult } from "@opencode-ai/plugin";
 import { buildCotalTools } from "./tools.js";
 import { opencode1FailureCondition } from "./failure-condition.js";
@@ -187,7 +188,8 @@ class CotalSeat {
   this.lastTurnWasCommand = false;
   this.primed = false;
   this.briefed = false;
-  this.batch = new SurfacedBatch(this.agent);
+  this.batch = new SurfacedBatch(this.agent, () => userTexts1(async () =>
+    this.sessionID === undefined ? [] : this.opencodeApi<OpenCodeMessageWithParts[]>(`/session/${encodeURIComponent(this.sessionID)}/message`, undefined, 30_000)));
   this.turnEndsSeen = 0;
   this.errorRetryMs = ERROR_RETRY_INITIAL_MS;
   this.stopping = false;
@@ -389,7 +391,7 @@ class CotalSeat {
         const text = boot !== undefined && carried !== undefined ? `${boot}\n\n${carried}` : (boot ?? carried);
         // A role request is shown only once its take is recorded (SPEC §8.1), so only a turn that
         // carries the inbox takes one, and the recheck below covers this await too.
-        const items = text ? [] : await this.agent.takeChosen("automatic", (preview) => preview);
+        const shown = text ? { items: [], held: new Set<string>() } : await this.batch.showable(() => this.phaseClosed());
         // RECHECKED AFTER THE AWAIT, because the guard above is a read and this is a resume. Session
         // creation is a server round trip, so a drive admitted while the seat was running can park
         // here and come back after `quiesce` has set `stopping` and published departure. Submitting
@@ -402,6 +404,8 @@ class CotalSeat {
         // measured, by restarting the identity on a fresh uid and then on the same one and finding the
         // message was owed to neither. Durability across a stop is a delivery question, not this one.
         if (this.phaseClosed()) return;
+        if (!shown) return this.scheduleErrorRetry();
+        const { items, held } = shown;
         const parts: { type: "text"; text: string }[] = [];
         let ids: string[] = [];
         // Run turns ride the same composed submission; their ids commit as surfaced only once the
@@ -413,7 +417,7 @@ class CotalSeat {
           if (items.length === 0 && !turnPeek) return;
           if (items.length > 0) {
             ids = items.map((i) => i.recvKey);
-            const inj = formatInjection(items);
+            const inj = formatUnheld(items, held);
             if (inj) parts.push({ type: "text", text: inj });
           }
         }
@@ -538,9 +542,10 @@ class CotalSeat {
           typeof p === "object" && p !== null && (p as { type?: unknown }).type === "text" && typeof (p as { text?: unknown }).text === "string",
       );
       if (!textPart) return;
-      if (!this.batch.open) await this.agent.takeChosen("automatic", (preview) => preview);
-      if (this.driving) return;
-      const prefix = this.batch.inject();
+      if (this.batch.open) return;
+      const shown = await this.batch.showable(() => this.driving || this.batch.open);
+      if (this.driving || !shown) return;
+      const prefix = this.batch.inject(shown);
       if (prefix === undefined) return;
       textPart.text = `${prefix}\n\n${textPart.text}`;
       if (this.batch.open) this.busy = true; // it carried inbox keys, which this turn's end acks
@@ -576,11 +581,22 @@ class CotalSeat {
       }
     }
 
+  /** Why the turn that just ended failed, for whichever `idle` is written for that end. */
+  private failedTurn: string | undefined;
   private async safeStatus(status: PresenceStatus, activity?: string): Promise<void> {
+      if (status === "working") this.failedTurn = undefined;
       try {
-        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity));
+        if (this.agent.connected) await this.track(this.agent.setStatus(status, activity, status === "idle" ? this.failedTurn : undefined));
       } catch {
         /* presence is best-effort — never throw into opencode */
+      }
+    }
+
+  private async showIdle(): Promise<void> {
+      try {
+        if (this.agent.connected) await this.track(this.agent.resetStatus("idle"));
+      } catch {
+        /* best-effort, as safeStatus */
       }
     }
 
@@ -644,15 +660,15 @@ class CotalSeat {
         case "session.status": {
           if (!this.ours(event.properties.sessionID)) return;
           const s = event.properties.status;
-          // Presence only — session.idle owns ack + drive (so a duplicate idle can't mis-ack).
           if (s.type === "busy") {
             this.noteTurnStart(event.properties.sessionID);
             await this.safeStatus("working");
           } else if (s.type === "idle") {
+            // This only shows session state. session.idle and session.error settle the turn.
             this.noteTurnEnd();
-            await this.safeStatus("idle");
+            await this.showIdle();
           } else if (s.type === "retry") {
-            await this.safeStatus("working", `retrying: ${s.message}`);
+            await this.safeStatus("working", "retrying");
           }
           break;
         }
@@ -678,6 +694,12 @@ class CotalSeat {
           // reason and for no other; it consumes a one-shot intent, so a second read would be a
           // different answer.
           const interrupted = this.consumeInterruptIntent(event.properties.sessionID) || this.isMessageAbortedError(event.properties.error);
+          // A failed turn says why before it reads idle (a Stop is not a failure). The next turn's
+          // `working` clears it (connector-core). OpenCode reports the session idle right after the error,
+          // and that arm runs while this one waits below, so the reason is written and noted first.
+          const failure = interrupted ? undefined : opencode1FailureCondition(event.properties.error);
+          this.failedTurn = failure?.message;
+          if (failure) void this.safeCondition(failure);
           // Main made holders session-scoped across swaps. Select the current session's holder here,
           // then keep this branch's one-predicate RUN_ERROR mapping on that holder.
           const eventHolder = this.eventsFor(this.sessionID);
@@ -709,9 +731,6 @@ class CotalSeat {
               this.submittedWake = undefined;
             }
           }
-          // A failed turn says why before it reads idle (a Stop is not a failure). The next turn's
-          // `working` clears it (connector-core).
-          if (!interrupted) await this.safeCondition(opencode1FailureCondition(event.properties.error));
           await this.safeStatus("idle");
           if (!interrupted) this.scheduleErrorRetry();
           else {
@@ -972,14 +991,14 @@ class CotalSeat {
     // fires, so match the real runtime name out of band. With permission:"allow" this rarely
     // triggers, but it keeps presence correct if the posture tightens.
     if (event.type === "permission.asked") {
-      const p = event.properties as { sessionID?: string; title?: string };
-      if (!p.sessionID || this.ours(p.sessionID)) await this.safeStatus("waiting", p.title);
+      const p = event.properties as { sessionID?: string };
+      if (!p.sessionID || this.ours(p.sessionID)) await this.safeStatus("waiting");
       return true;
     }
     // A question waits on a person as a permission ask does.
     if (event.type === "question.asked") {
-      const q = event.properties as { sessionID?: string; questions?: Array<{ header?: string }> };
-      if (q.sessionID && this.ours(q.sessionID)) await this.safeStatus("waiting", q.questions?.length === 1 ? q.questions[0]?.header : "Questions");
+      const q = event.properties as { sessionID?: string };
+      if (q.sessionID && this.ours(q.sessionID)) await this.safeStatus("waiting", "question");
       return true;
     }
     return false;

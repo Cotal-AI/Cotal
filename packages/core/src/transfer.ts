@@ -10,11 +10,14 @@
  */
 import { createHash } from "node:crypto";
 import { headers, type NatsConnection } from "@nats-io/nats-core";
-import { jetstream, jetstreamManager, type JetStreamManager, type StoredMsg } from "@nats-io/jetstream";
+import { DiscardPolicy, jetstream, jetstreamManager, type JetStreamManager, type StoredMsg, type StreamConfig } from "@nats-io/jetstream";
 import { Objm } from "@nats-io/obj";
 import { objectStoreStream, transferBucket } from "./subjects.js";
 import { fromObjectStoreDigest } from "./artifact.js";
 import { isCasLoss } from "./endpoint-records.js";
+import { isJetStreamMissing } from "./jetstream-missing.js";
+import { readStream } from "./stream-read.js";
+import { streamReadPolicyBaseline, validateStreamReadConfig } from "./stream-read-config.js";
 
 /** The stock client's default chunk, and the most a chunk carries. */
 export const TRANSFER_CHUNK_MAX = 128 * 1024;
@@ -51,37 +54,66 @@ export function transferMetaSubject(bucket: string, hex: string): string {
   return `$O.${bucket}.M.${paddedBase64Url(Buffer.from(`sha256:${hex}`))}`;
 }
 
-/**
- * Create the instance's transfer bucket, or verify one that exists, and return its name. Same
- * discipline as `ensureArtifactStore`: a store that exists under the name with other bounds is
- * refused rather than adopted. `max_age` must be 0, because a per-message age can drop the start of
- * a chain and keep its end (design section 4.5); direct get must be on, because the hit check and the
- * resume read use it.
- */
-export async function ensureTransferStore(nc: NatsConnection, space: string, instanceId: string): Promise<string> {
+export class TransferStoreConfigurationError extends Error {
+  constructor(stream: string, cause: unknown) {
+    super(`Transfer store ${stream} has another configuration. Ask the space administrator to inspect its stream info and reconcile it deliberately.`, { cause });
+  }
+}
+
+const STREAM_NAME_IN_USE = 10058;
+
+/** The native request sent by Objm.create(bucket, { max_bytes: -1 }). Keep it compatible with
+ * Managers that still issue the same create when opening the store. */
+function transferStoreCreate(bucket: string): Partial<StreamConfig> & { name: string; subjects: string[] } {
+  return {
+    max_age: 0,
+    max_bytes: -1,
+    name: objectStoreStream(bucket),
+    allow_direct: true,
+    allow_rollup_hdrs: true,
+    num_replicas: 1,
+    discard: DiscardPolicy.New,
+    subjects: [`$O.${bucket}.C.>`, `$O.${bucket}.M.>`],
+  };
+}
+
+function verifyTransferStore(config: StreamConfig, create: ReturnType<typeof transferStoreCreate>): void {
+  const expected = { ...streamReadPolicyBaseline(create.name, create.subjects), ...create };
+  if (!config || typeof config !== "object") throw new Error(`Transfer store ${create.name} returned incomplete stream info`);
+  // The broker omits false no_ack/discard_new_per_subject, but reports its effective limits.
+  for (const field of ["name", "retention", "storage", "max_consumers", "max_msgs", "max_bytes", "max_age",
+    "max_msgs_per_subject", "max_msg_size", "discard", "num_replicas", "duplicate_window", "compression", "allow_direct",
+    "mirror_direct", "allow_rollup_hdrs", "deny_delete", "deny_purge", "sealed", "consumer_limits"] as const) {
+    // With no duplicate window, a source or mirror can omit it from INFO.
+    if (!Object.hasOwn(config, field) && !(field === "duplicate_window" && (config.mirror || config.sources?.length)))
+      throw new Error(`Transfer store ${create.name} returned incomplete stream info`);
+  }
+  // These fields tune the store's operation without changing its subjects or admitting another stream.
+  const { num_replicas, compression, consumer_limits, duplicate_window, ...observed } = config;
+  const operational = { num_replicas, compression, consumer_limits, duplicate_window };
+  delete observed.placement;
+  delete observed.description;
+  delete observed.metadata;
+  try { validateStreamReadConfig(create.name, { ...observed, subjects: config.subjects ?? [], ...operational }, { ...expected, ...operational }); }
+  catch (error) { throw new TransferStoreConfigurationError(create.name, error); }
+}
+
+/** Create the instance's transfer bucket when absent, or verify the broker's existing configuration. */
+export async function ensureTransferStore(nc: NatsConnection, space: string, instanceId: string, options?: { timeoutMs: number; beforeCreate?: () => Promise<void> }): Promise<string> {
   const bucket = transferBucket(space, instanceId);
-  const stream = objectStoreStream(bucket);
-  const jsm = await jetstreamManager(nc);
-  await new Objm(jetstream(nc)).create(bucket, { max_bytes: -1 });
-  const { config } = await jsm.streams.info(stream);
-  const drift: string[] = [];
-  const want = [`$O.${bucket}.C.>`, `$O.${bucket}.M.>`];
-  if (JSON.stringify(config.subjects ?? []) !== JSON.stringify(want))
-    drift.push(`subjects are ${JSON.stringify(config.subjects ?? [])}, expected ${JSON.stringify(want)}`);
-  if (config.mirror) drift.push("it is a MIRROR of another stream");
-  if (config.sources?.length) drift.push(`it SOURCES ${config.sources.length} other stream(s)`);
-  if (String(config.discard) !== "new") drift.push(`discard is ${config.discard}, expected new`);
-  if (String(config.storage) !== "file") drift.push(`storage is ${config.storage}, expected file`);
-  if (String(config.retention) !== "limits") drift.push(`retention is ${config.retention}, expected limits`);
-  if (config.allow_rollup_hdrs !== true) drift.push("allow_rollup_hdrs is false, expected true (the commit is a subject rollup)");
-  if (config.allow_direct !== true) drift.push("allow_direct is false, expected true (the hit and resume reads are direct gets)");
-  if (config.max_age !== 0) drift.push(`max_age is ${config.max_age}, expected 0 (an age can drop the start of a chain and keep its end)`);
-  if (config.sealed === true) drift.push("the stream is SEALED (writes permanently refused)");
-  for (const [field, value] of [["max_bytes", config.max_bytes], ["max_msgs", config.max_msgs],
-                                ["max_msgs_per_subject", config.max_msgs_per_subject], ["max_msg_size", config.max_msg_size]] as const)
-    if (value !== -1) drift.push(`${field} is ${value}, expected -1`);
-  if (drift.length)
-    throw new Error(`transfer store ${stream} has drifted: ${drift.join("; ")} - refusing to adopt it (delete it, or reconcile it deliberately)`);
+  const create = transferStoreCreate(bucket);
+  const jsm = await jetstreamManager(nc, { checkAPI: false, ...(options && { timeout: options.timeoutMs }) });
+  let info = await readStream(jsm, create.name);
+  if (!info) {
+    await options?.beforeCreate?.();
+    try { info = await jsm.streams.add({ ...create }); }
+    catch (error) {
+      // The name can be claimed between INFO and CREATE. Read the winner's config before deciding.
+      if (!isJetStreamMissing(error, STREAM_NAME_IN_USE)) throw error;
+      info = await jsm.streams.info(create.name);
+    }
+  }
+  verifyTransferStore(info.config, create);
   return bucket;
 }
 

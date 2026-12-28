@@ -25,6 +25,16 @@ test("signing in sets the service up, opens the browser, and reads the spaces", 
   assert.equal(it.state(KEY), undefined);
 });
 
+test("a sign-in passes on what it changes for MCP servers from Cloud, and says nothing where nothing changes", async context => {
+  const said = "More than one account is signed in on this computer account.";
+  const it = await started(context, working({ account: undefined }));
+  for (const [reply, shown] of [[{ outcome: "signed-in" }, undefined], [{ outcome: "signed-in", mcpNotice: said }, said]] as const) {
+    it.replies.login = () => reply;
+    assert.equal(await it.app.accounts.signIn(CLOUD), true);
+    assert.equal(it.app.window.get().notices.at(-1)?.text, shown);
+  }
+});
+
 test("a sign-in can be cancelled while it waits for the browser", async context => {
   const it = await started(context, working({ account: undefined })), { accounts, operations, approvals } = it.app;
   it.replies.login = undefined;
@@ -124,6 +134,20 @@ test("each way a sign-in ends without one says what to do", async context => {
   }
 });
 
+test("at a typed address, no answer and another page's answer point to the address", async context => {
+  const it = await started(context, working({ account: undefined })), { accounts, operations } = it.app;
+  const said = async (provider: string, result: Record<string, unknown>) => {
+    it.replies.login = { outcome: "failed", message: "No.", ...result };
+    await accounts.signIn(provider);
+    const operation = operations.of(`account:${provider}`)!;
+    return failureOf(operation.error, operation.failure).title;
+  };
+  for (const reason of ["authorization-refused", "refused"]) assert.equal(await said(SELF, { reason, notCotal: true }), "This address didn't answer as Cotal", reason);
+  assert.equal(await said(SELF, { reason: "unreachable" }), "This address isn't answering");
+  assert.equal(await said(SELF, { reason: "authorization-refused" }), "The sign-in service refused the request", "a Cotal server's own refusal keeps its words");
+  assert.equal(await said(CLOUD, { reason: "unreachable", notCotal: true }), "The sign-in service isn't answering", "nobody typed Cotal Cloud's address");
+});
+
 // Signing out -----------------------------------------------------------------------------------------------------------------------
 
 const review = (...names: string[]) => ({ kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: names.map(name => ({ id: `id-${name}`, name, application: "codex" })) }] });
@@ -138,6 +162,16 @@ test("signing out says which agents stop, and sends the list that was shown", as
   await accounts.confirm(CLOUD);
   assert.deepEqual(it.sent("logout"), [{ op: "logout", idp: CLOUD, stopAgents: true, reviewed: { idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: ["id-writer"] }] } }]);
   assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
+});
+
+test("where the account's server doesn't confirm, the person is signed out here and told so", async context => {
+  const it = await started(context, undefined, given => { given.replies.spaces = { spaces: [listed("acme", "Acme Inc.")] }; }), { accounts } = it.app;
+  it.replies["logout-review"] = review("writer");
+  await accounts.askSignOut(CLOUD);
+  it.replies.logout = () => { it.status = working({ account: account([], { mode: "signed-out" }) }); return { localLoginCleared: true, serverRevoked: false, disconnectedSpaces: ["acme"], unconfirmedSpaces: ["acme"] }; };
+  await accounts.confirm(CLOUD);
+  assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
+  assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. Cotal Cloud didn't confirm it, so this sign-in may stay valid there until it expires. The space Acme Inc. didn't confirm it either, so it may still list this computer.");
 });
 
 test("a question belongs to its account however the service writes the address", async context => {

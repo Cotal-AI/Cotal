@@ -5,6 +5,17 @@ import { writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core
 import { spaceSegment } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
 
+/** Ask until the limit at most. A server that never answers then counts as one that refused. */
+export function within<T>(limit: AbortSignal | undefined, ask: () => Promise<T>): Promise<T> {
+  if (!limit) return ask();
+  return new Promise((resolve, reject) => {
+    const end = () => reject(limit.reason);
+    if (limit.aborted) return end();
+    limit.addEventListener("abort", end, { once: true });
+    ask().then(resolve, reject).finally(() => limit.removeEventListener("abort", end));
+  });
+}
+
 export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
 export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
 

@@ -242,7 +242,7 @@ Use `--file <persona-file>` for a persona on the execution host.
 See [Launch agents](launch-agents.mdx) for persona lookup, manager selection, launch options, and runtime choices.
 
 Ask the agent to call `cotal_orientation` to see its identity, channels, peers, capabilities, and unread counts.
-The session-start hook hands the agent that orientation at startup, resume, fork, clear and compaction (or with the next prompt when the seat was not bound yet), and the server's instructions are the shared [agent briefing](agent-briefing.mdx).
+The session-start hook hands the agent that orientation at startup, resume, fork, clear and compaction (or with the next prompt when the seat was not bound yet), and the server's instructions are the first part of the shared [agent briefing](agent-briefing.mdx).
 On an authenticated mesh, team tools require `capabilities: [spawn]` in its persona.
 Workflow tools separately require `run`. Use `capabilities: [spawn, run]` for both.
 Fresh setup defaults include both capabilities.
@@ -353,6 +353,8 @@ A launch in your own terminal, without `--detach` or `--on`, keeps Claude's term
 
 Send text and images, stop a running turn, send words now in place of the running turn with `turn-now`, or answer an approval through the agent's session controls. It can start with a prompt, a once task, a copy of an earlier conversation (`--resume`), or on Linux a first command. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, and it takes no native option but `permission-mode`. On Windows it cannot sleep yet, and a seat that ended is not started again in the same conversation.
 
+On Linux, Cotal starts a new managed agent without a terminal if Claude Code's first setup is unfinished and the launch didn't choose a mode. The agent keeps that mode when it wakes or restarts. Run `claude` yourself in a terminal and finish its setup to give new agents a terminal. In a project you haven't accepted in Claude Code, this launch leaves out project settings and hooks, and it is refused if [the project's settings limit what an agent may do](#the-folder-it-starts-in). It uses only MCP servers passed explicitly to this launch, so MCP servers configured in Claude Code itself are left out too. macOS keeps its existing launch behavior.
+
 #### The folder it starts in
 
 Claude Code asks whether you trust a folder before it runs the hooks and servers that folder brings. A structured session cannot show that question, so Cotal reads the answers Claude Code already has. It never writes one.
@@ -362,7 +364,7 @@ Claude Code asks whether you trust a folder before it runs the hooks and servers
 | You accepted the folder | Your own settings and the folder's |
 | None that Cotal can verify | Your own settings only |
 
-Without one, Claude Code leaves out everything the folder brings: its `CLAUDE.md` and rules, skills, agents, commands, hooks, MCP servers and permission rules. **That includes the folder's `deny` and `ask` rules**, so they don't apply in that session. Your own rules and your organization's still apply, and can still forbid the same thing. The agent is told, and the settings its owner can read list **This folder's own settings** as off. A session with Full access doesn't start in such a folder if its settings, or those higher up in its repository, have `deny` or `ask` rules, turn Full access off or can't be read.
+Without one, Claude Code leaves out everything the folder brings: its `CLAUDE.md` and rules, skills, agents, commands, hooks, MCP servers and permission rules. **That includes the folder's `deny` and `ask` rules**, so they don't apply in that session. Your own rules and your organization's still apply, and can still forbid the same thing. The agent is told, and the settings its owner can read list **This folder's own settings** as off. A session with Full access doesn't start in such a folder if its settings, or those higher up in its repository, have `deny` or `ask` rules, a hook or `sandbox` settings, turn Full access off or can't be read. An agent without Full access that Cotal starts without a terminal because Claude Code's first setup is unfinished doesn't start there for the same reasons, but of the hooks only `PreToolUse` and `PermissionRequest` count. Other hooks are left out.
 
 To use the folder's settings, open Claude Code in that folder once, choose **Yes, I trust this folder**, then start the agent again. In a repository, one answer counts for every folder in it and for its worktrees, as long as Git is installed and lists them. A repository inside another one, such as a submodule, needs its own answer. Outside a repository, a structured session counts your answer for that folder only. Claude Code in a terminal may not ask again in a folder inside one you accepted, but a structured session there still uses your own settings only. To use the folder's settings, start the agent in the folder you accepted.
 
@@ -388,7 +390,9 @@ install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the
 does not offer those changes to a plugin.
 
 From Cotal Cloud the owner can add an MCP server to a Claude Code seat that Cotal launched, and
-remove one Cotal added there, once the computer's user has run `cotal host mcp allow`.
+remove one Cotal added there. On a computer you registered for yourself this works from the start for
+your own agents. [`cotal host mcp`](cli-agents-reference.mdx#host-mcp) says when it does not, and
+switches it off.
 
 - A saved server goes into a file in the seat's private folder. Claude Code never reads that file: at
   the next start of this seat, Cotal checks each saved server again and passes Claude Code a private

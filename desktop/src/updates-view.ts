@@ -1,5 +1,5 @@
 /** What the window says about the app's own updates, and the one thing the person can do next. No window needed. */
-import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
+import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateNeedsDownload, updateStillClosing, updateStoppedPartway, type AppUpdate, type AppUpdateReceipt } from "./app-update";
 import type { Failure } from "./failures";
 import type { Facts } from "./state/context";
 import { anotherVersion, type ServiceState } from "./state/service";
@@ -7,7 +7,7 @@ import type { UpdatesState } from "./state/updates";
 import { lastChecked, newerVersion, newestKnown, releaseUpdateRow, serviceInstall, serviceUpdates, serviceUpdateSummary, type UpdateStatus } from "./updates";
 
 export type UpdateStep = "update" | "reinstall" | "resolve" | "installer" | "release" | "move" | "open" | "restart-service" | "start-service" | "take-over" | "connectors" | "finish-setup" | "result" | "check";
-export interface UpdateButton { readonly step: UpdateStep; readonly label: string }
+export interface UpdateButton { readonly step: UpdateStep; readonly label: string; readonly intent?: "download" | "restart" }
 
 export interface UpdateView {
   readonly summary: string;
@@ -83,14 +83,17 @@ function moveButton(failure: Failure | undefined): UpdateButton | undefined {
 
 function installButton(app: AppUpdate, receipt: AppUpdateReceipt | undefined, linux: boolean, version: string | undefined): UpdateButton | undefined {
   if (!app.version) return undefined;
-  if (linux) return app.phase === "available" ? { step: "update", label: "Update" } : undefined;
+  if (linux) return app.phase === "available" && app.installPause !== "paused" && app.installPause !== "running" ? { step: "update", label: "Update" } : undefined;
   // The release isn't ready for the updater yet. The version found before still has its installer.
   if (app.phase === "preparing") return newerVersion(app.version, version ?? "") ? INSTALLER : undefined;
   if (!["available", "ready", "failed", "download-failed"].includes(app.phase)) return undefined;
   const label = app.phase === "download-failed" ? "Retry download" : updateStillClosing(receipt) || app.phase === "failed" ? "Try again"
     : updateStoppedPartway(receipt) ? "Install again" : app.phase === "ready" ? "Restart to update" : "Download update";
-  return { step: "update", label };
+  return { step: "update", label, intent: updateIntent(app, receipt) };
 }
+
+/** Which of its two actions the update button does now. */
+const updateIntent = (app: AppUpdate, receipt: AppUpdateReceipt | undefined): UpdateButton["intent"] => updateNeedsDownload(app, receipt) ? "download" : "restart";
 
 function policyView({ updates, facts }: UpdateInput, managed: boolean, known: UpdateStatus | undefined): UpdateView["policy"] {
   const { auto, policy, schedule } = updates, label = "Install updates automatically";
@@ -169,7 +172,7 @@ export function updateView(input: UpdateInput): UpdateView {
   // A service of another version has a row of its own, which says when it changes over.
   const activation = status && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
   const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, problem: false }
-    : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying ? { action: again ? { step: "update", label: "Try again" } as const : INSTALLER } : {}) } : undefined;
+    : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
   const putting = progress ? !progress.failed && receipt?.phase === "installed" && app?.phase !== "installing" && app?.phase !== "downloading" ? progress.text : undefined : activation;
   const failedBefore = facts.platform === "win32" && !progress && !updates.retrying && receipt?.phase === "failed" ? said : undefined, detail = facts.platform === "win32" && !finished ? receipt?.reason : undefined;
   if (!managed) return { ...installerView(input, { policy, ended, progress, older }, putting), ...(failedBefore ? { before: failedBefore } : {}), ...(detail ? { detail } : {}) };

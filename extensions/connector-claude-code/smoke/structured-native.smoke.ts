@@ -1,9 +1,12 @@
 import nodeAssert from "node:assert/strict";
-import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, truncate, utimes, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
-import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, MAX_CLAUDE_FORK_BYTES, readClaudeForkSnapshot } from "../src/saved-session-record.js";
+import { basename, join } from "node:path";
+import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type LaunchOpts, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
+import { retainClaudePickerFork, reopenClaudePickerFork } from "../src/retained-picker-fork.js";
+import { newClaudeCopyTemp } from "../src/saved-copy-temps.js";
+import { projectClaudeSavedSessions } from "../src/saved-sessions.js";
 import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
@@ -387,9 +390,13 @@ if (process.platform === "linux") {
   try {
     const cwd = join(root, "exact"), otherCwd = join(root, "other"), profile = join(root, "profile");
     await mkdir(profile);
-    const store = await claudeLocalStore(cwd, { CLAUDE_CONFIG_DIR: profile });
+    const env = { CLAUDE_CONFIG_DIR: profile };
+    const empty = claudeLocalStore(cwd, env);
+    assert.ok(empty);
+    await mkdir(empty.project, { recursive: true, mode: 0o700 });
+    await mkdir(cwd);
+    const store = claudeLocalStore(cwd, env);
     assert.ok(store);
-    await mkdir(store.project, { recursive: true });
     const path = join(store.project, `${sessionId}.jsonl`);
     const nativeMessage = (folder: string, id = sessionId) => JSON.stringify({ type: "user", cwd: folder, sessionId: id });
     const clean = `${nativeMessage(cwd)}\n`;
@@ -398,37 +405,121 @@ if (process.platform === "linux") {
     assert.equal(snapshot?.bytes.toString(), clean);
     assert.equal(snapshot?.revision, await claudeRecordRevision(store, cwd, sessionId));
     assert.ok(snapshot);
-    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), clean);
-    assert.equal(readClaudeForkSnapshot(store, otherCwd, sessionId, snapshot.revision), undefined);
+    const base = { name: "saved", space: "proof", lifecycleUid: "a".repeat(32), cwd } as LaunchOpts;
+    const fork = (revision: string, extra?: Partial<LaunchOpts>) => retainClaudePickerFork({ ...base, resume: sessionId,
+      resumeSource: { cwd, store: store.identity, revision }, ...extra }, env, "unused");
+    const saved = fork(snapshot.revision);
+    const destinationId = basename(saved.path, ".jsonl");
+    assert.notEqual(destinationId, sessionId);
+    assert.equal(await readFile(saved.path, "utf8"), `${nativeMessage(cwd, destinationId)}\n`);
+    assert.equal(await readFile(path, "utf8"), clean);
+    assert.equal(reopenClaudePickerFork({ ...base, resume: saved.ref }, env), saved.path);
+    await mkdir(otherCwd);
+    const otherStore = claudeLocalStore(otherCwd, env);
+    assert.ok(otherStore);
+    assert.equal(otherStore.identity, store.identity);
+    await mkdir(otherStore.project, { mode: 0o700 });
+    await writeFile(join(otherStore.project, `${sessionId}.jsonl`), `${nativeMessage(otherCwd)}\n`);
+    const otherRevision = await claudeRecordRevision(otherStore, otherCwd, sessionId);
+    assert.ok(otherRevision);
+    assert.throws(() => fork(otherRevision, { cwd: otherCwd }), /approved saved-session fork/, "approved source directory must match the launch directory");
+    const meta = `{ "nested": {"sessionId":"${sessionId}"}, "\\u0073essionId" : "${sessionId}", "largeNumber":9007199254740993, "text":"日本語" }\n`;
+    const metadataSource = `${clean}${meta}`;
+    await writeFile(path, metadataSource);
+    const metadataRevision = await claudeRecordRevision(store, cwd, sessionId);
+    assert.ok(metadataRevision);
+    const preserved = fork(metadataRevision);
+    const preservedId = basename(preserved.path, ".jsonl");
+    assert.equal(await readFile(preserved.path, "utf8"), `${nativeMessage(cwd, preservedId)}\n${meta.replace(` : "${sessionId}"`, ` : "${preservedId}"`)}`);
+    assert.equal(await readFile(path, "utf8"), metadataSource);
+    const names = await readdir(store.project);
 
     const padding = JSON.stringify({ type: "metadata", text: "x".repeat(64 * 1024) });
     for (const foreign of [nativeMessage(otherCwd), nativeMessage(cwd, messageId)]) {
       await writeFile(path, `${clean}${padding}\n${foreign}\n`);
       const revision = await claudeRecordRevision(store, cwd, sessionId);
       assert.ok(revision);
-      assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, revision), undefined);
+      assert.throws(() => fork(revision), /approved saved-session fork/);
       assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
     }
     await writeFile(path, clean.trimEnd());
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
-    await writeFile(path, `${clean}${"x".repeat(MAX_CLAUDE_FORK_BYTES)}\n`);
+    await writeFile(path, `${clean}${padding}`);
+    const incomplete = await claudeRecordRevision(store, cwd, sessionId);
+    assert.ok(incomplete);
+    assert.throws(() => fork(incomplete), /approved saved-session fork/);
+    assert.deepEqual(await readdir(store.project), names, "an interrupted copy publishes neither a conversation nor a marker");
+
+    const largeFirst = JSON.stringify({ type: "user", cwd, sessionId, message: { content: "あ".repeat(180_000) } });
+    await writeFile(path, `${largeFirst}\n`);
+    const listed = await projectClaudeSavedSessions(cwd, store, [{ sessionId, cwd, lastModified: 1 }]);
+    assert.equal(listed.length, 1, "a multibyte first message after the former 64 KiB boundary is visible");
+    assert.equal(listed[0]?.revision, await claudeRecordRevision(store, cwd, sessionId));
+    await assertListingSurvivesTruncation(store, cwd, sessionId, path, clean, `${nativeMessage(cwd, messageId)}\n`);
+
+    await writeFile(path, `${clean}${"x".repeat(64 * 1024 * 1024 + 1)}\n`);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
     const oversized = await claudeRecordRevision(store, cwd, sessionId);
     assert.ok(oversized);
-    assert.equal(await claudeRecordRevision(store, cwd, sessionId, MAX_CLAUDE_FORK_BYTES), undefined);
-    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, oversized), undefined);
+    assert.throws(() => fork(oversized), /67108865 bytes.*per-record copy limit.*64 MiB/);
+    assert.deepEqual(await readdir(store.project), names);
 
+    const active = newClaudeCopyTemp(`cfr1_${"A".repeat(24)}`);
+    const abandoned = active.replace(/-\d+-cfr1_/, "-0-cfr1_");
+    assert.notEqual(active, abandoned);
+    const legacy = `.cotal-cfr1_${"B".repeat(24)}.json.tmp`;
+    const recent = `.cotal-cfr1_${"C".repeat(24)}.json.tmp`;
+    const foreign = active.replace(/^(\.cotal-copy-)([a-f0-9])/, (_, prefix: string, first: string) => prefix + (first === "a" ? "b" : "a"));
+    const agedForeign = foreign.replace(`cfr1_${"A".repeat(24)}`, `cfr1_${"D".repeat(24)}`);
+    for (const name of [active, abandoned, legacy, recent, foreign, agedForeign]) await writeFile(join(store.project, name), "partial", { mode: 0o600 });
+    await utimes(join(store.project, legacy), 0, 0);
+    await utimes(join(store.project, agedForeign), 0, 0);
     await writeFile(path, clean);
-    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), undefined);
+    assert.throws(() => fork(snapshot.revision), /approved saved-session fork/);
+    const swept = await readdir(store.project);
+    assert(!swept.includes(abandoned) && !swept.includes(legacy), "the next fork removes abandoned copy files");
+    assert(swept.includes(active) && swept.includes(recent), "the sweep leaves active and recent legacy work alone");
+    assert(swept.includes(foreign) && !swept.includes(agedForeign), "a copy on another boot has an hour of grace");
     const alias = join(root, "alias");
     await link(path, alias);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    assert.equal(await claudeRecordRevision(store, cwd, sessionId), undefined);
     await rm(path);
     await symlink(alias, path);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    assert.equal(await claudeRecordRevision(store, cwd, sessionId), undefined);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
 }
 console.log(`structured-native.smoke: 8 groups passed (catalog, paging and privacy, settings, refusal, policy, extensions, live task projection, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);
 emitSentinel({ passed: counted.cells(), failed: 0 });
+
+async function assertListingSurvivesTruncation(store: NonNullable<ReturnType<typeof claudeLocalStore>>, cwd: string, id: string,
+  path: string, body: string, stableBody: string): Promise<void> {
+  const stable = join(store.project, `${messageId}.jsonl`);
+  await writeFile(path, body);
+  await writeFile(stable, stableBody);
+  const file = await open(path, "r");
+  const prototype = Object.getPrototypeOf(file) as { read: FileHandle["read"] };
+  await file.close();
+  const inode = (await stat(path, { bigint: true })).ino;
+  const read = prototype.read;
+  let shortened = false;
+  // Truncate only the candidate's open file, after the catalog has pinned its size and before its read.
+  prototype.read = (async function (this: FileHandle, ...args: unknown[]) {
+    if (!shortened && (await this.stat({ bigint: true })).ino === inode) {
+      shortened = true;
+      await truncate(path, 0);
+    }
+    return Reflect.apply(read, this, args);
+  }) as FileHandle["read"];
+  try {
+    const listed = await projectClaudeSavedSessions(cwd, store, [id, messageId].map(sessionId => ({ sessionId, cwd, lastModified: 1 })));
+    assert.ok(shortened);
+    assert.deepEqual(listed.map(row => row.id), [messageId], "a shortened transcript does not hide another saved chat");
+  } finally {
+    prototype.read = read;
+    await rm(stable);
+  }
+}

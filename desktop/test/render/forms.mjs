@@ -10,7 +10,7 @@ import { scenes } from "./scenes.mjs";
 const HOST = "https://cloud.example.com/api/auth";
 const FORMS = {
   "Rename this computer": { from: "settings-rename", value: "workbench", send: "Save", op: "name", carries: body => body.name === "workbench" },
-  "Another Cotal host": { from: "settings", act: page => page.getByRole("button", { name: "Add account" }).click(), value: HOST, send: "Sign in", op: "login", carries: body => JSON.stringify(body).includes(HOST) },
+  "Another Cotal server": { from: "settings", act: page => page.getByRole("button", { name: "Add account" }).click(), value: "cloud.example.com/machines?space=acme", send: "Sign in", op: "login", carries: body => JSON.stringify(body).includes(HOST) },
 };
 const named = (page, name) => page.locator("form").getByRole("button", { name, exact: true });
 /** Every way to leave a form, and how often its value is sent by then. One that `stays` open wasn't left. */
@@ -80,7 +80,7 @@ async function pressFullAccessAction(page, action, held, choices) {
 }
 
 const { browser, address, close } = await openRenderer(), failed = [];
-let left = 0, kept = 0, asked = 0, safe = 0;
+let left = 0, kept = 0, asked = 0, safe = 0, reviewed = 0;
 try {
   for (const [form, { from, act, value, send, op, carries }] of Object.entries(FORMS)) for (const [way, { leave, sent, stays }] of Object.entries(WAYS)) try {
     const scene = scenes.find(item => item.name === from), { page, context } = await openScene(browser, address, { ...scene, native: structuredClone(scene.native) });
@@ -116,6 +116,25 @@ try {
     console.log(`ok   Install pressed with ${way}: started once, and stopped only by Cancel`);
     await context.close();
   } catch (error) { failed.push(`Install, ${way}`); console.log(`BAD  Install, ${way}: ${error.message}`); }
+  for (const [way, open] of Object.entries(PRESSES)) try {
+    const { native } = scenes.find(item => item.name === "app-sign-out-asks");
+    const { page, context } = await openScene(browser, address, { native: structuredClone(native), act: page => page.getByRole("button", { name: /^Agent apps/ }).click() });
+    const button = page.getByRole("button", { name: "Sign out: Claude Code" });
+    const question = page.getByRole("group", { name: /Sign out of Claude Code/ });
+    const count = () => page.evaluate(() => window.__asked.filter(({ op, stop }) => op === "agent-app-sign-out" && Array.isArray(stop)).length);
+    await open(page, button);
+    await page.waitForTimeout(300);
+    assert.equal(await count(), 0, "opening the sign-out review does not answer it");
+    if (!await question.count()) await button.click();
+    await question.waitFor();
+    await page.keyboard.press("Enter");
+    assert.equal(await count(), 0, "Enter on the confirmation text does not answer it");
+    await question.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await count(), 0, "Cancel does not sign out");
+    await context.close();
+    reviewed++;
+    console.log(`ok   Sign out opened with ${way}: nothing was sent until its own button is pressed`);
+  } catch (error) { failed.push(`Sign out, ${way}`); console.log(`BAD  Sign out, ${way}: ${error.message}`); }
   for (const [way, open] of Object.entries(OPENINGS)) for (const [answer, { keys, sent }] of Object.entries(ANSWERS)) try {
     const { native, act } = scenes.find(item => item.name === "settings"), { texts } = scenes.find(item => item.name === "full-access-asks").native;
     const { page, context } = await openScene(browser, address, { native: { ...structuredClone(native), texts }, act });
@@ -167,3 +186,4 @@ assert.equal(kept, Object.keys(PRESSES).length);
 assert.equal(left, Object.keys(FORMS).length * Object.keys(WAYS).length);
 assert.equal(asked, Object.keys(OPENINGS).length * Object.keys(ANSWERS).length);
 assert.equal(safe, Object.keys(FULL_ACCESS_ACTIONS).length * 2);
+assert.equal(reviewed, Object.keys(PRESSES).length);

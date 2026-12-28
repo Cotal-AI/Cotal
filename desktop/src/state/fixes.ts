@@ -1,4 +1,4 @@
-import { applyRequest, findings, planButtons, planOutcome, planQuestion, planRequest, readPlan, waitsFor, type Handover, type Plan, type PlanButton } from "../fixes-model";
+import { applyRequest, findings, folderAction, folderStep, planButtons, planOutcome, planQuestion, planRequest, readPlan, waitsFor, type Handover, type Plan, type PlanButton } from "../fixes-model";
 import { codeOf } from "../lib/bridge";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
@@ -18,6 +18,7 @@ export interface Fix {
   readonly question?: readonly Part[];
   /** The person chose the button and has more to know before it goes ahead. */
   readonly asking: boolean;
+  readonly askingFolder?: true;
   /** Nothing could be checked yet, and what was found says why. Cotal looks again by itself. */
   readonly waits?: true;
 }
@@ -45,6 +46,7 @@ export class Fixes extends Store<FixesState> {
   private readonly taken = new Map<string, number>();
   private later: ReturnType<typeof setTimeout> | undefined;
   private misses = 0;
+  private triedRemoved = false;
   constructor(private readonly app: Context, private readonly service: Service) { super({ all: {} }); }
 
   of(space = HERE): Fix | undefined { return this.get().all[space]; }
@@ -60,7 +62,7 @@ export class Fixes extends Store<FixesState> {
     if (space === HERE) { this.misses = 0; this.set({ unread: undefined }); this.lookLater(wait !== undefined); }
     // A question that is open stays open while what it asks about is still all there is.
     if (before?.asking && JSON.stringify(before.plan) === JSON.stringify(plan)) return before;
-    const found = wait === undefined ? findings(plan.steps, this.label) : [wait], [button, ...others] = planButtons(plan);
+    const found = wait === undefined ? findings(plan.steps, this.label) : [wait, ...findings(plan.steps, this.label)], [button, ...others] = planButtons(plan, this.app.facts.get().platform);
     const fix: Fix | undefined = found.length ? { plan, found, asking: false, button, others, question: planQuestion(plan, { name: this.label, pressed }), ...(wait === undefined ? {} : { waits: true }) } : undefined;
     this.put(space, fix);
     return fix;
@@ -69,6 +71,17 @@ export class Fixes extends Store<FixesState> {
   private lookLater(waits: boolean): void {
     clearTimeout(this.later);
     if (waits) this.later = setTimeout(() => { if (this.of()?.waits) void this.look().catch(() => this.lookLater(true)); }, WAIT_MS);
+  }
+
+  /** The package the service is registered with was removed and nothing runs, so this app takes the service over. It looks once for each opening
+   *  of the window, and goes ahead only where nothing else is changed and no agent stops with it. Anything else is the card, with its button. */
+  async takeOverRemoved(): Promise<void> {
+    if (this.triedRemoved) return;
+    this.triedRemoved = true;
+    const fix = await this.look().catch(() => undefined), owner = fix?.plan.steps.find(step => step.step === "service-owner");
+    if (!fix || fix.button?.act !== "apply" || owner?.removed !== true || owner.consent !== "takeover" || owner.keepsAgents || owner.agentsUnknown || owner.agents?.length) return;
+    if (fix.plan.steps.some(step => step !== owner && step.outcome !== "ok" && step.outcome !== "unchecked")) return;
+    await this.run(HERE, "Moving the background service to this app…", work => this.apply(HERE, fix, work));
   }
 
   /** The look nobody asked for. One that fails is tried a few times more, and after that Settings offers it. */
@@ -100,6 +113,16 @@ export class Fixes extends Store<FixesState> {
     return this.run(space, fix.button.doing, work => this.apply(space, fix, work));
   }
 
+  chooseFolder(shown: Fix): Promise<void> {
+    const folder = folderStep(shown.plan);
+    if (shown !== this.of() || !folder?.digest) return Promise.resolve();
+    if (!shown.askingFolder) {
+      this.put(HERE, { ...shown, asking: true, askingFolder: true });
+      return Promise.resolve();
+    }
+    return this.run(HERE, folderAction(this.app.facts.get().platform).doing, work => this.apply(HERE, shown, work, folder.digest));
+  }
+
   /** The button on a space's own row already said what it does. It goes ahead when that is still the one change there is, and asks first
    *  when there is another, or more to know. `stands` says by the service's last word whether what the button is for is still wrong. */
   settle(space: string, pressed: string, doing: string, stands: () => boolean = () => true): Promise<void> {
@@ -107,7 +130,7 @@ export class Fixes extends Store<FixesState> {
       const fix = await this.settled(space, pressed, work);
       // The service puts some things right by itself. The row says so then, and nothing failed.
       if (!fix && await this.service.read({ signal: work.signal }) && !stands()) return;
-      if (!fix?.button) throw new DaemonRefusal("OPERATION_FAILED", fix ? fix.found.join(" ") : "Cotal found nothing it can change here. Check again in a moment.");
+      if (!fix?.button || fix.button.act === "folder") throw new DaemonRefusal("OPERATION_FAILED", fix ? fix.found.join(" ") : "Cotal found nothing it can change here. Check again in a moment.");
       if (fix.question) this.put(space, { ...fix, asking: true });
       else if (fix.button.act === "apply") await this.apply(space, fix, work);
     });
@@ -115,7 +138,7 @@ export class Fixes extends Store<FixesState> {
 
   dismiss(space = HERE): void {
     const fix = this.of(space);
-    if (space) this.put(space, undefined); else if (fix) this.put(space, { ...fix, asking: false });
+    if (space) this.put(space, undefined); else if (fix) this.put(space, { ...fix, asking: false, askingFolder: undefined });
   }
 
   /** What is wrong, once nothing else changes the service. That ends by itself, so whoever pressed a button waits for it on their row. */
@@ -139,19 +162,27 @@ export class Fixes extends Store<FixesState> {
       ({ signal, update }) => work({ signal, line: line => { if (!forTerminal(line)) update({ line }); } }));
   }
 
-  private async apply(space: string, fix: Fix, { signal, line }: Work): Promise<void> {
+  private async apply(space: string, fix: Fix, { signal, line }: Work, folderDigest?: string): Promise<void> {
     this.put(space, undefined);
     let more = false;
+    // Windows answers about its folder with the command that restores the old access list, on a line of its own.
+    const windowsFolder = folderDigest !== undefined && this.app.facts.get().platform === "win32";
+    const tell = (lines: readonly string[]) => { const [text = "", command] = windowsFolder ? lines.join(" ").split("\n") : [lines.join(" ")]; this.app.tell(text, false, command); };
     try {
-      const { done, failed, unchecked, yours, ...left } = planOutcome(await this.app.bridge.request(applyRequest(fix.plan, space || undefined, this.handover()), { signal, onEvent: frame => { if (frame.line) line(frame.line); } }), this.label);
-      if (failed) throw new DaemonRefusal("OPERATION_FAILED", [...done, done.length ? "The next step didn't finish." : "", failed].filter(Boolean).join(" "));
-      if (unchecked) throw new DaemonRefusal("OPERATION_UNKNOWN", [...done, "Cotal couldn't check this computer again, so it can't tell whether that was all."].join(" "));
+      const request = folderDigest ? { op: "repair-apply", digest: folderDigest, consent: ["fix-file-access"] }
+        : applyRequest(fix.plan, space || undefined, this.handover());
+      const { done, failed, unchecked, yours, ...left } = planOutcome(await this.app.bridge.request(request, { signal, onEvent: frame => { if (frame.line) line(frame.line); } }), this.label);
+      if (folderDigest && unchecked && done.length) tell(done);
+      if (failed && !(folderDigest && unchecked)) throw new DaemonRefusal("OPERATION_FAILED", [...done, done.length ? "The next step didn't finish." : "", failed].filter(Boolean).join(" "));
+      if (unchecked) throw new DaemonRefusal("OPERATION_UNKNOWN", folderDigest ? failed ?? "Cotal couldn't check this computer again. Check again." : [...done, "Cotal couldn't check this computer again, so it can't tell whether that was all."].join(" "));
       // The card says what is left on this computer. A space has none, so what only the person can do about it is said here.
       const said = [...done, ...space ? yours : []];
-      if (said.length) this.app.tell(said.join(" "));
+      if (said.length) tell(said);
       more = left.more;
     } catch (error) {
       if (signal.aborted || codeOf(error) !== "PLAN_CHANGED") throw error;
+      if (folderDigest)
+        this.app.tell("Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", true);
       more = true;
     } finally {
       await this.service.read();

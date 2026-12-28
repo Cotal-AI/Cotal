@@ -34,7 +34,7 @@ bites at the very next connect. Concurrent first exchanges for the same actor li
 reuse the root credential that wins issuance. If concurrent changes exhaust the three-attempt limit,
 credential issuance fails with `unavailable` and callers can try the exchange again. The operator grants access with
 `cotal actor grant <actor> --sub <their id> --full` for the full envelope (all
-channels; scope `spawn,run,tags,role:default`, so it may spawn, start workflow runs where supported, edit display labels on readable channels from the person’s own signed-in session, and delegate the default role), or names
+channels; scope `spawn,run,tags,artifacts,role:default`, so it may spawn, start workflow runs where supported, edit display labels on readable channels from the person’s own signed-in session, send and open files, and delegate the default role), or names
 `--scope`, `--allow-subscribe` and `--allow-publish` for a narrow row. A grant with any of the
 three left off and no `--full` is refused.
 No ledger row, no access; there is no allow-by-default.
@@ -648,6 +648,15 @@ with HTTP 409, and nothing is enrolled or provisioned. The stock auth service an
 `remote-manager`. `presence` is `online`, `offline` when the agent is known to be absent, or
 `unavailable` when the host cannot tell. The client keeps that answer verbatim and passes it to the
 spawn as a `details` entry of kind `ai.cotal.auth.agent-lifecycle-held`, with the actor it was for.
+
+An enrollment that is repeated for an agent that is being ended, and that asks for channels to read,
+gets a 409 too, also from the stock auth service:
+`{ "error": "<reason>", "code": "AGENT_LIFECYCLE_RETIRING" }`. The auth client raises it as a conflict
+whose `details` entry has the kind `ai.cotal.ep.lifecycle-blocked` and the `blockedOp` `retirement`. A
+manager that repeats its own earlier enrollment passes on only the text, because it cannot tell what
+the first attempt did. Finish ending the agent, then start it the same way as the first time: same
+persona with the same access, same options, same caller. Where that is not possible, for example
+because a workflow run started it, use another name; the old one stays held on this manager.
 
 A mesh's agent-provisioning endpoint also releases one lifecycle, with the same login bearer.
 `GET <endpoint>` lists the caller's registrations as

@@ -585,11 +585,11 @@ function boundarySeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
     log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+    yieldTurn: (async (st: string, o: { turn?: string; note?: string }) => { yielded.push([o.turn, st, o.note].filter(Boolean).join(":")); turns.delete(o.turn!); return { ok: true }; }) as never,
   });
   let inFlight = 1;
-  const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
-  return { yielded, turns, presence, gate, settle: () => { inFlight = 0; } };
+  const gate = new IdleGate(() => inFlight, (failure) => presence.setStatus("idle", undefined, failure), (st) => presence.resetStatus(st));
+  return { yielded, turns, presence, gate, hold: () => { inFlight = 1; }, settle: () => { inFlight = 0; } };
 }
 const settleAll = async () => { for (let i = 0; i < 8; i++) await flush(); };
 {
@@ -609,6 +609,20 @@ const settleAll = async () => { for (let i = 0; i < 8; i++) await flush(); };
   await b.gate.turnEnded();
   await settleAll();
   check("B's start then end yields done once for each surfaced goal, at B's end", JSON.stringify(b.yielded.sort()) === '["goal-A:done","goal-B:done"]', b.yielded);
+  // C fails during a steer, so its end waits with the reason. D's end has none.
+  b.turns.set("goal-C", { goalId: "goal-C", surfaced: true });
+  await b.presence.setStatus("working");
+  b.hold();
+  await b.gate.turnEnded("The turn failed.");
+  b.settle();
+  b.gate.settled(undefined);
+  await settleAll();
+  b.turns.set("goal-D", { goalId: "goal-D", surfaced: true });
+  await b.presence.setStatus("working");
+  await b.gate.turnEnded();
+  await settleAll();
+  check("a failed end that waited for a steer yields blocked with its reason, and the next end yields done",
+    b.yielded.slice(2).join() === "goal-C:blocked:The turn failed.,goal-D:done", b.yielded);
 }
 {
   const b = boundarySeat();

@@ -209,7 +209,7 @@ export async function readMeshes(cwd: string, selected: Selected, all: boolean, 
     folder,
     unreadable,
     items,
-    catalogs: preparedCatalogDiagnostics().map((r) => ({ idp: r.account.idpUrl, account: r.account.sub, state: r.state, error: r.state === "failed" ? (r.error ?? "refresh failed") : null })),
+    catalogs: preparedCatalogDiagnostics().map((r) => ({ idp: r.account.idpUrl, ...(r.account.sub ? { account: r.account.sub } : {}), state: r.state, error: r.state === "failed" ? (r.error ?? "refresh failed") : null })),
   };
   return { meshes, currentJournalUnreadable };
 }

@@ -142,7 +142,7 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
     };
     const stopNamed = () => { if (change) void stopChange(target, service, change).catch(() => {}); };
     const stop = () => {
-      if (req.op === "agent-apps") return finish(cancelled());
+      if (req.op === "agent-apps" || looks) return finish(cancelled());
       waiting = setTimeout(() => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal stopped waiting, and can’t tell whether this finished. Check where it stands before you try again.")), STOP_ANSWER_MS);
       stopNamed();
     };
@@ -150,6 +150,7 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
     const timeout = setTimeout(lost, req.op === "agent-apps" ? 90_000 : 1050_000);
     let pending = "";
     const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
+    const looks = req.op === "agent-app-sign-out" && "check" in req;
     let approved = false;
     socket.setEncoding("utf8").on("data", (chunk: string) => {
       pending += chunk;
@@ -163,6 +164,8 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
           if (frame.error.code === "LIFECYCLE_BLOCKED" && frame.error.detail?.cause === APP_CHANGE_RUNNING) return finish(new AppChangeRunning());
+          if (req.op === "agent-app-sign-out" && frame.error.detail?.cause === "SIGN_OUT_INCOMPLETE")
+            return finish(new CommandFailure("refused", "LIFECYCLE_BLOCKED", frame.error.message ?? "Cotal couldn't confirm the affected agents. Choose Check again.", { native: { code: "SIGN_OUT_INCOMPLETE", detail: { recovery: "check-again" } } }));
           if (frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
             return finish(cancelled(req.op === "agent-app-sign-in" ? SIGN_IN_CANCELLED : frame.error.message));
           if (req.op === "agent-app-sign-in" && frame.error.code === "OPERATION_FAILED" && frame.error.detail?.cause === "TIMED_OUT")
@@ -210,7 +213,7 @@ type Progress = (line: string, attempt?: string, approval?: AgentAppApproval) =>
 
 function publicResult(result: ServiceAppResult): AgentAppResult {
   if ("apps" in result) return { apps: result.apps, management: result.management };
-  return { app: result.app, ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}) };
+  return { app: result.app, ...(result.pathAdded ? { pathAdded: result.pathAdded } : {}), ...(result.signOut ? { signOut: result.signOut } : {}) };
 }
 
 function assertGeneration(target: Target, generation: Generation): void {
@@ -325,6 +328,8 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
     }
   }
   if (req.op === "agent-app-install") return installApp(target, req, progress, signal);
+  // A look at a sign-out changes nothing, so it waits for no change and holds none up.
+  if (req.op === "agent-app-sign-out" && "check" in req) return changeApp(target, req, progress, signal);
   return withAppRequest(target.paths, req.name, () => changeApp(target, req, progress, signal), signal);
 }
 
@@ -338,8 +343,12 @@ async function changeApp(target: Target, req: Exclude<AgentAppRequest, { op: "ag
       else await serviceInventory(target, false, selected.generation, signal);
       return publicResult(await exchange(target, selected, req, progress, signal));
     } catch (error) {
-      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
+      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-out" || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
+  }
+  if (req.op === "agent-app-sign-out") {
+    if (selected.management !== "service" && selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Start the background service so Cotal can check the affected agents.");
   }
   return changeHere(target, req, progress, signal);
 }

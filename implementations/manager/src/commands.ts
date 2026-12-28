@@ -435,9 +435,11 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   const foreign = service || target.remoteUser ? undefined : foreignHostRefusal(space, managerRoot, server);
   if (foreign) throw foreign;
   if (execution !== "none") migrateProjectTrust();
-  // Claim before hosted registration/issuance or local endpoint initialization. Starting
-  // custody proves only this process; no startup/serving phase exists and no contender is adopted.
-  const releaseStartingCustody = service ? claimServicePid({ root: managerRoot, space }, MANAGER_PIDFILE) : undefined;
+  const managerContext = { root: managerRoot, space };
+  // The machine daemon's child has no native service receipt, but must take the same local
+  // custody before it can register over a live instance. Retain it through serving and teardown.
+  const releaseStartingCustody = service || (control && target.remoteUser)
+    ? claimServicePid(managerContext, MANAGER_PIDFILE) : undefined;
   let remoteAuthority: NonNullable<ConstructorParameters<typeof Manager>[0]["remoteAuthority"]> | undefined;
   if (target.remoteUser) {
     try {
@@ -466,7 +468,9 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       if (typeof agentBearerExchangeUrl !== "string" || !agentBearerExchangeUrl)
         throw new Error(`registered space "${space}" has no pinned public exchange URL for retained managed agents`);
       console.error(`manager startup: requesting remote authority for ${state.instanceId}`);
-      let material = await provider.managerServiceAuthority({ ...startCall, request });
+      // The account whose sign-in proved this request, also when another one replaces it meanwhile.
+      let account: string[] | undefined, accountServer: string[] | undefined;
+      let material = await provider.managerServiceAuthority({ ...startCall, request, signedInAs: (keys, server) => { account = keys; accountServer = server; } });
       const actors = remoteManagerActors(state.instanceId);
       if (material.owner.length === 0 || material.instanceId !== state.instanceId || material.lifecycleUid !== state.lifecycleUid ||
           JSON.stringify(material.actors) !== JSON.stringify(actors))
@@ -535,6 +539,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         ...standing,
         ...keeperAuthority,
         owner: material.owner,
+        account, accountServer,
         actors,
         instanceId: state.instanceId,
         lifecycleUid: state.lifecycleUid,
@@ -612,7 +617,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           const readerMaterial = await provider.managerServiceAuthority!({
             ...providerCall,
             request: remoteManagerAuthorityRequest(state, "cli", "transferReader", {
-              registrationProof: remoteManagerRegistrationProof(material.owner, state),
+              registrationProof: retainedRegistrationProof,
               transferReader: { id: identity.id },
             }),
           });
@@ -839,7 +844,6 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     process.exit(1);
   }
   if (control) serveParentGeneration(mgr, control);
-  const managerContext = { root: managerRoot, space };
   // Until the settled record exists, a release only drops a managed child's exact starting slot.
   // A failed start or a stop that wins the start leaves no settled legacy record behind.
   let releaseSettledRecord: (() => void) | undefined;
@@ -933,9 +937,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   if (shuttingDown) return;
   saveManagerStartLimit(mgr, managerContext, managerLimit);
   maxAgentsReady = true;
-  // The control capability precedes the pid record, so a stop cannot observe a ready manager
-  // before its cooperative endpoint exists. A failed start still publishes no pid record. A
-  // managed child already owns its exact starting PID slot; it settles that same process here.
+  // The control capability precedes the settled record. A managed child already owns the
+  // starting PID slot; this records the same process now that its endpoint is ready.
   releaseSettledRecord = recordManagerPid(managerRoot, space);
   publishManagerSpareCapability(managerContext, mgr.spareSeats);
   if (remoteAuthority) control?.send({ kind: "manager-ready", instanceId: remoteAuthority.instanceId });

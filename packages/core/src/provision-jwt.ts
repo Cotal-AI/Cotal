@@ -119,6 +119,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   "control-caller-admin": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "stop/attach admin control call" },
   deployer: { class: "one-shot", note: "manifest deploy spans planning/launch/ledger; needs near-expiry guard or remint before default exp" },
   "agent-caller": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "the minting command", note: "the person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21); the command that holds it, such as `cotal acp`, keeps it in memory and re-mints it for the SAME nkey through the endpoint's creds source" },
+  "file-sharer": { class: "standing-renewable", defaultTtlSeconds: 60 * 60, renewalOwner: "the service's host", note: "a service that stores files and shares each with one agent (SPEC 13.23); `openFileSharer` mints it and renews it for the SAME nkey and lifecycle, and refuses once `closeFileSharer` ended that lifecycle" },
   "endpoint-serve": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "per-instance endpoint serve credential (SPEC 13.9); the managing authority re-mints on renewal and on takeover (new epoch), and the 13.1 barrier revokes the superseded one" },
   "goal-writer": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "self-mediated goal-writer for spawn-as-action; the manager re-mints for the SAME nkey on renewal, disjoint from the serve credential" },
   "session-caller": { class: "one-shot", defaultTtlSeconds: 24 * 60 * 60, note: "per-session console/CLI caller cred: rails-only for ONE §13.6 session; TTL-BOUND to the session (the face mints with expiresAt = the session exp; the 24h default is the SESSION_GRANT_MAX_TTL ceiling, never a standing lifetime); NEVER renewed - a new session mints a new cred" },
@@ -572,7 +573,7 @@ export interface MintOpts {
    *  (endpoint, instanceId) — none is a caller literal — so the manager drives the gate CAS + serve
    *  mint through THIS scoped executor and nothing else (the standing seed connection never writes
    *  the epgate or the epcred family). Ignored by every other profile. */
-  endpointServeExecutor?: { endpoint: string; instanceId: string };
+  endpointServeExecutor?: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true };
   /** `goal-writer` profile only (spawn-as-action): the endpoint whose action goals this
    *  standing connection may bind + commit ({@link goalWriterGrants}). REQUIRED for that profile;
    *  ignored by every other. */
@@ -632,6 +633,8 @@ export interface MintOpts {
    *  for every row and gains exactly {@link listingGrantRows}. `agent` and `manager-caller` only,
    *  and never beside {@link MintOpts.issued}, whose own generation carries the listing. */
   listing?: ListingBinding;
+  /** Private composition: mirror explicit endpoint request rows on this agent's listing rail. */
+  listingEndpointCalls?: true;
   /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
   displayLabels?: true;
   /** Adds only the purge command to an ordinary user-auth listing generation. */

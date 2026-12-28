@@ -98,7 +98,7 @@ The sandbox limits what commands can do without extra approval. Approval setting
 | Cloud **Ask**, when offered | Starts read-only. Codex asks before file edits and commands it doesn't recognize as safe. |
 | Cloud **Full access** or CLI defaults | Uses `approval_policy=never` and `workspace-write` with network access on. Codex runs without asking, but can't write outside the workspace. Codex refuses an MCP tool call that needs approval instead of asking, so launch with **Ask** or `--opt approval_policy=on-request` to approve MCP tool calls. |
 | `--opt sandbox_mode=read-only` | Blocks local writes in the sandbox. Doesn't turn on approval prompts. |
-| `--opt 'sandbox_workspace_write={network_access=false}'` | Keeps workspace writes but disables network access for commands inside that sandbox. |
+| `--opt 'sandbox_workspace_write={network_access=false}'` | Requests no command network access in workspace-write mode. The Windows `unelevated` backend does not enforce this limit. |
 | `--opt approval_policy=on-request` | Lets Codex ask when it needs approval. Doesn't change which sandbox you chose. |
 | `--opt sandbox_mode=danger-full-access` | Removes the sandbox. Reserve it for an environment you isolate separately, not your workstation. |
 
@@ -109,6 +109,23 @@ cotal spawn --harness codex --opt sandbox_mode=read-only --opt approval_policy=o
 ```
 
 If a request appears both in Cotal and in the attached Codex terminal, the first answer wins. Keep the terminal available for requests Cotal can't display in full.
+
+On Windows, an agent that runs without approvals uses Codex's `unelevated` sandbox, or the one your own Codex configuration names. Its commands can write in the working folder, except in `.git`, `.codex` and `.agents` there, and in the agent's private temporary folder. `sandbox_workspace_write` then takes only `network_access`. In your home folder or a drive root the launch is refused. Choose the sandbox yourself with `--opt windows.sandbox=<mode>` to start there or to set anything else. Cotal takes only the sandbox's name there and refuses other `windows` settings. `unelevated` does not restrict network access. A sandbox policy set by an organization has not been tested on Windows.
+
+For `unelevated`, Codex adds access entries to each of those folders, and they stay after the agent has ended. The temporary folder is `tmp` in the agent's own folder under `.cotal\codex` in the workspace. Delete it after the agent has ended, and its entry is gone too. In the working folder and the three folders in it, `icacls "<folder>"` lists the entries under a number that starts with `S-1-5-21-` and has no name. `icacls` can't remove them. To do that, put the working folder and the number into these lines and run them in PowerShell:
+
+```powershell
+$folder = "<folder>"
+$id = [Security.Principal.SecurityIdentifier]"<number>"
+foreach ($path in $folder, "$folder\.git", "$folder\.codex", "$folder\.agents") {
+  if (-not (Test-Path -LiteralPath $path)) { continue }
+  $list = Get-Acl -LiteralPath $path
+  $list.PurgeAccessRules($id)
+  Set-Acl -LiteralPath $path -AclObject $list
+}
+```
+
+On Linux, Codex's sandbox needs user namespaces. Before Cotal starts, resumes or wakes an agent that runs without approvals, it asks Codex to run one harmless command in that sandbox. If this computer doesn't allow the namespaces, the launch is refused with that reason. On Ubuntu 24.04, install the `bubblewrap` and `apparmor-profiles` packages and load the `bwrap-userns-restrict` AppArmor profile before trying again. After any other result, or none within 10 seconds, the launch goes on. Cotal doesn't make this test for an agent that asks for approvals, or for one whose sandbox is `danger-full-access` or `external-sandbox`, because Codex's own sandbox isn't what limits that agent.
 
 Codex's approval requests, its `request_user_input` questions and the forms an MCP server asks for
 open as prompts on the agent's `agent` endpoint, where an ACP client or another authorized caller
@@ -204,6 +221,7 @@ The conversation's own activity is published from the moment it connects; nothin
 
 A connected conversation's owner can read its native controls: the conversation's own session and the saved and archived sessions of its folder, a listed session's history, the account, rate limits and settings.
 The plugin's server reaches Codex through a second `codex app-server` on your Codex home, which reads Codex's store but has not loaded the conversation.
+Cotal starts that server with Codex plugins off. A Codex that starts with plugins on updates them, and removes the version your open conversation has loaded.
 So MCP servers, background tasks and hooks are not shown, because Codex serves them only to the process running the conversation.
 Plugins and skills are not shown either, because Codex's plugin list starts a plugin sync that writes into your Codex home.
 The owner can archive another saved session of the folder and unarchive an archived one. Codex refuses a session another Codex process has open, and a session Codex reports running offers archive locked.

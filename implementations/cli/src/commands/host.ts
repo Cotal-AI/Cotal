@@ -1,20 +1,21 @@
-import type { FlagSpec, FlagValues, ParsedArgs } from "@cotal-ai/core";
-import { CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, jsonFlag, mcpConsent, mcpConsentPath, plainFlag, presentationOf, readFullAccess, setFullAccess, setMcpConsent, setSkillsConsent, skillsBlockedBy, skillsConsentPath, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
+import { resolve } from "node:path";
+import { resolveAuthProvider, type FlagSpec, type FlagValues, type KeptSignIns, type ParsedArgs } from "@cotal-ai/core";
+import { CommandFailure, FULL_ACCESS_RESET_TEXT, FULL_ACCESS_TEXT, fullAccessChoice, fullAccessPath, homeCotalDir, jsonFlag, mcpBlockedBy, mcpConsentPath, mcpSetting, plainFlag, presentationOf, readFullAccess, resetMcpConsent, setFullAccess, setMcpConsent, setSkillsConsent, skillsBlockedBy, skillsConsentPath, writeResult, type FullAccessChoice, type Presentation } from "@cotal-ai/workspace";
 import * as prompts from "../lib/prompts.js";
 import { canPrompt } from "./meshes-wizard.js";
 
 export const hostFlags = [jsonFlag, plainFlag] as const satisfies readonly FlagSpec[];
 
-/** What this computer's user allows: `cotal host mcp` and `cotal host full-access`. */
+/** What this computer's user allows: `cotal host skills`, `cotal host mcp` and `cotal host full-access`. */
 export async function host(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values as FlagValues<typeof hostFlags>);
   const [topic, word, extra] = args.positionals;
-  if (extra === undefined && topic === "mcp" && (word === undefined || word === "allow" || word === "deny")) return mcp(presentation, word);
+  if (extra === undefined && topic === "mcp" && (word === undefined || word === "allow" || word === "deny" || word === "reset")) return mcp(presentation, word);
   if (extra === undefined && topic === "skills" && (word === undefined || word === "allow" || word === "deny")) return skills(presentation, word);
   if (extra === undefined && topic === "full-access" && (word === undefined || word === "allow" || word === "never" || word === "reset")) return fullAccess(presentation, word);
   throw new CommandFailure("refused", "USAGE_INVALID", topic === "full-access"
     ? "usage: cotal host full-access [allow | never | reset]" : topic === "mcp"
-    ? "usage: cotal host mcp [allow | deny]" : topic === "skills"
+    ? "usage: cotal host mcp [allow | deny | reset]" : topic === "skills"
     ? "usage: cotal host skills [allow | deny]" : "usage: cotal host <skills | mcp | full-access> [choice]");
 }
 
@@ -30,32 +31,62 @@ function skills(presentation: Presentation, word: "allow" | "deny" | undefined):
     ] }] }] }));
 }
 
+/** The accounts signed in on this computer account, or undefined where the sign-in provider can't tell. */
+function keptSignIns(): KeptSignIns | undefined {
+  try { return resolveAuthProvider().keptSignIns?.(); } catch { return undefined; }
+}
+
 /**
- * `cotal host mcp [allow | deny]`: this computer's consent to MCP servers from Cloud. With no word it
- * reads the setting; `allow` turns it on and `deny` off. It is off until the computer's user allows it.
- * The Manager pins it into each seat at launch, so a change applies to agents started after it.
+ * `cotal host mcp [allow | deny | reset]`: whether MCP servers from Cloud run here. With no word it reads
+ * the setting. With no choice saved they run in the user's own agents, on a computer they registered for
+ * themselves, and `reset` goes back to that. `allow` in the result is the answer those agents get. The
+ * Manager gives it to each agent at launch, and a `deny` also counts for agents that already run.
  */
-function mcp(presentation: Presentation, word: "allow" | "deny" | undefined): void {
-  if (word !== undefined) setMcpConsent(word === "allow");
-  const allow = mcpConsent();
+function mcp(presentation: Presentation, word: "allow" | "deny" | "reset" | undefined): void {
+  if (word === "reset") resetMcpConsent();
+  else if (word !== undefined) setMcpConsent(word === "allow");
+  const setting = mcpSetting(), blockedBy = mcpBlockedBy(), own = resolve(mcpConsentPath()), path = blockedBy[0]?.path ?? mcpConsentPath();
+  const kept = keptSignIns(), severalAccounts = (kept?.accounts.length ?? 0) > 1, signInsRead = kept?.complete ?? false, unreadableSignIns = kept?.unreadable ?? [];
+  // The home's own `allow` accepts them without knowing whose each sign-in is.
+  const unclear = (kept?.unclear ?? true) && mcpSetting(homeCotalDir(), homeCotalDir()) !== "allow";
+  // Each of these keeps them off without the others, so each one is said with its own way back.
+  const reasons = [
+    ...blockedBy.map((choice) => {
+      const here = resolve(choice.path) === own, why = choice.unreadable ? `The saved choice in ${choice.path} can't be read.` : here ? "Your saved choice keeps them off." : `The choice saved in ${choice.path} keeps them off here too.`;
+      return here ? `${why} Run \`cotal host mcp reset\` to accept them again for your own agents, where you registered this computer for yourself. \`allow\` instead of \`reset\` accepts them for every agent a Manager starts here.`
+        : `${why} Run \`cotal host mcp reset\` without COTAL_HOME to take it back.`;
+    }),
+    ...(severalAccounts ? ["More than one account is signed in on this computer account. `cotal logout` signs one out."] : []),
+    ...unreadableSignIns.map((file) => `The saved sign-ins in ${file} can't be read. Delete that file and sign in again with \`cotal login\`.`),
+    ...(unclear ? ["Cotal can't tell who else is signed in on this computer account. `cotal host mcp allow` accepts them all the same, for every agent a Manager starts here."] : []),
+  ];
+  const allow = reasons.length === 0;
+  const state = reasons.length === 1 ? `Off. ${reasons[0]}`
+    : reasons.length ? "Off, and each of these keeps them off:"
+    : setting === "allow" ? "Allowed for every agent a Manager starts here from now on. `cotal host mcp reset` goes back to your own agents only."
+    : "Allowed for your own agents where you registered this computer for yourself. Other agents don't accept them until you run `cotal host mcp allow`.";
   writeResult(presentation, {
     command: "host mcp",
-    target: { path: mcpConsentPath() },
-    result: { allow },
+    target: { path },
+    result: { allow, setting, blockedBy, severalAccounts, signInsRead, unreadableSignIns },
     completeness: "complete",
     warnings: [],
   }, () => ({ sections: [{ title: "MCP servers from Cloud", blocks: [{ kind: "lines", lines: [
-    allow
-      ? "Allowed. Agents started from now on accept them. A server runs as this computer account, with what the account can reach, like the agent's own tools."
-      : "Not allowed. Run `cotal host mcp allow` to allow them.",
-    ...(word !== undefined ? ["Agents already running keep the setting they started with; restart them to apply it."] : []),
+    state,
+    ...(reasons.length > 1 ? reasons : []),
+    ...(allow ? [
+      "A server runs as this computer account, with what the account can reach, like the agent's own tools.",
+      "If another account has replaced yours here since you registered this computer, agents don't accept them until you sign in with yours again.",
+      ...(word === "allow" || word === "reset" ? ["Agents that already run keep the answer they were started with until you restart them."] : ["Switch them off with `cotal host mcp deny`."]),
+    ] : []),
+    ...(word === "deny" ? ["Agents that already run refuse new ones from now on. Servers they already have stay until you remove them or restart the agent."] : []),
   ] }] }] }));
 }
 
 const STATES: Record<FullAccessChoice | "unreadable", string> = {
-  undecided: "Not decided. Agents and workflow runs that Cotal started on this computer can start Claude Code with Full access. A start by you, by anyone else, or by an agent Cotal can't check is refused until you run `cotal host full-access allow`.",
+  undecided: "Not decided. Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start, yours included, needs `cotal host full-access allow` first.",
   allowed: "Allowed. Everyone who may start agents on this computer can start Claude Code with Full access.",
-  never: "Never. Every new start of Claude Code with Full access is refused, and one that is under way and not yet through its last check.",
+  never: "Never. No agent starts with Full access. One that is starting right now may be stopped too.",
   unreadable: "The saved choice can't be read, so nobody can start Claude Code with Full access. Choose again with `cotal host full-access allow`, `never` or `reset`.",
 };
 
