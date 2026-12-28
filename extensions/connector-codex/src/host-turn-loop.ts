@@ -1,3 +1,4 @@
+import { reportedCondition } from "@cotal-ai/core";
 import { fmtChannel, fmtFrom, formatInjection, formatUnheld, takeShowable, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import { heldByThread } from "./held-messages.js";
 import type { hostPresence } from "./host-presence.js";
@@ -338,12 +339,14 @@ export class CodexTurnLoop {
     else if (this.agent.pendingWake(this.paused) > 0 || this.agent.queuedCommands > 0) void this.drive();
   }
 
-  resetForCrash(): void {
+  /** The app-server died. The turn it ran ends here, so its run turns yield `blocked`. */
+  resetForCrash(activity = "restarting codex"): void {
     this.driving = false;
     this.awaitingTurnEnd = false;
     this.dropSurfaced();
     this.boundaryGen++;
     this.clearErrorRetry(true);
+    void this.safeStatus("waiting", activity, false, reportedCondition("failed").message);
   }
 
   isBusy(): boolean {
