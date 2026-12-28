@@ -68,7 +68,7 @@ const envFor = (o: LaunchOpts): Record<string, string> => ({
 });
 const stubCon: Connector = { kind: "connector", name: "turn-stub", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: "node", args: [STUB], env: envFor(o) }) };
 registry.register(stubCon);
-registry.register({ ...stubCon, name: "turn-once-stub", supportsTurnRelay: true });
+registry.register({ ...stubCon, name: "turn-once-stub", supportsPrompt: true, supportsTurnRelay: true });
 
 /** Set to lose one answer: the first request that matches is carried out, then its connection breaks, and its sender
  *  hears a timeout. `also` runs while the sender waits. */
@@ -273,9 +273,9 @@ try {
     const goalId = goal(), task = digestIdToken(`${goalId}:once`);
     losing = { match: new RegExp(`^\\$KV\\..*\\.goalidx\\..*\\.${task}$`) };
     const reply = await call("spawn", { name: "tasked", agent: "turn-once-stub", cwd: repoRoot, events: false, prompt: "one task", once: {} }, { id: goalId }).then((r) => r.reply, asValue) as { ok?: boolean; data?: { uid?: string } };
-    const lost = losing === undefined, entry = await indexOf(task);
+    // The spawn is answered before its task is written.
+    const ended = await resultOf(goalId, 60_000), lost = losing === undefined, entry = await indexOf(task);
     losing = undefined;
-    const ended = await resultOf(goalId, 60_000);
     check("a once spawn whose task's index entry got no answer starts its agent, and the entry names it",
       lost && reply.ok === true && ended?.state === "succeeded" && entry?.allocated?.uid === reply.data?.uid, { lost, reply, entry, ended });
   }
