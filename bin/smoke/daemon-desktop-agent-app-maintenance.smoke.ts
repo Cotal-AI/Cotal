@@ -75,9 +75,9 @@ async function ready(target: ReturnType<typeof fixture>): Promise<void> {
   throw new Error("real background service did not become ready");
 }
 
-function request(target: ReturnType<typeof fixture>, op: string, name = "claude", extra: Record<string, unknown> = {}): Promise<Frame[]> {
+function request(target: ReturnType<typeof fixture>, op: string, name = "claude", extra: Record<string, unknown> = {}, env: NodeJS.ProcessEnv = {}): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
-    const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv({ ...target.env, ...env }), stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
     child.stdout.on("data", chunk => { out += chunk; }); child.stderr.on("data", chunk => { err += chunk; });
     child.once("close", () => { try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(new Error(`${String(error)}\n${out}\n${err}`)); } });
@@ -87,6 +87,31 @@ function request(target: ReturnType<typeof fixture>, op: string, name = "claude"
 
 const last = (frames: Frame[]) => frames.at(-1)!;
 let checks = 0;
+async function signOutThroughBridge(): Promise<void> {
+  const target = fixture("sign-out");
+  await ready(target);
+  try {
+    assert.equal(last(await request(target, "agent-app-install")).ok, true);
+    const program = join(target.env.HOME!, ".local", "bin", "claude");
+    const logout = join(target.env.HOME!, ".logout-ran");
+    writeFileSync(program, `#!/bin/sh
+case "$1 $2" in
+ '--version ') echo '2.0.0 (Claude Code)';;
+ 'auth logout') touch "$HOME/.logout-ran";;
+ 'auth status')
+   if test -f "$HOME/.logout-ran"; then echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; fi
+   echo '{"loggedIn":true,"authMethod":"claude.ai"}';;
+ *) exit 99;;
+esac
+`, { mode: 0o700 });
+    const answer = last(await request(target, "agent-app-sign-out", "claude", { stop: [] }, { COTAL_DESKTOP_MAIN_WINDOW: "1" }));
+    assert.equal(answer.ok, true, JSON.stringify(answer));
+    assert.equal(answer.result?.app?.state, "signed-out");
+    assert.ok(existsSync(logout), "the maker logout ran through the bridge and service");
+    checks += 3;
+  } finally { await target.stop(); }
+}
+
 async function installedLifecycle(): Promise<void> {
   const target = fixture("lifecycle"); await ready(target);
   try {
@@ -331,6 +356,7 @@ esac
 
 try {
   await installedLifecycle();
+  await signOutThroughBridge();
   await removalRefusals();
   await claudeDesktopApp();
   runningAgentGuard();

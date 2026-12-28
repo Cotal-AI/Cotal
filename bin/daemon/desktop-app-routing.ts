@@ -163,6 +163,8 @@ function exchange(target: Target, service: ServiceRoute, req: AgentAppRequest, p
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
           if (frame.error.code === "LIFECYCLE_BLOCKED" && frame.error.detail?.cause === APP_CHANGE_RUNNING) return finish(new AppChangeRunning());
+          if (req.op === "agent-app-sign-out" && frame.error.detail?.cause === "SIGN_OUT_INCOMPLETE")
+            return finish(new CommandFailure("refused", "LIFECYCLE_BLOCKED", frame.error.message ?? "Cotal couldn't confirm the affected agents. Choose Check again.", { native: { code: "SIGN_OUT_INCOMPLETE", detail: { recovery: "check-again" } } }));
           if (frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
             return finish(cancelled(req.op === "agent-app-sign-in" ? SIGN_IN_CANCELLED : frame.error.message));
           if (req.op === "agent-app-sign-in" && frame.error.code === "OPERATION_FAILED" && frame.error.detail?.cause === "TIMED_OUT")
@@ -338,9 +340,10 @@ async function changeApp(target: Target, req: Exclude<AgentAppRequest, { op: "ag
       else await serviceInventory(target, false, selected.generation, signal);
       return publicResult(await exchange(target, selected, req, progress, signal));
     } catch (error) {
-      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
+      if (!(error instanceof AppOwnerRefusal) || req.op === "agent-app-sign-out" || req.op === "agent-app-sign-in" && req.elsewhere) throw error;
     } finally { selected.socket.destroy(); }
   }
+  if (req.op === "agent-app-sign-out") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Start the background service so Cotal can check the affected agents.");
   return changeHere(target, req, progress, signal);
 }
 
