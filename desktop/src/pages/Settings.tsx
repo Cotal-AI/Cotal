@@ -127,7 +127,7 @@ function Account({ account }: { account: ComputerAccount }) {
   useStore(app.spaces);
   // A sign-in would be saved in the file that can't be read.
   const unread = accountsUnread(useStore(app.service).status);
-  const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label, account.sub), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
+  const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
   const actions = question ? null : <>
     {signIn && <Button size="sm" aria-label={`Sign in to ${host}`} onClick={() => app.signIn(provider)}>Sign in</Button>}
     {here && <Button size="sm" variant="ghost" aria-label={`Turn off spaces: ${host}`} onClick={() => void app.accounts.askSpaces(provider)}>Turn off spaces</Button>}
