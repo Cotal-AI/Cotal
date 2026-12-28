@@ -1,5 +1,25 @@
 # @cotal-ai/connector-claude-code
 
+## 0.245.0
+
+### Minor Changes
+
+- 1299f7e: You can add MCP servers from Cotal Cloud to your own agents without a second step on the computer. This holds on a computer you registered for yourself. `cotal host mcp deny` switches it off, and an earlier `deny` stays. The new `cotal host mcp reset` takes a saved choice back. Where more than one account is signed in on the same computer account, no agent accepts them, even after `cotal host mcp allow`. `cotal host mcp` says which case applies.
+
+### Patch Changes
+
+- b3194c9: The roster names the kind of work an agent does. A Codex agent that runs a command shows "shell command" instead of the command, and an agent that waits for an answer shows "question", "input" or "permission".
+- 5863da6: New Claude Code agents can run without a terminal on Linux while Claude Code's first setup is unfinished.
+  
+  Cotal tells you why the agent has no terminal. Finish Claude Code's setup in a terminal to start new agents with one. In a folder you haven't accepted in Claude Code, such an agent works without the folder's own settings, hooks and MCP servers. If those have deny or ask rules, sandbox settings or a hook that decides about tools, Cotal doesn't start the agent until you accept the folder there.
+  
+  Full access without a terminal now also waits for that when the folder has any hook or sandbox settings.
+- 289da76: A Claude Code terminal seat takes an owner’s model change on its next model request and keeps it across plugin reloads in the same conversation.
+- 74f55da: The condition of a failed turn no longer holds the model provider's own text. It has a fixed sentence, which names the cause when the agent's application reports one, such as "The model provider refused the sign-in (401).". ACP clients show the sentence, and the roster shows the short code, such as `auth`. For a Codex error that is not tried again, an HTTP status from 400 to 599 now decides the code.
+- 9b32152: An updated Manager and Claude Code seat can copy a live conversation of up to 256 MiB into a new agent on the same computer.
+- b687df6: Forking a Claude Code conversation paused by the Manager now asks you to retry instead of suggesting a connector update.
+- c8529e6: Fork and reopen large saved Claude Code chats on the same computer without shortening their history. The connector checks the approved transcript and streams a private copy before starting the new agent.
+
 ## 0.244.0
 
 ### Patch Changes
