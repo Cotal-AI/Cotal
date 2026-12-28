@@ -169,7 +169,7 @@ export function updateView(input: UpdateInput): UpdateView {
 
   // An offer can outlive a rollback, but a check unavailable without polkit cannot corroborate the receipt.
   if (linux && !progress && !result && !updates.unconfirmed && !updates.failed && !updates.retrying
-      && receipt?.phase === "installed" && app && linuxResolveAction(app) === undefined
+      && receipt?.phase === "installed" && app && linuxResolveAction(app) === undefined && app.installPause !== "running"
       && (app.phase === "unsupported" && !newerVersion(app.version, receipt.target)
         || app.phase === "ready" && app.version === receipt.target)
       && status?.version === receipt.target && newerVersion(receipt.target, facts.version ?? "")) {
