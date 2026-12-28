@@ -49,7 +49,8 @@ import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuat
 function resolveOpencodeBin(): string {
   const override = process.env.COTAL_OPENCODE_BIN?.trim() || process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
   if (process.platform !== "win32") return located(override || "opencode");
-  if (override) return override;
+  // A bare name is no file: Windows would look for it in the project folder first, so only a path ends the search here.
+  if (override && /[\\/]/.test(override)) return override;
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     for (const exe of [join(dir, "opencode.exe"), join(dir, "node_modules", "opencode-ai", "bin", "opencode.exe")]) {

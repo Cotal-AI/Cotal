@@ -175,6 +175,12 @@ async function resolveLaunchingSeat(flags: Parameters<typeof resolveSeatControlT
   return seat;
 }
 
+/** Waits for `work` and says `line` on stderr when it takes longer than 30 s. */
+async function saidWhenSlow<T>(work: Promise<T>, line: string | undefined): Promise<T> {
+  const timer = line === undefined ? undefined : setTimeout(() => console.error(c.dim(line)), 30_000).unref();
+  try { return await work; } finally { clearTimeout(timer); }
+}
+
 /** Shared managed launch. The manager resolves its persona and returns real readiness before
  *  any view opens. Detach changes terminal attachment, not the launch or caller authority. */
 export async function launchManagedPersona(
@@ -297,20 +303,17 @@ export async function launchManagedPersona(
   // A refusal before execution launched nothing, so the launch is sent again once a name held by a
   // lifecycle that is not running is released. A name that runs is not launched a second time.
   let reply: Awaited<ReturnType<typeof start>>;
-  const slowStartNotice = !observer && toStdout && values.agent === "opencode"
-    ? setTimeout(() => console.error(c.dim("OpenCode is still starting. First-time setup can take a few minutes.")), 30_000).unref()
-    : undefined;
+  // Each attempt has its own notice, so waiting for a held name to be released isn't called a start. The launcher adds what a first start of OpenCode 1 may take.
+  const startOnce = () => saidWhenSlow(start(), !observer && toStdout && values.agent === "opencode" ? "OpenCode is still starting." : undefined);
   try {
     let mesh: MeshTarget | undefined;
     try { mesh = resolveMeshTarget(process.cwd(), { space: flags.space, server: flags.server }); } catch { /* no registered mesh: nothing to release */ }
-    reply = await settleHeldName(flags, start, (o) => "value" in o && !o.value.ok && o.value.nativeOutcome === "not-executed"
+    reply = await settleHeldName(flags, startOnce, (o) => "value" in o && !o.value.ok && o.value.nativeOutcome === "not-executed"
       ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? "" }, values.name) : undefined, meshRelease(mesh));
   } catch (e) {
     if (!(e instanceof AgentAlreadyRunning)) throw e;
     if (observer) throw new CommandFailure("refused", "CONFLICT", `${e.message}; nothing new was launched`, { target: { space: t.space, agent: e.agent, managerInstanceId: e.manager?.instanceId ?? null } });
     return reportAlreadyRunning(e, values, t.space, t.server);
-  } finally {
-    clearTimeout(slowStartNotice);
   }
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, managerEpoch: reply.managerEpoch ?? null, ...(reply.intent ? { requestId: reply.intent.requestId, requestedGoalId: reply.intent.requestedGoalId ?? null } : {}), ...(reply.request ? { acceptedGoalId: reply.request.goalId ?? null } : {}) };
   // A launch whose process the manager reports running is starting: one that waits for the operator at
