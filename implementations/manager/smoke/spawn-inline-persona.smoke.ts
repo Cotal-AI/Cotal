@@ -892,8 +892,10 @@ try {
       const update = () => { const replaced = migrateDefaultPersonaFile(path); if (now) writeFileSync(path, now); return replaced; };
       const A = managerAt(root, {});
       stoppable(A.mgr);
-      const d = okData(await A.mgr.startAgent({ name: "default_agent", config: path, cwd, agent: "smoke-inline", events: false }));
-      const name = d?.name ?? "", rights = launched.get(name)?.capabilities;
+      const d = okData(await A.mgr.startAgent({ name: "default_agent", config: path, cwd, agent: "smoke-inline", model: "m-kept", events: false }));
+      const name = d?.name ?? "";
+      const given = () => { const o = launched.get(name); return o && { role: o.role, model: o.model, subscribe: o.subscribe, allowSubscribe: o.allowSubscribe, allowPublish: o.allowPublish, capabilities: o.capabilities }; };
+      const rights = given();
       let replaced = when === "while it runs" ? update() : undefined, inventory: ManagerResumeInventory | undefined;
       const cut = await A.mgr.preserveState({ attemptId, persistInventory: async (inv) => { inventory = inv; } });
       if (now && when === "while it runs") {
@@ -904,15 +906,15 @@ try {
       await A.mgr.stop({ withAgents: true });
       const sealed = cut.ok && inventory ? await captureSeatCheckpoints(root, space, attemptId, await checkpoints(root, inventory), seatCheckpointDir(root, attemptId), []) : [];
       replaced ??= update();
-      check(`control: an agent from ${what} was kept, and an update ${when} replaces an untouched file only`, sealed.length === 1 && rights !== undefined && replaced === (started !== spaced), { cut, rights, replaced });
+      check(`control: an agent from ${what} was kept, and an update ${when} replaces an untouched file only`, sealed.length === 1 && rights?.role === "default" && rights.model === "m-kept" && JSON.stringify(rights.allowSubscribe) === '[">"]' && replaced === (started !== spaced), { cut, rights, replaced });
       let admission = "admitted";
       try { admitAndRestoreSeatCheckpoints(root, space, attemptId, {}, inventory, () => undefined); } catch (e) { admission = (e as Error).message; }
       launched.delete(name);
       const B = managerAt(root, {}), resumed = await B.mgr.resumePreserved(inventory!);
       if (now) check(`an agent from ${what} is refused, by its checkpoint and by the Manager`,
         /this destination's profile revision is/.test(admission) && !resumed.ok && refused.test(JSON.stringify(resumed)) && !B.spawned.has(name), { admission, resumed });
-      else check(`an agent from ${what} resumes after an update ${when} with the rights it had`,
-        admission === "admitted" && resumed.ok && B.spawned.get(name) === 1 && readFileSync(path, "utf8") === DEFAULT_AGENT && JSON.stringify(launched.get(name)?.capabilities) === JSON.stringify(rights), { admission, resumed, rights, now: launched.get(name)?.capabilities });
+      else check(`an agent from ${what} resumes after an update ${when} with the role, model, channels and capabilities it had`,
+        admission === "admitted" && resumed.ok && B.spawned.get(name) === 1 && readFileSync(path, "utf8") === DEFAULT_AGENT && JSON.stringify(given()) === JSON.stringify(rights), { admission, resumed, rights, now: given() });
     }
     if (configHome === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = configHome;
   }
