@@ -48,7 +48,7 @@ jobs:
       - name: Install released Cotal
         shell: bash
         run: |
-          npm install -g cotal-ai@0.240.0 > "$RUNNER_TEMP/cotal-install.log" 2>&1 || { echo 'Released Cotal installation failed'; exit 1; }
+          npm install -g cotal-ai@0.245.0 > "$RUNNER_TEMP/cotal-install.log" 2>&1 || { echo 'Released Cotal installation failed'; exit 1; }
           echo "TRIAL_NPM_ROOT=$(npm root -g)" >> "$GITHUB_ENV"
       - name: Install nats-server (Windows)
         if: runner.os == 'Windows'

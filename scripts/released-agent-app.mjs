@@ -26,7 +26,7 @@ const codexHomeCase = app === "codex" && process.env.TRIAL_CODEX_HOME === "true"
 const checks = ["Cotal installs the real agent app", "the agent runs in the space", "the first model request includes the agent file", "one DM reaches the model and one reply returns", "Stop leaves no agent app process"];
 
 function releaseApp() {
-  if (!existsSync(entry) || json(readFileSync(join(released, "package.json"), "utf8"))?.version !== "0.240.0") throw new Error("release");
+  if (!existsSync(entry) || json(readFileSync(join(released, "package.json"), "utf8"))?.version !== "0.245.0") throw new Error("release");
   const declarations = json(readFileSync(join(released, "dist", "daemon", "seeded-installers.json"), "utf8"));
   const declared = declarations?.apps?.find(row => row.name === app);
   if (declarations?.v !== 1 || !declared) throw new Error("installer declaration");
@@ -342,7 +342,7 @@ async function overlayOpenCode(run, trialRoot) {
   const manifest = json(readFileSync(join(prefix, "extensions.json"), "utf8"));
   const record = manifest?.extensions?.find(item => item.pkg === pkg);
   const source = resolve(process.cwd(), "extensions", "connector-opencode");
-  if (record?.source !== "seeded" || record.version !== "0.240.0" || json(readFileSync(join(installed, "package.json"), "utf8"))?.version !== record.version
+  if (record?.source !== "seeded" || record.version !== "0.245.0" || json(readFileSync(join(installed, "package.json"), "utf8"))?.version !== record.version
     || json(readFileSync(join(source, "package.json"), "utf8"))?.version !== record.version) throw new Error("the seeded connector does not match the trial release");
   const built = join(source, "dist"), target = join(installed, "dist");
   if (!existsSync(join(built, "serve.js")) || !existsSync(join(built, "index.js"))) throw new Error("the trial connector was not built");
