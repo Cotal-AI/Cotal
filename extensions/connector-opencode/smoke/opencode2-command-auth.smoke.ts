@@ -779,6 +779,7 @@ const MODELS = [
 let sessionModel: unknown; // what `POST /api/session/:id/model` last set
 let ranOn: unknown; // the session model when the last prompt came in, which its turn runs on
 let refuseModel = false;
+let refuseMessages = false; // the session's messages cannot be read
 let turnRunning = false; // a turn the fake holds open, which only an interrupt ends
 const calls: string[] = [];
 const bodies: Record<string, unknown>[] = [];
@@ -856,7 +857,8 @@ const oc = createServer((req, res) => {
       return void res.writeHead(204).end();
     }
     if (req.method === "GET" && req.url === `/api/session/${SID}`) return json(res, 200, { data: { id: SID, cost: sessionCost } });
-    if (req.method === "GET" && req.url === `/api/session/${SID}/message?limit=200&order=desc`) return json(res, 200, { data: records, cursor: null });
+    if (req.method === "GET" && req.url === `/api/session/${SID}/message?limit=200&order=desc`)
+      return refuseMessages ? json(res, 500, { message: "the session cannot be read" }) : json(res, 200, { data: records, cursor: { next: null } });
     if (req.method === "GET" && req.url === "/api/model") {
       calls.push("models");
       return json(res, 200, { data: MODELS });
@@ -1176,6 +1178,30 @@ try {
   await replyAndEndTurn();
   await until(() => calls.length > held + 1);
   await replyAndEndTurn();
+
+  {
+    // A message whose turn failed waits while the session cannot be read. An owner's command does not wait behind it.
+    const from = calls.length;
+    refuseMessages = true;
+    await webEp.unicast(`${A}.cody`, "a turn that fails");
+    await until(() => calls.length > from);
+    feed("session.execution.started");
+    ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID, error: { type: "unknown", message: "stand-in failure" } } } as never);
+    await sleep(300);
+    const commands: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      commands.push((await run({ target: "command", name: "review" })).label);
+      await runAndEndTurn();
+    }
+    check("an owner's commands run while a failed turn's message waits for a session that cannot be read",
+      same(commands, ["started", "started"]) && same(calls.slice(from), ["prompt", "command review", "command review"]), { commands, calls: calls.slice(from) });
+    refuseMessages = false;
+    await webEp.unicast(`${A}.cody`, "sent after it could be read");
+    await until(() => calls.length > from + 3);
+    const carried = String((bodies.at(-1) as { text?: string }).text);
+    check("the message goes out once the session can be read", calls.at(-1) === "prompt" && carried.includes("a turn that fails") && carried.includes("sent after it could be read"), carried);
+    await replyAndEndTurn();
+  }
 
   {
     const beforeHang = calls.length;

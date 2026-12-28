@@ -349,9 +349,9 @@ in-process plugin does everything.
   also when the model then fails. So the next prompt, whether the connector sends it or you type it,
   tells the agent to go on where it stopped. The connector reads the session's user messages first
   and sends in full only a message the session does not hold, as after `/new`. While the session
-  cannot be read, those messages wait. On 1.x the connector tries again after 1 second, doubling to
-  30 seconds. On 2.x the next try comes with the broker's redelivery, after one ack wait, or with a
-  new message.
+  cannot be read, those messages wait and no role request is taken. An owner's command still runs.
+  On 1.x the connector tries again after 1 second, doubling to 30 seconds. On 2.x the next try comes
+  with the broker's redelivery, after one ack wait, or with a new message.
 - **An unanswered direct message gets one reminder on 2.x.** When a turn that carried a live
   direct message, role request or `@mention` ends cleanly and no `cotal_dm`, `cotal_send` or
   `cotal_anycast` call succeeded in it, the connector submits one short turn. That turn reminds the

@@ -13,11 +13,13 @@ export async function* userTexts1(read: () => Promise<OpenCodeMessageWithParts[]
 
 /** 2.x lists it page by page. */
 export async function* userTexts2(page: (next: string | undefined) => Promise<OpenCode2MessagePage>): AsyncGenerator<string[]> {
+  const read = new Set<string>();
   let next: string | undefined;
   do {
     const { data, cursor } = await page(next);
     yield data.filter((m) => m.type === "user").map((m) => m.text ?? "");
-    if (cursor.next && cursor.next === next) throw new Error("OpenCode listed the same messages again");
     next = cursor.next ?? undefined;
+    if (next && read.has(next)) throw new Error("OpenCode listed the same messages again");
+    if (next) read.add(next);
   } while (next);
 }

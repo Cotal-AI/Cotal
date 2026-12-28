@@ -391,8 +391,7 @@ class CotalSeat {
         const text = boot !== undefined && carried !== undefined ? `${boot}\n\n${carried}` : (boot ?? carried);
         // A role request is shown only once its take is recorded (SPEC §8.1), so only a turn that
         // carries the inbox takes one, and the recheck below covers this await too.
-        const items = text ? [] : await this.agent.takeChosen("automatic", (preview) => preview);
-        const held = await this.batch.heldBySession(items);
+        const shown = text ? { items: [], held: new Set<string>() } : await this.batch.showable(() => this.phaseClosed());
         // RECHECKED AFTER THE AWAIT, because the guard above is a read and this is a resume. Session
         // creation is a server round trip, so a drive admitted while the seat was running can park
         // here and come back after `quiesce` has set `stopping` and published departure. Submitting
@@ -405,7 +404,8 @@ class CotalSeat {
         // measured, by restarting the identity on a fresh uid and then on the same one and finding the
         // message was owed to neither. Durability across a stop is a delivery question, not this one.
         if (this.phaseClosed()) return;
-        if (held === undefined) return this.scheduleErrorRetry();
+        if (!shown) return this.scheduleErrorRetry();
+        const { items, held } = shown;
         const parts: { type: "text"; text: string }[] = [];
         let ids: string[] = [];
         // Run turns ride the same composed submission; their ids commit as surfaced only once the
@@ -543,10 +543,9 @@ class CotalSeat {
       );
       if (!textPart) return;
       if (this.batch.open) return;
-      await this.agent.takeChosen("automatic", (preview) => preview);
-      const held = await this.batch.heldBySession(this.agent.peekInbox("automatic"));
-      if (this.driving || held === undefined) return;
-      const prefix = this.batch.inject(held);
+      const shown = await this.batch.showable(() => this.driving || this.batch.open);
+      if (this.driving || !shown) return;
+      const prefix = this.batch.inject(shown);
       if (prefix === undefined) return;
       textPart.text = `${prefix}\n\n${textPart.text}`;
       if (this.batch.open) this.busy = true; // it carried inbox keys, which this turn's end acks

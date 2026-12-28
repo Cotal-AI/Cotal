@@ -1,6 +1,6 @@
 // The OpenCode plugin's shared seams, moved verbatim from plugin.ts. plugin.ts re-exports the public
 // names so importers keep their paths.
-import { formatUnheld, heldAmong, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { formatUnheld, heldAmong, takeShowable, type InboxItem, type MeshAgent, type Showable } from "@cotal-ai/connector-core";
 
 export function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -98,15 +98,14 @@ async function settleWithin(work: Promise<unknown> | undefined, ms: number, what
 export { settleWithin };
 
 /**
- * The buffered-inbox + pending-run-turn composition that goes out ahead of a native prompt, read by
+ * The inbox + pending-run-turn composition that goes out ahead of a native prompt, read by
  * {@link SurfacedBatch.inject}. Returns `undefined` when there is nothing to prepend.
  */
-function computeInjection(agent: MeshAgent, held: ReadonlySet<string>): {
+function computeInjection(agent: MeshAgent, { items, held }: Showable): {
   prefix: string;
   surfacedIds: string[];
   turnIds: string[];
 } | undefined {
-  const items = agent.peekInbox("automatic");
   const turnPeek = agent.peekPendingTurns();
   if (items.length === 0 && !turnPeek) return undefined;
   const inj = items.length > 0 ? formatUnheld(items, held) : undefined;
@@ -125,12 +124,12 @@ function computeInjection(agent: MeshAgent, held: ReadonlySet<string>): {
  * again and settle them with a turn that never ran them.
  *
  * A failed turn leaves its messages in the inbox, and the session may hold them too. So the next
- * prompt asks the session first ({@link SurfacedBatch.heldBySession}) and does not repeat those.
+ * prompt asks the session first ({@link SurfacedBatch.showable}) and does not repeat those.
  */
 export class SurfacedBatch {
   private carried: string[] = [];
   private inTurn = false;
-  /** The receive keys of batches whose turn did not finish. */
+  /** The receive keys of messages whose last turn did not finish. */
   private readonly unfinished = new Set<string>();
 
   /** `said` reads the texts of the session's user messages. */
@@ -158,33 +157,34 @@ export class SurfacedBatch {
     return true;
   }
 
-  /** The receive keys of those `items` that the session holds from a turn that did not finish. Reads the
-   *  session only when such a turn carried one of them. `undefined` when it cannot be read: then nothing
-   *  tells whether sending them repeats them, so they wait for the next try. */
-  async heldBySession(items: readonly InboxItem[]): Promise<ReadonlySet<string> | undefined> {
-    const asked = items.filter((item) => this.unfinished.has(item.recvKey));
-    const held = new Set<string>();
-    if (asked.length === 0) return held;
+  /** What the next prompt may show ({@link takeShowable}). The answer is also `undefined`, with nothing taken, while the
+   *  session cannot be read. */
+  async showable(closed: () => boolean): Promise<Showable | undefined> {
     try {
-      for await (const texts of this.said()) {
-        for (const key of heldAmong(asked, texts)) held.add(key);
-        if (held.size === asked.length) break;
-      }
-      return held;
+      return await takeShowable(this.agent, { given: (item) => this.unfinished.has(item.recvKey), read: (asked) => this.heldBySession(asked), closed });
     } catch (e) {
-      log(`cannot read what the session holds of ${asked.length} message(s) from a failed turn: ${(e as Error).message}`);
+      log(`cannot read what the session holds of a failed turn's messages: ${(e as Error).message}`);
       return undefined;
     }
   }
 
-  /** Carry the buffered inbox and pending run turns into a native prompt, returning the prefix that
+  /** The receive keys of those the session holds. */
+  private async heldBySession(asked: readonly InboxItem[]): Promise<ReadonlySet<string>> {
+    const held = new Set<string>();
+    for await (const texts of this.said()) {
+      for (const key of heldAmong(asked, texts)) held.add(key);
+      if (held.size === asked.length) break;
+    }
+    return held;
+  }
+
+  /** Carry `shown` and pending run turns into a native prompt, returning the prefix that
    *  goes ahead of its text, or `undefined` when there is nothing to carry or a batch is open. The
    *  inbox keys it carries become the open batch; run turns alone open none, having nothing to ack.
-   *  The prompt running with the prefix in place IS the delivery, so the run turns commit here.
-   *  `held` names the messages the session holds already, which the prefix does not repeat. */
-  inject(held: ReadonlySet<string>): string | undefined {
+   *  The prompt running with the prefix in place IS the delivery, so the run turns commit here. */
+  inject(shown: Showable): string | undefined {
     if (this.inTurn) return undefined;
-    const computed = computeInjection(this.agent, held);
+    const computed = computeInjection(this.agent, shown);
     if (!computed) return undefined;
     if (computed.surfacedIds.length > 0 && !this.surface(computed.surfacedIds)) return undefined;
     if (computed.turnIds.length) this.agent.commitSurfacedTurns(computed.turnIds);
@@ -197,7 +197,7 @@ export class SurfacedBatch {
   ack(): void {
     if (this.carried.length > 0) {
       this.agent.drainInboxDeliveries(this.carried);
-      this.unfinished.clear();
+      for (const key of this.carried) this.unfinished.delete(key);
     }
     this.release();
   }

@@ -590,15 +590,15 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       // batch already open before the take is replaced, since a native prompt the host refuses after
       // its hook (an unreadable attachment, an unknown skill) never runs and nothing else closes it.
       const openBefore = batch.open;
-      const items = await agent.takeChosen("automatic", (preview) => preview);
-      const held = await batch.heldBySession(items);
-      if (execution || submitting || (!openBefore && batch.open) || controller.signal.aborted || idleGate.sessionClosed) return;
-      if (held === undefined) return; // the broker's redelivery drives again
-      if (items.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
-      if (items.length > 0) {
-        carried = items;
-        ids = items.map((i) => i.recvKey);
-        const inj = formatUnheld(items, held);
+      const closed = (): boolean => !!(execution || submitting || (!openBefore && batch.open) || controller.signal.aborted || quiescing || agent.quiesced || idleGate.sessionClosed);
+      const shown = await batch.showable(() => closed() || idleGate.holdsEnd(() => void drive()));
+      if (closed()) return;
+      if (!shown) return nothingToSend(); // the broker's redelivery drives again
+      if (shown.items.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
+      if (shown.items.length > 0) {
+        carried = shown.items;
+        ids = carried.map((i) => i.recvKey);
+        const inj = formatUnheld(carried, shown.held);
         if (inj) parts.push(inj);
       }
     }
@@ -796,7 +796,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         if (skills && !controller.signal.aborted) await skills.settleBeforeTurn();
         // A session steer goes in as the owner sent it, so `changed` reports only what other hooks did.
         if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
-        await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent, idleGate, drive }, e.prompt);
+        await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, idleGate, drive }, e.prompt);
       } finally {
         activeNativeHooks--;
       }
@@ -1173,21 +1173,16 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
  *  before a hold is seen stays queued for that drive. A deleted session takes nothing. */
 async function carryIntoNativePrompt(seat: {
   turnEnd(): Promise<void> | undefined;
-  batch: Pick<SurfacedBatch, "open" | "heldBySession" | "inject">;
-  agent: Pick<MeshAgent, "takeChosen" | "peekInbox">;
+  batch: Pick<SurfacedBatch, "open" | "showable" | "inject">;
   idleGate: Pick<IdleGate, "holdsEnd" | "sessionClosed">;
   drive(): Promise<void>;
 }, prompt: { text: string }): Promise<void> {
   const held = () => seat.idleGate.sessionClosed || seat.idleGate.holdsEnd(() => void seat.drive());
   await seat.turnEnd();
   if (held()) return;
-  let said: ReadonlySet<string> | undefined;
-  if (!seat.batch.open) {
-    await seat.agent.takeChosen("automatic", (preview) => preview);
-    said = await seat.batch.heldBySession(seat.agent.peekInbox("automatic"));
-  }
-  if (held() || said === undefined) return;
-  const prefix = seat.batch.inject(said);
+  const shown = seat.batch.open ? undefined : await seat.batch.showable(() => held() || seat.batch.open);
+  if (held() || !shown) return;
+  const prefix = seat.batch.inject(shown);
   if (prefix !== undefined) prompt.text = `${prefix}\n\n${prompt.text}`;
 }
 
