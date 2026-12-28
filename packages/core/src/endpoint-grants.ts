@@ -256,7 +256,7 @@ export const MANAGER_VITALS_COMMAND = "vitals" as const;
 /** Dedicated scope and command for a single computer's application inventory. */
 export const MANAGER_AGENT_APPS_SCOPE = "agent-apps" as const;
 export const MANAGER_AGENT_SKILLS_SCOPE = "agent-skills" as const;
-export const MANAGER_SKILL_COMMANDS = Object.freeze(["skill-packages", "add-skill-package", "agent-skills", "change-agent-skills"] as const);
+export { MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
 /** A row whose whole scope is {@link MANAGER_AGENT_SKILLS_SCOPE} serves the skill commands of one Manager and
  *  nothing else: its only view is `manager-caller`, with `describe` and {@link MANAGER_SKILL_COMMANDS} (SPEC 13.22). */
 export function isSkillsOnlyScope(scope: readonly string[] | undefined): boolean {

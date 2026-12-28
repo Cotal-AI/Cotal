@@ -88,7 +88,7 @@ export type AclResolver = (
 ) => ResolvedAcl | Promise<ResolvedAcl>;
 
 /** What an {@link AclResolver} answers for one bearer. */
-export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
+export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
   /** The actor's CURRENT capability grant (the row's scope), so the mint can re-contain the
    *  bearer's capabilities against the row AS OF THE MINT, not only as of the connect gate. */
   scope: string[];

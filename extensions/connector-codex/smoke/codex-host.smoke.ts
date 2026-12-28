@@ -255,6 +255,7 @@ try {
     argvStr.includes('mcp_servers.cotal.default_tools_approval_mode="approve"'),
     argv,
   );
+  check("child argv: a Cotal tool does not wait for a shell command of the same response", argvStr.includes("mcp_servers.cotal.supports_parallel_tool_calls=true"), argv);
   check("thread/start no longer carries dynamicTools", threadStart.dynamicTools === undefined, threadStart.dynamicTools);
   const childEnv = await waitFor("fake env", () => logEntries().find((e) => e.ev === "env"));
   check("child receives the MCP token and no secret or connector-internal COTAL_* vars", childEnv.mcpTokenPresent === true && (childEnv.cotalLeak as string[]).length === 0, childEnv);

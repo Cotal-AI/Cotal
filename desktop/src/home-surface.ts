@@ -2,7 +2,7 @@
 import { failureOf, type NextStep } from "./failures";
 import { APPS_FAILED, COTAL_CLOUD_IDP, hasDashboard, isSignedOutComputerAccount, type ComputerAccount, type SurfaceState } from "./model";
 import { accountsUnread, type SpaceRow } from "./space-rows";
-import { notRunning, unsureOf, type ServiceState } from "./state/service";
+import { notRunning, programRemoved, unsureOf, type ServiceState } from "./state/service";
 import { NOT_ALL_CONNECTED, ROW_COPY, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, WAITING_TITLE } from "./surface-copy";
 import type { UpdateView } from "./updates-view";
 
@@ -28,6 +28,8 @@ const DASHBOARD: HomeAction = { step: "dashboard", label: "Open dashboard" };
 const signIn = (provider: string | undefined): HomeAction => ({ step: "sign-in", label: "Sign in", provider: provider ?? COTAL_CLOUD_IDP });
 
 function silentSurface({ service, rows }: HomeInput): HomeSurface {
+  // Nothing will start it again, so it is not restarting. The card below has the same button, and the app moves it by itself where it may.
+  if (programRemoved(service.error)) return { ...surfaceOf("service-removed"), action: { step: "take-over", label: "Use this app" } };
   if (service.overdue) return notRunning(service.error) ? { ...surfaceOf("service-not-running"), action: START } : { ...surfaceOf("service-silent"), action: RESTART };
   if (!service.starting) return surfaceOf("service-unreachable");
   // Nothing was ever connected here, so nothing connects again.

@@ -157,6 +157,20 @@ bool read_task(const std::wstring &name, Task &found) {
   return true;
 }
 
+// An instance can end after Windows listed it and before it is asked for its process. Windows then answers that it isn't running, which
+// says nothing about the task, so the task is read again from the start.
+bool read_task_between_ends(const std::wstring &name, Task &found) {
+  for (int left = 20;; left--) {
+    try {
+      found = Task{};
+      return read_task(name, found);
+    } catch (const Failure &failure) {
+      if (failure.code != SCHED_E_TASK_NOT_RUNNING || left == 0) throw;
+    }
+    Sleep(50);
+  }
+}
+
 napi_value text_value(napi_env env, const std::wstring &text) {
   napi_value value;
   need(napi_create_string_utf16(env, reinterpret_cast<const char16_t *>(text.data()), text.size(), &value));
@@ -226,7 +240,7 @@ extern "C" napi_value cotal_scheduled_task(napi_env env, napi_callback_info info
     // A name only. One with a separator would lead into another folder, and Windows would read one only up to its zero character.
     if (name.find_first_of(L"\\/\0", 0, 3) != std::wstring::npos) throw Failure{ "naming the task", E_INVALIDARG };
     Task task;
-    if (read_task(name, task)) return task_value(env, task);
+    if (read_task_between_ends(name, task)) return task_value(env, task);
     need(napi_get_undefined(env, &result));
     return result;
   } catch (const Failure &failure) {

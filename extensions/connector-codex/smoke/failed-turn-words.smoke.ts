@@ -6,8 +6,8 @@
  *
  * Run: pnpm smoke:codex-failed-turn-words
  */
-import type { CotalMessage, Delivery } from "@cotal-ai/core";
-import { MeshAgent, type InboxItem } from "@cotal-ai/connector-core";
+import type { AnycastTakeOutcome, CotalMessage, Delivery } from "@cotal-ai/core";
+import { MeshAgent, takeShowable, type InboxItem } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { AppServerRpcError } from "../src/app-server.js";
 import type { CodexSupervisorSurface } from "../src/host-surface.js";
@@ -69,11 +69,11 @@ function seat(initial?: TurnLoopDeps["initial"], handoff?: unknown) {
   const surface = { driver, isStopping: () => false, isReady: () => true, log: (line: string) => log.push(line), onLatchCleared: () => {} } as unknown as CodexSupervisorSurface;
   const loop = new CodexTurnLoop({ agent, surface, safeStatus: async () => {}, safeCondition: async () => {}, ...(initial ? { initial } : {}) });
   agent.on("incoming", (item: InboxItem) => loop.onIncoming(item));
-  const arrive = async (id: string, kind: "dm" | "anycast", count = 1): Promise<void> => {
+  const arrive = async (id: string, kind: "dm" | "anycast", count = 1, take = async (): Promise<AnycastTakeOutcome> => ({ taken: true })): Promise<void> => {
     const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(kind === "dm" ? { to: agent.id } : { toService: "coder" }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
     const delivery: Delivery = {
       durable: true, ack: () => { acked.push(id); }, nak: () => {}, redelivery: { deliveryCount: count, ackWaitMs: 60_000, working: () => {} },
-      ...(kind === "anycast" ? { take: async () => { taken.push(id); return { taken: true as const }; } } : {}),
+      ...(kind === "anycast" ? { take: () => { taken.push(id); return take(); } } : {}),
     };
     inner.ep.emit("message", message, delivery, { historical: false, kind });
     await sleep(30);
@@ -202,6 +202,36 @@ const holds = (text: string | undefined, id: string): boolean => text?.includes(
   await s.end("completed");
   await sleep(100);
   check("a message whose turn failed while the thread was read waits for the next look", first?.includes(GO_ON) === true && !holds(first, "second") && holds(s.prompts[2], "second") && s.pages.length === 2, { prompts: s.prompts, pages: s.pages });
+}
+{
+  const s = seat();
+  await s.dm("task");
+  await s.end("failed");
+  // While the thread is read, the message it is read for leaves the inbox and one of another failed turn comes back.
+  const { given } = s.loop as unknown as { given: Set<string> };
+  const { inboxState } = s.agent as unknown as { inboxState: { inbox: unknown[] } };
+  s.next.duringRead = async () => { inboxState.inbox.splice(0); given.add("second"); await s.dm("second", 2); };
+  await sleep(RETRY_MS);
+  check("when nothing else is left to show, it is looked for at once instead of being left lying", s.prompts.length === 2 && holds(s.prompts[1], "second") && s.pages.length === 2, { prompts: s.prompts, pages: s.pages });
+}
+{
+  const s = seat();
+  await s.arrive("request", "anycast", 1, async () => { await s.dm("fresh"); return { taken: false, drop: true, reason: "cancelled", detail: "its sender cancelled it" }; });
+  await sleep(100);
+  check("so is one that comes while the only other message turns out to be cancelled", s.taken.join() === "request" && s.prompts.length === 1 && holds(s.prompts[0], "fresh"), { taken: s.taken, prompts: s.prompts });
+}
+{
+  const refused = { id: "request", recvKey: "request" } as InboxItem;
+  const agent = { inboxPreview: () => [refused], takeChosen: async (_: unknown, choose: (preview: InboxItem[]) => readonly InboxItem[]) => { choose([refused]); return []; } };
+  const shown = await takeShowable(agent, { given: () => true, read: async () => new Set(["request"]), closed: () => false });
+  check("a message whose take was refused is not named among those the thread holds", shown?.items.length === 0 && shown.held.size === 0, shown);
+
+  // While the take is refused, one of a failed turn comes back and the person starts a turn.
+  const back = { id: "second", recvKey: "second" } as InboxItem;
+  let waiting = [refused], closed = false, reads = 0;
+  const busy = { inboxPreview: () => waiting, takeChosen: async (_: unknown, choose: (preview: InboxItem[]) => readonly InboxItem[]) => { choose(waiting); waiting = [back]; closed = true; return []; } };
+  const none = await takeShowable(busy, { given: (item) => item === back, read: async () => { reads++; return new Set<string>(); }, closed: () => closed });
+  check("nothing is looked for again once no prompt goes out", none === undefined && reads === 0, { none, reads });
 }
 for (const cycle of [["20"], ["20", "40"]]) {
   const s = seat();

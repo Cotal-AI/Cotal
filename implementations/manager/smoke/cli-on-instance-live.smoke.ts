@@ -243,6 +243,15 @@ async function checkRelativeDirectoryRefusals(root: string, instance: string): P
 
 type MgrPriv = { managerInstanceId: string };
 
+class PersonaRecordingManager extends Manager {
+  readonly personaDefinitions: Record<string, unknown>[] = [];
+
+  protected override opDefinePersona(...args: Parameters<Manager["opDefinePersona"]>): ReturnType<Manager["opDefinePersona"]> {
+    this.personaDefinitions.push(args[0]);
+    return super.opDefinePersona(...args);
+  }
+}
+
 async function checkInvokeSpawnRefusal(root: string, managerRoot: string, instance: string): Promise<void> {
   const args = ["endpoint", "invoke", "manager", "spawn", "--space", space, "--on", instance];
   const spawnArgs = [...args, "--args", JSON.stringify({ name: "nowhere", agent: "opencode" })];
@@ -287,7 +296,8 @@ try {
   const root1 = mkRoot("ws1"), root2 = mkRoot("ws2");
   for (const r of [root1, root2]) recordMesh({ space, server: SERVERS, root: r, mode: "auth", ts: new Date().toISOString() });
   m1 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: root1 });
-  m2 = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: root2 });
+  const personaManager = new PersonaRecordingManager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: root2 });
+  m2 = personaManager;
   await m1.start();
   await m2.start();
   const IID1 = (m1 as unknown as MgrPriv).managerInstanceId;
@@ -665,6 +675,35 @@ try {
     createdStdin.status === 0 && stdinReceipt.includes("Persona saved on manager") && new RegExp(`Answering manager:\\s+${IID2}`).test(stdinReceipt) &&
       /^role: reviewer$/m.test(savedFromStdin) && /^Review changes carefully\.$/m.test(savedFromStdin),
     { status: createdStdin.status, out: stdinReceipt.slice(-900) });
+  const tagCases = [
+    ["remote-with-tags", "--file", ["code", "area:billing"]], ["remote-empty-tags", "--file", []],
+    ["remote-without-tags", "--file", undefined], ["remote-prompt-tags", "--prompt", ["code", "area:billing"]],
+  ] as const;
+  const tagCalls = [];
+  for (const [name, flag, tags] of tagCases) {
+    const source = `---\nname: ${name}\nsubscribe: []\n${tags ? `tags: ${JSON.stringify(tags)}\n` : ""}---\nReview the change.\n`;
+    const path = join(dir, `${name}.md`);
+    if (flag === "--file") writeFileSync(path, source);
+    const inputArgs = flag === "--file" ? [flag, path] : [`--prompt=${source}`];
+    const result = await cotal(["persona", "create", name, ...inputArgs, "--on", IID2, "--space", space, "--json"], root2);
+    mustHaveRun(result, `\`persona create ${flag} --on\` with persona input`);
+    const observed = personaManager.personaDefinitions.filter(args => args.name === name);
+    const body = observed[0] ?? {};
+    tagCalls.push({ name, status: result.status, count: observed.length, matches: tags === undefined
+      ? !Object.hasOwn(body, "tags") : JSON.stringify(body.tags) === JSON.stringify(tags) });
+  }
+  const invalidTagName = "remote-invalid-tags";
+  const invalidTagFile = join(dir, `${invalidTagName}.md`);
+  writeFileSync(invalidTagFile, `---\nname: ${invalidTagName}\ntags: [Team A]\n---\nReview the change.\n`);
+  const invalidTags = await cotal(["persona", "create", invalidTagName, "--file", invalidTagFile, "--on", IID2, "--space", space, "--json"], root2);
+  mustHaveRun(invalidTags, "`persona create --file --on` with invalid tags");
+  const invalidTagOutput = strip(invalidTags.out);
+  const receivedInvalidTags = personaManager.personaDefinitions.some(args => args.name === invalidTagName);
+  check("remote persona creation sends explicit tags from files and prompts and refuses invalid tags before the manager",
+    tagCalls.every(call => call.status === 0 && call.count === 1 && call.matches) &&
+    invalidTags.status === 1 && invalidTagOutput.includes("SCHEMA_INVALID") &&
+    invalidTagOutput.includes("tags: expected at most 32 distinct tags") && !invalidTagOutput.includes("Team A") && !receivedInvalidTags,
+    { tagCalls, invalidStatus: invalidTags.status, invalidTagOutput, receivedInvalidTags });
   const shownRemote = await cotal(["persona", "show", "remote-rev", "--on", IID2, "--space", space], root2);
   mustHaveRun(shownRemote, "`persona show --on` by a later caller");
   check("a later show --on is refused not-found and names the local show for the file in this root",
@@ -1159,7 +1198,7 @@ try {
   rmSync(dir, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
-const EXPECTED_CELLS = 110;
+const EXPECTED_CELLS = 111;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

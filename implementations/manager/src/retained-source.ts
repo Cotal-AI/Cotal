@@ -20,10 +20,12 @@ export interface RetainedSource {
 
 export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent): RetainedSource | { refusal: string } {
   const { source } = entry.launch;
+  const withSeatMode = (options: RetainedSource["launchOptions"]): RetainedSource["launchOptions"] =>
+    entry.launch.connector === "claude" && entry.launch.seatMode === "structured" ? { ...options, "seat-mode": "structured" } : options;
   if (source.kind !== "manifest") {
     try {
       const checked = loadTrustCheckedPersona(source.configPath, "agent");
-      return checked.refusal ? { refusal: checked.refusal } : { launchOptions: checked.def.launchOptions, skillChoice: personaSkillChoice(checked.def), exact: false };
+      return checked.refusal ? { refusal: checked.refusal } : { launchOptions: withSeatMode(checked.def.launchOptions), skillChoice: personaSkillChoice(checked.def), exact: false };
     } catch (e) {
       return { refusal: rejectionText(e) };
     }
@@ -42,5 +44,5 @@ export function readRetainedSource(workspaceRoot: string, space: string, entry: 
   if (!spec || spec.hash !== source.hash)
     return { refusal: `retained manifest agent ${source.requested} is missing or its hash changed; refusing same-principal resume` };
   const refusal = manifestPersonaLaunchOptionsRefusal(spec.personaPath, spec.launchOptions);
-  return refusal ? { refusal } : { launchOptions: spec.launchOptions, skillChoice: personaSkillChoice(spec), exact: spec.continuity === "exact" };
+  return refusal ? { refusal } : { launchOptions: withSeatMode(spec.launchOptions), skillChoice: personaSkillChoice(spec), exact: spec.continuity === "exact" };
 }

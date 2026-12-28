@@ -33,6 +33,10 @@ const first = "hand-over-work";
 const added = "fix-a-bug";
 const later = "Use the revised skill description fixture.";
 const personal = "Use my own handover notes fixture.";
+const personaMarker = "VermilionCairnPersona";
+const personaFile = join(root, "pi-persona.md");
+const noPersonaFile = join(root, "pi-no-persona.md");
+const ownerLimit = "Never move the AmberCairnFixture.";
 const packageRoot = resolve("packages/workspace/skill-packages");
 const shipped = (pkg: string, name: string) => join(packageRoot, pkg, "skills", name, "SKILL.md");
 const original = /^description: "(.+)"$/m.exec(readFileSync(shipped("coding-skills", added), "utf8"))![1]!;
@@ -47,6 +51,10 @@ const writeSkill = (dir: string, name: string, description: string) => {
 mkdirSync(cwd);
 mkdirSync(home);
 mkdirSync(temp);
+if (harness === "pi") {
+  writeFileSync(personaFile, `---\nname: ${name}\n---\n${personaMarker}\n`);
+  writeFileSync(noPersonaFile, `---\nname: ${name}\n---\n`);
+}
 process.env.HOME = home;
 process.env.TMPDIR = temp;
 process.env.COTAL_HOME = join(root, "cotal");
@@ -58,7 +66,14 @@ const releaseBroker = teardownOnSignal(broker, root);
 const owner = new CotalEndpoint({ space, servers, card: { name: "sender", id: "sender", kind: "agent" }, channels: [] });
 owner.on("error", () => {});
 owner.on("message", (_message, delivery) => { delivery.ack(); });
-const provider = await startMockProvider([model]);
+const piPrompts = new Map<string, string>();
+const provider = await startMockProvider([model], undefined, harness === "pi" ? (body) => {
+  const messages = body.messages as { role: string; content: string }[] | undefined;
+  const systems = messages?.filter(message => message.role === "system").map(message => message.content).join("\n") ?? "";
+  const user = messages?.findLast(message => message.role === "user");
+  const label = user && /ECHO:([\w-]+)/.exec(JSON.stringify(user.content))?.[1];
+  if (label) piPrompts.set(label, systems);
+} : undefined);
 const children: ChildProcess[] = [];
 const artifacts: string[] = [];
 let output = "";
@@ -82,6 +97,7 @@ function launch(skills: LaunchOpts["skills"], opts: Partial<LaunchOpts> = {}) {
     // A signed-in Pi seat has no id of its own.
     space, name, ...(harness === "pi" ? {} : { id: name }), lifecycleUid, servers, workspaceRoot: root, cwd, events: false, skills,
     model: harness === "pi" ? `local/${model}` : model,
+    ...(harness === "pi" ? { configPath: personaFile } : {}),
     resolvedBinaries: harness === "pi" ? { pi: binary } : { uv: binary }, ...opts,
   });
   artifacts.push(...(spec.artifacts ?? []));
@@ -172,6 +188,16 @@ function offerHistory(request: SeenRequest, labels: string[]) {
   for (const label of labels) assert(request.text.includes(`ECHO:${label}`), `conversation lost ${label}`);
 }
 
+function checkPiPersona(label: string, expected = true) {
+  const system = piPrompts.get(label);
+  assert(system, `${label}: Pi sent a system prompt to the model`);
+  const briefingAt = system.indexOf('You are connected to the Cotal mesh as');
+  const limitAt = system.indexOf(ownerLimit);
+  assert(briefingAt >= 0 && limitAt > briefingAt, `${label}: Cotal briefing precedes the owner's limit`);
+  assert.equal(system.split(personaMarker).length - 1, expected ? 1 : 0, `${label}: system persona count`);
+  if (!expected) assert(!/^\s*(?:#+\s*)?persona\s*:?\s*$/im.test(system), `${label}: no empty persona heading`);
+}
+
 function fromSkill(report: SkillReport, skill: string, from: "managed" | "other") {
   return report.skills.find((entry) => entry.name === skill && entry.from === from);
 }
@@ -221,6 +247,10 @@ async function run() {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await owner.start();
   const skills = prepare();
+  if (harness === "pi") {
+    assert(changeSeatSkills(skills.dir, skills.view.revision, { limits: [{ text: ownerLimit }] }).ok);
+    skills.view = prepareSeatSkills({ workspaceRoot: root, lifecycleUid, agent: name, space, choice: {} }).view;
+  }
   if (adopted) return adoptedProfile();
   proofDir = skills.dir;
   const fork = harness === "hermes" && !mode && !process.env.SKILLS_BASELINE ? await hermesFork() : {};
@@ -234,6 +264,7 @@ async function run() {
   const initial = harness === "hermes" && mode
     ? await waitFor("launch turn", () => provider.requests().find((r) => r.last.includes("ECHO:initial")), 60_000)
     : await send("initial");
+  if (harness === "pi") checkPiPersona("initial");
   const beforeSession = harness === "pi" ? (await seat.call("session")).sessionId : undefined;
   if (harness === "pi") assert.equal(typeof beforeSession, "string");
   if (mode !== "restart-only") offer(initial, [first], [added]);
@@ -242,6 +273,7 @@ async function run() {
   const shippedVersion = JSON.parse(readFileSync(join(packageRoot, "coding-skills", "plugin.json"), "utf8")).version;
   const revision = add(skills.dir, shippedVersion);
   const request = await send("after-add");
+  if (harness === "pi") checkPiPersona("after-add");
   offerHistory(request, ["initial"]);
   if (mode === "restart-only") return proveRestartNeeded(skills, initial, request, revision);
   offer(request, [first, added, originalMarker]);
@@ -264,6 +296,7 @@ async function proveLiveChanges(seat: RunningSeat, dir: string, revision: number
   const link = join(dir, "links", added);
   assert.equal(readlinkSync(link).includes("99.0.0-"), false);
   const revised = await send("after-version");
+  if (harness === "pi") checkPiPersona("after-version");
   offer(revised, [first, added, later], [originalMarker]);
   assert(revised.text.split("\n").some((line) => line.trim() === "busy"), "the slow turn replied before the revised skill was offered");
   const updated = await listed(dir, next);
@@ -313,6 +346,7 @@ async function proveRestart(seat: RunningSeat, dir: string, revision: number, ow
     return row?.status === "idle" && row.runtime?.id !== runtimeId && (harness === "pi" || row.agentEndpoint?.turn) ? row : undefined;
   }, 60_000);
   const resumed = await (harness === "pi" ? terminalTurn(reopened, "after-restart") : send("after-restart"));
+  if (harness === "pi") checkPiPersona("after-restart");
   offer(resumed, [first, personal], [added, later]);
   offerHistory(resumed, ["initial", "after-collision"]);
   const retained = harness === "pi" ? await reopened.call("session") : await waitFor("reopened Hermes session", async () => {
@@ -323,6 +357,30 @@ async function proveRestart(seat: RunningSeat, dir: string, revision: number, ow
   const resumedList = await listed(dir, revision);
   assert.equal(fromSkill(resumedList, first, "other")?.path, own);
   assert(!resumedList.skills.some((entry) => entry.name === added));
+  if (harness === "pi") {
+    const saved = await reopened.call("quiesce");
+    assert(saved.ok && saved.sessionFile);
+    await stop(reopened);
+    const reopenedSkills = prepareSeatSkills({ workspaceRoot: root, lifecycleUid, agent: name, space, choice: {} });
+    const previousRuntime = presence()?.runtime?.id;
+    const forked = launch(reopenedSkills, { resume: saved.sessionFile });
+    const forkedRuntime = await waitFor("forked Pi", () => {
+      const row = presence();
+      return row?.status === "idle" && row.runtime?.id !== previousRuntime ? row.runtime?.id : undefined;
+    });
+    await send("after-resume");
+    checkPiPersona("after-resume");
+    await stop(forked);
+    const empty = launch(reopenedSkills, { configPath: noPersonaFile });
+    assert(!empty.spec.args.includes("--append-system-prompt"), "an empty body adds no prompt file");
+    await waitFor("Pi without persona", () => {
+      const row = presence();
+      return row?.status === "idle" && row.runtime?.id !== forkedRuntime ? true : undefined;
+    });
+    await send("no-persona");
+    checkPiPersona("no-persona", false);
+    console.log("Pi's model received the persona once in each turn, also after a reload, a reopen and a resume, and none for an empty body");
+  }
 }
 
 async function adoptedProfile() {

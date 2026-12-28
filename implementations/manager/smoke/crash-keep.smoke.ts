@@ -377,15 +377,16 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     { name: "boot-no-state", state: undefined, harness: connector, kept: false },
     { name: "boot-harness-away", state: running, harness: "missing-fixture", kept: true },
     { name: "boot-revoked", state: running, harness: connector, authority: new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed"), kept: false },
-    { name: "boot-other-rights", state: running, harness: connector, authority: new ChangedRetainedAuthority("other channel lists"), kept: true },
+    { name: "boot-other-rights", state: running, harness: connector, kept: true },
     // The adoption of a released seat ends its process and its lifecycle, and it finds both through these records.
     { name: "boot-released", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: true },
   ];
   // The answer of the authority service arrives as the cause of an error that names the agent.
-  successor["validateRetainedAuthority"] = async (agent: { name: string }) => {
+  successor["validateRetainedAuthority"] = async (agent) => {
+    asked.push(agent.name);
+    if (agent.name === "boot-other-rights") return { access: { allowSubscribe: ["general"], allowPublish: [], capabilities: ["artifacts"], subscribe: [] } };
     const cause = cells.find((cell) => cell.name === agent.name)?.authority;
     assert.ok(cause, `${agent.name} was not expected to reach the authority check`);
-    asked.push(agent.name);
     throw new Error(`${agent.name}: ${cause.message}`, { cause });
   };
   const credential = template.agent.identity.credential;
@@ -409,6 +410,7 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   assert.equal(readReleasedSeatReference(root, space, "boot-released")?.lifecycleUid, released.agent.identity.lifecycleUid);
   removeReleasedSeatReference(root, space, "boot-released", released.agent.identity.lifecycleUid);
   assert.deepEqual(asked.sort(), ["boot-other-rights", "boot-revoked"]);
+  assert.deepEqual(readSeatRecord(root, space, "boot-other-rights")?.agent.launch.capabilities, ["artifacts"]);
   // No authority answered when these runs ended, so their records name no deadline. The Manager's own limit still holds.
   successor["validateRetainedAuthority"] = async () => ({ rootExpiresAt: Date.now() + 400 * 86_400_000 }) as never;
   const limit = 3_600_000;
@@ -429,7 +431,7 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     if (!kept) checkSeatRecordLaunch(root, space, name);
     else {
       // Every start asks this first, whoever the caller is.
-      assert.throws(() => checkSeatRecordLaunch(root, space, name), /different live lifecycle/, name);
+      assert.throws(() => checkSeatRecordLaunch(root, space, name), name === "boot-other-rights" ? /asleep seat/ : /different live lifecycle/, name);
       rmSync(seatRecordPath(root, space, name));
     }
   }
