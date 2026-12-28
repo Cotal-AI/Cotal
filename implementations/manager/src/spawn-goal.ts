@@ -1,6 +1,8 @@
 import { bindGoal, canonicalJson, clearGoalIndex, commitGoalResult, createGoal, DEV_OWNER, EpEnvelopeError, firstCommandId, goalAlreadyTerminal, goalRefOf, oneLine, parsePrincipalKey, readGoalIndex, readGoalResult, readGoalSpec, recordGoalIndex, rejectionText, settleGoalUncertain, submissionFingerprint } from "@cotal-ai/core";
 import type { ControlReply, EpErrorCode, EpServeContext, GoalIndexEntry, GoalRef } from "@cotal-ai/core";
 import type { Manager } from "./manager.js";
+import { AcceptsUnderWay } from "./accepts-under-way.js";
+import type { GoalWriter } from "./goal-writer.js";
 import type { SpawnAcceptance, SpawnHooks, SpawnOutcome } from "./seat-types.js";
 import { failedStartData } from "./start-failure.js";
 import { caughtEnvelope, goalKey } from "./turn-relay.js";
@@ -59,6 +61,8 @@ export function spawnGoalDeps(m: Manager): SpawnGoalDeps {
 export class SpawnGoal {
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SpawnGoalDeps, private readonly parts: Pick<ManagerParts, "goalWriter" | "servePlane">, private readonly state: ManagerStartState) {}
 
+  private readonly accepts = new AcceptsUnderWay<SpawnAcceptance>();
+
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
   // is the one that runs.
@@ -101,6 +105,11 @@ export class SpawnGoal {
     // acceptance never races the sweep (settling a live goal mid-flight would steal its real terminal).
     if (!this.parts.goalWriter.goalReconcileDone)
       throw new EpEnvelopeError("unavailable", "the manager is still reconciling accepted goals at boot; retry shortly (SPEC 13.6)", undefined, "not-executed");
+    return await this.accepts.join(goalKey(goalRefOf(ctx.subject, ctx.request.id)), ctx, () => this.acceptSpawnGoal(ctx, run, gw));
+  }
+
+  /** The acceptance {@link serveSpawnGoal} serves. */
+  private async acceptSpawnGoal(ctx: EpServeContext, run: (hooks: SpawnHooks) => Promise<ControlReply>, gw: NonNullable<GoalWriter["goalWriter"]>): Promise<SpawnAcceptance> {
     const goalId = ctx.request.id;
     // Derived from the goal id, as the spawn door named it, so a retried spawn answers the same id.
     const first = (ctx.request.args as { firstCommand?: unknown } | undefined)?.firstCommand !== undefined ? { firstCommand: { id: firstCommandId(goalId) } } : {};

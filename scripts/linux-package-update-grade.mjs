@@ -143,7 +143,7 @@ export const seatFrameFiles = {
     'agent-session-steer-schema.js', 'agui-kind.js',
     'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-source.js', 'artifact-store.js', 'artifact.js',
     'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
-    'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-floor.js', 'broker-identity.js',
+    'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-away.js', 'broker-floor.js', 'broker-identity.js',
     'broker-protected.js', 'broker-tls.js', 'browser-control.js', 'browser-validators-build.js', 'call-forbid.js',
     'canonical-json.js', 'canonical.js',
     'channel-grants.js', 'channel-policy.js', 'channels.js', 'checkpoint-answer.js', 'cleanup.js', 'command.js',

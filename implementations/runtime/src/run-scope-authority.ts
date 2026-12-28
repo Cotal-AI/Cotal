@@ -1,7 +1,7 @@
 import { Journal, atMostOnce, digest, holdRequestId, journalEntryKeyString, stepKeyString, type EffectContext, type JournalEntry } from "@cotal-ai/lang";
 import type { RunHostPlanes, RunHostLease, RunJournalActivation } from "@cotal-ai/core";
 import { isJournalReadClose, isJournalReadTimeout, replayOwnJournal, ResumeJournalReadInterrupted } from "./journal-store.js";
-import { throughOutages } from "./broker-away.js";
+import { throughOutages } from "@cotal-ai/core";
 import { pauseTokens } from "./pause-tokens.js";
 
 interface RunScopeSnapshot {
