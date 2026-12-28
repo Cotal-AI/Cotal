@@ -8,6 +8,7 @@ import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import type { LaunchCaller } from "./full-access.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
@@ -1206,7 +1207,7 @@ export class SeatStart {
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
         // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-        const consent = decideLaunchConsent(launchOpts);
+        const consent = decideLaunchConsent(launchOpts, otherPerson(this.config.remoteAuthority));
         launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;

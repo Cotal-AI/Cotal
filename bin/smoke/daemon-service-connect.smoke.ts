@@ -138,7 +138,7 @@ import {
 } from "@cotal-ai/auth";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceKey, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
-import { SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
+import { FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
@@ -5348,8 +5348,8 @@ process.stdin.once('data', () => {
             const plain = await plainCommand(...args);
             const label = flags[0] ?? "with Manager";
             check(`setup ${label} connects`, json.code === 0 && json.doc.result?.state === "connected", json);
-            check(`setup ${label} shows the skills notice in JSON`, json.doc.result?.notice === SKILLS_FROM_CLOUD_NOTICE, json.doc.result);
-            check(`setup ${label} shows the skills notice once in text`, plain.code === 0 && plain.out.split(SKILLS_FROM_CLOUD_NOTICE).length === 2, plain.out);
+            check(`setup ${label} shows the notice on Cloud in JSON`, json.doc.result?.notice === FROM_CLOUD_NOTICE, json.doc.result);
+            check(`setup ${label} shows the notice on Cloud once in text`, plain.code === 0 && plain.out.split(FROM_CLOUD_NOTICE).length === 2, plain.out);
           }
           return;
         }
