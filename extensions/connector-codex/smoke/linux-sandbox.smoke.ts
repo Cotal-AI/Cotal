@@ -32,10 +32,14 @@ try {
   command("echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1");
   await assert.rejects(check, (error: unknown) => error instanceof EpEnvelopeError && error.code === "unavailable"
     && error.outcome === "not-executed" && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY) === true
-    && /bubblewrap.*AppArmor/.test(error.message));
+    && /user namespaces.*bubblewrap.*bwrap-userns-restrict/.test(error.message));
 
+  rmSync(called);
   command("echo 'unrelated error' >&2; exit 17");
-  await assert.rejects(check, /exited with code 17/);
+  await check();
+  assert.equal(readFileSync(called, "utf8"), "ran", "an answer that isn't about user namespaces lets the launch go on");
+  command("echo 'bwrap: setting up uid map: Permission denied' >&2; exit 0");
+  await check();
 
   rmSync(called);
   await check({ launchOptions: { sandbox_mode: "danger-full-access" } });
@@ -48,7 +52,7 @@ try {
   assert.ok(performance.now() - from >= 9_500 && performance.now() - from < 15_000, "a silent sandbox times out and lets launch continue");
   rmSync(bin);
   await check();
-  console.log("COTAL_SMOKE_SENTINEL cells=6 passed=6 failed=0");
+  console.log("COTAL_SMOKE_SENTINEL cells=7 passed=7 failed=0");
 } finally {
   if (before !== undefined) process.env.COTAL_CODEX_BIN = before;
   rmSync(root, { recursive: true, force: true });

@@ -6,4 +6,4 @@
 "@cotal-ai/connector-codex": patch
 ---
 
-On Linux, Cotal checks that Codex can run sandboxed commands before starting an agent that runs without approvals. If Ubuntu blocks Bubblewrap, the launch explains how to set up the distribution's sandbox support.
+On Linux, an agent that runs Codex without approvals no longer starts on a computer that blocks the user namespaces Codex's sandbox needs, such as a stock Ubuntu 24.04. None of its commands could run there. The launch says so and names what to install.

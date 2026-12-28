@@ -8,6 +8,8 @@ import { codexSeatHome } from "./session.js";
 
 const NAMESPACE_FAILURE = /setting up uid map: permission denied|no permissions to create a new namespace/i;
 
+/** Ask the Codex of this launch to run one harmless command in its sandbox. Only its answer that this computer blocks user namespaces refuses
+ *  the launch: then no command of the agent could run. Any other outcome says nothing for sure, so the launch goes on. */
 export async function checkLinuxSandbox(opts: LaunchOpts, cwd: string, spec: LaunchSpec): Promise<void> {
   if (process.platform !== "linux" || opts.fullAccess || opts.askPermissions || !spec.env) return;
   const env = spec.env;
@@ -21,19 +23,20 @@ export async function checkLinuxSandbox(opts: LaunchOpts, cwd: string, spec: Lau
   hardenPrivate(home, "dir");
   const bin = codexProgram(env.COTAL_CODEX_BIN?.trim() || env.COTAL_CODEX_RESOLVED_BIN?.trim() || "codex", env);
   const args = ["sandbox", ...overrides.flatMap(([key, value]) => ["-c", `${key}=${value}`]), "--", "/usr/bin/true"];
-  const reason = await sandboxRefusal(bin, args, cwd, codexChildEnv(env, home));
-  if (reason) throw new EpEnvelopeError("unavailable", reason, [{ kind: EP_LAUNCH_DEPENDENCY }], "not-executed");
+  if (await namespacesBlocked(bin, args, cwd, codexChildEnv(env, home)))
+    throw new EpEnvelopeError("unavailable", "Codex can't run commands in its Linux sandbox because this computer doesn't allow the user namespaces it needs. Install your distribution's bubblewrap package. On Ubuntu 24.04, also install apparmor-profiles and load its bwrap-userns-restrict profile. Then start the agent again.",
+      [{ kind: EP_LAUNCH_DEPENDENCY }], "not-executed");
 }
 
-function sandboxRefusal(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+function namespacesBlocked(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<boolean> {
   return new Promise(resolve => {
     const child = spawn(bin, args, { cwd, env, detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
-    let tail = "", namespaceFailure = false;
+    let tail = "", blocked = false;
     child.stderr.setEncoding("utf8").on("data", (text: string) => {
-      namespaceFailure ||= NAMESPACE_FAILURE.test(tail + text);
+      blocked ||= NAMESPACE_FAILURE.test(tail + text);
       tail = text.slice(-128);
     });
-    const finish = (reason?: string) => { clearTimeout(timer); resolve(reason); };
+    const finish = (answer: boolean) => { clearTimeout(timer); resolve(answer); };
     const timer = setTimeout(() => {
       if (child.pid !== undefined) {
         try { process.kill(-child.pid, "SIGKILL"); }
@@ -41,17 +44,10 @@ function sandboxRefusal(bin: string, args: string[], cwd: string, env: NodeJS.Pr
       }
       child.stderr.destroy();
       child.unref();
-      finish();
+      finish(false);
     }, 10_000);
-    child.once("error", (error: NodeJS.ErrnoException) => {
-      // A missing executable never tested the sandbox; the launch reports it as usual.
-      if (error.code === "ENOENT") return finish();
-      finish(`Codex could not start its Linux sandbox check (${error.code ?? "process error"}).`);
-    });
-    child.once("close", (code, signal) => {
-      if (code === 0) return finish();
-      if (namespaceFailure) return finish("Codex cannot start commands in its Linux sandbox. Install your distribution's bubblewrap package. On Ubuntu 24.04, install and load the distribution's bwrap-userns-restrict AppArmor profile, then start the agent again.");
-      finish(`Codex's Linux sandbox check ${signal ? `was stopped by ${signal}` : `exited with code ${code}`}. Run \`codex sandbox -- /usr/bin/true\` in the agent's folder to diagnose it.`);
-    });
+    // A Codex that can't be started never tested the sandbox; the launch reports it as usual.
+    child.once("error", () => finish(false));
+    child.once("close", code => finish(code !== 0 && blocked));
   });
 }
