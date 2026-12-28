@@ -1463,7 +1463,7 @@ export class SeatStart {
    *  A manifest is its own authority, and the starter of a workflow's helper is the run's. `files: false` takes the permission away. */
   private async withFilePermission(
     capabilities: string[] | undefined, def: AgentDef | undefined, opts: StartAgentOpts,
-    run: Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>,
+    run: Extract<Awaited<ReturnType<SeatStartLaunch["spawnRun"]>>, { admission: unknown }> | undefined,
     ...starter: Parameters<SeatStartLaunch["defaultCapabilities"]>
   ): Promise<string[] | undefined> {
     // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
