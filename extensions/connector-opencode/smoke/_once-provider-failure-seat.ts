@@ -59,12 +59,13 @@ while ((!submitted || !confirmed()) && Date.now() < deadline) await wait(25);
 if (!submitted || !confirmed()) throw new Error("fixture never confirmed the once handoff");
 
 const message = "credential concurrency limit reached";
+const body = JSON.stringify({ error: { code: "credential_concurrency_limit", message, retryable: true } });
 if (hooks) {
   const event = (type: string, properties: object) => hooks!.event!({ event: { type, properties: { sessionID, ...properties } } } as never);
   await event("session.status", { status: { type: "busy" } });
   await event("session.status", { status: { type: "idle" } });
-  await event("session.error", { error: { name: "APIError", data: { statusCode: 429, message } } });
+  await event("session.error", { error: { name: "APIError", data: { statusCode: 429, message, isRetryable: true, responseBody: body } } });
   await event("session.idle", {});
 } else {
-  ctx.feed({ type: "session.execution.failed", data: { sessionID, error: { type: "provider.rate-limit", status: 429, message } }, durable: { aggregateID: sessionID, seq: 1 } });
+  ctx.feed({ type: "session.execution.failed", data: { sessionID, error: { type: "provider.rate-limit", status: 429, message, response: { body } } }, durable: { aggregateID: sessionID, seq: 1 } });
 }

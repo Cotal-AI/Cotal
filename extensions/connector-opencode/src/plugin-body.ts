@@ -592,6 +592,14 @@ class CotalSeat {
       }
     }
 
+  private async showIdle(): Promise<void> {
+      try {
+        if (this.agent.connected) await this.track(this.agent.resetStatus("idle"));
+      } catch {
+        /* best-effort, as safeStatus */
+      }
+    }
+
   private async safeCondition(condition: PresenceCondition): Promise<void> {
       try {
         if (this.agent.connected) await this.track(this.agent.setCondition(condition));
@@ -652,13 +660,13 @@ class CotalSeat {
         case "session.status": {
           if (!this.ours(event.properties.sessionID)) return;
           const s = event.properties.status;
-          // Presence only — session.idle owns ack + drive (so a duplicate idle can't mis-ack).
           if (s.type === "busy") {
             this.noteTurnStart(event.properties.sessionID);
             await this.safeStatus("working");
           } else if (s.type === "idle") {
+            // This can precede session.error. Only a terminal event may settle the turn.
             this.noteTurnEnd();
-            await this.safeStatus("idle");
+            await this.showIdle();
           } else if (s.type === "retry") {
             await this.safeStatus("working", "retrying");
           }

@@ -82,8 +82,10 @@ const yielded = (goalId: string) => yields.filter((y) => y.goalId === goalId).ma
 const reportsOf = (goalId: string) => reports.filter((r) => r.goalId === goalId).length;
 const blockedByProvider = (goalId: string) => {
   const answers = yields.filter((y) => y.goalId === goalId);
-  return answers.length === 1 && answers[0]?.status === "blocked" && typeof answers[0].note === "string" && answers[0].note.length > 0 && reportsOf(goalId) === 0;
+  return answers.length === 1 && answers[0]?.status === "blocked" && typeof answers[0].note === "string" && /\(429\)\.$/.test(answers[0].note) && reportsOf(goalId) === 0;
 };
+const capacityMessage = "credential concurrency limit reached";
+const capacityBody = JSON.stringify({ error: { code: "credential_concurrency_limit", message: capacityMessage, retryable: true } });
 
 const registry = () => (globalThis as Record<symbol, { handoffs: Map<string, { state: string }>; exit?: () => void }>)[Symbol.for("cotal.once-handoff")];
 const stateOf = (uid: string, goalId: string) => registry()?.handoffs.get(`${uid}:${goalId}`)?.state ?? "pending";
@@ -348,18 +350,20 @@ try {
   check("1.x: its own successful turn yields done", yieldsOf("g8") === 1 && yields.find((y) => y.goalId === "g8")?.status === "done", yields);
 
   for (const [goalId, idleFirst] of [["g-provider-error", false], ["g-provider-idle-first", true]] as const) {
+    const promptsBefore = prompts.length;
     offer("Una", onceRow(goalId, "hit the provider concurrency limit"));
     await until(() => stateOf(uid, goalId) === "confirmed");
     await busy1();
     const working = agents.get("Una")?.status === "working";
     const idleStatus = () => fire({ type: "session.status", properties: { sessionID: SID, status: { type: "idle" } } });
     if (idleFirst) await idleStatus();
-    await fire({ type: "session.error", properties: { sessionID: SID, error: { name: "APIError", data: { statusCode: 429, message: "credential concurrency limit reached" } } } });
+    await fire({ type: "session.error", properties: { sessionID: SID, error: { name: "APIError", data: { statusCode: 429, message: capacityMessage, isRetryable: true, responseBody: capacityBody } } } });
     await idleStatus();
     await idle1();
     await until(() => yieldsOf(goalId) > 0);
     check(`1.x: a confirmed provider failure yields blocked once (idle status ${idleFirst ? "first" : "last"})`,
-      working && stateOf(uid, goalId) === "confirmed" && blockedByProvider(goalId), { working, handoff: stateOf(uid, goalId), yields: yields.filter((y) => y.goalId === goalId) });
+      working && stateOf(uid, goalId) === "confirmed" && blockedByProvider(goalId) && prompts.length === promptsBefore + 1,
+      { working, handoff: stateOf(uid, goalId), submissions: prompts.length - promptsBefore, yields: yields.filter((y) => y.goalId === goalId) });
   }
 
   open1 = holdAnswer();
@@ -501,20 +505,33 @@ try {
     exec2("session.execution.started");
     deliver();
     await landed(uid2, g);
-    await until(() => agents.get("Duo")?.status === "working");
-    const working = agents.get("Duo")?.status === "working";
-    if (end === "failed") {
-      ctx.feed({ type: "session.execution.failed", data: { sessionID: SID2, error: { type: "provider.rate-limit", status: 429, message: "credential concurrency limit reached" } }, durable: { aggregateID: SID2, seq: ++seq } });
-    } else exec2(`session.execution.${end}`);
+    exec2(`session.execution.${end}`);
     await sleep(300);
     check(`2.x: a delivery before its own turn ends ${end} confirms the task, which that turn settles once, never sealed`,
       stateOf(uid2, g) === "confirmed" && reportsOf(g) === 0 && yieldsOf(g) === 1, { state: stateOf(uid2, g), reports, yields });
-    if (end === "failed") check("2.x: a confirmed provider failure yields blocked once", working && blockedByProvider(g), { working, yields: yields.filter((y) => y.goalId === g) });
-    if (end === "succeeded") check("2.x: its own successful turn yields done", yields.find((y) => y.goalId === g)?.status === "done", yields);
   }
 
   check("2.x: a failed turn yields its task blocked with the reason, and any other end yields it done",
     yielded("h4") === "done" && yielded("h5") === "blocked: The turn failed." && yielded("h6") === "done", yields);
+
+  const capacityGoal = "h-provider-429";
+  const beforeCapacity = prompts.length;
+  offer("Duo", onceRow(capacityGoal, "hit the provider concurrency limit"));
+  await until(() => stateOf(uid2, capacityGoal) === "confirmed" && agents.get("Duo")?.status === "working");
+  const working = agents.get("Duo")?.status === "working";
+  const capacityEnd = {
+    type: "session.execution.failed",
+    data: { sessionID: SID2, error: { type: "provider.rate-limit", status: 429, message: capacityMessage, response: { body: capacityBody } } },
+    durable: { aggregateID: SID2, seq: ++seq },
+  };
+  ctx.feed(capacityEnd);
+  await until(() => yieldsOf(capacityGoal) > 0);
+  ctx.feed(capacityEnd);
+  // Let a later healthy turn cross the boundary; a stale failure cannot answer it or resubmit the task.
+  await laterTurn2();
+  check("2.x: a confirmed provider capacity refusal yields blocked once and never submits the task again",
+    working && stateOf(uid2, capacityGoal) === "confirmed" && blockedByProvider(capacityGoal) && prompts.length === beforeCapacity + 1,
+    { working, handoff: stateOf(uid2, capacityGoal), submissions: prompts.length - beforeCapacity, yields: yields.filter((y) => y.goalId === capacityGoal) });
 
   let deliver2 = holdDelivery();
   offer("Duo", onceRow("h7", "ends with no start seen"));
