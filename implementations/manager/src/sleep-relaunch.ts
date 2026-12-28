@@ -39,6 +39,7 @@ import {
   userAuthStateDir,
   decideLaunchConsent,
 } from "@cotal-ai/workspace";
+import type { RetainedAccess } from "./retained-access.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
@@ -297,7 +298,7 @@ export async function preValidateWakeAuthority(
       return { ok: true, record };
     } catch (error) {
       const text = hideWakeFile(error, record.sleep.sessionFile).replaceAll(record.sleep.sessionId, "the recorded conversation");
-      const grantChanged = /is incarnation |no longer matches the inventory|replacement principal|revoked|retired|superseded|replaced|no longer granted|CURRENT grant|not active|no managed actor/.test(text);
+      const grantChanged = /is incarnation |no longer matches the inventory|changed its role|replacement principal|revoked|retired|superseded|replaced|expired|no longer granted|CURRENT grant|not active|no managed actor/.test(text);
       if (grantChanged) {
         return {
           ok: false,
@@ -508,10 +509,10 @@ async function resolveWakeLaunchSpec(
     record.stopped && record.agent.identity.mode === "static" ? "keep-stopped" : "relaunch");
   const config = loadCotalConfig(deps.config.workspaceRoot, isTrustedProject);
   const retainedSession = wakeEntry.launch.sessionId;
-  const launchOpts: LaunchOpts = {
+  const launchOpts: LaunchOpts & RetainedAccess = {
     name: wakeEntry.name,
     displayName: wakeEntry.displayName,
-    role: wakeEntry.role,
+    role: authority.role,
     id: authority.id,
     creds: authority.creds,
     userAuth: authority.userAuth,
@@ -526,10 +527,7 @@ async function resolveWakeLaunchSpec(
     skills: prepareSeatSkills({ workspaceRoot: deps.config.workspaceRoot, lifecycleUid: wakeEntry.identity.lifecycleUid, agent: wakeEntry.name, space: wakeEntry.space, choice: skillChoice }),
     launchOptions,
     reopenSession: retainedSession,
-    subscribe: wakeEntry.launch.subscribe,
-    allowSubscribe: wakeEntry.launch.allowSubscribe,
-    allowPublish: wakeEntry.launch.allowPublish,
-    capabilities: wakeEntry.launch.capabilities,
+    ...authority.access,
     endpoints: copyPersonaEndpoints(wakeEntry.launch.endpoints) ?? [],
     events: wakeEntry.launch.events,
     eventPayloads: deps.config.eventPayloadsWithheld ? false : wakeEntry.launch.eventPayloads,
@@ -543,7 +541,7 @@ async function resolveWakeLaunchSpec(
   const consent = decideLaunchConsent(launchOpts);
   consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller });
   const spec = await connector.buildLaunch(consent.opts);
-  return { ok: true as const, connector, runtime, launchOpts: consent.opts, consentEnv: consent.env, spec, retainedSession, config };
+  return { ok: true as const, connector, runtime, launchOpts: { ...consent.opts, ...authority.access }, consentEnv: consent.env, spec, retainedSession, config };
 }
 
 async function prepareWakeStart(
@@ -656,7 +654,7 @@ async function spawnWokenProcess(
   const managed: ManagedAgent = {
     name: wakeEntry.name,
     ...(wakeEntry.displayName !== undefined ? { displayName: wakeEntry.displayName } : {}),
-    role: wakeEntry.role,
+    role: launchOpts.role || undefined,
     agent: wakeEntry.launch.connector,
     id: seat.id,
     seed: adoptedSeed,
@@ -683,10 +681,10 @@ async function spawnWokenProcess(
       model: wakeEntry.launch.model,
       variant: connector.name === "claude" ? spec.env?.COTAL_VARIANT : wakeEntry.launch.variant,
       modes: wakeEntry.launch.modes,
-      subscribe: wakeEntry.launch.subscribe,
-      allowSubscribe: wakeEntry.launch.allowSubscribe,
-      allowPublish: wakeEntry.launch.allowPublish,
-      capabilities: wakeEntry.launch.capabilities,
+      subscribe: launchOpts.subscribe,
+      allowSubscribe: launchOpts.allowSubscribe,
+      allowPublish: launchOpts.allowPublish,
+      capabilities: launchOpts.capabilities,
       ...(wakeEntry.launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(wakeEntry.launch.endpoints) } : {}),
       events: wakeEntry.launch.events,
       eventPayloads: deps.config.eventPayloadsWithheld ? false : wakeEntry.launch.eventPayloads,
