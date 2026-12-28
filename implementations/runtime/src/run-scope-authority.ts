@@ -1,6 +1,7 @@
 import { Journal, atMostOnce, digest, holdRequestId, journalEntryKeyString, stepKeyString, type EffectContext, type JournalEntry } from "@cotal-ai/lang";
 import type { RunHostPlanes, RunHostLease, RunJournalActivation } from "@cotal-ai/core";
 import { isJournalReadClose, isJournalReadTimeout, replayOwnJournal, ResumeJournalReadInterrupted } from "./journal-store.js";
+import { throughOutages } from "./broker-away.js";
 import { pauseTokens } from "./pause-tokens.js";
 
 interface RunScopeSnapshot {
@@ -17,7 +18,8 @@ export function createRunScopeAuthority(
 ): RunScopeAuthority {
   const pinned = structuredClone(lease);
   return new RunScopeAuthority(runId, async () => {
-    const replay = await replayOwnJournal(broker.js, broker.jsm, broker.space, runId, pinned.takeoverId);
+    // The records arrive on a pull, which ends when the broker does.
+    const replay = await throughOutages(broker.nc, () => replayOwnJournal(broker.js, broker.jsm, broker.space, runId, pinned.takeoverId));
     const last = replay.records.findLast(({ record }) => record.kind === "activation")?.record;
     return {
       entries: replay.records.flatMap(({ record }) => record.kind === "step" ? [record.entry as JournalEntry] : []),

@@ -59,7 +59,7 @@ const first = await read();
 check("the next read carries the notice once", count(first) === 1, first);
 check(
   "the notice points to channel history and its own bound",
-  first.includes("Channel history may still hold them: `cotal history <channel>` reads it, within the space's history limit."),
+  first.includes("Channel history may still hold them, within the space's history limit. No cotal_* tool reads it, so if you need those posts, ask the user."),
   first,
 );
 const second = await read();

@@ -63,7 +63,7 @@ export function sharedLaunch(build: Connector['buildLaunch'], host: ServeRead & 
       throw Error('incompatible shared OpenCode launch');
     if (opts.skills?.view.skills.length) throw Error(SHARED_SKILLS_UNAVAILABLE);
     const binding = createHash('sha256').update(JSON.stringify([directory, uid, id, opts.name, opts.cwd, opts.model,
-      opts.role, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities])).digest('hex');
+      opts.role || undefined, opts.subscribe, opts.allowSubscribe, opts.allowPublish, opts.capabilities])).digest('hex');
     if (prior) {
       if (!target || !prior.isFile() || prior.nlink !== 1 || readFileSync(marker,'utf8') !== binding)
         throw Error('shared OpenCode requires the stopped original seat');

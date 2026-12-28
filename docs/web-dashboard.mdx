@@ -133,7 +133,8 @@ Messages render sanitized Markdown. Use **Show more** to expand a long message. 
 
 ## Check visibility limits
 
-Browser sessions share the dashboard’s observer. The default `web.creds` can read ordinary chat traffic. It cannot read DMs or role messages. Check the observer grants before treating a quiet view as an empty mesh.
+Browser sessions share the dashboard's observer. The default `web.creds` can read ordinary chat traffic. It cannot read DMs or role messages.
+If the broker refuses the DM history read, Activity keeps the available chat and names direct messages as missing. The Direct messages button explains the failed read if there is no conversation to open.
 
 The shared dashboard omits isolated plugin threads from channel lists, membership, activity and live feeds. A direct history request for one returns an empty list. Names under `ext` appear as ordinary chat only when the connection confirms legacy routing.
 

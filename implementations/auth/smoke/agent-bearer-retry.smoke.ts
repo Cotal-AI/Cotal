@@ -315,6 +315,17 @@ try {
     } finally { await fx.close(); }
   }
 
+  {
+    const fx = await fakeExchange((n, res) => { if (n === 1) json(res, 503, { error: "busy" }, { "retry-after": "1" }); });
+    try {
+      const r = await runBearer(fx.base);
+      const gap = fx.seen.length === 2 ? fx.seen[1]!.at - fx.seen[0]!.at : -1;
+      check("R2 a 503 with Retry-After followed by timeout must not mark the exchange unanswered",
+        r.code === 1 && r.out === "" && /pinned exchange did not answer .*timeout/i.test(r.err) && sameRequest(fx.seen) && gap >= 975,
+        { ...report(r), requests: fx.seen.length, gap });
+    } finally { await fx.close(); }
+  }
+
   const rateLimited = { code: "RATE_LIMITED", retryAfterSeconds: 7, limit: "actor", error: `actor ${ACTOR} of owner ${OWNER} is over its limit of 60 connects a minute - retry in 7s` };
   const onceOnly: Array<{ name: string; behave: Behave; code: number; out: string; err: RegExp }> = [
     { name: "401", behave: (_n, res) => json(res, 401, { error: "unknown agent or wrong secret" }), code: 1, out: "", err: /exchange refused: unknown agent or wrong secret/ },

@@ -43,7 +43,7 @@ export const CONNECTION_COPY = {
   unreachable: { title: "Can't reach your space", description: "Cotal reconnects by itself when the space answers again.", icon: "warning" },
 } as const;
 
-export type SurfaceCause = "checking" | "connected" | "no-app" | "apps-failed" | "no-space" | "account-only" | "starting" | "offline" | "unreachable" | "service-unreachable" | "service-starting" | "service-stopping" | "updating" | "update-failed"
+export type SurfaceCause = "checking" | "connected" | "no-app" | "apps-failed" | "no-space" | "account-only" | "starting" | "offline" | "unreachable" | "service-unreachable" | "service-removed" | "service-starting" | "service-stopping" | "updating" | "update-failed"
   | "service-silent" | "service-not-running" | "disk-full" | "accounts-unread" | "sign-in" | "computer-removed" | "stopped" | "not-set-up" | "signed-out" | "spaces-need-you" | "needs-fix";
 
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
@@ -61,6 +61,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   offline: { word: "Reconnecting", ...CONNECTION_COPY.offline, mark: CONNECTION_COPY.offline.title },
   unreachable: { word: "Reconnecting", ...CONNECTION_COPY.unreachable, mark: "Can't reach" },
   "service-unreachable": { word: "Reconnecting", title: "The background service is restarting", description: "Cotal reconnects by itself.", mark: "restarting" },
+  "service-removed": { word: "Needs you", title: "The background service's program was removed", description: "Its copy of Cotal is gone, and the service can't start. Your spaces and sign-in stay as they are.", mark: "was removed" },
   "service-starting": { word: "Reconnecting", title: "The background service is starting", description: "Cotal reconnects by itself.", mark: "starting" },
   "service-stopping": { word: "Reconnecting", title: "The background service is stopping", description: "Any agents on this computer stop with it.", mark: "stopping" },
   "service-silent": { word: "Needs you", title: "Can't reach the background service", description: "It has not answered for a while. Restart it to use this computer from your spaces again.", mark: "Can't reach" },

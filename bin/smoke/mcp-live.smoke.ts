@@ -184,7 +184,7 @@ async function inboxOverflow(space: string): Promise<void> {
     }, "last overflow probe did not reach the reader");
     const drained = await read("cotal_inbox");
     check("MCP inbox reports how many unread channel posts overflowed and how to recover them",
-      drained.includes(notice) && drained.includes("`cotal history <channel> --limit <n>`"));
+      drained.includes(notice) && drained.includes("no cotal_* tool reads it, so if you need those posts, ask the user"));
     check("MCP peek shows the overflow without clearing the notice or posts",
       peeked.includes(notice) && drained.includes("overflow-probe-3 end") && drained.includes("overflow-probe-202 end") && !drained.includes("overflow-probe-2 end"));
     check("MCP clearing read consumes the overflow notice", !(await read("cotal_inbox")).match(omitted));

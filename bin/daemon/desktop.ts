@@ -14,6 +14,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endp
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { answersAsLeftover } from "./install-leftover.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { recordedPackageRemoved } from "./recorded-program.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { isServiceRun, manageDesktopService, runningAgentNames, type ServiceLine, type ServiceRun } from "./service-manage.js";
 import { heldAgentsForDisplay } from "./held-display.js";
@@ -1196,6 +1197,8 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     // A status read marks installed false only with no service receipt, and nativeDaemonPresence (install.ts) finding no service.
     const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false && noServiceShown(target);
     const stoppedByYou = stoppedService && statusRead && target !== undefined && intentionalStop(target);
+    // Only a service that is down and that nobody stopped, whose package was removed from a folder that is still there.
+    const packageRemoved = stoppedService && statusRead && !stoppedByYou && target !== undefined && recordedPackageRemoved(target.paths);
     // The sign-in stays on the computer when its service stops, and when it is removed.
     const savedAccount = statusRead && code === "NOT_RUNNING" && target !== undefined ? stoppedServiceAccountDetail(target.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
@@ -1223,7 +1226,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
       : "Cotal couldn't finish this and can't tell why. The log of the background service, in Settings, may say more.";
     const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, pathNote].filter(Boolean);
     const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
-    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : noService || savedAccount ? { detail: { ...(noService ? { installed: false } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
+    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(packageRemoved ? { programRemoved: true } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : noService || savedAccount ? { detail: { ...(noService ? { installed: false } : {}), ...(savedAccount ? { account: savedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "restart the background service." : e.remedy, native } : {}),
     } });
   }

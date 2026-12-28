@@ -62,6 +62,7 @@ function sameForm(taken: unknown, sent: unknown, field = ""): boolean {
 const STOPPED = refused("USAGE_INVALID", { message: "You stopped this.", native: { code: "CANCELLED" } });
 const UNSEEN = refused("OPERATION_UNKNOWN", { message: "Cotal stopped waiting, and can\u2019t tell whether this finished. Check where it stands before you try again." });
 const { reads, stopsItself } = JSON.parse(readFileSync(new URL("./window-stops.json", import.meta.url), "utf8")) as Record<"reads" | "stopsItself", Request[]>;
+export const isRead = (request: Request): boolean => reads.some(form => sameForm(form, request));
 
 export class Stage implements Native {
   readonly asked: Asked[] = [];
@@ -154,7 +155,7 @@ export class Stage implements Native {
     const asked = this.asked.find(item => item.id === id);
     if (!asked || asked.answered || asked.stopped) return false;
     asked.stopped = true;
-    asked.answer(this.stops[asked.body.op] ?? ([...reads, ...stopsItself].some(form => sameForm(form, asked.body)) ? STOPPED : UNSEEN));
+    asked.answer(this.stops[asked.body.op] ?? (isRead(asked.body) || stopsItself.some(form => sameForm(form, asked.body)) ? STOPPED : UNSEEN));
     return true;
   }
 
@@ -217,4 +218,6 @@ export const nothingSetUp = (): Refused => refused("NOT_RUNNING", { message: "No
 /** The service was removed, and the sign-in it had is still on this computer. */
 export const serviceRemoved = (): Refused => refused("NOT_RUNNING", { message: "No service.", detail: { installed: false, account: ADA } });
 export const stoppedByYou = (): Refused => refused("NOT_RUNNING", { message: "Stopped.", detail: { installed: true, stopped: "by-you", account: ADA } });
+/** Nothing runs, nobody stopped it, and the package it is registered with was removed from a folder that is still there. */
+export const programRemoved = (): Refused => refused("NOT_RUNNING", { message: "Not running.", detail: { installed: true, programRemoved: true, account: ADA } });
 export const silent = (): Refused => refused("NOT_ANSWERING", { message: "It did not answer." });

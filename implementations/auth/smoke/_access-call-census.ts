@@ -95,6 +95,7 @@ const SIGNING_SITES: Readonly<Record<string, string>> = {
   "implementations/auth/src/display-label-service.ts": "names no request row builder",
   "implementations/auth/src/drain-repair.ts": "names no request row builder",
   "implementations/auth/src/ledger-scanner.ts": "names no request row builder",
+  "implementations/auth/src/manager-transfer-store.ts": "native stream create and info only, no endpoint request row",
   "implementations/auth/src/records-scanner.ts": "names no request row builder",
   "implementations/auth/src/registry-host.ts": "names no request row builder",
   "implementations/auth/src/retirement-cleaner.ts": "names no request row builder",

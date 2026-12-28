@@ -229,6 +229,15 @@ reaches the child in `COTAL_CONTROL_SOCKET`. The key and version reach it in the
 the endpoint as `LaunchSpec.control`, and the Manager keeps it in memory for its stop and session
 calls. The Hermes launcher mints its own endpoint for its sidecar and gateway and returns none.
 
+A connector that reports `retryAfterManagerRecovery: true` in its local `version` reply accepts
+`{"op":"retry-after-manager-recovery"}` on that same endpoint. The Manager sends this hint to its
+own local launches when its broker connection returns. The request carries no other fields and
+gives no access. The agent may then try once before its wait is over: its next broker connection, or
+a token renewal that got no answer at all. The waits before later tries stay as long as they were.
+The agent ignores the hint when it is stopped, when its run has ended, after a refused credential,
+and while the exchange has asked it to wait. A connector that does not report the operation keeps
+its own retry schedule.
+
 Off Windows each launch's socket sits in a directory of its own, `cotal-ctl-<id>` under the temp
 directory, where `<id>` is derived from the key. The launcher creates the directory with mode `0700`
 when it mints the endpoint and refuses one that already exists, because from then on its path is
