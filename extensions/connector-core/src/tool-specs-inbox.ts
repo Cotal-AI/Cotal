@@ -282,7 +282,10 @@ async function takeForReply(
   const offered = preview.filter((i) => live.has(i.recvKey) && !undecided.has(i.recvKey) && (!chosen.has(i.recvKey) || taken.has(i.recvKey)) && (!showable || showable.has(i.recvKey)));
   const reply = renderInbox({ ...render, warning: warning(), items: [...offered, ...extra], only: shown });
   // What it shows only in part is not in `shown`. An answer can name a direct message or a role request.
-  if (render.peek && !signal?.aborted) agent.notePeeked(reply.shown.filter((i) => i.kind !== "channel").map((i) => i.id));
+  if (render.peek && !signal?.aborted) {
+    agent.notePeeked(reply.shown.filter((i) => i.kind !== "channel").map((i) => i.id));
+    for (const item of reply.shown) item.peeked = true;
+  }
   return {
     reply,
     offered,

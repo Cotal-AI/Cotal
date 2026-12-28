@@ -967,6 +967,15 @@ export class AgentInbox {
     }
   }
 
+  /** Restart the ack wait of what only waits as well, for a host that can take none of it until a turn it doesn't own
+   *  has ended. The broker would deliver each message again meanwhile, which says nothing and raises its count. */
+  keepWaiting(on: boolean): void {
+    for (const { item: { recvKey } } of this.inbox) {
+      if (on) this.keepOwned(recvKey);
+      else if (!this.inFlightIds.has(recvKey)) this.stopRenewal(recvKey);
+    }
+  }
+
   private own(p: Pending, redelivery: Delivery["redelivery"]): void {
     p.redelivery = redelivery;
     p.ownedUntil = redelivery && Date.now() + redelivery.ackWaitMs;
@@ -975,7 +984,7 @@ export class AgentInbox {
   }
 
   /** Keep a held durable delivery with this reader for as long as the hold lasts, by restarting its
-   *  ack wait at half the wait. Only a HELD delivery is renewed: a queued one keeps the broker's
+   *  ack wait at half the wait. Only a HELD delivery is renewed ({@link keepWaiting} aside): a queued one keeps the broker's
    *  timer, so a reader busy with other work does not sit on a role request another reader could
    *  take, and an abandoned one (released) runs out and redelivers. */
   private keepOwned(key: string): void {

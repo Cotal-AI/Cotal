@@ -198,12 +198,14 @@ function talker(handoff?: unknown) {
     stop: async () => {},
   });
   const acked: string[] = [];
+  /** The messages the broker was told are still being worked on, once per call. */
+  const renewed: string[] = [];
   const push = (id: string, opts: { count?: number; ackWaitMs?: number; take?: () => Promise<AnycastTakeOutcome>; channel?: string } = {}): void => {
     const role = opts.take !== undefined;
     const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(role ? { toService: "helper" } : opts.channel ? { channel: opts.channel } : { to: agent.id }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
     const delivery: Delivery = {
       durable: true, ack: () => { acked.push(id); }, nak: () => {}, ...(opts.take ? { take: opts.take } : {}),
-      redelivery: { deliveryCount: opts.count ?? 1, ackWaitMs: opts.ackWaitMs ?? 60_000, working: () => {} },
+      redelivery: { deliveryCount: opts.count ?? 1, ackWaitMs: opts.ackWaitMs ?? 60_000, working: () => { renewed.push(id); } },
     };
     inner.ep.emit("message", message, delivery, { historical: false, kind: role ? "anycast" : opts.channel ? "channel" : "dm" });
   };
@@ -215,7 +217,7 @@ function talker(handoff?: unknown) {
     try { await agent.dm("Peer", `answer to ${id}`, { replyTo: id }); return "sent"; } catch (e) { return (e as Error).message; }
   };
   const waiting = () => agent.inboxPreview().map((item) => item.id);
-  return { agent, sent, acked, push, peek, answer, waiting, online };
+  return { agent, sent, acked, renewed, push, peek, answer, waiting, online };
 }
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
 
@@ -302,6 +304,26 @@ console.log("\n10. an answer that names a peeked message settles it wherever its
   asleep.agent.quiesce();
   const sent = await asleep.answer("asked");
   check("an answer while the session is closed down acknowledges nothing", sent === "sent" && asleep.acked.length === 0, { sent, acked: asleep.acked });
+}
+
+console.log("\n11. a host that can take nothing in keeps what waits");
+{
+  const host = talker();
+  host.push("dm", { ackWaitMs: 100 });
+  host.push("post", { ackWaitMs: 100, channel: "general" });
+  await new Promise<void>((resolve) => setTimeout(resolve, 80));
+  const alone = host.renewed.length;
+  host.agent.keepWaiting(true);
+  await new Promise<void>((resolve) => setTimeout(resolve, 260));
+  const kept = [...host.renewed];
+  check("what only waits is not renewed by itself, and every message is while the host asks for it",
+    alone === 0 && ["dm", "post"].every((id) => kept.filter((x) => x === id).length >= 4), { alone, kept });
+  host.agent.holdInFlight(["dm"]);
+  host.agent.keepWaiting(false);
+  host.renewed.length = 0;
+  await new Promise<void>((resolve) => setTimeout(resolve, 260));
+  check("that ends with the host's word, and a message a turn carries stays with the turn", host.renewed.includes("dm") && !host.renewed.includes("post"), host.renewed);
+  host.agent.releaseInFlight(["dm"]);
 }
 
 console.log(`\ninbox read committed: ${pass} cells OK, ${failures.length} failed`);

@@ -156,6 +156,9 @@ console.log("injection framing");
     check(`an earlier handoff at delivery ${handedOverAt} says it was not confirmed`,
       earlier.includes("broker redelivery, delivery 4: an earlier handoff in this session was not confirmed"), earlier);
   }
+  const peeked = formatInjection([dm("peeked", { deliveryCount: 4, firstDeliveryCount: 1, handedOverAt: 1, peeked: true }), dm("fresh")]) ?? "";
+  check("a handover says of a message that a peek has shown it, and names no count",
+    peeked.includes("(cotal_inbox has shown you this one already) peeked") && !peeked.includes("already) fresh") && !peeked.includes("redelivery"), peeked);
 }
 
 // 4. History is context, even when a caller explicitly includes it in a mixed batch.
