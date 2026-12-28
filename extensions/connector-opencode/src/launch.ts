@@ -24,7 +24,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, seatSkillsForLine, withoutCredentialEnv } from "./seat-own-env.js";
@@ -41,12 +41,22 @@ import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core/launch-m
 import { credentialCustodyCause, credentialCustodyRefusalText } from "./credential-eligibility.js";
 import { claimCredentialStore, clearCredentialStore, credentialStorePresent, prepareCredentialDirectory } from "./credential-store.js";
 import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuation.js";
-import { npmProgram } from "@cotal-ai/connector-core";
 
-/** Use the native executable behind a Windows npm shim so the server remains our own child. */
+/** The opencode binary to spawn. `COTAL_OPENCODE_BIN` overrides. On Windows, `opencode` on PATH is
+ *  an npm `.cmd` shim that child_process can't spawn, and the real `opencode.exe` it wraps
+ *  (`<bindir>/node_modules/opencode-ai/bin/opencode.exe`) isn't itself on PATH — resolve and spawn
+ *  it directly, so there's no `cmd.exe` wrapper to orphan the server on kill. */
 function resolveOpencodeBin(): string {
   const override = process.env.COTAL_OPENCODE_BIN?.trim() || process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
-  return process.platform === "win32" ? npmProgram(override || "opencode", process.env) : located(override || "opencode");
+  if (process.platform !== "win32") return located(override || "opencode");
+  if (override) return override;
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    for (const exe of [join(dir, "opencode.exe"), join(dir, "node_modules", "opencode-ai", "bin", "opencode.exe")]) {
+      if (executableFile(exe)) return resolve(exe);
+    }
+  }
+  return "opencode";
 }
 
 export const BIN = resolveOpencodeBin();
