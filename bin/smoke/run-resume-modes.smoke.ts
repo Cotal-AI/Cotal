@@ -182,7 +182,8 @@ const realHost = registry.resolve<RunHostT>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 const drives = new Map<string, RunHostDriveT>();
 let resumeReadHold: { runId: string; reached: () => void; wait: Promise<void> } | undefined;
-let statusTimeoutRun: string | undefined;
+/** A resume whose status read times out, or gets no answer at all. */
+let statusTimeoutRun: { runId: string; silent: boolean } | undefined;
 let truncatedRestorationRun: string | undefined;
 const journalProbes = new Map<string, { kind: "close" | "diagnostic-close" | "diagnostic-timeout" | "diagnostic-ok"; subject?: string;
   fault?: unknown; dropped?: true; orderedClose?: boolean; closed?: boolean }>();
@@ -227,7 +228,8 @@ const observingHost: RunHostT = { ...realHost, drive: (planes, request, mediator
       return created;
     };
   }
-  if (request.mode === "existing" && statusTimeoutRun === request.runId) {
+  if (request.mode === "existing" && statusTimeoutRun?.runId === request.runId) {
+    const { silent } = statusTimeoutRun;
     const get = mediator.kv.get.bind(mediator.kv);
     const add = mediator.jsm.consumers.add.bind(mediator.jsm.consumers);
     let restoring = false;
@@ -239,7 +241,10 @@ const observingHost: RunHostT = { ...realHost, drive: (planes, request, mediator
     };
     mediator.kv.get = async (...args) => {
       const status = await get(...args);
-      if (restoring && args[0].endsWith(".status")) throw new TimeoutError();
+      if (restoring && args[0].endsWith(".status")) {
+        if (silent) await new Promise(() => {});
+        throw new TimeoutError();
+      }
       return status;
     };
   }
@@ -554,20 +559,21 @@ process.exit(id !== "" ? 0 : startEnded === "threw" ? 5 : startEnded === "return
     }
   }
 
-  const made = await releasedRun(callStarter, "restoration-and-status-timeout.cotal.js");
-  if ("why" in made) unreached("restoration and status timeout", made.why);
-  else {
+  for (const silent of [false, true]) {
+    const how = silent ? "status read without an answer" : "status timeout";
+    const made = await releasedRun(callStarter, `restoration-and-status-${silent ? "silence" : "timeout"}.cotal.js`);
+    if ("why" in made) { unreached(`restoration and ${how}`, made.why); continue; }
     const { runId } = made;
     const before = await view(callStarter, runId);
-    statusTimeoutRun = runId;
+    statusTimeoutRun = { runId, silent };
     try {
       const reply = await callStarter("run-resume", { runId });
       const observed = await view(callStarter, runId);
       const outcome = await drives.get(runId)?.done;
-      c("a status timeout during journal restoration still reports the recorded activation",
+      c(`a ${how} during journal restoration still reports the recorded activation`,
         reply.error?.code === "unavailable" && reply.error.outcome === "executed"
         && /activation was recorded.*status timed out/i.test(reply.error.message));
-      c("after the Manager closes that read, the attempt is released and its activation remains recorded",
+      c(`after the Manager closes the journal read of a ${how}, the attempt is released and its activation remains recorded`,
         outcome?.status === "released" && /activation was recorded/i.test(outcome.reason.message)
         && activations(observed) === activations(before) + 1 && observed?.status?.epoch === before?.status?.epoch);
     } finally { statusTimeoutRun = undefined; }

@@ -83,9 +83,17 @@ export function createRunPauseHost(
     },
     async heartbeat(token: string, deadline: number): Promise<void> {
       await authority.pause(token, "heartbeat");
-      await heartbeatCheckpoint(kv, js, jsm, space, {
-        ref: ref(token), instanceId: pinned.instanceId, epoch: pinned.epoch, deadline, now: clock(),
-      });
+      const coordinates = { ref: ref(token), instanceId: pinned.instanceId, epoch: pinned.epoch };
+      try {
+        await heartbeatCheckpoint(kv, js, jsm, space, { ...coordinates, deadline, now: clock() });
+      } catch (error) {
+        if (!(error instanceof EpEnvelopeError && error.code === "conflict")) throw error;
+        // A write that was made again after an outage loses to itself. Its deadline is recorded, and only the
+        // schedule for it is still missing.
+        const status = await readCheckpointStatusLeader(jsm, space, coordinates.ref);
+        if (status?.value.state !== "waiting" || status.value.deadline !== deadline) throw error;
+        await reconcileCheckpointSchedule(kv, js, jsm, space, coordinates);
+      }
     },
     async readSettle(token: string): Promise<CheckpointSettleFact | undefined> {
       await authority.pause(token, "read");

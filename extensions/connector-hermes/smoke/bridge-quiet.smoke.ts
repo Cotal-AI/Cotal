@@ -36,6 +36,8 @@ class FakeAgent extends EventEmitter {
     return choose(this.peekInbox(scope)).filter((item) => live.has(item.recvKey));
   }
 
+  notePeeked(): void {}
+
   inboxKeys(scope: InboxScope = "all"): string[] {
     return this.peekInbox(scope).map((item) => item.recvKey);
   }

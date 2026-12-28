@@ -553,8 +553,9 @@ nothing. Three gates run in order, each naming what it saw.
    this host's. A differing revision is refused with both digests and the remedy, and there is no
    override: the checkpoint carries the recorded digest and not the config bytes, so nothing could
    run the seat under the recorded revision, and the manager re-digests the same file and refuses
-   drift on its own. This gate has no blanket override, which is the only reason the next one may
-   have one.
+   drift on its own. The shipped default persona is an exception at both places: an update replaces
+   an untouched older copy, and an agent that started from it resumes with the permissions it had.
+   This gate has no blanket override, which is the only reason the next one may have one.
 3. *Recency.* `capturedAt` is compared to this host's clock against the horizon the record carries.
    Inside it, the seat resumes. Outside it, `up` refuses and prints the capture instant, the clock
    reading and the horizon; `--accept-stale-checkpoint` admits it anyway and the exercised consent
