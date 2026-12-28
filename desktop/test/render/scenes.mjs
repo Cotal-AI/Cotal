@@ -64,6 +64,15 @@ const reasonBeside = text => async page => {
   if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("the way to the setting stands there too");
 };
 
+/** Another account can write to Cotal's folder on Windows. The command stands on a line of its own. */
+const homeWriter = { digest: "0".repeat(64), steps: [{ step: "cotal-home", outcome: "needs-you",
+  found: "Cotal's folder needs repair: the Cotal home C:\\Users\\Ada\\AppData\\Local\\Cotal lets Users (S-1-5-32-545) write; nothing was written. Run the command in PowerShell. Afterwards only this account, Windows itself and administrators have access.\nicacls 'C:\\Users\\Ada\\AppData\\Local\\Cotal' /reset; icacls 'C:\\Users\\Ada\\AppData\\Local\\Cotal' /inheritance:r /grant:r '*S-1-5-21-1-2-3-1001:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'" }] };
+const showsHomeWriter = async page => {
+  const card = page.getByRole("region", { name: "What Cotal found" });
+  await card.getByText(/lets Users .* write; nothing was written.*Run the command in PowerShell/).waitFor();
+  await card.getByRole("button", { name: "Check again" }).waitFor();
+};
+
 export const scenes = [
   // Starting and setting up
   { name: "checking", native: { ...working, status: undefined, hold: ["status", "status-watch", "about"] } },
@@ -186,6 +195,8 @@ export const scenes = [
     if (!await page.getByRole("switch", { name: "Open Cotal at login" }).isEnabled()) throw new Error("the switch can't be used beside the error");
   } },
   { name: "full-access-asks", native: { ...working, texts }, act: steps(settings, press("button", "Review and allow")), expect: async page => { for (const part of texts.allowed) await waitForText(part)(page); } },
+  { name: "home-windows-folder-writer", native: { ...working, platform: "win32", replies: { "repair-plan": homeWriter } }, expect: showsHomeWriter },
+  { name: "settings-windows-folder-writer", native: { ...working, platform: "win32", replies: { "repair-plan": homeWriter } }, act: settings, expect: showsHomeWriter },
   { name: "full-access-allowed", native: { ...working, access: { choice: "allowed", record: "3".repeat(64) } }, act: settings, expect: waitForText("Everyone who may start agents on this computer") },
   { name: "full-access-reset-asks", native: { ...working, texts, access: { choice: "never", record: "3".repeat(64) } }, act: steps(settings, press("button", "Reset to Not decided")), expect: waitForText(texts.undecided[0]) },
   { name: "full-access-damaged", native: { ...working, access: { choice: "unreadable", record: "3".repeat(64) } }, act: settings, expect: waitForText("until you choose again") },

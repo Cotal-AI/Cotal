@@ -4,7 +4,7 @@
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
@@ -58,23 +58,35 @@ const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHE
   const inspect = (security: WindowsSecurity) => assertWindowsHomeWriters(home, () => ({ self: SELF, security }));
   check(inspect(inherited()) === undefined, "a Windows home accepts an ordinary inherited list");
   check(inspect(dir(SELF, [allow(USERS, READ_EXECUTE)])) === undefined, "a read-only grant does not stop a Windows home write");
-  const unknown = { sid: "", type: 11, mask: 0, flags: 0 };
-  check(inspect(dir(SELF, [unknown])) === undefined, "an unfamiliar entry alone does not establish a writer");
-  const dropInherited = `icacls '${home}' /inheritance:r /grant:r '*${SELF}:(OI)(CI)(F)' '*${SYSTEM}:(OI)(CI)(F)' '*${ADMINS}:(OI)(CI)(F)'`;
-  for (const mask of [ADD_FILE, DELETE, DELETE_CHILD, WRITE_DAC]) {
-    assert.throws(() => inspect(dir(SELF, [unknown, allow(OTHER, mask, INHERITED)])), { code: "PERMISSION_DENIED", remedy: dropInherited });
+  const command = `icacls '${resolve(home)}'`;
+  const reset = `${command} /reset; ${command} /inheritance:r /grant:r '*${SELF}:(OI)(CI)F' '*${SYSTEM}:(OI)(CI)F' '*${ADMINS}:(OI)(CI)F'`;
+  for (const type of [5, 9]) {
+    assert.throws(() => inspect(dir(SELF, [{ ...allow(USERS, MODIFY), type }])), {
+      code: "PERMISSION_DENIED", message: /has an access entry Cotal can't read/, remedy: reset,
+    });
     checks++;
   }
-  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, MODIFY, INHERITED)])), { code: "PERMISSION_DENIED", remedy: dropInherited });
-  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, READ_EXECUTE, INHERITED)])), {
-    code: "PERMISSION_DENIED", remedy: `icacls '${home}' /remove:g '*${OTHER}'`,
-  });
+  for (const mask of [ADD_FILE, DELETE, DELETE_CHILD, WRITE_DAC]) {
+    assert.throws(() => inspect(dir(SELF, [allow(OTHER, mask, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+    checks++;
+  }
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, MODIFY, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(USERS, MODIFY)])), { code: "PERMISSION_DENIED", remedy: reset });
   checks += 2;
   assert.throws(() => inspect(dir(SELF, [], true)), /junction.*nothing was written/);
-  assert.throws(() => inspect(dir(OTHER, [])), { code: "PERMISSION_DENIED", remedy: `icacls '${home}' /setowner '*${SELF}'` });
-  assert.throws(() => inspect(dir(SELF, [allow(TRUSTED_INSTALLER, ADD_FILE)])), { code: "PERMISSION_DENIED", remedy: `icacls '${home}' /remove:g '*${TRUSTED_INSTALLER}'` });
-  assert.throws(() => inspect(dir(SELF, null)), { code: "PERMISSION_DENIED", message: /Everyone.*nothing was written/ });
-  checks += 4;
+  assert.throws(() => inspect(dir(OTHER, [])), {
+    code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: `${command} /setowner '*${SELF}'; ${reset}`,
+  });
+  const writableHome = dir(ADMINS, [allow(OTHER, MODIFY)]);
+  assert.throws(() => inspect({ ...writableHome, canChangePermissions: false }), {
+    code: "PERMISSION_DENIED", message: /nothing was written\. An administrator must run/, remedy: reset,
+  });
+  assert.throws(() => inspect({ ...writableHome, canChangePermissions: true }), {
+    code: "PERMISSION_DENIED", message: /Run the command in PowerShell.*only this account, Windows itself and administrators have access/, remedy: reset,
+  });
+  assert.throws(() => inspect(dir(SELF, [allow(TRUSTED_INSTALLER, ADD_FILE)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, null)), { code: "PERMISSION_DENIED", message: /Everyone.*nothing was written/, remedy: reset });
+  checks += 6;
   const unreadable = () => { throw new Error("ACL could not be read"); };
   const folder = mkdtempSync(join(tmpdir(), "cotal-home-"));
   const link = `${folder}-link`;

@@ -319,6 +319,22 @@ test("a check that has to wait says what for and looks again by itself", async c
   assert.equal(it.sent("repair-plan").length, 3, "nothing is asked once it is known");
 });
 
+test("a folder others can write to is named with its command until it is fixed, and holds nothing else back", async context => {
+  const folder = step({ step: "cotal-home", outcome: "needs-you", found: "Cotal's folder needs repair: Run the command in PowerShell.\nicacls" });
+  const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step(), folder); });
+  const said = () => { const fix = it.app.fixes.of(); return [fix?.found, fix?.button?.label, fix?.waits]; };
+  assert.deepEqual(said(), [["The background service is stopped.", folder.found], "Restart background service", undefined]);
+  it.replies["repair-plan"] = plan(folder);
+  await it.app.fixes.check();
+  assert.deepEqual([...said(), cardOnHome(it.app.fixes.of()!, { working: true, connectors: false })], [[folder.found], undefined, undefined, true]);
+  it.replies["repair-plan"] = plan(...waiting.steps, folder);
+  await it.app.fixes.check();
+  assert.deepEqual(said(), [[BUSY], undefined, true], "a service that is changing is still waited for");
+  it.replies["repair-plan"] = plan(step({ outcome: "ok" }));
+  await it.pass(5_000);
+  assert.equal(it.app.fixes.of(), undefined);
+});
+
 test("a button pressed while something else changes the service waits on its row and then goes ahead", async context => {
   const it = await started(context);
   it.replies["repair-plan"] = waiting;

@@ -3,7 +3,7 @@ import { resolve, toNamespacedPath } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { installedBindingMayLoad, readWindowsBinding, win32ProcessBinding } from "./win32-process.js";
 import { windowsHomeWriter, type WindowsSecurity } from "./windows-writer-gap.js";
-import { CommandFailure } from "./output.js";
+import { CommandFailure, type OutputWarning } from "./output.js";
 
 const SYSTEM = "S-1-5-18";
 const ADMINISTRATORS = "S-1-5-32-544";
@@ -43,31 +43,42 @@ export function assertWindowsHomeWriters(path: string, look = readHomeSecurity):
   const { security, self } = observed;
   if (security.reparse || !security.directory) refuseHomeKind(path, security.reparse);
   if (!self) return;
-  const quoted = `'${path.replace(/['‘’]/g, "$&$&")}'`;
-  if (![self, SYSTEM, ADMINISTRATORS].includes(security.owner)) {
-    throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} is owned by another account (${security.owner}); nothing was written`, {
-      remedy: `icacls ${quoted} /setowner '*${self}'`, remedyIsCommand: true, target: { path },
-    });
-  }
-  const writer = windowsHomeWriter(security, self);
-  if (!writer) return;
-  // Dropping inherited grants leaves explicit grants intact. If the same writer has both,
-  // the next check offers /remove:g for the remaining explicit grant.
-  const remedy = security.dacl === null || writer.inherited
-    ? `icacls ${quoted} /inheritance:r /grant:r '*${self}:(OI)(CI)(F)' '*${SYSTEM}:(OI)(CI)(F)' '*${ADMINISTRATORS}:(OI)(CI)(F)'`
-    : `icacls ${quoted} /remove:g '*${writer.sid}'`;
-  throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} ${writer.reason}; nothing was written`, { remedy, remedyIsCommand: true, target: { path } });
+  const foreignOwner = ![self, SYSTEM, ADMINISTRATORS].includes(security.owner);
+  const reason = foreignOwner ? `is owned by another account (${security.owner})` : windowsHomeWriter(security, self);
+  if (!reason) return;
+  const quoted = `'${resolve(path).replace(/['‘’‚‛]/g, "$&$&")}'`;
+  const owner = foreignOwner ? `icacls ${quoted} /setowner '*${self}'; ` : "";
+  const remedy = `${owner}icacls ${quoted} /reset; icacls ${quoted} /inheritance:r /grant:r '*${self}:(OI)(CI)F' '*${SYSTEM}:(OI)(CI)F' '*${ADMINISTRATORS}:(OI)(CI)F'`;
+  const instruction = foreignOwner || security.canChangePermissions === false
+    ? "An administrator must run the command in elevated PowerShell." : "Run the command in PowerShell.";
+  throw new CommandFailure("refused", "PERMISSION_DENIED",
+    `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access.`,
+    { remedy, remedyIsCommand: true, target: { path }, native: { code: "HOME_WRITE_PROTECTION" } });
 }
 
 function refuseHomeKind(path: string, link: boolean): never {
   const reason = link ? "is a link, junction or other reparse point" : "is not a folder";
   throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home ${path} ${reason}; nothing was written`, {
     remedy: "Choose a real Cotal folder that you own, then try again.", target: { path },
+    native: { code: "HOME_WRITE_PROTECTION" },
   });
 }
 
 function readHomeSecurity(path: string): { security: WindowsSecurity; self: string } {
-  return readWindowsBinding((binding, target) => ({ security: binding.securityInfo(target), self: binding.userSid() }), toNamespacedPath(resolve(path)));
+  return readWindowsBinding((binding, target) => ({ security: binding.securityInfo(target, true), self: binding.userSid() }), toNamespacedPath(resolve(path)));
+}
+
+/** The current Windows home refusal, if any, without attempting to write or repair the folder. */
+export function windowsHomeWriteProblem(path: string): OutputWarning | undefined {
+  if (process.platform !== "win32") return;
+  try { assertWindowsHomeWriters(path); }
+  catch (error) {
+    if (error instanceof CommandFailure && error.code === "PERMISSION_DENIED") {
+      const { remedy, message } = error;
+      return { code: "HOME_WRITE_PROTECTION", target: { path }, message: `Cotal's folder needs repair: ${message}${remedy ? `\n${remedy}` : ""}` };
+    }
+    throw error;
+  }
 }
 
 let looksFirst = false;

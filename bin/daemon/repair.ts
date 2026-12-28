@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
@@ -43,7 +43,7 @@ import { readDesktopHandover } from "./desktop-handover.js";
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
 
-export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account";
+export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account" | "cotal-home";
 export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
 const cleanupAccess = new WeakMap<RepairStep, { planned: PlannedFileAccess; changed: boolean }>();
 export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
@@ -530,7 +530,7 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
   const failed = connectorFailures.get(plan);
   const firstSpaces = plan.steps.findIndex(step => step.step === "spaces" && (step.spaces || stateRow(step)));
   const steps = plan.steps.flatMap((step, index): RepairStep[] => {
-    if (step.step === "service-registration" || step.step === "sign-out-cleanup") return [];
+    if (step.step === "service-registration" || step.step === "sign-out-cleanup" || step.step === "cotal-home") return [];
     if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(plan.steps, scope) : [];
     if (step.step === "stale-registration" || step.step === "space-reconnect") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
     if (step.step === "account") return step.space === scope.idpUrl || step.outcome === "cannot" ? [step] : [];
@@ -571,7 +571,11 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
 
 /** Read this computer and say what Repair would do. Changes nothing. */
 export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  return repairPlanFor(opts, await probeRepair(opts));
+  const probe = await probeRepair(opts);
+  const plan = repairPlanFor(opts, probe);
+  const home = opts.repairSpace === undefined && windowsHomeWriteProblem(opts.daemonHome ?? homeCotalDir());
+  // This finding has no repair action and does not change the digest of the actions the person approved.
+  return home ? recordConnectorFailures({ ...plan, steps: [...plan.steps, { step: "cotal-home", outcome: "needs-you", found: home.message }] }, probe.status) : plan;
 }
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {

@@ -1,6 +1,8 @@
 ---
 "cotal-ai": patch
 "@cotal-ai/workspace": patch
+"@cotal-ai/cli": patch
+"@cotal-ai/manager": patch
 ---
 
-Cotal refuses to write to its Windows settings folder when another account can change it or when the folder is a link. It tells you what to fix before trying again.
+Cotal checks its Windows home before saving the space list and selection, skills and their settings, trusted projects, prepared spaces, remembered chats, and other protected records. If the check refuses a write, `cotal status`, `cotal doctor` and the app show what to fix.

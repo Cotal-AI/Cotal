@@ -22,24 +22,42 @@ const check = (name: string, condition: boolean, detail?: unknown): void => {
 };
 const icacls = (...args: string[]) => execFileSync("icacls", args, { stdio: "pipe" });
 
-function cotalHomeRemedy(expected: string | RegExp): string {
+function cotalHomeRemedy(reason = /lets Users \(S-1-5-32-545\) write, delete; nothing was written/): string {
   try { prepareCotalHomeForWrite(); }
   catch (error) {
     assert.ok(error instanceof CommandFailure);
     assert.equal(error.code, "PERMISSION_DENIED");
-    assert.match(error.message, /lets Users \(S-1-5-32-545\) write, delete; nothing was written/);
+    assert.match(error.message, reason);
     assert.ok(error.remedy);
-    if (typeof expected === "string") assert.equal(error.remedy, expected);
-    else assert.match(error.remedy, expected);
+    assert.match(error.remedy, / \/reset; icacls .* \/inheritance:r \/grant:r /);
     return error.remedy;
   }
   return assert.fail("expected Cotal home write refusal");
 }
 
-function runRemedy(remedy: string): void {
-  const script = `${remedy}\nexit $LASTEXITCODE`;
+function powershell(script: string): void {
   execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
     { stdio: "pipe", windowsHide: true, timeout: 15_000 });
+}
+
+function runRemedy(remedy: string): void {
+  powershell(`${remedy}\nexit $LASTEXITCODE`);
+}
+
+function clearDacl(path: string): void {
+  powershell(`
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class FixtureAcl {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint SetNamedSecurityInfo(string path, int kind, uint flags, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+}
+'@
+$zero = [IntPtr]::Zero
+$errorCode = [FixtureAcl]::SetNamedSecurityInfo('${path.replace(/['‘’‚‛]/g, "$&$&")}', 1, [uint32]2147483652, $zero, $zero, $zero, $zero)
+if ($errorCode -ne 0) { throw "Setting the fixture's null DACL failed: $errorCode" }
+`);
 }
 const root = mkdtempSync(join(tmpdir(), "win32-writer-"));
 const fresh = (name: string) => {
@@ -52,6 +70,12 @@ const fresh = (name: string) => {
 try {
   const binding = win32ProcessBinding();
   const self = binding.userSid();
+  const checkChangePermissions = (home: string, expected: boolean): void => {
+    const { canChangePermissions, changePermissionsError } = binding.securityInfo(home, true);
+    check(`Cotal home: WRITE_DAC permission is ${expected}`, canChangePermissions === expected && changePermissionsError === (expected ? undefined : 5), {
+      canChangePermissions: canChangePermissions ?? null, windowsError: changePermissionsError ?? null,
+    });
+  };
   function checkCotalHome(): void {
     const priorHome = process.env.COTAL_HOME;
     try {
@@ -64,9 +88,11 @@ try {
       check("Cotal home: a read-only grant is accepted", !exactlyPrivateDir(binding.securityInfo(home), self) && assertCotalHomeWriteProtection() === home);
       icacls(home, "/grant:r", `${USERS}:(M)`);
       const before = binding.securityInfo(home);
-      const explicitRemedy = cotalHomeRemedy(`icacls '${home.replaceAll("'", "''")}' /remove:g '${USERS}'`);
+      checkChangePermissions(home, true);
+      const explicitRemedy = cotalHomeRemedy();
       assert.deepEqual(binding.securityInfo(home), before, "refusing a writer leaves the ACL untouched");
       runRemedy(explicitRemedy);
+      check("Cotal home: the explicit writer remedy leaves a private list", exactlyPrivateDir(binding.securityInfo(home), self));
       prepareCotalHomeForWrite();
       const parent = join(root, "inherited-home-parent");
       mkdirSync(parent);
@@ -75,17 +101,37 @@ try {
       const inheritedHome = join(parent, "Cotal");
       mkdirSync(inheritedHome);
       process.env.COTAL_HOME = inheritedHome;
-      runRemedy(cotalHomeRemedy(/\/inheritance:r \/grant:r/));
+      runRemedy(cotalHomeRemedy());
       check("Cotal home: the inherited writer remedy leaves a private list", exactlyPrivateDir(binding.securityInfo(inheritedHome), self));
       prepareCotalHomeForWrite();
-      const mixedHome = join(parent, "Cotal's mixed home");
-      mkdirSync(mixedHome);
-      icacls(mixedHome, "/grant", `${USERS}:(M)`);
-      process.env.COTAL_HOME = mixedHome;
-      runRemedy(cotalHomeRemedy(/\/inheritance:r \/grant:r/));
-      runRemedy(cotalHomeRemedy(/\/remove:g '\*S-1-5-32-545'$/));
-      check("Cotal home: both printed remedies remove the mixed writer", exactlyPrivateDir(binding.securityInfo(mixedHome), self));
+      const groupHome = join(parent, "Cotal's group‚ home");
+      mkdirSync(groupHome);
+      hardenPrivate(groupHome, "dir");
+      icacls(groupHome, "/grant", `${USERS}:(M)`, "*S-1-5-11:(F)");
+      icacls(groupHome, "/remove:g", `*${self}`);
+      assert.ok(!binding.securityInfo(groupHome).dacl?.some(ace => ace.sid === self), "the account only has file access through groups");
+      process.env.COTAL_HOME = groupHome;
+      runRemedy(cotalHomeRemedy(/lets (Users|Authenticated Users).*nothing was written/));
+      check("Cotal home: one printed line removes both writers and grants this account access", exactlyPrivateDir(binding.securityInfo(groupHome), self));
       prepareCotalHomeForWrite();
+      const noList = join(root, "home without a list");
+      mkdirSync(noList);
+      clearDacl(noList);
+      assert.equal(binding.securityInfo(noList).dacl, null);
+      process.env.COTAL_HOME = noList;
+      runRemedy(cotalHomeRemedy(/lets Everyone.*nothing was written/));
+      check("Cotal home: the missing-list remedy leaves a private list", exactlyPrivateDir(binding.securityInfo(noList), self));
+      prepareCotalHomeForWrite();
+      const noPermissionChange = join(root, "home without permission to change its ACL");
+      mkdirSync(noPermissionChange);
+      hardenPrivate(noPermissionChange, "dir");
+      icacls(noPermissionChange, "/grant", `${USERS}:(M)`);
+      // OWNER RIGHTS removes the owner's implicit WRITE_DAC. Deny the current account so the
+      // probe also sees a refusal on hosts where the test token is a member of Administrators.
+      icacls(noPermissionChange, "/deny", "*S-1-3-4:(WDAC)", `*${self}:(WDAC)`);
+      process.env.COTAL_HOME = noPermissionChange;
+      checkChangePermissions(noPermissionChange, false);
+      assert.throws(prepareCotalHomeForWrite, { code: "PERMISSION_DENIED", message: /An administrator must run the command in elevated PowerShell/ });
       const junction = join(root, "home-junction");
       symlinkSync(home, junction, "junction");
       process.env.COTAL_HOME = junction;

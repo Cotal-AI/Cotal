@@ -737,18 +737,30 @@ static int set_bool(napi_env env, napi_value object, const char *name, int flag)
 // One path's owner and access list, read from a handle opened on the entry itself, never through a
 // link or junction it may be. Returns { owner, dacl: [{ sid, type, mask, flags }] | null, directory,
 // reparse, inherits }. `inherits` says whether the list takes on entries of the folder above, also while
-// it holds none. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
+// it holds none. An optional second argument asks whether this token can change the DACL without
+// changing it in the probe. A missing entry or one this account cannot read throws.
 static napi_value security_info(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1], holder;
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 1) return refuse(env, "securityInfo needs one path");
+  size_t argc = 2;
+  napi_value argv[2], holder;
+  bool check_write_dac = false;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return refuse(env, "securityInfo needs a path");
+  if (argc == 2 && napi_get_value_bool(env, argv[1], &check_write_dac) != napi_ok) return refuse(env, "securityInfo needs a boolean permissions check");
   if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", argv[0]) != napi_ok) return NULL;
   wchar_t *path = string_property(env, holder, "path", 0);
   if (path == NULL) return refuse(env, "securityInfo needs a path");
   HANDLE handle = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
     OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  DWORD open_error = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  DWORD write_dac_error = ERROR_SUCCESS;
+  if (handle != INVALID_HANDLE_VALUE && check_write_dac) {
+    // This probe only chooses the remedy wording. The descriptor still comes from the first handle.
+    HANDLE acl = CreateFileW(path, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (acl == INVALID_HANDLE_VALUE) write_dac_error = GetLastError();
+    else CloseHandle(acl);
+  }
   HeapFree(GetProcessHeap(), 0, path);
-  if (handle == INVALID_HANDLE_VALUE) return fail(env, "CreateFileW");
+  if (handle == INVALID_HANDLE_VALUE) { SetLastError(open_error); return fail(env, "CreateFileW"); }
   FILE_BASIC_INFO basic;
   if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) { DWORD code = GetLastError(); CloseHandle(handle); SetLastError(code); return fail(env, "GetFileInformationByHandleEx"); }
   PSID owner = NULL;
@@ -770,6 +782,11 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   ok = ok && set_bool(env, result, "directory", basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
   ok = ok && set_bool(env, result, "reparse", basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
   ok = ok && set_bool(env, result, "inherits", !(control & SE_DACL_PROTECTED));
+  if (ok && check_write_dac) {
+    if (write_dac_error == ERROR_SUCCESS || write_dac_error == ERROR_ACCESS_DENIED)
+      ok = set_bool(env, result, "canChangePermissions", write_dac_error == ERROR_SUCCESS);
+    if (ok && write_dac_error != ERROR_SUCCESS) ok = set_number(env, result, "changePermissionsError", write_dac_error);
+  }
   if (ok && dacl == NULL) ok = napi_get_null(env, &value) == napi_ok && napi_set_named_property(env, result, "dacl", value) == napi_ok;
   else if (ok) {
     ok = napi_create_array_with_length(env, dacl->AceCount, &list) == napi_ok;

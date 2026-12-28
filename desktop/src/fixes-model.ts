@@ -68,7 +68,10 @@ export function findings(steps: readonly PlanStep[], name = asIs): string[] {
 }
 
 /** Something else changes the service now, so nothing could be checked. The check says what it waits for, and nothing is wrong yet. */
-export function waitsFor({ steps }: Plan): string | undefined { return steps.length === 1 && steps[0]!.outcome === "unchecked" ? steps[0]!.found : undefined; }
+export function waitsFor({ steps }: Plan): string | undefined {
+  const checks = steps.filter(step => step.step !== "cotal-home");
+  return checks.length === 1 && checks[0]!.outcome === "unchecked" ? checks[0]!.found : undefined;
+}
 
 /** Whether Home says all of this in its place already, each with a button of its own: a space's row, the sign-in, the connectors and a
  *  service that doesn't run at the top, the row of an older service. Another copy of Cotal that runs a service which works is the person's

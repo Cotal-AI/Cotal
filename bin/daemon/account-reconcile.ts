@@ -5,7 +5,7 @@ import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import type { ServiceConnections } from "./service.js";
 import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
-import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isMeshRegistryError, keepPrivateDir, keepSecretFile, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, keepPrivateDir, keepSecretFile, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
@@ -656,7 +656,9 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
       // One for what an earlier list said counts for nothing from here on. This one starts once that one has ended.
       const earlier = queue.drop(row.slug);
       const failed = (error: unknown) => {
-        const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
+        const safe = isCommandFailure(error) && error.native?.code === "HOME_WRITE_PROTECTION"
+          ? "Cotal couldn't save the space list. Run cotal status for the folder and repair command."
+          : error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
         const previous = refusals.get(row.slug);
         refusals.set(row.slug, safe); holds.set(row.slug, signature);
         if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));

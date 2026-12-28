@@ -41,7 +41,7 @@ export function FixCard({ trouble }: { trouble?: boolean }) {
   };
   return (
     <section aria-label="What Cotal found" className="mt-5 rounded-xl border bg-card px-4 py-3">
-      <ul className="grid gap-1">{(fix.waits ? [...fix.found, "Cotal looks again by itself."] : findings(fix.plan.steps, app.fixes.label)).map(line => <li key={line} className="max-w-[64ch] break-words">{line}</li>)}</ul>
+      <ul className="grid gap-1">{(fix.waits ? [...fix.found, "Cotal looks again by itself."] : findings(fix.plan.steps, app.fixes.label)).map(line => <li key={line} className="max-w-[64ch] whitespace-pre-wrap break-words">{line}</li>)}</ul>
       {fix.asking ? <div className="mt-3"><FixQuestion fix={fix} /></div> : (
         <div className="mt-3 flex flex-wrap gap-2">
           {buttons.map((button, at) => <Button key={`${button.act} ${button.provider ?? ""}`} size="sm" variant={at ? "outline" : "default"} onClick={() => press(button)}>{button.label}</Button>)}
