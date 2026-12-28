@@ -449,7 +449,7 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   if (def.skills?.length) fm.skills = def.skills;
   if (def.operatingModel) fm.operatingModel = def.operatingModel;
   if (def.launchOptions && Object.keys(def.launchOptions).length) fm.launchOptions = def.launchOptions;
-  if (def.capabilities?.length) fm.capabilities = def.capabilities;
+  if (def.capabilities) fm.capabilities = def.capabilities;
   if (def.endpoints?.length)
     fm.endpoints = def.endpoints.map((e) => ({ endpoint: e.endpoint, commands: e.commands, ...(e.instanceId !== undefined ? { instanceId: e.instanceId } : {}) }));
   if (def.owner) fm.owner = def.owner;
@@ -471,6 +471,18 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   if (opts.createOnly) createPrivateRecord(path, text);
   else writePrivateRecord(path, text);
+}
+
+/** An agent file's text with `capabilities` as its list, for a launch that resolved the list itself and hands the
+ *  text on. The other fields and the body stay, and a text that already names this list comes back unchanged. */
+export function withCapabilities(src: string, path: string, capabilities: readonly string[]): string {
+  const m = AGENT_FILE_FENCE.exec(src.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"));
+  if (!m) throw new Error(`agent file ${path}: missing "---" frontmatter block`);
+  const frontmatter = parseDocument(m[1] ?? "");
+  const named = (frontmatter.toJS() as { capabilities?: unknown } | null)?.capabilities;
+  if (JSON.stringify(named) === JSON.stringify(capabilities)) return src;
+  frontmatter.set("capabilities", [...capabilities]);
+  return `---\n${frontmatter.toString({ lineWidth: 0 }).trimEnd()}\n---\n${m[2]}`;
 }
 
 /** An inline persona (SPEC 13.7): the helper's definition, carried on the spawn instead of read

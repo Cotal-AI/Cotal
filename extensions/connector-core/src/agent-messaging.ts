@@ -91,6 +91,8 @@ export interface AgentMessagingDeps {
   settledChannelAccess: () => ReturnType<MeshAgent["settledChannelAccess"]>;
   roleHolders: (...args: Parameters<MeshAgent["roleHolders"]>) => ReturnType<MeshAgent["roleHolders"]>;
   unanswered: () => MeshAgent["unanswered"];
+  /** A published DM named message `id` in its `replyTo`. */
+  repliedTo: (id: string) => void;
 }
 
 /** `parts` builds the message's parts once the recipient is known and before anything is sent, so a file is
@@ -592,6 +594,8 @@ export class AgentMessaging {
       if (answered) {
         this.unanswered.delete(answered.id);
         this.noteAnswered(answered.id, { fromId: recipient.id, contextId: answered.contextId });
+        // Without a `replyTo` this is only the oldest waiting message, and the agent may mean another.
+        if (opts.replyTo?.trim()) this.deps.repliedTo(answered.id);
       }
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {

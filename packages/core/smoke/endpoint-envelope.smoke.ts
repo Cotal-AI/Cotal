@@ -14,7 +14,7 @@ import {
   checkRequestSubjectAgreement, assertClassMatches, assertArgsValid, assertOutputValid, authDigest,
   epRequestSubject, parseEpSubject, type ParsedEpRequest,
   compileContractSchema, VOID_SCHEMA, VOID_SCHEMA_DIGEST, SCHEMA_PROFILE,
-  compileContract, epCast, undeclaredArg, undeclaredArgInstance,
+  compileContract, epCast, undeclaredArg, undeclaredArgInstance, refusedUnsent,
 } from "../src/index.js";
 
 let ok = 0, fail = 0;
@@ -279,6 +279,9 @@ rejects("present args against the void schema are bad-request", "bad-request",
     undeclaredArg(bound) === "runtime" && undeclaredArgInstance(bound) === IID && (bound as EpEnvelopeError).outcome === "not-executed", bound);
   const unbound = await refusal();
   c("an unbound request names the key and no instance", undeclaredArg(unbound) === "runtime" && undeclaredArgInstance(unbound) === undefined, unbound);
+  const { code, message, details, outcome } = unbound as EpEnvelopeError;
+  c("both are known as refused with nothing sent, and an error with the same words from elsewhere is not",
+    refusedUnsent(bound) && refusedUnsent(unbound) && !refusedUnsent(new EpEnvelopeError(code, message, details, outcome)));
 }
 
 // The §13.8 validation budget on the REQUEST path is REPORTED, not enforced. No available
