@@ -23,10 +23,10 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registry, type AgentHandle, type AttachSession, type Connector, type CotalConfig, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { registry, SpawnRefused, type AgentHandle, type AttachSession, type Connector, type CotalConfig, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
@@ -58,11 +58,11 @@ mkdirSync(projectDir, { recursive: true, mode: 0o700 });
 
 // Every launch the Manager builds goes through the real Claude Code connector; this records them.
 const claude = registry.resolve<Connector>("connector", "claude");
-const realBuild = claude.buildLaunch.bind(claude);
+const realBuild = (claude.buildManagedLaunch ?? claude.buildLaunch).bind(claude);
 const built: Array<{ name: string; opts: LaunchOpts; spec?: LaunchSpec; refused?: string }> = [];
-claude.buildLaunch = (opts: LaunchOpts): LaunchSpec => {
+claude.buildManagedLaunch = async (opts: LaunchOpts): Promise<LaunchSpec> => {
   try {
-    const spec = realBuild(opts);
+    const spec = await realBuild(opts);
     built.push({ name: opts.name, opts, spec });
     return { ...spec, command: "true", args: [] };
   } catch (error) {
@@ -114,7 +114,7 @@ const seat = async (name: string): Promise<{ pinned: string; statePath: string }
   // The seat's id is its wire token, which allows no '-'; its name is what the Manager files it under.
   const id = name.replace(/[^A-Za-z0-9]/g, "_");
   const opts: LaunchOpts = { ...hostFields, space: "smoke", name, id, lifecycleUid: randomUUID().replace(/-/g, ""), workspaceRoot: root, cwd: root, events: false };
-  const spec = claude.buildLaunch(opts);
+  const spec = await claude.buildManagedLaunch!(opts);
   const handle = await (manager as unknown as { spawnCustodied(r: unknown, n: string, s: LaunchSpec, c: string, x: undefined, connector: string): Promise<CrashHandle> })
     .spawnCustodied((manager as unknown as { runtime: unknown }).runtime, name, spec, root, undefined, "claude");
   const statePath = spec.sessionStatePath ?? "";
@@ -206,6 +206,62 @@ try {
   check("4. a crash whose project folder its group can write is not relaunched where the Manager's own rule refuses it, and the refusal carries that rule's reason (connector launch refusal over a stand-in handle)",
     openLaunches.length === 2 && /the project folder is group-writable and the private-group proof is unavailable: (getent passwd failed|\/etc\/nsswitch\.conf)/.test(openLaunches[1]?.refused ?? "") && !agents.has("crash-open"),
     { launches: openLaunches.map((b) => ({ continueSession: b.opts.continueSession, args: b.spec?.args, refused: b.refused })) });
+
+  const recoveringDuringCut = await seat("crash-cut");
+  writeTranscript(recoveringDuringCut.pinned);
+  const spawn = manager["spawnCustodied"];
+  const reserve = manager["reserveCustody"], recordCustody = manager["recordSlotCustody"];
+  const custody = manager["seatCustody"], restore = custody.restoreRefusedCustody;
+  const predecessorRef = { kind: "fake", id: "old-custody" };
+  const replacementRef = { kind: "fake", id: "new-custody" };
+  Object.assign(handles.get("crash-cut")!, { reference: predecessorRef });
+  let slot = predecessorRef;
+  manager["reserveCustody"] = () => replacementRef;
+  manager["recordSlotCustody"] = async (_seat, ref) => { slot = ref; };
+  custody.restoreRefusedCustody = async (_seat, reserved, previous) => {
+    assert.equal(slot, reserved);
+    assert.equal(previous, predecessorRef);
+    slot = predecessorRef;
+  };
+  manager["spawnCustodied"] = async () => {
+    manager["maintenanceState"] = "preserving";
+    throw new SpawnRefused("fixture closed placement while retaining the connector");
+  };
+  try {
+    crash("crash-cut");
+    await settle("crash-cut");
+    check("a preservation fence leaves the predecessor in the preservation inventory",
+      launchesOf("crash-cut").length === 2 && agents.has("crash-cut") && existsSync(recoveringDuringCut.statePath) && slot === predecessorRef);
+  } finally {
+    manager["spawnCustodied"] = spawn;
+    manager["reserveCustody"] = reserve;
+    manager["recordSlotCustody"] = recordCustody;
+    custody.restoreRefusedCustody = restore;
+    manager["maintenanceState"] = "active";
+  }
+
+  const stopped = await seat("crash-stopping");
+  writeTranscript(stopped.pinned);
+  const build = claude.buildManagedLaunch!;
+  let reservations = 0;
+  manager["reserveCustody"] = () => { reservations++; return undefined; };
+  claude.buildManagedLaunch = async opts => {
+    const spec = await build(opts);
+    if (opts.continueSession === stopped.pinned) {
+      manager["leaseStopping"] = true;
+      manager["config"].shutdownReadiness.abort();
+    }
+    return spec;
+  };
+  try {
+    crash("crash-stopping");
+    await settle("crash-stopping");
+    check("stop during continuation preparation keeps the predecessor without reserving or launching a replacement",
+      launchesOf("crash-stopping").length === 2 && reservations === 0 && agents.has("crash-stopping") && existsSync(stopped.statePath));
+  } finally {
+    manager["reserveCustody"] = reserve;
+    claude.buildManagedLaunch = build;
+  }
 } catch (error) {
   check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
 } finally {
@@ -214,7 +270,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 5;
+const EXPECTED_CHECKS = 7;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
