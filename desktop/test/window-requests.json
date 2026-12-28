@@ -52,6 +52,8 @@
   {"op": "agent-app-install", "name": "claude"},
   {"op": "agent-app-install", "name": "codex", "replace": true},
   {"op": "agent-app-sign-in", "name": "claude"},
+  {"op": "agent-app-sign-out", "name": "claude", "check": true},
+  {"op": "agent-app-sign-out", "name": "codex", "stop": [{"space": "acme", "lifecycleUid": "uid-writer"}]},
   {"op": "agent-app-setup", "name": "codex"},
   {"op": "agent-app-setup", "name": "codex", "space": "acme"},
   {"op": "full-access"},

@@ -14,6 +14,8 @@ import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
 import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, desktopAppCopy, desktopAppOf, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, unmanagedLimit, verifiedCodexReplacementVersion, windowsCodexSelection, type DesktopAppCopy } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
+import { appSignOutRunning, appSignOutState, readSignOutInventory, stopReviewedAppAgents, type AppSignOutAgents, type AppSignOutRequest, type AppSignOutResult } from "./agent-app-sign-out.js";
+import { providerKeysFor } from "./agent-app-provider-keys.js";
 import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
 import { withPathChange } from "./agent-app-admission.js";
 import { cancelled, stopIfCancelled } from "./cancelled.js";
@@ -52,6 +54,7 @@ export interface AgentApp {
   readonly install?: { readonly source: string; readonly needs?: readonly string[] };
   /** Whether the app can start the harness's own sign-in. */
   readonly signIn?: true;
+  readonly signOut?: true;
   /** The npm package of a connector that is not Cotal's own, so the person sees who declared the
    *  installer before choosing Install. Absent for an official connector. */
   readonly package?: string;
@@ -331,7 +334,10 @@ async function row(app: Declared, path: string, { verifiedCodexVersion, copy = a
     signedIn(app, path, copy),
   ]);
   const chats = await chatsOf(app, path), obstacle = obstacleOf(app, signed);
-  return { ...base, ...(copy.executable ? { desktopApp: copy.desktop?.app } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), ...(obstacle ? { obstacle } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
+  const command = app.install?.signIn?.status[0];
+  const executable = command && resolveOnPath(programOf(app, command, copy), { ...process.env, PATH: path });
+  const signOut = !!command && !!executable && !copy.desktop && !desktopAppOf(command, executable) && !!accountLogout(app);
+  return { ...base, ...(signOut ? { signOut: true as const } : {}), ...(copy.executable ? { desktopApp: copy.desktop?.app } : {}), ...(version ? { version } : {}), ...(chats ? { chats } : {}), ...(obstacle ? { obstacle } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
 function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
@@ -753,6 +759,60 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean, attemp
   return await row(app, path);
 }
 
+/** Fixed maker commands for the stock standalone copies whose status Cotal can interpret. */
+function accountLogout(app: Declared): readonly string[] | undefined {
+  if (app.name === "claude" && app.pkg === OFFICIAL_CONNECTORS.claude && app.install?.signIn?.status.join(" ") === "claude auth status") return ["auth", "logout"];
+  if (app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && app.install?.signIn?.status.join(" ") === "codex login status") return ["logout"];
+}
+
+async function signOutAgentApp(req: AppSignOutRequest, progress: Emit, mutation?: AgentAppMutationContext): Promise<AgentAppResult> {
+  const agents = mutation?.signOutAgents, signal = mutation?.signal;
+  const app = declared(req.name), argv = accountLogout(app), status = app.install?.signIn?.status;
+  const path = await accountPath(), copy = appCopy(app, path);
+  const command = status?.[0];
+  const program = command && resolveOnPath(programOf(app, command, copy), { ...process.env, PATH: path });
+  if (!agents || !argv || !status || !command || !program || copy.desktop || desktopAppOf(command, program))
+    throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't sign out this copy of the agent app. Use its own sign-out.");
+  const profileKey = req.name === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+  const profile = Object.entries(process.env).find(([key]) => process.platform === "win32" ? key.toUpperCase() === profileKey : key === profileKey)?.[1]?.trim();
+  if (profile && !(process.platform === "win32" ? win32.isAbsolute(profile) && !/^[\\/](?![\\/])/.test(profile) : posix.isAbsolute(profile)))
+    throw new CommandFailure("refused", "UNSUPPORTED", "Cotal can't confirm that this app uses the same profile here and in your terminal. Use its own sign-out.");
+  let envSignIn = false;
+  let logoutEnv = process.env;
+  if (app.name === "claude") {
+    try {
+      const names = new Set(providerKeysFor(status).map(name => name.toUpperCase()));
+      envSignIn = Object.entries(process.env).some(([key, value]) => names.has(key.toUpperCase()) &&
+        /^(?:ANTHROPIC_.*(?:API_KEY|AUTH_TOKEN|IDENTITY_TOKEN(?:_FILE)?)|CLAUDE_CODE_(?:OAUTH_TOKEN|USE_.*))$/i.test(key) && !!value?.trim() && value !== "0");
+      logoutEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() === "CLAUDE_CONFIG_DIR" || !names.has(key.toUpperCase())));
+    } catch { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal couldn't confirm the Claude Code sign-in settings. Nothing was changed."); }
+  }
+  if ("stop" in req) {
+    progress("Checking and stopping the affected agents…");
+    await stopReviewedAppAgents(req, agents, signal);
+    stopIfCancelled(signal);
+    progress("Signing out on this computer…");
+    // Cancel ends the wait, not the maker command once it has started. Its output stays private.
+    const env = { ...logoutEnv, PATH: path };
+    const spec = cmdSpawnSpec(program, argv, env);
+    await run(spec.file, spec.args, { env, timeoutMs: 30_000, verbatim: spec.windowsVerbatimArguments }).catch(() => undefined);
+  } else stopIfCancelled(signal);
+  progress("Checking sign-in and running agents…");
+  const signedOut = async (home?: string) => {
+    try { return (await statusReading(status, program, path, { codexHome: home, claudeConfig: req.name === "claude" })).reading === "out"; }
+    catch { return false; }
+  };
+  const inventory = await readSignOutInventory(agents);
+  const signOut = await appSignOutState(req.name, inventory.rows, signedOut, envSignIn);
+  const updated = await row(app, path, { copy });
+  const terminalOut = !signOut.remaining.includes("your terminal sign-in");
+  const finalRows = await readSignOutInventory(agents);
+  const final = appSignOutRunning(req.name, finalRows.rows);
+  const state = updated.state === "missing" ? updated.state : terminalOut && updated.state !== "signed-in" ? "signed-out" : updated.state === "signed-out" ? "auth-unknown" : updated.state;
+  const remaining = terminalOut && state === "signed-in" ? ["your terminal sign-in", ...signOut.remaining] : signOut.remaining;
+  return { app: { ...updated, state }, signOut: { remaining, ...final, ...(finalRows.notice ? { inventoryNotice: finalRows.notice } : {}) } };
+}
+
 /** Run the connector's own personal setup once, then read the app again. A failure keeps the provider's message and remedy. */
 async function setUpChats(name: string, space: string | undefined, emit: Emit, signal: AbortSignal | undefined): Promise<AgentApp> {
   const app = declared(name);
@@ -774,6 +834,7 @@ async function setUpChats(name: string, space: string | undefined, emit: Emit, s
 }
 
 export type AgentAppRequest =
+  | AppSignOutRequest
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
   | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
   | { readonly op: "agent-app-update"; readonly name: string }
@@ -783,12 +844,13 @@ export type AgentAppRequest =
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
 type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pending"; readonly reason: "agents-running" | "apps-changing" | "generation-pending" | "unconfirmed" | "another-installation" };
 export type AgentAppResult = ({ readonly apps: readonly AgentApp[]; readonly management: AppManagement }
-  | { readonly app: AgentApp; readonly pathAdded?: string }) & { readonly serviceRefresh?: ServiceRefresh; readonly serviceOwner?: { readonly kind: "app" | "cli" } };
+  | { readonly app: AgentApp; readonly pathAdded?: string; readonly signOut?: AppSignOutResult }) & { readonly serviceRefresh?: ServiceRefresh; readonly serviceOwner?: { readonly kind: "app" | "cli" } };
 
 /** Only the authenticated service tells the bridge what its running PATH does not yet find. */
 export type ServiceAppResult = AgentAppResult & { readonly serviceAppPickup?: true; readonly serviceRefreshNeeded?: true; readonly serviceAppDirs?: readonly string[] };
 
 export interface AgentAppMutationContext {
+  readonly signOutAgents?: AppSignOutAgents;
   readonly paths: DaemonPaths;
   readonly runningAgents?: (app: string) => Promise<number | undefined>;
   /** The person stopped this change, or the request that asked for it went away. */
@@ -850,6 +912,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" || apps[i]!.unmanaged ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
+  if (req.op === "agent-app-sign-out") return signOutAgentApp(req, progress, mutation);
   if (req.op === "agent-app-sign-in") return { app: req.elsewhere
     ? await signInAgentAppElsewhere(req.name, attempt, approve)
     : await signInAgentApp(req.name, progress, management === "service", attempt, attempt?.signal ?? mutation?.signal) };

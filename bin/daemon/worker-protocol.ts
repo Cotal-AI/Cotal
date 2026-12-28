@@ -73,6 +73,7 @@ export function negotiateDaemonWorkerProtocol(owner: readonly number[], worker: 
 export const workerSocketPath = (socket: string) => join(dirname(socket), "worker.sock");
 
 export function workerRequestMutates(request: WorkerRequest): boolean {
+  if (request.op === "agent-app-sign-out" && "check" in request) return false;
   switch (request.op) {
     case "agent-app-versions":
     case "agent-apps":

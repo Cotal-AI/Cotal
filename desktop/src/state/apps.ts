@@ -1,4 +1,4 @@
-import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, pickupOf, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type PickupWait, type ServiceOwner } from "../agent-apps-model";
+import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, pickupOf, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type PickupWait, type ServiceOwner, type SignInAgent, type SignOutResult } from "../agent-apps-model";
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
@@ -22,6 +22,7 @@ export interface AppsState {
   readonly replace: Readonly<Record<string, string>>;
   /** The apps whose row asks which space their chats go to. */
   readonly choose: Readonly<Record<string, true>>;
+  readonly signedOut: Readonly<Record<string, SignOutResult | undefined>>;
 }
 
 /** The space that an app's chats go to. */
@@ -67,7 +68,7 @@ export class Apps extends Store<AppsState> {
   /** How many agents run here, while the service says so. */
   private agents: number | undefined;
   private opening: Promise<void> | undefined;
-  constructor(private readonly app: Context) { super({ done: {}, pages: {}, replace: {}, choose: {} }); }
+  constructor(private readonly app: Context) { super({ done: {}, pages: {}, replace: {}, choose: {}, signedOut: {} }); }
 
   /** Read the list quietly, for the page and after each change. `pickUp` lets the service find new apps too, and it may restart for that.
    *  While the list says that it is checking, it is read again by itself. */
@@ -117,7 +118,7 @@ export class Apps extends Store<AppsState> {
 
   /** What was said about an app, and what failed for it, goes with the app it was about. */
   private take(apps: readonly AgentApp[]): void {
-    const now = new Map(apps.map(app => [app.name, app])), { apps: before = [], done, replace, choose } = this.get();
+    const now = new Map(apps.map(app => [app.name, app])), { apps: before = [], done, replace, choose, signedOut } = this.get();
     const other = (name: string) => { const was = before.find(app => app.name === name); return !now.has(name) || was !== undefined && was.package !== now.get(name)!.package; };
     const kept = <T>(all: Readonly<Record<string, T>>, stays: (app: AgentApp, value: T) => boolean) => Object.fromEntries(Object.entries(all).filter(([name, value]) => !other(name) && stays(now.get(name)!, value)));
     for (const { name } of before) if (other(name)) this.app.operations.dismiss(appKey(name));
@@ -128,6 +129,7 @@ export class Apps extends Store<AppsState> {
       // up settles nothing about this folder.
       replace: kept(replace, app => app.selectedByUpdate !== true && !app.pendingCodexUpdate),
       choose: kept(choose, app => this.offered(app) === "chats"),
+      signedOut: kept(signedOut, app => app.signOut === true),
     });
     for (const app of apps) if (!this.stands(app)) this.app.operations.dismiss(appKey(app.name));
   }
@@ -316,8 +318,20 @@ export class Apps extends Store<AppsState> {
           if (page) this.set({ pages: { ...this.get().pages, [app.name]: page } });
         } }));
         if (row?.state === "signed-out") throw new DaemonRefusal("OPERATION_FAILED", `The sign-in ended, but ${app.title} still says it is signed out.`);
+        if (row?.state === "signed-in") this.set({ signedOut: without(this.get().signedOut, app.name) });
         return { did: "signed in", ...installed };
       } finally { this.set({ pages: without(this.get().pages, app.name) }); }
+    });
+  }
+
+  signOut(app: AgentApp, stop?: readonly SignInAgent[]): Promise<void> {
+    return this.app.operations.run(appKey(app.name), { label: stop ? `Signing out of ${app.title}…` : `Checking ${app.title}…`, failure: "Sign-out is incomplete", again: () => void this.signOut(app) }, async handle => {
+      const answer = await this.change({ op: "agent-app-sign-out", name: app.name, ...(stop ? { stop } : { check: true as const }) }, handle);
+      const result = answer.signOut as SignOutResult | undefined;
+      if (!result || !Array.isArray(result.remaining) || !result.remaining.every(label => typeof label === "string") || !Array.isArray(result.running) || typeof result.inventoryUnknown !== "boolean")
+        throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn't confirm the sign-out. Choose Check again.");
+      this.row(answer);
+      this.set({ signedOut: { ...this.get().signedOut, [app.name]: result } });
     });
   }
 
@@ -365,7 +379,9 @@ export class Apps extends Store<AppsState> {
   private async change(body: Request, { signal, update }: Handle): Promise<Answer> {
     try { return await this.app.bridge.request(body, { signal, onEvent: frame => { const line = frame.line && installerLine(frame.line); if (line) update({ line }); } }); }
     catch (error) {
-      const management = error instanceof DaemonRefusal && error.native ? appManagementRefusals[error.native] : undefined;
+      const management = error instanceof DaemonRefusal
+        ? appManagementRefusals[error.native ?? ""] ?? (body.op === "agent-app-sign-out" && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(error.code) ? "older-service" : undefined)
+        : undefined;
       if (management) this.manage(management, serviceOwnerOf((error as DaemonRefusal).detail?.owner));
       throw error;
     }

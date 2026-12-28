@@ -93,6 +93,7 @@ function managerUnavailable(op: string, cause: string) {
 const STARTING = {
   "agent-app-sign-in": "Starting the sign-in", "agent-app-update": "Starting the update",
   "agent-app-remove": "Starting the removal", "agent-app-setup": "Starting the setup",
+  "agent-app-sign-out": "Checking sign-out on this computer…",
 } as const;
 
 async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
@@ -130,6 +131,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       } : undefined;
       return agentAppRequest(req, "service", progress, {
         paths: opts.paths, signal: attempt?.signal,
+        signOutAgents: { inventory: () => managers.agents(false), stop: (space, lifecycleUid) => managers.stopAgent(space, lifecycleUid) },
         runningAgents: async app => {
           const inventory = await managers.agents(false);
           return runningAgentCount(inventory, app);
@@ -139,6 +141,10 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
     const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if (req.op === "agent-app-sign-out" && isCommandFailure(error) && error.native?.code === "SIGN_OUT_INCOMPLETE") {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: "SIGN_OUT_INCOMPLETE" } } });
+      return;
+    }
     if (error instanceof AppChangeRunning) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: APP_CHANGE_RUNNING } } });
       return;

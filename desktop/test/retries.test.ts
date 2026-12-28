@@ -41,6 +41,7 @@ const CASES: Readonly<Record<string, Case>> = {
   "open an agent's terminal": { status: running, op: "agent-terminal", key: "agent:acme:uid-writer", looks: "status", press: it => it.app.agents.terminal(it.app.agents.inventory()!.agents[0]!) },
   "install an app": { op: "agent-app-install", key: "app:claude", looks: "agent-apps", press: it => it.app.apps.install(app("missing") as never) },
   "sign in to an app": { op: "agent-app-sign-in", key: "app:claude", looks: "agent-apps", press: it => it.app.apps.signIn(app("signed-out") as never) },
+  "sign out of an app": { op: "agent-app-sign-out", key: "app:claude", looks: "agent-app-sign-out", press: it => it.app.apps.signOut(app("signed-in") as never, []), sends: { op: "agent-app-sign-out", name: "claude", stop: [] } },
   "set up an app's chats": { op: "agent-app-setup", key: "app:claude", looks: "agent-apps", given: it => { it.replies["agent-apps"] = { management: "service", apps: [CHATS] }; }, press: it => it.app.apps.setUpChats(CHATS as never) },
   "name this computer": { op: "name", key: "name", looks: "status", press: it => it.app.rename("studio") },
   "choose how updates install": { op: "update-policy", key: "update-policy", looks: "update-policy", given: it => { it.replies["update-policy"] = body => "notify" in body || "auto" in body ? UNSEEN : { auto: true, notify: true }; }, press: it => it.app.updates.setPolicy(false) },
@@ -90,5 +91,5 @@ test("every change the window can send is one of these, but for letting the serv
   covered.add("logout-repair");
   // No row's button sends the one that is left: the window does it by itself, or after a plain look.
   assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), [{ op: "agent-apps", refresh: true }]);
-  assert.equal(Object.keys(CASES).length, 22);
+  assert.equal(Object.keys(CASES).length, 23);
 });

@@ -106,7 +106,7 @@ pub(crate) mod review {
         let mut stop = running.begin(Some(id))?;
         let number = review.begin();
         // The program gets none of these variables, so the app looks itself.
-        if ["COTAL_LIFECYCLE_UID", "COTAL_MANAGER_INSTANCE"].iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())) {
+        if crate::in_agent_session(|key| std::env::var_os(key)) {
             return Ok(refused("USAGE_INVALID", "Cotal was opened from an agent's session, and an agent can't answer for you. Quit Cotal and open it yourself."));
         }
         let _working = working(&app)?;
