@@ -276,5 +276,5 @@ function recordInterruption(r: Receipt, reason: string, attempt: Attempt): void 
   if (!Number.isSafeInteger(r.failures + 1)) throw new Error(linuxUpdateUnresolved);
   const failures = Math.max(attempt.failures, (attempt.version === r.version ? r.failures : 0) + 1);
   if (attempt.result === reason && attempt.failures === failures) return;
-  writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+  writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, checkRefusal: undefined, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
 }
