@@ -102,6 +102,10 @@ for (const scenario of ["old", "absent", "ambiguous", "changed", "pending"] as c
 
 const restartSource = readFileSync(new URL("../daemon/install.ts", import.meta.url), "utf8").split("async function restartWindowsInstalled")[1]!.split("/** Restart only")[0]!;
 check("source inspection: production restart retains its pinned socket until finally recovery completes", !restartSource.split("} finally { clearInterval(heartbeat)")[0]!.includes("socket.destroy()") && restartSource.includes("socket?.destroy(); exclusion?.release();"));
+check("source inspection: the initial status refusal keeps its own sentence before the ordinary Windows restart can pause the task",
+  /phase = "read-status";\s*const initial = await request\("status"\);/.test(restartSource)
+  && restartSource.indexOf('await request("status");') < restartSource.indexOf('await task.pause(receipt);')
+  && /phase === "read-status".*Cotal couldn't read the background service's status, so nothing was restarted\..*RESTART_FAILED/.test(restartSource));
 const code = (fn: () => unknown): string => {
   try { fn(); return "none"; } catch (e) { return e instanceof CommandFailure ? e.code : `throw:${(e as Error).message}`; }
 };
