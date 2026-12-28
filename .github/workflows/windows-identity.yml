@@ -10,6 +10,7 @@ on:
       - packages/workspace/src/windows-writer-check.ts
       - packages/workspace/src/private-dir.ts
       - packages/workspace/smoke/win32-writer-native.smoke.ts
+      - packages/workspace/smoke/win32-scheduled-task-native.smoke.ts
       - packages/workspace/native/**
       - packages/workspace/scripts/**
       - packages/workspace/package.json
@@ -67,6 +68,8 @@ jobs:
         run: node --import tsx packages/workspace/smoke/win32-creation-native.smoke.ts
       - name: Read owners and access lists for the writer check
         run: node --import tsx packages/workspace/smoke/win32-writer-native.smoke.ts
+      - name: Read registered tasks beside Windows' own interface
+        run: node --import tsx packages/workspace/smoke/win32-scheduled-task-native.smoke.ts
       - name: Prove the native cold read and its named reversion
         env:
           PROOF_CONFIG: ${{ runner.temp }}/windows-creation-proof.json

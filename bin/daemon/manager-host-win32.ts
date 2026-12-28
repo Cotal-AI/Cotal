@@ -9,7 +9,7 @@ import { checkDir } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { renderWindowsUpdateTask } from "./update-windows.js";
 import { WINDOWS_TASK_NO_LIMIT } from "./update-handoff-limit.js";
-import { managerTask, registerManagerTask, type ManagerTask } from "./manager-host-win32-task.js";
+import { deleteManagerTask, managerTask, registerManagerTask, type ManagerTask } from "./manager-host-win32-task.js";
 import { listenManagerPipe, openManagerPipe } from "./manager-host-win32-pipe.js";
 import type { ManagerHost, ManagerIdentity, ManagerLaunch, ManagerLocation, ManagerTicket } from "./manager-host.js";
 
@@ -131,8 +131,7 @@ export const windowsManagerHost: ManagerHost = {
     if (source && (!source.isFile() || source.size > 64 * 1024 || digest(readFileSync(sourcePath(where))) !== sha256))
       throw new Error("The Manager task source changed before cleanup");
     if (!source && await managerTask(task, "inspect")) throw new Error("The Manager task source is missing");
-    await managerTask(task, "delete");
-    if (await managerTask(task, "inspect")) throw new Error("Manager task removal was not confirmed");
+    await deleteManagerTask(task);
     rmSync(sourcePath(where), { force: true });
     rmSync(`${where.file}.failure`, { force: true });
     rmSync(`${where.file}.startup.log`, { force: true });

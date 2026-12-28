@@ -9,6 +9,7 @@
  *  - a request without the broker's statement, or with one that names somebody else, has no effect and gets no
  *    reply, while the same request with the right statement runs. A trusted test client inside the request
  *    account publishes these, since no member can;
+ *  - a file is shared, opened by its ref and taken back only for the member the broker states;
  *  - no member can read or reach the requests of another, and the daemon's request credential only reads;
  *  - an ended lifecycle is refused, a takeover ends the request credential before it, one that could not end it
  *    is refused and changes nothing, and a call while no daemon serves is answered at once;
@@ -28,10 +29,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, headers, Match, PermissionViolationError, type Msg, type MsgHdrs, type NatsConnection } from "@nats-io/transport-node";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, CotalEndpoint, DEV_OWNER, REQUEST_INFO_HEADER,
-  composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, epCallerReplyFilter, idFromCreds, invokeCommand, isReachable, listArtifacts,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND, CotalEndpoint, DEV_OWNER, REQUEST_INFO_HEADER,
+  composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, epCallerReplyFilter, fetchArtifact, idFromCreds, invokeCommand, isReachable, listArtifacts,
   mintAcceptedToken, mintClaimsUpdaterCreds, mintConnectionEvictorCreds, mintCreds, mintGeneration, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, pushAccountClaim, putArtifact,
-  requestImportsFault, resolveService, retireRequestReaders, serverConfig, setupSpaceStreams, spacePrefix, statedPublisher, withIssuerSession, type EpCaller, type IssuedCaller, type SecretStore,
+  requestImportsFault, resolveService, retireRequestReaders, serverConfig, setupSpaceStreams, shareArtifact, spacePrefix, statedPublisher, unshareArtifact, withIssuerSession, type EpCaller, type IssuedCaller, type SecretStore,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, askArtifactsEndpoint, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
@@ -42,7 +43,7 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.j
 import { accountUserCreds } from "../../../packages/core/smoke/_account-user.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 45;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -280,6 +281,43 @@ try {
     const id = await publishInside(withHeader([REQUEST_INFO_HEADER, statement]));
     const ok = await until(() => answered(id));
     check("the same request with the right statement is answered and runs", ok && (await pinned(digest)) === true, replies.at(-1) && dec(replies.at(-1)!.data));
+  }
+
+  // ---- a file for one agent ----
+  {
+    const to = { owner: DEV_OWNER, actor: "bob", lifecycleUid: bob.caller.uid }, nothing = /^not-found\/not-executed: .*nothing is shared with you under that ref$/;
+    const bobs: Msg[] = [], bobRaw = await dial(bob.creds);
+    bobRaw.nc.subscribe(epCallerReplyFilter(space, bob.caller), { callback: (_e, m) => { bobs.push(m); } });
+    await bobRaw.nc.flush();
+    const opens = (ref: string) => refusal(fetchArtifact(bob.ep, digest, { ref }));
+    const publishAs = async (m: Msg, args: Record<string, unknown>, stated: Record<string, unknown>) => {
+      const id = randomUUID();
+      inside.nc.publish(m.subject, enc(JSON.stringify({ ...JSON.parse(dec(m.data)) as object, id, args })), { headers: withHeader([REQUEST_INFO_HEADER, stated]) });
+      await inside.nc.flush();
+      return id;
+    };
+    const made = await shareArtifact(alice.ep, { digest, to }), sharing = lastOf(ARTIFACTS_SHARE_COMMAND)!;
+    const opened = await opens(made.ref), opening = lastOf(ARTIFACTS_FETCH_BEGIN_COMMAND)!;
+    check("an agent shares a file, and the agent it names opens it", opened === "ok", opened);
+
+    const ref = randomBytes(16).toString("hex"), stranger = await publishAs(sharing, { ref, digest, to }, asBob);
+    await wait(700);
+    const unmade = await opens(ref);
+    check("a share the broker does not state the sharer of makes none, and gets no reply", !answered(stranger) && nothing.test(unmade), unmade);
+    const own = await publishAs(sharing, { ref, digest, to }, statement);
+    const shared = await until(() => answered(own)) && await opens(ref);
+    check("the same share with the right statement is made", shared === "ok", shared);
+
+    await unshareArtifact(alice.ep, { digest, ref });
+    const ending = lastOf(ARTIFACTS_UNSHARE_COMMAND)!, end = await publishAs(ending, { digest, ref: made.ref }, asBob);
+    await wait(700);
+    const kept = await opens(made.ref), over = await opens(ref);
+    check("the end of a share the broker does not state the caller of ends none, and gets no reply", !answered(end) && kept === "ok" && nothing.test(over), { kept, over });
+
+    const theirs = await publishAs(opening, { digest, ref: made.ref }, statement), mine = await publishAs(opening, { digest, ref: made.ref }, asBob);
+    const heard = (id: string) => bobs.some((m) => (JSON.parse(dec(m.data)) as { id?: string }).id === id);
+    const answeredMine = await until(() => heard(mine));
+    check("a shared file opens only on a request the broker states the reader of", answeredMine && !heard(theirs), { answeredMine });
   }
 
   // ---- what a member and the daemon's own credential may reach ----

@@ -246,16 +246,7 @@ Manager. A read that ends without the target fails the cell as not reached, and 
 is not sent.
 The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
 
-A separate dispatch-only workflow, `0.206.0 transition reading`, runs the same cell from source
-0.206.0 to a dispatched candidate twice: once with a sleeping workflow run on the hosted Manager and
-once without. It takes the commit and the Upgrade matrix run that packed its candidate, and checks
-that the downloaded candidate names that commit. Each run records fixed words: how the update was
-admitted, what the background service did to the Manager as read from its own log lines, the
-Manager version and the workflow and seat state before and after. The control passes when the
-Manager moved and the seat answered once. The workflow run is a measurement of what main does and is
-never graded as an update pass. It is not part of the release matrix.
-
-A second dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
+A separate dispatch-only workflow, `Agents server canary`, starts one real OpenCode seat on published
 0.175.3, against a loopback stand-in model, and updates it to the published release by one route
 per job: the update left waiting for the seat, a stop and start of the user service, and an update
 that stops the seat and starts it again. Each job writes one receipt of fixed words and counts: the

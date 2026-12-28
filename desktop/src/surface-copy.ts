@@ -82,6 +82,10 @@ export function surfaceOf(cause: SurfaceCause): SurfaceState {
   return { word, dot: SURFACE_DOT[word], title, description, cause };
 }
 
+/** The word beside the computer in the sidebar, where a plainer one than Working, Reconnecting or Needs you says how it is. */
+const SIDEBAR_WORD: Partial<Record<SurfaceCause, string>> = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not connected", "signed-out": "Signed out" };
+export const sidebarWord = ({ cause, word }: SurfaceState): string => SIDEBAR_WORD[cause] ?? word;
+
 /** The title when spaces need the person: `working` says a space beside them is connected. */
 export function spacesNeedYouTitle(count: number, working: boolean): string {
   if (!working) return SURFACE_COPY["spaces-need-you"].title;
