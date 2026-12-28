@@ -449,7 +449,7 @@ async function runTurn(text) {
           method: "turn/completed",
           params: {
             threadId: THREAD,
-            turn: { id: turnId, status: "failed", error: { message: "fake rate limit", codexErrorInfo: "rateLimitExceeded", willRetry: false } },
+            turn: { id: turnId, status: "failed", error: { message: '429 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', codexErrorInfo: "rateLimitExceeded", willRetry: false } },
           },
         }) +
         "\n",
@@ -619,6 +619,23 @@ async function runTurn(text) {
     notify("turn/plan/updated", { threadId: THREAD, turnId, explanation: null, plan: [{ step: "read", status: "completed" }, { step: `fix:${turnSeq}`, status: "inProgress" }] });
     await new Promise((r) => setTimeout(r, 150));
     rolloutRecord("response_item", { type: "custom_tool_call_output", call_id: `exec_${turnSeq}`, output: [{ type: "input_text", text: "Script completed" }] });
+  }
+  // KINDS: one started item of each kind of work, each with a made-up key in what it works on.
+  if (text.includes("KINDS")) {
+    const key = "private-canary-key";
+    const items = [
+      { type: "commandExecution", command: `curl -H 'x-api-key: ${key}' https://example.test`, cwd: "/w" },
+      { type: "fileChange", changes: [{ path: `/w/${key}.txt`, kind: { type: "add" }, diff: key }] },
+      { type: "webSearch", query: key, action: { type: "search", query: key } },
+      { type: "mcpToolCall", server: "files", tool: "read_file", arguments: { path: `/w/${key}` } },
+    ];
+    for (const [i, item] of items.entries()) {
+      const started = { ...item, id: `kind_${turnSeq}_${i}`, status: "inProgress" };
+      notify("item/started", { threadId: THREAD, turnId, item: started });
+      await new Promise((r) => setTimeout(r, 700));
+      notify("item/completed", { threadId: THREAD, turnId, item: { ...started, status: "completed" } });
+    }
+    journal({ ev: "kindsEnded", turnId, at: Date.now() });
   }
   // NESTED: app-server reports the script's command as item/started when it starts, and the rollout
   // records it only as an item_completed once it ends.

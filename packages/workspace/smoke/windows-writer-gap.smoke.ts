@@ -2,10 +2,13 @@
  *  fixtures follow Windows' documented defaults but were written by hand, not recorded from a
  *  machine; the real-ACL cells are win32-writer-native.smoke.ts, which runs only on Windows. */
 import { strict as assert } from "node:assert";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
-import { exactlyPrivateDir } from "../src/private-dir.js";
+import { assertWindowsHomeWriters, exactlyPrivateDir, windowsHomeAcl } from "../src/private-dir.js";
 
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
@@ -50,6 +53,65 @@ const root = dir(TRUSTED_INSTALLER, [
 const users = dir(SYSTEM, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(USERS, READ_EXECUTE, CI_OI), allow(EVERYONE, READ_EXECUTE)]);
 const profile = dir(SELF, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(SELF, FULL, CI_OI)]);
 const inherited = (owner = SELF) => dir(owner, [allow(SYSTEM, FULL, CI_OI | INHERITED), allow(ADMINS, FULL, CI_OI | INHERITED), allow(SELF, FULL, CI_OI | INHERITED)]);
+{
+  const home = "C:\\Users\\me\\AppData\\Local\\Cotal";
+  const inspect = (security: WindowsSecurity) => assertWindowsHomeWriters(home, () => ({ self: SELF, security }));
+  check(inspect(inherited()) === undefined, "a Windows home accepts an ordinary inherited list");
+  check(inspect(dir(SELF, [allow(USERS, READ_EXECUTE)])) === undefined, "a read-only grant does not stop a Windows home write");
+  const reset = /SetSecurityDescriptorSddlForm.*SetAccessControl/;
+  check(windowsHomeAcl(SELF) === `D:P(A;OICI;FA;;;${SELF})(A;OICI;FA;;;${SYSTEM})(A;OICI;FA;;;${ADMINS})`, "the repair defines only the protected, inheritable DACL");
+  for (const type of [6, 10, 12]) {
+    check(inspect(dir(SELF, [{ ...deny(USERS, MODIFY), type }])) === undefined, "an object or callback deny cannot grant write access");
+  }
+  for (const type of [5, 9]) {
+    assert.throws(() => inspect(dir(SELF, [{ ...allow(USERS, MODIFY), type }])), {
+      code: "PERMISSION_DENIED", message: /has an access entry Cotal can't read/, remedy: reset,
+    });
+    checks++;
+  }
+  for (const mask of [ADD_FILE, DELETE, DELETE_CHILD, WRITE_DAC]) {
+    assert.throws(() => inspect(dir(SELF, [allow(OTHER, mask, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+    checks++;
+  }
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(OTHER, MODIFY, INHERITED)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, [allow(OTHER, MODIFY), allow(USERS, MODIFY)])), { code: "PERMISSION_DENIED", remedy: reset });
+  checks += 2;
+  // An entry that applies only to what is inside opens every file that Cotal makes there later.
+  assert.throws(() => inspect(dir(SELF, [allow(SELF, FULL, CI_OI), allow(USERS, MODIFY, CI_OI | INHERIT_ONLY)])), {
+    code: "PERMISSION_DENIED", message: /gives Users \(S-1-5-32-545\) these rights on new items in it: write, delete; nothing was written/, remedy: reset,
+  });
+  checks++;
+  for (const [what, ace] of [["CREATOR OWNER", allow(CREATOR_OWNER, FULL, CI_OI | INHERIT_ONLY)], ["a right to read", allow(USERS, READ_EXECUTE, CI_OI | INHERIT_ONLY)],
+    ["an entry that is passed on to nothing", allow(USERS, MODIFY, INHERIT_ONLY)]] as const)
+    check(inspect(dir(SELF, [allow(SELF, FULL, CI_OI), ace])) === undefined, `a Windows home accepts ${what} for new items`);
+  assert.throws(() => inspect(dir(SELF, [], true)), /junction.*nothing was written/);
+  assert.throws(() => inspect(dir(OTHER, [])), {
+    code: "PERMISSION_DENIED", message: /owned by another account.*An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
+  });
+  const writableHome = dir(ADMINS, [allow(OTHER, MODIFY)]);
+  // A list that this account may not change can leave administrators out too, so the command takes the ownership first.
+  for (const owner of [ADMINS, SYSTEM]) assert.throws(() => inspect({ ...writableHome, owner, canChangePermissions: false }), {
+    code: "PERMISSION_DENIED", message: /nothing was written\. An administrator must run/, remedy: /takeown\.exe.*\/A.*SetAccessControl/,
+  });
+  for (const owner of [ADMINS, SYSTEM]) assert.throws(() => inspect({ ...writableHome, owner, canChangePermissions: true }), {
+    code: "PERMISSION_DENIED", message: /Run the command in PowerShell.*only this account, Windows itself and administrators have access/, remedy: /^(?!.*takeown).*SetSecurityDescriptorSddlForm.*SetAccessControl/,
+  });
+  assert.throws(() => inspect(dir(SELF, [allow(TRUSTED_INSTALLER, ADD_FILE)])), { code: "PERMISSION_DENIED", remedy: reset });
+  assert.throws(() => inspect(dir(SELF, null)), { code: "PERMISSION_DENIED", message: /Everyone.*nothing was written/, remedy: reset });
+  checks += 8;
+  const unreadable = () => { throw new Error("ACL could not be read"); };
+  const folder = mkdtempSync(join(tmpdir(), "cotal-home-"));
+  const link = `${folder}-link`;
+  try {
+    check(assertWindowsHomeWriters(folder, unreadable) === undefined, "an unreadable Windows list leaves hardening to the writer");
+    symlinkSync(folder, link, "junction");
+    assert.throws(() => assertWindowsHomeWriters(link, unreadable), /junction.*nothing was written/);
+    checks++;
+  } finally {
+    rmSync(link, { force: true });
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
 const chain = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => [
   { path: "C:\\Users\\me\\.codex\\packages\\standalone\\releases\\0.172.0\\bin\\codex.exe", security: entry },
   ...above.map((security, index) => ({ path: `ancestor-${index}`, security })),

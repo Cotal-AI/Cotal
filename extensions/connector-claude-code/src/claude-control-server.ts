@@ -178,7 +178,8 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
     const ev = ((frame as { event?: unknown }).event ?? {}) as HookEvent;
     const awaitHandoff = !forkSource && (frame as { handoff?: unknown }).handoff === true;
     if (worker.agent.quiesced) {
-      await writeReply(sock, seal(JSON.stringify(forkSource ? { ok: false } : {})), awaitHandoff);
+      const reply = forkSource ? (worker.onQuiescedForkSource?.(frame) ?? { ok: false }) : {};
+      await writeReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
       return;
     }
 

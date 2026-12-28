@@ -1456,6 +1456,7 @@ export class AppServerDriver extends EventEmitter {
             ? turn.status
             : "unknown";
         const condition = status === "failed" ? codexCondition(turn.error) : undefined;
+        if (condition) this.log(`turn ${turn.id} failed: ${JSON.stringify(turn.error)}`);
         if (!wasOwned) this.unmarkedEnd(turn.id, status);
         this.compactionTurns.delete(turn.id);
         // HOLD FIRST, decide later. While one of our `turn/start` requests is outstanding, an

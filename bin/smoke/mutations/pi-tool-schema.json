@@ -50,7 +50,7 @@
     {
       "name": "P3 the bounded continuation retry never fires (#726 defect verbatim)",
       "file": "extensions/pi/src/driver.ts",
-      "find": "      if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {\n        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);\n        this.scheduleContinuation();\n        return;\n      }\n      this.hold(\n        `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +\n          \"needs intervention: start a new turn in this session, or replace the seat.\",\n      );\n      return;",
+      "find": "      if (this.continuationAttempts < CONTINUATION_ATTEMPT_LIMIT) {\n        this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`, excerpt);\n        this.scheduleContinuation();\n        return;\n      }\n      this.hold(\n        `${reasonLabel} after ${CONTINUATION_ATTEMPT_LIMIT} automatic continuation attempts; Cotal delivery ` +\n          \"needs intervention: start a new turn in this session, or replace the seat.\",\n        excerpt,\n      );\n      return;",
       "replace": "      this.hold(`${reasonLabel}; Cotal delivery is retained until a proven clean continuation completes`);\n      return;",
       "expectRed": "the bounded continuation goes on with the retained batch once the wait is over",
       "cell": "the bounded continuation goes on with the retained batch once the wait is over",

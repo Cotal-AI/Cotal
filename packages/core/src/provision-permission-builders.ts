@@ -4,8 +4,8 @@
 import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, isTransferStream } from "./subjects.js";
-import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
-import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, MANAGER_AGENT_SKILLS_SCOPE, isSkillsOnlyScope, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
+import { DEV_OWNER, spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
+import { epCallerGrantRows, epServeGrantRows, artifactsSharerCallerCapabilities, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, MANAGER_AGENT_SKILLS_SCOPE, isSkillsOnlyScope, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
 import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
@@ -84,6 +84,18 @@ export function agentCallerPermissions(space: string, pr: MintPrincipal): Record
     throw new Error("permissionsFor(agent-caller): a lifecycleUid is required: the caller rows name it (SPEC 13.21)");
   const own = epPrincipalOwnerGrantRows(space, { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
   return { pub: { allow: own.pub }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
+}
+
+/** A service that stores files and gives each to one agent (SPEC 13.23 "Service callers"): its inbox, a request
+ *  row for each command of {@link artifactsSharerCallerCapabilities}, the reply read, and the contract read by
+ *  digest that every caller holds. It opens and lists no file, holds no presence, message, channel or serve row,
+ *  and the auth callout never mints it. */
+export function fileSharerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  if (pr.readerId !== undefined) throw new Error("permissionsFor(file-sharer): only a static mint makes it (SPEC 13.23)");
+  if (pr.owner !== DEV_OWNER) throw new Error(`permissionsFor(file-sharer): it is made only under the owner "${DEV_OWNER}", which no sign-in gives (SPEC 13.23)`);
+  if (!pr.lifecycleUid) throw new Error("permissionsFor(file-sharer): a lifecycleUid is required: the caller rows name it (SPEC 13.23)");
+  const own = epCallerGrantRows(space, artifactsSharerCallerCapabilities(), { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
+  return { pub: { allow: [...own.pub, `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
 }
 
 /** One seat's manager control view. It carries no agent messaging or delivery surface, and every
