@@ -17,7 +17,7 @@ import { connect, credsAuthenticator, PermissionViolationError, type NatsConnect
 import { Kvm } from "@nats-io/kv";
 import {
   aclBucket, aclKey, anycastSubject, beginPut, commitPut, ARTIFACTS_CAPABILITY, ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, chatStream, chatSubject, chatSubjectPrefix, closeFileSharer, composeSpaceAuth, CotalEndpoint, createBrokerAuth,
-  createSpaceAccountAuth, decodeNatsJwt, epRequestSubject, fetchArtifact, FileSharerRefused, fileSharerState, giveArtifact, idFromCreds, isReachable, mintConnectionEvictorCreds, mintCreds,
+  createSpaceAccountAuth, decodeNatsJwt, DEV_OWNER, epRequestSubject, fetchArtifact, FileSharerRefused, fileSharerState, giveArtifact, idFromCreds, isReachable, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, openFileSharer, presenceBucket, presenceKeySubject, principalKey, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
   shareArtifact, unicastRecvFilter, unicastSubject, unshareArtifact, type FileSharer, type Identity, type SecretStore,
 } from "@cotal-ai/core";
@@ -47,7 +47,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error & { code?: string; outcome?: string }) => `${e.code ?? ""} ${e.outcome ?? ""} ${e.message}`);
 const notAuthorized = (command: string) => `permission-denied not-executed ${command}: not authorized`;
-const [ANN, SERVICE] = ["ann", "service"].map((name) => `u_${name.padEnd(26, "a")}`) as [string, string];
+const ANN = `u_${"ann".padEnd(26, "a")}`;
 const GIVES = ["describe", "put-begin", "put-chunk", "put-commit", "share", "unshare"];
 
 const refRoot = mkdtempSync(join(tmpdir(), "sharer-ref-"));
@@ -79,7 +79,7 @@ const dial = async (creds: string, reconnect = true): Promise<NatsConnection> =>
 async function run(kind: Kind): Promise<void> {
   const cell = (name: string, ok: boolean, detail?: unknown) => check(`${kind}: ${name}`, ok, detail);
   const space = spaces[kind], account = accounts[kind], auth = composeSpaceAuth(broker, account);
-  const sharerOf = (actor: string, owner = SERVICE): FileSharer => ({ auth, servers, tls: false, principal: { owner, actor }, lifecycleUid: mintLifecycleUid() });
+  const sharerOf = (actor: string): FileSharer => ({ auth, servers, tls: false, actor, lifecycleUid: mintLifecycleUid() });
   const nowhere = sharerOf("nowhere"), unset = [await refusal(fileSharerState(nowhere)), await refusal(openFileSharer(nowhere, newIdentity())), await refusal(closeFileSharer(nowhere))];
   cell("a space without a rights store answers none of the three: reading, opening and closing all throw", unset.every((r) => r !== "ok"), unset);
 
@@ -111,14 +111,14 @@ async function run(kind: Kind): Promise<void> {
   await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
 
   const channel = "work.shared";
-  const agentOf = async (actor: string) => {
-    const lifecycleUid = mintLifecycleUid(), principal = { owner: ANN, actor }, id = newIdentity();
+  const agentOf = async (actor: string, owner = ANN) => {
+    const lifecycleUid = mintLifecycleUid(), principal = { owner, actor }, id = newIdentity();
     await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid }, { subscribe: [], allowSubscribe: [channel] });
     const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
     return { ep: await started({ creds, lifecycleUid, consume: undefined, allowSubscribe: [channel], card: { id: id.id, ...principal, name: actor, kind: "agent" } }), who: { ...principal, lifecycleUid } };
   };
   const service = async (s: FileSharer, id: Identity = newIdentity(), creds: string | (() => Promise<string>) = () => openFileSharer(s, id)) =>
-    started({ creds, lifecycleUid: s.lifecycleUid, card: { id: id.id, ...s.principal, name: s.principal.actor, kind: "endpoint" } });
+    started({ creds, lifecycleUid: s.lifecycleUid, card: { id: id.id, owner: DEV_OWNER, actor: s.actor, name: s.actor, kind: "endpoint" } });
   const raw = async <T,>(ep: CotalEndpoint, command: string, args: Record<string, unknown>): Promise<T> => {
     const r = await ep.invokeService(ARTIFACTS_ENDPOINT, command, args);
     if (!r.reply.ok) throw r.reply.error;
@@ -148,7 +148,7 @@ async function run(kind: Kind): Promise<void> {
   const { pub, sub } = claims.nats, contracts = `$JS.API.DIRECT.GET.EPC_${space}.cotal.${space}.epc.>`, requests = pub.allow.filter((row) => row !== contracts);
   const named = requests.map((row) => /\.artifacts\.([a-z-]+)\./.exec(row)?.[1]);
   cell("its credential names five commands of the file service and its description, under its own lifecycle, the read of a contract by its digest and two reads of its own, and ends within the hour",
-    [...new Set(named)].sort().join() === [...GIVES].sort().join() && requests.length === pub.allow.length - 1 && requests.every((row) => row.includes(`.${main.principal.owner}.${main.principal.actor}.${main.lifecycleUid}.`)) && sub.allow.length === 2 &&
+    [...new Set(named)].sort().join() === [...GIVES].sort().join() && requests.length === pub.allow.length - 1 && requests.every((row) => row.includes(`.${DEV_OWNER}.${main.actor}.${main.lifecycleUid}.`)) && sub.allow.length === 2 &&
     sub.allow[0] === `_INBOX_${mainId.id}.>` && sub.allow[1]!.includes(`.${main.lifecycleUid}.`) && claims.exp - Date.now() / 1000 <= 3600 && claims.exp - Date.now() / 1000 > 3500, { pub, sub, exp: claims.exp });
 
   const violations = async (credentials: string, act: (nc: NatsConnection) => void): Promise<string[]> => {
@@ -159,7 +159,7 @@ async function run(kind: Kind): Promise<void> {
     await wait(300);
     return seen;
   };
-  const me = { owner: main.principal.owner, actor: main.principal.actor, uid: main.lifecycleUid };
+  const me = { owner: DEV_OWNER, actor: main.actor, uid: main.lifecycleUid };
   const request = (endpoint: string, command: string, caller = me) => epRequestSubject(space, { route: { mode: "one" }, endpoint, command, caller, nonce: randomBytes(16).toString("hex") });
   const others = ARTIFACTS_COMMANDS.filter((c) => !GIVES.includes(c));
   const publishes = [
@@ -197,7 +197,7 @@ async function run(kind: Kind): Promise<void> {
   {
     const s = sharerOf("ending"), id = newIdentity();
     await openFileSharer(s, id);
-    const nc = await dial(await mintCreds(auth, id, "file-sharer", { principal: s.principal, lifecycleUid: s.lifecycleUid, expiresInSeconds: 3 }), false);
+    const nc = await dial(await mintCreds(auth, id, "file-sharer", { principal: { owner: DEV_OWNER, actor: s.actor }, lifecycleUid: s.lifecycleUid, expiresInSeconds: 3 }), false);
     const connected = !nc.isClosed(), cut = await Promise.race([nc.closed().then(() => true), wait(8000).then(() => false)]);
     cell("the broker cuts a connection when its credential ends, while the lifecycle is still open", connected && cut && await fileSharerState(s) === "open", { connected, cut });
   }
@@ -218,7 +218,11 @@ async function run(kind: Kind): Promise<void> {
   await closeFileSharer(early);
   cell("a lifecycle that is closed before it was opened does not open", await fileSharerState(early) === "closed" && await isClosed(early));
   const next = { ...main, lifecycleUid: mintLifecycleUid() }, successor = await service(next);
-  cell("the same service opens again under a new lifecycle", (await putArtifact(successor, randomBytes(200), meta)).size === 200);
+  const lasting = sharerOf("lasting"), gave = await giveArtifact(await service(lasting), randomBytes(400), meta, ann.who);
+  await closeFileSharer(lasting);
+  const heir = await service({ ...lasting, lifecycleUid: mintLifecycleUid() }), touched = await refusal(unshareArtifact(heir, { digest: gave.part.digest, ref: gave.part.ref }));
+  cell("the same service opens again under a new lifecycle, which cannot end a share of the one before", (await putArtifact(successor, randomBytes(200), meta)).size === 200 &&
+    touched === "not-found not-executed unshare: nothing is shared with you under that ref" && await opens(ann, gave.part.digest, gave.part.ref), touched);
 
   // ---- races and mistakes ----
   const raced = await Promise.all(Array.from({ length: 20 }, async (_, i) => {
@@ -232,7 +236,7 @@ async function run(kind: Kind): Promise<void> {
   const both = await refusal(putArtifact(successor, randomBytes(200), meta));
   await closeFileSharer(twin);
   cell("two open lifecycles of one service are both refused until one is closed", both.startsWith("failed-precondition not-executed put-begin: two live lifecycles") && await refusal(putArtifact(successor, randomBytes(200), meta)) === "ok", both);
-  const agentRow = { ...main, principal: { owner: ANN, actor: "one" }, lifecycleUid: ann.who.lifecycleUid }, rowOf = async () => (await acls.get(aclKey(principalKey(ANN, "one").key, ann.who.lifecycleUid)))!;
+  const local = await agentOf("reader", DEV_OWNER), agentRow = { ...main, ...local.who }, rowOf = async () => (await acls.get(aclKey(principalKey(DEV_OWNER, "reader").key, local.who.lifecycleUid)))!;
   const was = await rowOf(), taken = await openFileSharer(agentRow, newIdentity()).then(() => "opened", (e: unknown) => e instanceof FileSharerRefused ? e.code : String(e)), is = await rowOf();
   cell("an agent's lifecycle is not opened as a file sharer, and its rights stay as they were", taken === "not-a-file-sharer" && was.revision === is.revision, taken);
 }

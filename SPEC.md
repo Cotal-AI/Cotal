@@ -9638,8 +9638,8 @@ Neither token decides which files its holder can open: the server checks each fe
 caller can read at that moment.
 
 **Service callers.** The space's issuance authority MAY issue the credential profile `file-sharer` to a
-service that stores files and gives each to one agent. It MUST bind the credential to a principal and a
-lifecycle of the service's own in that space. The credential holds request rows for `put-begin`,
+service that stores files and gives each to one agent. It MUST bind the credential to an actor of the
+service's own under the reserved owner `local`, which no sign-in gives, and to one lifecycle. The credential holds request rows for `put-begin`,
 `put-chunk`, `put-commit`, `share` and `unshare` and for this endpoint's `describe`, their reply read, the
 read of an endpoint contract by its digest (§13.7) and its own inbox. It MUST grant no other request row
 and carry no capability token. In that space its principal MUST NOT be authorized to spawn agents, start
