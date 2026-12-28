@@ -88,6 +88,8 @@ jobs:
       # reap) + authenticated control-plane seams. Deterministic, broker-free.
       - name: Windows launch + control-plane matrix (smoke:windows)
         run: pnpm smoke:windows
+      - name: OpenCode npm shim
+        run: pnpm exec tsx extensions/connector-opencode/smoke/windows-npm-program.smoke.ts
       - name: Update crash and npm descendant barriers
         run: pnpm smoke:update-concurrency
       - name: Release archive check with an npm.cmd that never exits

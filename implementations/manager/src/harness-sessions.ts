@@ -12,7 +12,7 @@ import { EpEnvelopeError, LOCAL_FORK_SNAPSHOT_MAX_BYTES, loadCotalConfig, Projec
 import { isCommandFailure, isTrustedProject, openFolderWriterGap } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ExecutionRuntime } from "./runtime/index.js";
-import { readLocalForkSource, type LiveForkPin } from "./control-fork-source.js";
+import { listLocalForkSource, readLocalForkSource, type LiveForkPin } from "./control-fork-source.js";
 
 /** The prefix every handle starts with. A legacy plain `resume` value never takes it. */
 export const SESSION_HANDLE_PREFIX = "ncs1_";
@@ -58,6 +58,7 @@ interface HandleBinding {
   /** The session's `updatedAt` as listed, or empty when it gave none. */
   snapshot: string;
   live?: LiveForkPin;
+  fileBytes?: number;
   expiresAt: number;
   /** The spawn request that took the handle, so a retry of that same request resolves it again and
    *  no other request does. It is set before the native record is read again, so two requests
@@ -73,6 +74,7 @@ interface Page {
   cwd: string;
   store: string;
   live?: LiveForkPin;
+  fileBytes?: number;
   rest: SavedSessionInfo[];
   limit: number;
   expiresAt: number;
@@ -235,10 +237,13 @@ export class HarnessSessions {
       if (!connector.supportsSnapshotFork)
         return { ...modes, sessions: { supported: false, reason: `${agent} does not offer a live fork source` } };
       const live = args.source as LiveForkPin;
-      const prepared = await this.liveSource(live, caller.owner, agent, cwd);
-      if (!prepared) return { ...modes, sessions: { supported: false, reason: "the selected live session is not available for a fork" } };
+      const source = this.host.liveControl(live, caller.owner, agent, cwd);
+      const prepared = source && await listLocalForkSource(source, cwd, live.runtimeId, connector.supportsFileSnapshotFork === true);
+      if (!prepared || this.host.liveControl(live, caller.owner, agent, cwd) !== source)
+        return { ...modes, sessions: { supported: false, reason: "the selected live session is not available for a fork" } };
+      if ("refusal" in prepared) return { ...modes, sessions: { supported: false, reason: prepared.refusal } };
       const row = { id: prepared.sessionId, revision: prepared.revision, title: "Current session", state: "active" } as const;
-      return { ...modes, ...this.page({ caller, connector: agent, cwd, store: `live:${live.runtimeId}`, live, rest: [row], limit, expiresAt: 0 }) };
+      return { ...modes, ...this.page({ caller, connector: agent, cwd, store: `live:${live.runtimeId}`, live, fileBytes: prepared.fileBytes, rest: [row], limit, expiresAt: 0 }) };
     }
     if (!connector.sessions)
       return { ...modes, sessions: { supported: false, reason: `the ${agent} connector does not list saved sessions` } };
@@ -268,11 +273,13 @@ export class HarnessSessions {
     return { ...modes, ...this.page({ caller, connector: agent, cwd, store: listed.store, rest: rows, limit, expiresAt: 0 }) };
   }
 
-  private async liveSource(pin: LiveForkPin, owner: string, agent: string, cwd: string, revision?: string) {
+  private async liveSource(pin: LiveForkPin, owner: string, agent: string, cwd: string, revision: string, file?: number) {
     const endpoint = this.host.liveControl(pin, owner, agent, cwd);
     if (!endpoint) return undefined;
-    const reply = await readLocalForkSource(endpoint, cwd, pin.runtimeId, revision);
-    return this.host.liveControl(pin, owner, agent, cwd) === endpoint ? reply : undefined;
+    const reply = await readLocalForkSource(endpoint, cwd, pin.runtimeId, revision, file);
+    if (this.host.liveControl(pin, owner, agent, cwd) === endpoint) return reply;
+    if (reply && !("refusal" in reply)) reply.snapshotFile?.close();
+    return undefined;
   }
 
   /** The seat modes this launch catalog offers, or nothing for a connector without a selector. A
@@ -316,7 +323,7 @@ export class HarnessSessions {
     const items = shown.map((s) => {
       const handle = `${SESSION_HANDLE_PREFIX}${token(24)}`;
       this.handles.set(handle, { caller: listing.caller, connector: listing.connector, cwd: listing.cwd, store: listing.store, sessionId: s.id,
-        revision: s.revision, snapshot: s.updatedAt ?? "", ...(listing.live && { live: listing.live }), expiresAt });
+        revision: s.revision, snapshot: s.updatedAt ?? "", ...(listing.live && { live: listing.live, fileBytes: listing.fileBytes }), expiresAt });
       return { handle, title: s.title, state: s.state, ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}) };
     });
     if (rest.length === 0) return { sessions: { supported: true, items } };
@@ -373,14 +380,20 @@ export class HarnessSessions {
     bound.boundTo = requestId;
     if (bound.live) {
       if (!opts.connector.supportsSnapshotFork) return { refusal: "resume: this connector no longer accepts a live fork source" };
-      const capture = await this.liveSource(bound.live, bound.caller.owner, bound.connector, bound.cwd, bound.revision);
-      if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) return { refusal: stale };
-      if (bound.boundTo !== requestId) return { refusal: taken };
-      if (!capture?.snapshot || capture.sessionId !== bound.sessionId) {
+      if (bound.fileBytes !== undefined && !opts.connector.supportsFileSnapshotFork) return { refusal: "resume: this connector no longer accepts a live fork file" };
+      const capture = await this.liveSource(bound.live, bound.caller.owner, bound.connector, bound.cwd, bound.revision, bound.fileBytes);
+      const result = capture && !("refusal" in capture) ? capture : undefined;
+      let refusal: string | undefined;
+      if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) refusal = stale;
+      else if (bound.boundTo !== requestId) refusal = taken;
+      else if (!result || (!result.snapshot && !result.snapshotFile) || result.sessionId !== bound.sessionId) {
         this.handles.delete(handle);
-        return { refusal: "resume: the live source changed or is no longer available; list the session again (harness-sessions)" };
+        refusal = capture && "refusal" in capture ? `resume: ${capture.refusal}` :
+          "resume: the live source changed or is no longer available; list the session again (harness-sessions)";
       }
-      return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision, snapshot: capture.snapshot }) };
+      if (refusal !== undefined) { result?.snapshotFile?.close(); return { refusal }; }
+      return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision,
+        ...(result?.snapshotFile ? { snapshotFile: result.snapshotFile } : { snapshot: result?.snapshot }) }) };
     }
     if (!opts.connector.sessions) return { refusal: "resume: this connector no longer lists saved sessions" };
     // Revalidate against the native record now, so a session removed or written since it was listed,
