@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
+import { MCP_LOOK_AGAIN_ENV } from "./mcp-consent.js";
 import { readMaterial } from "./session-env.js";
 import { seatGuidance } from "./skill-sync.js";
 
@@ -36,6 +37,8 @@ export interface AgentConfig {
   acceptedToken?: string;
   /** Manager selected by the launcher. User-mode control calls request authority for this instance. */
   managerInstanceId?: string;
+  /** What to read again before an MCP server from Cloud is added, as the Manager named it at launch. */
+  mcpLookAgain?: string;
   /** The loaded static credential carries the launcher-pinned baseline self routes. Absent and false
    *  keep class-only credentials on their existing route. */
   staticManagerInstancePinned?: boolean;
@@ -200,8 +203,8 @@ function endpointsEnv(v: string): PersonaEndpoint[] {
   return parsePersonaEndpoints(raw, "COTAL_ENDPOINTS")!;
 }
 
-/** A launcher-resolved list: `undefined` only when the variable is unset. A set but empty one is a
- *  launcher that resolved no channels, which must not fall back to the persona file. */
+/** A launcher-resolved list: `undefined` only when the variable is unset. A set but empty one
+ *  overrides the persona list. */
 function envList(v: string | undefined): string[] | undefined {
   return v === undefined ? undefined : splitList(v);
 }
@@ -305,11 +308,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
   // Read set: env > persona file > join link. No implicit channel at the end of that chain — a
   // session whose launcher, persona and link all name none joins none (DM-reachable, not on `general`).
   const resolvedSubscribe = envList(env.COTAL_SUBSCRIBE) ?? def?.subscribe ?? link?.channels ?? [];
+  const launcherAllowSub = envList(env.COTAL_ALLOW_SUBSCRIBE);
   // Resolved against the FINAL read set, not the file's: an env `COTAL_SUBSCRIBE` can replace the
   // persona's list, and the loader only checked the file against itself.
   let resolvedAllowSub: string[];
   try {
-    resolvedAllowSub = resolveReadAcl(resolvedSubscribe, envList(env.COTAL_ALLOW_SUBSCRIBE) ?? def?.allowSubscribe);
+    resolvedAllowSub = resolveReadAcl(resolvedSubscribe, launcherAllowSub ?? def?.allowSubscribe);
   } catch (e) {
     throw new Error(`COTAL config: ${(e as Error).message}`);
   }
@@ -320,8 +324,11 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
   // against the file's read set, but an env override of allowSubscribe could have moved that boundary:
   // each must be a concrete channel within the (resolved) read ACL (allowSubscribe), and quiet/muted disjoint.
   const qEnv = splitList(env.COTAL_QUIET), mEnv = splitList(env.COTAL_MUTED);
-  const resolvedQuiet = qEnv.length ? qEnv : (def?.quiet ?? []);
-  const resolvedMuted = mEnv.length ? mEnv : (def?.muted ?? []);
+  // A persona may name preferences for channels that the launch does not grant.
+  const personaAttention = (channels: string[] = []) => launcherAllowSub === undefined
+    ? channels : channels.filter((channel) => channelInAllow(resolvedAllowSub, channel));
+  const resolvedQuiet = qEnv.length ? qEnv : personaAttention(def?.quiet);
+  const resolvedMuted = mEnv.length ? mEnv : personaAttention(def?.muted);
   const bothModes = resolvedQuiet.filter((c) => resolvedMuted.includes(c));
   if (bothModes.length) throw new Error(`COTAL config: channel(s) [${bothModes.join(", ")}] are in both quiet and muted`);
   for (const [field, chans] of [["quiet", resolvedQuiet], ["muted", resolvedMuted]] as const)
@@ -430,6 +437,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     backfillFloor,
     acceptedToken,
     managerInstanceId,
+    ...(env[MCP_LOOK_AGAIN_ENV] ? { mcpLookAgain: env[MCP_LOOK_AGAIN_ENV] } : {}),
     ...(staticManagerInstancePinned ? { staticManagerInstancePinned: true } : {}),
     creds: boundedCreds ? async () => readFileSync(credsPath!, "utf8") : initialCreds,
     userAuth,
@@ -437,12 +445,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     ...(displayName !== undefined && displayName !== name ? { displayName } : {}),
     ...(envFlag(env, "COTAL_AUTO_NAME") === true && displayName === undefined ? { autoName: true } : {}),
     // Untrimmed: a role is an address, so the endpoint refuses a padded one rather than routing it.
-    role: env.COTAL_ROLE || def?.role || undefined,
+    role: env.COTAL_ROLE === undefined ? def?.role : env.COTAL_ROLE || undefined,
     description: def?.description,
     tags: def?.tags,
     guidance: seatGuidance(env),
     meta: def?.meta,
-    capabilities: splitList(env.COTAL_CAPABILITIES).length ? splitList(env.COTAL_CAPABILITIES) : def?.capabilities,
+    capabilities: envList(env.COTAL_CAPABILITIES) ?? def?.capabilities,
     endpoints: env.COTAL_ENDPOINTS !== undefined ? endpointsEnv(env.COTAL_ENDPOINTS) : def?.endpoints,
     model: env.COTAL_MODEL?.trim() || undefined,
     variant: env.COTAL_VARIANT?.trim() || undefined,

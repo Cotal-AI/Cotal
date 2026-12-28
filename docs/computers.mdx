@@ -41,7 +41,9 @@ Desktop bundles the Cotal CLI, Node.js, and npm. You don't need to install them 
 
 If a space doesn't connect, its row says why and when Cotal tries again. **Try now** doesn't wait for that. You can turn a space off at any time, also while it connects. If agents are running from it, Desktop asks first and names them. While a space that you just turned on connects, **Cancel** ends the wait at once. The space goes off again if its agent host hasn't been started yet and nobody has switched the space since. Otherwise it stays on, and its row says so. On a server that keeps no list of your computers, **Cancel** only ends the wait.
 
-You can turn a space on before an agent app is installed. The space's row then says what is missing, and **Set up agent apps** opens the page where you install one.
+**Home** lists every space of your account. To make the list shorter, choose **Hide** on a space that is off. That changes nothing in the space itself, only what this computer shows. The end of the list says how many spaces are hidden, and **Show** brings them into view. A hidden space is back on the list once it is turned on. To leave a space for good, choose **Leave space** in its settings in Cloud, under **General**.
+
+You can turn a space on before an agent app is installed. The space's row then says what is missing, and **Set up agent apps** opens the page where you install one. If the space doesn't answer when you turn it on, Desktop keeps asking until it does, or until you press **Cancel**.
 
 Everything you start in Desktop runs in the background on its own row, with a way out beside it. **Cancel** stops it, and if it had already finished or failed by then, its row says that instead. You can go to another page, install several agent apps at once, turn on a space meanwhile, or close the window. If something fails, its row says why and offers the next step. **Finish in background** appears for a change that can't be stopped once it has begun. It goes on by itself.
 
@@ -50,7 +52,9 @@ If a space needs something from you, its row says what and has one button for it
 When the background service has a problem, Cotal looks for the cause by itself. **Home** then shows what it found and a button that names the change, such as **Restart background service**. If agents would stop, it lists them and asks first.
 
 When you switch accounts, Cotal removes the previous account's space credentials it can verify and safely delete. Desktop tells you if it left files in place.
-To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, the conversation may still be able to use its space. Cotal checks again after you sign in to the same account.
+To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, a chat that is still connected may go on using its space. Cotal ends the conversation when you sign in to the same account again, and it then needs a new approval.
+
+Signing out also works when the account's server is gone or doesn't confirm it. After at most 20 seconds, Desktop signs out on this computer and says that the sign-in may stay valid at the server until it expires. It names a space that didn't confirm, since that space may still list this computer. It stays signed in only if something on this computer couldn't be finished, such as an agent host that didn't stop.
 
 <ScreenshotPlaceholder title="Spaces on this computer" description="Cotal Desktop showing a connected space with its switch on and another space with its switch off." screen="Cotal Desktop" />
 
@@ -101,6 +105,7 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 
 - Closing the Desktop window hides it in the menu bar or system tray. **Quit app (computer stays connected)** exits the app but leaves the background service running.
 - A sleeping computer can't answer launch requests. After it wakes or the network returns, Cotal reconnects on its own when the space is reachable again.
+- When the Manager on that computer is connected again, its agents try again right away. Their sessions, and a turn that is under way, go on as before.
 - **Stop background service** is different from quitting the app. It stops the service and the agents it runs, and turns off its automatic start until you start it again. It works even when Cotal can't read which agents are running.
 - The folder picker browses the agent's computer, not the one with your browser open.
 - **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.

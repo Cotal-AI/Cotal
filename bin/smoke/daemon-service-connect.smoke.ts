@@ -138,7 +138,7 @@ import {
 } from "@cotal-ai/auth";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceKey, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
-import { SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
+import { FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
@@ -5348,8 +5348,8 @@ process.stdin.once('data', () => {
             const plain = await plainCommand(...args);
             const label = flags[0] ?? "with Manager";
             check(`setup ${label} connects`, json.code === 0 && json.doc.result?.state === "connected", json);
-            check(`setup ${label} shows the skills notice in JSON`, json.doc.result?.notice === SKILLS_FROM_CLOUD_NOTICE, json.doc.result);
-            check(`setup ${label} shows the skills notice once in text`, plain.code === 0 && plain.out.split(SKILLS_FROM_CLOUD_NOTICE).length === 2, plain.out);
+            check(`setup ${label} shows the notice on Cloud in JSON`, json.doc.result?.notice === FROM_CLOUD_NOTICE, json.doc.result);
+            check(`setup ${label} shows the notice on Cloud once in text`, plain.code === 0 && plain.out.split(FROM_CLOUD_NOTICE).length === 2, plain.out);
           }
           return;
         }
@@ -9095,7 +9095,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               const account = await cli("setup", "--idp", idpUrl, "--no-browser", "--daemon-home", managedHome);
               check(`H7 account setup retains ${failure} without saving a session`, account.code === 2 && account.doc.error?.code === (failure === "unreachable" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED") && account.doc.error?.cause?.code === failure.toUpperCase() && !existsSync(join(managedHome, "idp-sessions.json")), account.doc.error?.code);
               const rejected = await cli("setup", "--space", `${ON}-missing`, "--idp", idpUrl, "--daemon-home", managedHome);
-              check(`H7 discovery ${failure} retains native reason and actionable refusal`, rejected.code === 2 && rejected.doc.error?.code === (failure === "unreachable" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED") && rejected.doc.error?.cause?.code === failure.toUpperCase() && rejected.doc.error?.remedy?.includes("daemon login"), rejected);
+              check(`H7 discovery ${failure} retains native reason and actionable refusal`, rejected.code === 2 && rejected.doc.error?.code === (failure === "unreachable" ? "DEPENDENCY_UNAVAILABLE" : "PERMISSION_DENIED") && rejected.doc.error?.cause?.code === (failure === "unreachable" ? "SIGN_IN_UNREACHABLE" : failure.toUpperCase()) && rejected.doc.error?.remedy?.includes("daemon login"), rejected);
             } finally { deviceFailure = undefined; }
           }
           const setupManaged = await cli("setup", "--space", ON, "--idp", idpUrl, "--daemon-home", managedHome);

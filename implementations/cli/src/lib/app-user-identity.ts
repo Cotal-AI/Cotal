@@ -4,7 +4,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  CONVERSATION_SELECTION_VERSIONS, CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection, type ConversationSuggested,
 } from "@cotal-ai/core";
@@ -46,6 +46,10 @@ interface SavedIdentity {
   /** Advisory capabilities the creation request carried beside `selection`. Fixed at creation and
    *  bound into the resume commitment only when present. */
   suggested?: ConversationSuggested;
+  /** Set where the authority takes version 2 and the request has a selection or may suggest one: it says that it
+   *  also reads an approval in that version. A request that asks for nothing does not say so, and refuses such an
+   *  approval. Fixed at creation, so a replay says the same as the request it repeats. */
+  selectionVersions?: readonly [1, 2];
   /** `approval` marks a request under connection approval: always one made by this version, and one
    *  saved before with no issued identity from before it is sent again. Its issued answer must
    *  carry the person's decision. */
@@ -99,8 +103,11 @@ function read(dir: string): SavedIdentity {
   if (record.proof && !record.remote) throw new Error("conversation resume proof does not name a signed-in identity");
   if (record.accountKey !== undefined && (typeof record.accountKey !== "string" || !/^[a-f0-9]{64}$/.test(record.accountKey)))
     throw new Error("conversation approval account is invalid; the saved record was retained");
-  if (record.selection !== undefined) checkConversationSelection(record.selection);
+  if (record.selection !== undefined && checkConversationSelection(record.selection).v !== 1)
+    throw new Error("the saved selection is not in version 1; the saved record was retained");
   if (record.suggested !== undefined) checkConversationSuggested(record.suggested);
+  if (record.selectionVersions !== undefined && canonicalJson(record.selectionVersions) !== canonicalJson(CONVERSATION_SELECTION_VERSIONS))
+    throw new Error("conversation selection versions are invalid; the saved record was retained");
   const pending = record.remote?.approval?.pending;
   if (pending !== undefined) checkConversationApprovalPending(pending, new URL(record.remote!.url).origin);
   return record;
@@ -114,10 +121,21 @@ function consumerGone(consumer: SavedIdentity["consumer"]): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
+/** A plain connect that said it reads version 2 is not the request of a caller that asks for nothing (`bare`), so
+ *  that caller never replays it. The other way round nothing differs: a request made without the versions, before
+ *  the mesh took them, is replayed as it was. */
+const saidMore = (record: SavedIdentity, bare: boolean): boolean => bare && record.selection === undefined && record.selectionVersions !== undefined;
+
+/** Whether a saved request, pending or approved and not claimed yet, is not the one this caller makes, for what it
+ *  suggests or says it reads. A replacement never carries a suggestion, so only an original can differ in that. */
+const suggestionDiffers = (record: SavedIdentity, expected: { suggested?: ConversationSuggested; bare: boolean }): boolean => saidMore(record, expected.bare) ||
+  (record.replaces === undefined && canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null));
+
 /** The creation body. A replay sends the same one, so its digest names the same request. */
 function creationBody(record: SavedIdentity) {
   return { v: 1 as const, requestId: record.requestId, tokenHash: record.proof || record.tokenHashOnly ? record.token : hash(record.token), label: record.label,
-    ...(record.selection ? { selection: record.selection } : {}), ...(record.suggested ? { suggested: record.suggested } : {}) };
+    ...(record.selection ? { selection: record.selection } : {}), ...(record.suggested ? { suggested: record.suggested } : {}),
+    ...(record.selectionVersions ? { selectionVersions: record.selectionVersions } : {}) };
 }
 
 /** Only a creation request the host asked to suggest for, at an authority that advertises
@@ -126,9 +144,10 @@ const suggestedFor = (authority: ConversationAuthority, suggest: boolean): boole
 
 /** An issued answer must carry the person's decision on the approval the request saw. Only the exact
  *  replay of an identity saved as issued before connection approval may carry none. */
-function approvalExpectation(remote: NonNullable<SavedIdentity["remote"]>): { required: true; id?: string } | undefined {
+function approvalExpectation(record: SavedIdentity): { required: true; id?: string; selectionV2?: boolean } | undefined {
+  const remote = record.remote!;
   if (remote.material && !remote.approval) return undefined;
-  return { required: true, ...(remote.approval?.pending ? { id: remote.approval.pending.id } : {}) };
+  return { required: true, ...(remote.approval?.pending ? { id: remote.approval.pending.id } : {}), ...(record.selectionVersions ? { selectionV2: true } : {}) };
 }
 
 /** Mark a request with no issued identity as under approval before it is sent, so every answer to it
@@ -224,7 +243,7 @@ function creationOutcome(
       `conversation identity ${what} answered HTTP ${response.status}; its original request was retained${hint}`,
       response.status >= 500 || [408, 425, 429].includes(response.status));
   }
-  return { material: checkConversationMaterial(response.body, authority, record.requestId, record.selection, approvalExpectation(remote)) };
+  return { material: checkConversationMaterial(response.body, authority, record.requestId, record.selection, approvalExpectation(record)) };
 }
 
 function request(provider: AuthProvider): NonNullable<AuthProvider["requestConversationIdentity"]> {
@@ -271,6 +290,8 @@ export async function provisionUserApp(
   target: MeshTarget, name: string, session: string | undefined, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
   baseline = false,
 ): Promise<UserAppResult> {
+  if (selection && selection.v !== 1)
+    throw new Error("a caller's own selection must be version 1; version 2 is used only where the mesh takes it, and no identity was requested");
   if (!session || !/^[A-Za-z0-9_-]{1,128}$/.test(session)) throw new Error(await noNativeSession(target));
   const root = identityRoot();
   mkSecretDir(root);
@@ -292,8 +313,8 @@ export async function provisionUserApp(
  *  grant is unknown. */
 function refuseBaselineOverSavedRecord(session: string, space: string): void {
   const root = identityRoot();
-  const settled = (record: SavedIdentity): boolean => record.state === "retiring" ||
-    (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined)));
+  const settled = (record: SavedIdentity): boolean => ending(record) ||
+    (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined && record.selectionVersions === undefined)));
   const held = !existsSync(root) ? [] : readdirSync(root).filter((entry) => {
     const dir = join(root, entry);
     if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) return false;
@@ -316,10 +337,13 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
       throw new Error(record.space === space ? "this native conversation still has a live inbox consumer; no identity was reissued"
         : "this native conversation still has a live consumer on another space; disconnect it before choosing another");
     if (record.space === space) continue;
-    if (!hasIssuedApproval(record)) retire.push(dir);
+    if (!hasIssuedApproval(record) && !await endsAtSignIn(record)) retire.push(dir);
   }
   for (const dir of retire) await retireUserApp(dir);
 }
+
+/** A sign-out left it, and its account isn't signed in here now. The next sign-in ends it, so it holds up nothing meanwhile. */
+const endsAtSignIn = async (r: SavedIdentity): Promise<boolean> => r.signOutCleanup === true && !!r.remote && await account()?.key(r.remote.idpUrl) !== r.accountKey;
 
 async function provisionOnSpace(
   target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
@@ -380,7 +404,7 @@ async function provisionRequest(
   const saved = selected.record;
   const registered = target;
   if (saved?.remote && saved.session === session) {
-    if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
+    if ((saved.accountKey && !ending(saved)) || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
     if (hasIssuedApproval(saved)) target = await resumeRegistration(saved, target);
   }
   const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(workspaceSecretStore(target.root), target.space);
@@ -399,7 +423,7 @@ async function provisionRequest(
   const root = identityRoot();
   mkSecretDir(root);
   privateDir(root);
-  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined };
+  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined, bare: !selection && !suggest };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
   const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
@@ -407,7 +431,7 @@ async function provisionRequest(
   let { reason, resumed } = chain;
   const { replaces, heldName } = chain;
   // A reconnect first finishes the previous explicit departure.
-  if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
+  if (existsSync(join(dir, RECORD)) && ending(read(dir))) {
     try { await retireUserApp(dir); }
     catch (error) {
       const message = `this conversation's previous identity is still retiring: ${(error as Error).message}. Connect again to retry it`;
@@ -424,10 +448,9 @@ async function provisionRequest(
         throw new Error("this conversation has a saved identity under different mesh pins or a different name; disconnect it before connecting again");
       if (resumed !== record.requestId && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
-      if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && record.replaces === undefined &&
-          canonicalJson(record.suggested ?? null) !== canonicalJson(expected.suggested ?? null))
+      if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
         throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
-      if (record.state === "retiring") throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
+      if (ending(record)) throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
         throw new Error("this native conversation still has a live inbox consumer; no identity was reissued");
       record.consumer = { pid: process.ppid, start: processStartToken(process.ppid) };
@@ -447,6 +470,7 @@ async function provisionRequest(
           tlsRequired: target.tlsRequired, userAuth: target.userAuth }, session,
         requestId: randomBytes(24).toString("base64url"), ...(replaces ? { replaces } : {}), label: name, token, state: "creating",
         consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}), ...(suggestedFor(authority, suggest && !replaces) ? { suggested: CONVERSATION_SUGGESTED } : {}),
+        ...(authority.selectionV2 && (selection || suggest) ? { selectionVersions: CONVERSATION_SELECTION_VERSIONS } : {}),
         remote: { url: authority.url, idpUrl: target.userAuth!.idp.url, approval: {} },
       };
       attachResumeProof(record, authority, accountKey);
@@ -533,13 +557,11 @@ function restartNotice(record: SavedIdentity): string | undefined {
 type SavedPreparation = { reason?: string; resumed?: string; replacement?: boolean };
 
 async function prepareSavedIdentity(dir: string, expected: {
-  name: string; session: string; trust: string; selection?: ConversationSelection; suggested?: ConversationSuggested;
+  name: string; session: string; trust: string; selection?: ConversationSelection; suggested?: ConversationSuggested; bare: boolean;
 }, authority: ConversationAuthority | undefined): Promise<SavedPreparation> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
-  if (previous.state === "retiring") {
-    return {};
-  }
+  if (ending(previous)) return {};
   const selectionChanged = canonicalJson(previous.selection ?? null) !== canonicalJson(expected.selection ?? null);
   const changed = previous.label !== expected.name || selectionChanged;
   if (previous.proof) {
@@ -564,10 +586,8 @@ async function prepareSavedIdentity(dir: string, expected: {
     throw new Error(RESUME_UNAVAILABLE);
   }
   if (previous.session !== expected.session || previous.trust !== expected.trust) return {};
-  // A replacement request never carries a suggestion, so only an original request can differ in it.
-  const suggestionChanged = previous.replaces === undefined && canonicalJson(previous.suggested ?? null) !== canonicalJson(expected.suggested ?? null);
   // Resolve the old request before replacing it. If approval raced us, retire the exact identity.
-  if ((changed || suggestionChanged) && previous.state === "creating" && previous.remote && !previous.remote.material) {
+  if ((changed || suggestionDiffers(previous, expected)) && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
       throw new Error("this native conversation still has a live inbox consumer; its pending request was not replaced");
     await retire(dir, (record) => record.state === "creating" && !record.remote?.material);
@@ -586,7 +606,9 @@ function matchesApprovedRequest(record: SavedIdentity, name: string, selection?:
   if (record.label !== name) return false;
   if (!selection && record.proof) return true;
   const wanted = canonicalJson(selection ?? null);
-  return wanted === canonicalJson(record.selection ?? null) || wanted === canonicalJson(record.remote?.material?.approval?.approved ?? null);
+  const approved = record.remote?.material?.approval?.approved;
+  // A caller's selection is in version 1, which cannot name `artifacts-read`, so it never equals an approval that has it.
+  return wanted === canonicalJson(record.selection ?? null) || wanted === canonicalJson(approved ? { ...approved, v: 1 } : null);
 }
 
 /** Prefer a matching approved selection, never an identity from another space. */
@@ -604,7 +626,7 @@ async function prepareReadyApproval(dir: string, previous: SavedIdentity, author
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const current = read(dir);
-    if (current.state !== "ready" || current.requestId !== previous.requestId) return {};
+    if (current.state !== "ready" || ending(current) || current.requestId !== previous.requestId) return {};
     if (authority?.approval && matchesSavedAuthority(current, authority)) {
       checkedSavedMaterial(current, authority, "retire");
       if (mismatch) return replacementApproval("This request differs from the saved approval.");
@@ -672,7 +694,7 @@ async function savedSpaceCanResume(record: SavedIdentity): Promise<boolean> {
     const target = await resumeRegistration(record, await resolveTargetOrThrow({ space: record.space, readOnly: true }));
     if (!await isReachable(target.server)) return false;
     const authority = requireResumeAuthority(record, await discoverConversationAuthority(target));
-    checkConversationMaterial(record.remote.material, authority, record.requestId, record.selection, approvalExpectation(record.remote));
+    checkConversationMaterial(record.remote.material, authority, record.requestId, record.selection, approvalExpectation(record));
     return true;
   } catch { return false; }
 }
@@ -727,7 +749,7 @@ function requireResumeAuthority(record: SavedIdentity, authority: ConversationAu
 function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuthority, use: "connect" | "retire"): ConversationMaterial {
   const remote = record.remote!;
   if (!remote.material) throw new Error(`The saved approval has no issued identity. The saved record was retained.${FRESH_CONVERSATION}`);
-  try { return checkConversationMaterial(remote.material, authority, record.requestId, record.selection, approvalExpectation(remote), use); }
+  try { return checkConversationMaterial(remote.material, authority, record.requestId, record.selection, approvalExpectation(record), use); }
   catch (error) {
     throw new Error(`${oneLine((error as Error).message)}. The saved identity was retained.${FRESH_CONVERSATION}`, { cause: error });
   }
@@ -839,14 +861,16 @@ export const conversationSignOut: ConversationSignOut = {
     if (!existsSync(root)) return [];
     privateDir(root);
     const failures: UnconfirmedConversation[] = [];
-    for (const entry of readdirSync(root)) {
+    const entries = readdirSync(root).filter(entry => (/^[a-f0-9]{64}$/.test(entry) || isUnconfirmedDirectory(entry)) && existsSync(join(root, entry, RECORD)));
+    const wanted = (entry: string) => (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
+      && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && ending(r)));
+    // All of them are marked before the first space is asked, so one that isn't reached in time ends later and doesn't connect again.
+    await Promise.all(entries.map(entry => markSignedOut(join(root, entry), wanted(entry), signal).catch(() => { /* Reported below. */ })));
+    for (const entry of entries) {
       const dir = join(root, entry);
-      const setAside = isUnconfirmedDirectory(entry);
-      if ((!/^[a-f0-9]{64}$/.test(entry) && !setAside) || !existsSync(join(dir, RECORD))) continue;
       let failure: UnconfirmedConversation = {};
       try {
-        const matches = (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
-          && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && (r.signOutCleanup === true || r.state === "retiring")));
+        const matches = wanted(entry);
         const record = read(dir);
         if (!matches(record)) continue;
         onProgress?.();
@@ -898,7 +922,10 @@ function matchesUnconfirmed(entry: string, record: SavedIdentity): boolean {
   return record.state === "retiring" && (entry === prefix || (entry.startsWith(prefix) && /^-[a-f0-9]{16}$/.test(entry.slice(prefix.length))));
 }
 
-const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !!r.remote?.material;
+/** The person left it or signed out, so it ends first and never connects again. */
+const ending = (r: SavedIdentity): boolean => r.state === "retiring" || r.signOutCleanup === true;
+
+const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !ending(r) && !!r.remote?.material;
 
 /** Clean up dead consumers in this mesh. Issued approvals stay saved unless retirement is
  *  underway. A live or unknown consumer keeps its identity and is never locked. */
@@ -925,6 +952,25 @@ function setAside(dir: string, record: SavedIdentity, suffix = ""): void {
   save(dir, record);
   renameSync(dir, join(identityRoot(), `unconfirmed-${record.requestId}${suffix}`));
   if (process.platform !== "win32") syncFile(identityRoot());
+}
+
+/** How long a sign-out waits for a chat that is connecting right then and so holds its record. */
+const CONNECTING_MS = 5_000;
+
+async function markSignedOut(dir: string, when: (record: SavedIdentity) => boolean, signal?: AbortSignal): Promise<void> {
+  const unmarked = (record: SavedIdentity): boolean => !!record.accountKey && !record.signOutCleanup && when(record);
+  if (!unmarked(read(dir))) return;
+  let lock: ReturnType<typeof acquireLock> | undefined;
+  for (const end = Date.now() + CONNECTING_MS; !lock;) {
+    try { lock = acquireLock(`${dir}.lock`, { waitMs: 0 }); }
+    catch (error) { if (signal?.aborted || Date.now() >= end) throw error; await wait(100); }
+  }
+  try {
+    const record = read(dir);
+    if (!unmarked(record)) return;
+    record.signOutCleanup = true;
+    save(dir, record);
+  } finally { lock.release(); }
 }
 
 /** `when` is decided under the record's lock, so a consumer that reissued it in between keeps it. */
@@ -1032,7 +1078,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           record.remote.material = material;
           save(dir, record);
         }
-        material = checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), "retire");
+        material = checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record), "retire");
         const expected = new URL(`${authority.url}/${material.actor}`);
         expected.searchParams.set("lifecycleUid", assertLifecycleToken(material.lifecycleUid));
         if (material.retire.url !== expected.href) throw new Error("saved retirement URL does not name the exact lifecycle");

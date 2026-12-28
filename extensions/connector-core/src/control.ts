@@ -14,7 +14,7 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { lstatSync, unlinkSync, type Stats } from "node:fs";
 import { assertControlEndpoint, assertControlSocketDir, serverExchange, type ControlEndpoint, type SealedReply } from "@cotal-ai/core/control-exchange";
 import type { MeshAgent, InboxItem } from "./agent.js";
-import { fmtDeliveryItem, fmtItem } from "./framing.js";
+import { fmtDeliveryItem, fmtItem, injectedItem } from "./framing.js";
 import { connectorVersion } from "./connector-version.js";
 
 /** One lifecycle event, as the agent runtime delivers it on stdin. */
@@ -135,7 +135,8 @@ export function formatInjection(items: InboxItem[], options: { metadata?: boolea
   // name while carrying distinct principals. The injected frame is what a native recipient sees, so
   // it carries the same sender and message ids an inbox reader needs to answer one of them. The
   // field is connector-authored metadata, not a new reply route.
-  const format = options.metadata === false ? fmtItem : fmtDeliveryItem;
+  const render = options.metadata === false ? fmtItem : fmtDeliveryItem;
+  const format = (item: InboxItem): string => render(injectedItem(item));
   const blocks: string[] = [];
   if (live.length) {
     const head = `📨 Cotal — ${live.length} new message${live.length === 1 ? "" : "s"} from peers:`;
@@ -292,6 +293,11 @@ async function serveControlRequest(
     return;
   }
   const op = (frame as { op?: unknown }).op;
+  if (op === "retry-after-manager-recovery") {
+    const ok = Object.keys(frame).length === 1 && (agent.retryAfterManagerRecovery?.() ?? false);
+    try { sock.end(seal(JSON.stringify({ ok })).line); } catch { /* client gone */ }
+    return;
+  }
   if (op === "shutdown") {
     try {
       sock.end(seal(JSON.stringify({ ok: true })).line);
@@ -312,7 +318,7 @@ async function serveControlRequest(
   }
   if (op === "version") {
     try {
-      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion() })).line);
+      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion(), retryAfterManagerRecovery: typeof agent.retryAfterManagerRecovery === "function" })).line);
     } catch {
       /* client gone */
     }

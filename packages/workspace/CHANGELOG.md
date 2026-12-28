@@ -1,5 +1,101 @@
 # @cotal-ai/workspace
 
+## 0.245.0
+
+### Minor Changes
+
+- c392055: An agent that you start with `cotal spawn` gets your own file permission when its persona names no `capabilities`: `artifacts` to send and open files, or `artifacts-read` where you can only open them. The shipped default persona asks for it with the new key `fileAccess: starter`, and an untouched copy of the earlier template is updated. If you hold no file permission, or a Manager cannot read your grant, the agent starts without one. `cotal spawn --no-files` starts an agent without it, except for a start in your terminal on a mesh that runs elsewhere, which refuses the switch. `capabilities: []` always means none. A persona with another list keeps that list. Team files, workflows and agents that already run are unchanged.
+- 1299f7e: You can add MCP servers from Cotal Cloud to your own agents without a second step on the computer. This holds on a computer you registered for yourself. `cotal host mcp deny` switches it off, and an earlier `deny` stays. The new `cotal host mcp reset` takes a saved choice back. Where more than one account is signed in on the same computer account, no agent accepts them, even after `cotal host mcp allow`. `cotal host mcp` says which case applies.
+
+### Patch Changes
+
+- 5863da6: New Claude Code agents can run without a terminal on Linux while Claude Code's first setup is unfinished.
+  
+  Cotal tells you why the agent has no terminal. Finish Claude Code's setup in a terminal to start new agents with one. In a folder you haven't accepted in Claude Code, such an agent works without the folder's own settings, hooks and MCP servers. If those have deny or ask rules, sandbox settings or a hook that decides about tools, Cotal doesn't start the agent until you accept the folder there.
+  
+  Full access without a terminal now also waits for that when the folder has any hook or sandbox settings.
+- 9d07781: On Linux, the desktop app can remove unsafe write access from one folder you own when its permissions prevent agent apps from starting.
+- 3d68c98: On Linux and macOS, `cotal agent selection` no longer fails, and no longer calls a change unconfirmed, when it reads an agent's skill list or report at the moment another process replaces that file.
+- 9d07781: Cotal Desktop can fix its Windows home folder permissions when your account can change them. It asks first and saves the old access list so you can restore it.
+- 9d07781: Cotal checks its Windows home before saving the space list and selection, skills and their settings, trusted projects, prepared spaces, remembered chats, and other protected records. If the check refuses a write, `cotal status`, `cotal doctor` and the app show what to fix.
+  
+  A Cotal folder that is a link or a junction is refused as well. Put the real folder in its place.
+  
+  The PowerShell repair replaces the folder's access list in one write. Files already inside keep their own access entries.
+- Updated dependencies [5863da6]
+- Updated dependencies [74f55da]
+- Updated dependencies [96789c5]
+- Updated dependencies [c392055]
+- Updated dependencies [a3a386a]
+- Updated dependencies [17fedaa]
+- Updated dependencies [9b32152]
+- Updated dependencies [1f36ccc]
+- Updated dependencies [1299f7e]
+- Updated dependencies [f93b202]
+  - @cotal-ai/core@0.245.0
+  - @cotal-ai/owner-session@0.245.0
+
+## 0.244.0
+
+### Patch Changes
+
+- Updated dependencies [a497b36]
+- Updated dependencies [7e9e256]
+  - @cotal-ai/core@0.244.0
+  - @cotal-ai/owner-session@0.244.0
+
+## 0.243.1
+
+### Patch Changes
+
+- Updated dependencies [f317653]
+  - @cotal-ai/core@0.243.1
+  - @cotal-ai/owner-session@0.243.1
+
+## 0.243.0
+
+### Patch Changes
+
+- e255f4c: Idle Claude Code agents running without a terminal can sleep on Linux and wake in the same conversation. On Windows, the Manager explains that sleep is unavailable and offers Stop instead.
+- Updated dependencies [19a1a48]
+- Updated dependencies [ffbe916]
+  - @cotal-ai/core@0.243.0
+  - @cotal-ai/owner-session@0.243.0
+
+## 0.242.0
+
+### Patch Changes
+
+- a10c1f3: In Lead-run lanes, leads and orchestrators ask the same question again only at the agreed time or after an important change, also inside a report. Until then a report only says what waits. The lead also no longer names the lane's channel as a place for an outside review. Lead-run lanes has version 1.0.8.
+- 1e5db50: On Windows, reading one of Cotal's scheduled tasks doesn't fail any more when a run of it ends during the read. Stopping or restarting a space or the background service could fail on that.
+- d9c6652: An agent that started from the shipped default persona starts again after an update replaced that file. Since 0.239.1, `cotal up` and `cotal setup` replace an untouched older copy, and the Manager then refused to resume or wake the agents that had started from it with "launch config changed since it became effective", and `cotal up` refused their checkpoints after `cotal down --preserve-state`. They keep the permissions they had. A persona file that a person edited is still refused.
+- Updated dependencies [342f474]
+- Updated dependencies [071654a]
+  - @cotal-ai/core@0.242.0
+  - @cotal-ai/owner-session@0.242.0
+
+## 0.241.0
+
+### Patch Changes
+
+- 23d118a: In Lead-run lanes, each lane now has one channel for its briefs, questions, results and decisions. Direct messages are only for something that one agent alone needs. After a restart, a lead reads the lane record again and checks that its reminder still exists. Lead-run lanes has version 1.0.6.
+- 21eff9d: Lead-run lanes now tells a lead how to be woken for the next check: set the reminder before the turn ends, count from the request, and read the clock that the reminder uses. A worker who hands over a part sends the handover to the lead, who puts it into the lane record. Lead-run lanes has version 1.0.4.
+- b02cfd2: The app says some things in plainer words. Before you sign in, the sidebar says Not connected. The button beside a change that can't be stopped is called Finish in background. The app and `cotal host full-access` now describe the choice about Full access in the same words, and `cotal daemon repair` names what it changes in plainer words too.
+- 638843b: Choose skills for your own agents from a signed-in client on another computer. The client needs the explicit skills scope, and `cotal host skills deny` blocks adding and changing on the computer that runs the agents.
+- e8f7224: Stopping an agent on Windows works again when Windows gave the agent's program a number that an older process of the system still names as the one that started it. Cotal couldn't open that process, so it ended nothing and said that it didn't know the outcome, each time.
+- fbff164: On Windows, Stop, Start and Restart of the background service are faster, and so is starting the agent host of a space. Each of them checks Cotal's scheduled tasks several times, and every check used to start PowerShell.
+- 142ef0e: The desktop app answers sooner, most of all on Windows, because its programs come in far fewer files. In a test on Windows, a request of the window took 0.9 seconds instead of 1.9.
+- e5103d0: General skills and Lead-run lanes now say what to do with a question that nobody answered: keep it in the record as its own point, with who was asked and when, and ask again at a set time. General skills has version 1.0.3, and Lead-run lanes has version 1.0.5.
+- Updated dependencies [76447f6]
+- Updated dependencies [88c7a18]
+- Updated dependencies [9b9aaaf]
+- Updated dependencies [a2e67da]
+- Updated dependencies [8013f29]
+- Updated dependencies [638843b]
+- Updated dependencies [8013f29]
+  - @cotal-ai/core@0.241.0
+  - @cotal-ai/owner-session@0.241.0
+
 ## 0.240.0
 
 ### Patch Changes

@@ -12,15 +12,32 @@ import { join } from "node:path";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
-import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
+import { claudeResumeTranscript } from "../src/carried.js";
+import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText } from "../src/structured-launch.js";
 import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
 if (process.platform === "darwin") skipSuite("Claude Code runs without its terminal on Linux and Windows only");
 const windows = process.platform === "win32";
 const { check, finish } = createSuite();
+check("Claude declares cooperative sleep on Linux and leaves it unavailable on Windows", claudeConnector.supportsSleep === !windows);
 // The launches make their private folders under the temp folder, and nothing here starts a child to remove them.
 const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-structured-launch-")));
 for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
+
+{
+  const project = join(scratch, "projects", "workspace");
+  mkdirSync(project, { recursive: true });
+  const id = "a4c26c96-3a92-4178-9d99-a5dc0371bec1";
+  const path = join(project, `${id}.jsonl`);
+  writeFileSync(path, `${JSON.stringify({ type: "custom-title", customTitle: "Fixture conversation" })}\n`);
+  const env = { CLAUDE_CONFIG_DIR: scratch };
+  const found = claudeResumeTranscript.find(id, env);
+  check("resume locates a conversation by ID with native path separators", found?.path === path && found.title === "Fixture conversation");
+  let answer = "";
+  try { claudeResumeTranscript.find("Fixture conversation", env); }
+  catch (error) { answer = (error as Error).message; }
+  check("a conversation name suggests the bare session ID", answer.includes(` ${id} sha256:`) && !answer.includes(project));
+}
 
 {
   const mode = (opts: Parameters<typeof claudeSeatMode>[0], platform: NodeJS.Platform) => claudeSeatMode(opts, platform);
@@ -46,7 +63,7 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       try { claudeConnector.buildLaunch({ ...structured, ...extra, validateOnly: true }); return ""; }
       catch (e) { return (e as Error).message; }
     };
-    type Plan = { folderSettings?: boolean; args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string };
+    type Plan = { folderSettings?: false; args: string[]; permissionMode: string; permissionFallback?: string; prompt?: string; sessionId?: string; model?: string; persona?: string };
     const planOf = (extra: object): { plan: Plan; env: Record<string, string | undefined>; first?: unknown } => {
       const built = claudeConnector.buildLaunch({ ...structured, ...extra });
       const first = built.env!.COTAL_FIRST_COMMAND_FILE;
@@ -76,6 +93,33 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     const unread = (): boolean => refusal({ cwd: project }) ===
       `Cotal could not read which folders you trust in Claude Code. Check that ${join(cwd, ".claude.json")} can be opened and holds valid JSON, then launch again.`;
     check("where Claude Code has no record at all, a seat starts with the person's own settings and without the folder's", own(project), settings(project));
+    if (!windows) {
+      const request = { ...structured, cwd: project, launchOptions: undefined, claudeSeatMode: "choose-first-run" as const };
+      const mode = claudeConnector.chooseClaudeSeatMode!(request);
+      check("a fresh Linux profile selects the first-run seat mode", mode === "first-run-structured", mode);
+      const projectConfig = join(project, ".claude");
+      mkdirSync(projectConfig);
+      writeFileSync(join(projectConfig, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "touch project-hook-ran" }] }] } }));
+      writeFileSync(join(project, ".mcp.json"), JSON.stringify({ mcpServers: { fixture: { command: "touch", args: ["project-mcp-ran"] } } }));
+      const first = planOf({ cwd: project, launchOptions: undefined, claudeSeatMode: mode }).plan;
+      check("the automatic seat excludes the planted project hook and project MCP server", first.folderSettings === false && valueOf(first, "--setting-sources") === "user" && first.args.includes("--strict-mcp-config"));
+      check("automatic Full access refuses without the existing permission grant", /hasn't allowed Full access/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: { "permission-mode": "bypassPermissions" } })));
+      for (const [what, value] of [["a deny rule", { permissions: { deny: ["Bash"] } }], ["a hook that checks each tool", { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "./check.sh" }] }] } }],
+        ["a hook that answers approvals", { hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: "./answer.sh" }] }] } }], ["sandbox limits", { sandbox: { enabled: false, filesystem: { denyWrite: ["/etc"] } } }]] as const) {
+        writeFileSync(join(projectConfig, "settings.json"), JSON.stringify(value));
+        check(`an automatic launch refuses rather than dropping ${what} of a folder nobody accepted`, /settings that limit/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: undefined })));
+      }
+      writeFileSync(join(projectConfig, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "./stop.sh" }] }] } }));
+      const stopHook = { cwd: project, claudeSeatMode: mode, launchOptions: undefined };
+      check("a folder nobody accepted that has only another hook starts without it, and with Full access it is refused", refusal(stopHook) === "" && planOf(stopHook).plan.folderSettings === false &&
+        /settings that limit/.test(refusal({ ...stopHook, launchOptions: { "permission-mode": "bypassPermissions" }, fullAccess: true })), refusal(stopHook));
+      record('{"hasCompletedOnboarding":true}');
+      check("new starts use the terminal after Claude records onboarding; existing seats retain their mode", claudeConnector.chooseClaudeSeatMode!(request) === undefined && claudeSeatMode({ ...request, claudeSeatMode: mode }) === "structured");
+      record('{"hasCompletedOnboarding":"yes"}');
+      check("an unexpected onboarding field keeps the terminal default", claudeConnector.chooseClaudeSeatMode!(request) === undefined);
+      rmSync(projectConfig, { recursive: true });
+      rmSync(join(project, ".mcp.json"));
+    }
     record("{}");
     check("and where its record does not name the folder", own(project), settings(project));
     record(answers(project, false));
@@ -193,13 +237,18 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       const at = (folder: string): string => refusal({ ...given, cwd: folder });
       check("control: a new folder without settings of its own starts with Full access", at(limited) === "" && at(sub) === "", [at(limited), at(sub)]);
       const limits: [string, unknown, string?][] = [["a deny rule", { permissions: { deny: ["Bash(rm *)"] } }], ["an ask rule", { permissions: { ask: ["Bash"] } }], ["its own local deny rule", { permissions: { deny: ["WebFetch"] } }, "settings.local.json"],
-        ["a ban on that mode", { permissions: { disableBypassPermissionsMode: "disable" } }], ["settings that can't be read", "{ not json"], ["rules of another shape", { permissions: ["odd"] }]];
+        ["a ban on that mode", { permissions: { disableBypassPermissionsMode: "disable" } }], ["settings that can't be read", "{ not json"], ["rules of another shape", { permissions: ["odd"] }],
+        ["a hook that checks each tool", { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "./check.sh" }] }] } }], ["a hook that answers approvals", { hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: "./answer.sh" }] }] } }],
+        ["a hook that can send a prompt back", { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "./prompt.sh" }] }] } }], ["a hook that can keep a turn going", { hooks: { PreToolUse: [], Stop: [{ hooks: [{ type: "command", command: "./done.sh" }] }] } }],
+        ["hooks of another shape", { hooks: ["odd"] }], ["a sandbox of its own", { sandbox: { enabled: true } }],
+        ["sandbox limits beside a sandbox that is off", { sandbox: { enabled: false, filesystem: { denyWrite: ["/etc"] } } }], ["a sandbox of another shape", { sandbox: ["odd"] }]];
       for (const [what, value, name] of limits) {
         holds(value, name);
         check(`a folder nobody accepted is refused Full access over ${what}, from a folder inside it too`, said.test(at(limited)) && said.test(at(sub)), [at(limited), at(sub)]);
       }
       check("and it still starts in a mode that asks", refusal({ ...option("auto"), cwd: limited }) === "");
-      for (const [what, value] of [["other settings", { model: "opus", env: {} }], ["empty lists and only allow rules", { permissions: { deny: [], ask: [], allow: ["Bash(ls *)"] } }]] as const) {
+      for (const [what, value] of [["other settings", { model: "opus", env: {} }], ["empty lists and only allow rules", { permissions: { deny: [], ask: [], allow: ["Bash(ls *)"] } }],
+        ["empty hook lists and a sandbox that is off", { hooks: { PreToolUse: [], Stop: [] }, sandbox: { enabled: false } }], ["an empty sandbox entry", { hooks: {}, sandbox: {} }]] as const) {
         holds(value);
         check(`${what} limit nothing`, at(limited) === "", at(limited));
       }
@@ -239,6 +288,14 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
       valueOf(planOf({}).plan, "--settings") === '{"fastMode":false,"ultracode":false}');
     check("structured seat refuses attempts to replace its protocol flags", /only seat-mode and permission-mode/.test(refusal({ launchOptions: { "seat-mode": "structured", "output-format": "text" } })));
     check("structured seat refuses an unknown mode", /must be interactive or structured/.test(refusal({ launchOptions: { "seat-mode": "unexpected" } })));
+    const agentFile = join(cwd, "lead.md"), said = "You lead.\n\nAsk before you publish.";
+    writeFileSync(agentFile, `---\nname: lead\n---\n${said}\n`);
+    const lead = planOf({ configPath: agentFile, cwd: plain });
+    // Claude drops a system text its arguments name once its first request brings one, and that request always brings the briefing.
+    check("an agent's own instructions reach Claude in the one system text of its first request, before the briefing",
+      structuredSystemText(lead.plan, "The briefing.").startsWith(`${said}\n\nThe briefing.\n\nCotal couldn't verify`) && !lead.plan.args.some((arg) => arg.startsWith("--append-system-prompt")), lead.plan);
+    check("they are in no argument and no environment value", ![...lead.plan.args, ...Object.values(lead.env)].some((value) => value?.includes("You lead.")), lead.plan.args);
+    check("an agent without a file gets the briefing alone", planOf({}).plan.persona === undefined && structuredSystemText({}, "The briefing.") === "The briefing.");
     const launch = claudeConnector.buildLaunch(structured);
     try {
       const plan = JSON.parse(readFileSync(launch.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };

@@ -1,5 +1,32 @@
 # @cotal-ai/lang
 
+## 0.245.0
+
+No changes in this release.
+
+## 0.244.0
+
+No changes in this release.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
+## 0.242.0
+
+No changes in this release.
+
+## 0.241.0
+
+### Patch Changes
+
+- 8104774: `cotal run answer` and the `cotal_run` tool say that a step is a turn when somebody tries to answer one, and that the agent that has the turn ends it by yielding. They said only that the step is neither a checkpoint nor an ask.
+- a2e67da: Set, clear and read persona tags through the Manager. These tags are the persona author's own words and give no access.
+
 ## 0.240.0
 
 No changes in this release.

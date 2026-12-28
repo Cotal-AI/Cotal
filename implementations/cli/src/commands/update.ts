@@ -115,10 +115,10 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { reportUpdateNotices } from "./update-notices.js";
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
 import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
 import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
-import { reportSkillsUpdate } from "./update-skills-notice.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -787,7 +787,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       if (result !== 0) return result;
       // Only a child whose native custody survived the service boundary can verify activation.
       // Other automatic helpers retain their existing post-exit activation path.
-      if (rt.env.COTAL_AUTO_UPDATE === "1" && !independent) return reportSkillsUpdate(rt, current, 0);
+      if (rt.env.COTAL_AUTO_UPDATE === "1" && !independent) return reportUpdateNotices(rt, current, 0);
     }
     try {
       const recovery = readUpdateRecovery();
@@ -797,7 +797,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
       failUpdate(rt, "installed daemon generation", c.red(`✗ installed daemon generation: ${refusal(error)}`));
       return 1;
     }
-    return reportSkillsUpdate(rt, current, journaled ? 0 : await reconcileCurrent(current, rt, target, (ok) => ok ? 0 : 1, true));
+    return reportUpdateNotices(rt, current, journaled ? 0 : await reconcileCurrent(current, rt, target, (ok) => ok ? 0 : 1, true));
   }
 
   if (self) {

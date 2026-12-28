@@ -12,6 +12,9 @@ The wire requirements are in [SPEC §6](../SPEC.md#6-presence-and-discovery) and
 Each endpoint keeps its roster, watch freshness and write diagnosis in one internal presence component.
 Applications use the `CotalEndpoint` methods and events described here.
 
+`dmHistory({ throwOnDenied: true })` rejects if the broker refuses access to the space's DM backlog. An empty successful read
+does not represent a refusal. `dmHistoryOf()` reports a broker refusal as `denied` instead.
+
 ## Channel history [#channel-history]
 
 `channelRoutingMode()` returns `"legacy"` when all channels use CHAT and `"isolated"` when
@@ -67,7 +70,7 @@ Optional metadata has the following meaning:
 | Field | Meaning |
 |---|---|
 | `activity` | The peer's description of its current work. |
-| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. The shared connector clears it when the agent next enters `working`. Offline records omit `approval` and `input`, since an offline process waits on no one, and keep any other code. |
+| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. Everyone in the space reads its `message`, so keep a provider's or program's own text out of it: `reportedCondition` builds a condition with a fixed sentence for the code. The shared connector clears it when the agent next enters `working`. Offline records omit `approval` and `input`, since an offline process waits on no one, and keep any other code. |
 | `activeAt` | Epoch milliseconds of the last reported work event, such as a token or tool call. Missing means no work event was reported. `noteActivity` records the event locally. The next heartbeat publishes it. |
 | `statusSince` | Epoch milliseconds when either status or activity last changed. A heartbeat or repeated report leaves it unchanged. Offline records omit it because a stale heartbeat does not establish a departure time. |
 | `activitySince` | Epoch milliseconds when the current activity was set. A status change or heartbeat leaves it unchanged. |

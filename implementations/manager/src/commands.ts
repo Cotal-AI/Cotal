@@ -466,7 +466,9 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       if (typeof agentBearerExchangeUrl !== "string" || !agentBearerExchangeUrl)
         throw new Error(`registered space "${space}" has no pinned public exchange URL for retained managed agents`);
       console.error(`manager startup: requesting remote authority for ${state.instanceId}`);
-      let material = await provider.managerServiceAuthority({ ...startCall, request });
+      // The account whose sign-in proved this request, also when another one replaces it meanwhile.
+      let account: string[] | undefined, accountServer: string[] | undefined;
+      let material = await provider.managerServiceAuthority({ ...startCall, request, signedInAs: (keys, server) => { account = keys; accountServer = server; } });
       const actors = remoteManagerActors(state.instanceId);
       if (material.owner.length === 0 || material.instanceId !== state.instanceId || material.lifecycleUid !== state.lifecycleUid ||
           JSON.stringify(material.actors) !== JSON.stringify(actors))
@@ -535,6 +537,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         ...standing,
         ...keeperAuthority,
         owner: material.owner,
+        account, accountServer,
         actors,
         instanceId: state.instanceId,
         lifecycleUid: state.lifecycleUid,
@@ -612,7 +615,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           const readerMaterial = await provider.managerServiceAuthority!({
             ...providerCall,
             request: remoteManagerAuthorityRequest(state, "cli", "transferReader", {
-              registrationProof: remoteManagerRegistrationProof(material.owner, state),
+              registrationProof: retainedRegistrationProof,
               transferReader: { id: identity.id },
             }),
           });

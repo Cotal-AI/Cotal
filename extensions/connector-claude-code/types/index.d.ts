@@ -14,6 +14,7 @@ declare module 'claude-code' {
   interface PluginState {
     cotal: {
       hold: Hold;
+      modelSwitch: { session: string; model?: string; effort?: string };
     };
   }
 }

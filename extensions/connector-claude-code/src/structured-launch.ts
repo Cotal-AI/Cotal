@@ -9,7 +9,7 @@ import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { STRUCTURED_FLOOR, structuredArgs, structuredVersionRefusal } from "./structured-transport.js";
-import { claudeProfile, folderRestricts, folderTrust } from "./structured-trust.js";
+import { claudeOnboarding, claudeProfile, folderRestricts, folderTrust } from "./structured-trust.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { reopenArgs } from "./session-reopen.js";
 import { pinSession } from "./session-state.js";
@@ -38,6 +38,17 @@ export interface StructuredLaunchPlan {
   readonly model?: string;
   /** False where Claude runs without the folder's own settings, because nothing verifies that the person accepted this folder in Claude Code. */
   readonly folderSettings?: false;
+  /** The instructions in the agent's own file. They go to Claude with its first request, see {@link structuredSystemText}. */
+  readonly persona?: string;
+}
+
+/** What the agent is told where Claude runs without the folder's own settings. Nothing else shows it that rules are missing. */
+const WITHOUT_FOLDER_SETTINGS = `Cotal couldn't verify that the person accepted this folder in Claude Code. Claude Code started without project and local settings, including their deny and ask rules, and without what else the folder brings: its CLAUDE.md and rules, skills, agents, commands, hooks and MCP servers. If your work depends on one of them, say so. The person can open Claude Code in this folder and accept it there. In a repository Cotal also asks Git which folders belong to it, so Git has to be installed. Both are checked again when you are started again.`;
+
+/** Everything Cotal adds to Claude's system prompt, in one text. Claude keeps only one: the text its first request brings replaces the one
+ *  that its arguments name, so the agent's own instructions can't travel there beside the briefing. */
+export function structuredSystemText(plan: Pick<StructuredLaunchPlan, "persona" | "folderSettings">, briefing: string): string {
+  return [...(plan.persona ? [plan.persona] : []), briefing, ...(plan.folderSettings === false ? [WITHOUT_FOLDER_SETTINGS] : [])].join("\n\n");
 }
 
 /** Whether a seat runs without Claude's terminal when its launch does not say. On Windows Claude draws
@@ -48,10 +59,19 @@ function structuredByDefault(opts: Pick<FullAccessLaunch, "cwd" | "carried">, pl
 }
 
 export function claudeSeatMode(opts: FullAccessLaunch, platform: NodeJS.Platform = process.platform): "interactive" | "structured" {
+  if (opts.claudeSeatMode === "first-run-structured" || opts.claudeSeatMode === "structured") return "structured";
   const value = opts.launchOptions?.["seat-mode"];
   if (value === undefined) return structuredByDefault(opts, platform) ? "structured" : "interactive";
   if (value === "interactive" || value === "structured") return value;
   throw new Error("Claude Code seat-mode must be interactive or structured.");
+}
+
+export function firstRunStructured(opts: LaunchOpts, platform = process.platform): boolean {
+  if (opts.claudeSeatMode === "first-run-structured") return true;
+  if (platform !== "linux" || opts.claudeSeatMode !== "choose-first-run" || !opts.cwd || opts.carried || opts.resume || opts.reopenSession || opts.continueSession || opts.prompt?.trimStart().startsWith("/")
+    || Object.keys(opts.launchOptions ?? {}).some(key => key !== PERMISSION_MODE_ID)) return false;
+  const env = structuredChildEnv({ childEnvAllow: opts.envAllow ?? [], sharedServers: opts.mcpServers ?? {} });
+  return claudeOnboarding(env) === "open" && "bin" in qualifiedBinary(opts, env);
 }
 
 /** The Claude binary when its `--version` is a 2.1.x release at or above the floor, else the reason it cannot run structured mode.
@@ -89,7 +109,7 @@ function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMod
     throw new Error("This computer hasn't allowed Full access for this launch, and the seat has no terminal where Claude Code could ask. Choose Auto, Ask or Auto-approve edits.");
   }
   // A managed terminal seat starts in Auto, so a seat that is structured only because of its system does too.
-  const unchosen = named === undefined && !opts.askPermissions && opts.launchOptions?.["seat-mode"] === undefined;
+  const unchosen = named === undefined && !opts.askPermissions && (opts.launchOptions?.["seat-mode"] === undefined || opts.claudeSeatMode === "first-run-structured");
   const value = readMode(named ?? (unchosen ? "auto" : "default"));
   const modes = STRUCTURED_PERMISSION_MODES.join(", ");
   if (!value) throw new Error(`Structured Claude Code starts in one of these permission modes: ${modes}.`);
@@ -139,14 +159,17 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   const { bin } = qualified;
   const folderSettings = takesFolderSettings(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);
-  if (permissionMode === FULL_ACCESS_MODE && !folderSettings && folderRestricts(opts.cwd, nativeEnv)) {
+  if (opts.claudeSeatMode === "first-run-structured" && !folderSettings && folderRestricts(opts.cwd, nativeEnv, false)) {
+    throw new Error("This folder has Claude Code settings that limit what an agent may do. Open this folder in Claude Code and accept it before starting this agent.");
+  }
+  if (permissionMode === FULL_ACCESS_MODE && !folderSettings && folderRestricts(opts.cwd, nativeEnv, true)) {
     throw new Error("This folder has Claude Code settings that limit what an agent may do. Cotal applies them only after you accept the folder in Claude Code, and Full access doesn't start without them. Open the folder once in Claude Code and accept it, or choose another permission mode.");
   }
   const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",
     "--settings", JSON.stringify({ fastMode: false, ultracode: false, ...modeSettings(opts.modes), ...(opts.reasoningEvents ? { showThinkingSummaries: true } : {}) })];
   if (opts.model) args.push("--model", opts.model);
   if (opts.variant) args.push("--effort", opts.variant);
-  if (opts.mcpServersExclusive) args.push("--strict-mcp-config");
+  if (opts.mcpServersExclusive || opts.claudeSeatMode === "first-run-structured" && !folderSettings) args.push("--strict-mcp-config");
   if (!folderSettings) args.push("--setting-sources", "user");
   args.push(...skillPluginArgs(opts.skills));
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");
@@ -187,17 +210,16 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
     plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;
-    if (persona) plan.args.push("--append-system-prompt-file", writeLaunchArtifact(artifacts, "cotal-claude-persona-", "persona.md", persona));
     return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
       ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts), ...skillsEnv(opts.skills),
       ...materialEnv({ ...opts, control }, artifacts),
       ...seatFileEnv(plan, opts, env, artifacts),
       ...firstCommandEnv(opts.firstCommand, artifacts),
       ...claudeNamingLaunchEnv(opts, plan.prompt),
-      [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify(plan)),
+      [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify({ ...plan, ...(persona ? { persona } : {}) })),
       COTAL_CONTROL_SOCKET: control.path,
       COTAL_SPACE: opts.space,
-      ...(opts.role ? { COTAL_ROLE: opts.role } : {}),
+      ...(opts.role === undefined ? {} : { COTAL_ROLE: opts.role }),
       ...(opts.id ? { COTAL_ID: opts.id } : {}),
       ...(opts.lifecycleUid ? { COTAL_LIFECYCLE_UID: opts.lifecycleUid } : {}),
       ...(opts.managerInstanceId ? { COTAL_MANAGER_INSTANCE: opts.managerInstanceId } : {}),

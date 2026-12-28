@@ -364,7 +364,10 @@ joins one that is already running, and reports its result. See [update the deskt
 
 On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
 left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
-asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is
+asks for the system's approval. Whoever sits at the computer can check and start the plain install without a password, and so
+can one of its administrators (a member of `sudo` or `wheel`) over SSH. For anyone else the command asks for an administrator's
+password in the terminal. Without a terminal nothing starts, and the refusal gives the command an administrator can run. When the setting cannot be read, nothing
+starts and the update is refused. An update that is
 already running is joined. A run the command cannot confirm exits 3, and a check it cannot confirm says "Cotal couldn’t check
 for updates.". A run that failed because another software update held the
 package lock, and that changed nothing, is reported as a failure (exit 5) with "Another software update was running, so Cotal
@@ -403,9 +406,9 @@ When the updater cannot confirm whether its last install finished, it pauses: th
 automatic installs are on, refuse `unresolved` (exit 2) and change nothing. A check, and the scheduled run while automatic
 installs are off, still report what is available: a newer version, or that the installed one is the newest. Only the administrator
 install continues, and only while no earlier run is still active and the install lock is free; a hold or a pin still stops it. Its
-verified install ends the pause. On RPM, when the installed version is already the newest, the administrator install can't
-reinstall it, so the update stays paused until a newer version is published. An install proves itself only through the updater's
-last-installed record, so a run that ended installed without it is unconfirmed. The app says the updates are paused and offers
+verified install ends the pause. If the installed version is already the newest, the administrator can install it again to end
+the pause. An install is confirmed once its run record has ended and the last-installed pointer names it. If the updater stops
+between those writes, installs stay paused. The app says the updates are paused and offers
 Install as administrator, and offers it too when it can't read the updater's record. When the updater reports an install but the
 command cannot read its last-installed record, `cotal update` reports the update as unconfirmed (exit 3).
 
@@ -427,6 +430,10 @@ On a `.deb` package, the updater installs through `apt-get`, which waits up to f
 release the package lock. If the lock is still held, the run starts no install, writes its receipt and its run record, and
 leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no
 pause. The process holding the lock can still change the installed version afterwards.
+
+On an `.rpm` package, RPM refuses immediately if another transaction holds its lock. Cotal reports `busy` and keeps the
+previous install records when RPM confirms that refusal and a fresh read finds the same installed package. The next scheduled
+run can try again.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
@@ -653,6 +660,9 @@ On Linux, the service can also move a Manager whose terminal seats are held by s
 After a staged update, it verifies the package selected by the CLI bootstrap, even if npm still lists
 the earlier version. If that check fails, the old Manager keeps answering and the service retries
 after five minutes. A pending start, a seat held in the Manager process or unreadable work delays the move.
+When a move attempt cannot finish, the background service logs the reason. Status shows the reason
+during the retry window while the same Manager can still move. If its stop has not confirmed exit,
+status instead says it is waiting for the old Manager to exit.
 
 An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
 After the old Manager has left and before the new one has registered, a start pinned to its instance
@@ -885,8 +895,11 @@ your account change it. A link and a folder that another account owns are refuse
 advice. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
 npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
-folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
-check applies POSIX permissions only.
+folder with the same drive-root ownership and access rules. Before writing protected records,
+Cotal checks the Windows home itself (`%LOCALAPPDATA%\Cotal` by default). If another account can
+change the folder, run the PowerShell command from the error, then retry. It replaces the folder's
+access list in one write. Files already inside keep their own access entries. If the folder is a link
+or junction, use a real folder instead.
 
 If connector retention refuses because another account can delete a folder's contents, the npm
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
@@ -1110,8 +1123,9 @@ wins in every folder. An automatically adopted selection yields to the folder's 
 A space not registered here is refused before anything is dialed. The default address is never
 assumed for a credential.
 
-A `--creds` join needs a provisioned inbox and a read grant for its landing channel. For `general`,
-the space's owner mints the credential with:
+A `--creds` join needs a nonempty credential path, a provisioned inbox and a read grant for its
+landing channel. An empty path is refused with `USAGE_INVALID` before joining. Omit `--creds` to
+join without supplying a credential file. For `general`, the space's owner mints the credential with:
 
 ```bash
 cotal auth mint <name> --provision --allow-subscribe general --allow-publish general --out <file>

@@ -151,8 +151,8 @@
  * installs nothing, as before:
  *  W90 RED: deb, the administrator unit reinstalls the installed version once (APT simulates it only with --reinstall), its run
  *      ends installed, and both pointers name its run, which ends the pause;
- *  W91 RED: rpm, the administrator unit cannot reinstall the installed version, so it ends `refused unresolved` at check, installs
- *      nothing, and changes no record: the pause stays on;
+ *  W91: rpm, the administrator unit reinstalls the installed version and verifies the new RPM database entry. Both pointers
+ *      name its run, ending the pause;
  *  W92 RED: a plain install ends `refused unresolved` at check, installs nothing and changes no record;
  *  W93 RED: the timer's run with automatic installs on ends the same way;
  *  W94 control: the timer's run with automatic installs off is a check, as it is for a newer version: it ends `none` as before.
@@ -166,18 +166,16 @@
  *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
  * W80's state reached by a real worker rather than seeded. /usr/bin/mv is a wrapper (the worker's PATH is fixed, so it must be
  * there): it runs the real mv, moved to /usr/bin/mv.real, and logs each call. When the destination is runs/<INVOCATION_ID>.json
- * and that file now holds "state":"ended" and "outcome":"installed", it logs a match, and with WRAPPER_KILL_WORKER set it sends
- * SIGKILL to the worker (/run/worker.pid, as STANDIN_KILL_WORKER does) and logs the kill. R is the run installed under the
+ * and that file now holds "state":"ended" and "outcome":"installed", it logs a match. With WRAPPER_KILL_WORKER set it sends
+ * SIGKILL to the worker after the last-installed pointer is written and logs the kill. R is the run installed under the
  * wrapper, P the prior verified install. Predictions, as literals:
  *  W96 control: the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
  *      installed, stage install, changed yes; last-install.json and last-installed.json both name R. The wrapper logged at
  *      least one call, exactly one match naming R's run file, and no kill;
- *  W97 control: after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
- *      exits 137, with exactly one install; R's run file reads ended, installed, stage install, changed yes; last-install.json
- *      names R and last-installed.json still names P. The wrapper logged exactly one match and exactly one kill, both naming
- *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
+ *  W97: after P, the wrapper kills the worker after last-installed names R (R installs 0.208.0). The worker exits 137 with one
+ *      install; R's record remains running at install and both pointers name R. A plain install after it, offering 0.209.0, ends `refused
  *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
- *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
+ *      before, and the wrapper logged one kill and no match. The same cell runs W96's control in its own container.
  * The install lock, $STATE/lock, opened by root only. "nobody" is uid 65534; its open is `flock -n -s` on the lock, whose exit is 66
  * when the file cannot be opened. "The same file" is read with `-ef` against a hard link root makes to the lock before the run, in
  * the root-only folder /var/lib/cotal-lock-witness on the same filesystem, never by comparing inode numbers read apart. "The
@@ -533,11 +531,16 @@ case $name in
   rpm)
     case " $* " in
       *" -E "*) echo x86_64; exit 0 ;;
+      *" -q "*'%{DBINSTANCE}'*) printf '%s %s\n' "$installed" "$(cat /run/standin-instance 2>/dev/null || echo 1)"; exit 0 ;;
       *" -q --queryformat "*" cotal ") printf '%s' "$installed"; exit 0 ;;
       *" -qp --obsoletes "*) exit 0 ;;
       *" -qp --queryformat "*) printf 'cotal %s x86_64' "$candidate"; exit 0 ;;
-      *" -F --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
-      *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+      *" --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
+      *" -F "*|*" --replacepkgs -U "*)
+        printf 'install\n' >> /run/standin.events
+        printf '%s\n' "$candidate" > /run/standin-installed
+        echo "$(( $(cat /run/standin-instance 2>/dev/null || echo 1) + 1 ))" > /run/standin-instance
+        exit 0 ;;
     esac ;;
   rpmkeys) exit 0 ;;
   systemctl)
@@ -588,7 +591,7 @@ case $name in
     case " $* " in
       *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
       *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
-      *" --assumeno upgrade cotal-"*)
+      *" --assumeno upgrade cotal-"*|*" --assumeno reinstall cotal-"*)
         # DNF5 5.2.17's measured answers (control v2) to the exact-target decision, chosen from the labelled fixture facts: a
         # lock or an exclude naming cotal, the same package already installed, or none. A non-C locale answers in another
         # language, as a translated DNF would, so a worker that does not force the C locale reads no known answer.
@@ -597,11 +600,13 @@ case $name in
         locked=0 excluded=0
         grep -qs '^cotal-' /etc/dnf/plugins/versionlock.list && locked=1
         grep -Eqs '^excludepkgs=(.*[ ,])?cotal([ ,].*)?$' /etc/dnf/dnf.conf && excluded=1
-        if [[ $installed == "$candidate" ]]; then echo 'Nothing to do.'; exit 0
+        if [[ $installed == "$candidate" && " $* " == *" upgrade "* ]]; then echo 'Nothing to do.'; exit 0
         elif (( excluded )); then echo 'Failed to resolve the transaction:'; echo 'only excluded packages'; exit 1
         elif (( locked )); then echo 'Failed to resolve the transaction:'; echo 'only packages excluded by versionlock'; exit 1
         else
-          printf 'Package                Arch    Version                Repository          Size\nUpgrading:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n Upgrading:          1 package\nOperation aborted by the user.\n' "$candidate" "$installed"
+          action=Upgrading
+          [[ " $* " != *" reinstall "* ]] || action=Reinstalling
+          printf 'Package                Arch    Version                Repository          Size\n%s:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n %s:          1 package\nOperation aborted by the user.\n' "$action" "$candidate" "$installed" "$action"
           exit 1
         fi ;;
     esac ;;
@@ -610,8 +615,7 @@ printf 'unrecognized\n' >> /run/standin.events
 exit 1
 `;
 
-/** /usr/bin/mv for W96 and W97: the real mv, then a log line per call, a match line for this run's ended installed record, and
- *  with WRAPPER_KILL_WORKER the worker's SIGKILL right after that rename. */
+/** /usr/bin/mv for W96 and W97: log the writes, and with WRAPPER_KILL_WORKER kill after publishing last-installed.json. */
 const MV_WRAPPER = String.raw`#!/bin/bash
 /usr/bin/mv.real "$@" || exit
 dest=${"$"}{@: -1}
@@ -623,7 +627,10 @@ fi
 if [[ -n ${"$"}{INVOCATION_ID:-} && $dest == /var/lib/cotal-package-update/runs/$INVOCATION_ID.json ]] &&
    grep -qF '"state":"ended"' "$dest" && grep -qF '"outcome":"installed"' "$dest"; then
   printf 'match %s\n' "$dest" >> /run/mv.log
-  if [[ -n ${"$"}{WRAPPER_KILL_WORKER:-} ]]; then printf 'kill %s\n' "$dest" >> /run/mv.log; kill -KILL "$(cat /run/worker.pid)"; fi
+fi
+if [[ -n ${"$"}{WRAPPER_KILL_WORKER:-} && $dest == /var/lib/cotal-package-update/last-installed.json ]]; then
+  printf 'kill %s\n' "$dest" >> /run/mv.log
+  kill -KILL "$(cat /run/worker.pid)"
 fi
 exit 0
 `;
@@ -766,6 +773,8 @@ function pauseWorkerCases(): void {
       `printf '%s\\n' ${pointer("a")} > ${STATE}/last-install.json`,
       `printf '%s\\n' ${pointer(shape === "same" ? "a" : "b")} > ${STATE}/last-installed.json`,
       "touch /run/standin.log && chmod 666 /run/standin.log /run/standin.events",
+      `install -d ${STATE}/runs`,
+      `printf '%s\n' '{"kind":"cotal-linux-package-update-run","schema":1,"run":"${"a".repeat(32)}","mode":"install","started":1,"state":"ended","stage":"install","outcome":"installed","code":null,"changed":"yes","installedBefore":"0.206.0","candidate":"0.207.0","installedAfter":"0.207.0","resolvedBy":null,"ended":2}' > ${STATE}/runs/${"a".repeat(32)}.json`,
     ];
     if (shape === "text") setup.push(`echo damaged > ${STATE}/last-install.json`);
     if (shape === "link") setup.push(`ln -sfn last-installed.json ${STATE}/last-install.json`);
@@ -902,13 +911,13 @@ const names = {
   w88: "with an unresolved earlier install whose unit is reloading, the administrator unit refuses and changes no record",
   w89: "a local non-root user can write, create or replace neither pointer nor any run file",
   w90: "deb: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
-  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit refuses unresolved",
+  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
   w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
   w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
-  w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
+  w97: "a worker killed after last-installed and before its ended record leaves the next install paused",
   w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers have their modes afterwards",
   w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 as the same file",
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
@@ -1810,7 +1819,7 @@ try {
       return result && controlNone;
     }, format);
   sameVersion(names.w90, "same_version_admin_deb", "deb", "admin-install", false, "installed");
-  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "refused");
+  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "installed");
   sameVersion(names.w92, "same_version_install", "deb", "install", false, "refused");
   sameVersion(names.w93, "same_version_scheduled_on", "deb", "scheduled", false, "refused");
   sameVersion(names.w94, "same_version_scheduled_off", "deb", "scheduled", true, "none");
@@ -1908,14 +1917,15 @@ try {
     // The wrapper, a child of the worker, keeps the lock's descriptor until it exits; wait for the lock, as unresolvedU does.
     if (shell(box, `for i in $(seq 1 100); do flock -n ${STATE}/lock true && exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the install lock was not freed";
     const rInstalls = count(eventsNow(box), "install") - count(e0, "install");
-    const file = `${STATE}/runs/${r}.json`, log = mvLog(box);
-    const matches = mvCount(log, "match"), matchR = mvCount(log, "match", file), kills = mvCount(log, "kill"), killR = mvCount(log, "kill", file);
+    const pointer = `${STATE}/last-installed.json`, log = mvLog(box);
+    const matches = mvCount(log, "match"), kills = mvCount(log, "kill"), killPointer = mvCount(log, "kill", pointer);
     const lastCall = log.filter(entry => entry.startsWith("call ")).at(-1);
-    const installedR = ended(runFile(box, r), "installed", null, "install", "yes");
-    const lagging = pointerNames(json(box, `${STATE}/last-install.json`), r) && pointerNames(json(box, `${STATE}/last-installed.json`), p);
-    console.log(`  COUNT mv_wrapper_kill exit=${killed.status ?? "none"} installs=${rInstalls} installed=${installedR ? 1 : 0} last_install_names_run=${pointerNames(json(box, `${STATE}/last-install.json`), r) ? 1 : 0} last_installed_names_p=${pointerNames(json(box, `${STATE}/last-installed.json`), p) ? 1 : 0} matches=${matches} match_run=${matchR} kills=${kills} kill_run=${killR} last_call_is_run=${lastCall === `call ${file}` ? 1 : 0}`);
-    const reached = killed.status === 137 && rInstalls === 1 && installedR && lagging && matches === 1 && matchR === 1 && kills === 1 && killR === 1 &&
-      lastCall === `call ${file}`;
+    const record = runFile(box, r);
+    const running = record?.state === "running" && record.stage === "install" && record.changed === "maybe";
+    const matched = POINTERS.every(name => pointerNames(json(box, `${STATE}/${name}`), r));
+    console.log(`  COUNT mv_wrapper_kill exit=${killed.status ?? "none"} installs=${rInstalls} running=${running ? 1 : 0} matched=${matched ? 1 : 0} ended=${matches} kills=${kills}`);
+    const reached = killed.status === 137 && rInstalls === 1 && running && matched && matches === 0 && kills === 1 && killPointer === 1 &&
+      lastCall === `call ${pointer}`;
     if (!reached) return false;
     const before = records(box, r);
     const e1 = eventsNow(box);
@@ -1927,7 +1937,7 @@ try {
     const unchanged = records(box, r).every((text, i) => text === before[i]);
     const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
     const logAfter = mvLog(box);
-    const stillOnce = mvCount(logAfter, "match") === 1 && mvCount(logAfter, "kill") === 1;
+    const stillOnce = mvCount(logAfter, "match") === 0 && mvCount(logAfter, "kill") === 1;
     console.log(`  COUNT mv_wrapper_kill_then_install exit=${after.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0} match_kill_still_once=${stillOnce ? 1 : 0}`);
     if (!(terminal && installs === 0 && downloads === 0 && unchanged && stillOnce)) return false;
     // W96's control, in its own container: the same wrapper without the kill changes nothing.

@@ -801,8 +801,7 @@ export class CredentialRenewal {
         throw new Error("manager changed its active serve epoch or connection while standing renewal was in flight");
       if (REMOTE_MANAGER_IDENTITY_NAMES.some((name) => inspectCredHealth(candidate![name]).state !== "healthy"))
         throw new Error("standing candidate is no longer healthy after broker preflight");
-      serving.nc = replacement.nc;
-      serving.handle = replacement.handle;
+      this.parts.servePlane.replaceServeConnection(serving, replacement);
       this.parts.servePlane.syncClassSpawn();
       replacement = undefined;
       this.remoteSupervisorCreds = candidate.supervisor;

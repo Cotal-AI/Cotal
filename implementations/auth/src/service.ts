@@ -2,7 +2,7 @@ import { handleExchange, LOOPBACK_POLICY, ManagerSelectionRefusal } from "./serv
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 export type { ExchangePolicy } from "./service-exchange-routes.js";
 import { handleInteractiveLifecycleRetirement, handleManagedLifecycleRetirement, handleManagedLifecycleActivation, handleVerifyManagedAgentEnrollment, handleManagerInstances, handleManagerServiceAuthority, handleLocalRetainedExpiry } from "./service-manager-routes.js";
-import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
+import { LOCAL_RETAINED_EXPIRY_PATH, LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
 import { recordIssuedParentAdmission } from "./managed-parent-admission.js";
 import { isIssuedCaller, parseEpSubject } from "@cotal-ai/core";
 export { dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "./service-manager-routes.js";
@@ -101,6 +101,7 @@ import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { handleServiceManagement } from "./service-management.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
 import { SERVICE_ENDPOINT_AUTHORITY_PATH, SERVICE_ENDPOINT_HOST_PATH, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
+import { serviceRequestAdmission } from "./service-request-admission.js";
 import { openAuthLedgerScannerCandidate } from "./ledger-scanner.js";
 import { openRecordsScannerCandidate } from "./records-scanner.js";
 import { acquirePlaneClaim, makeDeliveryAdminPlaneOracle, scannerDeathCopy, standingLossCopy, planeClaimRefusal, type PlaneClaimHold, type PlaneLivenessOracle } from "./plane-claim.js";
@@ -309,14 +310,16 @@ export interface OpenAuthAuthorityPlaneOptions extends AuthServiceRuntimeOptions
    *  hold, account and actor ledger. `startup` is required and only `normal` is supported; a restore
    *  or a missing startup refuses the whole open. Absent: no engine, no discovery connection and no
    *  admission write. `callerPayload` explicitly enables actual standalone-broker payload bootstrap
-   *  from fresh host-only VARZ observer credentials; omission never enables positive caller issuance. */
-  serviceEndpoints?: { startup: NonNullable<ServiceHostOperationsOptions["startup"]>; callerPayload?: ServiceCallerPayloadBootstrap };
+   *  from fresh host-only VARZ observer credentials; omission never enables positive caller issuance.
+   *  `admitRequests` enables only the private loopback admission arm and its listing-rail copies. */
+  serviceEndpoints?: { startup: NonNullable<ServiceHostOperationsOptions["startup"]>; callerPayload?: ServiceCallerPayloadBootstrap; admitRequests?: true };
   /** SMOKE-ONLY service host hooks: the discovery registry with a kill switch for its connection,
-   *  and each effect after it opens and before the engine uses it. Production compositions never
+   *  each effect before the engine uses it, and the admission policy/actor read counters. Production compositions never
    *  set this. */
   probeServiceHost?: {
     discovery?: (d: { registry: LifecycleRegistry; kill: () => Promise<void> }) => void | Promise<void>;
     effect?: (effect: ServiceHostEffect, scope: ServiceHostEffectScope) => void | Promise<void>;
+    admitLedgerRead?: (kind: "actor" | "policy") => void;
   };
 }
 
@@ -1056,6 +1059,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const callout = calloutAuthority({
     space, issuer, dir: opts.dir, dataAccount, registry, reader: () => reader.current(), chat, gate: gateReads, recordsJsm,
     ...(verifyCallerPayload !== undefined ? { checkCallerPayload } : {}),
+    ...(opts.serviceEndpoints?.admitRequests === true ? { admitRequests: true } : {}),
     refuse: refuseIfFenced,
   });
   // A standing connection lost while the plane was still opening fails the open: the catch unwinds it.
@@ -1157,6 +1161,10 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     },
     fenced,
     ...(serviceHost !== undefined ? { serviceEndpointHost: serviceHost.handle } : {}),
+    ...(serviceHost && opts.serviceEndpoints?.admitRequests === true ? { admitServiceRequest: serviceRequestAdmission({
+      registry, reader: () => reader.current(), engine: serviceHost, issuer, dir: opts.dir, assertOpen: refuseIfFenced,
+      ...(opts.probeServiceHost?.admitLedgerRead ? { onRead: opts.probeServiceHost.admitLedgerRead } : {}),
+    }) } : {}),
     close: async () => {
       // Clean-close order (SPEC 13.13): the rail stops answering first, then scan-capable
       // clients down, then `held → released` (never released while either scanner can still
@@ -1361,6 +1369,7 @@ const ROUTES = new Map<string, RouteHandler>([
   [MANAGED_ACTIVATE_PATH, handleManagedLifecycleActivation],
   [MANAGED_RETIRE_PATH, handleManagedLifecycleRetirement],
   [LOCAL_RETAINED_EXPIRY_PATH, handleLocalRetainedExpiry],
+  [LOCAL_RETAINED_STATUS_PATH, handleLocalRetainedExpiry],
   [VERIFY_ENROLLMENT_PATH, handleVerifyManagedAgentEnrollment],
   [TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultHumanProof],
   [TOOL_RESULT_CONSENT_PATH, handleToolResultConsent],

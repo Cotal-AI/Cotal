@@ -41,6 +41,7 @@ import {
   fetchIdpJwt,
   generateSigningKey,
   IdpDeviceAuthorizationRefusedError,
+  isNotCotal,
   IdpLoginCancelled,
   IdpTokenServerError,
   IdpUnreachableError,
@@ -409,9 +410,16 @@ console.log("C2) advertised space catalog cache");
   let invalidCatalog = false;
   let foreignTrust: "idp" | "issuer" | "endpoint" | undefined;
   let advertiseCatalog = true;
+  let legacyProofRequests = 0;
+  let invalidLegacyProof = false;
   const catalogDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-"));
   let catalogBase = "";
   const catalog = createServer((req, res) => {
+    if (req.url === "/a-legacy/auth/token") {
+      legacyProofRequests++;
+      if (invalidLegacyProof) return void res.end(JSON.stringify({ token: "not-a-jwt" }));
+      return void res.writeHead(401).end();
+    }
     if (req.url === "/api/auth/token") {
       tokenRequests++;
       res.writeHead(200, {
@@ -732,6 +740,26 @@ console.log("C2) advertised space catalog cache");
   check("a valid legacy cached login learns sub lazily and discovers the catalog without re-login",
     legacy[0]?.state === "updated" && tokenRequests === beforeLegacyToken + 1 && catalogRequests === beforeLegacyCatalog + 1 && loadIdpSession(legacyDir, catalogIdp)?.sub === "cat-user",
     { legacy, tokenRequests, catalogRequests, session: loadIdpSession(legacyDir, catalogIdp) });
+  const mixedDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-mixed-"));
+  try {
+    const oldIdp = `${catalogBase}/a-legacy/auth`;
+    saveIdpSession(mixedDir, oldIdp, { token: "rejected-legacy-session", expiresAt: Date.now() / 1000 + 600 });
+    saveIdpSession(mixedDir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });
+    const signIns = join(mixedDir, "idp-sessions.json"), before = readFileSync(signIns);
+    const appliedHere: string[] = [];
+    const mixed = await prepareIdpSpaceCatalogs({ dir: mixedDir, force: true, validate, apply: result => { appliedHere.push(result.account.idpUrl); } })
+      .catch(error => ({ aborted: error instanceof Error ? error.message : String(error) }));
+    const [old, good] = Array.isArray(mixed) ? mixed : [];
+    check("a rejected legacy sign-in can't stop another account's space list",
+      old?.account.idpUrl === oldIdp && old.state === "failed" && old.sessionRejected === true && old.error?.includes("rejected the cached session") === true && old.snapshot === undefined
+      && good?.account.idpUrl === catalogIdp && good.state === "updated" && good.snapshot !== undefined && isDeepStrictEqual(appliedHere, [catalogIdp])
+      && legacyProofRequests === 1 && readFileSync(signIns).equals(before), { failure: Array.isArray(mixed) ? old?.error : mixed.aborted, states: [old?.state, good?.state], appliedHere });
+    invalidLegacyProof = true;
+    const [invalid, healthy] = await prepareIdpSpaceCatalogs({ dir: mixedDir, force: true, validate, apply: () => {} });
+    check("a malformed legacy token names its provider without exposing the token",
+      invalid?.state === "failed" && invalid.error?.includes(oldIdp) === true && !invalid.error.includes("not-a-jwt")
+      && healthy?.state === "not-modified" && readFileSync(signIns).equals(before), invalid?.error);
+  } finally { rmSync(mixedDir, { recursive: true, force: true }); }
   const lateDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-late-"));
   saveIdpSession(lateDir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });
   advertiseCatalog = false;
@@ -1175,7 +1203,12 @@ console.log("E) hostile-IdP responses");
 {
   // A subtler hang: headers flushed, then the BODY stalls — the abort fires inside res.json(),
   // outside idpFetch's catch. It must still surface the legible "idp request to …" sentence.
-  const stall = createServer((_req, res) => {
+  const stall = createServer((req, res) => {
+    if (req.url?.endsWith("/device/code")) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.write('{"error":');
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.write('{"token":"eyJ'); // partial JSON, deliberately never ended
   });
@@ -1185,6 +1218,8 @@ console.log("E) hostile-IdP responses");
   process.env.COTAL_IDP_TIMEOUT_MS = "300";
   await rejects("an IdP that stalls mid-body is a legible timeout, not a raw body-read error",
     () => fetchIdpJwt(stallBase, "sess"), "idp request to");
+  const cut = await deviceLogin({ idpUrl: stallBase, clientId: CLIENT_ID, onPrompt: () => {} }).catch((error: unknown) => error);
+  check("a refusal that stalls mid-body doesn't say what answers there", cut instanceof IdpDeviceAuthorizationRefusedError && !isNotCotal(cut), String(cut));
   if (prev === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
   else process.env.COTAL_IDP_TIMEOUT_MS = prev;
   stall.closeAllConnections();
@@ -1593,6 +1628,7 @@ console.log("Z) the token and device routes refuse a redirect");
     check(`device code route ${status}: the redirect's target gets no request`, second.hits === 0, second);
     check(`device code route ${status}: refused by name, as a refused device authorization`, refusal(code.error, status, "/device/code") &&
       code.error instanceof IdpDeviceAuthorizationRefusedError && first.poll === 0, String(code.error));
+    check(`device code route ${status}: known as an answer that isn't Cotal's`, isNotCotal(code.error), String(code.error));
   }
   for (const status of [307, 308, 302]) {
     const poll = await attempt("device token route", "poll", status, () => deviceLogin({ idpUrl: base, clientId: CLIENT_ID, onPrompt: () => {} }));

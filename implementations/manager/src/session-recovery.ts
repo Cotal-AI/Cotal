@@ -18,6 +18,8 @@ import { controlSession, controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
 import { launchPinOf, pinsSession } from "./launch-pin.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
+import { otherPerson } from "./other-person.js";
+import type { RetainedAccess } from "./retained-access.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
 import type { Manager } from "./manager.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -52,6 +54,7 @@ export interface SessionRecoveryDeps {
   recordSlotRuntime: (agent: ManagedAgent) => Promise<void>;
   refreshSeatRecord: (agent: ManagedAgent) => void;
   resumeEntryOf: (...args: Parameters<Manager["resumeEntryOf"]>) => ReturnType<Manager["resumeEntryOf"]>;
+  validateRetainedAuthority: (...args: Parameters<Manager["validateRetainedAuthority"]>) => ReturnType<Manager["validateRetainedAuthority"]>;
   watchExit: (agent: ManagedAgent) => void;
   tail: (session: AttachSession) => Promise<string>;
   stopHandle: (agent: ManagedAgent, graceful: boolean, cause: FreeSlotCause) => void;
@@ -78,6 +81,7 @@ export function sessionRecoveryDeps(m: Manager): SessionRecoveryDeps {
     recordSlotRuntime: (agent) => m["recordSlotRuntime"](agent),
     refreshSeatRecord: (agent) => m["refreshSeatRecord"](agent),
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
+    validateRetainedAuthority: (...args) => m["validateRetainedAuthority"](...args),
     watchExit: (agent) => m["watchExit"](agent),
     tail: (session) => m["tail"](session),
     stopHandle: (agent, graceful, cause) => m["stopHandle"](agent, graceful, cause),
@@ -113,7 +117,7 @@ export class SessionRecovery {
   readManagedSessionState(a: ManagedAgent):
     | { sessionId: string; status: "running" | "quit" }
     | { connector: string; status: "prompt"; prompt: string; cwd: string } {
-    const path = a.restart?.sessionStatePath;
+    const path = a.restart?.sessionStatePath ?? a.adoptedSessionStatePath;
     if (!path) throw new Error("connector supplied no session state path");
     return this.readSessionStatePath(path);
   }
@@ -236,13 +240,15 @@ export class SessionRecovery {
     const state = this.readManagedSessionState(a);
     if (state.status === "prompt")
       throw new Error(`${a.name} is waiting at a startup prompt and has no conversation to keep`);
+    if (a.adoptedSessionStatePath && state.sessionId !== a.launch.sessionId)
+      throw new Error(`${a.name}'s recorded conversation does not match the one proved during takeover`);
     if (a.agent === "hermes" && a.launch.sessionId !== undefined && state.sessionId !== a.launch.sessionId)
       throw new Error(`${a.name}'s recorded Hermes profile does not match the conversation it started with`);
     // A Claude Code seat is held to the session its launch pinned and its host proved. Its state file
     // is writable by any process of the account and follows /clear and /resume, so a change there is
     // refused, not followed, and a seat with no captured pin has no session to hold it to.
     if (!pinsSession(a.agent)) return state.sessionId;
-    const pinned = launchPinOf(a.control);
+    const pinned = a.adoptedSessionStatePath ? a.launch.sessionId : launchPinOf(a.control);
     if (pinned === undefined)
       throw new Error(`${a.name}'s session was not recorded before it started, so a Claude Code seat cannot be held to it`);
     if (state.sessionId !== pinned) {
@@ -437,10 +443,15 @@ export class SessionRecovery {
           ...(a.seed !== undefined && a.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: this.managerInstanceId } : {}),
           ...(continueSession !== undefined && { continueSession }),
         };
-        const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
         // One consent decision, read now, feeds both the launch copy and the seat's env pin.
-        const consent = decideLaunchConsent(opts);
+        const consent = decideLaunchConsent(opts, otherPerson(this.config.remoteAuthority));
         consent.opts.fullAccess = await this.deps.fullAccess(connector, consent.opts);
+        const authority = await this.refreshRestartAccess(a, stoppedSessionId);
+        const access = authority?.access;
+        if (authority) opts.role = consent.opts.role = authority.role;
+        const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), opts.role || undefined);
+        Object.assign(opts, access);
+        Object.assign(consent.opts, access);
         const spec: ScopedLaunchSpec = await connector.buildLaunch(consent.opts);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
           discardLaunchArtifacts(spec.artifacts);
@@ -463,7 +474,7 @@ export class SessionRecovery {
         launchingReplacement = true;
         spec[beforeWorkScopeLaunch] = (reference, pid) => {
           replacementWork = reference;
-          if (a.keepAfterHostRestart) this.recordReplacement(a, reference, pid, continueSession);
+          if (a.keepAfterHostRestart) this.recordReplacement(a, reference, pid, continueSession, authority);
         };
         const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody, a.agent);
         replacement = handle;
@@ -500,6 +511,8 @@ export class SessionRecovery {
         replacement = undefined;
         restart.sessionStatePath = spec.sessionStatePath ?? restart.sessionStatePath;
         restart.opts = opts;
+        if (authority) a.role = authority.role || undefined;
+        Object.assign(a.launch, access);
         restart.recovering = false;
         this.deps.refreshSeatRecord(a);
         if (continueSession !== undefined)
@@ -535,10 +548,17 @@ export class SessionRecovery {
     })();
   }
 
-  private recordReplacement(a: ManagedAgent, reference: RuntimeReference, pid?: number, sessionId?: string): void {
+  private async refreshRestartAccess(a: ManagedAgent, sessionId: string | undefined) {
+    if (a.userOwner === undefined) return undefined;
+    const entry = this.deps.resumeEntryOf(a, undefined, sessionId ?? a.launch.sessionId);
+    return this.deps.validateRetainedAuthority(entry, "restart-in-process");
+  }
+
+  private recordReplacement(a: ManagedAgent, reference: RuntimeReference, pid: number | undefined, sessionId: string | undefined, authority: { access: RetainedAccess; role?: string } | undefined): void {
+    const entry = this.deps.resumeEntryOf(a, undefined, sessionId);
     writeSeatRecord(this.config.workspaceRoot, {
       version: "cotal-seat-record/v1", instanceId: this.managerInstanceId,
-      agent: this.deps.resumeEntryOf(a, undefined, sessionId),
+      agent: authority === undefined ? entry : { ...entry, role: authority.role || undefined, launch: { ...entry.launch, ...authority.access } },
       crashes: a.restart?.crashes ?? [], supervise: a.restart?.policy,
       ...launchEvidence({ pid, workReference: reference }),
     });

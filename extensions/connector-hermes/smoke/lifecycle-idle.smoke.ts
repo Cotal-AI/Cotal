@@ -58,7 +58,11 @@ for (const field of ["command", "file_path", "path", "url", "query", "descriptio
 await hermesHookHandle(agent, { hook_event_name: "pre_tool_call", tool_name: "", tool_input: { command: "private-tool-input-canary" } });
 check("a missing tool name does not expose its arguments", calls.at(-1) === "set:working", calls.at(-1));
 
-const EXPECTED_CELLS = 18;
+await hermesHookHandle(agent, { hook_event_name: "pre_tool_call", tool_name: "terminal", tool_input: {} });
+await hermesHookHandle(agent, { hook_event_name: "approval_wait", detail: "private-tool-input-canary" });
+check("an approval wait names the tool, never what waits for approval", calls.at(-1) === "set:waiting:terminal", calls.at(-1));
+
+const EXPECTED_CELLS = 19;
 console.log(`hermes-lifecycle-idle.smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED_CELLS) { console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells`); process.exit(1); }
 process.exit(fail === 0 ? 0 : 1);

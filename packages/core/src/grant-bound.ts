@@ -56,6 +56,12 @@ export function capabilityWithin(parentScope: readonly string[], token: string):
     (token === "artifacts-read" && parentScope.includes("artifacts"));
 }
 
+/** Whether a refused delegation names the file permission as the one capability that is too much. The ledger writes
+ *  this text, and it is all that reaches the spawner: a host in between passes the text on and no detail. */
+export function refusesFilePermission(refusal: string | undefined): boolean {
+  return /\bscope \[artifacts(-read)?\] beyond \[/.test(refusal ?? "");
+}
+
 type MintExtra = Parameters<typeof permissionsFor>[3];
 
 /** Each part of a grant, with the mint options that project it alone. `project` is absent for a
@@ -143,16 +149,21 @@ export function channelCeiling(space: string, caller: EpCaller, read: readonly s
 /** How a static spawner stands toward the bound. */
 export type IssuedSpawnerStanding = "instrument" | "admin" | "bounded";
 
+/** Whether issued rows are an operator instrument's: they lack the holder's own presence key, which every agent
+ *  mint carries. The issuer writes the rows at mint, so a holder cannot claim this. */
+export function holdsNoPresenceKey(space: string, holder: { owner: string; actor: string }, permissions: IssuedSubjectPermissions): boolean {
+  return !issuedPermitsPattern(permissions.publish, presenceKeySubject(space, holder.owner, holder.actor));
+}
+
 /**
  * Classify a static spawner from its resolved evidence. An operator instrument is issued with no
- * source and holds no presence key of its own, which every agent mint carries; the issuer writes
- * both facts at mint, so neither can be claimed. An instrument and a spawner holding the admin set
- * are exempt, as an admin spawner is on the ledger. Every other spawner is bounded by its evidence.
+ * source and holds no presence key of its own; the issuer writes both facts at mint, so neither can
+ * be claimed. An instrument and a spawner holding the admin set are exempt, as an admin spawner is
+ * on the ledger. Every other spawner is bounded by its evidence.
  */
 export function issuedSpawnerStanding(evidence: IssuedEvidence): IssuedSpawnerStanding {
   const { space, owner, actor, uid, generation } = evidence.ref;
-  if (evidence.sources.length === 0 && !issuedPermitsPattern(evidence.permissions.publish, presenceKeySubject(space, owner, actor)))
-    return "instrument";
+  if (evidence.sources.length === 0 && holdsNoPresenceKey(space, { owner, actor }, evidence.permissions)) return "instrument";
   const caller = { owner, actor, uid, generation } as IssuedCaller;
   return grantOverreach(space, caller, evidence.permissions, { capabilities: ["admin"] }).length === 0 ? "admin" : "bounded";
 }

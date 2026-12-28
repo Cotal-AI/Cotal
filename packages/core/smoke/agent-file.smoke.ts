@@ -2,7 +2,8 @@
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertValidKind, composeWirePersona, loadAgentFile, saveAgentFile, type AgentDef } from "../src/agent-file.js";
+import { assertValidKind, composeWirePersona, loadAgentFile, parseAgentFileSource, saveAgentFile, takesStarterFiles, withCapabilities, type AgentDef } from "../src/agent-file.js";
+import { heldFileCapability } from "../src/endpoint-grants.js";
 import { CotalEndpoint } from "../src/endpoint.js";
 import { lowerPersonaEndpoints, parsePersonaEndpoints } from "../src/persona-endpoints.js";
 import type { EndpointKind } from "../src/types.js";
@@ -480,6 +481,35 @@ ok("the refusal reads as the rule the file broke",
   saveAgentFile(savedPath, fresh);
   ok("and the file definePersona writes loads with it, which is what a later spawn by name reads",
     JSON.stringify(loadAgentFile(savedPath).stacks) === JSON.stringify(["coding"]));
+}
+
+{
+  const none = join(dir, "none.md");
+  writeFileSync(none, "---\nname: none\nsubscribe: [team]\ncapabilities: []\n---\nBody.\n");
+  ok("an explicit empty capabilities list is still an explicit none after a save", JSON.stringify(reread(none, loadAgentFile(none)).capabilities) === "[]", loadAgentFile(none).capabilities);
+  const unnamed = join(dir, "unnamed.md");
+  writeFileSync(unnamed, "---\nname: unnamed\nsubscribe: [team]\n---\nBody.\n");
+  ok("a persona that never named capabilities still names none after a save", reread(unnamed, loadAgentFile(unnamed)).capabilities === undefined);
+  const text = "---\nname: unnamed # kept\nsubscribe: [team]\ntheme: dark\n---\n\nBody.\n", handed = withCapabilities(text, "unnamed.md", ["artifacts"]);
+  const before = parseAgentFileSource(text, "unnamed.md"), after = parseAgentFileSource(handed, "unnamed.md");
+  ok("a persona text handed on with a resolved list names that list, and nothing else in it changes", JSON.stringify(after.capabilities) === '["artifacts"]' && JSON.stringify({ ...after, capabilities: undefined }) === JSON.stringify({ ...before, capabilities: undefined }) && handed.includes("# kept") && handed.endsWith("\nBody.\n"), handed);
+  const listed = "---\r\nname: listed\r\ncapabilities: [spawn]\r\n---\r\nBody.\r\n";
+  ok("a list it names is replaced, and a text that names the same list stays as it is", JSON.stringify(parseAgentFileSource(withCapabilities(listed, "listed.md", ["spawn", "artifacts"]), "listed.md").capabilities) === '["spawn","artifacts"]' && withCapabilities(listed, "listed.md", ["spawn"]) === listed);
+  const asks = join(dir, "asks.md");
+  writeFileSync(asks, "---\nname: asks\nsubscribe: [team]\nfileAccess: starter\ncapabilities: [spawn]\n---\nBody.\n");
+  const kept = reread(asks, loadAgentFile(asks));
+  ok("fileAccess: starter stays beside the list after a save", kept.fileAccess === "starter" && JSON.stringify(kept.capabilities) === '["spawn"]', kept);
+  ok("a persona takes its starter's files when it names no capabilities or asks for them, and never beside another list, an empty one included",
+    takesStarterFiles({}) && takesStarterFiles(kept) && !takesStarterFiles({ capabilities: [] }) && !takesStarterFiles({ capabilities: ["spawn", "run"] }));
+  ok("an empty list switches the starter's files off, also beside fileAccess: starter", !takesStarterFiles({ capabilities: [], fileAccess: "starter" }));
+  const redefined = composeWirePersona({ name: "asks", prompt: "New.", capabilities: ["spawn"] }, kept), sameList = composeWirePersona({ name: "asks", prompt: "New." }, kept);
+  ok("a redefinition that names capabilities stops asking for the starter's files (control: one that names none keeps it)", redefined.fileAccess === undefined && sameList.fileAccess === "starter");
+  const refusal = (work: () => unknown): string => { try { work(); return ""; } catch (e) { return (e as Error).message; } };
+  ok("a prompt cannot ask for the starter's files", /cannot set fileAccess: starter/.test(refusal(() => composeWirePersona({ name: "w", prompt: "---\nfileAccess: starter\n---\nbody" }))));
+  writeFileSync(asks, "---\nname: asks\nfileAccess: all\n---\nBody.\n");
+  ok("another value for fileAccess is refused", /"fileAccess" must be "starter"/.test(refusal(() => loadAgentFile(asks))));
+  ok("a grant hands on sending, only opening, or no files", heldFileCapability(["spawn", "artifacts"]) === "artifacts" && heldFileCapability(["admin", "artifacts-read"]) === "artifacts-read"
+    && heldFileCapability(["artifacts-read"]) === "artifacts-read" && heldFileCapability(["spawn", "run", "admin"]) === undefined);
 }
 
 console.log(`\nagent-file yaml smoke: ${pass} passed, ${fail} failed`);

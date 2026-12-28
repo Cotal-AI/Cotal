@@ -17,7 +17,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { deleteIdpSpaceCatalog, establishIdpSession, IdpDeviceAuthorizationRefusedError, IdpLoginCancelled, IdpUnreachableError, retryConversationCleanup } from "@cotal-ai/auth";
+import { isNotCotal, deleteIdpSpaceCatalog, establishIdpSession, IdpDeviceAuthorizationRefusedError, IdpLoginCancelled, IdpUnreachableError, mcpAfterSignIn, retryConversationCleanup, withIdpSessionDir } from "@cotal-ai/auth";
 import { registerConversationSignOut } from "@cotal-ai/cli/app-user-identity";
 import { homeCotalDir, isCommandFailure, removeCatalogAccount, type KeptCatalogCredential } from "@cotal-ai/workspace";
 import type { CancelResult, LoginPrompt, LoginResult } from "./protocol.js";
@@ -36,7 +36,7 @@ const FAILURE: Record<FailReason, string> = {
   "authorization-refused": "the provider refused device authorization; check --idp uses the auth base URL and --client-id is accepted by the provider",
   refused: "the provider's answer could not be used to sign in",
 };
-const failed = (reason: FailReason): LoginResult => ({ outcome: "failed", reason, message: FAILURE[reason] });
+const failed = (reason: FailReason, error?: unknown): LoginResult => ({ outcome: "failed", reason, message: FAILURE[reason], ...(isNotCotal(error) ? { notCotal: true as const } : {}) });
 
 type Establish = typeof establishIdpSession;
 
@@ -97,11 +97,12 @@ export function createLoginCoordinator(opts: { readonly sessionDir: string; read
       }
       registerConversationSignOut();
       await retryConversationCleanup(opts.sessionDir, req.idp, r.session);
-      return { outcome: "signed-in", idp: req.idp, sub: r.sub, ...(r.label ? { label: r.label } : {}), ...(r.previousSub ? { previousSub: r.previousSub } : {}), ...(credentialsKept.length ? { credentialsKept } : {}) };
+      const mcpNotice = withIdpSessionDir(opts.sessionDir, () => mcpAfterSignIn(r.previousSub !== undefined));
+      return { outcome: "signed-in", idp: req.idp, sub: r.sub, ...(r.label ? { label: r.label } : {}), ...(r.previousSub ? { previousSub: r.previousSub } : {}), ...(credentialsKept.length ? { credentialsKept } : {}), ...(mcpNotice ? { mcpNotice } : {}) };
     } catch (e) {
       if (e instanceof IdpLoginCancelled) return { outcome: "cancelled" };
       if (e instanceof IdpUnreachableError) return failed("unreachable");
-      if (e instanceof IdpDeviceAuthorizationRefusedError) return failed("authorization-refused");
+      if (e instanceof IdpDeviceAuthorizationRefusedError) return failed("authorization-refused", e);
       // Only stock's typed local-state refusal is safe to relay. Never relay a provider error.
       if (isCommandFailure(e) && e.code === "DEPENDENCY_UNAVAILABLE")
         return { outcome: "failed", reason: "local-state-error", message: e.message, remedy: e.remedy };
@@ -109,7 +110,7 @@ export function createLoginCoordinator(opts: { readonly sessionDir: string; read
       const message = e instanceof Error ? e.message : "";
       if (message.startsWith("idp login: the sign-in was denied at the verification page")) return failed("denied");
       if (message.startsWith("idp login: the device code expired")) return failed("expired");
-      return failed("refused");
+      return failed("refused", e);
     }
   };
 

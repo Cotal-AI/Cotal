@@ -1,6 +1,7 @@
 // The OpenCode plugin's shared seams, moved verbatim from plugin.ts. plugin.ts re-exports the public
 // names so importers keep their paths.
-import { formatInjection, type MeshAgent } from "@cotal-ai/connector-core";
+import { formatUnheld, heldAmong, takeShowable, type InboxItem, type MeshAgent, type Showable } from "@cotal-ai/connector-core";
+import { OPENCODE_MODEL_MISSING, OPENCODE_SIGNED_OUT } from "./startup.js";
 
 export function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -32,12 +33,21 @@ export async function verifyServerModel(serverUrl: string, serverAuth: string, s
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) throw new Error(`opencode connector: server /provider returned HTTP ${response.status} while checking model ${selectedModel}`);
-  const listing = await response.json() as { all?: Array<{ id?: string; models?: Record<string, unknown> }> };
+  const listing = await response.json() as { all?: Array<{ id?: string; models?: Record<string, unknown> }>; connected?: unknown };
   const slash = selectedModel.indexOf("/");
   const provider = selectedModel.slice(0, slash);
   const model = selectedModel.slice(slash + 1);
-  if (slash < 1 || !model || !listing.all?.some((entry) => entry.id === provider && Object.hasOwn(entry.models ?? {}, model)))
+  if (!Array.isArray(listing.all) || !Array.isArray(listing.connected)) throw new Error("opencode connector: server /provider did not return a model catalog");
+  if (slash < 1 || !model || !listing.all.some((entry) => entry.id === provider && Object.hasOwn(entry.models ?? {}, model))) {
+    process.stderr.write(`${OPENCODE_MODEL_MISSING}\n`);
     throw new Error(modelRefusalSentence(selectedModel, "CLI opencode models --pure --verbose may list it; server /provider does not"));
+  }
+  // `all` holds the models of every provider that OpenCode knows. It can use only a connected one, and
+  // with another its screen may go on with a model that nobody chose.
+  if (!listing.connected.includes(provider)) {
+    process.stderr.write(`${OPENCODE_SIGNED_OUT}\n`);
+    throw new Error(modelRefusalSentence(selectedModel, `OpenCode isn't signed in to ${provider}`));
+  }
 }
 /**
  * How long one swap step may hold the chain, or a teardown may hold the process, before it is
@@ -98,18 +108,17 @@ async function settleWithin(work: Promise<unknown> | undefined, ms: number, what
 export { settleWithin };
 
 /**
- * The buffered-inbox + pending-run-turn composition that goes out ahead of a native prompt, read by
+ * The inbox + pending-run-turn composition that goes out ahead of a native prompt, read by
  * {@link SurfacedBatch.inject}. Returns `undefined` when there is nothing to prepend.
  */
-function computeInjection(agent: MeshAgent): {
+function computeInjection(agent: MeshAgent, { items, held }: Showable): {
   prefix: string;
   surfacedIds: string[];
   turnIds: string[];
 } | undefined {
-  const items = agent.peekInbox("automatic");
   const turnPeek = agent.peekPendingTurns();
   if (items.length === 0 && !turnPeek) return undefined;
-  const inj = items.length > 0 ? formatInjection(items) : undefined;
+  const inj = items.length > 0 ? formatUnheld(items, held) : undefined;
   if (!inj && !turnPeek) return undefined;
   const prefix = [inj, turnPeek?.text].filter(Boolean).join("\n\n");
   return { prefix, surfacedIds: inj ? items.map((i) => i.recvKey) : [], turnIds: turnPeek?.goalIds ?? [] };
@@ -123,12 +132,18 @@ function computeInjection(agent: MeshAgent): {
  * it when the turn failed. It is OPEN from the surface until that end, and a native prompt carries
  * nothing while it is: its deliveries are still in the inbox, so a second batch would carry them
  * again and settle them with a turn that never ran them.
+ *
+ * A failed turn leaves its messages in the inbox, and the session may hold them too. So the next
+ * prompt asks the session first ({@link SurfacedBatch.showable}) and does not repeat those.
  */
 export class SurfacedBatch {
   private carried: string[] = [];
   private inTurn = false;
+  /** The receive keys of messages whose last turn did not finish. */
+  private readonly unfinished = new Set<string>();
 
-  constructor(private readonly agent: MeshAgent) {}
+  /** `said` reads the texts of the session's user messages. */
+  constructor(private readonly agent: MeshAgent, private readonly said: () => AsyncIterable<readonly string[]>) {}
 
   /** A surfaced batch's turn has not ended yet. */
   get open(): boolean {
@@ -152,13 +167,34 @@ export class SurfacedBatch {
     return true;
   }
 
-  /** Carry the buffered inbox and pending run turns into a native prompt, returning the prefix that
+  /** What the next prompt may show ({@link takeShowable}). The answer is also `undefined`, with nothing taken, while the
+   *  session cannot be read. */
+  async showable(closed: () => boolean): Promise<Showable | undefined> {
+    try {
+      return await takeShowable(this.agent, { given: (item) => this.unfinished.has(item.recvKey), read: (asked) => this.heldBySession(asked), closed });
+    } catch (e) {
+      log(`cannot read what the session holds of a failed turn's messages: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /** The receive keys of those the session holds. */
+  private async heldBySession(asked: readonly InboxItem[]): Promise<ReadonlySet<string>> {
+    const held = new Set<string>();
+    for await (const texts of this.said()) {
+      for (const key of heldAmong(asked, texts)) held.add(key);
+      if (held.size === asked.length) break;
+    }
+    return held;
+  }
+
+  /** Carry `shown` and pending run turns into a native prompt, returning the prefix that
    *  goes ahead of its text, or `undefined` when there is nothing to carry or a batch is open. The
    *  inbox keys it carries become the open batch; run turns alone open none, having nothing to ack.
    *  The prompt running with the prefix in place IS the delivery, so the run turns commit here. */
-  inject(): string | undefined {
+  inject(shown: Showable): string | undefined {
     if (this.inTurn) return undefined;
-    const computed = computeInjection(this.agent);
+    const computed = computeInjection(this.agent, shown);
     if (!computed) return undefined;
     if (computed.surfacedIds.length > 0 && !this.surface(computed.surfacedIds)) return undefined;
     if (computed.turnIds.length) this.agent.commitSurfacedTurns(computed.turnIds);
@@ -169,13 +205,22 @@ export class SurfacedBatch {
    *  would be "", unaddressable). Overflow may already have removed some; MeshAgent marks every
    *  confirmed delivery handled while only acking entries still present. */
   ack(): void {
-    if (this.carried.length > 0) this.agent.drainInboxDeliveries(this.carried);
-    this.abandon();
+    if (this.carried.length > 0) {
+      this.agent.drainInboxDeliveries(this.carried);
+      for (const key of this.carried) this.unfinished.delete(key);
+    }
+    this.release();
+  }
+
+  /** Give the batch up unacked, because its turn failed or never ran. */
+  abandon(): void {
+    for (const key of this.carried) this.unfinished.add(key);
+    this.release();
   }
 
   /** Stop holding the batch: its deliveries are no longer renewed, so whatever is still unacked
    *  redelivers once its ack wait runs out. */
-  abandon(): void {
+  private release(): void {
     this.agent.releaseInFlight(this.carried);
     this.carried = [];
     this.inTurn = false;

@@ -1,6 +1,6 @@
 import { AlertCircleIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { refusalDetail } from "../agent-apps-model";
 import { failureOf } from "../failures";
 import type { Operation } from "../lib/operations";
@@ -12,11 +12,13 @@ import { Icon, Spinner } from "./Icon";
 /** A titled list of rows. */
 export function Group({ title, label, id, action, note, children }: { title?: string; /** Its name where no title is drawn. */ label?: string; id?: string; action?: ReactNode; note?: ReactNode; children?: ReactNode }) {
   const heading = useId();
+  const ref = useRef<HTMLElement>(null), titleRef = useRef<HTMLHeadingElement>(null);
+  useKeptFocus(ref, titleRef, true);
   return (
-    <section aria-labelledby={title ? heading : undefined} aria-label={label} id={id} className="mt-7">
+    <section ref={ref} tabIndex={title ? undefined : -1} aria-labelledby={title ? heading : undefined} aria-label={label} id={id} className="mt-7">
       {(title || action) && (
         <div className="mb-2 flex min-h-7 items-center justify-between gap-3">
-          {title && <h2 id={heading} tabIndex={-1} className="font-semibold">{title}</h2>}
+          {title && <h2 ref={titleRef} id={heading} tabIndex={-1} className="font-semibold">{title}</h2>}
           {action}
         </div>
       )}
@@ -35,7 +37,8 @@ export interface RowProps {
   children?: ReactNode;
   /** The row's buttons while nothing runs. How something failed has its own. */
   actions?: ReactNode;
-  /** What stands at the end of the row whatever runs, such as its switch. */
+  /** What stands in the row whatever runs, such as its switch. Where the buttons stand under a long text it comes first, so it keeps
+   *  its place when the others go and the second click of a double click never meets it. Elsewhere it ends the row. */
   control?: ReactNode;
   operation?: Operation;
   /** Whose sign-in a failure may ask for. */
@@ -62,7 +65,8 @@ const LIT_MS = 1_500;
 /** One thing, and what runs for it. The row shows its own progress and its own way out, and never holds up another one. */
 export function Row({ name, title, id, media, children, actions, control, operation, provider, space, rescue, instead, below, long, marked, shown, said }: RowProps) {
   const ref = useRef<HTMLLIElement>(null), [lit, setLit] = useState(false);
-  useKeptFocus(ref);
+  const titleRef = useRef<HTMLDivElement>(null);
+  useKeptFocus(ref, titleRef);
   useEffect(() => { if (marked) ref.current?.scrollIntoView({ block: "nearest" }); }, [marked]);
   useEffect(() => {
     if (!shown) return;
@@ -77,10 +81,10 @@ export function Row({ name, title, id, media, children, actions, control, operat
     <li ref={ref} id={id} tabIndex={shown ? -1 : undefined} data-row={name} data-operation={running ? operation.key : undefined} data-started={running ? operation.startedAt : undefined} className={cn("flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3", (marked || lit) && "shadow-[inset_0_0_0_2px_var(--color-gold)] first:rounded-t-xl last:rounded-b-xl")}>
       {media}
       <div className={cn("min-w-0 flex-1", long ? "basis-full" : "basis-56")}>
-        <div className="font-medium break-words">{title}</div>
+        <div ref={titleRef} tabIndex={-1} className="font-medium break-words">{title}</div>
         {running ? <Progress operation={operation} said={said} /> : children && <div className="text-muted-foreground break-words">{children}</div>}
       </div>
-      <div className="flex flex-wrap items-center gap-2 empty:hidden">{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{control}</div>
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">{long && control}{running ? <WayOut name={name} operation={operation} /> : operation ? null : actions}{!long && control}</div>
       {operation?.state === "failed" && <Failed operation={operation} provider={provider} space={space} rescue={rescue} instead={instead} />}
       {below && <div className="basis-full">{below}</div>}
     </li>
@@ -121,7 +125,7 @@ function WayOut({ name, operation }: { name: string; operation: Operation }) {
   const app = useApp(), seconds = useSeconds(operation.startedAt);
   if (operation.state === "stopping" || operation.way === "leave" && seconds < 3) return null;
   const label = operation.way === "leave" ? "Finish in background" : "Cancel";
-  return <Button size="sm" variant="outline" aria-label={`${label}: ${name}`} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
+  return <Button key={operation.way} size="sm" variant="outline" aria-label={`${label}: ${name}`} onClick={() => app.operations.end(operation.key)}>{label}</Button>;
 }
 
 function Failed({ operation, provider, space, rescue, instead }: { operation: Operation } & Pick<RowProps, "provider" | "space" | "rescue" | "instead">) {
@@ -138,7 +142,7 @@ function Failed({ operation, provider, space, rescue, instead }: { operation: Op
       {detail && <Details>{detail}</Details>}
       <div className="mt-2 flex flex-wrap gap-2 pl-6">
         {rescue}
-        {instead ?? (step && <Button size="sm" variant="outline" onClick={() => { if (!stays) leave(); step(); }}>{label}</Button>)}
+        {instead != null ? <Fragment key="instead">{instead}</Fragment> : (step && <Button key={way} size="sm" variant="outline" onClick={() => { if (!stays) leave(); step(); }}>{label}</Button>)}
         <Button size="sm" variant="ghost" onClick={leave}>Dismiss</Button>
       </div>
     </div>

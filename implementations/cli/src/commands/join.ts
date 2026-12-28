@@ -153,6 +153,11 @@ export async function join(args: ParsedArgs): Promise<void> {
   }
 }
 
+export function validateJoinArguments(args: ParsedArgs): void {
+  if (args.values.creds === "")
+    throw new CommandFailure("refused", "USAGE_INVALID", "--creds requires a nonempty credential path", { remedy: "pass a credential file path or omit --creds to join without supplying one", selfContained: true });
+}
+
 function resolveJoinChannel(flag: string | undefined, linked: string | undefined): string {
   const input = flag ?? linked ?? "general";
   const displayed = input.startsWith("#");
@@ -190,6 +195,7 @@ function readJoinCreds(path: string, channel: string, space: string | undefined)
 /** Parse and validate `cotal join`'s flags: the join link, landing channel, auth material and the
  *  lifecycle UID pairing rules (SPEC 13.1). Pure validation - no connection is attempted here. */
 function parseJoinFlags(args: ParsedArgs) {
+  validateJoinArguments(args);
   const values = args.values as { space?: string; name?: string; role?: string; channel?: string; server?: string; kind?: string; link?: string; token?: string; creds?: string; "lifecycle-uid"?: string; tls?: boolean; "expires-in"?: string; "expires-at"?: string };
   const expiresAt = seatExpiryAt(values);
   const expiryRefusal = (why: string) => new FlagValueRefusal(`--expires-in and --expires-at set the expiry of the credential a bare join mints on a static mesh; ${why}`, "drop the flag");
