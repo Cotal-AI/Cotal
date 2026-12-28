@@ -135,7 +135,7 @@ export {
   LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath,
   localRecordName, protectedFileAccessAvailable, assertProtectedFileAccess, prepareCotalHomeForWrite,
   assertCotalHomeWriteProtection, localRecordObject, localRecordText, privateGroupGap, protectedPathPolicy,
-  localWriterGap, openFolderWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory,
+  localWriterGap, openFolderWriterGap, assertProtectedEntry, protectedLocalDirectory, protectedResolvedDirectory, directoryWriteRepair,
   protectedLocalEntry, protectedLocalEntries, protectedCredentialReference, credentialFileExposure,
   assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
   type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,

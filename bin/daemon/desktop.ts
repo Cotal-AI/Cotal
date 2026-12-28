@@ -37,6 +37,7 @@ import { cancelServiceChange, desktopAppRequest } from "./desktop-app-routing.js
 import { fullAccessFrame, parseFullAccessRequest, type FullAccessRequest } from "./desktop-full-access.js";
 import { withServiceChange } from "./agent-app-admission.js";
 import { cancelled, isCancelled, pause, stopIfCancelled } from "./cancelled.js";
+import { desktopFolderPermissions } from "./folder-permissions.js";
 
 export type DesktopRequest =
   | AgentRowRequest
@@ -1025,6 +1026,14 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<bool
   return stop.signal.aborted;
 }
 
+async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | "repair-apply" }>, opts: DesktopBridgeOptions,
+  { paths, home }: ReturnType<DesktopBridgeOptions["resolveTarget"]>, emit: (frame: unknown) => void, signal: AbortSignal) {
+  const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
+  if (folder) return folder;
+  const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
+  return req.op === "repair-plan" ? planRepair(repair) : applyRepair({ ...repair, digest: req.digest, consent: req.consent });
+}
+
 async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOptions, emit: (frame: unknown) => void, signal: AbortSignal): Promise<void> {
   let target: ReturnType<DesktopBridgeOptions["resolveTarget"]> | undefined;
   let startedAt: number | undefined;
@@ -1069,8 +1078,7 @@ async function answerDesktopRequest(req: DesktopRequest, opts: DesktopBridgeOpti
     if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
     if (req.op === "repair-plan" || req.op === "repair-apply") {
-      const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
-      emit({ v: 1, event: "result", ok: true, result: req.op === "repair-plan" ? await planRepair(repair) : await applyRepair({ ...repair, digest: req.digest, consent: req.consent }) });
+      emit({ v: 1, event: "result", ok: true, result: await desktopRepair(req, opts, target, emit, signal) });
       return;
     }
     const client = { paths, peerUid: opts.peerUid, peerPid: opts.peerPid };

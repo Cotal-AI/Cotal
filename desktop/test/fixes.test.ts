@@ -4,6 +4,33 @@ import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, 
 import { account, CLOUD, connected, refused, settle, started, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
+const FOLDER = "/home/operator/.config";
+
+test("Linux asks about the exact folder before changing write access and refreshes after approval", async context => {
+  const digest = DIGEST;
+  const found = `People in the group staff can change files in ${FOLDER}. That isn't a Cotal folder.`;
+  const repair = { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", found, change: `${found} Remove their write access?` } as const;
+  const restore = `Removed write access from ${FOLDER}. To put it back, run chmod 0775 ${FOLDER}.`;
+  const it = await started(context, working(), it => {
+    it.commands.app_platform = () => "linux";
+    it.replies.about = { ...it.replies.about as object, platform: "linux" };
+    it.replies["repair-plan"] = { ...plan(repair), digest };
+    it.replies["repair-apply"] = () => { it.replies["repair-plan"] = plan(); return applied({ ...repair, changed: restore }); };
+  });
+  assert.equal(it.app.fixes.of()?.button?.label, "Fix folder permissions");
+  assert.equal(it.sent("repair-apply").length, 0);
+  await it.app.fixes.choose();
+  assert.equal(it.app.fixes.of()?.button?.confirm, "Remove write access");
+  assert.deepEqual(it.app.fixes.of()?.question, [{ text: repair.change }]);
+  it.app.fixes.dismiss();
+  assert.equal(it.sent("repair-apply").length, 0, "Cancel does not send a change");
+  await it.app.fixes.choose();
+  await it.app.fixes.choose();
+  assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest, consent: ["fix-file-access"] }]);
+  assert.equal(it.app.fixes.of(), undefined);
+  assert.ok(it.app.window.get().notices.some(notice => notice.text === restore));
+  for (const platform of ["darwin", "win32"]) assert.throws(() => readPlan(plan(repair), platform), /unsupported folder permissions/);
+});
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
 const FILE = { path: "session", kind: "file", from: "0000", to: "0600" };

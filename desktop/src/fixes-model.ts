@@ -36,6 +36,11 @@ function readable(item: unknown): item is PlanStep {
 export function readSteps(value: readonly unknown[], platform?: string): PlanStep[] {
   return value.map(raw => {
     if (!readable(raw)) throw new Error("The background service returned an unsupported check.");
+    if (raw.step === "folder-permissions") {
+      if (platform !== "linux" || raw.outcome !== "fix" || raw.consent !== "fix-file-access" || raw.access !== undefined || !raw.change)
+        throw new Error("The background service returned an unsupported folder permissions step.");
+      return raw;
+    }
     if (Object.hasOwn(raw, "access") || raw.consent === "fix-file-access") {
       const access = readAccessTarget(raw.access);
       if (!access || raw.step !== "sign-out-cleanup" || raw.outcome !== "fix" || raw.consent !== "fix-file-access"
@@ -85,7 +90,8 @@ export const cardOnHome = (found: { readonly plan: Plan; readonly asking: boolea
 export interface PlanButton { label: string; doing: string; act: "apply" | "sign-in" | "update" | "reinstall" | "move"; confirm?: string; provider?: string }
 
 /** What one change is called. */
-function called(step: PlanStep): { label: string; doing: string } {
+function called(step: PlanStep): { label: string; doing: string; confirm?: string } {
+  if (step.step === "folder-permissions") return { label: "Fix folder permissions", doing: "Removing write access…", confirm: "Remove write access" };
   const say = (label: string, doing: string) => ({ label, doing });
   switch (step.consent) {
     case "takeover": return step.resumesMove ? say("Finish the move", "Finishing the move…") : say("Use this app", "Moving the background service to this app…");
@@ -153,7 +159,7 @@ export function planQuestion(plan: Plan, { name = asIs, pressed }: { name?: Name
   const items = changes.map(step => changeOf(step, name));
   if (changes.length > 1) parts.push({ text: `This makes ${changes.length} changes:`, items });
   else if (pressed !== undefined && pressed !== called(changes[0]!).label) parts.push({ text: "Cotal checked again, and this is what it would do now:", items });
-  else if (saysMore(changes[0]!)) parts.push({ text: items[0]! });
+  else if (saysMore(changes[0]!) || changes[0]!.step === "folder-permissions") parts.push({ text: items[0]! });
   if (takeover) {
     const copy = takeover.owner?.kind === "app" ? "another copy of the Cotal app" : "a command-line install of Cotal", agents = takeover.agents ?? [];
     const stop = takeover.agentsUnknown ? `Cotal could not list the agents it runs, so any it runs stop and don't start again by themselves.${agents.length ? " These are known to stop:" : ""}`
@@ -175,6 +181,7 @@ const REMOVAL_REASONS: Record<string, string> = {
 };
 
 function stepFailure(failed: PlanStep, name: Name): string {
+  if (failed.step === "folder-permissions") return "Cotal couldn't confirm the folder's permissions. Check again.";
   const reason = failed.failureReason ? REMOVAL_REASONS[failed.failureReason] : undefined, space = name(failed.space ?? ""), said = ownWords(failed.detail ?? "");
   // The old registration is called removed only where the service says that it is.
   if (failed.afterRemoval === "disconnect") return `Cotal removed the old registration in ${space}, but couldn't finish disconnecting the space.`;
@@ -186,7 +193,7 @@ function stepFailure(failed: PlanStep, name: Name): string {
 /** The steps a change ran, or what a check after it found. How each of them ended stays with it, also where files were opened. */
 function ranSteps(value: readonly unknown[]): PlanStep[] {
   if (!value.every(readable)) throw new DaemonRefusal("OPERATION_UNKNOWN", "The background service answered in a form this app doesn't know, so Cotal can't tell what was changed.");
-  return value.map(({ access, ...step }) => access || step.consent === "fix-file-access" ? { ...step, found: CLOSED_FILE } : step);
+  return value.map(({ access, ...step }) => access || step.consent === "fix-file-access" && step.step === "sign-out-cleanup" ? { ...step, found: CLOSED_FILE } : step);
 }
 
 export interface PlanOutcome {

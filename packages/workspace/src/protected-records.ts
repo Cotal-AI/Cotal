@@ -479,7 +479,7 @@ export function protectedLocalEntries(directory: string, names: readonly string[
 }
 
 /** Every gap on `path` and the directories above it, deepest first. */
-function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPolicy): { gaps: ProtectionGap[]; privateAncestor: boolean; privateSubtree: boolean } {
+function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPolicy, descriptors?: ReadonlyMap<string, number>): { gaps: ProtectionGap[]; privateAncestor: boolean; privateSubtree: boolean } {
   const posix = requireLocalRecordAccess() === "posix";
   const gaps: ProtectionGap[] = [];
   const parents = [path];
@@ -492,7 +492,7 @@ function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPo
   // other has search permission, an ACL cannot give it to a named user either.
   const checkSearch = posix && process.platform === "linux" && resolve(path) === path;
   for (const parent of parents.reverse()) {
-    const directory = lstatSync(parent);
+    const directory = descriptors ? fstatSync(descriptors.get(parent)!) : lstatSync(parent);
     if (!directory.isDirectory() && !directory.isSymbolicLink()) throw new CommandFailure("refused", "PERMISSION_DENIED", `${what} is not protected against other local writers: ${parent} is not a directory`, { target: { path: parent } });
     privateAncestor = privateSubtree;
     const gap = posix ? protectionGap(parent, directory, { ancestor: true, policy, privateAncestor }) : undefined;
@@ -500,6 +500,30 @@ function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPo
     if (checkSearch && !gap && directory.isDirectory() && (directory.mode & 0o011) === 0) privateSubtree = true;
   }
   return { gaps: gaps.reverse(), privateAncestor, privateSubtree };
+}
+
+/** The one definite, mode-only gap in an already pinned physical directory chain. */
+export function directoryWriteRepair(path: string, descriptors: ReadonlyMap<string, number>): { path: string; remove: number; group?: string } | undefined {
+  const uid = process.geteuid?.();
+  if (process.platform !== "linux" || !uid || uid !== process.getuid?.()) return;
+  const policy: ProtectedPathPolicy = {
+    uid,
+    privateGroupGap: gid => privateGroupGap(systemAccounts, uid, gid),
+    extendedAcl: entry => systemAcl({ fd: descriptors.get(entry)! }),
+  };
+  const { gaps } = directoryChainGaps(path, "the connector config folder", policy, descriptors);
+  if (gaps.length !== 1) return;
+  const gap = gaps[0]!;
+  const fd = descriptors.get(gap.path)!;
+  if (!gap.owned || gap.reason.includes(PROOF_UNAVAILABLE) || !["o-w", "g-w", "go-w"].includes(gap.fix) || systemAcl({ fd }) !== "") return;
+  const { gid, mode } = fstatSync(fd);
+  if (mode & 0o5000 || ((mode & 0o2000) && !process.getgroups?.().includes(gid))) return;
+  if (gap.fix !== "g-w") return { path: gap.path, remove: gap.fix === "go-w" ? 0o022 : 0o002 };
+  const row = systemAccounts.group(gid);
+  groupMembers(row, gid); // Require exactly one entry that names the checked gid.
+  const group = row.split(":", 1)[0]!;
+  if (!/^[A-Za-z0-9_.-]{1,128}$/.test(group)) return;
+  return { path: gap.path, remove: 0o020, group };
 }
 
 export function protectedCredentialReference(path: string): void {
