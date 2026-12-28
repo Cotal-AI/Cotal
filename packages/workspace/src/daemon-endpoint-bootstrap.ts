@@ -32,7 +32,7 @@ import {
   daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, loadOrCreateDaemonEndpointInstanceId,
   loadOrCreateDaemonEndpointServeIdentity, readDaemonEndpointInstanceId,
 } from "./daemon-endpoint-material.js";
-import { credentialFingerprint, registerDaemonEndpoint, remintDaemonEndpointServe, renewRequestAccount, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
+import { credentialFingerprint, registerDaemonEndpoint, remintDaemonEndpointServe, remintDaemonEndpointServeWithDeadline, renewRequestAccount, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
 import { assertClaimsPublishable } from "./broker-revocation.js";
 import { mintRequestReader, readRequestAccount } from "./request-account.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
@@ -50,7 +50,10 @@ export interface DaemonEndpointBootstrap extends DaemonEndpointContract {
 }
 
 type DaemonEndpointBootstrapTarget = { auth: SpaceAuth; servers: string; space: string; tls?: boolean; store: SecretStore;
-  log: (line: string) => void; lifetimeSeconds?: number };
+  log: (line: string) => void; lifetimeSeconds?: number;
+  /** Only for `artifacts`: the deadline this hand-over sets for the space, as a whole Unix second, never earlier than the
+   *  stored one. Without it the stored one stays. */
+  serveUntil?: number };
 
 /** The endpoints the signer holder can bootstrap for a delivery daemon, by the name `--serve` takes. */
 export const DAEMON_ENDPOINT_BOOTSTRAPS: Readonly<Record<string, () => DaemonEndpointBootstrap>> = Object.freeze({
@@ -174,7 +177,14 @@ async function handOver(
   const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, name);
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
   const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, lifetimeSeconds: target.lifetimeSeconds, instanceId, serveIdentity, log, store };
-  const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint) : await remintDaemonEndpointServe(reg, endpoint);
+  const change = target.serveUntil === undefined ? undefined : { serveUntil: target.serveUntil };
+  if (change) {
+    // The daemon may still be starting, so it is waited for here. Setting the deadline asks it a second time and does not wait.
+    const ready = await deliveryAdmin(target, "serveState", { endpoint: name }, log);
+    if (!ready.ok) throw new Error(`${name}: the delivery daemon did not report its serve state: ${ready.error}; no deadline moved`);
+  }
+  const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint, change)
+    : change ? await remintDaemonEndpointServeWithDeadline(reg, endpoint, change) : await remintDaemonEndpointServe(reg, endpoint);
   const requests = mode === "register" ? await renewRequestAccount(reg, store) : await readRequestAccount(store, space);
   if (requests === undefined) throw new Error(`${name}: space "${space}" has no request account, so its daemon could take no request; a restart registers the endpoint again and makes one`);
   await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_REQUEST_CREDS_KIND), await mintRequestReader(requests, { endpoint: name, instanceId, commands: minted.grant.commands }));

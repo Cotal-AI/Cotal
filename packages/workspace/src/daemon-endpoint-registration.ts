@@ -80,10 +80,18 @@ function nameAuthority(endpoint: string): ServiceNameAuthority {
   return { authorize: (name, owner) => ({ authorized: name === endpoint && owner === DEV_OWNER, revision: 0 }) };
 }
 
+/** The serving deadline a host sets with a mint. A number may come without `expectedRevision`: it then replaces the deadline that
+ *  the mint itself reads, and never an earlier one. Clearing the deadline needs the revision that the host read. A write of
+ *  another host in between is refused either way. */
+export type ArtifactsDeadlineChange = { serveUntil: ArtifactsServeDeadline; expectedRevision: number } | { serveUntil: number; expectedRevision?: undefined };
+
 /** Register and mint the serve credential behind the fence (a takeover on restart). Returns the grant at
- *  the committed epoch and the minted serve credential. */
-export async function registerDaemonEndpoint(t: DaemonEndpointTarget, contract: DaemonEndpointContract): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
-  return withDaemonEndpointSession(t, contract, "register");
+ *  the committed epoch and the minted serve credential. With `change` the first credential already ends at that
+ *  deadline, and a registration is possible whose stored deadline has passed. */
+export async function registerDaemonEndpoint(t: DaemonEndpointTarget, contract: DaemonEndpointContract,
+  change?: ArtifactsDeadlineChange): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+  if (change) await assertDeadlineChange(t, contract, change);
+  return withDaemonEndpointSession(t, contract, "register", change);
 }
 
 /** Re-mint the serve credential for the SAME registration at the CURRENT epoch (renewal): no barrier, no
@@ -96,11 +104,20 @@ export async function remintDaemonEndpointServe(t: DaemonEndpointTarget, contrac
  *  renewal-only credential. Stop older registering processes before first activation: the
  *  compatibility marker denies old software at this gate, not at an unrelated new instance. */
 export async function remintDaemonEndpointServeWithDeadline(t: DaemonEndpointTarget, contract: DaemonEndpointContract,
-  input: { serveUntil: ArtifactsServeDeadline; expectedRevision: number }): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+  input: ArtifactsDeadlineChange): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+  await assertDeadlineChange(t, contract, input);
+  return withDaemonEndpointSession(t, contract, "remint", input);
+}
+
+/** Refuse a deadline that cannot be set, or that the delivery lane could not keep for the links it signs. */
+async function assertDeadlineChange(t: DaemonEndpointTarget, contract: DaemonEndpointContract, input: ArtifactsDeadlineChange): Promise<void> {
   if (contract.endpoint !== "artifacts") throw new Error("a serving deadline is supported only for artifacts");
-  if (!input || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
-      (input.serveUntil !== "none" && (!Number.isSafeInteger(input.serveUntil) || input.serveUntil - ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS <= Math.floor(Date.now() / 1000))))
-    throw new Error(`artifacts deadline requires a valid revision and a whole Unix second more than ${ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS} seconds from now, or explicit none`);
+  if (!input || (input.serveUntil !== "none" && (!Number.isSafeInteger(input.serveUntil) || input.serveUntil - ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS <= Math.floor(Date.now() / 1000))))
+    throw new Error(`the artifacts deadline must be a whole Unix second more than ${ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS} seconds from now, or explicit none; no deadline moved`);
+  if (input.expectedRevision !== undefined && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0))
+    throw new Error("the artifacts deadline's expected revision must be a whole number from 0; no deadline moved");
+  if (input.serveUntil === "none" && input.expectedRevision === undefined)
+    throw new Error("clearing the artifacts deadline requires the revision that was read; no deadline moved");
   if (input.serveUntil !== "none") {
     const proof = await withScopedEndpoint({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls },
       "endpoint-evictor", "artifacts-deadline-probe", ep => ep.requestDeliveryAdmin("serveState", { endpoint: "artifacts" }, 5_000))
@@ -110,11 +127,10 @@ export async function remintDaemonEndpointServeWithDeadline(t: DaemonEndpointTar
     if (bounded === false) throw new Error("the store this space serves from cannot end a signed artifact link at a set time; no deadline moved");
     if (bounded !== true) throw new Error("the delivery lane needs a Cotal version with signed artifact link deadlines; no deadline moved");
   }
-  return withDaemonEndpointSession(t, contract, "remint", { ...input });
 }
 
 async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, mode: "register" | "remint",
-  change?: { serveUntil: ArtifactsServeDeadline; expectedRevision: number }): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+  change?: ArtifactsDeadlineChange): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
   const { endpoint, cluster } = contract;
   const store = new Map<string, unknown>([[cluster.rootDigest, cluster.document], [cluster.closureDigest, cluster.manifest]]);
   const readClusterArtifact = (digest: string): unknown => store.get(digest);
@@ -131,9 +147,9 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     const prior = await existing.observe();
     if (endpoint === "artifacts" && mode === "register" && prior === null && policy?.revision === 0) {
       policy = await withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId, changeArtifactsDeadline: true },
-        ({ authKv }) => initializeArtifactsServeDeadline(authKv));
+        ({ authKv }) => initializeArtifactsServeDeadline(authKv, change?.serveUntil ?? "none"));
     }
-    if (change && change.expectedRevision !== policy?.revision) throw new Error("artifacts serving deadline revision changed");
+    if (change?.expectedRevision !== undefined && change.expectedRevision !== policy?.revision) throw new Error("artifacts serving deadline revision changed");
     if (typeof policy?.serveUntil === "number" && typeof change?.serveUntil === "number" && change.serveUntil < policy.serveUntil)
       throw new Error("cannot shorten a stored deadline over credentials or links already issued");
     const deadline = change?.serveUntil ?? policy?.serveUntil;
