@@ -76,6 +76,14 @@ try {
       canChangePermissions: canChangePermissions ?? null, windowsError: changePermissionsError ?? null,
     });
   };
+  {
+    const call = binding.securityInfo as (...given: unknown[]) => ReturnType<typeof binding.securityInfo>;
+    assert.deepEqual(call(root, undefined), call(root), "a switch that is undefined is off");
+    assert.equal(call(root, true).canChangePermissions, true);
+    assert.throws(() => call(root, "true"), /boolean/);
+    assert.throws(() => call(root, true, true, true), /at most/);
+    check("the security read takes only the switches it knows", true);
+  }
   function checkRepairOwners(): void {
     const elevated = powershell("([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)").trim() === "True";
     if (!elevated) { console.log("SKIP setting Administrators and SYSTEM owners requires elevation"); return; }

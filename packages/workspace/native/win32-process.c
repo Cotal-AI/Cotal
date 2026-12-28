@@ -734,6 +734,14 @@ static int set_bool(napi_env env, napi_value object, const char *name, int flag)
   return napi_get_boolean(env, flag != 0, &value) == napi_ok && napi_set_named_property(env, object, name, value) == napi_ok;
 }
 
+// An optional switch of a call: absent and undefined are both off.
+static bool optional_switch(napi_env env, const napi_value *argv, size_t argc, size_t index, bool *on) {
+  napi_valuetype type;
+  if (index >= argc) return true;
+  if (napi_typeof(env, argv[index], &type) != napi_ok) return false;
+  return type == napi_undefined || napi_get_value_bool(env, argv[index], on) == napi_ok;
+}
+
 // One path's owner and access list, read from a handle opened on the entry itself, never through a
 // link or junction it may be. Returns { owner, dacl: [{ sid, type, mask, flags }] | null, directory,
 // reparse, inherits }. `inherits` says whether the list takes on entries of the folder above, also while
@@ -743,8 +751,8 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2], holder;
   bool check_write_dac = false;
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) return refuse(env, "securityInfo needs a path");
-  if (argc == 2 && napi_get_value_bool(env, argv[1], &check_write_dac) != napi_ok) return refuse(env, "securityInfo needs a boolean permissions check");
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1 || argc > 2) return refuse(env, "securityInfo needs a path and at most one switch");
+  if (!optional_switch(env, argv, argc, 1, &check_write_dac)) return refuse(env, "securityInfo needs a boolean permissions check");
   if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", argv[0]) != napi_ok) return NULL;
   wchar_t *path = string_property(env, holder, "path", 0);
   if (path == NULL) return refuse(env, "securityInfo needs a path");

@@ -212,7 +212,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   validateStatusArguments(args);
   if (args.positionals.length) return agentStatus(args);
   const homeProblem = windowsHomeWriteProblem(homeCotalDir());
-  if (homeProblem) recordOperationWarning(homeProblem);
+  if (homeProblem) recordOperationWarning(homeProblem, { echo: !args.values.json });
   const values = args.values as FlagValues<typeof statusFlags>;
   const presentation = presentationOf(values);
   const cwd = process.cwd();
