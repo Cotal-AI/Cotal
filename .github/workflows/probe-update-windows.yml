@@ -1,0 +1,55 @@
+name: Which windows a person sees during an update (trial)
+on:
+  push:
+    branches: ['lane/probe-update-windows']
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  DO_NOT_TRACK: '1'
+  TARGET: '0.243.1'
+jobs:
+  twice:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, defender: 'on', older: '0.240.0' }
+          - { os: windows-2022, defender: 'on', older: '0.242.0' }
+    env:
+      OLDER: ${{ matrix.older }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - shell: pwsh
+        if: matrix.defender == 'on'
+        run: |
+          $e = (Get-MpPreference).ExclusionPath; if ($e) { Remove-MpPreference -ExclusionPath $e }
+          foreach ($i in 1..20) { try { Set-MpPreference -ErrorAction Stop -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false; break } catch { Write-Host "asked again: $($_.Exception.Message)"; Start-Sleep 6 } }
+          Start-Sleep 15; $s = Get-MpComputerStatus; Write-Host "real-time now: $($s.RealTimeProtectionEnabled), mode $($s.AMRunningMode)"
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/twice" | Out-Null
+          Copy-Item twice.mjs, who.ps1, windows.ps1 "$env:RUNNER_TEMP/twice/"
+          Push-Location "$env:RUNNER_TEMP/twice"
+          npm init -y | Out-Null
+          npm install --no-audit --no-fund --ignore-scripts playwright-core@1.64.1
+          Pop-Location
+          gh release download "v$env:OLDER" -R "$env:GITHUB_REPOSITORY" -p "Cotal_$($env:OLDER)_x64-setup.exe" -D "$env:RUNNER_TEMP/setups"
+      - run: |
+          pwsh -NoProfile -File "$RUNNER_TEMP/twice/windows.ps1" -Out "$RUNNER_TEMP/twice/out/seen" -Seconds 300 > "$RUNNER_TEMP/seen.log" 2>&1 &
+          code=0; node "$RUNNER_TEMP/twice/twice.mjs" "$RUNNER_TEMP/setups/Cotal_${OLDER}_x64-setup.exe" 1 || code=$?
+          kill %1 2>/dev/null || true; cat "$RUNNER_TEMP/seen.log"; sed 's/^/seen /' "$RUNNER_TEMP/twice/out/seen/windows.txt"; exit $code
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: seen-${{ matrix.older }}
+          path: ${{ runner.temp }}/twice/out
+          retention-days: 3

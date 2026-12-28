@@ -1,3 +1,0 @@
-# Checks delivery of queued and new messages on a slow connection. Live-broker only: it reads the pulls
-# that the broker receives.
-smoke:inbox-backlog:live

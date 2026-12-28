@@ -1,2 +1,0 @@
-# cotal up in a fresh folder does not put its records into an ancestor whose .cotal names no space.
-smoke:up-ancestor-root

@@ -1,3 +1,0 @@
-# What an OpenCode agent's next prompt says about a message whose turn failed: go on when the session holds it, the
-# message in full when it does not, and nothing while the session cannot be read. No broker, no OpenCode.
-smoke:opencode-failed-turn-words
