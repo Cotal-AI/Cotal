@@ -283,11 +283,11 @@ export function recordUpdateReplacement(version: string): void {
 }
 
 /** Record an automatic attempt that did not begin replacement. Refund a resolution-only install refusal. */
-export function recordUpdateDeferral(version: string, reason: string, registry = false, refundReplacement = false): void {
+export function recordUpdateDeferral(version: string, reason: string, registry = false, refundReplacement = false, checkRefusal?: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
   const failures = previous?.version === version ? previous.failures ?? 0 : 0;
-  saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
+  saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, ...(checkRefusal ? { checkRefusal } : {}), next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
 export const updaterEndedBeforeCompleting = "Automatic updater ended before completing";
@@ -312,11 +312,11 @@ export function recordUpdateStartWait(version: string): void {
  *  until a person acts and left the record as the scheduler wrote it or as the update's start wrote it. It is counted
  *  once, under the release the scheduler targeted. Any other end changes nothing. An attempt that recorded a deferral,
  *  a failure or a result is left as it recorded it. */
-export function countUnrecordedFailure(): (failed: boolean, standing: boolean) => void {
+export function countUnrecordedFailure(): (failed: boolean, standing: boolean, reason?: string) => void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return () => {};
   const before = readAttempt();
   startWait = undefined;
-  return (failed, standing) => {
+  return (failed, standing, reason) => {
     const after = readAttempt();
     if (!failed || !standing || !before || !after) return;
     const now = outcomeOf(after);
@@ -326,7 +326,7 @@ export function countUnrecordedFailure(): (failed: boolean, standing: boolean) =
     if (!Number.isSafeInteger(earlier) || earlier < 0) return;
     const failures = earlier + 1;
     if (!Number.isSafeInteger(failures)) return;
-    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
+    saveAttempt({ version: before.version, failures, result: updaterEndedBeforeCompleting, ...(reason ? { checkRefusal: reason } : {}), next: Date.now() + (failures >= 2 ? 86400_000 : 3600_000) });
   };
 }
 
