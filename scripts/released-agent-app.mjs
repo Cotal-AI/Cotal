@@ -128,7 +128,7 @@ function reportInstaller(error, frames) {
 /** Probe the Windows npm shim using the same shell-free operation setup uses. */
 function probeOpenCode(bin, env) {
   const shim = join(bin, "opencode.cmd");
-  const npmPackage = join(bin, "node_modules", "opencode-ai", "package.json");
+  const npmPackage = join(bin, "node_modules", "@opencode", "cli", "package.json");
   const version = existsSync(npmPackage) && json(readFileSync(npmPackage, "utf8"))?.version;
   const safeVersion = typeof version === "string" && /^\d+\.\d+\.\d+(?:[-.][\w.-]+)?$/.test(version) ? version : "unread";
   for (const [label, command] of [["PATH name", "opencode"], ["npm shim", shim]]) {
@@ -423,7 +423,7 @@ async function trial(record, external) {
         const { stdout } = await execute("where.exe", ["npm.cmd"], { env, timeout: 10_000, windowsHide: true });
         const npm = stdout.trim().split(/\r?\n/).map(path => join(dirname(path), "node_modules", "npm", "bin", "npm-cli.js")).find(existsSync);
         if (!npm) throw new Error("npm");
-        await execute(process.execPath, [npm, "install", "-g", "--prefix", bin, "opencode-ai@1"], { env, cwd: work, timeout: 180_000, windowsHide: true });
+        await execute(process.execPath, [npm, "install", "-g", "--prefix", bin, "@opencode/cli@2.6.7"], { env, cwd: work, timeout: 180_000, windowsHide: true });
       } catch { record(false, "manual OpenCode installation or extension seeding failed"); return; }
       if (seed.code !== 0) { record(false, "Cotal could not seed the connector"); return; }
       probeOpenCode(bin, env);
@@ -461,6 +461,10 @@ async function trial(record, external) {
     }
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
+    if (app === "opencode") {
+      const asked = Date.now(), listed = await run(["models", "-H", "opencode", "--json"], 60_000);
+      console.log(`info models list: exit ${listed.code} after ${Date.now() - asked} ms ${listed.output.replace(/\s+/g, " ").slice(0, 400)}`);
+    }
     const onboardingBefore = claudeProbe ? claudeOnboarding(home) : undefined;
     const spawnedAt = Date.now();
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 480_000);
