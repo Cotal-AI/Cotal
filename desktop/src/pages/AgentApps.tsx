@@ -111,7 +111,7 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
     <Row name={title} id={`app-${name}`} title={<>{title}{item.maker && <span className="ml-2 font-normal text-muted-foreground">{item.maker}</span>}</>} media={<Logo item={item} />} operation={operation}
       instead={folder && <Button size="sm" onClick={() => void app.apps.openCodexFolder(item)}>Open folder</Button> || undefined}
       actions={!review && !asks && !spaces.length && <>
-        {action && <Button size="sm" variant={first || action.kind === "sign-in" || action.kind === "replace" ? "default" : "outline"} aria-label={`${action.label}: ${title}`} onClick={act}>{action.label}</Button>}
+        {action && <Button key={action.kind} size="sm" variant={first || action.kind === "sign-in" || action.kind === "replace" ? "default" : "outline"} aria-label={`${action.label}: ${title}`} onClick={act}>{action.label}</Button>}
         {canSignOut && !operation && item.state !== "signed-out" && <Button size="sm" variant="outline" aria-label={`Sign out: ${title}`} onClick={askSignOut}>Sign out</Button>}
         {canSignOut && !operation && result && (result.remaining.length > 0 || result.inventoryUnknown || result.running.length > 0) && <Button size="sm" variant="outline" onClick={() => void app.apps.signOut(item)}>Check again</Button>}
       </>}

@@ -141,15 +141,15 @@ function UpdateRows() {
   return (
     <Group label="Updates">
       {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
-        actions={ended.action && !(asking && !offer) && <Button id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>} below={!offer && asking && <RestartQuestion />} />}
+        actions={ended.action && !(asking && !offer) && <Button key={ended.action.intent ?? ended.action.step} id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>} below={!offer && asking && <RestartQuestion />} />}
       {offer && <Row name="The update" title={offer.text} operation={operation} said={said}
         actions={!asking && <>
-          {offer.action && <Button size="sm" onClick={() => app.updateStep(offer.action!.step)}>{offer.action.label}</Button>}
-          {offer.fallback && <Button size="sm" variant="outline" onClick={() => app.updateStep(offer.fallback!.step)}>{offer.fallback.label}</Button>}
+          {offer.action && <Button key={offer.action.intent ?? offer.action.step} size="sm" onClick={() => app.updateStep(offer.action!.step)}>{offer.action.label}</Button>}
+          {offer.fallback && <Button key={offer.fallback.step} size="sm" variant="outline" onClick={() => app.updateStep(offer.fallback!.step)}>{offer.fallback.label}</Button>}
           <Button size="sm" variant="ghost" onClick={() => app.updates.dismiss()}>Not now</Button>
         </>} below={asking && <RestartQuestion />} />}
       {own && <Row name="The update" title={summary} operation={operation} said={said} below={asking && <RestartQuestion />} />}
-      {late && <Row name="Background service" title={late.text} operation={late.action?.step === "check" && !offer && !ended && !own ? operation : undefined} actions={late.action && !progressing(all.service) && <Button size="sm" variant="outline" onClick={() => app.updateStep(late.action!.step)}>{late.action.label}</Button>} />}
+      {late && <Row name="Background service" title={late.text} operation={late.action?.step === "check" && !offer && !ended && !own ? operation : undefined} actions={late.action && !progressing(all.service) && <Button key={late.action.step} size="sm" variant="outline" onClick={() => app.updateStep(late.action!.step)}>{late.action.label}</Button>} />}
     </Group>
   );
 }
@@ -217,7 +217,7 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   const turning = running ? operation!.turns : undefined, on = turning ? turning === "on" === (operation!.state === "running") : group === "using", switched = !asks && (turning !== undefined || group === "using" || group === "other" && !fix && !row.unsaid);
   const busy = running && (operation!.state === "stopping" || turning === undefined || turning === "off" && operation!.way === "leave");
   const actions = !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
-    && <Button size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
+    && <Button key={fix.action === "fix" ? fix.label : fix.action} size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
   // While the space connects, the service says how far it is, and that says more than that something runs.
   const shownAs = running && turning === "on" && operation!.state === "running" && word === "Reconnecting" ? { ...operation!, label: text, line: undefined } : operation;
   const below = question?.kind === "move" ? <Ask lead={question.lead} confirm="Move to this account" harmless onConfirm={() => void app.spaces.move(row)} onCancel={() => app.spaces.keep(space)}>{question.text}</Ask>

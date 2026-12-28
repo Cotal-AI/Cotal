@@ -39,20 +39,25 @@ export function useHeadingFocus(id: string, heading = `#${id} h2`): void {
 }
 
 /** When a row's focused control disappears, keep focus on its title so another key press cannot activate a different control. */
-export function useKeptFocus(ref: RefObject<HTMLElement | null>, title: RefObject<HTMLElement | null>): void {
+export function useKeptFocus(ref: RefObject<HTMLElement | null>, title: RefObject<HTMLElement | null>, removedRowOnly = false): void {
   const inside = useRef(false);
+  const focusedRow = useRef<Element | null>(null);
   useEffect(() => {
     const row = ref.current!;
-    const enter = () => { inside.current = true; };
+    const enter = (event: FocusEvent) => {
+      inside.current = true;
+      if (removedRowOnly) focusedRow.current = (event.target as Element).closest("[data-row]");
+    };
     const leave = (event: FocusEvent) => { if (event.relatedTarget && !row.contains(event.relatedTarget as Node)) inside.current = false; };
     const press = (event: PointerEvent) => { if (!row.contains(event.target as Node)) inside.current = false; };
     row.addEventListener("focusin", enter);
     row.addEventListener("focusout", leave);
     document.addEventListener("pointerdown", press);
     return () => { row.removeEventListener("focusin", enter); row.removeEventListener("focusout", leave); document.removeEventListener("pointerdown", press); };
-  }, [ref]);
+  }, [ref, removedRowOnly]);
   useLayoutEffect(() => {
     const now = document.activeElement;
-    if (inside.current && (!now || now === document.body)) title.current?.focus();
+    const removedRow = focusedRow.current && !ref.current?.contains(focusedRow.current);
+    if (inside.current && (!now || now === document.body) && (!removedRowOnly || removedRow)) (title.current ?? ref.current)?.focus();
   });
 }
