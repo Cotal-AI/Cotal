@@ -271,7 +271,6 @@ catalog stays usable.
 
 The catalog comes from a short-lived `codex app-server`, the binary a launch runs:
 `COTAL_CODEX_BIN` when you set it, otherwise the absolute path the manager resolved when Codex became available.
-It runs on your own Codex home with Codex plugins off, so it updates none of them.
 If it exits, closes its input, or does
 not answer `model/list` within 10 seconds, `cotal models` reports that as the Codex error and the
 manager keeps serving the other connectors.

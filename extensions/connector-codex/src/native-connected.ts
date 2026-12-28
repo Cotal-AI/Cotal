@@ -41,7 +41,7 @@
  * in a session). At startup it opens Codex's SQLite state, migrating it and waiting for its rollout
  * backfill (state runtime.rs `init`, rollout state_db.rs `try_init`; app-server lib.rs moves a
  * damaged database aside), and it refreshes the model catalog every 4.5 min
- * (models_refresh_worker.rs). The controller starts it with plugins off (`LEAVE_PLUGINS`). With
+ * (models_refresh_worker.rs). The controller starts it with plugins off. With
  * plugins on, Codex's default, it would run the plugin startup tasks: curated plugin repo sync,
  * configured marketplace auto-upgrade, remote installed-plugin cache refresh (core-plugins
  * manager.rs `maybe_start_plugin_startup_tasks_for_config`). Such an upgrade removes the folder of

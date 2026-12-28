@@ -18,19 +18,13 @@ export interface AppServerAsk {
   configOverrides?: readonly (readonly [string, string])[];
 }
 
-/** For a server on the Codex home a person uses too. With plugins on, Codex updates the plugins of its home as it
- *  starts, and an update removes the version that a Codex already running there has loaded. */
-export const LEAVE_PLUGINS = [["features.plugins", "false"]] as const satisfies AppServerAsk["configOverrides"];
-
-/** The arguments of an app-server with `overrides`. */
-export const appServerArgs = (overrides: AppServerAsk["configOverrides"] = []): string[] => ["app-server", ...overrides.flatMap(([k, v]) => ["-c", `${k}=${v}`])];
-
 /** The `result` of `method`, sent after `initialize`. Rejects when the server answers an error, exits
  *  first, or does not answer within `boundMs`. The server and what it started, such as the `git` it
  *  runs to sync plugins, are killed on return. */
 export async function askAppServer(o: AppServerAsk): Promise<unknown> {
   // Its own process group, so the kill below reaches the children it started too.
-  const child = spawn(o.bin, appServerArgs(o.configOverrides), { env: o.env, cwd: o.cwd, stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
+  const args = ["app-server", ...(o.configOverrides ?? []).flatMap(([k, v]) => ["-c", `${k}=${v}`])];
+  const child = spawn(o.bin, args, { env: o.env, cwd: o.cwd, stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32", windowsHide: true });
   try {
     return await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`codex app-server ${o.method} timed out (${o.boundMs / 1000}s)`)), o.boundMs);
