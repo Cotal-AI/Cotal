@@ -676,7 +676,9 @@ try {
         && read.status === 206 && read.exactBytes && policies.join() === [soon, soon, later].join(), { stopped, renewal, laterEnd, again, read, policies });
 
     const near = await refusal(endAt(Math.floor(Date.now() / 1000) + 4)), garbled = (() => { try { parseArtifactsServeDeadline(new TextEncoder().encode("{")); return "read"; } catch (e) { return (e as Error).message; } })();
-    check("an end within the next 5 seconds and a row that is no JSON are refused in their own words", /more than 5 seconds from now/.test(near) && garbled === "artifacts serve deadline is malformed", { near, garbled });
+    const kept = (await readPolicy())!.revision, blind = await refusal(remintDaemonEndpointServeWithDeadline(target, contract, { serveUntil: "none" } as never));
+    check("an end within the next 5 seconds, clearing the end without the revision that was read, and a row that is no JSON are refused in their own words",
+      /more than 5 seconds from now/.test(near) && /requires the revision that was read/.test(blind) && (await readPolicy())!.revision === kept && garbled === "artifacts serve deadline is malformed", { near, blind, garbled });
 
     // ---- a store that cannot end a link at a set time ----
     const open = referenceDirectStore.open;
