@@ -73,7 +73,7 @@ import { forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
-import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root } from "../src/opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root, type ModelRef } from "../src/opencode2-launch.js";
 import { CommandRefused, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { bootPlugin2, deliverPrompt, fakeOpenCode2Context } from "./_boot-plugin.js";
 
@@ -119,6 +119,48 @@ async function checkReloadCustody(): Promise<void> {
   }
 }
 await checkReloadCustody();
+
+async function checkReloadModelPin(): Promise<void> {
+  const id = "ses_fixture_reload";
+  const directory = "/fixture/root";
+  const launch = { config: { model: "local/chosen", variant: "high" }, root: Promise.resolve({ id, directory }) } as ReturnType<typeof opencode2Launch>;
+  const calls: string[] = [];
+  let model: ModelRef | undefined;
+  let storedLocation: { directory?: string; workspaceID?: string } = { directory };
+  let storedId: string | undefined = id;
+  const api = async <T>(path: string, init?: RequestInit): Promise<T> => {
+    calls.push(`${init?.method ?? "GET"} ${path}`);
+    if (init?.method === "POST") model = (JSON.parse(String(init.body)) as { model: ModelRef }).model;
+    return { data: model ? { id: storedId, location: storedLocation, model } : { id, location: { directory } } } as T;
+  };
+  const repinCalls = `GET /api/session/${id},POST /api/session/${id}/model,GET /api/session/${id}`;
+  const recovered = await resolveOpencode2Root(launch, api, "fixture");
+  check("a managed reload pins and reads back the model on the same session and directory", recovered.id === id && recovered.directory === directory &&
+    recovered.model?.providerID === "local" && recovered.model.id === "chosen" && recovered.model.variant === "high" &&
+    calls.join(",") === repinCalls);
+  model = { providerID: "local", id: "another" };
+  calls.length = 0;
+  const kept = await resolveOpencode2Root(launch, api, "fixture");
+  check("a managed reload preserves a model choice already stored on the original session", kept.model?.id === "another" &&
+    calls.join(",") === `GET /api/session/${id}`);
+  const moved = "opencode connector: original native session moved to another location";
+  const wrongId = "opencode connector: OpenCode did not confirm the original native session ID";
+  for (const [label, returnedId, location, message] of [
+    ["another directory", id, { directory: "/fixture/other" }, moved],
+    ["no directory", id, {}, moved],
+    ["another workspace", id, { directory, workspaceID: "workspace_other" }, moved],
+    ["another session ID", "ses_fixture_other", { directory }, wrongId],
+    ["no session ID", undefined, { directory }, wrongId],
+  ] as const) {
+    model = undefined;
+    storedId = returnedId;
+    storedLocation = location;
+    calls.length = 0;
+    const outcome = await resolveOpencode2Root(launch, api, "fixture").then(() => "accepted", (error: Error) => error.message);
+    check(`a managed reload refuses a model read-back with ${label}`, outcome === message && calls.join(",") === repinCalls, outcome);
+  }
+}
+await checkReloadModelPin();
 
 /** The consent an OpenCode seat would hand its MCP lane, read the way setupCotal reads its launch. */
 function consentOf(env: Record<string, string>): string {
@@ -608,9 +650,12 @@ async function checkApprovedForkDestination() {
   const directory = "/work/fixture";
   const source = { id, directory, data: { info: { id }, messages: [] } };
   let imported = false, failFork = false, movedFork = false;
+  let forkReads = 0;
+  let movedForkRead: number | undefined;
+  let model: ModelRef | undefined;
   let mutations: string[] = [];
   const session = (sessionId: string, cwd = directory) => ({ data: { id: sessionId, location: { directory: cwd } } });
-  const fork = () => forkApprovedOpenCodeSession(async <T>(path: string, init?: RequestInit) => {
+  const api = async <T>(path: string, init?: RequestInit): Promise<T> => {
     if (init?.method) mutations.push(`${init.method} ${path}`);
     if (path === "/api/experimental/session/import") { imported = true; return session(id) as T; }
     if (path === `/api/session/${id}/fork`) {
@@ -622,9 +667,18 @@ async function checkApprovedForkDestination() {
       if (imported) return session(id) as T;
       throw new OpenCodeHttpError(404, undefined, undefined, "fixture missing session");
     }
-    if (path === "/api/session/ses_forked") return session("ses_forked", movedFork ? "/work/other" : directory) as T;
+    if (path === "/api/session/ses_forked/model" && init?.method === "POST") {
+      model = (JSON.parse(String(init.body)) as { model: ModelRef }).model;
+      return undefined as T;
+    }
+    if (path === "/api/session/ses_forked") {
+      forkReads++;
+      const { data } = session("ses_forked", movedFork || forkReads === movedForkRead ? "/work/other" : directory);
+      return { data: { ...data, ...(model && { model }) } } as T;
+    }
     throw new Error("unexpected fork destination route");
-  }, source);
+  };
+  const fork = () => forkApprovedOpenCodeSession(api, source);
   check("approved fork adopts the verified new native ID after deleting the import", (await fork()).id === "ses_forked" && !imported && mutations.length === 3);
   const refused = () => fork().then(() => false, () => true);
   mutations = []; imported = true;
@@ -633,6 +687,18 @@ async function checkApprovedForkDestination() {
   check("approved fork removes its temporary import on native fork refusal without creating a fallback session", await refused() && !imported && mutations.length === 3);
   failFork = false; movedFork = true;
   check("approved fork refuses a new ID at a different native location", await refused() && !imported);
+  movedFork = false;
+  for (const [read, pinWrites] of [[2, 0], [3, 1]] as const) {
+    mutations = [];
+    forkReads = 0;
+    movedForkRead = read;
+    model = undefined;
+    const launch = { config: { model: "local/chosen" }, forkSource: source } as unknown as ReturnType<typeof opencode2Launch>;
+    const outcome = await resolveOpencode2Root(launch, api, "fixture").then(() => "accepted", (error: Error) => error.message);
+    check(`a pinned fork refuses a directory change ${pinWrites ? "after" : "before"} writing the model`,
+      outcome === "opencode connector: original native session moved to another location" && !imported &&
+      mutations.filter(call => call === "POST /api/session/ses_forked/model").length === pinWrites, outcome);
+  }
 }
 await checkApprovedForkDestination();
 
