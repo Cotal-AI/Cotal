@@ -419,6 +419,7 @@ export async function removeExpiredArtifactsRows(kv: KV, instanceId: string, rel
     if (entry.operation !== "PUT") continue;
     const row = parseLedgerRow(entry.value, entry.key);
     if (row.exp + ARTIFACTS_ROW_RETENTION_SECONDS >= gate.writtenAt) break;
+    if ((await kv.get(entry.key))?.revision !== entry.revision) continue; // a bucket may keep older revisions: the current one decides
     if (row.credentialKey !== undefined && !(await release(row.credentialKey))) continue;
     await kv.purge(entry.key, { previousSeq: entry.revision, ttl: `${EP_AUTH_MARKER_TTL_MS / 1000}s` });
     removed++;

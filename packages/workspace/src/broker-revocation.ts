@@ -348,6 +348,7 @@ export async function singleUseKeyRelease(t: Pick<BrokerRevocationTarget, "space
   if (!jwt) throw new Error(`the account claim of space "${t.space}" is not readable here`);
   const revoked = accountRevocations(jwt);
   return async (key) => {
+    if (!isUserNkey(key)) throw new Error("singleUseKeyRelease: a user key is required");
     if (revoked[key] !== undefined && await t.store.get(singleUseKeyKey(t.space, key)) !== undefined) return false;
     await t.store.delete(singleUseKeyKey(t.space, key));
     return true;

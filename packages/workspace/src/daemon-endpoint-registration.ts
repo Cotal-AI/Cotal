@@ -211,13 +211,15 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
   });
 }
 
-/** Remove what earlier mints of the artifacts endpoint left and nothing needs any more (SPEC 13.1). The new credential is
- *  already recorded, so a failure here is reported and left to the next mint. */
+/** Remove what earlier mints of the artifacts endpoint left and nothing needs any more (SPEC 13.1). Without a store nothing
+ *  goes, since the key records that say so are in it. The new credential is already recorded, so a failure here is reported
+ *  and left to the next mint. */
 async function removeExpiredRows(t: DaemonEndpointTarget, authKv: GateKv): Promise<void> {
   const { store, space, auth } = t;
+  if (!store) return;
   let release: ((key: string) => Promise<boolean>) | undefined;
   try {
-    await removeExpiredArtifactsRows(authKv, t.instanceId, async (key) => !store || (release ??= await singleUseKeyRelease({ space, store, auth }))(key));
+    await removeExpiredArtifactsRows(authKv, t.instanceId, async (key) => (release ??= await singleUseKeyRelease({ space, store, auth }))(key));
   } catch (e) {
     t.log(`⚠ ${ARTIFACTS_ENDPOINT}: expired credential rows of space "${space}" were not removed: ${(e as Error).message}. The next credential tries again.`);
   }
