@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 72. 55 commands.
+Cluster `ai.cotal.manager`, revision 73. 55 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -1022,7 +1022,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.vitals",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:2e2481b4e4fde9392355035231323b1468873ffa47038e89f003eb9806f1f5ab"
+  "outputDigest": "sha256:7a6493674c6140a5ab258f5375e220bc8b12c0dc49037a5638cba11742244e66"
 }
 ```
 
@@ -1042,9 +1042,126 @@ Output schema:
   "additionalProperties": false,
   "required": [
     "sampledAt",
-    "cpu",
-    "memory",
-    "filesystems"
+    "cpu"
+  ],
+  "allOf": [
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "cpu": {
+              "required": [
+                "logicalCount"
+              ]
+            }
+          }
+        },
+        {
+          "required": [
+            "unavailable"
+          ],
+          "properties": {
+            "unavailable": {
+              "required": [
+                "cpuCount"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "cpu": {
+              "required": [
+                "utilisationPercent"
+              ]
+            }
+          }
+        },
+        {
+          "required": [
+            "unavailable"
+          ],
+          "properties": {
+            "unavailable": {
+              "required": [
+                "cpuUtilisation"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "cpu": {
+              "required": [
+                "load1"
+              ]
+            }
+          }
+        },
+        {
+          "required": [
+            "unavailable"
+          ],
+          "properties": {
+            "unavailable": {
+              "required": [
+                "loadAverage"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "oneOf": [
+        {
+          "required": [
+            "memory"
+          ]
+        },
+        {
+          "required": [
+            "unavailable"
+          ],
+          "properties": {
+            "unavailable": {
+              "required": [
+                "memory"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "oneOf": [
+        {
+          "required": [
+            "filesystems"
+          ]
+        },
+        {
+          "required": [
+            "unavailable"
+          ],
+          "properties": {
+            "unavailable": {
+              "required": [
+                "filesystems"
+              ]
+            }
+          }
+        }
+      ]
+    }
   ],
   "properties": {
     "sampledAt": {
@@ -1054,14 +1171,17 @@ Output schema:
     "cpu": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "logicalCount",
-        "load1",
-        "load5",
-        "load15"
-      ],
       "properties": {
         "logicalCount": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "utilisationPercent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "intervalMs": {
           "type": "integer",
           "minimum": 1
         },
@@ -1077,6 +1197,27 @@ Output schema:
           "type": "number",
           "minimum": 0
         }
+      },
+      "dependentRequired": {
+        "utilisationPercent": [
+          "intervalMs",
+          "logicalCount"
+        ],
+        "intervalMs": [
+          "utilisationPercent"
+        ],
+        "load1": [
+          "load5",
+          "load15"
+        ],
+        "load5": [
+          "load1",
+          "load15"
+        ],
+        "load15": [
+          "load1",
+          "load5"
+        ]
       }
     },
     "memory": {
@@ -1127,6 +1268,38 @@ Output schema:
             "minimum": 0,
             "maximum": 9007199254740991
           }
+        }
+      }
+    },
+    "unavailable": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "cpuCount": {
+          "enum": [
+            "unmeasurable"
+          ]
+        },
+        "cpuUtilisation": {
+          "enum": [
+            "unmeasurable"
+          ]
+        },
+        "loadAverage": {
+          "enum": [
+            "unsupported"
+          ]
+        },
+        "memory": {
+          "enum": [
+            "unmeasurable"
+          ]
+        },
+        "filesystems": {
+          "enum": [
+            "unmeasurable"
+          ]
         }
       }
     }

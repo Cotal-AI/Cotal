@@ -1451,7 +1451,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 72. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 73. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1521,6 +1521,11 @@ file permission of a helper whose persona takes its starter's (§13.23). From a 
 run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
+Revision 73 changes the `vitals` output to report the computer's aggregate CPU utilisation as a
+percentage from 0 to 100 and the measurement interval in milliseconds. Each reading MUST either
+be present or have a corresponding reason in `unavailable`, never both. A reply with all readings
+present MUST omit `unavailable`. Windows MUST omit its load averages and report
+`loadAverage: "unsupported"`. The command's input and grant are unchanged.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
