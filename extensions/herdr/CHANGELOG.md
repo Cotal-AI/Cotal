@@ -1,5 +1,9 @@
 # @cotal-ai/herdr
 
+## 0.245.0
+
+No changes in this release.
+
 ## 0.244.0
 
 No changes in this release.
