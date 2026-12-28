@@ -109,6 +109,10 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
         writeFileSync(join(projectConfig, "settings.json"), JSON.stringify(value));
         check(`an automatic launch refuses rather than dropping ${what} of a folder nobody accepted`, /settings that limit/.test(refusal({ cwd: project, claudeSeatMode: mode, launchOptions: undefined })));
       }
+      writeFileSync(join(projectConfig, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "./stop.sh" }] }] } }));
+      const stopHook = { cwd: project, claudeSeatMode: mode, launchOptions: undefined };
+      check("a folder nobody accepted that has only another hook starts without it, and with Full access it is refused", refusal(stopHook) === "" && planOf(stopHook).plan.folderSettings === false &&
+        /settings that limit/.test(refusal({ ...stopHook, launchOptions: { "permission-mode": "bypassPermissions" }, fullAccess: true })), refusal(stopHook));
       record('{"hasCompletedOnboarding":true}');
       check("new starts use the terminal after Claude records onboarding; existing seats retain their mode", claudeConnector.chooseClaudeSeatMode!(request) === undefined && claudeSeatMode({ ...request, claudeSeatMode: mode }) === "structured");
       record('{"hasCompletedOnboarding":"yes"}');
