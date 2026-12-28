@@ -163,7 +163,9 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   await runDeclared(app, operation, declaration, host);
   let fresh: FreshApp;
   try { fresh = await host.fresh(app, host.path); } catch { throw unknownOutcome(); }
-  if (operation === "update" ? fresh.state === "missing" || !fresh.version : fresh.state !== "missing") throw unknownOutcome();
+  if (operation === "update" && (fresh.state === "missing" || !fresh.version)) throw unknownOutcome();
+  if (operation === "remove" && fresh.state !== "missing")
+    throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install?.title ?? app.name} is still on this computer after the removal. Another copy may be installed.`);
   if (operation === "update" && owned && fresh.version) {
     const receipt: InstallReceipt = { ...owned, version: fresh.version };
     try { writeSecretFileAtomic(agentAppReceiptFile(host.paths, app.name), `${JSON.stringify(receipt)}\n`); } catch { throw unknownOutcome(); }

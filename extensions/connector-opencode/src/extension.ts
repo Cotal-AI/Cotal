@@ -179,9 +179,11 @@ export const opencodeConnector: Connector = {
       darwin: { kind: "command", argv: ["opencode", "upgrade"] },
       linux: { kind: "command", argv: ["opencode", "upgrade"] },
     },
+    // `opencode uninstall` removes only the cache of a copy from this installer and asks the person to
+    // delete the program. The folder above `bin` can hold the person's own agents and commands.
     remove: {
-      darwin: { kind: "command", argv: ["opencode", "uninstall", "--force"] },
-      linux: { kind: "command", argv: ["opencode", "uninstall", "--force"] },
+      darwin: { kind: "paths", paths: ["~/.opencode/bin/opencode", "~/.opencode/bin/opencode2", "~/.cache/opencode"] },
+      linux: { kind: "paths", paths: ["~/.opencode/bin/opencode", "~/.opencode/bin/opencode2", "~/.cache/opencode"] },
     },
   },
   supportsModelVariant: true,

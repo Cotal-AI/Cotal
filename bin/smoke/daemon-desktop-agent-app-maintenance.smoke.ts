@@ -44,6 +44,8 @@ function fixture(name: string) {
   writeFileSync(env.CURL_CALLS!, "");
   writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
   writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude"\ncat > "$HOME/.local/bin/claude" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
+  // As OpenCode 2.6.7: its own uninstall empties the cache, leaves the program in place and still ends with 0.
+  writeFileSync(join(dir, "installers", "opencode.ai"), `set -e\nmkdir -p "$HOME/.opencode/bin" "$HOME/.opencode/agents" "$HOME/.cache/opencode"\ntouch "$HOME/.opencode/agents/mine.md"\ncat > "$HOME/.opencode/bin/opencode" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) echo 'opencode v2.6.7';;\n  uninstall) rm -rf "$HOME/.cache/opencode";;\nesac\nSTUB\nchmod +x "$HOME/.opencode/bin/opencode"\nprintf '#!/bin/sh\\nexec opencode "$@"\\n' > "$HOME/.opencode/bin/opencode2"\nchmod +x "$HOME/.opencode/bin/opencode2"\n`, { mode: 0o600 });
   const paths = daemonPaths(env, env.COTAL_HOME);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   const unitPath = join(env.XDG_CONFIG_HOME!, "systemd", "user", "cotal-daemon.service");
@@ -102,6 +104,25 @@ async function installedLifecycle(): Promise<void> {
     assert.equal(last(remove).result?.app?.state, "missing", "receipt-backed removal returns a fresh missing state"); checks++;
     assert.equal(existsSync(join(target.env.HOME!, ".local", "share", "claude")), false, "receipt-backed removal deletes the second declared path"); checks++;
     assert.equal(existsSync(agentAppReceiptFile(target.paths, "claude")), false, "verified removal deletes its install receipt"); checks++;
+  } finally { await target.stop(); }
+}
+
+/** OpenCode, whose own uninstall leaves the program, and a removal that another copy outlives. */
+async function openCodeRemoval(): Promise<void> {
+  const target = fixture("opencode"); await ready(target);
+  const home = (...parts: string[]) => join(target.env.HOME!, ...parts);
+  try {
+    assert.equal(last(await request(target, "agent-app-install", "opencode")).ok, true, "OpenCode installs through the real service"); checks++;
+    const removed = last(await request(target, "agent-app-remove", "opencode"));
+    assert.deepEqual([removed.ok, removed.result?.app?.state], [true, "missing"], `removing OpenCode says that it is gone: ${JSON.stringify(removed)}`); checks++;
+    assert.deepEqual([home(".opencode", "bin", "opencode"), home(".opencode", "bin", "opencode2"), home(".cache", "opencode"), home(".opencode", "agents", "mine.md")].map(existsSync), [false, false, false, true],
+      "removing OpenCode deletes its program and its cache and keeps the person's own agents"); checks++;
+    await request(target, "agent-app-install", "opencode");
+    copyFileSync(home(".opencode", "bin", "opencode"), join(target.dir, "native", "opencode"));
+    chmodSync(join(target.dir, "native", "opencode"), 0o700);
+    const still = last(await request(target, "agent-app-remove", "opencode"));
+    assert.deepEqual([still.ok, still.error?.code, still.error?.message], [false, "OPERATION_FAILED", "OpenCode is still on this computer after the removal. Another copy may be installed."],
+      "a removal that another copy outlives says that OpenCode is still there"); checks++;
   } finally { await target.stop(); }
 }
 
@@ -331,6 +352,7 @@ esac
 
 try {
   await installedLifecycle();
+  await openCodeRemoval();
   await removalRefusals();
   await claudeDesktopApp();
   runningAgentGuard();
