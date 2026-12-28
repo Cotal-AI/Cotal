@@ -35,7 +35,7 @@ import {
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
-import { AgentManagerCalls, invokeUserManager, type ManagerReply } from "./manager-call.js";
+import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
@@ -53,7 +53,7 @@ import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js"
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
-import { receiveThrough, type LogicPort } from "./agent-port.js";
+import { receiveThrough, type LogicPort, type ManagerReply } from "./agent-port.js";
 import { holdLogicPort } from "./agent-port-held.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
@@ -65,7 +65,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
-  pauseAnswerCandidate, retryAfterManagerRecovery,
+  pauseAnswerCandidate, wakesAfterManagerRecovery,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -425,7 +425,7 @@ export class MeshAgent extends EventEmitter {
 
   get quiesced(): boolean { return this.quiesceGate.quiesced; }
 
-  retryAfterManagerRecovery(): boolean { return retryAfterManagerRecovery(this, this.settledTurns.values()); }
+  retryAfterManagerRecovery(): boolean { return wakesAfterManagerRecovery(this, this.settledTurns.values()) && this.ep.retryAfterManagerRecovery(); }
 
   /** Raise the sleep quiesce gate: hold incoming deliveries unacked and block presence writes. */
   quiesce(): void {
