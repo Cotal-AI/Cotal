@@ -80,9 +80,10 @@ jobs:
           else
             bad=0
             node scripts/released-agent-app.mjs codex control || bad=1
-            node scripts/released-agent-app.mjs codex link || bad=1
             if [[ "$RUNNER_OS" == Windows ]]; then
               node scripts/released-agent-app.mjs codex drive-case || bad=1
+            else
+              node scripts/released-agent-app.mjs codex link || bad=1
             fi
             exit "$bad"
           fi

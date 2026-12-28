@@ -2,6 +2,7 @@ import { spawn, spawnSync, execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, homedir, tmpdir, userInfo } from "node:os";
+import { createRequire } from "node:module";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -247,16 +248,57 @@ function seedCodexAuth(home, work, env) {
   return { file, source, dummy };
 }
 
-function reportCodexAuth({ file, source, dummy }, launch, running) {
+function reportCodexAuth({ file, source, dummy }, launch, running, delivered) {
   let state = "gone", linked = false;
   try {
     state = readFileSync(file).equals(dummy) ? "kept" : "changed";
     if (codexHomeCase === "control") linked = lstatSync(file).isSymbolicLink() && realpathSync.native(file) === realpathSync.native(source);
   } catch (error) { if (error.code !== "ENOENT") throw error; }
-  const passed = state === "kept" && (codexHomeCase !== "control" || linked && running);
-  const refusal = launch.code !== 0 ? ` | ${refusalOf("spawn", launch)}` : "";
+  const passed = delivered && state === "kept" && (codexHomeCase !== "control" || linked && running);
+  const refusal = !running && launch.reason ? ` | ${launch.reason}` : "";
   console.log(`${passed ? "ok" : "BAD"} Codex home ${codexHomeCase}: ${state}${refusal}`);
   process.exitCode = passed ? 0 : 1;
+}
+
+/** Use the released PTY and observe the environment on the actual connector child spawn. */
+async function foregroundCodex(work, env, file, model, trialRoot) {
+  const observer = join(trialRoot, "observe-spawn.cjs"), receipt = join(trialRoot, "codex-home-reached");
+  privateFile(observer, `
+    const cp = require('node:child_process');
+    const { writeFileSync } = require('node:fs');
+    const { syncBuiltinESMExports } = require('node:module');
+    const expected = process.env.CODEX_HOME;
+    const start = cp.spawn;
+    cp.spawn = function (program, args, options) {
+      const child = start.apply(this, arguments);
+      if (options?.env?.COTAL_CODEX_HOME && Array.isArray(args) && args.some(arg => /[\\\\/]host\\.js$/i.test(arg))) {
+        child.once('spawn', () => writeFileSync(${JSON.stringify(receipt)}, options.env.CODEX_HOME === expected ? 'yes' : 'no', { mode: 0o600 }));
+      }
+      return child;
+    };
+    syncBuiltinESMExports();
+  `);
+  const { spawn: ptySpawn } = createRequire(entry)("@lydell/node-pty");
+  const pty = ptySpawn(process.execPath, ["--require", observer, entry, "spawn", "--foreground", "--file", file, "--space", space, "-H", "codex", "--prompt", "Say hello."],
+    { name: "xterm-256color", cols: 120, rows: 35, cwd: work, env });
+  let tail = "", ended = false;
+  const dispose = pty.onData(text => { tail = (tail + text).slice(-16_384); });
+  const exposed = pty.onExit(() => { ended = true; });
+  try {
+    await until(() => ended || model.seen.length > 0, 90_000);
+    const delivered = existsSync(receipt) && readFileSync(receipt, "utf8") === "yes";
+    console.log(`info Codex home ${codexHomeCase}: CODEX_HOME reached the connector=${delivered ? "yes" : "no"}`);
+    const reason = tail.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").split(/[\r\n]/).reverse().find(line => /\b(?:refus|fail|error|cannot|could not|couldn't|unavailable)/i.test(line));
+    return { delivered, running: model.seen.length > 0, reason: diagnostic(reason) };
+  } finally {
+    if (!ended) {
+      pty.write("\x03");
+      await until(() => ended, 5000);
+      if (!ended) pty.kill();
+    }
+    dispose.dispose();
+    exposed.dispose();
+  }
 }
 
 async function appProcesses(root, diagnose = false, jcodeIdentity) {
@@ -413,11 +455,15 @@ async function trial(record, external) {
     started = up?.code === 0;
     authAt("up");
     if (!started) { record(false, up ? refusalOf("up", up) : refusalOf("setup", setup)); return; }
+    if (auth) {
+      const direct = await foregroundCodex(work, env, file, model, root);
+      reportCodexAuth(auth, direct, direct.running, direct.delivered);
+      return;
+    }
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const onboardingBefore = claudeProbe ? claudeOnboarding(home) : undefined;
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
-    authAt("the spawn's answer");
     let lastRow, readPs = false;
     const row = launch.code === 0 && await until(async ms => {
       const read = await rows(Math.min(ms, 10_000));
@@ -426,22 +472,6 @@ async function trial(record, external) {
       if (current) lastRow = current;
       return current?.status === "running" ? current : undefined;
     }, 60_000);
-    if (auth && !windows) {
-      for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
-        try {
-          const seen = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
-          const command = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").map(part => basename(part)).filter(part => /^(node|codex|cotal|cotal\.js|host\.js|host-worker\.js|manager|up)$/.test(part)).join(" ");
-          if (!seen.COTAL_HOME?.startsWith(root) && !seen.HOME?.startsWith(root)) continue;
-          const where = seen.CODEX_HOME === undefined ? "absent" : seen.CODEX_HOME === env.CODEX_HOME ? "the one given" : seen.CODEX_HOME === codexSeat(work) ? "the agent's own folder" : "another";
-          console.log(`info process ${command || "other"}${seen.COTAL_NAME ? " (agent)" : ""}: CODEX_HOME ${where}`);
-        } catch { /* gone, or another account's */ }
-      }
-      console.log(`info running row: ${row ? "yes" : "no"}, spawn exit ${launch.code}`);
-    }
-    if (auth) {
-      reportCodexAuth(auth, launch, Boolean(row));
-      return;
-    }
     record(Boolean(row), row ? "" : launchDiagnostic(launch, lastRow, readPs));
     if (!row && app === "jcode") reportJcodeStart(work);
     const first = row && await until(() => model.seen[0], 60_000);
