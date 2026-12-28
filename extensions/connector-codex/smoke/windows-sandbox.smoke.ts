@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
@@ -7,7 +7,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { configOverrides } from "../src/codex-config.js";
 import { codexConnector } from "../src/extension.js";
 import { checkWindowsSandboxPolicy } from "../src/windows-sandbox-preflight.js";
-import { setWindowsSeatTemp, WINDOWS_HOME_REFUSAL, WINDOWS_POLICY_REFUSAL, WINDOWS_SANDBOX, windowsSandboxPolicyRefusal } from "../src/windows-sandbox.js";
+import { selectedWindowsSandbox, setWindowsSeatTemp, WINDOWS_HOME_REFUSAL, WINDOWS_POLICY_REFUSAL, WINDOWS_SANDBOX, windowsSandboxPolicyRefusal } from "../src/windows-sandbox.js";
 
 const { check, finish } = createSuite();
 function cell(name: string, verify: () => void): void {
@@ -17,6 +17,7 @@ function cell(name: string, verify: () => void): void {
 
 const home = mkdtempSync(join(tmpdir(), "codex-windows-config-"));
 const cwd = "C:\\work\\project";
+const LIMITS = "{network_access=true,writable_roots=[],exclude_tmpdir_env_var=false,exclude_slash_tmp=true}";
 const windows = { platform: "win32" as const, home, codexHome: join(home, ".codex"), cwd, realpath: (path: string) => path === home ? "C:\\Users\\Person" : path };
 const render = (options = {}, launch = windows, asks = false) => Object.fromEntries(configOverrides(undefined, undefined, asks, undefined,
   { COTAL_CODEX_CONFIG: JSON.stringify(options) }, launch));
@@ -26,10 +27,15 @@ try {
   const file = join(home, ".codex", "config.toml");
   writeFileSync(file, '[windows]\nsandbox = "mxc"\n[features]\nprefer_mxc = true\n');
   const homeLaunch = { ...windows, cwd: "C:\\Users\\Person" };
-  cell("the personal selector wins even at home and other settings do not cross", () => {
-    assert.equal(render({}, homeLaunch)[WINDOWS_SANDBOX], '"mxc"');
-    assert.equal(render()["features.prefer_mxc"], undefined);
+  cell("the personal backend is used with the same limits, and other settings do not cross", () => {
+    let limited = 0;
+    const config = render({}, { ...windows, onDefault: () => { limited++; } } as typeof windows);
+    assert.equal(config[WINDOWS_SANDBOX], '"mxc"');
+    assert.equal(config.sandbox_workspace_write, LIMITS);
+    assert.equal(limited, 1);
+    assert.equal(config["features.prefer_mxc"], undefined);
   });
+  cell("a personal backend does not open the home folder", () => assert.throws(() => render({}, homeLaunch), { message: WINDOWS_HOME_REFUSAL }));
   const options = { [WINDOWS_SANDBOX]: '"unelevated"' };
   const spec = codexConnector.buildLaunch({ space: "s", name: "seat", validateOnly: true, events: false, launchOptions: options });
   cell("the explicit launch option wins even at home", () => {
@@ -55,21 +61,38 @@ try {
     assert.equal(windowsSandboxPolicyRefusal({ requirements: { allowedWindowsSandboxImplementations: ["elevated"] } }, "unelevated"), WINDOWS_POLICY_REFUSAL));
   cell("no requirements leaves the start alone", () => assert.equal(windowsSandboxPolicyRefusal({ requirements: null }, "unelevated"), undefined));
   cell("the default keeps only the working folder and its private TEMP writable", () => {
-    assert.equal(render().sandbox_workspace_write, "{network_access=true,writable_roots=[],exclude_tmpdir_env_var=false,exclude_slash_tmp=true}");
-    const env: Record<string, string> = { Temp: 'operator-temp', tmp: 'operator-temp' };
+    assert.equal(render().sandbox_workspace_write, LIMITS);
+    const env: Record<string, string> = { Temp: 'operator-temp', tmp: 'operator-temp', TmpDir: 'operator-temp' };
     setWindowsSeatTemp(env, home);
     assert.deepEqual(env, { TEMP: join(home, "tmp"), TMP: join(home, "tmp") });
   });
-  const fake = join(home, "app-server");
+  cell("the default takes network access only and refuses limits it would drop", () => {
+    assert.equal(render({ sandbox_workspace_write: "{network_access=false}" }).sandbox_workspace_write, LIMITS.replace("true", "false"));
+    for (const more of ["exclude_tmpdir_env_var=true", "exclude_slash_tmp=false", 'writable_roots=["C:\\\\other"]'])
+      assert.throws(() => render({ sandbox_workspace_write: `{network_access=true,${more}}` }), /takes only network_access/, more);
+  });
+  cell("the policy is asked about the backend however the launch names it", () => {
+    for (const [options, backend] of [[[WINDOWS_SANDBOX, '"legacy"'], "legacy"], [["windows", '{sandbox="legacy"}'], "legacy"],
+      [[WINDOWS_SANDBOX, '"""unelevated"""'], "unelevated"], [[WINDOWS_SANDBOX, "unelevated"], "unelevated"], [["windows", "{other=true}"], undefined]] as [[string, string], string | undefined][])
+      assert.equal(selectedWindowsSandbox([options]), backend, options.join());
+  });
+  const fake = join(home, "app-server"), asked = join(home, "asked.jsonl");
   writeFileSync(fake, `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const { id } = JSON.parse(line);
+    require('node:fs').appendFileSync(process.env.TRIAL_ASKED, line + '\\n');
     if (id === 1) console.log(JSON.stringify({ id, result: {} }));
     if (id === 2 && process.env.TRIAL_POLICY === 'unknown') console.log(JSON.stringify({ id, error: { code: -32601, message: 'Method not found' } }));
+    if (id === 2 && process.env.TRIAL_POLICY === 'refuses') console.log(JSON.stringify({ id, result: { requirements: { allowedWindowsSandboxImplementations: ['elevated'] } } }));
   });`);
   const query = (mode: string, ms: number) => checkWindowsSandboxPolicy({ bin: process.execPath, cwd: home,
-    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), TRIAL_POLICY: mode } }, "unelevated", ms);
-  const unsupported = await query("unknown", 2_000);
-  check("an unknown policy method lets startup continue", !unsupported.answered && unsupported.refusal === undefined, unsupported);
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), TRIAL_POLICY: mode, TRIAL_ASKED: asked } }, "unelevated", ms);
+  const started = performance.now(), unsupported = await query("unknown", 60_000), took = performance.now() - started;
+  const requests = existsSync(asked) ? readFileSync(asked, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+  check("the policy question reaches Codex in the experimental API", requests[0]?.method === "initialize" && requests[0].params?.capabilities?.experimentalApi === true
+    && requests.some((request) => request.id === 2 && request.method === "configRequirements/read"), requests);
+  check("an unknown policy method lets startup continue at once", !unsupported.answered && unsupported.refusal === undefined && took < 30_000, { unsupported, took });
+  const refused = await query("refuses", 60_000);
+  check("a policy that forbids the backend refuses it", refused.answered && refused.refusal === WINDOWS_POLICY_REFUSAL, refused);
   const from = performance.now();
   const timedOut = await query("silent", 300);
   check("a policy query timeout lets startup continue", !timedOut.answered && timedOut.refusal === undefined && performance.now() - from >= 250, timedOut);

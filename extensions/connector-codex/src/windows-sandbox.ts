@@ -16,7 +16,7 @@ type Overrides = readonly (readonly [string, string])[];
 export interface WindowsLaunch {
   platform: NodeJS.Platform;
   home: string;
-  /** The person's own Codex folder, whose choice of a sandbox stands. */
+  /** The person's own Codex folder, whose choice of a backend is used. */
   codexHome: string;
   cwd: string;
   realpath: (path: string) => string;
@@ -29,18 +29,11 @@ export function windowsLaunch(cwd: string, fullAccess?: true): WindowsLaunch {
 
 const modes = new Set(["unelevated", "elevated", "mxc"]);
 
-function parsedMode(text: string | undefined, table: boolean): string | undefined {
-  if (text === undefined) return;
-  try {
-    const config = parse(table ? `windows = ${text}` : text);
-    const value: unknown = config.windows?.sandbox;
-    if (typeof value === "string" && modes.has(value)) return value;
-  } catch { /* An unreadable or malformed preference has no selection. */ }
-}
-
 function preferredMode(codexHome: string): string | undefined {
-  try { return parsedMode(readFileSync(join(codexHome, "config.toml"), "utf8"), false); }
-  catch { return undefined; }
+  try {
+    const value: unknown = parse(readFileSync(join(codexHome, "config.toml"), "utf8")).windows?.sandbox;
+    return typeof value === "string" && modes.has(value) ? value : undefined;
+  } catch { return undefined; } // An unreadable or malformed preference has no selection.
 }
 
 function canonicalWindowsPath(path: string): string {
@@ -58,7 +51,7 @@ function requireProjectFolder(launch: WindowsLaunch): void {
   if (cwd === home || cwd === canonicalWindowsPath(win32.parse(cwd + "\\").root)) throw new Error(WINDOWS_HOME_REFUSAL);
 }
 
-/** The backend to add, if an eligible launch has not supplied one. */
+/** Whether this launch runs commands in a Windows sandbox without anybody to ask. */
 export function usesWindowsSandboxDefault(overrides: Overrides, launch: WindowsLaunch): boolean {
   const sandbox = overrides.find(([key]) => key === "sandbox_mode")?.[1].trim().replace(/^(['"])(.*)\1$/, "$2") ?? "workspace-write";
   const approval = overrides.find(([key]) => key === "approval_policy")?.[1];
@@ -66,7 +59,9 @@ export function usesWindowsSandboxDefault(overrides: Overrides, launch: WindowsL
     && (approval === undefined || /^(['"]?)never\1$/.test(approval.trim()));
 }
 
-export function windowsSandboxDefault(overrides: Overrides, launch: WindowsLaunch): { backend: string; defaulted: boolean } | undefined {
+/** The backend to add when this launch names none: the one in the person's own Codex settings, else `unelevated`. Either way the seat gets the
+ *  same limits, because those settings name a backend and not what an agent of Cotal may write. */
+export function windowsSandboxDefault(overrides: Overrides, launch: WindowsLaunch): string | undefined {
   if (!usesWindowsSandboxDefault(overrides, launch)) return;
   if (overrides.some(([key]) => key === WINDOWS_SANDBOX)) return;
   const table = overrides.find(([key]) => key === WINDOWS_TABLE)?.[1];
@@ -76,22 +71,19 @@ export function windowsSandboxDefault(overrides: Overrides, launch: WindowsLaunc
       throw new Error("Codex launch option windows must be a TOML table.");
     if (Object.hasOwn(config.windows, "sandbox")) return;
   }
-  const preferred = preferredMode(launch.codexHome);
-  if (preferred !== undefined) return { backend: preferred, defaulted: false };
   requireProjectFolder(launch);
-  return { backend: "unelevated", defaulted: true };
+  return preferredMode(launch.codexHome) ?? "unelevated";
 }
 
-/** Limit an automatically selected workspace-write backend to the seat's working folder. */
+/** Limit a backend this launch did not name to the seat's working folder. */
 export function restrictDefaultWindowsRoots(overrides: [string, string][]): boolean {
   if (overrides.some(([name]) => name === "default_permissions" || name === "permissions" || name === "profile"))
     throw new Error("Choose windows.sandbox explicitly to use a custom Codex permissions profile on Windows.");
   const index = overrides.findIndex(([key]) => key === "sandbox_workspace_write");
   if (index < 0) return false;
   const value = parse(`sandbox_workspace_write = ${overrides[index]![1]}`).sandbox_workspace_write;
-  if (!value || typeof value !== "object" || Array.isArray(value)
-    || (value.writable_roots !== undefined && (!Array.isArray(value.writable_roots) || value.writable_roots.length !== 0)))
-    throw new Error("The default Windows Codex sandbox only supports the working folder. Choose windows.sandbox explicitly to use additional writable roots.");
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some((key) => key !== "network_access"))
+    throw new Error("With the default Windows Codex sandbox, sandbox_workspace_write takes only network_access. Choose windows.sandbox explicitly to set anything else.");
   if (value.network_access !== undefined && typeof value.network_access !== "boolean")
     throw new Error("Codex sandbox_workspace_write.network_access must be a boolean.");
   const network = value.network_access ?? false;
@@ -99,22 +91,29 @@ export function restrictDefaultWindowsRoots(overrides: [string, string][]): bool
   return true;
 }
 
-/** Use one private temp directory for both Codex's ACL calculation and its commands. */
+/** Use one private temp directory for both Codex's ACL calculation and its commands. TMPDIR, which Unix-style shells set, would name another. */
 export function setWindowsSeatTemp(env: Record<string, string>, home: string): void {
   const tmp = join(home, "tmp");
   mkdirSync(tmp, { mode: 0o700, recursive: true });
   if (lstatSync(tmp).isSymbolicLink() || realpathSync.native(tmp) !== join(realpathSync.native(home), "tmp"))
     throw new Error("Codex's temporary directory must be inside its seat folder.");
   hardenPrivate(tmp, "dir");
-  for (const key of Object.keys(env)) if (/^(temp|tmp)$/i.test(key)) delete env[key];
+  for (const key of Object.keys(env)) if (/^(temp|tmp|tmpdir)$/i.test(key)) delete env[key];
   Object.assign(env, { TEMP: tmp, TMP: tmp });
 }
 
-/** Read the selected backend from Cotal's CLI overrides without retaining other settings. */
+/** The backend of this launch, whichever way it was named. One that Codex doesn't know is returned too, so the organization's policy is asked about it. */
 export function selectedWindowsSandbox(overrides: Overrides): string | undefined {
-  const direct = overrides.find(([key]) => key === WINDOWS_SANDBOX)?.[1];
-  if (direct !== undefined) return direct.trim().replace(/^(['"])(.*)\1$/, "$2");
-  return parsedMode(overrides.find(([key]) => key === WINDOWS_TABLE)?.[1], true);
+  const text = (name: string): string | undefined => overrides.find(([key]) => key === name)?.[1];
+  const direct = text(WINDOWS_SANDBOX), table = text(WINDOWS_TABLE);
+  const value: unknown = direct !== undefined ? tomlValue(direct) : table !== undefined ? (tomlValue(table) as { sandbox?: unknown } | undefined)?.sandbox : undefined;
+  return value === undefined ? undefined : String(value);
+}
+
+/** A `-c` value as Codex reads it: TOML, or else the text without its quotes. */
+function tomlValue(text: string): unknown {
+  try { return parse(`value = ${text}`).value; }
+  catch { return text.trim().replace(/^["']+|["']+$/g, ""); }
 }
 
 export function windowsSandboxPolicyRefusal(answer: unknown, backend: string): string | undefined {

@@ -956,7 +956,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     if (target.source === "registry" || target.source === "current")
       console.error(c.dim(`→ joining mesh ${space} (${server}) as ${name}`));
     try {
-      spec = connector.buildLaunch({
+      const launch: LaunchOpts = {
         ...launchOpts,
         name,
         id,
@@ -970,9 +970,10 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         allowSubscribe,
         allowPublish,
         events: launchEvents,
-      });
+      };
+      spec = connector.buildLaunch(launch);
       artifacts = spec.artifacts;
-      await connector.preflightLaunch?.(launchOpts, launchCwd ?? process.cwd(), spec);
+      await connector.preflightLaunch?.(launch, launchCwd ?? process.cwd(), spec);
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
       if (error instanceof EpEnvelopeError && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))

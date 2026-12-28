@@ -110,7 +110,20 @@ cotal spawn --harness codex --opt sandbox_mode=read-only --opt approval_policy=o
 
 If a request appears both in Cotal and in the attached Codex terminal, the first answer wins. Keep the terminal available for requests Cotal can't display in full.
 
-On Windows, Cotal defaults unattended Codex agents to `unelevated` in project folders; for a home folder or drive root, choose the sandbox explicitly. The default allows writes in the working folder and the agent's private temporary folder, and leaves their access-list entries after the agent ends: use `icacls` to find the Codex entry, then remove it, for example with `icacls "<folder>" /remove <id>`. This backend does not restrict network access, and organization-managed sandbox policy has not been tested on hosted Windows.
+On Windows, an agent that runs without approvals uses Codex's `unelevated` sandbox, or the one your own Codex configuration names. Its commands can write in the working folder, except in `.git`, `.codex` and `.agents` there, and in the agent's private temporary folder. `sandbox_workspace_write` then takes only `network_access`. In your home folder or a drive root the launch is refused. Choose the sandbox yourself with `--opt windows.sandbox=<mode>` to start there or to set anything else. `unelevated` does not restrict network access. A sandbox policy set by an organization has not been tested on Windows.
+
+For `unelevated`, Codex adds access entries to each of those folders, and they stay after the agent has ended. `icacls "<folder>"` lists them under a number that starts with `S-1-5-21-` and has no name. `icacls` can't remove them. To do that, put the working folder and the number into these lines and run them in PowerShell:
+
+```powershell
+$folder = "<folder>"
+$id = [Security.Principal.SecurityIdentifier]"<number>"
+foreach ($path in $folder, "$folder\.git", "$folder\.codex", "$folder\.agents") {
+  if (-not (Test-Path -LiteralPath $path)) { continue }
+  $list = Get-Acl -LiteralPath $path
+  $list.PurgeAccessRules($id)
+  Set-Acl -LiteralPath $path -AclObject $list
+}
+```
 
 On Linux, Codex's sandbox needs user namespaces. Before Cotal starts, resumes or wakes an agent that runs without approvals, it asks Codex to run one harmless command in that sandbox. If this computer doesn't allow the namespaces, the launch is refused with that reason. On Ubuntu 24.04, install the `bubblewrap` and `apparmor-profiles` packages and load the `bwrap-userns-restrict` AppArmor profile before trying again. After any other result, or none within 10 seconds, the launch goes on.
 

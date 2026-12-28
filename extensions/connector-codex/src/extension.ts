@@ -354,7 +354,7 @@ export const codexConnector: Connector = {
         );
       // `mcp_servers` is where this agent's own mesh voice is wired up. The host refuses it too,
       // but refusing HERE is what the operator actually sees: at spawn, instead of an agent that
-      // launches and dies. (Dotted keys can't reach this loop — the key grammar rejects `.` — so
+      // launches and dies. (The Windows sandbox selector is the only dotted key that reaches this loop, so
       // a top-level inline table is the shape that would otherwise merge against ours.)
       if (k === "mcp_servers" || k.startsWith("mcp_servers."))
         throw new Error(

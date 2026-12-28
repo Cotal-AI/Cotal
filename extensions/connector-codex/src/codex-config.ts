@@ -38,8 +38,8 @@ export function configOverrides(model: string | undefined, variant: string | und
   // The connector OWNS the `mcp_servers.cotal.*` namespace — it is where this agent's own mesh
   // voice is wired up, not a tunable. A later `-c` wins in codex, so an operator key here would
   // be silently overridden; refuse instead, so a bad launch says so rather than half-applying.
-  // The whole `mcp_servers` namespace, not just our dotted keys. A launch option cannot even
-  // express a dotted key (the key grammar refuses `.`), so the reachable shape is a TOP-LEVEL
+  // The whole `mcp_servers` namespace, not just our dotted keys. `windows.sandbox` is the only
+  // dotted key a launch option can express, so the reachable shape is a TOP-LEVEL
   // `mcp_servers` inline table — which would merge against ours and leave last-`-c`-wins to sort
   // out a half-applied result. Refuse the whole namespace instead, matching the loud refusal
   // tool-sharing already gets.
@@ -93,10 +93,10 @@ function pushAutonomy(overrides: [string, string][], windows?: WindowsLaunch & {
   if (sandboxMode === "workspace-write" && !has("sandbox_workspace_write"))
     overrides.push(["sandbox_workspace_write", "{network_access=true}"]);
   if (windows) {
-    const selection = windowsSandboxDefault(overrides, windows);
-    if (selection !== undefined) {
-      if (selection.defaulted && restrictDefaultWindowsRoots(overrides)) windows.onDefault?.();
-      overrides.push([WINDOWS_SANDBOX, JSON.stringify(selection.backend)]);
+    const backend = windowsSandboxDefault(overrides, windows);
+    if (backend !== undefined) {
+      if (restrictDefaultWindowsRoots(overrides)) windows.onDefault?.();
+      overrides.push([WINDOWS_SANDBOX, JSON.stringify(backend)]);
     }
   }
 }
