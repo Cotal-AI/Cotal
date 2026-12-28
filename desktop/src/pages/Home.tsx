@@ -1,5 +1,5 @@
 import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { splitPath, runningFor, shownAgentName, type LocalAgent } from "../agents";
 import { Approval } from "../components/Approval";
 import { Ask } from "../components/Ask";
@@ -178,12 +178,19 @@ function MoveOffer() {
 // Spaces --------------------------------------------------------------------------------------------------------------------------
 
 function SpaceList({ rows, led, show, signedIn, several }: { rows: readonly SpaceRow[]; /** What the one button at the top of the page does. */ led: HomeStep | undefined; /** The space the person asked to be led to. */ show?: { readonly space: string; readonly n: number }; signedIn: boolean; several: boolean }) {
-  const app = useApp(), { notice, unread, partial } = useStore(app.spaces), operation = useOperation("spaces");
+  const app = useApp(), { notice, unread, partial, questions } = useStore(app.spaces), { open } = useStore(app.hidden), { all } = useStore(app.operations), operation = all.spaces;
   if (!rows.length && !signedIn && !partial) return null;
   const empty = app.spaces.empty(), none = empty === "none", known = "url" in app.dashboard(), page = none && known && led !== "dashboard", missing = empty === "unread", note = notice || (unread && rows.length ? "Your saved spaces couldn't be read, so there may be more than these. Choose Refresh to try again." : "");
+  // A hidden one stands with the others while something runs for it, and where the person was led to it.
+  const away = rows.filter(row => app.hidden.has(row) && !all[spaceKey(row.space)] && !questions[row.space] && !app.linked(row.space) && show?.space !== row.space);
+  const list = (some: readonly SpaceRow[]) => some.map(row => <Space key={row.space} row={row} led={led} marked={app.linked(row.space)} shown={show?.space === row.space ? show.n : undefined} several={several} />);
   return (
     <Group title="Spaces" id="spaces" note={note || rows.some(row => row.group !== "review") && "A space that is on can run agents on this computer." || undefined} action={<Refresh operation={operation} />}>
-      {rows.length ? rows.map(row => <Space key={row.space} row={row} led={led} marked={app.linked(row.space)} shown={show?.space === row.space ? show.n : undefined} several={several} />)
+      {rows.length ? [
+        ...list(rows.filter(row => !away.includes(row))),
+        ...away.length ? [<Row key="the hidden ones" name="Hidden spaces" title={away.length === 1 ? "1 hidden space" : `${away.length} hidden spaces`} actions={<Button size="sm" variant="ghost" aria-expanded={open} aria-label={`${open ? "Close" : "Show"} hidden spaces`} onClick={() => app.hidden.toggle()}>{open ? "Close" : "Show"}</Button>} />] : [],
+        ...open ? list(away) : [],
+      ]
         : <Row name="Spaces" title={none ? "You have no spaces yet" : missing ? "Your spaces couldn't be read" : "Reading your spaces…"} actions={page && <Button size="sm" onClick={() => app.openDashboard()}>Open dashboard<Icon icon={ArrowUpRight01Icon} /></Button>}>{none ? known ? "Make one in the dashboard, then choose Refresh." : app.whoGives() : missing && "Choose Refresh to try again."}</Row>}
     </Group>
   );
@@ -205,6 +212,7 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   const app = useApp(), { space, label, kind, text, fix, group, word } = row;
   // What puts the connections to the agent apps right is for the whole computer, and the row it was pressed on shows it as well.
   const own = useOperation(spaceKey(space)), computer = useOperation("fix"), operation = own ?? (fix?.action === "connectors" && progressing(computer) ? computer : undefined);
+  useStore(app.hidden);
   const { questions: { [space]: question }, notes: { [space]: note } } = useStore(app.spaces), settle = useStore(app.fixes).all[space], approvals = useStore(app.approvals).all;
   const provider = canonicalProvider(row.provider ?? COTAL_CLOUD_IDP), asks = question || settle?.asking, running = progressing(operation);
   const act = () => {
@@ -216,7 +224,16 @@ function Space({ row, led, marked, shown, several }: { row: SpaceRow; led: HomeS
   // one with a question open: the question's own buttons answer that.
   const turning = running ? operation!.turns : undefined, on = turning ? turning === "on" === (operation!.state === "running") : group === "using", switched = !asks && (turning !== undefined || group === "using" || group === "other" && !fix && !row.unsaid);
   const busy = running && (operation!.state === "stopping" || turning === undefined || turning === "off" && operation!.way === "leave");
-  const actions = !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
+  // The row goes, so the next one gets the focus. It stands on a title there, where the same key pressed again does nothing.
+  const hide = ({ currentTarget }: MouseEvent<HTMLElement>) => {
+    const next = currentTarget === document.activeElement && (currentTarget.closest("li")?.nextElementSibling?.querySelector<HTMLElement>('[tabindex="-1"]') ?? document.querySelector<HTMLElement>("#spaces h2"));
+    app.hidden.hide(row);
+    if (next) next.focus();
+  };
+  const actions = !asks && group === "other" && !fix && !row.unsaid ? app.hidden.has(row)
+      ? <Button key="show" size="sm" variant="ghost" aria-label={`Show again: ${label}`} onClick={() => app.hidden.show(row)}>Show again</Button>
+      : <Button key="hide" size="sm" variant="ghost" aria-label={`Hide: ${label}`} onClick={hide}>Hide</Button>
+    : !asks && fix && !(switched && fix.action === "remove") && !(led === "apps" && fix.action === "apps")
     && <Button size="sm" variant={led || fix.action === "check" || row.retryAt !== undefined ? "outline" : "default"} aria-label={`${fix.label}: ${label}`} onClick={act}>{fix.label}</Button>;
   // While the space connects, the service says how far it is, and that says more than that something runs.
   const shownAs = running && turning === "on" && operation!.state === "running" && word === "Reconnecting" ? { ...operation!, label: text, line: undefined } : operation;
