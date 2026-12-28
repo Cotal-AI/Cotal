@@ -181,7 +181,9 @@ async function observeChatRights(ctx: LifecycleObservation & { dir: string; spac
  *  `nc` is its existing tenant reader connection, and the public user pin names that reader.
  *  For an active chat `readableChannel` uses its broker-issued list: narrowing delivery
  *  does not cut direct broker reads. `covered` compares the exact observed delivery list
- *  against the issued ceiling and today's stock read grant. */
+ *  against the issued ceiling and today's stock read grant. It speaks about channels only:
+ *  whether a chat also gets another owner's tool details is decided at sign-in and is not
+ *  reported here. */
 export async function readChatRights(options: ReadChatRightsOptions): Promise<ChatRightsObservation> {
   const { dir, space, nc, accountPublicKey, userPublicKey, owner, actor, lifecycleUid } = options;
   const unverified = { capability: "unknown", readableChannel: "unknown", covered: "unknown" } as const;
