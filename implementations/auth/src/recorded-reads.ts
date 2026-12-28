@@ -4,7 +4,7 @@ import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   aclBucket, assertAuthorityStreamShape, assertLifecycleToken, assertValidChannel, canonicalJson, classifyChannel, epAuthBucket, isAccountNkey, isUserNkey,
-  intersectReadLists, lifecycleSubjectKey, observeBrokerConnectionIdentity, patternInAllow, presenceBucket, readPluginChannelSpaceState, recordsBucket,
+  lifecycleSubjectKey, observeBrokerConnectionIdentity, patternInAllow, presenceBucket, readPluginChannelSpaceState, recordsBucket,
 } from "@cotal-ai/core";
 import { chatConnectChecks, projectChatAcl } from "./chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "./chat-parent-pin.js";
@@ -157,16 +157,18 @@ async function observeChatRights(ctx: LifecycleObservation & { dir: string; spac
   const issued = readList(acl.value.issuedAllowSubscribe, enabled);
   if (!isDeepStrictEqual(issued, grant.allowSubscribe) || !isDeepStrictEqual(issued, session.index.value.ceiling.read)) return;
   evidence.push(session);
-  const parent = await observeChatParent(ctx.reader, session, enabled, evidence);
-  if (!parent.verified) return;
-  const withinParent = live.every(entry => patternInAllow(parent.read, entry, enabled));
-  const withinIssued = live.every(entry => patternInAllow(issued, entry, enabled));
-  const covered = !withinParent || (!session.pinProblem && !withinIssued) ? "no" : session.pinProblem ? "unknown" : "yes";
   const result: ChatRightsObservation = {
     capability: grant.scope.length ? "yes" : "no",
-    readableChannel: intersectReadLists(live, issued, enabled).length ? "yes" : "no",
-    covered,
+    readableChannel: issued.length ? "yes" : "no",
+    covered: "no",
   };
+  // The admission ceiling never grows. An entry outside it is wider regardless of the parent.
+  if (live.every(entry => patternInAllow(issued, entry, enabled))) {
+    const parent = await observeChatParent(ctx.reader, session, enabled, evidence);
+    if (!parent.verified) return;
+    if (live.every(entry => patternInAllow(parent.read, entry, enabled)))
+      result.covered = session.pinProblem ? "unknown" : "yes";
+  }
   return { result, evidence, expiresAt: rec.row.expiresAt };
 }
 
@@ -177,7 +179,9 @@ async function observeChatRights(ctx: LifecycleObservation & { dir: string; spac
  *  independently inventory current connections and is not a fence for later operations.
  *  `dir` must be the embedding's trusted provider state directory for the named space/account;
  *  `nc` is its existing tenant reader connection, and the public user pin names that reader.
- *  `covered` compares the exact observed broker list against today's stock read grant. */
+ *  For an active chat `readableChannel` uses its broker-issued list: narrowing delivery
+ *  does not cut direct broker reads. `covered` compares the exact observed delivery list
+ *  against the issued ceiling and today's stock read grant. */
 export async function readChatRights(options: ReadChatRightsOptions): Promise<ChatRightsObservation> {
   const { dir, space, nc, accountPublicKey, userPublicKey, owner, actor, lifecycleUid } = options;
   const unverified = { capability: "unknown", readableChannel: "unknown", covered: "unknown" } as const;

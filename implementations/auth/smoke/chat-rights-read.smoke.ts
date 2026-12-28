@@ -4,7 +4,8 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
-  aclBucket, BROKER_USER_INFO_SUBJECT, epAuthBucket, mintCreds, mintLifecycleUid, newIdentity, recordsBucket, setupSpaceStreams,
+  aclBucket, aclKey, BROKER_USER_INFO_SUBJECT, commitAcl, epAuthBucket, mintCreds, mintLifecycleUid, newIdentity, openAclRegistry,
+  principalKey, recordsBucket, setupSpaceStreams, type AclRecord,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import * as authApi from "../src/index.js";
@@ -39,11 +40,14 @@ try {
     chatSweepMs: 120_000, probeEvictor: async principal => ({ principal, kicked: 0, remaining: 0, verifiedGone: true, scanComplete: true }) });
   try {
     const registry = await openLifecycleRegistry(writer.nc, space);
+    const acl = await openAclRegistry(writer.nc, space);
     const parentUid = mintLifecycleUid();
     const channel = "review.private";
-    const putParent = (allowSubscribe: string[]) => authApi.grantActor(dir, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid,
-      scope: ["spawn"], allowSubscribe, allowPublish: [channel] });
-    putParent([channel]);
+    const outside = "review.other";
+    const parentRead = [channel, outside];
+    const putParent = (allowSubscribe: string[], allowPublish = [channel]) => authApi.grantActor(dir, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid,
+      scope: ["spawn"], allowSubscribe, allowPublish });
+    putParent(parentRead);
     await ensureRootCredential(registry, { owner, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid, managerInstance: "fixture" });
     const admit = (holderProof: string, read: string[], ttlSec = 600) =>
       plane.openChatSession({ owner, holderHash: chatHolderHash(holderProof), read, post: [channel], ttlSec });
@@ -51,10 +55,31 @@ try {
       authApi.readChatRights({ ...target, owner, space, dir, nc: observer.nc, accountPublicKey: account, userPublicKey, observedRead });
     const holderProof = randomUUID();
     const active = await admit(holderProof, [channel]);
-    assert.deepEqual(await observe(active), { capability: "no", readableChannel: "yes", covered: "yes" }, "active chat uses the capability-free callout projection and its ACL is covered"); passed++;
+    const principal = principalKey(owner, active.actor).key;
+    const key = aclKey(principal, active.lifecycleUid);
+    const allowed = { capability: "no", readableChannel: "yes", covered: "yes" };
+    const wider = { ...allowed, covered: "no" };
+    const issues: string[] = [];
+    assert.deepEqual(await observe(active), allowed, "active chat uses the capability-free callout projection and its ACL is covered"); passed++;
+    const check = async (name: string, reads: string[], expected: typeof allowed) => {
+      const actual = await observe(active, reads);
+      try { assert.deepEqual(actual, expected, name); passed++; }
+      catch (error) { issues.push(String(error)); }
+    };
+    const narrowed = await commitAcl(acl, principal, active.lifecycleUid, []);
+    assert.deepEqual(narrowed.issuedAllowSubscribe, [channel]);
+    await check("narrowing delivery does not erase the broker-issued readable channel", [], allowed);
+    const restored = await commitAcl(acl, principal, active.lifecycleUid, [channel]);
+    const writeObserved = (record: AclRecord) => acl.put(key, new TextEncoder().encode(JSON.stringify(record)));
+    await writeObserved({ ...restored, revision: restored.revision + 1, allowSubscribe: [channel, outside] });
+    await check("a live list wider than issuance is refused with the parent unchanged", [channel, outside], wider);
+    putParent(parentRead, []);
+    await check("a live list wider than issuance is still refused after a post-only parent change", [channel, outside], wider);
+    await writeObserved({ ...restored, revision: restored.revision + 2 });
+    assert.deepEqual(issues, []);
     putParent([]);
     assert.deepEqual(await observe(active), { capability: "no", readableChannel: "yes", covered: "no" }, "narrowing the same parent makes the same broker list wider"); passed++;
-    putParent([channel]);
+    putParent(parentRead);
     assert.deepEqual(await observe(active, []), unknown, "a caller-supplied subset does not match the live broker list"); passed++;
     const postOnly = await admit(randomUUID(), []);
     assert.deepEqual(await observe(postOnly, []), none, "posting does not count as a readable channel or capability"); passed++;
