@@ -237,9 +237,10 @@ try {
     refusal(ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "x", mediaType: "x/y", size, digest: d }).then((r) => { if (!r.reply.ok) throw r.reply.error; }));
   const firstHalf = await begin(carol, ARTIFACT_MAX_BYTES, unknownDigest);
   const secondHalf = await begin(carol, ARTIFACT_MAX_BYTES, unknownDigest);
-  const tooBig = await begin(carol, 1, unknownDigest);
-  check("put-begin refuses past the staged-bytes bound before staging anything",
-    firstHalf === "ok" && secondHalf === "ok" && /resource-exhausted/.test(tooBig) && /not-executed/.test(tooBig), { firstHalf, secondHalf, tooBig });
+  const small = [await begin(carol, 1, unknownDigest), await begin(carol, 1, unknownDigest)];
+  const fifth = await begin(carol, 1, unknownDigest);
+  check("uploads that do not fit in memory together are taken, and put-begin refuses an agent's fifth one before staging anything",
+    firstHalf === "ok" && secondHalf === "ok" && small.every((r) => r === "ok") && /resource-exhausted/.test(fifth) && /not-executed/.test(fifth), { firstHalf, secondHalf, small, fifth });
   const dave = await agentOf("dave", [channel], [channel]);
   const begun = await dave.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "y", mediaType: "x/y", size: 4, digest: sha(new Uint8Array([1, 2, 3, 4])) });
   const uploadId = (begun.reply.data as { uploadId: string }).uploadId;
