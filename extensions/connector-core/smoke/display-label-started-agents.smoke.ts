@@ -102,7 +102,7 @@ async function identity() {
   ensurePinnedIdp(stateDir, `${origin}/api/auth`);
   owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, "tags-owner");
   idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject("tags-owner")
-    .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("1h").sign(privateKey);
 }
 
 async function openConnector(config: AgentConfig) {
