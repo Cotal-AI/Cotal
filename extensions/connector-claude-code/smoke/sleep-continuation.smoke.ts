@@ -89,6 +89,22 @@ async function child(): Promise<void> {
     resume();
     await lifting;
     check("a settled unquiesce lets the next quiesce proceed", quiesceClaudeSession(agent, held).ok === true);
+    // A live connector upgrade replaces the worker's bundle and keeps the supervisor's, so the two ends of the fence are two copies of this module.
+    const { buildSync } = require("esbuild") as { buildSync(options: Record<string, unknown>): unknown };
+    const bundled = (name: string): typeof import("../src/session-gate.js") => {
+      const outfile = join(root, `${name}.cjs`);
+      buildSync({ entryPoints: [fileURLToPath(new URL("../src/session-gate.ts", import.meta.url))], bundle: true, platform: "node", format: "cjs", target: "node20", logLevel: "error", outfile });
+      return require(outfile);
+    };
+    const supervisor = bundled("supervisor"), upgraded = bundled("upgraded-worker");
+    const resumed = supervisor.unquiesceClaudeSession(agent);
+    await Promise.resolve();
+    const during = upgraded.quiesceClaudeSession(agent, held);
+    check("after a live upgrade the new worker refuses to sleep while the supervisor still resumes the agent",
+      supervisor.quiesceClaudeSession !== upgraded.quiesceClaudeSession && !during.ok && during.reason === "Claude is resuming its conversation", during);
+    resume();
+    await resumed;
+    check("and it sleeps once that resume has ended", upgraded.quiesceClaudeSession(agent, held).ok === true);
     const obstructed = join(root, "not-a-folder");
     writeFileSync(obstructed, "");
     const unsafe = quiesceClaudeSession(agent, { id: SESSION, transcript: join(obstructed, `${SESSION}.jsonl`) });

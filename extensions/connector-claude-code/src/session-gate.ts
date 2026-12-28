@@ -17,16 +17,16 @@ export interface SessionGate {
   exportState(): { session: { id: string; transcript: string } | undefined; turnOpen: boolean };
 }
 
-const resuming = new WeakMap<MeshAgent, Promise<void>>();
+/** The agent object itself carries its running resume, under a name every bundle knows. A live connector upgrade replaces the worker's bundle and
+ *  not the supervisor's, so a map in this module would exist twice, and the side that is asked to sleep would not see the resume of the other. */
+const RESUMING = Symbol.for("cotal.claude.resuming");
+type Resuming = MeshAgent & { [RESUMING]?: Promise<void> };
 const FILE_UNAVAILABLE = "Claude could not verify its saved conversation file";
 
 /** Hold the fence until replay and any mode-specific resume work have finished. */
 export function unquiesceClaudeSession(agent: MeshAgent, resume?: () => void): Promise<void> {
-  const active = resuming.get(agent);
-  if (active) return active;
-  const work = Promise.resolve().then(() => agent.unquiesce()).then(resume).finally(() => { resuming.delete(agent); });
-  resuming.set(agent, work);
-  return work;
+  const held: Resuming = agent;
+  return held[RESUMING] ??= Promise.resolve().then(() => agent.unquiesce()).then(resume).finally(() => { delete held[RESUMING]; });
 }
 
 const OPENS_TURN = new Set(["UserPromptSubmit", "PreToolUse"]);
@@ -60,7 +60,7 @@ export function createSessionGate(
 
 /** Both Claude seat modes use the same inbox gate and session checkpoint reply. */
 export function quiesceClaudeSession(agent: MeshAgent, session: { id: string; transcript?: string } | (() => { id: string; transcript?: string }) | undefined, busy?: string): QuiesceReply {
-  if (resuming.has(agent)) return { ok: false, reason: "Claude is resuming its conversation" };
+  if ((agent as Resuming)[RESUMING]) return { ok: false, reason: "Claude is resuming its conversation" };
   if (!session) return { ok: false, reason: "Claude session is not ready" };
   if (!agent.quiesced) {
     const refused = refusal(agent, busy);
