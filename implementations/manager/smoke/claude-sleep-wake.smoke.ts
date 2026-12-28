@@ -3,7 +3,7 @@
  * reaches it after the wake.
  *
  * The same Manager also puts a seat without a terminal to sleep after it refuses an active turn,
- * rolls back a mismatched checkpoint, and delivers mail to the resumed session once.
+ * rolls back an unconfirmed stop, and delivers mail to the resumed session once.
  *
  * Live: a JWT-auth scratch broker, the delivery daemon, the real Manager and the real Claude Code
  * connector, which runs a scripted `claude` under a private HOME. It answers the channels gate,
@@ -21,7 +21,7 @@
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,7 +41,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 /** The scratch workspace, set inside the `try` below with the rest of the setup so a failing setup step ends as one failing check. */
 let root = "";
 
-let passed = 0, failed = 0;
+let passed = 0, failed = 0, skipped = 0;
 const check = (label: string, condition: boolean, detail?: unknown): void => {
   console.log(`${condition ? "PASS" : "FAIL"} ${label}${detail === undefined ? "" : ` ${JSON.stringify(detail)}`}`);
   if (condition) passed++; else failed++;
@@ -144,6 +144,31 @@ try {
   // Intercept only the runtime stop. Reaching it proves the real connector accepted quiesce.
   const managed = manager["agents"].get(structuredName)!;
   const handle = managed.handle;
+  const project = join(profile, "projects", root.replace(/[^A-Za-z0-9]/g, "-"));
+  const setProjectMode = (mode: number) => chmodSync(project, mode);
+  setProjectMode(0o777);
+  try {
+    const refused = await manager.sleep(structuredName);
+    const words = refused.error ?? "";
+    check("a world-writable Claude project refuses sleep without showing its path or session", !refused.ok && words.startsWith(`${structuredName} cannot sleep now: Claude`) && !words.includes(project) && !words.includes(structuredSession) && handle.status() === "running", refused);
+  } finally { setProjectMode(0o700); }
+  setProjectMode(0o300);
+  let canOpen = false;
+  try {
+    const fd = openSync(project, "r");
+    closeSync(fd);
+    canOpen = true;
+  } catch { /* The folder is searchable but cannot be opened for the writer check. */ }
+  if (!canOpen) {
+    try {
+      const refused = await manager.sleep(structuredName);
+      check("an unreadable Claude project refuses sleep and keeps the original process", !refused.ok && refused.error === `${structuredName} cannot sleep: its Claude project folder could not be checked for other writers` && handle.status() === "running", refused);
+    } finally { setProjectMode(0o700); }
+  } else {
+    setProjectMode(0o700);
+    skipped++;
+    console.log("NOT RUN unreadable Claude project: this account can open folders without read permission");
+  }
   const durable = dmDurable(DEV_OWNER, managed.id, managed.lifecycleUid);
   const observer = newIdentity();
   const observerCreds = await mintCreds(auth, observer, "provisioner");
@@ -199,9 +224,10 @@ try {
   assert.ok(await until(() => structuredRow()?.status === "idle", 10_000), `structured seat did not return to idle after rollback: ${structuredRow()?.status}`);
 
   const beforeExitMail = "DM_BETWEEN_STRUCTURED_QUIESCE_AND_EXIT";
+  setProjectMode(0o775);
   const structuredSleep = await sleepWithMailBeforeExit(beforeExitMail);
   const structuredSlept = structuredSleep.data as { sessionId?: string; lifecycleUid?: string } | undefined;
-  check("idle structured sleep records the pinned session", structuredSleep.ok && structuredSlept?.sessionId === structuredSession, structuredSleep);
+  check("idle structured sleep with a private group records the pinned session", structuredSleep.ok && structuredSlept?.sessionId === structuredSession, structuredSleep);
   assert.ok(await until(() => structuredRow()?.status === "asleep", 10_000));
   await peer.unicastAttributed(structuredRow()!.card.id, "DM_WHILE_STRUCTURED_SLEPT");
   const structuredWake = await manager.wake(structuredName);
@@ -261,6 +287,14 @@ try {
       !text.includes(otherSession) && manager["agents"].get("dozer")?.handle.status() === "running", refused);
   } finally { writeFileSync(statePath, savedState); }
 
+  setProjectMode(0o777);
+  try {
+    const refused = await manager.sleep("dozer");
+    const words = refused.error ?? "";
+    check("terminal sleep checks the Claude project before stopping the process",
+      !refused.ok && words.startsWith("dozer cannot sleep: its Claude project folder") && !words.includes(project) && !words.includes(pinned)
+      && manager["agents"].get("dozer")?.handle.status() === "running", refused);
+  } finally { setProjectMode(0o775); }
   const slept = await manager.sleep("dozer");
   const sleptData = slept.data as { sessionId?: string; lifecycleUid?: string } | undefined;
   check("sleep succeeds with the session the launch pinned", slept.ok === true && pinned !== undefined && sleptData?.sessionId === pinned,
@@ -387,7 +421,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 21;
+const EXPECTED_CHECKS = 24 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

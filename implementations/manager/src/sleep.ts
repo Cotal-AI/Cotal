@@ -22,7 +22,7 @@ import {
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
-import { canonicalSleepSessionFile, inspectSleepSessionFile } from "./sleep-session-file.js";
+import { canonicalSleepSessionFile, claudeSleepFolderRefusal, inspectSleepSessionFile } from "./sleep-session-file.js";
 import { launchEvidence, originalProcessGroup, processHost, recordedProcessExited, stoppedOnEarlierBoot, stoppedProcessRefusal, stoppedScopeRefusal } from "./runtime/stopped-processes.js";
 import { trackHeadlessGroup, UnverifiedHeadlessGroup } from "./runtime/headless-group-stop.js";
 import { custodyStopWasRequested } from "./runtime/custodial-pty.js";
@@ -729,6 +729,13 @@ export class ManagerSleep {
       if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
       if (quiesced.sessionFile) {
         const path = canonicalSleepSessionFile(quiesced.sessionFile);
+        if (a.agent === "claude") {
+          const reason = claudeSleepFolderRefusal(path);
+          if (reason) {
+            await callControlUnquiesce(a.control!);
+            return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" };
+          }
+        }
         const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
         if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
         if (file.state === "present") sessionDigest = file.digest;

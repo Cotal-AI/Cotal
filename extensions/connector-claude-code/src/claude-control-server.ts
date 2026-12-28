@@ -10,6 +10,7 @@ import {
 import type { HookEvent, QuiesceReply, UnquiesceReply } from "@cotal-ai/connector-core";
 import type { ClaudeSupervisorGuards } from "./seat-guards.js";
 import type { ClaudeWorkerHandle } from "./seat-surface.js";
+import { unquiesceClaudeSession } from "./session-gate.js";
 
 const HANDOFF_DEADLINE_MS = 5_000;
 const LEGACY_WRITE_DEADLINE_MS = 2_000;
@@ -155,7 +156,7 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
       return;
     }
     if (op === "unquiesce") {
-      await worker.agent.unquiesce();
+      await unquiesceClaudeSession(worker.agent);
       const reply: UnquiesceReply = { ok: true };
       sendSealed(sock, seal, reply);
       deps.onHookSettled();

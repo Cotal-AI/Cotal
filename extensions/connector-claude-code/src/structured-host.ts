@@ -19,7 +19,7 @@ import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
-import { quiesceClaudeSession } from "./session-gate.js";
+import { quiesceClaudeSession, unquiesceClaudeSession } from "./session-gate.js";
 import { reopenArgs } from "./session-reopen.js";
 import { claudeLocalStore } from "./saved-session-record.js";
 
@@ -150,24 +150,21 @@ async function runStructuredHost(): Promise<void> {
         if (stopping || !seat) return { ok: false, reason: "Claude session is not ready" };
         const busy = seat.sleepRefusal();
         if (busy) return { ok: false, reason: busy };
-        const cwd = process.cwd();
-        const store = claudeLocalStore(cwd, childEnv);
-        if (!store) return { ok: false, reason: "Claude conversation folder could not be verified" };
-        const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
-        // Like the terminal connector, report the session without a file before the first turn.
-        if (!file || (file.isFile() && file.size === 0)) return quiesceClaudeSession(agent, { id: threadId });
-        let transcript: string;
-        try {
-          [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
-            cwd, reopenSession: threadId }, childEnv);
-        } catch {
-          return { ok: false, reason: "Claude has no conversation file that can be reopened" };
-        }
-        return quiesceClaudeSession(agent, { id: threadId, transcript });
+        return quiesceClaudeSession(agent, () => {
+          const cwd = process.cwd();
+          const store = claudeLocalStore(cwd, childEnv);
+          if (!store) throw new Error("Claude conversation folder could not be verified");
+          const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
+          // Like the terminal connector, report the session without a file before the first turn.
+          if (!file || (file.isFile() && file.size === 0)) return { id: threadId };
+          // The Manager checks the project's group and ACL before it stops the quiesced seat.
+          const [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
+            cwd, reopenSession: threadId, folderWriterGap: () => undefined }, childEnv);
+          return { id: threadId, transcript };
+        });
       },
       onUnquiesce: async () => {
-        await agent.unquiesce();
-        seat?.resumeAfterQuiesce();
+        await unquiesceClaudeSession(agent, () => seat?.resumeAfterQuiesce());
         return { ok: true };
       },
     });

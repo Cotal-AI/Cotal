@@ -39,6 +39,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CONTROL_PROTOCOL_VERSION, CotalEndpoint, controlCall, discardLaunchArtifacts, discardLaunchMaterial, isReachable, setupSpaceStreams, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import type { ClaudeSession, ClaudeSessionOptions } from "../src/mcp.js";
+import { quiesceClaudeSession, unquiesceClaudeSession } from "../src/session-gate.js";
 
 const require = createRequire(import.meta.url);
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -77,6 +78,21 @@ async function child(): Promise<void> {
   const peer = new CotalEndpoint({ servers, space, card: { name: "dm_peer", kind: "endpoint" }, consume: false, watchChannels: false });
   peer.on("error", () => {});
   try {
+    let resume!: () => void;
+    const held = { id: SESSION }, agent = {
+      quiesced: true,
+      unquiesce: () => new Promise<void>(resolve => { resume = resolve; }),
+    } as Parameters<typeof quiesceClaudeSession>[0];
+    const lifting = unquiesceClaudeSession(agent);
+    await Promise.resolve();
+    check("a Claude session cannot be quiesced during unquiesce", quiesceClaudeSession(agent, held).ok === false);
+    resume();
+    await lifting;
+    check("a settled unquiesce lets the next quiesce proceed", quiesceClaudeSession(agent, held).ok === true);
+    const obstructed = join(root, "not-a-folder");
+    writeFileSync(obstructed, "");
+    const unsafe = quiesceClaudeSession(agent, { id: SESSION, transcript: join(obstructed, `${SESSION}.jsonl`) });
+    check("a transcript read error does not expose a path or session ID", !unsafe.ok && unsafe.reason === "Claude could not verify its saved conversation file", unsafe);
     console.log("[1] a reopenSession launch resumes the transcript and renders again what Claude does not restore");
     mkdirSync(dirname(transcript), { recursive: true, mode: 0o700 });
     writeFileSync(transcript, `${JSON.stringify({ type: "user", sessionId: SESSION, cwd, message: { role: "user", content: "the code word is heron" } })}\n`, { mode: 0o600 });

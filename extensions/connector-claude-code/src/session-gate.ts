@@ -17,6 +17,18 @@ export interface SessionGate {
   exportState(): { session: { id: string; transcript: string } | undefined; turnOpen: boolean };
 }
 
+const resuming = new WeakMap<MeshAgent, Promise<void>>();
+const FILE_UNAVAILABLE = "Claude could not verify its saved conversation file";
+
+/** Hold the fence until replay and any mode-specific resume work have finished. */
+export function unquiesceClaudeSession(agent: MeshAgent, resume?: () => void): Promise<void> {
+  const active = resuming.get(agent);
+  if (active) return active;
+  const work = Promise.resolve().then(() => agent.unquiesce()).then(resume).finally(() => { resuming.delete(agent); });
+  resuming.set(agent, work);
+  return work;
+}
+
 const OPENS_TURN = new Set(["UserPromptSubmit", "PreToolUse"]);
 const ENDS_TURN = new Set(["Stop", "StopFailure", "SessionEnd"]);
 
@@ -47,15 +59,21 @@ export function createSessionGate(
 }
 
 /** Both Claude seat modes use the same inbox gate and session checkpoint reply. */
-export function quiesceClaudeSession(agent: MeshAgent, held: { id: string; transcript?: string } | undefined, busy?: string): QuiesceReply {
-  if (!held) return { ok: false, reason: "Claude session is not ready" };
+export function quiesceClaudeSession(agent: MeshAgent, session: { id: string; transcript?: string } | (() => { id: string; transcript?: string }) | undefined, busy?: string): QuiesceReply {
+  if (resuming.has(agent)) return { ok: false, reason: "Claude is resuming its conversation" };
+  if (!session) return { ok: false, reason: "Claude session is not ready" };
   if (!agent.quiesced) {
     const refused = refusal(agent, busy);
     if (refused) return { ok: false, reason: refused };
   }
-  const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
+  let held: { id: string; transcript?: string };
+  try {
+    held = typeof session === "function" ? session() : session;
+    const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.size === 0) held = { id: held.id };
+  } catch { return { ok: false, reason: FILE_UNAVAILABLE }; }
   if (!agent.quiesced) agent.quiesce();
-  return { ok: true, sessionId: held.id, ...(file !== undefined && file.isFile() && file.size > 0 ? { sessionFile: held.transcript } : {}) };
+  return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : {}) };
 }
 
 /** The main session a SessionStart names, when its transcript path is that session's own file. */
