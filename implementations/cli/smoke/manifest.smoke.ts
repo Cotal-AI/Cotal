@@ -410,7 +410,8 @@ for (const personaPermissions of ["include", "reject"] as const)
     const prepared = prepareAgent(agent(a), p && persona(p), declared).prepared, full = { manifest: ok(spaced("team")), agents: [prepared], warnings: [] };
     const [bare, entry] = [buildLaunchSpec(full, "files").agents[0]!, buildLaunchSpec(full, "files", undefined, files).agents[0]!];
     assert.equal(entry.hash, bare.hash, "the permission makes no running agent stale");
-    assert.equal(renderTopology(full).includes("send and open, as far as you may"), prepared.starterFiles);
+    const shows = (auth?: false | "user") => renderTopology({ ...full, manifest: { ...full.manifest, broker: { ...full.manifest.broker, ...(auth === undefined ? {} : { auth }) } } }).includes("your own file permission, if you hold one");
+    assert.deepEqual([shows(), shows("user"), shows(false)], [prepared.starterFiles, prepared.starterFiles, false], "an open mesh has no file permission to show");
     return entry.capabilities;
   };
   for (const files of ["artifacts", "artifacts-read"]) {
