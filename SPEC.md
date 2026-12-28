@@ -2488,15 +2488,16 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   A record that does not read refuses the step, as does a key named twice.
 - Removal. A credential of the `artifacts` endpoint can live minutes, so its family is not kept
   for good. Each mint for an instance MAY purge that instance's rows whose `exp` is more than 24
-  hours past, oldest first and a bounded number per mint, and removes the record of a purged row's
-  key with it. It keeps a row while the saved account claim revokes the row's key and the key has
+  hours past, oldest written first and a bounded number per mint, and removes the record of a purged
+  row's key with it. It keeps a row while the saved account claim revokes the row's key and the key has
   a record, because the record is what prunes that entry. A barrier leaves a row whose `exp` is
   more than 23 hours past out of the family it revokes and evicts: the broker refuses that
   credential and has closed its connections, and the hour between the two means no barrier holds a
   row that a mint removes. Both ages are measured by the broker's clock at the last write of the
   instance's gate, never by the host's, so a credential the broker still accepts is never left out
   or removed. The purge marker of such a row is the one deletion in a `cred.` or `epcred.` family
-  that is not corruption. For this family the audit rule above holds for 24 hours past a
+  that is not corruption. The marker does not carry the row, so a reader cannot tell from it whether
+  the row was due. For this family the audit rule above holds for 24 hours past a
   credential's `exp`.
 - Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
   configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads

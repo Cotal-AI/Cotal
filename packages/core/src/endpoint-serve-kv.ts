@@ -401,10 +401,11 @@ const ARTIFACTS_ROW_RETENTION_SECONDS = 24 * 60 * 60;
 /** A barrier leaves such a row out one hour before a mint may remove it, so no barrier holds a row that goes under it. */
 const ARTIFACTS_ROW_BARRIER_SECONDS = ARTIFACTS_ROW_RETENTION_SECONDS - 60 * 60;
 
-/** Remove an instance's `artifacts` credential rows whose retention has passed, oldest first and at most `limit`, and say
- *  how many went. Every mint calls it, so a family that grew before is worked off over the next mints. The row is the only
- *  index to what a host keeps for the row's key, so `release` runs before the row goes; a key it holds back keeps its row
- *  and does not count, so held rows cannot keep the later ones. */
+/** Remove an instance's `artifacts` credential rows whose retention has passed, oldest written first and at most `limit`,
+ *  and say how many went. It stops at the first row that is not due, so one behind it that expired earlier waits for a later
+ *  mint. Every mint calls it, so a family that grew before is worked off over the next mints. The row is the only index to
+ *  what a host keeps for the row's key, so `release` runs before the row goes; a key it holds back keeps its row and does
+ *  not count, so held rows cannot keep the later ones. */
 export async function removeExpiredArtifactsRows(kv: KV, instanceId: string, release: (credentialKey: string) => Promise<boolean>,
   limit = 32): Promise<number> {
   const gate = await readEndpointGate(kv, epgateKey(ARTIFACTS_ENDPOINT, instanceId));
