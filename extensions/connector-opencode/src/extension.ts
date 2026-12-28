@@ -408,7 +408,7 @@ export function buildLaunch(opts: LaunchOpts): LaunchSpec {
     if (opts.workspaceRoot) env.COTAL_WORKSPACE_ROOT = opts.workspaceRoot;
     // The folder this seat was started in: the send tool also takes files from there.
     if (opts.cwd) env.COTAL_SEAT_CWD = opts.cwd;
-    if (opts.role) env.COTAL_ROLE = opts.role;
+    if (opts.role !== undefined) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
     if (opts.lifecycleUid) env.COTAL_LIFECYCLE_UID = opts.lifecycleUid;
     if (opts.managerInstanceId) env.COTAL_MANAGER_INSTANCE = opts.managerInstanceId;

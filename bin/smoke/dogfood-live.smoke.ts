@@ -132,6 +132,15 @@ async function checkDefaultObserver() {
         data += decoder.decode(chunk.value, { stream: true });
       }
       ok("the default observer still receives live channel messages", data.includes(live));
+      const headers = { cookie: cookie! };
+      const dms = await web("/api/dms", { headers });
+      const dmError = (await dms.json()) as { error?: string };
+      ok("the default observer reports refused DM history", dms.status === 503 &&
+        /^direct messages: the read failed:.*permissions? violation/i.test(dmError.error ?? ""), dms.status);
+      const activity = await web("/api/activity", { headers });
+      const page = await activity.json() as { partial?: boolean; missing?: string[]; entries?: unknown[] };
+      ok("observer Activity keeps chat and reports missing DMs", activity.status === 200 && page.partial === true &&
+        page.missing?.join() === "direct messages" && JSON.stringify(page.entries).includes(live), page);
       const guide = readFileSync(join(REPO, "docs", "watch-a-mesh.mdx"), "utf8");
       const activityRow = guide.split("\n").find((line) => line.startsWith("| Activity |"));
       ok("the Activity guide describes the live feed without promising a pause control",
@@ -353,7 +362,8 @@ try {
     const activity = (await activityRes.json()) as { entries?: { mode: string; msg: Message }[]; partial?: boolean };
     ok("the activity feed carries the message from a complete read", activityRes.status === 200 && activity.partial === false && activity.entries?.some((e) => e.mode === "chat" && isNonce(e.msg)) === true, activity);
     const dms = await web("/api/dms", { headers: authed });
-    ok("the direct-message history answers for the admin credential", dms.status === 200 && Array.isArray(await dms.json()), dms.status);
+    const emptyDms = await dms.json();
+    ok("an authorized empty DM history is still a successful empty list", dms.status === 200 && Array.isArray(emptyDms) && emptyDms.length === 0, emptyDms);
     const del = await web("/api/channel/delete", {
       method: "POST",
       headers: { ...authed, origin: `http://127.0.0.1:${WEB_PORT}`, "content-type": "application/json" },

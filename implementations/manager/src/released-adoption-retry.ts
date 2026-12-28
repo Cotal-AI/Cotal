@@ -13,7 +13,7 @@ export function retryDelay(steps: readonly number[], failures: number): number {
 export function retainedRetry(error: unknown, space: string): ReleasedAdoptionOutcome {
   const cause = error instanceof Error ? error.cause : undefined;
   // The sign-in service's errors carry their status as `httpStatus`.
-  const { status, httpStatus, retryAfterSeconds, body, code } = (cause ?? {}) as { status?: number; httpStatus?: number; retryAfterSeconds?: number; body?: { error?: unknown }; code?: string };
+  const { status, httpStatus, retryAfterSeconds, body, code, outcome } = (cause ?? {}) as { status?: number; httpStatus?: number; retryAfterSeconds?: number; body?: { error?: unknown }; code?: string; outcome?: string };
   const answered = status ?? httpStatus;
   if (answered === 429) {
     const limitedMs = typeof retryAfterSeconds === "number" ? Math.ceil(retryAfterSeconds * 1000) : 0;
@@ -23,5 +23,5 @@ export function retainedRetry(error: unknown, space: string): ReleasedAdoptionOu
   const restarting = answered === 403 && body?.error ===
     `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`;
   if (typeof answered === "number" && answered >= 300 && answered < 500 && answered !== 408 && answered !== 425 && !restarting) return "refused";
-  return code === "session-rejected" ? "refused" : "retry";
+  return code === "session-rejected" || (code === "expired" && outcome === "not-executed") ? "refused" : "retry";
 }

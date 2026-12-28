@@ -29,6 +29,7 @@ function session() {
   const unanswered = new Map<string, { text?: string }>();
   let sent = 0;
   const messaging = new AgentMessaging({
+    id: () => "me",
     unanswered: () => unanswered,
     settledChannelAccess: async () => declaredChannelAccess(["general"], [], "open"),
     port: () => ({

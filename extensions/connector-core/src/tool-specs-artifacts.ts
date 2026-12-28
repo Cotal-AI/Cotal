@@ -42,7 +42,7 @@ import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { PeerStartedAgain } from "./agent-messaging.js";
 import { logicPortOf } from "./agent-port-held.js";
-import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+import { awayNotice, err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
 /** The largest image `cotal_artifact_fetch` also returns as image content; a larger one is saved only. Its
  *  base64 with the reply text stays under the 4 MiB a host relay carries in one reply. */
@@ -277,13 +277,15 @@ function fileSource(file: FileHandle, size: number): WorkspaceFile {
 async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: string, text: string | undefined, file: ArtifactSource, as: { name: string; mediaType: string }): Promise<ToolResult> {
   let shared: { digest: string; ref: string; expiresAt: number } | undefined;
   try {
-    const { recipient } = await agent.dm(to, text ?? "", { parts: async (peer) => {
+    const { recipient, recipientStatusAtSend } = await agent.dm(to, text ?? "", { parts: async (peer) => {
       const { part, expiresAt } = await giveArtifact(endpoint, file, as, peer);
       shared = { digest: part.digest, ref: part.ref, expiresAt };
       return [...(text === undefined ? [] : [{ kind: "text" as const, text }]), part];
     } });
     const { digest, ref, expiresAt } = shared!;
-    return { text: `Sent ${digest} to ${recipient.name.trim() || recipient.id} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).`, structured: { to: recipient.id, digest, ref, expiresAt } };
+    const who = recipient.name.trim() || recipient.id, notice = awayNotice(who, recipientStatusAtSend);
+    return { text: `Sent ${digest} to ${who} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).${notice}`,
+      structured: { to: recipient.id, digest, ref, expiresAt, ...(notice ? { notice: notice.trim() } : {}) } };
   } catch (e) {
     const why = (e as Error).message;
     if (e instanceof ShareUnconfirmed) {

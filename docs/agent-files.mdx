@@ -50,7 +50,7 @@ Run the test suite before reporting a task done.
 | `skills` | `string[]` | no | `[]` | Skill packages or individual skills for a new agent. See [Skills and Operating Models](skills-and-operating-models.mdx). |
 | `operatingModel` | object | no | none | A package and role for a new agent, with any required answers. |
 | `launchOptions` | `object` | no | none | Key-value mapping passed directly to the connector launcher. |
-| `capabilities` | `string[]` | no | `[]` | Permissions such as `spawn` and `tags`. The shipped user-auth default includes `spawn` and `run`. |
+| `capabilities` | `string[]` | no | `[]` | Permissions such as `spawn` and `tags`. The shipped user-auth default includes `spawn` and `run`. A helper whose persona leaves it out gets the file permission of the agent that starts it, see [below](#files-by-default). |
 | `endpoints` | list | no | none | Endpoint commands handed to the agent, as `{ endpoint, commands }` entries such as `{ endpoint: com.example.orders, commands: [list, create] }`. Add `instanceId` to hand on the commands on that one instance only; the agent then passes it as `instance` to `cotal_describe` and `cotal_invoke`. Entries for the same endpoint and instance merge and each command is listed once. On a static mesh a spawn refuses any command the spawner's own credential does not carry; the operator's own spawn is not checked. An open mesh grants every endpoint, so there the list only tells the agent what it was handed. A per-user auth mesh refuses the field, an empty list included: the operator grants endpoint access there with `cotal service-endpoint grant`. A single-label endpoint such as `manager`, the `describe` and `cancel` commands, and any other key are refused. A manifest launch refuses a persona that names the field. See [Spawn authority](security-boundaries.mdx#spawn-authority). |
 | `eventPayloads` | `boolean` | no | `true` | Set to `false` to omit event payloads where supported by the connector. |
 | `owner` | `string` | no | none | Optional owner identifier. |
@@ -63,6 +63,8 @@ Set `channelAccess: starter` in the file on the Manager's host. A `define-person
 ## Validation rules
 
 The parser fails loud rather than silently ignoring invalid fields.
+
+An unresolved YAML tag produces a warning with the file, line, column, tag, and field if known. The warning omits the source value, and the parser still reads the value without the tag. Remove the tag if you meant to write a plain string.
 
 - **Renamed keys refused**: `channels` and `publish` are rejected. Use `subscribe`, `allowSubscribe`, and `allowPublish`.
 - **Working directory keys refused**: `cwd` and `worktree` are rejected in frontmatter. Pass `--cwd` to `cotal spawn` or set `cwd` in `cotal.yaml`.
@@ -155,15 +157,29 @@ Explicit `model`, `role` and `agent` arguments must be nonblank strings. Empty o
 Malformed leading frontmatter is refused with `prompt-frontmatter`.
 A definition the manager could not load back is refused and nothing is written, for example one whose `subscribe` names a channel or family that no `allowSubscribe` entry contains.
 `capabilities` and `endpoints` are policy: only an explicit argument sets each one, and the manager's `define-persona` command checks it against the definer before it writes.
+A redefine that omits either field keeps the saved list and the manager checks that list against the definer too.
 The manager also checks the persona's effective read and post lists, whether they come from arguments, prompt frontmatter, or a saved definition.
 A definer can grant only channels, capabilities and endpoint commands it holds. A later spawn is checked again against its spawner.
 On a redefine, pass lists within your grant to replace saved lists. To clear all reads, pass both `subscribe: []` and `allowSubscribe: []`. To clear all posts, pass `allowPublish: []`.
 An open mesh does not check grants. A static operator's control credential and a local user-auth definer with `admin` are exempt from the bound. A manager whose user authority is hosted refuses any channel or capability grant in the definition.
 A wire save drops `launchOptions` from both the prompt and the saved definition. Set options on the spawn, or have an operator set them in a local persona file on the manager host.
+An owner who redefines a locally edited persona over the wire removes those options without a warning in the reply.
 The frontmatter of a new definition can include `stacks`, `skills` and `operatingModel`. A redefinition keeps the file's selection. Edit the persona file on the Manager's computer to change it. Remote catalog replies do not include these fields.
 A per-user auth mesh refuses a definition that names `endpoints`, `[]` included.
 `owner` has no tool argument, and prompt frontmatter cannot grant capabilities or endpoint commands or claim ownership.
 A new definition records a signed-in creator or one of the manager's own seats as owner. Other static-space definitions remain operator-owned.
+
+### Files by default
+
+A helper that an agent spawns with `cotal_spawn` gets that agent's file permission when its persona has no `capabilities`.
+That is `artifacts` to send and open [files](artifacts.mdx), or `artifacts-read` where the spawner can only open them.
+The helper sends files to the channels it can post to and opens those in the channels it reads.
+A helper without a channel gets the permission too. The file service still checks every request.
+The manager checks what the spawner holds, as for every other part of the grant.
+A persona with a list gets what the list names and nothing more, and `capabilities: []` gets nothing.
+`cotal spawn`, a manifest and a workflow add nothing, and an agent that runs already keeps what it has.
+
+### The manager role
 
 A persona without `capabilities` has no `spawn` permission.
 A launch with effective role `manager` and no `spawn` capability is refused before allocation.
@@ -214,7 +230,8 @@ An open or user-auth mesh logs the failure with the path and leaves the file for
 No spawn can name a snapshot as its persona file.
 
 `save: true` also writes `.cotal/agents/<name>.md` under the requested name, for a persona worth reusing.
-The copy records the grant the spawn was checked against: every channel field, `[]` included, the capabilities and the endpoint commands, without the helper's own event channel.
+The copy records the grant the spawn was checked against: every channel field, `[]` included, the capabilities the persona named and the endpoint commands, without the helper's own event channel.
+A persona that named no capabilities is saved without the field, so each later spawn takes the default from its own spawner, and whether its helper can use files depends on who starts it.
 Its owner is the spawner, as with `cotal_persona`, and a copy a workflow run saves is owned by the run's starter.
 The write never replaces a file: a name the catalog already holds is refused before anything starts, so spawn that persona by name or save under another name.
 Each later spawn of the copy is bounded against its own spawner.

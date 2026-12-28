@@ -70,7 +70,10 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   markers (`CLAUDE_CODE_CHILD_SESSION`, `CLAUDECODE`) stay out so a nested seat still saves a
   transcript. See [Deploy](operate-and-upgrade.mdx).
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
-  `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. The
+  `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. After it
+  the file holds the second part of the [agent briefing](agent-briefing.mdx#claude-code) and the rules of
+  the agent's Operating Model, so every terminal launch writes it, also one without an agent file. A
+  session without a terminal has no such file, because Cotal hands it the whole text when it starts. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
   on Windows. That is OS-user isolation: any process running as your user can read it while it
   exists. The manager or the foreground `cotal spawn` removes it, and the shared-server MCP config
@@ -313,6 +316,13 @@ outside your own grant before asking anyone, nothing is issued and the reply nam
 item. There is no fallback to the event-only identity. Its own event channel stays the first post
 entry. A remote mesh must also advertise `conversationIdentitySelection` version 1, or a selection
 is refused before any request.
+Where the mesh also advertises `conversationIdentitySelectionV2` version 2, a new request that carries a
+selection, or leaves `capabilities` out, says that it reads an approval in that version. It asks for no
+more. The person can then choose on the approval page that the conversation opens files and sends none
+(`artifacts-read`). Later, the same request resumes that approval, and so does one that leaves the
+selection out. Any other selection needs its own approval. A request that asks for nothing, with an empty
+`capabilities` list, no channels and no role, does not say that it reads version 2, so it can't be
+approved for `artifacts-read`. A conversation approved before keeps the access it was approved with.
 Endpoint calls are not selectable through this connection approval contract, which accepts only
 an empty endpoint selection. These conversations do not offer `cotal_endpoints`, `cotal_describe`
 or `cotal_invoke`.
@@ -475,6 +485,9 @@ messages remain queued. A notification-only reader or an oversized message uses
 `Cotal: a new message for connection_id <id>. Read it with cotal_inbox.` and a bounded preview.
 A preview is incomplete; Claude reads its contents through the inbox. An inline batch also names
 how many other messages remain pending.
+In a personal conversation, ordinary channel posts do not enter a new inline offer in `dnd` or
+`focus`, even when a direct message or mention wakes the conversation. Buffered posts stay readable
+in the inbox. An inline offer already in progress keeps its delivery path if attention changes.
 
 The transcript shows a compact Cotal indicator. Expand it to inspect the delivery or preview.
 This changes only the display. Presentation observes only prompt rows; in-turn appends use their

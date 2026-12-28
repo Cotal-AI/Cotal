@@ -19,7 +19,7 @@ import { FullAccess } from "./full-access";
 import { Home } from "./home";
 import { Logs } from "./logs";
 import { Presence } from "./presence";
-import { askedRun, instanceOf, listing, notRunning, Service } from "./service";
+import { askedRun, instanceOf, listing, notRunning, programRemoved, Service } from "./service";
 import { Spaces } from "./spaces";
 import { Updates } from "./updates";
 
@@ -103,7 +103,7 @@ export class App implements Context {
     };
     const draw = () => this.home.refresh(this.operations.busy("spaces"));
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
-    this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
+    this.service.subscribe(() => { this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble(); if (programRemoved(this.service.get().error)) void this.fixes.takeOverRemoved(); this.askForSpaces(); this.readPresence(); this.countAgents(); });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts, stops or
     // restarts, and that a space is being turned on, while it is.

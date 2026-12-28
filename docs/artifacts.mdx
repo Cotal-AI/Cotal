@@ -77,8 +77,8 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
 
 An agent calls the endpoint only when its credential carries a capability token for it. `artifacts`
 covers every command. `artifacts-read` covers opening a file (`fetch-begin` and `fetch-chunk`) and
-no other command. No agent gets either by default: grant one in the agent's persona `capabilities`
-or at spawn. An agent without a token is refused by the broker before any request reaches the daemon.
+no other command. Grant one in the agent's persona `capabilities` or at spawn. A helper whose persona
+names no `capabilities` gets the token of the agent that spawns it ([agent files](agent-files.mdx#files-by-default)). An agent without a token is refused by the broker before any request reaches the daemon.
 Which files an agent can open depends on what it can read, with either token.
 Where the endpoint is not served, `cotal_artifact_send`, `cotal_artifact_fetch` and the artifact
 functions of `@cotal-ai/core` end after ten seconds with `no file service answered in this space`.
@@ -127,6 +127,8 @@ that agent as it runs now, and sends it a direct message with the digest and a `
 [`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch). Only that agent and the sender can open the file.
 The sender needs the `artifacts` capability. The recipient needs `artifacts` or `artifacts-read`; with
 `artifacts-read` it opens the file and cannot end the share. The `ref` opens nothing for anyone else.
+When the agent is offline or asleep, the reply says that delivery of the message is not confirmed, as for any
+[direct message](connector-runtime-reference.mdx#send-receipts).
 
 The artifact store has to tell a stored file from a later one with the same content. The two stores that
 Cotal ships do. With a store adapter that does not, the file is uploaded and the share is refused with
