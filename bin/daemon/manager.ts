@@ -60,7 +60,8 @@ import {
   reapGenerationOwners,
 } from "./manager-admission.js";
 import { daemonManagerRoot } from "./manager-root.js";
-import { awaitMove, createIdleMover, MOVE_NEXT, MOVE_REASON, moveNote, movePrerequisites, singleFlight, type QuietPeriod } from "./manager-move.js";
+import { awaitMove, createIdleMover, MOVE_NEXT, MOVE_REASON, movePrerequisites, singleFlight, type QuietPeriod } from "./manager-move.js";
+import { clearMoveNote, moveNote, type MoveNote } from "./manager-move-note.js";
 
 const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
 
@@ -188,7 +189,7 @@ export interface Live {
   quiet?: QuietPeriod;
   quietAt?: number;
   moveRetryAt?: number;
-  moveBlock?: { pid: number | undefined; next: string };
+  moveBlock?: MoveNote;
   /** Held by the idle mover from the fence until its Manager answers again or the move is given up. A start request waits for it. */
   moving?: Promise<void>;
 }
@@ -1078,6 +1079,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         l.unboundSamples = 0;
         const lastExit = l.stopping && code === 0 ? undefined : tail ? `${exitReason}: ${tail}` : exitReason;
         l.view = { ...l.view, pid: undefined, connection: undefined, lastExit };
+        if (!l.child) clearMoveNote(l, notify);
         if (!nativeReason) nativeReason = exitReason;
         if (!l.stopping && !closed && (l.view.state === "answering" || (l.view.state === "starting" && !l.starting))) {
           l.view = { ...l.view, reason: exitReason };
@@ -1240,7 +1242,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
     return attachHostedManagerUnit({ home, version, paths: independentUnits!, control, live, intent: space => daemonManagerIntentFile(space, home),
       exited(l, child) { l.launched = true;
-        if (l.child === child) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); }
+        if (l.child === child) {
+          blockedUnits.delete(space);
+          closeProbeSession(l);
+          l.child = undefined;
+          clearMoveNote(l, notify);
+          if (!closed && !l.stopping) schedule(l);
+        }
         if (settleAdoptedExit(child, generationAttempts, retries)) settleGeneration();
       },
       abortMoveHold: (l, child) => abortMoveHold(l, child, generationAttempts, retries, generationCall, notify),
