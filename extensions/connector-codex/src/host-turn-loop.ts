@@ -1,4 +1,5 @@
-import { fmtChannel, fmtFrom, formatInjection, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { fmtChannel, fmtFrom, formatInjection, formatUnheld, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { heldByThread } from "./held-messages.js";
 import type { hostPresence } from "./host-presence.js";
 import type { CodexHandoffState, CodexSupervisorSurface } from "./host-surface.js";
 
@@ -35,6 +36,9 @@ export class CodexTurnLoop {
   private lastTurnWasCommand = false;
   private commandInFlight = false;
   private readonly failedTurns: Map<string, number>;
+  /** The waiting messages Codex was given in a turn that did not complete. The thread may hold them, so none is sent
+   *  again before {@link lookUpHeld} has looked. */
+  private readonly given: Set<string>;
 
   constructor(deps: TurnLoopDeps) {
     this.agent = deps.agent;
@@ -48,6 +52,7 @@ export class CodexTurnLoop {
     this.boundaryGen = deps.initial?.boundaryGen ?? 0;
     this.errorRetryMs = deps.initial?.errorRetryMs ?? ERROR_RETRY_INITIAL_MS;
     this.failedTurns = new Map<string, number>(deps.initial?.failedTurns ?? []);
+    this.given = new Set(deps.initial?.given ?? this.failedTurns.keys());
   }
 
   private paused = (item: InboxItem): boolean => (this.failedTurns.get(item.recvKey) ?? 0) >= MAX_BATCH_TURNS;
@@ -55,6 +60,16 @@ export class CodexTurnLoop {
   private pruneFailedTurns(): void {
     const pending = new Set(this.agent.inboxKeys());
     for (const key of this.failedTurns.keys()) if (!pending.has(key)) this.failedTurns.delete(key);
+    for (const key of this.given) if (!pending.has(key)) this.given.delete(key);
+  }
+
+  /** Those of `items` that the thread holds already. One it does not hold is an ordinary message again. */
+  private async lookUpHeld(items: readonly InboxItem[]): Promise<ReadonlySet<string>> {
+    const owed = items.filter((item) => item.id && this.given.has(item.recvKey));
+    if (!owed.length) return new Set();
+    const held = await heldByThread(this.surface.driver, owed);
+    for (const { recvKey } of owed) if (!held.has(recvKey)) this.given.delete(recvKey);
+    return held;
   }
 
   private async reportPaused(): Promise<void> {
@@ -145,6 +160,7 @@ export class CodexTurnLoop {
         parts.push(override);
       } else {
         const items = await this.agent.takeChosen("automatic", (preview) => preview.filter((item) => !this.paused(item)));
+        const held = await this.lookUpHeld(items);
         if (this.surface.isStopping() || this.swapDraining || driver.busy || this.awaitingTurnEnd) return;
         if (items.length === 0 && !turnPeek) {
           await this.reportPaused();
@@ -154,7 +170,7 @@ export class CodexTurnLoop {
         if (items.length > 0) {
           ids = items.map((i) => i.recvKey);
           hasEmptyId = items.some((i) => i.id === "");
-          const inj = formatInjection(items);
+          const inj = formatUnheld(items, held);
           if (inj) parts.push(inj);
         }
       }
@@ -193,7 +209,7 @@ export class CodexTurnLoop {
         if (this.swapDraining) return;
         const surfacedSet = new Set(this.surfaced);
         const items = await this.agent.takeChosen("automatic", (preview) =>
-          preview.filter((i) => !this.paused(i) && !surfacedSet.has(i.recvKey) && (i.kind !== "channel" || i.mentionsMe)));
+          preview.filter((i) => !this.paused(i) && !surfacedSet.has(i.recvKey) && !this.given.has(i.recvKey) && (i.kind !== "channel" || i.mentionsMe)));
         if (this.swapDraining || items.length === 0 || !driver.busy || !this.awaitingTurnEnd) return;
         const inj = formatInjection(items);
         const keys = items.map((i) => i.recvKey);
@@ -204,7 +220,11 @@ export class CodexTurnLoop {
           this.steerSettled = rpc.catch(() => false);
           carried = (await rpc) && this.awaitingTurnEnd;
         } finally {
-          if (!carried) this.agent.releaseInFlight(keys);
+          if (!carried) {
+            // A steer without an answer may have arrived.
+            for (const key of keys) this.given.add(key);
+            this.agent.releaseInFlight(keys);
+          }
         }
         if (!carried) return;
         this.surfaced.push(...keys);
@@ -215,8 +235,13 @@ export class CodexTurnLoop {
     }
   }
 
-  /** Empty the record of what the turn carries and end its hold on those messages. A commit goes first. */
-  private dropSurfaced(): void {
+  /** Empty the record of what the turn carries and end its hold on those messages. A commit goes first, and
+   *  `settled` says that there was one. */
+  private dropSurfaced(settled = false): void {
+    for (const key of this.surfaced) {
+      if (settled) this.given.delete(key);
+      else this.given.add(key);
+    }
     this.agent.releaseInFlight(this.surfaced);
     this.surfaced = [];
     this.surfacedEmptyId = false;
@@ -244,7 +269,7 @@ export class CodexTurnLoop {
       const ids = this.surfaced;
       const dismissed = status === "completed" || (status === "interrupted" && !this.surface.isStopping());
       if (wasOpen && ids.length > 0 && dismissed) this.agent.drainInboxDeliveries(ids);
-      this.dropSurfaced();
+      this.dropSurfaced(dismissed);
       if (wasOpen && status === "failed") this.recordFailures(ids);
       if (dismissed) for (const id of ids) this.failedTurns.delete(id);
       if (status === "failed") this.scheduleErrorRetry();
@@ -308,6 +333,7 @@ export class CodexTurnLoop {
       boundaryGen: this.boundaryGen,
       errorRetryMs: this.errorRetryMs,
       failedTurns: [...this.failedTurns.entries()],
+      given: [...this.given],
     };
   }
 
