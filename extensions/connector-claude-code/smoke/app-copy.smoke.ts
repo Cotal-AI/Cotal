@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { claudeAppCopy } from "../../../packages/workspace/src/claude-app-copy.js";
 import { OFFICIAL_CONNECTORS } from "../../../packages/workspace/src/official-connectors.js";
 import { claudeAppPrograms } from "../src/app-copy.js";
 
+const started = process.cwd();
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-setup-copy-")));
 let cells = 0, made = 0;
 const agents = { name: "claude", pkg: OFFICIAL_CONNECTORS.claude };
@@ -66,8 +67,26 @@ try {
   const older = computer("win32"), unmarked = older.copy(join(older.roaming, "Claude"), "2.1.90", false);
   assert.deepEqual(claudeAppPrograms({ LOCALAPPDATA: older.local, APPDATA: older.roaming }, "win32"), [unmarked]);
   cells++;
-  assert.equal(cells, 21);
+  // Each variable names its folder relative to the one the command was started in, and a copy lies there. Neither side takes it.
+  for (const [platform, folder, relative] of [
+    ["linux", [".config", "Claude"], () => ({ HOME: "." })],
+    ["linux", ["config", "Claude"], (home: string) => ({ HOME: join(home, "nobody"), XDG_CONFIG_HOME: "config" })],
+    ["darwin", ["Library", "Application Support", "Claude"], () => ({ HOME: "." })],
+    ["win32", ["Local", "Claude-Data"], () => ({ LOCALAPPDATA: "Local" })],
+    ["win32", ["Roaming", "Claude"], () => ({ APPDATA: "Roaming" })],
+  ] as const) {
+    const { home, copy } = computer(platform), path = copy(join(home, ...folder), "2.1.340"), env: NodeJS.ProcessEnv = relative(home);
+    process.chdir(home);
+    assert.deepEqual(claudeAppPrograms(env, platform), [], `${platform}: ${Object.keys(env).join()}: setup`);
+    assert.deepEqual(claudeAppCopy(agents, "claude", env, platform), {}, `${platform}: ${Object.keys(env).join()}: agents`);
+    const whole = Object.fromEntries(Object.entries(env).map(([name, value]) => [name, isAbsolute(value!) ? value : join(home, value!)]));
+    assert.deepEqual(claudeAppPrograms(whole, platform), [path], "control: with the full path it is found");
+    cells++;
+    console.log(`\u2713 ${platform}: a relative ${Object.keys(env).at(-1)}`);
+  }
+  assert.equal(cells, 26);
   console.log(`claude app copy, setup and agents: ${cells} cells passed`);
 } finally {
+  process.chdir(started);
   rmSync(root, { recursive: true, force: true });
 }
