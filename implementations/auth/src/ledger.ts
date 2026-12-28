@@ -675,6 +675,14 @@ export function assertWithinRunDelegation(
   );
 }
 
+/** A run enrolls a further helper only while its starter may start an agent itself, by the starter's current row
+ *  (SPEC 14.8). A starter that has no row is left to the chain walk, which refuses it with its own reason. */
+export function assertRunStarterMayStart(dir: string, { runId, starter }: { runId: string; starter: { owner: string; actor: string } }): void {
+  const scope = findActorUnified(dir, starter.owner, starter.actor)?.scope;
+  if (scope === undefined || scope.includes("admin") || capabilityWithin(scope, "spawn")) return;
+  throw new SpawnerGrantRefusal(`run ${runId}'s starter "${starter.owner}.${starter.actor}" may not start agents now, so this start is refused - its scope [${scope.join(", ") || "none"}] holds none of \`spawn\`, \`run\` and \`admin\``);
+}
+
 /** The exact re-grant that would admit the refused delegation: the spawner's CURRENT row with the
  *  missing entries unioned in. */
 function widenGrantCommand(
