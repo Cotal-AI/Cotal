@@ -1,0 +1,271 @@
+name: Published desktop clean computer
+
+on:
+  workflow_run:
+    workflows: [Desktop apps]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published desktop version (for example 0.240.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v') &&
+       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.published.outputs.version }}
+    steps:
+      - name: Identify the published release
+        id: published
+        env:
+          RELEASE: ${{ inputs.version || github.event.workflow_run.head_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=${RELEASE#v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" |
+            jq -e --arg tag "v$version" '.tag_name == $tag and .draft == false and .published_at != null' > /dev/null
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  clean-computer:
+    needs: release
+    name: ${{ matrix.os }} clean computer, ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, mode: first-install, asset: '_amd64.deb' }
+          - { os: ubuntu-24.04, mode: older-version, asset: '_amd64.deb', old: f7c3b16fc5e2d0e0ca940363997fd8ea63102c2abad40479a2fee85d358ccd3b }
+          - { os: windows-2022, mode: first-install, asset: '_x64-setup.exe' }
+          - { os: windows-2022, mode: older-version, asset: '_x64-setup.exe', old: 04c46c80f1c23ac36e37750805da7ce4a8c6b53f215525f985cc39d93471449f }
+          - { os: macos-15, mode: first-install, asset: '_aarch64.dmg' }
+          - { os: macos-15, mode: older-version, asset: '_aarch64.dmg', old: a261aa499be8ba26edf9dbe4e88f6ea05fb1fc9bf48f56935e5e0df296b2d999 }
+    concurrency:
+      group: desktop-clean-computer-${{ matrix.os == 'macos-15' && 'mac' || format('{0}-{1}-{2}', github.run_id, matrix.os, matrix.mode) }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      MODE: ${{ matrix.mode }}
+      ASSET_SUFFIX: ${{ matrix.asset }}
+      OLD_DIGEST: ${{ matrix.old }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch and verify published installers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temporary="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then temporary=$(cygpath -u "$temporary"); fi
+          mkdir -p "$temporary/cotal-clean-computer"
+          cd "$temporary/cotal-clean-computer"
+          asset="Cotal_${VERSION}${ASSET_SUFFIX}"
+          public="https://github.com/$GITHUB_REPOSITORY/releases/download"
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" |
+            jq -er --arg asset "$asset" '[.assets[] | select(.name == $asset and .state == "uploaded")]
+              | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")')
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --output "$2" "$public/$1/$2"
+            if command -v sha256sum >/dev/null; then
+              printf '%s  %s\n' "$3" "$2" | sha256sum -c
+            else
+              printf '%s  %s\n' "$3" "$2" | shasum -a 256 -c
+            fi
+          }
+          fetch "v$VERSION" "$asset" "$digest"
+          if [[ "$MODE" == older-version ]]; then
+            fetch v0.184.1 "Cotal_0.184.1${ASSET_SUFFIX}" "$OLD_DIGEST"
+          fi
+      - name: Prepare the disposable Linux user manager
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$USER" = "$(id -un)"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Check the published Windows app without Node or npm
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'cotal-clean-computer'
+          $package = Join-Path $folder "Cotal_$($env:VERSION)$($env:ASSET_SUFFIX)"
+          $old = @{}
+          if ($env:MODE -eq 'older-version') {
+            $old.Old = Join-Path $folder "Cotal_0.184.1$($env:ASSET_SUFFIX)"
+          }
+          ./desktop/scripts/check-clean-computer-windows.ps1 -New $package @old
+      - name: Check the published Linux or macOS app without Node or npm
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder="$RUNNER_TEMP/cotal-clean-computer"
+          packages=("$folder/Cotal_${VERSION}${ASSET_SUFFIX}")
+          if [[ "$MODE" == older-version ]]; then packages+=("$folder/Cotal_0.184.1${ASSET_SUFFIX}"); fi
+          /bin/bash desktop/scripts/check-clean-computer.sh "$MODE" "${packages[@]}"
+      - name: Show the Linux service log on failure
+        if: failure() && runner.os == 'Linux'
+        run: journalctl --user --no-pager -n 200 -u 'cotal-daemon*'
+      - name: Show the macOS service log on failure
+        if: failure() && runner.os == 'macOS'
+        run: tail -n 200 ~/.cotal/daemon/daemon.log || true
+      - name: Show the Windows service log on failure
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ScheduledTask -TaskName 'cotal-daemon-*' -ErrorAction SilentlyContinue | Select-Object TaskName, State | Format-Table
+          Get-ChildItem -Path "$env:USERPROFILE\.cotal" -Recurse -Filter daemon.log -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName; Get-Content -Tail 100 -LiteralPath $_.FullName }
+
+  # The first-setup trials use the same release output on separate fresh runners.
+  first-setup:
+    needs: release
+    name: ${{ matrix.os }} first setup, ${{ matrix.agent }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+        agent: [claude, codex]
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      AGENT: ${{ matrix.agent }}
+      DO_NOT_TRACK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the Windows fixture host dependencies
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm --workspace-concurrency=1 --filter cotal-ai... build
+          if errorlevel 1 exit /b 1
+      - name: Build the Ubuntu fixture host dependencies
+        if: runner.os == 'Linux'
+        run: pnpm --workspace-concurrency=1 --filter 'cotal-ai...' build
+      - name: Prepare the Windows browser driver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folder = Join-Path $env:RUNNER_TEMP 'released-agent-tools'
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          npm install --prefix $folder --no-audit --no-fund --ignore-scripts playwright-core@1.64.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare the Ubuntu desktop and user manager
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y webkit2gtk-driver xvfb xauth xdg-utils
+          cargo install tauri-driver --version 2.2.0 --locked
+          printf '%s\n' "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Fetch the pinned fixture broker and the published installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temporary="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            temporary=$(cygpath -u "$temporary")
+            suffix='_x64-setup.exe'
+            broker='nats-server-v2.12.12-windows-amd64'
+            extension=zip
+            digest=66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e
+          else
+            suffix='_amd64.deb'
+            broker='nats-server-v2.12.12-linux-amd64'
+            extension=tar.gz
+            digest=0ade8c59f966a37b9898e5f9ae408ad47f64e529423d3d07330848f4c3bb9300
+          fi
+          cd "$temporary"
+          curl --fail --silent --show-error --location --retry 3 --output "$broker.$extension" \
+            "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$broker.$extension"
+          printf '%s  %s\n' "$digest" "$broker.$extension" | sha256sum -c
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$broker.zip"
+            cygpath -w "$PWD/$broker" >> "$GITHUB_PATH"
+          else
+            tar -xzf "$broker.tar.gz"
+            printf '%s\n' "$PWD/$broker" >> "$GITHUB_PATH"
+          fi
+          asset="Cotal_${VERSION}${suffix}"
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" |
+            jq -er --arg asset "$asset" '[.assets[] | select(.name == $asset and .state == "uploaded")]
+              | select(length == 1) | .[0].digest | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")')
+          curl --fail --silent --show-error --location --retry 3 --output "$asset" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$asset"
+          printf '%s  %s\n' "$digest" "$asset" | sha256sum -c
+          if [[ "$RUNNER_OS" == Linux ]]; then printf 'RELEASED_DEB=%s/%s\n' "$PWD" "$asset" >> "$GITHUB_ENV"; fi
+      - name: Open the installed Windows app and get a first answer
+        if: runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 30
+        run: node --import tsx desktop/test/released-onboarding.mjs "$AGENT" "$VERSION" windows
+      - name: Open the installed Ubuntu app and get a first answer
+        if: runner.os == 'Linux'
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export DISPLAY=:97 BROWSER=google-chrome
+          unset XDG_CONFIG_HOME
+          Xvfb "$DISPLAY" -screen 0 1280x900x24 >/dev/null 2>&1 &
+          display_pid=$!
+          trap 'kill "$display_pid" 2>/dev/null || true' EXIT
+          systemctl --user set-environment DISPLAY="$DISPLAY" BROWSER="$BROWSER"
+          node --import tsx desktop/test/released-onboarding.mjs "$AGENT" "$VERSION" ubuntu
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: first-setup-${{ matrix.os }}-${{ matrix.agent }}
+          path: ${{ runner.temp }}/onboarding-evidence
+          if-no-files-found: ignore
+          retention-days: 3
