@@ -204,6 +204,7 @@ The conversation's own activity is published from the moment it connects; nothin
 
 A connected conversation's owner can read its native controls: the conversation's own session and the saved and archived sessions of its folder, a listed session's history, the account, rate limits and settings.
 The plugin's server reaches Codex through a second `codex app-server` on your Codex home, which reads Codex's store but has not loaded the conversation.
+Cotal starts that server with Codex plugins off. A Codex that starts with plugins on updates them, and removes the version your open conversation has loaded.
 So MCP servers, background tasks and hooks are not shown, because Codex serves them only to the process running the conversation.
 Plugins and skills are not shown either, because Codex's plugin list starts a plugin sync that writes into your Codex home.
 The owner can archive another saved session of the folder and unarchive an archived one. Codex refuses a session another Codex process has open, and a session Codex reports running offers archive locked.
