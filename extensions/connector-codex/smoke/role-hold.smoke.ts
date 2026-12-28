@@ -162,8 +162,9 @@ try {
   await other.tool("cotal_dm", { to: "Op", text: "on it", replyTo: carried });
   const reached = await until(() => answers.length === 5) && answers[4] === carried;
   other.end("failed");
-  check("a message that a failed turn carried comes again, also when it was answered in that turn",
-    again.includes("ONLY-PEEKED") && reached && await until(() => other.got("ONLY-PEEKED") === 2), { again: again.slice(0, 300), answers });
+  check("an answer in a turn that then failed does not settle the message: the next turn goes on with it",
+    again.includes("ONLY-PEEKED") && reached && await until(() => other.got("Go on where it stopped") === 1 && other.held("ONLY-PEEKED")) && other.got("ONLY-PEEKED") === 1,
+    { again: again.slice(0, 300), answers, last: other.received.at(-1)?.slice(0, 300) });
   await nc.close();
 } finally {
   await ann.agent.stop().catch(() => {});
