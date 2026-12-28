@@ -304,8 +304,8 @@ async function trial(record, external) {
   let started = false;
   const claudeProbe = !windows && app === "claude" && process.env.TRIAL_CLAUDE_FIRST_RUN === "true";
   try {
+    configure(home, work, model.address, env);
     if (claudeProbe) Object.assign(env, { ANTHROPIC_AUTH_TOKEN: "local-trial-only", ANTHROPIC_BASE_URL: model.address, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
-    else configure(home, work, model.address, env);
     const seed = await run(["ext", "seed"], 180_000);
     if (external && seed.code === 0 && process.env.TRIAL_PATCHED_OPENCODE === "true") await overlayOpenCode(run, root);
     if (external) {
