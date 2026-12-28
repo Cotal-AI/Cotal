@@ -29,6 +29,10 @@ const DIED_MARK = `${logPath ?? "/tmp/fake-codex"}.died`;
 /** One-shot marker for FAKE_CODEX_DIE_BEFORE_MCP: only the FIRST incarnation dies, so the host's
  *  restart really does have a healthy successor to bring up. */
 const MCP_DIED_MARK = `${logPath ?? "/tmp/fake-codex"}.mcpdied`;
+/** The words the thread holds, one line for each prompt or steer. Codex keeps them when the turn fails or the process
+ *  dies in it, so they are in a file. */
+const HELD = `${logPath ?? "/tmp/fake-codex"}.held`;
+const hold = (input) => appendFileSync(HELD, JSON.stringify((input ?? []).map((i) => i.text ?? "").join("\n")) + "\n");
 const journal = (entry) => {
   if (logPath) appendFileSync(logPath, JSON.stringify(entry) + "\n");
 };
@@ -772,6 +776,12 @@ function onChunk(d) {
           write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } });
         }
         break;
+      case "thread/turns/list": {
+        const held = existsSync(HELD) ? readFileSync(HELD, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).reverse() : [];
+        const from = Number(params?.cursor ?? 0), to = from + params.limit;
+        reply(id, { data: held.slice(from, to).map((words, i) => ({ id: `held_${from + i}`, itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: words }] }] })), nextCursor: to < held.length ? String(to) : null });
+        break;
+      }
       case "thread/start":
         reply(id, { thread: { id: THREAD, cliVersion: process.env.FAKE_CODEX_BUILD }, model: "fake-model",
           approvalPolicy: params?.approvalPolicy ?? "never",
@@ -844,6 +854,7 @@ function onChunk(d) {
           write({ jsonrpc: "2.0", id, error: { code: -32000, message: "transient: try again" } });
           break;
         }
+        hold(params?.input);
         if (text.includes("NOSTART")) {
           // Accept the turn (so the host CLAIMS it from this response) but never emit
           // `turn/started`; then terminate it. A host that needs both events to close its ledger
@@ -992,6 +1003,7 @@ function onChunk(d) {
           break;
         }
         // Codex answers with the turn the words went into (TurnSteerResponse).
+        hold(params?.input);
         journal({ ev: "steered", turnId: activeTurn, input: params?.input });
         reply(id, { turnId: activeTurn });
         if (steerWaiter) setTimeout(steerWaiter, 50);

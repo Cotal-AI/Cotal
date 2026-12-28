@@ -80,6 +80,25 @@ try {
   const none = binding.scheduledTask(register("handler", "<ComHandler><ClassId>{00000000-0000-0000-0000-000000000001}</ClassId></ComHandler>"))!;
   check("T11 an action that is no program has no command", none.actions === 1 && none.actionType === 5 && none.execute === "" && none.arguments === "" && none.workingDirectory === "", none);
 
+  const brief = register("brief", program(node, "-e 0", root));
+  const failed: string[] = [];
+  let looks = 0, seen = false, ended = 0;
+  for (let round = 0; round < 40; round++) {
+    schtasks("/Run", "/TN", brief);
+    for (const end = Date.now() + 750; Date.now() < end; looks++) {
+      const error = throws(() => {
+        const task = binding.scheduledTask(brief);
+        assert.ok(task, "the task was not found");
+        if (task.instances > 0) seen = true;
+        else if (seen) { seen = false; ended++; }
+      });
+      if (error) failed.push(error);
+    }
+  }
+  check("T15 every look answers while instances of the task start and end", looks >= 40 && failed.length === 0, { looks, failed: failed.slice(0, 5) });
+  check("T16 looks saw an instance run, and later ones saw it gone", ended > 0, { looks, ended });
+  console.log(JSON.stringify({ looks, ended, failed: failed.length }));
+
   const [helper, args, env] = windowsBindingHelper((native, task: string) => [native.userSid(), native.scheduledTask(task)], name);
   const started = performance.now(), asked = spawnSync(helper, args, { encoding: "utf8", windowsHide: true, env }), helperMs = Math.round(performance.now() - started);
   const whoami = execFileSync(system("whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true }).trim();

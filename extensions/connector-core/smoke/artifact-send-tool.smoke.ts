@@ -11,7 +11,7 @@ import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_SHARE_COMMAND,
   CotalEndpoint, EP_UNANSWERED, EpEnvelopeError, createRequestAccount, createSpaceAuth, importRequestAccount, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
-  type SecretStore,
+  type Presence, type SecretStore,
   OfflineAddressChanged,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -269,6 +269,15 @@ async function sendFolders(sender: MeshAgent, reader: MeshAgent, workspace: stri
   await refuses("but nothing from its own .cotal folder", sendFrom(held), signIn, cotal);
 }
 
+/** Run `send` while presence shows `change` of the peer it picks. A send picks through the agent's messaging object. */
+async function pickedAs<T>(sender: MeshAgent, change: Partial<Presence>, send: () => T | Promise<T>): Promise<T> {
+  const { messaging } = sender as unknown as { messaging: { resolvePeer?: MeshAgent["resolvePeer"] } };
+  const pick = messaging.resolvePeer!.bind(messaging);
+  let picked = 0;
+  messaging.resolvePeer = (target) => { const p = pick(target); if (p) picked++; return p && { ...p, ...change }; };
+  try { return await send(); } finally { delete messaging.resolvePeer; assert.equal(picked, 1); }
+}
+
 /** A file for one peer: shared with it, then named in a direct message. */
 async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAgent, workspace: string, readerRoot: string): Promise<void> {
   const env = { COTAL_WORKSPACE_ROOT: workspace }, readerEnv = { COTAL_WORKSPACE_ROOT: readerRoot };
@@ -347,13 +356,57 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
     moved.isError === true && /but no message was sent\. The share stands/.test(moved.text) && !/no receipt/.test(moved.text) && moved.text.includes((moved.structured as { ref: string }).ref) && /was started again in the meantime, so the message was not sent/.test(moved.text) && !later.includes("Not for a later run."), { moved, later });
 
   // The peer wrote, went away and shows no presence: its running lifecycle is the server's to name.
-  const resolve = sender.resolvePeer.bind(sender);
-  sender.resolvePeer = (target) => { const p = resolve(target); return p && { ...p, lifecycleUid: undefined }; };
-  const away = await send({ path: "private.bin", to: "reader" });
-  sender.resolvePeer = resolve;
+  const away = await pickedAs(sender, { lifecycleUid: undefined }, () => send({ path: "private.bin", to: "reader" }));
   const { ref: awayRef } = away.structured as { ref: string };
   check("a peer that shows no lifecycle still gets the file, as it runs when the file is shared", !away.isError && !(await fetch({ digest, ref: awayRef })).isError, away);
   sender.invokeEndpoint = invoke;
+}
+
+/** A file for a peer that is offline: the reply says about delivery what a direct message to it says. */
+async function toAnOfflinePeer(sender: MeshAgent, gone: MeshAgent, workspace: string): Promise<void> {
+  const env = { COTAL_WORKSPACE_ROOT: workspace };
+  writeFileSync(join(workspace, "later.bin"), Buffer.from([1, 2, 3]));
+  const send = toolFor(sender, env, "cotal_artifact_send"), invoke = sender.invokeEndpoint.bind(sender);
+  const status = async () => (await sender.readRoster()).roster.find((p) => p.card.name === "gone")?.status;
+  // It is there when the file is picked up, and stops once the file is shared with it.
+  sender.invokeEndpoint = async (endpoint, command, input, opts) => {
+    const answer = await invoke(endpoint, command, input, opts);
+    if (command !== ARTIFACTS_SHARE_COMMAND) return answer;
+    assert.notEqual(await status(), "offline");
+    await gone.stop();
+    for (let i = 0; i < 100 && await status() !== "offline"; i++) await new Promise((r) => setTimeout(r, 100));
+    return answer;
+  };
+  const stopped = await send({ to: "gone", path: "later.bin" });
+  sender.invokeEndpoint = invoke;
+  assert.equal(await status(), "offline");
+  const message = await toolFor(sender, env, "cotal_dm")({ to: "gone", text: "Read this later." });
+  const file = await send({ to: "gone", path: "later.bin" });
+  const there = await send({ to: "reader", path: "later.bin" });
+  const notice = /gone is offline\. The message is stored, but delivery is not confirmed\./;
+  const told = (result: { structured?: Record<string, unknown> }) => String(result.structured?.notice ?? "");
+  check("a file sent to a peer that is offline says so, as a direct message to it does",
+    !message.isError && notice.test(message.text) && !file.isError && notice.test(file.text) && notice.test(told(file)), { message, file });
+  check("a file sent to a peer that is there says nothing about delivery",
+    !there.isError && !/delivery is not confirmed/.test(there.text) && told(there) === "", there);
+  check("a peer that stops while the file is uploaded counts as offline",
+    !stopped.isError && notice.test(stopped.text) && notice.test(told(stopped)), stopped);
+
+  // Presence as it was when the peer was picked, and as it is when the message goes out.
+  const read = sender.readRoster.bind(sender);
+  const sendWhile = async (picked: Partial<Presence>, later: (now: Awaited<ReturnType<typeof read>>) => Awaited<ReturnType<typeof read>>) => {
+    let reads = 0;
+    sender.readRoster = async () => { const now = await read(); return ++reads === 1 ? now : later(now); };
+    try { return await pickedAs(sender, picked, () => send({ to: "reader", path: "later.bin" })); } finally { sender.readRoster = read; }
+  };
+  const asleep = await sendWhile({ status: "asleep" }, (now) => ({ ...now, roster: now.roster.map((p) => p.card.name === "reader" ? { ...p, status: "asleep" } : p) }));
+  const woken = await sendWhile({ status: "asleep" }, (now) => now);
+  check("a peer that wakes while the file is uploaded gets no notice, and one that sleeps on does",
+    !asleep.isError && /asleep\. Delivery is not confirmed\./.test(told(asleep)) && !woken.isError && told(woken) === "" && !/not confirmed/.test(woken.text), { asleep, woken });
+  const unread = await sendWhile({}, (now) => ({ ...now, failure: new Error("no answer") }));
+  const left = await sendWhile({}, (now) => ({ ...now, roster: now.roster.filter((p) => p.card.name !== "reader") }));
+  check("when presence can't be read after the upload, or no longer shows the peer, the reply says that delivery is not confirmed",
+    [unread, left].every((r) => !r.isError && told(r) === "The message is stored; delivery is not confirmed."), { unread, left });
 }
 
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
@@ -443,6 +496,7 @@ try {
   await personalChat(writer, reader);
   await sendFolders(writer, reader, workspace, readerRoot);
   await toOnePeer(writer, reader, await startAgent(provisioner, "stranger", [], readerRoot), workspace, readerRoot);
+  await toAnOfflinePeer(writer, await startAgent(provisioner, "gone", [], readerRoot), workspace);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));

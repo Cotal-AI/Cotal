@@ -3,7 +3,7 @@
 // re-exports the ones other modules import, so their import paths are unchanged.
 import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
+import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, isTransferStream } from "./subjects.js";
 import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, MANAGER_AGENT_SKILLS_SCOPE, isSkillsOnlyScope, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
@@ -534,6 +534,7 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
         // deleteSpace() enumerates the transfer streams (one per manager instance that received a
         // carried resume) by name shape; their names are not derivable from the space alone.
         "$JS.API.STREAM.NAMES",
+        ...transferStreams.filter(name => isTransferStream(space, name)).map(name => `$JS.API.STREAM.PURGE.${name}`),
         // connectProbe read: presence watch (name→id + roster) + channel registry read.
         `$JS.API.CONSUMER.CREATE.${PKV}.>`,
         `$JS.API.CONSUMER.INFO.${PKV}.>`,

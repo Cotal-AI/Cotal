@@ -315,9 +315,7 @@ export async function provisionUserForeground(
     return failed;
   };
   try {
-    // A person without the right, or whose grant cannot be read here, starts the agent without files.
-    const files = opts.starterFiles ? await teamFilePermission("user", { provider, dir, owner }) : undefined;
-    const capabilities = files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files])];
+    const capabilities = await foregroundUserCapabilities(provider, dir, owner, opts);
     // The GRANT first — it is the envelope-rule enforcement point (a delegation must sit within
     // the spawner's own grant), so a refused delegation exits here with zero broker footprint —
     // the same ordering as Manager.provisionUserAgent, for the same reason.
@@ -374,6 +372,8 @@ export async function provisionUserForeground(
       "--health-file", healthPath,
     ];
     await runBearerPreflight(bearerCmd);
+    if (grant.activityOnlySubscribe?.length)
+      stderrLine("! ", `${name} reads the activity of ${grant.activityOnlySubscribe.join(", ")}, not the tool details: everyone who started it needs that exact channel in their own grant.`, c.yellow);
     return {
       userAuth: { owner, actor: name, sentinelCredsPath: sentinelPath, bearerCmd },
       allowSubscribe: read,
@@ -397,6 +397,13 @@ export async function provisionUserForeground(
     const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
     return fail(`agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`);
   }
+}
+
+/** What the agent of a person's foreground start holds: its own capabilities and, with `starterFiles`, the file permission
+ *  in that person's current grant. A person without the right, or whose grant cannot be read here, starts it without files. */
+async function foregroundUserCapabilities(provider: AuthProvider, dir: string, owner: string, opts: { starterFiles?: boolean; capabilities?: string[] }): Promise<string[] | undefined> {
+  const files = opts.starterFiles ? await teamFilePermission("user", { provider, dir, owner }) : undefined;
+  return files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files])];
 }
 
 async function foregroundUserChannels(provider: AuthProvider, dir: string, owner: string, name: string, opts: {
