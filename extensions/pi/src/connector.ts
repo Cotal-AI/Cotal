@@ -30,7 +30,7 @@ import {
 import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
 import { readLevels } from "./model-levels.js";
-import { selectPiInstall, UNCONFIRMED } from "./pi-install.js";
+import { managedWindowsPi, selectPiInstall, UNCONFIRMED } from "./pi-install.js";
 import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
 import { approvedPiSnapshot, approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
@@ -179,6 +179,8 @@ export const piConnector: Connector = {
     checkPiResumeSource(opts);
     const askRefused = askLaunchRefusal(opts.fixedOptions, opts.askPermissions === true);
     if (askRefused) throw new Error(askRefused);
+    const bin = opts.resolvedBinaries?.pi ?? "pi";
+    const managed = managedWindowsPi(bin);
 
     const persona = opts.configPath ? loadAgentFile(opts.configPath).persona : undefined;
 
@@ -257,10 +259,12 @@ export const piConnector: Connector = {
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
     // is minted here, after every refusal, because minting makes its socket directory.
     if (opts.validateOnly) return { command: "", args: [] };
+    const command = managed ? opts.seatNode?.() ?? process.execPath : bin;
     const source = opts.resumeFromHandle ? opts.resumeSource! : undefined;
     const approved = source === undefined ? undefined
       : source.snapshot ? approvedPiSnapshot(source.snapshot, source.revision, opts.cwd!) : approvedPiSource(opts.resume!, source.revision);
     preloadDiscovery(env);
+    if (managed) env.PI_MANAGED_INSTALL_ROOT = managed.install;
     if (stateRoot) mkSecretDir(stateRoot);
     if (sessionStatePath) rmSync(sessionStatePath, { force: true });
     const control = controlEndpoint(opts.space, opts.name, artifacts);
@@ -287,8 +291,8 @@ export const piConnector: Connector = {
 
     if (sessionStatePath) env.COTAL_PI_SESSION_STATE = sessionStatePath;
     return {
-      command: opts.resolvedBinaries?.pi ?? "pi",
-      args,
+      command,
+      args: managed ? [managed.program, ...args] : args,
       env,
       control,
       sessionStatePath,

@@ -24,6 +24,7 @@ MCP tool sharing and arbitrary launch options are refused.
 
 For a managed seat, use `cotal spawn --harness pi --detach` after the installation below.
 Cotal launches npm-installed `pi` on Node and loads its bundled Cotal extension.
+On Windows, Pi's official installer also works for agents you start from the app, the dashboard or with `cotal spawn --detach`. With that installer, starting Pi in your own terminal with `cotal spawn` doesn't work yet. Connecting personal Pi chats is not supported on Windows yet.
 You can keep the standalone copy installed.
 Spawn leaves discovered copies of Cotal's released standalone bundle inactive and keeps Pi's other extensions enabled.
 The agent file's body stays in the prompt when Pi reloads its resources, unless its copy in this computer's temporary folder is removed or changed while the agent runs.
