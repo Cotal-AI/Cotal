@@ -366,7 +366,14 @@ async function trial(record, external) {
     configure(home, work, model.address, env);
     const auth = codexHomeCase ? seedCodexAuth(home, work, env) : undefined;
     if (claudeProbe) Object.assign(env, { ANTHROPIC_AUTH_TOKEN: "local-trial-only", ANTHROPIC_BASE_URL: model.address, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
+    const authAt = when => {
+      if (!auth || codexHomeCase === "control") return;
+      let state = "gone";
+      try { state = readFileSync(auth.file).equals(auth.dummy) ? "kept" : "changed"; } catch { /* gone */ }
+      console.log(`info Codex home ${codexHomeCase} after ${when}: ${state}`);
+    };
     const seed = await run(["ext", "seed"], 180_000);
+    authAt("ext seed");
     if (external && seed.code === 0 && process.env.TRIAL_PATCHED_OPENCODE === "true") await overlayOpenCode(run, root);
     if (external) {
       try {
@@ -390,6 +397,7 @@ async function trial(record, external) {
       if (realPiProfile) await probePi(bin, env);
     }
 
+    authAt("the Codex install");
     if (claudeProbe) await probeClaudePrint(root, bin, work, env, model);
     const setup = await run(["setup", "--destination", "local", "--harness", app, "--project", work, "--space", space, "--no-input", "--json"], 120_000);
     const setupAnswer = json(setup.output);
@@ -398,15 +406,18 @@ async function trial(record, external) {
       && setupAnswer.result?.harness?.unavailable === true && !setupAnswer.result.harness.failed
       && /^pi is unavailable, so its own setup did not run; the rest is saved\.?$/.test(setupAnswer.error.message);
     if (pluginPartial || personalPiUnavailable) console.log(`info ${refusalOf("setup", setup)} Continuing with the saved space preparation.`);
+    authAt("setup");
     const file = join(work, "file.md");
     privateFile(file, `---\nname: ${name}\nagent: ${app}\n---\n${markers.persona}\n`);
     const up = setup.code === 0 || pluginPartial || personalPiUnavailable ? await run(["up", "--root", work, "--space", space, "--detach", "--json"], 120_000) : undefined;
     started = up?.code === 0;
+    authAt("up");
     if (!started) { record(false, up ? refusalOf("up", up) : refusalOf("setup", setup)); return; }
 
     const options = app === "claude" && !windows ? ["--opt", "seat-mode=structured"] : spec.selection ? ["--model", spec.selection] : [];
     const onboardingBefore = claudeProbe ? claudeOnboarding(home) : undefined;
     const launch = await run(["spawn", "--file", file, "--space", space, "-H", app, "-d", "--json", ...options, "--prompt", "Say hello."], 90_000);
+    authAt("the spawn's answer");
     let lastRow, readPs = false;
     const row = launch.code === 0 && await until(async ms => {
       const read = await rows(Math.min(ms, 10_000));
@@ -415,6 +426,18 @@ async function trial(record, external) {
       if (current) lastRow = current;
       return current?.status === "running" ? current : undefined;
     }, 60_000);
+    if (auth && !windows) {
+      for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
+        try {
+          const seen = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+          const command = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").map(part => basename(part)).filter(part => /^(node|codex|cotal|cotal\.js|host\.js|host-worker\.js|manager|up)$/.test(part)).join(" ");
+          if (!seen.COTAL_HOME?.startsWith(root) && !seen.HOME?.startsWith(root)) continue;
+          const where = seen.CODEX_HOME === undefined ? "absent" : seen.CODEX_HOME === env.CODEX_HOME ? "the one given" : seen.CODEX_HOME === codexSeat(work) ? "the agent's own folder" : "another";
+          console.log(`info process ${command || "other"}${seen.COTAL_NAME ? " (agent)" : ""}: CODEX_HOME ${where}`);
+        } catch { /* gone, or another account's */ }
+      }
+      console.log(`info running row: ${row ? "yes" : "no"}, spawn exit ${launch.code}`);
+    }
     if (auth) {
       reportCodexAuth(auth, launch, Boolean(row));
       return;
