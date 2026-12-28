@@ -376,7 +376,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           }
           if (!reply.ok && accepted?.submissionUnknown && accepted.goalId)
             return unknownSpawnSubmission(name, accepted.goalId, reply.error, canInvoke, files);
-          if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}`);
+          if (!reply.ok && !pending) return err(`Couldn't spawn ${name}: ${renderLifecycleBlocked(reply.error ?? "manager refused", reply)}${files}`);
           const d = reply.data as SpawnData | undefined;
           const actual = d?.name ?? name; // the manager auto-numbers on a collision — report what it spawned
           const mode = d?.mode;

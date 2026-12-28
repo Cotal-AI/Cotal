@@ -502,14 +502,18 @@ check("an agent without a file permission does not report its capabilities", !("
     JSON.stringify(sayings.map((s) => s.structured?.status)) === JSON.stringify(["partial", "partial", "starting"]) && sayings.every((s) => s.text.endsWith(narrowed.notice ?? "missing") && s.structured?.message === s.text), sayings);
   // And where the outcome of the narrowed spawn stays open: accepted without a result in time, or never answered.
   const open = narrower({ ...stillStarting, error: { code: "deadline-exceeded", message: "no result in time", outcome: "unknown" } });
-  const unanswered = new MeshAgent(sender);
-  record(unanswered);
-  const silent = meeting(unanswered, "callerCapabilities", async (args) => await hostWhere("artifacts-read")(args)
-    ?? Promise.reject(new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: "r1" }], "unknown")));
+  const ending = (error: EpEnvelopeError) => {
+    const unanswered = new MeshAgent(sender);
+    record(unanswered);
+    return meeting(unanswered, "callerCapabilities", async (args) => await hostWhere("artifacts-read")(args) ?? Promise.reject(error));
+  };
+  const silent = ending(new EpEnvelopeError("deadline-exceeded", "no reply", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "spawn", requestId: "r1" }], "unknown"));
   for (const [what, asking] of [["a helper that was accepted and gave no result in time", open], ["a spawn that nobody answered", silent]] as const) {
     const answer = await spawnTool!.run(asking, sender, { name: "rev" }) as Result;
     check(`so does the answer for ${what}`, answer.structured?.status === "unknown" && answer.text.endsWith(narrowed.notice ?? "missing") && answer.structured.message === answer.text, answer);
   }
+  const cut = await spawnTool!.run(ending(new EpEnvelopeError("unavailable", "the connection closed", undefined, "unknown")), sender, { name: "rev" }) as Result;
+  check("so does the answer for a spawn whose outcome is unknown and that names no goal", cut.isError === true && /the connection closed/.test(cut.text) && cut.text.endsWith(narrowed.notice ?? "missing"), cut);
   // The helper that was not started carries no notice, whichever request was refused for another reason.
   const failing = (at: number) => { let asked = 0; return async (args: Record<string, unknown>) => ++asked === at ? { reply: { ok: false, error: { code: "unavailable", message: "no seat is free", outcome: "not-executed" } }, responder: { endpoint: "manager", instanceId: "i", epoch: 0 } } : "callerCapabilities" in args ? denied("not-executed")() : undefined; };
   const unstarted = [await refusing("name", failing(2), sender), await refusing("name", failing(3), sender)];
@@ -700,7 +704,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 107;
+const EXPECTED_CHECKS = 108;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);
