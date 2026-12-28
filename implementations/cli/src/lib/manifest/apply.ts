@@ -76,13 +76,14 @@ function toLaunchAgent(a: PreparedAgent, files: string | undefined): MeshLaunchA
   };
 }
 
-/** The file permission a person hands to the agents of their team that name no capabilities: the operator of a
- *  static mesh hands on sending and opening, a signed-in person what their own grant holds now. None on an open
- *  mesh, and none where the grant cannot be read. */
+/** The file permission a person hands to an agent they start that names no capabilities: the operator of a static
+ *  mesh hands on sending and opening, a signed-in person what their own grant holds now. None on an open mesh, none
+ *  where the grant cannot be read, and none from a managed agent that carries the person's actor name. */
 export async function teamFilePermission(mode: string, user?: { provider: Pick<AuthProvider, "actorGrant">; dir: string; owner: string }): Promise<string | undefined> {
   if (mode === "auth") return ARTIFACTS_CAPABILITY;
   if (mode !== "user" || !user) return undefined;
-  return heldFileCapability((await user.provider.actorGrant({ dir: user.dir, owner: user.owner, actor: CLI_USER_ACTOR }).catch(() => undefined))?.scope ?? []);
+  const grant = await user.provider.actorGrant({ dir: user.dir, owner: user.owner, actor: CLI_USER_ACTOR }).catch(() => undefined);
+  return grant?.kind === "interactive" ? heldFileCapability(grant.scope) : undefined;
 }
 
 /** Build the launch spec the manager boots from. `owner` (user-auth meshes) is the logged-in

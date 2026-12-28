@@ -176,7 +176,7 @@ An agent gets the file permission of whoever starts it when its persona has no `
 That is `artifacts` to send and open [files](artifacts.mdx), or `artifacts-read` where the starter can only open them.
 The new agent sends files to the channels it can post to and opens those in the channels it reads.
 An agent without a channel gets the permission too. The file service still checks every request.
-The launcher checks what the starter holds. Where the starter has no file permission, or a person's grant cannot be read, the agent starts without one.
+The launcher checks what the starter holds: `artifacts` or `artifacts-read` in its own grant. `admin` alone is neither. Where the starter has no file permission, or a person's grant cannot be read, the agent starts without one.
 A persona with a list gets what the list names. `capabilities: []` gets nothing, also beside `fileAccess: starter`.
 With `fileAccess: starter` a persona keeps its list and takes the starter's file permission as well. The shipped default persona does that. A `define-persona` prompt cannot set it, and redefining the persona with `capabilities` removes it.
 `cotal spawn --no-files` starts an agent without a file permission, whatever the file says.

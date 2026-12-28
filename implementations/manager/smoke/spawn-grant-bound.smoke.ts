@@ -66,6 +66,7 @@ persona("herald", "allowSubscribe: [review, ops]\nallowPublish: [review]\ncapabi
 persona("keeper", "allowSubscribe: [access.>, general]\nallowPublish: [general]\ncapabilities: [spawn]\n");
 persona("retiree", "allowSubscribe: [review]\nallowPublish: [review]\ncapabilities: [spawn]\n");
 persona("boss", "capabilities: [admin]\n");
+persona("chief", "capabilities: [admin]\n");
 persona("inside", "subscribe: [review]\nallowPublish: [review]\n");
 persona("reader", "allowSubscribe: [general]\n");
 persona("poster", "allowSubscribe: [ops]\nallowPublish: [ops]\n");
@@ -330,6 +331,10 @@ try {
     const off = holds(await spawnAs(sender, "inside", { ...own, files: false })), offListed = holds(await spawnAs(sender, "sender", { ...own, files: false }));
     check("files: false starts a helper without a file permission, also where its persona lists one (controls: both had it above)", JSON.stringify(off) === JSON.stringify({ seat: [], commands: [] })
       && JSON.stringify(offListed) === JSON.stringify({ seat: ["spawn"], commands: [] }), { off, offListed });
+    const { epCaller: operator } = await mintControlInstrument({ server: SERVERS, space, tlsRequired: false, auth }, "privileged");
+    const seated = await spawnAs(undefined, "chief");
+    const [byOperator, byAdmin] = [holds(await spawnAs(operator, "inside")), holds(await spawnAs(issuedCallerOf("chief"), "inside"))];
+    check("the operator hands on sending and opening without a report, an agent with `admin` alone nothing", seated.ok === true && sendsToo(byOperator) && nothing(byAdmin), { byOperator, byAdmin });
     const root = holds(await spawnAs(undefined, "inside"));
     check("the composition root reports nothing, so its seats get nothing", nothing(root), root);
   }
