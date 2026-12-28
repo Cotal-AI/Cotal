@@ -28,17 +28,28 @@ import type { LogicPort } from "./agent-port.js";
 const MAX_SETTLED_TURNS = 32;
 
 /** A turn that left this seat: the run settled it (its deadline, or its manager for a once task),
- *  or this seat yielded it. */
-export type SettledTurn = { deadlineAt?: number; once?: true; yielded?: "done" | "blocked" | "handoff" };
+ *  or this seat yielded it. `state` is the ending the manager named for it. `unasked` marks a turn
+ *  the session was shown and a pull dropped, which says that it ended and not how. */
+export type SettledTurn = { deadlineAt?: number; once?: true; yielded?: "done" | "blocked" | "handoff"; state?: string; unasked?: true };
 
 /** The refusal for a yield on a turn that already settled, so a seat that was shown the turn
  *  learns why the run will not take this result instead of being told no turn exists. */
-function settledTurnError(goalId: string, t: { deadlineAt?: number; once?: unknown; yielded?: SettledTurn["yielded"] }): string {
+function settledTurnError(goalId: string, t: { deadlineAt?: number; once?: unknown; yielded?: SettledTurn["yielded"]; state?: string }): string {
   if (t.yielded !== undefined)
     return `turn "${goalId}" was already yielded ${t.yielded} by this seat${t.yielded === "done" ? " (ending a session turn yields done)" : ""}, so this yield was not recorded`;
   const deadline = t.deadlineAt !== undefined ? ` (deadline ${new Date(t.deadlineAt).toISOString()})` : "";
-  return `turn "${goalId}" was already settled ${t.once !== undefined ? "by its manager" : "by the run"}${deadline}, so this yield was not recorded`;
+  if (t.state === "succeeded")
+    return `turn "${goalId}" already has a result on record${deadline}, so this yield was not recorded`;
+  if (t.state === "cancelled" && t.once === undefined)
+    return `turn "${goalId}" was withdrawn by the run${deadline}: the run was cancelled or stopped waiting for it, so this yield was not recorded`;
+  return `turn "${goalId}" was already settled ${t.once !== undefined ? "by its manager" : "by the run"}${t.state !== undefined ? ` as ${t.state}` : ""}${deadline}, so this yield was not recorded`;
 }
+
+/** The ending the manager names in its answer to a yield. */
+const endingOf = (r: ControlReply): string | undefined => {
+  const state = (r.data as { state?: unknown } | undefined)?.state;
+  return typeof state === "string" ? state : undefined;
+};
 
 /** The refusal for a yield on a turn this session has still to be shown. A host shows a turn no later
  *  than the end of the one it is running, so a session told only that no turn is active goes on
@@ -369,7 +380,7 @@ export class AgentTurns {
       if (turns.length < rows.length) this.notePullTrouble(`turn-pending returned ${rows.length - turns.length} malformed turn(s), dropped`);
       else this.pullTrouble = undefined;
       const live = new Set(turns.map((t) => t.goalId));
-      for (const t of [...this.activeTurns.values()]) if (!live.has(t.goalId)) this.settleTurn(t);
+      for (const t of [...this.activeTurns.values()]) if (!live.has(t.goalId)) this.settleTurn(t, t.surfaced ? { unasked: true } : {});
       let fresh = 0;
       for (const t of turns) {
         if (this.activeTurns.has(t.goalId) || this.yieldedSincePull.has(t.goalId)) continue;
@@ -584,11 +595,14 @@ export class AgentTurns {
     } catch (error) {
       throw new Error(`${(error as Error).message}. The yield was not sent.`, { cause: error });
     }
+    if (status === "handoff" && (opts.to === undefined || opts.to.length === 0))
+      return { ok: false, error: "a handoff yield names its addressee (to)" };
     const t = opts.turn !== undefined
       ? this.activeTurns.get(opts.turn)
       : [...this.activeTurns.values()].filter((x) => x.surfaced).sort((a, b) => a.acceptedAt - b.acceptedAt)[0];
     if (!t) {
       const id = opts.turn ?? [...this.settledTurns.keys()].at(-1);
+      if (id !== undefined && this.settledTurns.get(id)?.unasked) await this.askEnding(id, status, opts);
       const settled = id === undefined ? undefined : this.settledTurns.get(id);
       const next = opts.turn === undefined ? this.unshownTurns()[0] : undefined;
       const known = [
@@ -601,16 +615,15 @@ export class AgentTurns {
     // The surfaced gate holds for an explicit id too: a yield for a payload the session has not
     // been shown would record work nobody did.
     if (!t.surfaced) return { ok: false, error: this.unshownTurns().includes(t) ? unshownTurnError(t.goalId) : `turn "${t.goalId}" has not been surfaced into this session yet; nothing was seen, so nothing can be yielded for it` };
-    if (status === "handoff" && (opts.to === undefined || opts.to.length === 0))
-      return { ok: false, error: "a handoff yield names its addressee (to)" };
-    const r = await this.managerInvoke("turn-yield", { goalId: t.goalId, status, to: opts.to, note: opts.note }, { target: { mode: "self" } });
+    const r = await this.sendYield(t.goalId, status, opts);
     if (!r.ok) return r;
     this.yieldedSincePull.add(t.goalId);
     // A turn the manager settled between this seat's polls is answered with that terminal's state;
     // only `succeeded` is a yield that landed.
-    if ((r.data as { state?: unknown } | undefined)?.state !== "succeeded") {
-      this.settleTurn(t);
-      return { ok: false, error: settledTurnError(t.goalId, t) };
+    const state = endingOf(r);
+    if (state !== "succeeded") {
+      this.settleTurn(t, state === undefined ? {} : { state });
+      return { ok: false, error: settledTurnError(t.goalId, { ...t, state }) };
     }
     this.activeTurns.delete(t.goalId);
     // A poll that ran while this yield was in flight saw the turn gone and took it for the run's
@@ -620,12 +633,33 @@ export class AgentTurns {
     return r;
   }
 
-  /** Drop an active turn the run settled without this seat's yield, remembering its deadline. */
-  private settleTurn(t: ActiveTurn): void {
+  private sendYield(goalId: string, status: "done" | "blocked" | "handoff", opts: { to?: string; note?: string }): Promise<ControlReply> {
+    return this.managerInvoke("turn-yield", { goalId, status, to: opts.to, note: opts.note }, { target: { mode: "self" } });
+  }
+
+  /** Send the yield of a turn a pull dropped, at most once, because the manager answers it with the
+   *  state the turn ended in. The state only words the refusal. `succeeded` does not say which result
+   *  is on record, so it never turns this yield into a recorded one. Without an answer the refusal
+   *  names no state. The entry keeps its place, so a yield naming no turn still means the newest. */
+  private async askEnding(goalId: string, status: "done" | "blocked" | "handoff", opts: { to?: string; note?: string }): Promise<void> {
+    const { unasked: _, ...known } = this.settledTurns.get(goalId)!;
+    this.settledTurns.set(goalId, known);
+    const r = await this.sendYield(goalId, status, opts);
+    const state = r.ok ? endingOf(r) : undefined;
+    // An earlier yield that was still under way may have replaced the entry meanwhile.
+    if (state !== undefined && this.settledTurns.get(goalId) === known) this.settledTurns.set(goalId, { ...known, state });
+  }
+
+  /** Drop an active turn the run settled without this seat's yield, remembering its deadline and
+   *  what is known of its ending. */
+  private settleTurn(t: ActiveTurn, ending: Pick<SettledTurn, "state" | "unasked">): void {
     // A once task settled without this seat (its deadline, or a stop) ends its handoff too.
     if (t.once !== undefined) endOnceHandoff(this.onceUid(), t.goalId);
     this.activeTurns.delete(t.goalId);
-    this.rememberSettled(t.goalId, { ...(t.deadlineAt !== undefined ? { deadlineAt: t.deadlineAt } : {}), ...(t.once !== undefined ? { once: true as const } : {}) });
+    this.rememberSettled(t.goalId, {
+      ...(t.deadlineAt !== undefined ? { deadlineAt: t.deadlineAt } : {}), ...(t.once !== undefined ? { once: true as const } : {}),
+      ...ending,
+    });
   }
 
   /** Record a settled turn as the newest, which a yield naming no turn reports. */
