@@ -91,7 +91,7 @@ export const scenes = [
   // Starting and setting up
   { name: "checking", native: { ...working, status: undefined, hold: ["status", "status-watch", "about"] } },
   { name: "first-run", native: fresh, expect: waitForText("Connect this computer") },
-  { name: "first-run-other-host", native: fresh, act: press("button", "Use another Cotal host") },
+  { name: "first-run-other-host", native: fresh, act: press("button", "Use another server") },
   { name: "signing-in", native: { ...fresh, hold: ["login"], events: { login: [prompt] }, replies: { install: {} }, refusals: {} , status: { agents: [] } }, act: press("button", "Sign in"), expect: waitForText("WDJB-MJHT") },
   { name: "signing-in-no-browser", native: { ...fresh, refusals: { open_browser: "No browser." }, status: { agents: [] }, hold: ["login"], events: { login: [prompt] } }, act: press("button", "Sign in"), expect: waitForText("Your browser didn't open") },
   { name: "sign-in-declined", native: { ...fresh, status: { agents: [] }, refusals: {}, replies: { login: { outcome: "refused", reason: "denied", message: "No." } } }, act: press("button", "Sign in"), expect: waitForText("Sign-in was declined") },
@@ -207,12 +207,18 @@ export const scenes = [
     await waitForText("so it can't check the accounts")(page);
     if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");
   } },
+  { name: "settings-add-account", native: { ...working, status: { ...working.status, account: account([connected], { idpUrl: SELF }) } }, act: steps(settings, press("button", "Add account")), expect: async page => {
+    if (await page.evaluate(() => document.activeElement?.textContent) !== "Cotal Cloud") throw new Error("the next press could start a sign-in");
+  } },
+  { name: "settings-add-server", native: working, act: steps(settings, press("button", "Add account")), expect: async page => page.getByLabel("Web address").waitFor() },
+  { name: "settings-add-server-mistyped", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").fill("http://cotal.example.com"), page => page.locator("form").getByRole("button", { name: "Sign in" }).click()), expect: waitForText("Use an address that starts with https://") },
+  { name: "settings-add-server-not-cotal", native: { ...working, replies: { login: { outcome: "failed", reason: "authorization-refused", notCotal: true, message: "No." } } }, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").fill("cotal.example.com"), page => page.locator("form").getByRole("button", { name: "Sign in" }).click()), expect: waitForText("This address didn't answer as Cotal") },
   { name: "settings-accounts-unread", native: accountsUnread, act: settings, expect: async page => {
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
   } },
   // The form for another host is open when the file can't be read any more.
-  { name: "settings-accounts-unread-remembered", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Cotal host sign-in URL").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] })), expect: async page => {
+  { name: "settings-accounts-unread-remembered", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] })), expect: async page => {
     await waitForText("Cotal can't check this account right now.")(page);
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");

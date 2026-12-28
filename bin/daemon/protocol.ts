@@ -375,7 +375,9 @@ export type LoginResult =
       readonly mcpNotice?: string }
   | { readonly outcome: "cancelled" }
   | { readonly outcome: "failed"; readonly reason: "local-state-error"; readonly message: string; readonly remedy?: string }
-  | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string };
+  | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string;
+      /** The address answered, but not the way a Cotal server does: a redirect, another page or no such route. */
+      readonly notCotal?: true };
 
 /** The answer to `login-cancel` and to `agent-app-sign-in-cancel`: `cancelled`, `completed` or `not-found`, with the attempt it
  *  names. It is sent only after the named attempt has settled, and a cancel naming an attempt that isn't running stops nothing. */

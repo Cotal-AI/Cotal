@@ -134,6 +134,20 @@ test("each way a sign-in ends without one says what to do", async context => {
   }
 });
 
+test("at a typed address, no answer and another page's answer point to the address", async context => {
+  const it = await started(context, working({ account: undefined })), { accounts, operations } = it.app;
+  const said = async (provider: string, result: Record<string, unknown>) => {
+    it.replies.login = { outcome: "failed", message: "No.", ...result };
+    await accounts.signIn(provider);
+    const operation = operations.of(`account:${provider}`)!;
+    return failureOf(operation.error, operation.failure).title;
+  };
+  for (const reason of ["authorization-refused", "refused"]) assert.equal(await said(SELF, { reason, notCotal: true }), "This address didn't answer as Cotal", reason);
+  assert.equal(await said(SELF, { reason: "unreachable" }), "This address isn't answering");
+  assert.equal(await said(SELF, { reason: "authorization-refused" }), "The sign-in service refused the request", "a Cotal server's own refusal keeps its words");
+  assert.equal(await said(CLOUD, { reason: "unreachable", notCotal: true }), "The sign-in service isn't answering", "nobody typed Cotal Cloud's address");
+});
+
 // Signing out -----------------------------------------------------------------------------------------------------------------------
 
 const review = (...names: string[]) => ({ kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: names.map(name => ({ id: `id-${name}`, name, application: "codex" })) }] });

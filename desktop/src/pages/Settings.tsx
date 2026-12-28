@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Approval } from "../components/Approval";
 import { Ask } from "../components/Ask";
 import { Copy } from "../components/Copy";
@@ -11,7 +11,7 @@ import { computerName } from "../computer-name";
 import { uncertain } from "../lib/bridge";
 import { useStore } from "../lib/react";
 import { useApp, useOperation } from "../lib/use-app";
-import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, shownAccountLabel, type ComputerAccount } from "../model";
+import { canonicalProvider, COTAL_CLOUD_IDP, holdsSignIn, hostOf, isCotalCloudIdp, shownAccountLabel, type ComputerAccount } from "../model";
 import { serviceQuestion, serviceRuns, setUpElsewhere, type ServiceAction } from "../service-manage";
 import { accountsHere, accountsUnread } from "../space-rows";
 import { accountKey } from "../state/accounts";
@@ -87,18 +87,34 @@ function Rename({ name, onClose }: { name: string; onClose: () => void }) {
 // Accounts ------------------------------------------------------------------------------------------------------------------------
 
 function Accounts() {
-  const app = useApp(), { all } = useStore(app.operations), [adding, setAdding] = useState(false);
+  const app = useApp(), { all } = useStore(app.operations), [adding, setAdding] = useState<"cloud" | "server">();
   const service = useStore(app.service), unread = accountsUnread(service.status), accounts = accountsHere(service), known = new Set(accounts.map(account => canonicalProvider(account.idpUrl!))), { questions, outcomes } = useStore(app.accounts);
   // How something ended is said also where the account is gone by then.
   const others = [...new Set([...Object.keys(all).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length)), ...Object.keys(questions), ...Object.keys(outcomes)])].filter(provider => !known.has(provider));
+  const close = () => setAdding(undefined), cloudListed = [...known, ...others].some(isCotalCloudIdp);
   return (
-    <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>Add account</Button>}>
+    <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(cloudListed ? "server" : "cloud")}>Add account</Button>}>
       {unread && !accounts.some(({ message }) => message === unread) && <Row name="Saved accounts" title={surfaceOf("accounts-unread").title} media={<Mark tone="problem" />}>{unread}</Row>}
       {accounts.map(account => <Account key={account.idpUrl} account={account} />)}
       {others.map(provider => <Account key={provider} account={{ idpUrl: provider, mode: "none", hostSupport: "", spaces: [] }} />)}
       {!unread && !accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in, and your spaces can run agents on this computer.</Row>}
-      {adding && !unread && <Row name="Add account" title="Another Cotal host" below={<HostForm onClose={() => setAdding(false)} />} />}
+      {adding === "cloud" && !unread && <AddCloud onServer={() => setAdding("server")} onClose={close} />}
+      {adding === "server" && !unread && <Row name="Add account" title="Another Cotal server" below={<HostForm onClose={close} />} />}
     </Group>
+  );
+}
+
+/** Cotal Cloud comes first where it isn't in the list yet. Another server is one press further. */
+function AddCloud({ onServer, onClose }: { onServer: () => void; onClose: () => void }) {
+  const app = useApp(), title = useRef<HTMLSpanElement>(null);
+  // The button that opened this is gone. Another press of the same key must not sign in.
+  useEffect(() => { title.current?.focus(); }, []);
+  return (
+    <Row name="Add account" title={<span ref={title} tabIndex={-1}>Cotal Cloud</span>} actions={<>
+      <Button size="sm" onClick={() => { onClose(); app.signIn(COTAL_CLOUD_IDP); }}>Sign in</Button>
+      <Button size="sm" variant="ghost" onClick={onServer}>Use another server</Button>
+      <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
+    </>}>Sign in, and your spaces can run agents on this computer.</Row>
   );
 }
 
