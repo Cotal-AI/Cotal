@@ -409,9 +409,14 @@ console.log("C2) advertised space catalog cache");
   let invalidCatalog = false;
   let foreignTrust: "idp" | "issuer" | "endpoint" | undefined;
   let advertiseCatalog = true;
+  let legacyProofRequests = 0;
   const catalogDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-"));
   let catalogBase = "";
   const catalog = createServer((req, res) => {
+    if (req.url === "/a-legacy/auth/token") {
+      legacyProofRequests++;
+      return void res.writeHead(401).end();
+    }
     if (req.url === "/api/auth/token") {
       tokenRequests++;
       res.writeHead(200, {
@@ -732,6 +737,21 @@ console.log("C2) advertised space catalog cache");
   check("a valid legacy cached login learns sub lazily and discovers the catalog without re-login",
     legacy[0]?.state === "updated" && tokenRequests === beforeLegacyToken + 1 && catalogRequests === beforeLegacyCatalog + 1 && loadIdpSession(legacyDir, catalogIdp)?.sub === "cat-user",
     { legacy, tokenRequests, catalogRequests, session: loadIdpSession(legacyDir, catalogIdp) });
+  const mixedDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-mixed-"));
+  try {
+    const oldIdp = `${catalogBase}/a-legacy/auth`;
+    saveIdpSession(mixedDir, oldIdp, { token: "rejected-legacy-session", expiresAt: Date.now() / 1000 + 600 });
+    saveIdpSession(mixedDir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });
+    const signIns = join(mixedDir, "idp-sessions.json"), before = readFileSync(signIns);
+    const appliedHere: string[] = [];
+    const mixed = await prepareIdpSpaceCatalogs({ dir: mixedDir, force: true, validate, apply: result => { appliedHere.push(result.account.idpUrl); } })
+      .catch(error => ({ aborted: error instanceof Error ? error.message : String(error) }));
+    const [old, good] = Array.isArray(mixed) ? mixed : [];
+    check("a rejected legacy sign-in can't stop another account's space list",
+      old?.account.idpUrl === oldIdp && old.state === "failed" && old.sessionRejected === true && old.error?.includes("rejected the cached session") === true && old.snapshot === undefined
+      && good?.account.idpUrl === catalogIdp && good.state === "updated" && good.snapshot !== undefined && isDeepStrictEqual(appliedHere, [catalogIdp])
+      && legacyProofRequests === 1 && readFileSync(signIns).equals(before), { failure: Array.isArray(mixed) ? old?.error : mixed.aborted, states: [old?.state, good?.state], appliedHere });
+  } finally { rmSync(mixedDir, { recursive: true, force: true }); }
   const lateDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-late-"));
   saveIdpSession(lateDir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });
   advertiseCatalog = false;
