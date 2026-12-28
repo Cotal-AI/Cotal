@@ -1,7 +1,7 @@
 // The inbox item shapes, limits and small pure helpers the AgentInbox class works with, moved verbatim
 // from agent-inbox.ts. agent-inbox.ts re-exports the ones other modules import, so their paths are unchanged.
 import { createHash } from "node:crypto";
-import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
+import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type AttentionMode, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort, ReceiptResult } from "./agent-port.js";
 
@@ -79,6 +79,12 @@ export interface InboxItem {
    *  (`mention`, SPEC §8): its sender was checked against the delivery lease holder. A notice asks
    *  for no reply and answers no question. */
   notice?: DeliveryNotice;
+}
+
+/** Whether attention permits an automatic item to wake the conversation. */
+export function wakesForAttention(item: InboxItem, attention: AttentionMode, skip?: (item: InboxItem) => boolean): boolean {
+  if ((item.kind === "channel" && item.historical) || skip?.(item)) return false;
+  return item.kind !== "channel" || item.mentionsMe || attention === "open";
 }
 
 /** A bounded, non-consuming view of the currently buffered inbox for presentation-only surfaces. */

@@ -1,7 +1,7 @@
 import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CleanupFailure, CotalEndpoint, RemoteRetainedAgentRefusalReason, RuntimeReference } from "@cotal-ai/core";
 import { bootToken, identityVerdict, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
-import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
@@ -26,6 +26,7 @@ import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { retainedAccess } from "./retained-access.js";
 
 function wideCutRefusal(count: number, acceptsWideResume: boolean): string | undefined {
   if (!acceptsWideResume && count > LEGACY_MANAGER_RESUME_MAX_AGENTS)
@@ -624,7 +625,9 @@ export class Preservation {
         if ((lstatSync(path).mode & 0o077) !== 0) return `retained identity file is not private (expected 0600): ${path}`;
     }
     try {
-      if (this.fileDigest(entry.launch.source.configPath) !== entry.launch.source.configSha256)
+      // An update replaces an untouched shipped persona. The agent keeps what its launch and its grant record, so that is no change to it.
+      const started = entry.launch.source.configSha256, now = this.fileDigest(entry.launch.source.configPath);
+      if (now !== started && !shippedPersonaReplaced(started, now))
         return `launch config changed since it became effective: ${entry.launch.source.configPath}`;
       if (entry.identity.mode === "static" && this.fileDigest(entry.identity.credential.path) !== entry.identity.credential.sha256)
         return `retained credential changed after the cut: ${entry.identity.credential.path}`;
@@ -1010,10 +1013,12 @@ export class Preservation {
     // Only a closed typed refusal says the lifecycle can never come back; then the seat is claimed and
     // ended. Any other failure, a read error or timeout included, leaves it held.
     let refused: RetainedAgentRefusalError | undefined;
+    let current = record;
     try {
       // The process already exists. Keep every identity, integrity, authority and ACL check, but do
       // not require its launch form to be replayable until a path actually starts a new process.
-      await this.validateRetainedAuthority(record.agent, "adopt-running");
+      const { access, role } = await this.validateRetainedAuthority(record.agent, "adopt-running");
+      current = { ...record, agent: { ...record.agent, role: role || undefined, launch: { ...record.agent.launch, ...access } } };
     } catch (e) {
       // The validation names the agent in an error of its own and carries the service's refusal as the cause.
       const answer = e instanceof Error && e.cause instanceof RetainedAgentRefusalError ? e.cause : e;
@@ -1037,8 +1042,8 @@ export class Preservation {
         return "retry";
       }
       const exited = observedCustodyExit(reference, { name, space: this.config.space, instanceId: this.managerInstanceId });
-      if (!refused && record.launchBoot && !custodyStopWasRequested(reference) &&
-          await (exited ? this.deps.keepAdoptedExit(record, exited) : this.deps.recoverStoppedLaunch(record))) return "done";
+      if (!refused && current.launchBoot && !custodyStopWasRequested(reference) &&
+          await (exited ? this.deps.keepAdoptedExit(current, exited) : this.deps.recoverStoppedLaunch(current))) return "done";
       try {
         await requireRuntimeReap(runtime, reference);
       } catch {
@@ -1057,8 +1062,8 @@ export class Preservation {
         attach: () => { throw new Error(`released seat ${name} has exited`); },
       };
     }
-    if (!refused && record.launchBoot && handle.status() === "exited" && await this.deps.keepAdoptedExit(record, handle)) return "done";
-    return this.finishReleasedSeatAdoption(record, identity, handle, refused?.reason);
+    if (!refused && current.launchBoot && handle.status() === "exited" && await this.deps.keepAdoptedExit(current, handle)) return "done";
+    return this.finishReleasedSeatAdoption(current, identity, handle, refused?.reason);
   }
 
   private async finishReleasedSeatAdoption(
@@ -1068,7 +1073,7 @@ export class Preservation {
     refused: RemoteRetainedAgentRefusalReason | undefined,
   ): Promise<ReleasedAdoptionOutcome> {
     const { name, launch } = record.agent;
-    // The proof only serves the live connector move, which a refused seat never gets.
+    // Both connector moves and stopping a live adopted conversation require its control proof.
     const adoptedControl = refused ? undefined : await adoptRetainedControlEndpoint({
       root: this.config.workspaceRoot,
       space: this.config.space,
@@ -1098,6 +1103,9 @@ export class Preservation {
       lastStoppedAt: record.lastStoppedAt,
       handle,
       ...(adoptedControl ? { control: adoptedControl.control } : {}),
+      ...(adoptedControl && launch.sessionId && launch.sessionStatePath
+        ? { adoptedSessionStatePath: launch.sessionStatePath }
+        : {}),
       launch: {
         source: launch.source,
         runtime: launch.runtime,
@@ -1107,10 +1115,7 @@ export class Preservation {
         variant: launch.variant,
         modes: launch.modes,
         prompt: launch.prompt,
-        subscribe: launch.subscribe,
-        allowSubscribe: launch.allowSubscribe,
-        allowPublish: launch.allowPublish,
-        capabilities: launch.capabilities,
+        ...retainedAccess(launch),
         ...(launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(launch.endpoints) } : {}),
         events: launch.events,
         eventPayloads: this.config.eventPayloadsWithheld ? false : launch.eventPayloads,
@@ -1124,6 +1129,12 @@ export class Preservation {
     };
     if (refused) return this.endRefusedSeat(agent, refused);
     this.agents.set(name, agent);
+    const { state: _state, ...live } = record;
+    try { writeSeatRecord(this.config.workspaceRoot, { ...live, version: "cotal-seat-record/v1" }); }
+    catch (error) {
+      if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+      else console.error(`! ${name}: its adopted seat record could not be refreshed (${rejectionText(error)})`);
+    }
     if (record.launchBoot) this.deps.watchAdoptedExit(agent, record);
     else this.watchExit(agent);
     if (agent.control) {

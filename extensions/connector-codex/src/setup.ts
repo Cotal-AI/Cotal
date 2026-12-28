@@ -56,8 +56,9 @@ function pluginFiles({ cotal, node = cotal[0] }: Programs, version: string): Rec
       homepage: DOCS_URL, mcpServers: "./.mcp.json",
     }, null, 2)}\n`,
     // `cwd` is the installed plugin root, so the relative entry resolves there. CODEX_HOME is
-    // forwarded so the server reads the same Codex home as the conversation it serves.
-    ".mcp.json": `${JSON.stringify({ mcpServers: { cotal: { command: node, args: ["./dist/personal.js"], cwd: ".", env_vars: ["CODEX_HOME"] } } }, null, 2)}\n`,
+    // forwarded so the server reads the same Codex home as the conversation it serves. Its tools may run
+    // beside each other and beside a shell command, which would hold them back otherwise.
+    ".mcp.json": `${JSON.stringify({ mcpServers: { cotal: { command: node, args: ["./dist/personal.js"], cwd: ".", env_vars: ["CODEX_HOME"], supports_parallel_tool_calls: true } } }, null, 2)}\n`,
     [`dist/${CLI_RECORD}`]: `${JSON.stringify({ argv: cotal })}\n`,
   };
 }

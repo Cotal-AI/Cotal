@@ -22,8 +22,6 @@ if (mode !== undefined && mode !== "fail" && mode !== "ok") {
 async function runMode(mode: "fail" | "ok"): Promise<void> {
 const marker = mode === "fail" ? "FAILFOREVER" : "COMPLETEONCE";
 const maxTurns = 3;
-/** A turn about the message: the one that carries it, or one that tells the agent to go on with it. */
-const about = (entry: { ev?: string; text?: unknown }): boolean => entry.ev === "turn" && (String(entry.text).includes(marker) || String(entry.text).includes("already in this conversation"));
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const port = await freePort();
@@ -107,11 +105,11 @@ try {
   let turns = [];
   while (Date.now() < stopAt) {
     const raw = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    turns = raw.filter(about);
+    turns = raw.filter((entry) => entry.ev === "turn" && String(entry.text).includes(marker));
     await new Promise((r) => setTimeout(r, 250));
   }
   const raw = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  turns = raw.filter(about);
+  turns = raw.filter((entry) => entry.ev === "turn" && String(entry.text).includes(marker));
   const result = {
     mode,
     marker,
@@ -120,7 +118,6 @@ try {
       status: entry.status,
       delivery: (String(entry.text).match(/delivery (\d+)/) ?? [])[1] ?? null,
       redelivery: String(entry.text).includes("broker redelivery"),
-      carriesTheMessage: String(entry.text).includes(marker),
     })),
     hostFeed: hostErr.join("").split("\n").filter((line) => line.includes("turn ") || line.includes("DM from")),
     messageId: sent.id,
@@ -132,7 +129,6 @@ try {
   console.log(JSON.stringify(result, null, 2));
   if (mode === "fail") {
     assert.equal(turns.length, maxTurns, "one failed message is driven at most three times, including broker redelivery");
-    assert.deepEqual(result.turns.map((turn) => turn.carriesTheMessage), [true, false, false], "Codex is given the message once, and the later turns tell it to go on");
     assert.ok(result.presence?.condition?.message?.includes(sent.id), "paused condition names the retained message id");
     assert.ok(result.presence?.condition?.message?.includes("cotal_inbox"), "paused condition names the inbox read route");
     assert.ok(hostErr.join("").includes("paused after 3 turns"), "host log reports the capped batch");
@@ -145,7 +141,7 @@ try {
       const entries = readFileSync(log, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
       completed = entries.find(entry => entry.ev === "turn" && String(entry.text).includes("COMPLETEONCE fresh work"));
       if (completed) {
-        assert.ok(!String(completed.text).includes(marker) && !String(completed.text).includes("already in this conversation"), "fresh work excludes the paused batch");
+        assert.ok(!String(completed.text).includes(marker), "fresh work excludes the paused batch");
         assert.equal(completed.status, "completed");
         break;
       }

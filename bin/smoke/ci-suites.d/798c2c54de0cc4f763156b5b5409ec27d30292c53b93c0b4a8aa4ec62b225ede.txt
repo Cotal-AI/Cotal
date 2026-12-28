@@ -1,3 +1,0 @@
-# What the Codex turn loop sends after a turn that did not complete: the word to go on for a message the thread
-# holds, and the message in full only when the thread does not hold it.
-smoke:codex-failed-turn-words

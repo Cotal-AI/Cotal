@@ -294,6 +294,11 @@ async function serveControlRequest(
     return;
   }
   const op = (frame as { op?: unknown }).op;
+  if (op === "retry-after-manager-recovery") {
+    const ok = Object.keys(frame).length === 1 && (agent.retryAfterManagerRecovery?.() ?? false);
+    try { sock.end(seal(JSON.stringify({ ok })).line); } catch { /* client gone */ }
+    return;
+  }
   if (op === "shutdown") {
     try {
       sock.end(seal(JSON.stringify({ ok: true })).line);
@@ -314,7 +319,7 @@ async function serveControlRequest(
   }
   if (op === "version") {
     try {
-      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion() })).line);
+      sock.end(seal(JSON.stringify({ ok: true, version: connectorVersion(), retryAfterManagerRecovery: typeof agent.retryAfterManagerRecovery === "function" })).line);
     } catch {
       /* client gone */
     }

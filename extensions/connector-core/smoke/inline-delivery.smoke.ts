@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { AttentionMode } from "@cotal-ai/core";
 import { prepareInlineDelivery } from "../src/inline-delivery.js";
 import { fmtDeliveryItem } from "../src/framing.js";
 import type { InboxItem } from "../src/agent.js";
@@ -26,8 +27,9 @@ function fixture(initial: InboxItem[]) {
       return { items: selected, missingKeys: [] };
     },
   };
-  const prepare = (maxItems = 8, maxItemCodePoints = 1024) => prepareInlineDelivery(source, {
+  const prepare = (maxItems = 8, maxItemCodePoints = 1024, wakeAttention?: AttentionMode) => prepareInlineDelivery(source, {
     connectionId: "connection", maxItems, maxItemCodePoints,
+    ...(wakeAttention === undefined ? {} : { wakeAttention }),
     fits: (payload) => JSON.stringify({ id: "connection", payload, token: "x".repeat(128) }).length <= 4096,
   });
   return { source, held, drained, prepare, add: (row: InboxItem) => items.push(row),
@@ -63,6 +65,19 @@ assert.equal(mixed.drained.length, 0);
 assert.equal(mixed.held.size, 0);
 assert(mixed.prepare());
 console.log("  ✓ oversized messages do not block short ones; history is not offered; rejection preserves all work");
+
+const preview = fixture([item("long-dm", "x".repeat(2000)), item("ambient", "Channel post", { kind: "channel", channel: "general" })]);
+assert.equal(preview.prepare(8, 1024, "dnd"), undefined, "an unread preview cannot wake for ambient traffic");
+preview.add(item("mention", "Addressed to the reader", { kind: "channel", channel: "general", mentionsMe: true }));
+const directed = preview.prepare(8, 1024, "dnd")!;
+assert.equal(directed.payload.count, 1);
+directed.settle(true);
+assert.deepEqual(preview.drained, [["mention"]]);
+const open = preview.prepare(8, 1024, "open")!;
+assert.equal(open.payload.count, 1);
+open.settle(true);
+assert.deepEqual(preview.drained, [["mention"], ["ambient"]]);
+console.log("  ✓ bypassing a preview requires an inline item eligible to wake under current attention");
 
 const stale = fixture([item("stale", "read elsewhere")]);
 const beforeRead = stale.prepare()!;

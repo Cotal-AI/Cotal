@@ -102,7 +102,7 @@ async function identity() {
   ensurePinnedIdp(stateDir, `${origin}/api/auth`);
   owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, "tags-owner");
   idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject("tags-owner")
-    .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("1h").sign(privateKey);
 }
 
 async function openConnector(config: AgentConfig) {
@@ -638,7 +638,13 @@ async function setup<T>(step: string, run: () => Promise<T>): Promise<T> {
   catch (error) { throw new NotReached(step, error instanceof Error ? error.message : String(error)); }
 }
 
+async function stopFrom(first: number) {
+  for (const stop of stops.splice(first).reverse()) await stop().catch(error => { counts.FAIL++; console.error("FAIL cleanup:", error.message); });
+}
+
+// A cell's agents and connections stop with it, so that they do not slow the sign-ins of later cells down.
 async function cell(name: string, run: () => Promise<string>) {
+  const first = stops.length;
   let kind: keyof typeof counts = "PASS";
   let detail: string;
   try { detail = await run(); }
@@ -648,6 +654,7 @@ async function cell(name: string, run: () => Promise<string>) {
   }
   counts[kind]++;
   console.log(`${kind.replace("_", " ")} ${name}: ${detail}`);
+  await stopFrom(first);
 }
 
 async function hostedPair(actor: string, child: string, channel: string | string[]) {
@@ -1491,7 +1498,7 @@ try {
   await cell("MCP receives the label service's refusal after the starter loses tags", () => toolWithdrawn("labels.toolwithdrawn"));
   await cell("MCP reports failed discovery after Auth closes", () => toolWithoutAuth("labels.toolclosed"));
 } finally {
-  try { for (const stop of stops.reverse()) await stop().catch(error => { counts.FAIL++; console.error("FAIL cleanup:", error.message); }); }
+  try { await stopFrom(0); }
   finally { await fx.close(); }
 }
 
