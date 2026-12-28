@@ -562,6 +562,7 @@ After the owner revokes access, an existing connection can keep it for up to 60 
 
 In a supported Code host, the installed native hooks module binds the conversation's own session first, and follows a pending decision to tell the conversation to finish connecting.
 It can deliver complete short messages at idle or supported busy boundaries. Larger messages retain a preview and the inbox path.
+An unread preview leaves later short messages eligible for automatic delivery. Ask the same conversation to read its inbox for any messages that remain pending.
 If the module is unavailable or blocked, use `cotal_wait`; an attached reader does not prove the host can start a turn.
 
 Apps that run Claude Code for you, such as T3 Code and Orca, stop an idle session's process unless it has a background task running. That disconnects Cotal, ends the watch on a request you have yet to approve, and leaves nothing to wake. When each app does so depends on the app and its settings.
