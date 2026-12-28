@@ -410,11 +410,13 @@ console.log("C2) advertised space catalog cache");
   let foreignTrust: "idp" | "issuer" | "endpoint" | undefined;
   let advertiseCatalog = true;
   let legacyProofRequests = 0;
+  let invalidLegacyProof = false;
   const catalogDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-"));
   let catalogBase = "";
   const catalog = createServer((req, res) => {
     if (req.url === "/a-legacy/auth/token") {
       legacyProofRequests++;
+      if (invalidLegacyProof) return void res.end(JSON.stringify({ token: "not-a-jwt" }));
       return void res.writeHead(401).end();
     }
     if (req.url === "/api/auth/token") {
@@ -751,6 +753,11 @@ console.log("C2) advertised space catalog cache");
       old?.account.idpUrl === oldIdp && old.state === "failed" && old.sessionRejected === true && old.error?.includes("rejected the cached session") === true && old.snapshot === undefined
       && good?.account.idpUrl === catalogIdp && good.state === "updated" && good.snapshot !== undefined && isDeepStrictEqual(appliedHere, [catalogIdp])
       && legacyProofRequests === 1 && readFileSync(signIns).equals(before), { failure: Array.isArray(mixed) ? old?.error : mixed.aborted, states: [old?.state, good?.state], appliedHere });
+    invalidLegacyProof = true;
+    const [invalid, healthy] = await prepareIdpSpaceCatalogs({ dir: mixedDir, force: true, validate, apply: () => {} });
+    check("a malformed legacy token names its provider without exposing the token",
+      invalid?.state === "failed" && invalid.error?.includes(oldIdp) === true && !invalid.error.includes("not-a-jwt")
+      && healthy?.state === "not-modified" && readFileSync(signIns).equals(before), invalid?.error);
   } finally { rmSync(mixedDir, { recursive: true, force: true }); }
   const lateDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-late-"));
   saveIdpSession(lateDir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });

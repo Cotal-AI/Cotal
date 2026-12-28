@@ -952,7 +952,10 @@ export function prepareIdpSpaceCatalogs(opts: PrepareCatalogOpts): Promise<AuthS
 async function proveLegacyCatalogSignIn(idpUrl: string, session: IdpSession) {
   try {
     const token = await fetchIdpJwtResponse(idpUrl, session.token);
-    const { iss, sub } = decodeJwt(token.jwt);
+    let claims: ReturnType<typeof decodeJwt>;
+    try { claims = decodeJwt(token.jwt); }
+    catch { throw new Error(`idp session: ${idpUrl} returned a token that is not a decodable JWT - run \`${loginRecoveryCommand(idpUrl)}\` again`); }
+    const { iss, sub } = claims;
     if (typeof sub !== "string" || !sub)
       throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
     return { ok: true as const, iss, sub, link: token.response.headers.get("link") };

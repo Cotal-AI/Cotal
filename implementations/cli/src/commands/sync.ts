@@ -210,8 +210,10 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   if (command === "app-identity" && requested && failures.length && !readMesh(requested)) throw targetCatalogRefreshFailure(failures);
   // One warning per outage: a failure that continues one an earlier command already warned about
   // stays quiet until the catalog answers again. A failing target still refuses above.
-  for (const failure of failures.filter((r) => !r.ongoing))
-    console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}; its last snapshot stays in use, and this warning is not repeated while it keeps failing`));
+  for (const failure of failures.filter((r) => !r.ongoing)) {
+    const note = failure.account.sub ? "; its last snapshot stays in use, and this warning is not repeated while it keeps failing" : "";
+    console.error(c.yellow(`space catalog for ${failure.account.idpUrl} failed: ${failure.error}${note}`));
+  }
 }
 
 /** One signed-in account's refresh, as `cotal sync` reports it. */
