@@ -109,6 +109,7 @@ export class App implements Context {
     for (const store of [this.service, this.spaces, this.updates, this.facts]) store.subscribe(draw);
     this.service.subscribe(() => {
       this.accounts.readSignInFile();
+      this.accounts.readSignIns();
       this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble();
       if (programRemoved(this.service.get().error)) void this.fixes.takeOverRemoved();
       this.askForSpaces(); this.readPresence(); this.countAgents();
@@ -146,9 +147,10 @@ export class App implements Context {
     return row !== undefined && sameProvider(row.provider ?? COTAL_CLOUD_IDP, link!.provider) && (row.catalogId ?? row.space) === link!.space;
   }
 
-  tell(text: string, problem = false, command?: string): void {
+  tell(text: string, problem = false, command?: string): number {
     const others = this.window.get().notices.filter(notice => notice.text !== text).slice(-2);
     this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
+    return this.notices;
   }
   untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
 
@@ -468,7 +470,7 @@ export class App implements Context {
   /** Connection links the person opened. A link fills in what to do and never does it by itself. */
   private receive(urls: string[]): void {
     if (!urls.length) return;
-    if (urls.length > 1) return this.tell("Open one connection link at a time.", true);
+    if (urls.length > 1) return void this.tell("Open one connection link at a time.", true);
     try {
       const { idp, space } = onboardingLink(urls[0]!), provider = canonicalProvider(idp);
       this.window.set({ link: { provider, ...(space ? { space } : {}) } });

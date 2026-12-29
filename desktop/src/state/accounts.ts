@@ -44,6 +44,9 @@ const without = <T>(all: Readonly<Record<string, T>>, provider: string): Readonl
 
 /** Signing in and out. Each account has its own row. Two sign-ins take turns, because the background service takes one at a time. */
 export class Accounts extends Store<AccountsState> {
+  /** What was said about MCP servers after a sign-in, and how many sign-ins there were then. */
+  private mcp: { readonly notice: number; readonly signIns?: number } | undefined;
+
   constructor(private readonly app: Context, private readonly service: Service, private readonly spaces: Spaces, private readonly approvals: Approvals, private readonly fixes: Fixes) {
     super({ questions: {}, outcomes: {} });
   }
@@ -74,7 +77,7 @@ export class Accounts extends Store<AccountsState> {
       await this.spaces.load(true);
       const kept = keptCredentialsNotice(result);
       if (kept) this.app.tell(kept);
-      if (typeof result.mcpNotice === "string" && result.mcpNotice) this.app.tell(result.mcpNotice);
+      if (typeof result.mcpNotice === "string" && result.mcpNotice) this.mcp = { notice: this.app.tell(result.mcpNotice), signIns: this.spaces.signIns()?.length };
       return true;
     });
   }
@@ -140,6 +143,15 @@ export class Accounts extends Store<AccountsState> {
     if (status?.signInFileReadable === true || restarted) return this.cancelRepair();
     // Nothing was known about the service when it was asked, so the first run that is seen stands for the one that refused.
     if (repairRestart !== undefined && repairRun === undefined && run !== undefined) this.set({ repairRun: run });
+  }
+
+  /** What was said about several sign-ins goes once somebody signed out and at most one is left. */
+  readSignIns(): void {
+    const now = this.spaces.signIns()?.length;
+    if (!this.mcp || now === undefined) return;
+    const { notice, signIns = now } = this.mcp, over = now < Math.min(2, signIns);
+    if (over) this.app.untell(notice);
+    this.mcp = over ? undefined : { notice, signIns };
   }
 
   /** Look whether the computer is signed in by now. The row says it. */
@@ -223,6 +235,7 @@ export class Accounts extends Store<AccountsState> {
         if (result.localLoginCleared === false) this.put("outcomes", provider, { text: "You're still signed in. Cotal kept the newer sign-in.", action: { kind: "none" }, problem: true });
         else if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn't confirm that you're signed out.");
         else {
+          this.spaces.signedOut(provider);
           const notice = file ? localOnlyLogoutNotice(result) : left(result);
           if (notice) this.app.tell(notice);
         }
@@ -230,7 +243,7 @@ export class Accounts extends Store<AccountsState> {
         const again = error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED" && error.review !== undefined ? this.changed(provider, review, error, file) : false;
         const cleared = error instanceof DaemonRefusal && error.code === "OPERATION_PARTIAL" && error.changed?.some(item => item.kind === "local-login" && item.cleared === true && sameProvider(item.idp, provider));
         // The check that follows finds what is left and offers to finish it.
-        if (cleared) { this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, true), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
+        if (cleared) { this.spaces.signedOut(provider); this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, true), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
         else if (!again) this.refused(provider, error, file, false);
       }
       await this.settle();
