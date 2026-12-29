@@ -3,11 +3,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
-import { executionDescriptorPath, handOverToApp, npmHandover, selectExecutionProgram, type HandoverIo } from "../cotal.js";
+import { executionDescriptorPath, handOverToApp, npmCommandLink, npmHandover, selectExecutionProgram, type HandoverIo } from "../cotal.js";
 import { journalExecutionTransaction, publishExecutionTransaction, retainExecutionGeneration } from "../execution-transaction.js";
 import { answeringCopy } from "../../implementations/cli/src/lib/version.js";
 
@@ -252,6 +252,51 @@ cell("arguments, stdin and the exit code come through, and the marker does not",
   assert.equal(done.stdout, "", "the npm program did not run");
   assert.deepEqual(readFileSync(c.record, "utf8").split("\n").filter(Boolean),
     ["args: 5", "arg: status", "arg: --space", "arg: a b", "arg: it's", "arg: -j", "marker: unset", "stdin: typed input"]);
+});
+
+/** npm's own command for a copy: a link in the prefix's bin folder. npm 12 lets it lead straight to the program, an older npm to the start file that sets the marker. */
+const npmLink = (pkg: string, name = "cotal", target = "dist/cotal.js"): string => {
+  const link = join(pkg, "../../../bin", name);
+  mkdirSync(dirname(link), { recursive: true, mode: 0o755 });
+  symlinkSync(join(pkg, target), link);
+  return link;
+};
+
+cell("npm's command is known by its link, and the program's own path, another command and another copy are not", () => {
+  const { pkg, base } = machine("link", "0.241.0", "0.241.0"), other = machine("link-other", "0.241.0", "0.241.0");
+  installed(pkg); installed(other.pkg);
+  const link = npmLink(pkg);
+  assert.equal(npmCommandLink(pkg, link), true);
+  const own = join(base, "own-cotal"); symlinkSync(link, own);
+  assert.equal(npmCommandLink(pkg, own), true, "a person's own link to npm's command");
+  assert.equal(npmCommandLink(pkg, join(pkg, "dist/cotal.js")), false, "the background service, managers and agents start this path");
+  assert.equal(npmCommandLink(pkg, npmLink(pkg, "cotal-next")), false);
+  assert.equal(npmCommandLink(pkg, npmLink(other.pkg)), false);
+  assert.equal(npmCommandLink(pkg, join(base, "missing")), false);
+});
+
+cell("without the marker, npm's link is enough for the hand-over, and the program's own path is not", () => {
+  const c = child("exec-linked", ["status"], { APP_EXIT: "7" });
+  delete (c.env as Record<string, string | undefined>).COTAL_NPM_COMMAND;
+  const own = c.run();
+  assert.match(own.stdout, /npm program ran: status/);
+  assert.equal(existsSync(c.record), false);
+  Object.assign(c.env, { DRIVER_ENTRY: npmLink(c.m.pkg) });
+  const taken = c.run();
+  assert.equal(taken.status, 7, taken.stderr);
+  assert.equal(taken.stdout, "", "the npm program did not run");
+  assert.deepEqual(readFileSync(c.record, "utf8").split("\n").slice(0, 3), ["args: 1", "arg: status", "marker: unset"]);
+});
+
+cell("the built command started through npm's link gives what it starts its own path, so that is not handed over", () => {
+  const { pkg, home, base } = machine("exec-built", undefined, "0.241.0"), built = join(import.meta.dirname, "../dist/cotal.js");
+  assert.ok(existsSync(built), "the command is built before this suite runs");
+  write(join(pkg, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.241.0", type: "module" }));
+  mkdirSync(join(pkg, "dist"), { recursive: true, mode: 0o755 }); copyFileSync(built, join(pkg, "dist/cotal.js"));
+  write(join(pkg, "dist/cotal-program.js"), "console.log(process.argv[1]);\n");
+  // Another home and settings folder: whatever this computer has is not looked at.
+  const done = spawnSync(process.execPath, [npmLink(pkg), "status"], { env: { PATH: process.env.PATH!, COTAL_HOME: home, COTAL_DAEMON_HOME: home, XDG_CONFIG_HOME: base }, encoding: "utf8", timeout: 60_000 });
+  assert.equal(done.stdout, `${realpathSync(join(pkg, "dist/cotal.js"))}\n`, done.stderr);
 });
 
 cell("with nothing to hand over to, the npm program runs and its exit code stands", () => {
