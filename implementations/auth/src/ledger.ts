@@ -584,6 +584,24 @@ export function assertWithinSpawnerGrant(
   pluginChannelsEnabled = false,
   observeParent?: (row: ActorRow) => void,
 ): void {
+  const starters: (ActorRow & { kind: ActorKind })[] = [];
+  assertSpawnerChain(dir, row, boundary, pluginChannelsEnabled, (parent) => {
+    observeParent?.(parent);
+    starters.push(parent);
+  });
+  // The chain's own refusals name the grant to repair, so they come before the restrictions recorded for its starters.
+  if (boundary === "spawn")
+    for (const [index, parent] of starters.entries())
+      assertWithinLiveStarterGrant(dir, row, parent, `${parent.owner}.${parent.actor}`, index > 0, pluginChannelsEnabled);
+}
+
+function assertSpawnerChain(
+  dir: string,
+  row: Parameters<typeof assertWithinSpawnerGrant>[1],
+  boundary: "spawn" | "exchange",
+  pluginChannelsEnabled: boolean,
+  observeParent: (row: ActorRow & { kind: ActorKind }) => void,
+): void {
   // Walk the WHOLE delegation chain, not just the immediate link: per-link containment composes
   // transitively (child ⊆ parent at every hop ⇒ leaf ⊆ root), and every link must still EXIST — a
   // single-hop check would let grandchildren outlive a revoked root (their immediate parent row
@@ -613,10 +631,7 @@ export function assertWithinSpawnerGrant(
           ? `spawner "${parentKey}"${deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${pActor}" under owner "${pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
           : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
       );
-    observeParent?.(parent);
-    if (boundary === "spawn") {
-      assertWithinLiveStarterGrant(dir, row, parent, parentKey, deep, pluginChannelsEnabled);
-    }
+    observeParent(parent);
     const admin = parent.scope.includes("admin");
     if (admin && !pluginChannelsEnabled) return;
     if (!admin && child.owner !== pOwner)
