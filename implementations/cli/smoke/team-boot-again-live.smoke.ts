@@ -16,8 +16,13 @@
  *     again and by a Manager of the built-in runtime. cmux and Orca are stand-ins here. Herdr is the real program, and
  *     where it is not on PATH its checks do not run.
  *
+ * With `--open` it runs these checks instead, on a stack without authentication:
+ *  H. No Manager takes an agent back there. So after a stop a boot names the tabs of the last team's agents and asks each
+ *     time, tmux included, and starts the team once the operator says yes. Agents of the built-in runtime end with the stop.
+ *
  * COTAL_HOME is sandboxed, the child environment carries no variable of the runner for Cotal, cmux, Orca or Herdr, and the stack is stopped here.
  * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one, and so is its Herdr session. Run: pnpm smoke:team-boot-again:live
+ * or pnpm smoke:team-boot-again-open:live.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -27,6 +32,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { shellPath } from "@cotal-ai/workspace";
 
+const OPEN = process.argv.includes("--open");
 const WT = resolve(import.meta.dirname, "..", "..", "..");
 const CLI = join(WT, "bin", "dist", "cotal.js");
 const SERVER = `nats://127.0.0.1:${await freePort()}`, SPACE = `team-again-${process.pid}`;
@@ -118,7 +124,7 @@ const stop = async (...more: string[]): Promise<Run> => {
   return run;
 };
 const manifest = (names: string[], runtime = "pty") => writeFileSync(join(project, "team.yaml"),
-  `apiVersion: cotal/v1\nkind: Mesh\nspace: ${SPACE}\nbroker:\n  servers: ${SERVER}\nagent: jcode\nruntime: ${runtime}\nchannels:\n  lab:\n    description: The lab channel.\nagents:\n` +
+  `apiVersion: cotal/v1\nkind: Mesh\nspace: ${SPACE}\nbroker:\n  servers: ${SERVER}\n${OPEN ? "  auth: false\n" : ""}agent: jcode\nruntime: ${runtime}\nchannels:\n  lab:\n    description: The lab channel.\nagents:\n` +
   names.map((name) => `  ${name}:\n    persona: ./watch.md\n    model: gpt-6.2-sol\n`).join(""));
 const persona = (text: string) => writeFileSync(join(project, "watch.md"), `---\nname: watch\nrole: observer\n---\n${text}\n`);
 const BOOT = ["team", "boot", "team.yaml"];
@@ -142,8 +148,70 @@ const refusedFor = (run: Run, ...steps: string[]) => {
 };
 const onlyOne = (pids: string) => /^\d+$/.test(pids);
 
+/** H. On an open space. An agent of this team can go on in its tab after every stop, and no record there shows that it ended. */
+async function onAnOpenSpace(): Promise<void> {
+  const installed = [join(WT, "extensions", "connector-jcode"), join(WT, "extensions", "tmux"), join(WT, "extensions", "orca")].map((from) => cotal("ext", "add", from));
+  persona("Respond only to test prompts.");
+  up = true;
+  const prepared = [...installed, cotal("space", "create", SPACE)];
+  if (prepared.some((run) => run.status !== 0)) throw new Error(`the open space was not prepared:\n${prepared.map((run) => run.out).join("\n")}`);
+  const kept = join(project, ".cotal", "seat-records", SPACE);
+  const inputs = (start: Run) => join(project, ".cotal", `team-boot-inputs-${String(envelope(start)?.result?.deploymentId)}.json`);
+
+  console.log("\nH. on an open space");
+  manifest(["observer"]);
+  const first = boot(), one = await running("observer"), joined = await ready("observer"), plain = await stop(), same = boot(), two = await running("observer");
+  check("after a plain cotal down, which ends the agents of the built-in runtime, the same file starts the team again without a question, with a new run of the agent",
+    booted(first) && onMesh(joined) && plain.status === 0 && booted(same) && resumed(same) === "broker,manager" && list(two) === "observer" && two?.get("observer") !== one?.get("observer"),
+    { first: first.out.slice(-900), one: [...one ?? []], joined, plain: plain.out.slice(-600), same: same.out.slice(-900), two: [...two ?? []] });
+  await stop("--with-agents");
+
+  for (const runtime of ["tmux", "orca"]) {
+    const tabs = new RegExp(`run in ${runtime} .*close those tabs first: observer`);
+    manifest(["observer"], runtime);
+    const start = boot("--yes"), present = await ready("observer"), tab = programs();
+    check(`control: in ${runtime} the agent is on the mesh, in one tab`, booted(start) && onMesh(present) && onlyOne(tab), { start: start.out.slice(-900), present, tab });
+    const halted = await stop(), records = seatRecords(), refused = boot(), still = programs();
+    check(`in ${runtime} the agent goes on after a plain cotal down; a boot refuses, names the agent's tab before the two commands, and starts nothing beside it`,
+      halted.status === 0 && refusedFor(refused, `run in ${runtime}`, "close those tabs first: observer", "`cotal up`", "`cotal down --with-agents`") && still === tab,
+      { halted: halted.out.slice(-600), records, refused: refused.out.slice(-900), tab, still });
+    const back = cotal("up", "--detach", "--json"), known = await without("observer"), ended = await stop("--with-agents"), left = seatRecords(), asked = boot(), open = programs();
+    check(`after those two steps its program in ${runtime} is still open, so a boot names it and asks, and starts nothing beside it`,
+      back.status === 0 && known !== undefined && !known.has("observer") && ended.status === 0 && askedFor(asked, tabs) && open === tab,
+      { back: back.out.slice(-600), known: [...known ?? []], ended: ended.out.slice(-600), left, asked: asked.out.slice(-900), tab, open });
+    // What a boot recorded about the runtime before it knew the open space: that a Manager takes the agent back, or nothing.
+    const record = JSON.parse(readFileSync(inputs(start), "utf8")) as Record<string, unknown>, claims: Run[] = [];
+    for (const takenBack of [true, undefined]) {
+      writeFileSync(inputs(start), JSON.stringify({ ...record, takenBack }), { mode: 0o600 });
+      claims.push(boot());
+    }
+    check(`so does a boot after a record that says its agent in ${runtime} is taken back, or says nothing about it`, claims.every((run) => askedFor(run, tabs)) && programs() === tab, claims.map((run) => run.out.slice(-900)));
+    tmux("kill-server");
+    const next = boot("--yes"), fresh = booted(next) ? await ready("observer") : undefined, after = programs(), closed = await stop("--with-agents"), empty = programs(), again = boot();
+    check(`once that tab is closed and the operator says yes, the team starts with one agent in ${runtime}; the next boot asks again`,
+      booted(next) && onMesh(fresh) && onlyOne(after) && after !== tab && closed.status === 0 && empty === "" && askedFor(again, tabs),
+      { next: next.out.slice(-900), fresh, after, closed: closed.out.slice(-600), empty, again: again.out.slice(-900) });
+    // Nothing of this runtime decides the checks of the next one.
+    rmSync(kept, { recursive: true, force: true });
+    cotal("up", "--detach", "--json");
+    await stop("--with-agents");
+  }
+
+  // A sleeping agent leaves such a record. An open space has none today, so the file is written here.
+  const back = cotal("up", "--detach", "--json");
+  mkdirSync(kept, { recursive: true, mode: 0o700 });
+  writeFileSync(join(kept, "observer.json"), "{}", { mode: 0o600 });
+  const ended = await stop("--with-agents"), blocked = boot("--yes");
+  check("a seat record that is left there still blocks a boot, also with --yes", back.status === 0 && ended.status === 0 && refusedFor(blocked, "`cotal up`", "`cotal down --with-agents`") && programs() === "",
+    { back: back.out.slice(-600), ended: ended.out.slice(-600), left: seatRecords(), blocked: blocked.out.slice(-900) });
+}
+
 let up = false;
-try {
+sections: try {
+  if (OPEN) {
+    await onAnOpenSpace();
+    break sections;
+  }
   manifest(["observer"]);
   persona("Respond only to test prompts.");
   const connector = cotal("ext", "add", join(WT, "extensions", "connector-jcode")), created = cotal("space", "create", SPACE);
