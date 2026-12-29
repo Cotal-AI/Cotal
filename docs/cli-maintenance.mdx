@@ -56,6 +56,8 @@ On Windows, after a local stack has stopped, updates use Windows process inspect
 whether another local Manager may serve the space. A failed inspection does not establish that
 the Manager is gone. The machine daemon continues to pin its hosted Managers on all supported platforms.
 
+An agent that the Cotal app starts on Windows uses the Node you installed. If there is none, it uses the copy its manager runs on, which an update of the app leaves in place.
+
 A local legacy custody report names the space, known Manager identity, seat count, and each
 seat's continuity class, including when there are no seats. Before a cold update, obtain the
 original host's stop and start commands. The report cannot recover those commands from a Manager

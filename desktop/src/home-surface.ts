@@ -2,8 +2,8 @@
 import { failureOf, type NextStep } from "./failures";
 import { APPS_FAILED, COTAL_CLOUD_IDP, hasDashboard, isSignedOutComputerAccount, type ComputerAccount, type SurfaceState } from "./model";
 import { accountsUnread, type SpaceRow } from "./space-rows";
-import { notRunning, unsureOf, type ServiceState } from "./state/service";
-import { NOT_ALL_CONNECTED, ROW_COPY, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, WAITING_TITLE } from "./surface-copy";
+import { notRunning, programRemoved, unsureOf, type ServiceState } from "./state/service";
+import { APP_RETRY_COPY, NOT_ALL_CONNECTED, ROW_COPY, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, WAITING_TITLE } from "./surface-copy";
 import type { UpdateView } from "./updates-view";
 
 export type HomeStep = "dashboard" | "set-up" | "reinstall" | "connectors" | "result" | NextStep;
@@ -16,6 +16,7 @@ export interface HomeInput {
   readonly turns?: "on" | "off";
   /** The person turns a space on here, and the service may not list it yet. */
   readonly connects: boolean;
+  readonly appRetries: ReadonlyMap<string, "running" | "stopping" | "failed">;
   readonly rows: readonly SpaceRow[];
   readonly accounts: readonly ComputerAccount[];
   readonly update: HomeUpdate;
@@ -28,6 +29,8 @@ const DASHBOARD: HomeAction = { step: "dashboard", label: "Open dashboard" };
 const signIn = (provider: string | undefined): HomeAction => ({ step: "sign-in", label: "Sign in", provider: provider ?? COTAL_CLOUD_IDP });
 
 function silentSurface({ service, rows }: HomeInput): HomeSurface {
+  // Nothing will start it again, so it is not restarting. The card below has the same button, and the app moves it by itself where it may.
+  if (programRemoved(service.error)) return { ...surfaceOf("service-removed"), action: { step: "take-over", label: "Use this app" } };
   if (service.overdue) return notRunning(service.error) ? { ...surfaceOf("service-not-running"), action: START } : { ...surfaceOf("service-silent"), action: RESTART };
   if (!service.starting) return surfaceOf("service-unreachable");
   // Nothing was ever connected here, so nothing connects again.
@@ -41,7 +44,7 @@ function problemSurface({ service }: HomeInput): HomeSurface {
   return { ...surfaceOf(full ? "disk-full" : "needs-fix"), title, description: text, ...(next === "none" ? {} : { action: { step: next, label } }) };
 }
 
-function readySurface({ service, connects, rows, accounts }: HomeInput): HomeSurface {
+function readySurface({ service, connects, rows, accounts, appRetries }: HomeInput): HomeSurface {
   // A space can wait for the person while its agents run. It still works.
   const page = accounts.some(hasDashboard) ? { action: DASHBOARD } : {}, using = rows.filter(row => row.group !== "other"), works = using.some(row => row.word === "Working" || row.word === "Needs you" && row.works);
   if (using.some(row => row.network === "offline")) return surfaceOf("offline");
@@ -52,6 +55,8 @@ function readySurface({ service, connects, rows, accounts }: HomeInput): HomeSur
   const expired = unread ? undefined : accounts.find(account => account.mode === "sign-in-required");
   if (expired) return { ...surfaceOf((expired as { reason?: unknown }).reason === "computer-removed" ? "computer-removed" : "sign-in"), action: signIn(expired.idpUrl) };
   if (service.status?.recovery != null) return surfaceOf("needs-fix");
+  const retrying = !works && using.find(row => appRetries.get(row.space) === "running");
+  if (retrying) return { ...surfaceOf("starting"), title: APP_RETRY_COPY.title, description: APP_RETRY_COPY.description, openRow: retrying.space };
   const waiting = using.filter(row => row.word === "Needs you" && !row.works);
   // A state only the space's owner can change stays on its row while anything else works.
   const mine = waiting.filter(row => row.fix && row.fix.text !== ROW_COPY.spaceOwnerMustAllow);
@@ -59,6 +64,8 @@ function readySurface({ service, connects, rows, accounts }: HomeInput): HomeSur
     const failed = mine.find(row => row.fix === APPS_FAILED);
     if (!works && mine.length && mine.every(row => row.fix === APPS_FAILED || row.fix!.action === "apps")) {
       const cause = failed ? "apps-failed" : "no-app", rest = using.every(row => row.joined) ? {} : { description: NOT_ALL_CONNECTED[cause] };
+      const retried = failed && mine.find(row => row.fix === APPS_FAILED && appRetries.get(row.space) === "failed");
+      if (retried) return { ...surfaceOf(cause), title: APP_RETRY_COPY.failed, description: APP_RETRY_COPY.stillFailed, openRow: retried.space };
       return { ...surfaceOf(cause), ...rest, ...(failed ? { openRow: failed.space } : { action: { step: "apps", label: "Set up agent apps" } }) };
     }
     return { ...surfaceOf("spaces-need-you"), title: spacesNeedYouTitle(waiting.length, works), openRow: waiting[0]!.space };

@@ -8,6 +8,7 @@ import type { ManagedAgent, StartAgentOpts } from "./seat-types.js";
 import type { TerminalInput } from "./terminal-input.js";
 import { listStaticSlotObservations, observeStaticSlot, renderStaticSlotObservation, STATIC_SLOT_READ_FAILED_DETAIL, StaticSlotReadError } from "./static-lifecycle.js";
 import type { TranscriptReceiveInput } from "./transcript-receive.js";
+import type { ChatReceiveInput, ChatSendInput } from "./session-transfer-contract.js";
 import { measureManagerVitals } from "./vitals.js";
 import { listHarnessCommands } from "./harness-commands.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -480,6 +481,7 @@ export class CommandDispatch {
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
       harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
+      ...this.sessionTransferHandlers(),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -679,6 +681,19 @@ export class CommandDispatch {
       throw new EpEnvelopeError("permission-denied", "Only the owner can read applications on this Manager instance.", undefined, "not-executed");
     try { return await this.config.readAgentApps(this.config.space, subject.instanceId); }
     catch { throw new EpEnvelopeError("unavailable", "The computer service could not confirm application versions."); }
+  }
+
+  /** `chat-receive` and `chat-send`. NONE serves no host. */
+  private sessionTransferHandlers() {
+    const transfers = (): ManagerParts["seatLaunch"]["sessionTransfers"] => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      return this.parts.seatLaunch.sessionTransfers;
+    };
+    const asked = <T>(ctx: EpServeContext) => [(ctx.request.args ?? {}) as unknown as T, ctx.subject.caller, servedRequestSubject(this.config.space, ctx)] as const;
+    return {
+      chatReceive: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().receive(...asked<ChatReceiveInput>(ctx))),
+      chatSend: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().send(...asked<ChatSendInput>(ctx))),
+    };
   }
 
   /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */

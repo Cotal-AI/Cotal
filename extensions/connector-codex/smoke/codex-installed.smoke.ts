@@ -330,17 +330,21 @@ try {
   );
   chmodSync(CODEX, 0o755);
   const JCODE = join(SHIM, "jcode");
+  const jcodeView = join(selfCapture, "jcode-view");
   writeFileSync(
     JCODE,
-    `#!/usr/bin/env node\nimport fs from "node:fs";\nimport { pathToFileURL } from "node:url";\nif (process.argv[2] === "api-bridge") fs.writeFileSync(${JSON.stringify(join(selfCapture, "jcode-env.json"))}, JSON.stringify(process.env));\nawait import(pathToFileURL(${JSON.stringify(fakeJcode)}).href);\n`,
+    `#!/usr/bin/env node\nimport fs from "node:fs";\nimport { pathToFileURL } from "node:url";\nif (process.argv[2] === "api-bridge") fs.writeFileSync(${JSON.stringify(join(selfCapture, "jcode-env.json"))}, JSON.stringify(process.env));\nif (process.argv.includes("--resume")) fs.writeFileSync(${JSON.stringify(jcodeView)}, "opened");\nawait import(pathToFileURL(${JSON.stringify(fakeJcode)}).href);\n`,
   );
   chmodSync(JCODE, 0o755);
+  spawnSync(JCODE, ["--resume"], { env: cliEnv, timeout: 3_000 });
+  check("the stand-in Jcode records that its terminal view was opened", existsSync(jcodeView));
+  rmSync(jcodeView, { force: true });
   const selfSandbox = recordSmokeSandbox({ root: selfRoot, cotalHome: COTAL_HOME, xdgConfigHome: CONFIG });
   let selfUp = false;
   try {
     const created = spawnSync("node", [CLI, "space", "create", `cxself${process.pid}`], { cwd: selfRoot, env: cliEnv, encoding: "utf8" });
     if (created.status !== 0) throw new Error(`space create failed (${created.status})\n${created.stdout}\n${created.stderr}`);
-    const started = spawnSync("node", [CLI, "up", "--detach", "--server", selfServers], { cwd: selfRoot, env: cliEnv, encoding: "utf8" });
+    const started = spawnSync("node", [CLI, "up", "--detach", "--server", selfServers], { cwd: selfRoot, env: { ...cliEnv, COTAL_JCODE_TUI: "0" }, encoding: "utf8" });
     if (started.status !== 0) throw new Error(`selfstop up failed (${started.status})\n${started.stdout}\n${started.stderr}`);
     selfUp = true;
     for (const [harness, seatName, envFile] of [
@@ -349,7 +353,7 @@ try {
     ] as const) {
       const args = ["spawn", "-d", "-H", harness, "--name", seatName];
       if (harness === "codex") args.push("--prompt", "detached-headless-check");
-      const spawned = spawnSync("node", [CLI, ...args], { cwd: selfRoot, env: { ...cliEnv, COTAL_CODEX_TUI: "1" }, encoding: "utf8" });
+      const spawned = spawnSync("node", [CLI, ...args], { cwd: selfRoot, env: { ...cliEnv, COTAL_CODEX_TUI: "1", COTAL_JCODE_TUI: "1" }, encoding: "utf8" });
       check(`managed ${harness} seat spawns for stop --self (#7594)`, spawned.status === 0, `${spawned.stdout}\n${spawned.stderr}`);
       const capturedEnv = await waitFor(`${harness} captured env`, () => (existsSync(envFile) ? (JSON.parse(readFileSync(envFile, "utf8")) as NodeJS.ProcessEnv) : undefined));
       if (harness === "codex") {
@@ -384,6 +388,7 @@ try {
       return r.status === 0 && r.stdout.includes("No managed agents.") ? r.stdout : undefined;
     }, 15_000);
     check("`cotal ps` lists no managed agents after Codex and Jcode self-stop (#7594)", psAfter.includes("No managed agents."), psAfter);
+    check("a detached Jcode PTY seat opens no terminal view when the manager disables it", !existsSync(jcodeView));
   } finally {
     if (selfUp) {
       const downOpts = { cwd: selfRoot, env: cliEnv, encoding: "utf8" as const };

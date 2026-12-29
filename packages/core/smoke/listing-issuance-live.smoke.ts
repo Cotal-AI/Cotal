@@ -114,6 +114,31 @@ try {
     assert.equal(await acceptedGeneration(identity.id, exp), first);
   });
 
+  await check("a listing extension is fixed at first issuance and keeps both compatible ceilings", async () => {
+    const actor = newIdentity().id, uid = mintLifecycleUid();
+    const pr = { owner: "local", actor, lifecycleUid: uid };
+    const prepare = (connId: string, enabled: boolean) => {
+      const mint = (listing?: import("../src/issued-authority.js").ListingBinding, listingEndpointCalls?: true) =>
+        mintPermissionsFor("agent", space, { ...pr, connId, readerId: connId }, { seeActivation: "activated", ledgerKind: "managed-agent",
+          ...(listing && { listing }), ...(listingEndpointCalls && { listingEndpointCalls }), endpointCapabilities: [{ endpoint: "fixture", command: "ping" }] });
+      return prepareListing(seam, { owner: pr.owner, actor, uid, connId, space, horizon: exp, sources: [], expiresAt: exp,
+        seeActivation: "activated" }, mint, enabled ? { mint: listing => mint(listing, true), sources: [] } : undefined);
+    };
+    const old = await prepare(actor, false);
+    await old.commit();
+    const held = await prepare(actor, true);
+    await held.commit();
+    assert.deepEqual(held.permissions, old.permissions);
+    const freshId = newIdentity().id, fresh = await prepare(freshId, true);
+    await fresh.commit();
+    const again = await prepare(freshId, true);
+    await again.commit();
+    assert.deepEqual(again.permissions, fresh.permissions);
+    const generation = await acceptedGeneration(freshId, exp);
+    assert.ok((fresh.permissions.pub as { allow: string[] }).allow.some(row => row.includes(`.ep.v1.one.fixture.ping.`) && row.includes(`.${generation}.`)));
+    assert.ok((fresh.permissions.pub as { allow: string[] }).allow.some(row => row.includes(`.ep.one.fixture.ping.`)));
+  });
+
   await check("a same-key mint for another triple carries no listing rows", async () => {
     const creds = await mint(identity, mintLifecycleUid());
     assert.equal(v1Row(creds).length, 0);

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import type { ModelCatalog, ModelCatalogOpts } from "@cotal-ai/core";
+import { catalogChoiceRefusal, type ModelCatalog, type ModelCatalogOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
 import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
@@ -84,6 +84,17 @@ async function gone(pidFile: string): Promise<boolean> {
 }
 
 try {
+  const cold = fakeOpenCode("cold-model-preflight", "1.19.6", "exit 1");
+  const opts = { resolvedBinaries: { opencode: cold } };
+  let preflightReads = 0;
+  const read = async (): Promise<ModelCatalog> => { preflightReads++; return { models: [], source: "fixture" }; };
+  const modelOnly = await catalogChoiceRefusal(opencodeConnector, { model: "local/trial" }, read, opts);
+  check("OpenCode 1 checks a model-only choice in the seat without starting a catalog", modelOnly === undefined && preflightReads === 0 && argv(cold) === "(no call beyond --version)");
+  const variant = await catalogChoiceRefusal(opencodeConnector, { model: "local/trial", variant: "high" }, read, opts);
+  check("OpenCode 1 still checks a variant against the catalog", typeof variant === "string" && preflightReads === 1);
+  const modern = fakeOpenCode("modern-model-preflight", "2.4.1", "exit 1");
+  const modernRefusal = await catalogChoiceRefusal(opencodeConnector, { model: "local/trial" }, read, { resolvedBinaries: { opencode: modern } });
+  check("OpenCode 2 still checks model-only choices against the catalog", typeof modernRefusal === "string" && preflightReads === 2);
   const SECRET = "sk-fixture-secret-must-not-surface";
   const recorded = JSON.parse(readFileSync(new URL("./fixtures/opencode2-model-list.json", import.meta.url), "utf8"));
   recorded.data[0].settings.apiKey = SECRET;

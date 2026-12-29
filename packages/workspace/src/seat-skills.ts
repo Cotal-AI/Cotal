@@ -14,6 +14,7 @@ import {
 import type { SkillPackage } from "@cotal-ai/core/skill-package";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import { readLocalRecordSource } from "./local-record-source.js";
+import { CommandFailure } from "./output.js";
 import { parsePackageReference, pinPackage, prepareShippedCopies, resolvePackage, skillStoreDir, storedPackage, storedPackageDir, versionInRange } from "./skill-library.js";
 
 /** What a persona, a template or a spawn chooses for a new agent, written by a person. */
@@ -62,9 +63,17 @@ const reportSchema = z.strictObject({
 });
 const agentSchema = z.strictObject({ name: z.string().min(1), space: z.string().min(1) });
 
+/** The record's bytes. A writer replaces these files as a whole, and the reader refuses a file that was replaced under
+ *  it, so it opens the new one. */
+function readRecord(path: string): Buffer | undefined {
+  for (let left = 5; ; left--)
+    try { return readLocalRecordSource(path, 1024 * 1024, true); }
+    catch (error) { if (left === 0 || !(error instanceof CommandFailure && error.code === "CONFLICT")) throw error; }
+}
+
 function readJson<T>(path: string, schema: z.ZodType<T>): T | undefined {
   try {
-    const bytes = readLocalRecordSource(path, 1024 * 1024, true);
+    const bytes = readRecord(path);
     return bytes === undefined ? undefined : schema.parse(JSON.parse(bytes.toString("utf8")));
   } catch (error) {
     throw new Error(`cannot read ${path}: ${rejectionText(error)}`, { cause: error });

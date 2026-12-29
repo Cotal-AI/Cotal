@@ -18,7 +18,7 @@ import {
   envFlag,
   hasIdentity,
   prepareInlineDelivery,
-  briefing,
+  claudeServerInstructions,
   controlFromEnv,
   GATEWAY_CONNECTING,
   GATEWAY_LISTENING,
@@ -415,7 +415,7 @@ async function startSession(
     { name: "cotal", version: DOCS_VERSION },
     {
       capabilities: { experimental: { "claude/channel": {} } },
-      instructions: briefing(config, "claude-code"),
+      instructions: claudeServerInstructions(config),
     },
   );
   mcp = server;

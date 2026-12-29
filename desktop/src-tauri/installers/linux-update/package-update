@@ -9,19 +9,27 @@ key=/usr/share/keyrings/cotal-archive.asc
 mode=${1:-}
 
 readonly DNF_UNSUPPORTED=69
-# The rpm updater runs only with DNF5, the one DNF whose lock and exclude decisions the updater has measured. On DNF4 a
-# versionlocked package was offered as newer; its lock is a plugin, which the updater's plugins=0 likely turns off. `dnf` must resolve to a
-# binary named dnf5 whose own version report names DNF5; every dnf call then uses that resolved path, never PATH. Anything
-# else is unsupported, before any lookup.
+# The rpm updater runs with the two DNFs whose lock and exclude decisions it has measured: DNF5, and DNF4 from 4.20, the DNF of
+# Enterprise Linux 10. Cotal's package can't be installed on the systems with an older DNF4. `dnf` must resolve to a binary named
+# dnf5 whose own version report names DNF5, or to dnf-3 from a package of such a version; every dnf call then uses that resolved
+# path, never PATH. Anything else is unsupported, before any lookup.
 # DNF5 opens its log file even for --version, in /var/log when run as root, so every call, this one included, names this
-# run's own folder as its logdir; the folder is deleted with the run.
+# run's own folder as its logdir; the folder is deleted with the run. DNF4 leaves a folder in /var/tmp behind when anyone but
+# root asks it anything, so RPM is asked for its version.
 # Both callers must supply their own scratch directory.
 rpm_dnf() {
   local binary resolved report
   binary=$(command -v dnf) || return 1
   resolved=$(readlink -f -- "$binary" 2>/dev/null) || return 1
-  [[ ${resolved##*/} == dnf5 ]] || return "$DNF_UNSUPPORTED"
+  dnf_family=${resolved##*/}
+  [[ $dnf_family == dnf5 || $dnf_family == dnf-3 ]] || return "$DNF_UNSUPPORTED"
   [[ -x $resolved ]] || return 1
+  if [[ $dnf_family == dnf-3 ]]; then
+    report=$(timeout "$@" -k 5 30 rpm -qf --queryformat '%{VERSION}' "$resolved" </dev/null 2>/dev/null) || return 1
+    [[ $report =~ ^4\.([0-9]+)\.[0-9]+$ ]] && (( 10#${BASH_REMATCH[1]} >= 20 )) || return "$DNF_UNSUPPORTED"
+    dnf=$resolved
+    return
+  fi
   report=$(timeout "$@" -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --setopt="logdir=$work" --version 2>/dev/null) || return 1
   [[ ${report%%$'\n'*} =~ ^dnf5\ version\ 5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return "$DNF_UNSUPPORTED"
   dnf=$resolved
@@ -331,6 +339,8 @@ before_install() {
 run() {
   if "$@" > "$work/output" 2> "$work/error"; then return; fi
   cat "$work/output" "$work/error" >&2
+  # DNF4 says this each time it takes the repository's key into the run's own folder. It is no complaint about a signature.
+  sed -i '/^Importing GPG key /d' "$work/error"
   if grep -Eiq 'NO_PUBKEY|BADSIG|signature|GPG|not signed' "$work/error" "$work/output"; then fail signature; fi
   if grep -Eiq 'lock (file|directory)|lock.*held|another app|another program' "$work/error" "$work/output"; then fail locked; fi
   fail "$failure"
@@ -389,12 +399,20 @@ rpm_candidate() {
   mkdir "$work/repos"
   ln -s "$app/cotal.repo" "$work/repos/cotal.repo"
   dnf_base=(--setopt="reposdir=$work/repos" --setopt="cachedir=$work/cache" --setopt="system_cachedir=$work/cache"
-    --setopt="logdir=$work" --setopt=plugins=0 --repo=cotal-desktop)
-  dnf_opts=(-qy "${dnf_base[@]}")
+    --setopt="logdir=$work" --repo=cotal-desktop)
+  dnf_opts=(-qy "${dnf_base[@]}" --setopt=plugins=0)
+  # The system's own policy. DNF5 reads the version locks itself; on DNF4 they are a plugin, the only one that is let in.
+  dnf_policy=(--setopt=plugins=0)
+  # What sets that policy aside. DNF4 knows no '*' here.
+  dnf_free=(--setopt=plugins=0 --setopt=disable_excludes='*')
+  if [[ $dnf_family == dnf-3 ]]; then
+    dnf_policy=(--disableplugin='*' --enableplugin=versionlock)
+    dnf_free=(--setopt=plugins=0 --setopt=disable_excludes=all)
+  fi
   failure=network
   # The newest signed version with every exclude lifted, so a held version is still known. It only names the version: whether
   # it may be installed is the decision below, under the system's own policy.
-  run timeout -k 15 120 "$dnf" "${dnf_opts[@]}" --refresh --setopt=disable_excludes='*' repoquery --available --latest-limit=1 \
+  run timeout -k 15 120 "$dnf" -qy "${dnf_base[@]}" "${dnf_free[@]}" --refresh repoquery --available --latest-limit=1 \
     --arch="$arch" --queryformat '%{version}' cotal
   candidate=$(cat "$work/output")
   version "$candidate" || fail metadata
@@ -404,21 +422,42 @@ rpm_candidate() {
 
 newer() { [[ $1 != "$2" && $(printf '%s\n' "$2" "$1" | sort -V | tail -n 1) == "$1" ]]; }
 
+# DNF's answer to the exact target, answered no. The untranslated messages, whatever locale the unit was given: LANGUAGE would
+# otherwise outrank LC_ALL for some messages.
+rpm_answer() {
+  local operation=$1
+  shift
+  timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" "$@" --assumeno "$operation" "cotal-$target" 2>&1
+}
+# Whether the answer read lists a transaction row: cotal, the arch, then the version-release (an epoch 0 may be shown) equal to
+# the target.
+rpm_offered() {
+  awk -v arch="$arch" -v target="$target" '$1 == "cotal" && $2 == arch { v = $3; sub(/^0:/, "", v); sub(/-[^-]*$/, "", v); if (v == target) found = 1 }
+    END { exit !found }'
+}
+
 # DNF's own transaction decision for the exact target under the system's policy (locks, excludes), answered no, so nothing is
 # downloaded or changed. Read from the output and the exit together, as one of a closed set: positive (the transaction lists
 # cotal at the target and nothing is excluded), held (DNF says the target is only excluded, and lists no transaction), or
 # unknown for every other answer. An exit status alone is never read as a decision.
+# DNF4 has one answer for a version that is excluded or locked and for one that isn't there. So it is asked a second time with
+# the system's policy set aside, and only a version that it then offers is held.
 rpm_decision() {
   local out operation=upgrade status=0 offered=0 excluded=0
   [[ $from != "$target" ]] || operation=reinstall
-  # The untranslated messages, whatever locale the unit was given: LANGUAGE would otherwise outrank LC_ALL for some messages.
-  out=$(timeout -k 15 120 env -u LANGUAGE -u LANG LC_ALL=C "$dnf" "${dnf_base[@]}" --assumeno "$operation" "cotal-$target" 2>&1) || status=$?
-  # A transaction row: cotal, the arch, then the version-release (an epoch 0 may be shown) equal to the target.
-  awk -v arch="$arch" -v target="$target" '$1 == "cotal" && $2 == arch { v = $3; sub(/^0:/, "", v); sub(/-[^-]*$/, "", v); if (v == target) found = 1 }
-    END { exit !found }' <<< "$out" && offered=1
-  grep -Eq 'only (packages excluded by versionlock|excluded packages)' <<< "$out" && excluded=1
-  if [[ $operation == reinstall ]] && grep -Fxq "Packages for argument 'cotal-$target' installed, but not available." <<< "$out"; then
-    excluded=1
+  out=$(rpm_answer "$operation" "${dnf_policy[@]}") || status=$?
+  rpm_offered <<< "$out" && offered=1
+  if [[ $dnf_family == dnf-3 ]]; then
+    if (( status == 1 && offered == 0 )) && grep -Fxq "Error: No packages marked for $operation." <<< "$out"; then
+      status=0
+      rpm_answer "$operation" "${dnf_free[@]}" > "$work/free" || status=$?
+      (( status == 1 )) && rpm_offered < "$work/free" && excluded=1
+    fi
+  else
+    grep -Eq 'only (packages excluded by versionlock|excluded packages)' <<< "$out" && excluded=1
+    if [[ $operation == reinstall ]] && grep -Fxq "Packages for argument 'cotal-$target' installed, but not available." <<< "$out"; then
+      excluded=1
+    fi
   fi
   if (( status == 1 && offered == 1 )) && ! grep -qi 'exclude' <<< "$out"; then echo positive
   elif (( status == 1 && excluded == 1 && offered == 0 )); then echo held
@@ -539,10 +578,16 @@ install_deb() {
 }
 
 install_rpm() {
-  local rpm_action=(-F)
+  local rpm_action=(-F) fetch=(download --arch="$arch")
   [[ $from != "$target" ]] || rpm_action=(--replacepkgs -U)
+  if [[ $dnf_family == dnf-3 ]]; then
+    # DNF4 has `download` only as a plugin. Its own signature check would put the key into the system RPM keyring, so it is off
+    # here: like `download`, this checks the file against the signed metadata, and the signature is checked below.
+    fetch=(--setopt=cotal-desktop.gpgcheck=0 --downloadonly --downloaddir="$PWD" upgrade)
+    [[ $from != "$target" ]] || fetch[-1]=reinstall
+  fi
   at_stage download
-  run timeout -k 15 300 "$dnf" "${dnf_opts[@]}" download --arch="$arch" "cotal-$target"
+  run timeout -k 15 300 "$dnf" "${dnf_opts[@]}" "${fetch[@]}" "cotal-$target"
   shopt -s nullglob
   local files=(*.rpm)
   [[ ${#files[@]} == 1 && $(rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}' "./${files[0]}") == "cotal $target $arch" ]] || fail metadata

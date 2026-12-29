@@ -6,7 +6,7 @@ import { createDiskFullState } from "./disk-state.js";
 import { reconcileHostedConnectors } from "./generation.js";
 import { createDaemonWorker } from "./worker.js";
 import { workerCalls, workerChannel } from "./worker-channel.js";
-import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerConnection, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, REQUEST_DISCONNECT_PROTOCOL, endsWithItsRequest, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerConnection, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonResponse, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { ServiceConnections } from "./service.js";
@@ -46,7 +46,7 @@ export function workerRequestDisconnects() {
   const pending = new Map<number, () => void>();
   return {
     open({ id, version, request }: Request): WorkerConnection["disconnect"] {
-      if (request.op !== "agent-app-sign-in" || version < REQUEST_DISCONNECT_PROTOCOL) return;
+      if (!endsWithItsRequest(request) || version < REQUEST_DISCONNECT_PROTOCOL) return;
       const controller = new AbortController();
       const { signal } = controller;
       pending.set(id, () => controller.abort());

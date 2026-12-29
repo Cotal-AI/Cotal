@@ -1,10 +1,11 @@
 /** The authority plane's managed-agent family: retained-agent validation, managed-agent enrollment and
  *  its verification, prepare-retirement, and the managed runtime check. */
-import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession } from "@cotal-ai/core";
+import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession, sessionTransferOf } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
-import { SpawnerGrantRefusal, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
+import { sessionTransferReceiver } from "./session-transfer-names.js";
+import { SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClientOpts } from "./authority-client.js";
 import type { managedRetirementAuthority } from "./service-managed-retirement.js";
@@ -72,9 +73,14 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
       const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission });
       const { enabled } = await resolvePluginChannelState(space);
       const helper = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe: resolveReadAcl(t.subscribe ?? [], t.allowSubscribe, enabled), allowPublish: t.allowPublish ?? [], role: t.role };
-      if (spawner.run !== undefined) assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, helper, enabled);
+      if (spawner.run !== undefined) {
+        // A retry of an enrollment whose row stands starts no further helper, here as in the enrollment below.
+        if (findManagedActor(opts.dir, owner, t.actor)?.tokenHash !== t.tokenHash) assertRunStarterMayStart(opts.dir, spawner.run);
+        assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, helper, enabled);
+      }
       assertWithinSpawnerGrant(opts.dir, { ...helper, parent: spawner.parent }, "spawn", enabled);
-      return { request: r, parent: spawner.parent, attested: attestedSpawn(deps, r, spawner, helper, enabled) };
+      const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner.parent);
+      return { request: r, parent: spawner.parent, attested: attestedSpawn(deps, r, spawner, helper, enabled), ...(receiver && { receiver }) };
     },
     commitManagedAgentEnrollment: args => commitManagedAgentEnrollment(deps, args),
     verifyManagedAgentPrepareRetirement: async ({ owner, scope, request }) => {
@@ -137,7 +143,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
   const subscribe = t.subscribe ?? [];
   // An omitted or empty read list reads the subscribe set, so the bound, the row and the
   // footprint all take the read set it resolves to.
-  const { lifecycleUid, row, allowSubscribe } = await serializedForAlias(opts.dir, owner, t.actor, async () => {
+  const { lifecycleUid, row, allowSubscribe, receiver } = await serializedForAlias(opts.dir, owner, t.actor, async () => {
         // The custody this enrollment attests: the instance the authorized request names, checked
         // against its current registration above. Never a field of the participant's target.
         const custody = { kind: "remote-manager" as const, instanceId: r.instanceId };
@@ -159,9 +165,14 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
         const grant = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe,
           allowPublish: t.allowPublish ?? [], ...(t.role !== undefined ? { role: t.role } : {}) };
         if (spawner) {
-          if (spawner.run) assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, grant, enabled);
+          if (spawner.run) {
+            assertRunStarterMayStart(opts.dir, spawner.run);
+            assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, grant, enabled);
+          }
           assertWithinSpawnerGrant(opts.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
         }
+        const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner?.parent ?? existing?.parent ?? "");
+        const transfer = sessionTransferOf(t.actor);
         const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
           enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
         const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
@@ -208,10 +219,12 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             throw new EpEnvelopeError("conflict", `managed agent "${t.actor}" was enrolled for this token and is gone; enroll it again`);
           // A run's helper is also bounded by what the run's starter held at admission, beside the
           // walk over the starter's current row below.
-          if (spawner.run !== undefined)
+          if (spawner.run !== undefined) {
+            assertRunStarterMayStart(opts.dir, spawner.run);
             assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, {
               owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe, allowPublish: t.allowPublish ?? [], role: t.role,
             }, enabled);
+          }
           // A fresh uid is never one a retirement tombstoned, and only the host can make that
           // promise. The grant's envelope walk refuses an over-wide request before any durable exists.
           const lifecycleUid = mintLifecycleUid();
@@ -223,6 +236,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             lifecycleUid,
             tokenHash: t.tokenHash,
             custody,
+            ...(transfer !== undefined ? { sessionTransfer: transfer } : {}),
           };
           const row = tx.grantManaged(child, enabled, proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir));
           return { lifecycleUid, row, wrote: true };
@@ -245,7 +259,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           throw e;
         }
         // The answer keeps the request's own spelling unless an edit took something from it.
-        return { lifecycleUid, row, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
+        return { lifecycleUid, row, receiver, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
   });
   return {
     v: 1,
@@ -267,6 +281,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
       allowSubscribe,
       allowPublish: row.allowPublish,
       agentBearerExchangeUrl,
+      ...(receiver && { receiver }),
     },
   };
 }

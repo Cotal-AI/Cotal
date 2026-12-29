@@ -5,6 +5,7 @@ import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationAu
 import { boundedTagReference, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
 import { validTagSave } from "./channel-tag-save-records.js";
+import { policyTransition } from "./channel-tag-policy-head.js";
 
 export const transitionHeader = "Cotal-Tag-Transition";
 export const promisedSlots = 4;
@@ -18,7 +19,7 @@ export const sameLogBytes = (left: unknown, right: unknown) => JSON.stringify(le
 
 type Marker = { kind: "prepare" | "prepare-save" | "recovery"; ref: string; epoch: number; terminalId: string; digest: string };
 export type RequestLogEvent = Marker | { kind: "registration" | "terminal" | "save" | "cleanup"; epoch: number; ref: string }
-  | { kind: "genesis" | "control" | "checkpoint"; epoch: number } | { kind: "external"; epoch: number };
+  | { kind: "genesis" | "control" | "checkpoint" | "policy"; epoch: number } | { kind: "external"; epoch: number };
 
 export function encodeLogEvent(event: RequestLogEvent): string {
   const { kind, epoch } = event;
@@ -31,7 +32,7 @@ export function decodeLogEvent(text: string): RequestLogEvent | undefined {
   const [kind, epochText, ref, terminalId, digest, extra] = text.split(":");
   const epoch = Number(epochText);
   if (!Number.isSafeInteger(epoch) || epoch < 1 || String(epoch) !== epochText || extra !== undefined) return undefined;
-  if (kind === "genesis" || kind === "control" || kind === "checkpoint" || kind === "external") return ref === undefined ? { kind, epoch } : undefined;
+  if (kind === "genesis" || kind === "control" || kind === "checkpoint" || kind === "policy" || kind === "external") return ref === undefined ? { kind, epoch } : undefined;
   if (!isTagAttemptId(ref)) return undefined;
   if (kind === "registration" || kind === "terminal" || kind === "save" || kind === "cleanup") return terminalId === undefined ? { kind, epoch, ref } : undefined;
   if ((kind === "prepare" || kind === "prepare-save" || kind === "recovery") && isTagAttemptId(terminalId) && digest && /^[a-f0-9]{64}$/.test(digest)) {
@@ -237,7 +238,7 @@ function validateMarker(rows: Map<string, RequestAllocation>, previous: Registra
 }
 
 function applyRowEvent(rows: Map<string, RequestAllocation>, previous: RegistrationHead, next: RegistrationHead,
-  event: Exclude<RequestLogEvent, { kind: "genesis" | "control" | "checkpoint" | "external" }>, position: number, id: string, previousId: string, digest: string) {
+  event: Exclude<RequestLogEvent, { kind: "genesis" | "control" | "checkpoint" | "policy" | "external" }>, position: number, id: string, previousId: string, digest: string) {
   const existing = rows.get(event.ref);
   if (event.kind === "registration") {
     const changed = logChanges(previous, next);
@@ -276,6 +277,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
     && next.fence === 0 && next.auditSeq === undefined && registrationAudit(next.audit) && next.audit.last === 0;
   if (!previous || !previousId || event.kind === "checkpoint") return false;
   if (event.kind === "control") return validateControl(previous, next);
+  if (event.kind === "policy") return policyTransition(previous, next);
   if (event.kind === "external") {
     const changes = logChanges(previous, next);
     if (!changes || changes.length > 0 || next.floor < previous.floor || next.fence < previous.fence || next.capacity !== previous.capacity) return false;

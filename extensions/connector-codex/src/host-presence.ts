@@ -12,7 +12,7 @@ export function hostPresence(agent: MeshAgent) {
   // turn while the endpoint is still connecting; dropping that "working" would leave the roster
   // showing the default `idle` for the whole first turn. So the latest desired status is latched
   // and replayed once the endpoint is up (last write wins — a stale one is never resurrected).
-  type Presence = { status: "idle" | "working" | "waiting" | "offline"; activity?: string; presenceOnly?: boolean };
+  type Presence = { status: "idle" | "working" | "waiting" | "offline"; activity?: string; presenceOnly?: boolean; failure?: string };
   let desired: Presence | undefined;
   let desiredCondition: PresenceCondition | null | undefined;
   let flushTimer: ReturnType<typeof setInterval> | undefined;
@@ -49,7 +49,7 @@ export function hostPresence(agent: MeshAgent) {
         if (wantCondition !== undefined) await agent.setCondition(wantCondition);
         if (want) {
           if (want.presenceOnly) await agent.resetStatus(want.status, want.activity);
-          else await agent.setStatus(want.status, want.activity);
+          else await agent.setStatus(want.status, want.activity, want.failure);
         }
       })
         .catch(() => {
@@ -60,8 +60,9 @@ export function hostPresence(agent: MeshAgent) {
     }, STATUS_FLUSH_MS);
     flushTimer.unref?.();
   }
-  const safeStatus = async (status: Presence["status"], activity?: string, presenceOnly = false): Promise<void> => {
-    desired = { status, activity, presenceOnly };
+  /** `failure` is why the turn that ends here failed. */
+  const safeStatus = async (status: Presence["status"], activity?: string, presenceOnly = false, failure?: string): Promise<void> => {
+    desired = { status, activity, presenceOnly, failure };
     if (!agent.connected) return armStatusFlush();
     const want = desired;
     desired = undefined;
@@ -71,7 +72,7 @@ export function hostPresence(agent: MeshAgent) {
         // presence from disarming the working-to-idle completion of the same native turn.
         // A later command or MCP item is not required for a completed turn to yield done.
         if (presenceOnly) await agent.resetStatus(status, activity);
-        else await agent.setStatus(status, activity);
+        else await agent.setStatus(status, activity, failure);
       } catch {
         if (!desired) desired = want;
         armStatusFlush();

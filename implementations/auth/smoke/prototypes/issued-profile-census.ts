@@ -10,7 +10,7 @@ import {
   channelBucket, presenceBucket, membershipBucket, deliveryBucket, managerBucket,
   membersBucket, aclBucket, epAuthBucket, recordsBucket, sessionsBucket, anycastBucket, transferBucket, objectStoreStream,
   artifactBucket, artifactIndexBuckets, displayLabelStream, displayLabelBucket,
-  type Profile, type MintOpts, type MintPrincipal, type EpCapability,
+  type Profile, type MintOpts, type MintPrincipal, type EpCapability, sessionTransferActor,
 } from "@cotal-ai/core";
 import { calloutPermissions } from "../../src/permissions.js";
 import { USER_TOKEN_VER, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE } from "../../src/token.js";
@@ -71,6 +71,8 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     "control-caller-admin": () => one("control-caller-admin"),
     deployer() { one("deployer"); one("deployer", { controlTier: "privileged" }, "privileged-tier"); },
     "agent-caller": () => one("agent-caller"),
+    "file-sharer": () => one("file-sharer"),
+    "session-transfer"() { for (const side of ["in", "out"] as const) one("session-transfer", {}, side, { ...principal, actor: sessionTransferActor("0".repeat(32), side) }); },
     "endpoint-serve"() {
       const grant = epServeGrantRows(space, { endpoint: "manager", instanceId: instance, epoch: 1, ephemeralCommands: ["ps", "run-start", "run-resume"] });
       rows.push({ profile: "endpoint-serve", variant: "raw-serve-rows", permissions: { pub: { allow: grant.pub }, sub: { allow: grant.sub } }, producer: "epServeGrantRows" });
@@ -261,7 +263,7 @@ function subjectCoveredBy(streamPattern: string, grantRow: string): boolean {
  * pairing is expected in the trusted infrastructure profiles (they ARE the trusted plane), and is the
  * condition the issued rail's origin assumption cannot survive in a peer-held credential.
  */
-export const PEER_HELD_PROFILES: readonly Profile[] = Object.freeze(["agent", "observer", "session-caller", "run-driver", "manager-caller", "dm-reader", "agent-caller"]);
+export const PEER_HELD_PROFILES: readonly Profile[] = Object.freeze(["agent", "observer", "session-caller", "run-driver", "manager-caller", "dm-reader", "agent-caller", "file-sharer", "session-transfer"]);
 
 /**
  * The rest, classified as trusted infrastructure or operator credentials. Peer-heldness is a

@@ -146,7 +146,6 @@ try {
       FAKE_JCODE_TURN_DELAY_MS: "10",
       FAKE_JCODE_BUSY_MODEL: "1",
       FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-      FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
       FAKE_JCODE_BUSY_HOLD_MS: String(busyHoldMs),
       // Ends the busy window ON DEMAND rather than by clock. The cross-talk cell needs `drive()` to
       // dispatch the unrelated message as its OWN turn while the swallowed handover is still
@@ -172,10 +171,8 @@ try {
       COTAL_ALLOW_PUBLISH: "team",
       COTAL_JCODE_HOME: root,
       COTAL_JCODE_TUI: "0",
-      // Keeps the post-join notice a noReply append (#2001's pendingKickoff path is for launches
-      // with no spawn prompt). The busy window below must be a seat that is busy WITHOUT a
-      // Cotal-owned turn, which only holds if the host's next send after readiness is the append
-      // the fake refuses, not a driven turn it queues; see issue #2029.
+      // The kickoff waits while the first turn is open. So the busy window below is a seat that is busy
+      // WITHOUT a Cotal-owned turn; see issue #2029.
       COTAL_JCODE_PROMPT: "FX26-KICKOFF-AFTER-BUSY-WINDOW-2029-LOSS",
       COTAL_LIFECYCLE_UID: lifecycleUid,
       COTAL_CONTROL_SOCKET: join(root, "control.sock"),

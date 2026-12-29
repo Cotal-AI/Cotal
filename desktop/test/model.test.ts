@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, unreadLists, unreadNotice } from "../src/model.ts";
+import { addressToType, approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, unreadLists, unreadNotice } from "../src/model.ts";
 
 test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
@@ -10,6 +10,28 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, conversationCleanupRetried: true, unconfirmedConversationsAllMemberSpaces: true }, "Cotal Cloud"), "Cotal couldn't confirm yet that 1 saved conversation ended. It checks again the next time you sign in to Cotal Cloud. Its space owner can end it.");
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "Cotal Cloud"), "Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to Cotal Cloud.");
   assert.equal(conversationLogoutNotice({}), "");
+});
+
+test("a sign-out that the account's server didn't confirm says so first, and what else is left", () => {
+  const said = "You're signed out on this computer. 127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.";
+  assert.equal(conversationLogoutNotice({ serverRevoked: false }, "127.0.0.1:4780"), said);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), said);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "127.0.0.1:4780"), `${said} Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to 127.0.0.1:4780.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), "");
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "Cotal Cloud"), "You're signed out. The space acme didn't confirm it, so it may still list this computer.");
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, unconfirmedSpaces: ["acme", "team"] }, "Cotal Cloud"), "You're signed out. The spaces acme and team didn't confirm it, so they may still list this computer.");
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} The space acme didn't confirm it either, so it may still list this computer.`);
+  const labels: Record<string, string> = { acme: "Acme Inc.", team: "Team" };
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedSpaces: ["acme", "team"] }, "127.0.0.1:4780", space => labels[space]!), `${said} The spaces Acme Inc. and Team didn't confirm it either, so they may still list this computer.`);
+});
+
+test("the address that a message names is the one the Add account form takes back to the same server", () => {
+  for (const [provider, typed] of [["https://cotal.example.com/api/auth", "cotal.example.com"], ["https://cotal.example.com:8443/api/auth", "cotal.example.com:8443"], ["http://127.0.0.1:4780/api/auth", "http://127.0.0.1:4780"],
+    ["https://cotal.example.com/team/auth", "https://cotal.example.com/team/auth"]] as const) {
+    assert.equal(addressToType(provider), typed);
+    assert.ok(sameProvider(typedProvider(typed), provider), typed);
+  }
+  assert.equal(addressToType(COTAL_CLOUD_IDP), undefined);
 });
 
 test("a blank space label is the space id and a label with a character stays", () => {
@@ -27,14 +49,10 @@ test("a blank space label is the space id and a label with a character stays", (
   assert.equal(shownSpaceKind("team"), "Team");
 });
 
-test("a blank account label is the subject and a label with a character stays", () => {
-  assert.equal(shownAccountLabel(" ", "user-1"), "user-1");
-  assert.equal(shownAccountLabel("", "user-1"), "user-1");
-  assert.equal(shownAccountLabel("\n", "user-1"), "user-1");
-  assert.equal(shownAccountLabel(undefined, "user-1"), "user-1");
-  assert.equal(shownAccountLabel(" ", " "), undefined);
-  assert.equal(shownAccountLabel(" ada", "user-1"), " ada");
-  assert.equal(shownAccountLabel("Ada", "user-1"), "Ada");
+test("a blank account label leaves the host by itself and a label with a character stays", () => {
+  for (const blank of [" ", "", "\n", undefined]) assert.equal(shownAccountLabel(blank), undefined);
+  assert.equal(shownAccountLabel(" ada"), " ada");
+  assert.equal(shownAccountLabel("Ada"), "Ada");
 });
 
 test("Cloud identity recognizes only the canonical and legacy auth URLs", () => {
@@ -46,9 +64,9 @@ test("Cloud identity recognizes only the canonical and legacy auth URLs", () => 
 });
 
 test("browser links reject executable schemes and embedded credentials", () => {
-  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com"]) assert.throws(() => approvalUrl(url));
+  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com", "http://127.example.com", "http://128.0.0.1"]) assert.throws(() => approvalUrl(url));
   assert.equal(approvalUrl("https://example.com/approve?user_code=ABCD"), "https://example.com/approve?user_code=ABCD");
-  assert.equal(approvalUrl("http://127.0.0.1:8080/approve"), "http://127.0.0.1:8080/approve");
+  for (const url of ["http://127.0.0.1:8080/approve", "http://127.0.0.2:8080/approve", "http://[::1]:8080/approve"]) assert.equal(approvalUrl(url), url);
 });
 test("a prompt, malformed version or refusal is never a successful operation", () => {
   assert.throws(() => requireResult({ v: 1, event: "login-prompt", ok: true }));
@@ -144,6 +162,21 @@ test("two spellings of one sign-in address are one account", () => {
   assert.equal(sameProvider("https://cloud.example.com", undefined), false);
   assert.throws(() => canonicalProvider("https://cloud.example.com/?a=1"));
   assert.equal(machinesUrl("https://cloud.example.com", "c 1", "m1"), "https://cloud.example.com/machines?space=c+1&machine=m1");
+});
+
+test("a server is taken the way a person has its address", () => {
+  const SELF = "https://cloud.example.com/api/auth";
+  for (const typed of ["cloud.example.com", " https://cloud.example.com/ ", "Cloud.Example.com/machines?space=acme#top", "https://cloud.example.com/api/auth/", "cloud.example.com/api/auth?from=mail"]) assert.equal(typedProvider(typed), SELF, typed);
+  assert.equal(typedProvider("cotal.cloud"), COTAL_CLOUD_IDP);
+  assert.equal(typedProvider("cloud.example.com:8443/spaces"), "https://cloud.example.com:8443/api/auth");
+  assert.equal(typedProvider("https://example.com/cotal/auth"), "https://example.com/cotal/auth", "a sign-in address stays as it is");
+  assert.equal(typedProvider("http://127.0.0.1:4000"), "http://127.0.0.1:4000/api/auth");
+  assert.equal(typedProvider("https://example.com/oauth"), "https://example.com/api/auth", "a page whose name only ends in auth");
+  for (const [typed, said] of [["", /: Enter a web address/], ["my server", /isn't a web address/], ["mailto:ada", /isn't a web address/], ["http://cloud.example.com", /starts with https/], ["ada@cloud.example.com", /no name or password/], ["ftp://cloud.example.com", /starts with https/]] as const)
+    assert.throws(() => typedProvider(typed), said, typed);
+  // A URL parser takes each of these, with "https", "mailto" or "api" as the server.
+  for (const typed of ["https:/cotal.example.com", "http:/cotal.example.com", "https:cotal.example.com", "https:\\\\cotal.example.com", "https:///cotal.example.com", "ftp:/cotal.example.com", "file:/etc/passwd", "mailto:", "mailto:/ada", "javascript:/alert(1)", "/api/auth", "/machines", "//cotal.example.com"])
+    assert.throws(() => typedProvider(typed), /isn't a web address/, typed);
 });
 
 test("a list that was refreshed in part names the host that failed", () => {

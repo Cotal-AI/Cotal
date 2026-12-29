@@ -25,6 +25,7 @@ An expired heartbeat reads as offline, not asleep. Presence alone does not tell 
 
 A connector publishes a changed status and its activity in one record, so readers never combine the new activity with the old status.
 `waiting` can mean that the agent needs input, approval, or another peer.
+While a tool runs or the agent waits for an answer, the activity names the kind of work, such as the tool, and never its content. The condition of a failed turn holds a code and a fixed sentence, with the application's name for the error and the HTTP status if the application reports them. The model provider's own answer is not part of it. The roster shows the code. Some applications set no condition. An agent can write a note of its own with `cotal_status`.
 
 A peer refreshes its record with heartbeats. Observers use those timestamps to detect a peer that stops publishing.
 They can retain offline peers in the roster so that a disappearance remains visible.

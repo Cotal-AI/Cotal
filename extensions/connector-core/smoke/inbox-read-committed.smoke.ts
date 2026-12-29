@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import type { AnycastTakeOutcome, CotalMessage, Delivery } from "@cotal-ai/core";
 import { MAX_INBOX, MeshAgent, type InboxItem, type ReadCommittedEvent } from "../src/agent.js";
 import { MAX_CORRELATIONS } from "../src/agent-messaging.js";
+import { formatInjection } from "../src/control.js";
 import { readCommittedEvent } from "../src/read-committed-event.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 
@@ -302,6 +303,43 @@ console.log("\n10. an answer that names a peeked message settles it wherever its
   asleep.agent.quiesce();
   const sent = await asleep.answer("asked");
   check("an answer while the session is closed down acknowledges nothing", sent === "sent" && asleep.acked.length === 0, { sent, acked: asleep.acked });
+}
+
+console.log("\n11. a peek is no delivery to the agent's own turn");
+{
+  const SHOWN = "(cotal_inbox has shown you this one already) ", UNCONFIRMED = "an earlier handoff in this session was not confirmed";
+  const host = talker();
+  const hand = async (): Promise<string> => formatInjection(await host.agent.takeChosen("automatic", (preview) => preview)) ?? "";
+  for (const id of ["dm", "post"]) host.push(id, id === "post" ? { channel: "general" } : {});
+  await host.peek();
+  for (const id of ["dm", "post"]) host.push(id, { count: 3, ...(id === "post" ? { channel: "general" } : {}) });
+  const again = await host.peek();
+  check("a message that the broker repeats after a peek carries no word of a failed handoff in the next peek", again.includes("text of dm") && again.includes("text of post") && !again.includes("redelivery"), again);
+  const first = await hand();
+  check("nor when it is handed over, which says that a peek has shown it", first.includes(`${SHOWN}text of dm`) && first.includes(`${SHOWN}text of post`) && !first.includes("redelivery"), first);
+  host.push("dm", { count: 4 });
+  const second = await hand();
+  check("after a handover that nothing confirmed, both are said", second.includes(`delivery 4: ${UNCONFIRMED}) ${SHOWN}text of dm`), second);
+
+  // The peek waits for a take. Meanwhile others push out the message it is about to show, and the broker repeats that one.
+  const replaced = talker();
+  replaced.push("dm");
+  replaced.push("role-task", { take: async () => {
+    for (let i = 0; i < MAX_INBOX; i++) replaced.push(`fill-${i}`);
+    replaced.agent.drainInboxDeliveries(["fill-0", "fill-1"]);
+    replaced.push("dm", { count: 2 });
+    return { taken: true };
+  } });
+  const seen = await replaced.peek();
+  const copy = formatInjection(replaced.agent.inboxPreview().filter((item) => item.id === "dm")) ?? "";
+  check("a copy that took the place of the shown one during the peek says so as well",
+    seen.includes("text of role-task") && seen.includes("] text of dm") && copy.includes(`${SHOWN}text of dm`), { seen: seen.slice(0, 400), copy });
+
+  // The connector is swapped, so its successor gets a copy of its own.
+  const next = talker(JSON.parse(JSON.stringify(await host.agent.suspendForHandoff())));
+  next.push("dm", { count: 5 });
+  const text = formatInjection(next.agent.inboxPreview()) ?? "";
+  check("a direct message that a peek had shown says so in the connector's next version too", text.includes(`prior model handoff unknown) ${SHOWN}text of dm`), text);
 }
 
 console.log(`\ninbox read committed: ${pass} cells OK, ${failures.length} failed`);
