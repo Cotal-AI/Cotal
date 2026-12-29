@@ -265,8 +265,9 @@ for (const cycle of [["20"], ["20", "40"]]) {
 {
   // What the shared presence code reads as the end of a turn, and as why it failed.
   const s = seat();
-  const writes: unknown[] = [];
-  const mesh = { connected: true, setStatus: async (...write: unknown[]) => { writes.push(write); } };
+  const writes: unknown[][] = [];
+  const write = async (...status: unknown[]): Promise<void> => { writes.push(status); };
+  const mesh = { connected: true, setStatus: write, resetStatus: write };
   const { safeStatus } = hostPresence(mesh as unknown as MeshAgent);
   const loop = new CodexTurnLoop({ agent: s.agent, surface: { driver: { busy: false }, isStopping: () => false, isReady: () => true, log: () => {}, onLatchCleared: () => {} } as unknown as CodexSupervisorSurface, safeStatus, safeCondition: async () => {} });
   const failed = ["idle", undefined, "The model provider refused the request (400)."];
@@ -288,6 +289,23 @@ for (const cycle of [["20"], ["20", "40"]]) {
   loop.resetForCrash();
   await sleep(30);
   check("a turn whose app-server died says that it failed", JSON.stringify(writes.at(-1)) === JSON.stringify(["waiting", "restarting codex", "The turn failed."]), writes);
+  /** What the seat tells the mesh of `steps`, which happen while the mesh is away, once it is back. */
+  const afterwards = async (...steps: (() => unknown)[]): Promise<unknown[][]> => {
+    const before = writes.length;
+    mesh.connected = false;
+    for (const step of steps) { void step(); await sleep(30); }
+    mesh.connected = true;
+    await sleep(700);
+    return writes.slice(before);
+  };
+  const back = await afterwards(() => loop.resetForCrash(), () => safeStatus("idle"));
+  check("so does one whose Codex was running again before the mesh was back", back.some((w) => w[2] === "The turn failed.") && back.at(-1)?.[0] === "idle", back);
+  const next = await afterwards(() => loop.completeTurn("failed", true, failed[2]), () => safeStatus("working"));
+  check("and a failed turn after which the next one had started", next.some((w) => w[2] === failed[2]) && next.at(-1)?.[0] === "working", next);
+  const asking = await afterwards(() => loop.completeTurn("failed", true, failed[2]), () => safeStatus("working"), () => safeStatus("waiting", "a question", true));
+  check("also when that one already waits for an answer", asking.some((w) => w[2] === failed[2]) && asking.at(-1)?.[0] === "waiting", asking);
+  const clean = await afterwards(() => loop.completeTurn("completed", true), () => safeStatus("working"));
+  check("a completed one names no failure", clean.length > 0 && clean.every((w) => w[2] === undefined), clean);
   loop.clearErrorRetry();
 }
 finish();
