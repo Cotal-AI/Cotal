@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-The desktop app now shows the account-host retry notice that the background service already reports. While the host is being asked again, Home and the tray can say Reconnecting instead of Working, and Home uses the service's own sentence, including whether running agents keep running.
+When the server of one of your accounts doesn't answer for more than a minute, or answers with an error for that long, the desktop app's Home page now names that server and says Reconnecting, and so does the tray icon. Before, they went on as if everything were connected. What a space says about itself still comes first.
