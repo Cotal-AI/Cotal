@@ -33,7 +33,9 @@ try {
     const run = cotal(cfg, ["update"], env);
     check("config modes: update repairs Cotal's group-writable config folder and exits 0", run.status === 0 && !run.stderr.includes("not protected against other local writers"), run.stderr);
     check("config modes: the repair is reported as the install repair is", run.stdout.includes(repairLine(cfg)), run.stdout);
-    check("config modes: the config folder and its extension tree are 0755 after the repair", tree.every((path) => mode(path) === 0o755), tree.map(mode));
+    // The repair takes write from the config folder that stands. The extension tree is written anew, so a stricter umask keeps its bits there.
+    check("config modes: the config folder is 0755 after the repair, and its extension tree 0755 less the umask",
+      tree.every((path, i) => mode(path) === (i === 0 ? 0o755 : 0o755 & ~process.umask())), tree.map(mode));
     check("config modes: the web dashboard was seeded into the repaired tree", cotal(cfg, ["ext", "list"]).stdout.includes("service-preset:web"));
   }
 
