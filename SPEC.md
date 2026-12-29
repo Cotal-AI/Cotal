@@ -1406,6 +1406,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
 | `file-sharer` | the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` of the `artifacts` endpoint (§13.23) | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | static mint only, with a lifecycle UID; one-hour default; no message, presence, channel, delivery or serve row |
+| `session-transfer` | request rows of the `artifacts` endpoint for one side of one transfer (§13.22): `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` at the source; `describe`, `fetch-begin`, `fetch-chunk` and `unshare` at the target | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | minted by the auth callout for a name that the host gave out, with its lifecycle UID; bound to the bearer's expiry; no message, presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
 | `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
 | scoped host profiles | least-privilege per function | least-privilege per function | The former allow-all `manager` is **deleted**; its host duties split into scoped, single-function creds (`supervisor`, `provisioner`, `delivery`, `membership-rw`, `operator`, `purger`, `teardown`, `channel-writer`, …). No allow-all credential exists. Appendix B summarizes them; the concrete grant lists are **generated from the §13.9 ownership matrix** into `provision.ts` (the matrix is the single oracle; `provision.ts` is its artifact, Appendix B its summary). |
@@ -13434,6 +13435,12 @@ single-function profiles, each granting only the verbs its function needs and no
   `share` and `unshare` of the `artifacts` endpoint under its own caller triple, and the direct get of a
   contract by its digest. Its subscriptions are its own reply read and its own `_INBOX_<connId>.>`. The
   auth callout never mints it.
+- `session-transfer`: one of the two names of a saved session's transfer (§13.22), minted by the auth
+  callout and bound to the bearer's expiry, at most 10 minutes. Its publish rows are request rows of the
+  `artifacts` endpoint under its own caller triple, and the direct get of a contract by its digest. The
+  source holds `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare`. The target holds
+  `describe`, `fetch-begin`, `fetch-chunk` and `unshare`. Its subscriptions are its own reply read and its
+  own `_INBOX_<connId>.>`.
 - `presence-keeper`: one-shot, with a one-hour default lifetime. A holding Manager with local signing
   authority mints it locally, or a remote Manager obtains it through `keepPresence` (§13.6). Its
   only publish rows are `$KV.cotal_presence_<space>.<owner>.<actor>` for the target alias and
