@@ -1,4 +1,5 @@
 import { contractDigest, rejectionText, type AgentHandle, type GoalResultFact } from "@cotal-ai/core";
+import { withTimeout } from "./manager-timeout.js";
 
 /** Why an accepted agent start ended `failed`, as far as the Manager saw it. */
 export type StartFailureCause =
@@ -36,4 +37,19 @@ export async function endFailedStart(name: string, { handle, lifecycleUid }: { h
   } catch (e) {
     console.error(`! ${name}: the process of the failed start is not proved to have ended (lifecycle ${lifecycleUid}): ${rejectionText(e)}`);
   }
+}
+
+/** What a started agent's program said last, for a start that its startup watch or its own end refused. */
+export async function startupFailureDetail(a: { name: string; handle: AgentHandle }, outcome: "failed" | "exited"): Promise<string> {
+  const failure = outcome === "failed" ? "startup confirmation failed" : "the seat exited before startup confirmation completed";
+  try {
+    // The startup watch can report failure before the runtime records the diagnostic on exit.
+    if (a.handle.waitForExit)
+      await withTimeout(a.handle.waitForExit(), 10_000, "seat exit was not confirmed within 10000ms");
+    const diagnostic = a.handle.exitInfo?.()?.diagnostic?.replace(/\p{Cs}/gu, "\uFFFD");
+    if (diagnostic) return outcome === "failed" ? `${a.name}: ${diagnostic}` : `${a.name}: ${failure}. Its last output: ${diagnostic}`;
+  } catch (error) {
+    return `${a.name}: ${failure}; ${rejectionText(error).replace(/\p{Cs}/gu, "\uFFFD")}. See the manager log.`;
+  }
+  return `${a.name}: ${failure}. See the manager log.`;
 }
