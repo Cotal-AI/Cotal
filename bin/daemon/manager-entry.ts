@@ -11,7 +11,7 @@ import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import type { SupervisorPins } from "./manager-supervisor.js";
-import { matchesManagerInvocation, readManagerWithdrawal } from "./manager-withdrawal.js";
+import { withdrawalFor } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
 function report(frame: object): void {
@@ -63,10 +63,9 @@ const command: Command = {
         if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
         channel.send({ kind: "manager-refusal", reason: STALE_MANAGER_CLEANUP, terminal: true, code: "manager-cleanup-repair-required" });
         throw new Error(STALE_MANAGER_CLEANUP);
-      }, localWithdrawal: () => {
+      }, withdrawal: () => {
         const target = unit?.withdrawalTarget();
-        const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
-        return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
+        return target && typeof space === "string" ? withdrawalFor(home, space, target) : undefined;
       },
     };
     provider.managerServiceAuthority = async (request) => {

@@ -19,6 +19,7 @@ import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { pendingLogoutCleanups } from "../daemon/logout-cleanup.js";
 import "../daemon/logout-entry.js";
 import { readStoppedDaemonLogoutReview, runStoppedDaemonLogout } from "../daemon/logout-computer.js";
+import { AgentsStillRun } from "../daemon/left-agents.js";
 import { createHostedManagers } from "../daemon/manager.js";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { listenUnixManager } from "../daemon/manager-host-unix.js";
@@ -445,6 +446,29 @@ await cell("a Manager that isn't confirmed stopped keeps the sign-in where the s
     const { account } = (await bridge({ op: "status", idp: undefined })).result; assert.equal(account.mode, "signed-out"); assert.equal(account.idpUrl, undefined);
     assert.equal(existsSync(join(f.home, "daemon", "signed-out-account.json")), false);
     result = counts(f);
+  });
+  return result;
+});
+
+await cell("a space whose agents go on keeps the sign-in, the other spaces are left, and another try finishes without the server", async () => {
+  let result = "";
+  for (const localOnly of [false, true]) await fixture([["alpha", [agent("life-1")]], ["beta", [agent("life-2")]]], async f => {
+    process.env.COTAL_HOME = f.home;
+    for (const space of ["alpha", "beta"]) recordMesh({ space, server: "nats://127.0.0.1:1", root: f.home, mode: "user", origin: "catalog", catalogOwner: createHash("sha256").update(`${new URL(idp).origin}\0initial-owner`).digest("hex"),
+      userAuth: { provider: "cotal", idp: { url: idp, issuer: idp, audience: "cotal" } }, ts: observedAt });
+    // What the window's sign-out on this computer only is for.
+    if (localOnly) writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
+    const mode = localOnly ? { localOnly } : {};
+    const signOut = async () => askBridge(f, { op: "logout", idp, ...mode, stopAgents: true, reviewed: consent((await askBridge(f, { op: "logout-review", idp, ...mode })).result) });
+    let first = true;
+    f.hooks.disconnect = () => { if (first) { first = false; throw new AgentsStillRun("MANAGER_UNAVAILABLE", "1 agent of this space is still running", "try again"); } };
+    const { ok, error } = await signOut();
+    assert.deepEqual([ok, f.signedIn(), [...f.spaces.keys()]], [false, true, ["alpha"]]);
+    if (localOnly) { assert.deepEqual([error.code, error.detail.localOnlyFailed], ["OPERATION_PARTIAL", true]); assert.match(error.message, /\(alpha: 1 agent of this space is still running\)/); }
+    else assert.deepEqual([error.detail.failedSpace, error.detail.stillConnectedSpaces, error.detail.stoppedAgents.map((row: { space: string }) => row.space), error.detail.rawReason], ["alpha", [], ["beta"], "1 agent of this space is still running"]);
+    const done = await signOut();
+    assert.deepEqual([done.ok, f.signedIn(), f.spaces.size], [true, false, 0]);
+    result += `${localOnly ? "this computer only" : "window"} ${counts(f)}; `;
   });
   return result;
 });
