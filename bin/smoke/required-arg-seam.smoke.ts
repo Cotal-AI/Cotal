@@ -186,9 +186,14 @@
  * skipped, but a generated bundle landing outside those names is not: the Hermes sidecar at
  * `extensions/connector-hermes/plugin/cotal/_sidecar/` is gitignored build output and IS walked.
  * Packing `cotal-ai` (or `pnpm --dir bin seeded-connectors`) copies the same bundle to
- * `bin/seeded-connectors/hermes/`, which is also gitignored. When either sidecar exists, its
+ * `bin/seeded-connectors/hermes/`, which is also gitignored, and `pnpm --dir desktop prepare:runtime`
+ * stages that copy once more under `desktop/src-tauri/runtime/seeded-connectors/hermes/`, which is
+ * gitignored too and ships in the desktop app. When any of the three sidecars exists, its
  * expected count matches the source count for `extensions/connector-core/src/manager-call.ts`.
- * The sidecars are outside `smoke/` and ship in the connector, so the census checks them too.
+ * The sidecars are outside `smoke/` and ship in the connector and in the app, so the census checks
+ * them too. A copy left over from an older build keeps that build's calls and reddens the census
+ * until the step that made it runs again: `pnpm build` for the first, `pnpm --dir bin
+ * seeded-connectors` for the second, `pnpm --dir desktop prepare:runtime` for the third.
  *
  * Each would need a different instrument (a site manifest, a census that does not share
  * the walk's exclusions), and each is written here so the next author inherits the bet rather than
@@ -270,6 +275,7 @@ const SITE_COUNTS = JSON.parse(readFileSync(new URL("./required-arg-sites.json",
 const SIDECARS = [
   "extensions/connector-hermes/plugin/cotal/_sidecar/standalone.cjs",
   "bin/seeded-connectors/hermes/plugin/cotal/_sidecar/standalone.cjs",
+  "desktop/src-tauri/runtime/seeded-connectors/hermes/plugin/cotal/_sidecar/standalone.cjs",
 ];
 /** Each built sidecar bundles manager-call.ts, so it carries a copy of every call counted there. */
 const SIDECAR_SITES = SITE_COUNTS["extensions/connector-core/src/manager-call.ts"];
