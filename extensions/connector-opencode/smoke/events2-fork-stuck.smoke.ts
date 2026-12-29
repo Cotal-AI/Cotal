@@ -31,7 +31,9 @@
  * Two seats bound the repair. Their log also names a streamed message the delta journal never recorded,
  * so the close is refused and the plane starts again. In one the name is taken out after two refused
  * starts, and the third publishes the close. In the other it stays: three starts try the repair and no
- * fourth does, and the seat logs its stuck position once.
+ * fourth does, and the seat logs its stuck position once. The log gives a repeated refusal once a minute
+ * at most, so the starts are counted by their reads of the message list. Nothing else reads it while the
+ * plane is down.
  *
  * A fake OpenCode 2.x server answers the fork and message routes as `events2-fork.smoke.ts` does. No
  * OpenCode program runs. The output is closed: labels, booleans and counts.
@@ -105,7 +107,8 @@ process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
   stderrLines.push(...String(chunk).split("\n").filter(Boolean));
   return (writeStderr as (c: string | Uint8Array, ...r: unknown[]) => boolean)(chunk, ...rest);
 }) as typeof process.stderr.write;
-const failedCloses = (from: number) => stderrLines.slice(from).filter((l) => l.includes("AG-UI emitter stopped") && l.includes("while still open")).length;
+/** The refusals the log gives: the first, and a repeat once a minute at most. */
+const refusalLines = (from: number) => stderrLines.slice(from).filter((l) => l.includes("AG-UI emitter stopped") && l.includes("while still open")).length;
 const repairLines = (from: number) => stderrLines.slice(from).filter((l) => l.includes("the turn left open is closed as")).length;
 const stuckLines = (from: number) => stderrLines.slice(from).filter((l) => l.includes("the resume cursor is on the notice OpenCode wrote")).length;
 const cwd = realpathSync(process.cwd());
@@ -166,6 +169,7 @@ const oc = createHttpServer((req, res) => {
     if (req.method === "GET" && session?.[2] === "/message" && lists.has(id!)) {
       const limit = Number(url.searchParams.get("limit") ?? 50);
       const after = url.searchParams.get("cursor");
+      if (after === null) listReads += 1;
       const desc = [...lists.get(id!)!].reverse();
       const start = after === null ? 0 : desc.findIndex((x) => x.id === after) + 1 || desc.length;
       const data = desc.slice(start, start + limit);
@@ -178,6 +182,8 @@ const oc = createHttpServer((req, res) => {
 oc.listen(0, "127.0.0.1");
 await once(oc, "listening");
 
+/** Reads of a message list from its newest end. */
+let listReads = 0;
 const exits: unknown[] = [];
 const exit = process.exit;
 process.exit = ((code?: number) => {
@@ -399,22 +405,29 @@ async function arm({ actor, outcome, prefix, terminal: terminalLabel, inflight, 
   // The seat starts again on the same session, and a further turn is written.
   const restartedAt = seen.length;
   const linesAt = stderrLines.length;
+  const readsAt = listReads;
   const again = await bootSeat(actor, { reopen: forkId });
   if (failClose === 3) {
-    await sleep(8_000);
+    // The start that reads on as before the repair logs the stuck position. The starts wait 1, 2 and 4 s.
+    await until(() => stuckLines(linesAt) > 0, 20_000);
+    const starts = listReads - readsAt;
+    await sleep(1_000);
     await again.stop();
     const after = seen.slice(restartedAt);
-    const failed = failedCloses(linesAt);
     check(label("bound:three starts fail to publish the repair and no fourth repair is attempted, so nothing closes the run"),
-      failed === 3 && count(after, (e) => closesRun(e, openRun)) === 0, { failed, closes: count(after, (e) => closesRun(e, openRun)) });
+      starts === 4 && refusalLines(linesAt) === 1 && count(after, (e) => closesRun(e, openRun)) === 0,
+      { starts, refusals: refusalLines(linesAt), closes: count(after, (e) => closesRun(e, openRun)) });
     check(label("bound:after the third the seat reads on as before the repair: its stuck position is logged once and no line claims a close"),
       stuckLines(linesAt) === 1 && repairLines(linesAt) === 0, { stuck: stuckLines(linesAt), claimed: repairLines(linesAt) });
     return;
   }
+  let refused = 0;
   if (failClose === 2) {
-    // The third start finds the log without the name the journal never recorded.
-    // Polled every 20 ms: the third start follows the second refusal by the holder's 1 s retry.
-    for (const end = Date.now() + 8_000; failedCloses(linesAt) < 2 && Date.now() < end; ) await sleep(20);
+    // The third start finds the log without the name the journal never recorded. It follows the second
+    // refusal by 2 s.
+    await until(() => listReads - readsAt >= 2, 8_000);
+    await sleep(500);
+    if (count(seen.slice(restartedAt), (e) => closesRun(e, openRun)) === 0) refused = listReads - readsAt;
     const doc = JSON.parse(readFileSync(wals[0]!, "utf8")) as { brackets: { text: string[] } };
     doc.brackets.text = doc.brackets.text.filter((k) => k !== UNRECORDED);
     writeFileSync(wals[0]!, JSON.stringify(doc));
@@ -486,7 +499,7 @@ async function arm({ actor, outcome, prefix, terminal: terminalLabel, inflight, 
   check(label("order:the run left open closes before any later run opens"), closedAt >= 0 && openedAt > closedAt, { closed: closedAt >= 0, opened: openedAt >= 0 });
   if (failClose === 2) {
     check(label("bound:two starts fail to publish the repair, the third publishes it, and only the published close is logged"),
-      failedCloses(linesAt) === 2 && repairLines(linesAt) === 1, { failed: failedCloses(linesAt), claimed: repairLines(linesAt) });
+      refused === 2 && refusalLines(linesAt) === 1 && repairLines(linesAt) === 1, { refused, refusals: refusalLines(linesAt), claimed: repairLines(linesAt) });
   }
 }
 
