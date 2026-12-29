@@ -125,7 +125,7 @@ Some definitions need no grant. One that names no read or post channel, capabili
 A saved persona is not a grant. A spawn checks it again and refuses one that is invalid at use, such as a plugin channel that only chat `>` would cover.
 When the record cannot be read, a spawn, chat session, run start or definition that needs it is refused with `plugin-channel-state-unavailable`.
 Renewing a static agent's credential keeps the plugin channel setting the credential was first issued with. Re-signing a run's mediator credential follows the current record. A periodic renewal that cannot read the record logs `! run-mediator renewal for <id>: <reason>` and keeps the credential it has.
-A manager under a hosted user authority holds no signing key and reads nothing itself. The stock auth host reads the record when it enrolls an agent. The run mediator credential that host issues does not yet follow the setting.
+A manager under a hosted user authority holds no signing key and reads nothing itself. The stock auth host reads the record when it enrolls an agent and for each channel read of a workflow run. The run mediator credential that host issues does not yet follow the setting.
 
 ## Delivery classes
 

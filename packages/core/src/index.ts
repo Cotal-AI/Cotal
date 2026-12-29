@@ -217,6 +217,7 @@ export * from "./grant-bound.js";
 export * from "./persona-endpoints.js";
 export * from "./issued-store-recreate.js";
 export * from "./run-admission.js";
+export * from "./run-read.js";
 export * from "./run-cancel.js";
 export * from "./run-submission.js";
 export * from "./run-submission-client.js";
@@ -235,6 +236,7 @@ export {
   PLUGIN_FANOUT_DURABLE,
   pluginChannelFilter,
   pluginChannelStream,
+  type ChannelRoute,
 } from "./plugin-channel-route.js";
 export { SPAWN_VIEW_READS, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 export { ChannelRegistryReadRefusedError, PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";

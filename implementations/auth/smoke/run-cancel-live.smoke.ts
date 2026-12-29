@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  actorLedgerSource, issuedUserCaller, mintCreds, mintLifecycleUid, mintGeneration, mintAcceptedToken, newIdentity, setupSpaceStreams,
+  issuedUserCaller, mintCreds, mintLifecycleUid, mintGeneration, mintAcceptedToken, newIdentity, setupSpaceStreams,
   withIssuerSession, standaloneConnectOpts, runDriverCaller,
   resolveService, invokeCommand, registry, type RuntimeProvider, type IssuedCaller,
   RUN_HOST_KIND, COTAL_LANG_RUN_HOST, recordsBucket, recordStatusKey, RECORD_KINDS, admissionBucket, revocationKey, type RunHost,
@@ -17,7 +17,7 @@ import {
 import { emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { homeCotalDir } from "@cotal-ai/workspace";
 import {
-  cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, findActorUnified, grantActor, grantManagedActor, loadOwnerSecret, newActorToken, saveAuthServiceInfo, saveIdpSession, startAuthService,
+  cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, findActorUnified, grantActor, loadOwnerSecret, saveAuthServiceInfo, saveIdpSession, startAuthService,
   type AuthServiceHandle,
 } from "../src/index.js";
 import { remoteManagerRegistrationProof } from "../src/authority-client.js";
@@ -165,23 +165,17 @@ async function dial(actor: string, uid: string) {
   return { nc, caller };
 }
 type Client = { nc: NatsConnection; caller: IssuedCaller };
-/** The human manager-caller view has no channel rows. This separate fixture-owned issuer uses
- * the supported agent profile with one declared channel. It tests channel cancellation, not the
- * human callout's channel issuance or interactive-owner authority. */
-async function channelClient(saved = true, instrument = false): Promise<Client> {
-  const identity = newIdentity(), uid = mintLifecycleUid();
-  // Both source-less callers choose the same name; only the mint's presence row decides their standing.
-  const actor = saved ? "channel" : "instrument";
-  if (saved) grantManagedActor(account.stateDir, { owner, actor, lifecycleUid: uid, scope: ["run"],
-    allowSubscribe: ["cancel-window"], allowPublish: [], tokenHash: newActorToken().tokenHash, parent: `${owner}.cli`, custody: { kind: "foreground" },
-  });
+/** A caller with no ledger row, from a separate issuer of this fixture. Both kinds choose the same
+ * name; only the mint's presence row decides their standing. */
+async function sourcelessClient(instrument = false): Promise<Client> {
+  const identity = newIdentity(), uid = mintLifecycleUid(), actor = "instrument";
   const issued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() };
   const caller: IssuedCaller = { owner, actor, uid, generation: issued.generation };
   const creds = await withIssuerSession({ servers: fx.servers, space: account.space, auth: account.auth, tls: false }, session =>
     mintCreds(account.auth, identity, instrument ? "control-caller-privileged" : "agent", { principal: { owner, actor }, lifecycleUid: uid,
       capabilities: ["run"], allowSubscribe: ["cancel-window"], issued, expiresInSeconds: 300,
       endpointCapabilities: ["describe", "run-start", "run-status", "run-cancel"].map(command => ({ endpoint: "manager", command, instanceId: state.instanceId, instanceOnly: true })),
-      issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: saved ? [actorLedgerSource(account.space, owner, actor, uid)] : [] } }));
+      issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] } }));
   const nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
   connections.push(nc);
   return { nc, caller };
@@ -326,7 +320,9 @@ try {
           throw new Error("fixture loses the issuer reply after the real HTTP commit");
         }
         return result;
-      }, call: authority }),
+      },
+      requestRunRead: request => cotalAuthProvider.requestRemoteRunRead!({ store: account.store, dir: account.stateDir, request }),
+      runReadsListed: () => activated.managerRunReadVersion === 1, call: authority }),
   } });
   await manager.start();
   const original = await dial("cli", cli.lifecycleUid!);
@@ -384,7 +380,7 @@ try {
     });
   }
   await cell(`source-less issued agent ${testGrant ? "is refused with a grant remedy" : "still starts a run with the check off"}`, async () => {
-    const caller = await channelClient(false);
+    const caller = await sourcelessClient();
     const answer = await call(caller, "run-start", { source: 'log("source-less fixture");' });
     if (testGrant) {
       assert.deepEqual([answer.ok, answer.error?.code, answer.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(answer));
@@ -395,7 +391,7 @@ try {
     }
   });
   if (testGrant) await cell("the source-less operator instrument still starts a run", async () => {
-    const caller = await channelClient(false, true);
+    const caller = await sourcelessClient(true);
     const answer = await call(caller, "run-start", { source: 'log("operator instrument");' });
     assert.ok(answer.ok, JSON.stringify(answer));
     await status(original, (answer.data as { runId: string }).runId, "completed");
@@ -609,7 +605,7 @@ try {
     }
   });
   await cell("a channel wait observes cancellation while the holder recheck is delayed", async () => {
-    const channel = await channelClient();
+    const channel = await dial(operator.actor, operator.lifecycleUid!);
     const runId = await start(channel, 'await wait(message(channel("cancel-window")), { name: "channel-window" });');
     const hold = { entered: deferred<void>(), release: deferred<void>() };
     postMarkerHold = hold;
@@ -686,7 +682,7 @@ try {
   }
   await cell("an issuer refusal at inspect reaches the caller as permission-denied with nothing executed", async () => {
     const runId = await start(original, 'await checkpoint("refused", "Await input");');
-    const stranger = await channelClient(false, true);
+    const stranger = await sourcelessClient(true);
     const before = stages.length;
     const reply = await call(stranger, "run-cancel", { runId, reason: "caller without authority over the run" });
     const seen = stages.slice(before).map(s => s.stage);

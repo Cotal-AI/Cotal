@@ -3,7 +3,7 @@ import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
 import { agentExchangeUrl, exchangeAgentToken } from "./agent-exchange.js";
 import { readKeptSignIns, signInKeys } from "./kept-sign-ins.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
-import { dedicatedManagerRefusal, ManagerAuthorityRefusal, ManagerAuthorityTransportError, postManagerAuthority } from "./manager-authority-client.js";
+import { dedicatedManagerRefusal, ManagerAuthorityRefusal, ManagerAuthorityTransportError, postManagerAuthority, runReadRefusal } from "./manager-authority-client.js";
 import { foldCloudManagerAuthorityRoute, loadManagerAuthorityRoute, managerAuthorityRouteUrl, pinManagerAuthorityRoute } from "./manager-authority-route.js";
 /**
  * The core `auth-provider` extension — how a composition root gets user-mode auth WITHOUT importing
@@ -119,6 +119,8 @@ async function preflightServerInput({ space, dir, idpUrl }: AuthPreflightInput):
 }
 
 const READY_TIMEOUT_MS = 15_000;
+/** How long the issuing host may take to answer a run's channel read, beside the time it holds it open. */
+const RUN_READ_ANSWER_MS = 10_000;
 /** The pid-bound extension of the readiness wait (#1931): while the daemon the caller LAUNCHED
  *  (or found live) is provably alive, the wait continues past READY_TIMEOUT_MS up to this bound.
  *  The daemon's startup is bounded work (a plane open that resolves, two listener binds, one
@@ -222,6 +224,12 @@ export const cotalAuthProvider: AuthProvider = {
   async requestRemoteRunRevoke({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "revoking a hosted run");
     return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run revoke") as Promise<import("@cotal-ai/core").RemoteRunRevokeResult>;
+  },
+  async requestRemoteRunRead({ store, dir, request }) {
+    const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "reading a channel for a hosted run");
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "manager run read", undefined, AbortSignal.timeout((request.read.waitMs ?? 0) + RUN_READ_ANSWER_MS)) as import("@cotal-ai/core").RemoteRunReadResult;
+    } catch (error) { throw runReadRefusal(error) ?? error; }
   },
   async preloadAccounts({ store, space }) {
     const callout = await loadCalloutAuth(store, space);

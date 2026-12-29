@@ -726,6 +726,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       admitManagerRun: plane.admitManagerRun,
       submitManagerRun: plane.submitManagerRun,
       revokeManagerRun: plane.revokeManagerRun,
+      answerManagerRunRead: plane.answerManagerRunRead,
       cancelManagerRun: plane.cancelManagerRun,
       issueManagerRunAttempt: plane.issueManagerRunAttempt,
       secrets,

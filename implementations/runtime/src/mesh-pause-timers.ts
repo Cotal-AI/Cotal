@@ -284,9 +284,12 @@ export class PauseTimers {
   }
 
   /** The message at a recorded stream sequence — the re-bind path after a crash. */
-  async messageAt(seq: number, requestId: string): Promise<unknown> {
+  async messageAt(seq: number, requestId: string, signal: CancelSignal): Promise<unknown> {
     if (this.services) {
-      const message = decodeMessage(await this.services.waits.messageAt(requestId, seq));
+      let data: Uint8Array | undefined;
+      while ((data = await this.services.waits.messageAt(requestId, seq)) === undefined)
+        if (signal.cancelled) throw new Cancelled(signal.reason ?? "cancelled");
+      const message = decodeMessage(data);
       if (message === undefined) throw new Error(`wait ${requestId}'s recorded message does not decode`);
       return message;
     }

@@ -1146,7 +1146,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     },
     ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive, ...hostedRunCallers }),
     ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, claimUid: (uid, audit) => tryReserveUid(registry, uid, audit), takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, liveAdmission, resolvePluginChannelState: callout.resolvePluginChannelState }),
-    ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection, liveAdmission, ...hostedRunCallers }),
+    ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection, liveAdmission, links: callout.links, resolvePluginChannelState: callout.resolvePluginChannelState, readStream: labels.readStream, ...hostedRunCallers }),
     ...(opts.managerCapabilityAuthority ? { authorizeManagerCapability: ({ request, ...holder }) => authorizeManagerCapability({
       space, dir: opts.dir, accountPublicKey: dataAccount.pub, proofSecret: dataAccount.signingSeed, observeManagerGate: observeLegacyManagerGate,
       withIssued: work => issuer.run(session => work(session.store)), assertServing: refuseIfFenced, read: opts.managerCapabilityAuthority!.read,
@@ -1333,6 +1333,7 @@ export interface HandlerCtx {
   admitManagerRun: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["admitManagerRun"]>;
   submitManagerRun?: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["submitManagerRun"]>;
   revokeManagerRun?: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["revokeManagerRun"]>;
+  answerManagerRunRead?: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["answerManagerRunRead"]>;
   cancelManagerRun?: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["cancelManagerRun"]>;
   issueManagerRunAttempt: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["issueManagerRunAttempt"]>;
   secrets: SecretStore;

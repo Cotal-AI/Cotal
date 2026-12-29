@@ -10,6 +10,7 @@ import { parseServiceConnectionBinding, type ServiceConnectionBinding } from "./
 import { SERVICE_ACCESS_TTL_SECONDS } from "./service-authority-limits.js";
 import { importNativeSubjectPermissions, issuedHorizon, issuedPermitsPattern, prepareListing, writeAcceptedRow, type IssuanceSeam, type IssuedAuthorityRef, type ListingBinding, type ListingSeam, type PreparedListing } from "./issued-authority.js";
 import { type RunDriverGrantArgs, type RunOperatorGrantArgs } from "./run-driver-grants.js";
+import type { RunChannelReaderPin } from "./run-read.js";
 import { credentialIdOf } from "./lifecycle-state.js";
 import { isEnvironmentManagerProfile, type EnvironmentManagerGrantPin } from "./environment-manager-grants.js";
 import { credsClaims, isAccountNkey, isUserNkey, type Identity } from "./identity.js";
@@ -133,6 +134,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   "registry-reader": { class: "standing-renewable", defaultTtlSeconds: 60 * 60, renewalOwner: "registry host", note: "the registry's reads (SPEC 13.20), no write of any shape; the evidence-store read is stream-scoped, so it can read every recorded ceiling in the space (a NAMED RESIDUAL), and one hour bounds a copied credential; the process hosting the registry re-mints it" },
   issuer: { class: "mixed", defaultTtlSeconds: FIVE_MINUTES, renewalOwner: "auth-service", note: "renewed as the auth plane's held session for connect-time issuance (re-minted before exp, closed with the plane); one-shot for every other issuance window and for a lifecycle terminal's issuance retirement (SPEC 13.15)" },
   "run-admitter": { class: "one-shot", defaultTtlSeconds: 60, note: "one hosted run's admission record create, or its revocation marker (SPEC 14.8); 60s bounds a copied cred to a minute" },
+  "run-channel-reader": { class: "one-shot", defaultTtlSeconds: 60, note: "one channel read of a hosted run by the issuing host itself (SPEC 14.8): one consumer with one filter; never leaves the host" },
   "transfer-writer": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one carried resume per CLI call: one object's chunk and meta subjects in one instance's transfer bucket" },
   "transfer-reader": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one transcript-receive or sweep over the minting instance's own transfer bucket" },
   "endpoint-evictor": { class: "one-shot", defaultTtlSeconds: 60, note: "one re-registration's verify-evict window: a scoped delivery-admin caller that kicks+verifies the SUPERSEDED serve family before the epoch advances; 60s bounds a copied cred to a minute" },
@@ -672,6 +674,8 @@ export interface MintOpts {
   /** `run-admitter` profile only: the ONE hosted run whose admission record and revocation marker
    *  this connection may create. */
   runAdmitter?: { endpoint: string; runId: string; submission?: { caller: import("./endpoint-subjects.js").EpCaller; id: string } };
+  /** `run-channel-reader` profile only: the ONE consumer, its stream and the channel's live read subject. */
+  runChannelReader?: RunChannelReaderPin;
   /** `transfer-writer` profile only: the ONE object (the transcript's hex digest) in the ONE manager
    *  instance's transfer bucket this instrument may write. */
   transferWriter?: { instanceId: string; hex: string };

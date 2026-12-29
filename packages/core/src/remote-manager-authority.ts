@@ -125,6 +125,8 @@ export interface RemoteManagerAuthorityMaterial {
   nextRegistrationProof?: string;
   /** An offer on prepare; a confirmation of the requested version on activate. */
   managerCapabilityAuthorizationVersion?: 1;
+  /** The host serves `manager-run-read` (SPEC 14.8). */
+  managerRunReadVersion?: 1;
   /** `prepare` returns the supervisor; `activate` returns serve+goal/session; `renew` may
    * return every credential. An absent key is absent authority, never an implicit fallback. */
   credentials: Partial<{

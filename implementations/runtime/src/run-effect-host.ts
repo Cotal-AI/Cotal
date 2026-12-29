@@ -1,9 +1,10 @@
-import type { RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
+import type { RunChannelReads, RunHostPlanes, RunAdmissionView } from "@cotal-ai/core";
 import { Cancelled, RunReleased, digest, type EffectContext, type EffectHandler, type JournalEntry } from "@cotal-ai/lang";
 import { loopLag, servedDespiteStarvation } from "./host-starvation.js";
 import { EpfSettleWatcher, MeshHandler, type MeshHandlerBinding } from "./mesh-handler.js";
 import type { SeatEnd } from "./mesh-handler-support.js";
 import { createRunPauseHost, type RunPauseHost } from "./run-pause-host.js";
+import { createRunChannelWaitHost } from "./run-channel-wait.js";
 import { createRunWaitHost } from "./run-wait-host.js";
 import { RunScopeAuthority, isHold } from "./run-scope-authority.js";
 
@@ -147,10 +148,12 @@ export function createRunEffectHost(
   cancellationObserved?: () => string | undefined,
   pause?: { readonly reason: string | undefined },
   resuming = false,
+  reads?: RunChannelReads,
 ): RunEffectHost {
   const pinned = structuredClone(binding);
   const rawPauses = createRunPauseHost(broker, pinned, authority);
-  const waits = createRunWaitHost(broker, authority, admission, cancellationObserved);
+  const waits = reads === undefined ? createRunWaitHost(broker, authority, admission, cancellationObserved)
+    : createRunChannelWaitHost(reads, authority, admission, cancellationObserved);
   const gate = createEffectGate(pause);
 
   const pauses: RunPauseHost = Object.freeze<RunPauseHost>({

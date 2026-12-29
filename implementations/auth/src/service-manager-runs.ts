@@ -9,6 +9,8 @@ import { handleRemoteRunCancel, parseRemoteRunCancelRequest, admitRemoteRun, han
 import { authorizeRemoteManagerGoalIndexScan, completeRemoteManagerGoalIndexScan } from "./manager-goal-index.js";
 import { authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
 import { authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
+import { answerRemoteRunRead } from "./manager-run-read.js";
+import { boundReads, runChannelReader } from "./run-channel-reader.js";
 import { authorizeRemoteManagerSkills } from "./manager-skills-authorization.js";
 import { remoteManagerSurface } from "./manager-contract.js";
 import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -48,6 +50,9 @@ export interface ManagerRunDeps {
   ledgerDelegation: (owner: string, actor: string) => RunDelegation | undefined;
   takeObservedRunRequest: (subject: string) => Promise<ObservedRunRequest | undefined>;
   liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
+  links: import("./agent-link-reader.js").LinkReader;
+  resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
+  readStream: import("./run-channel-reader.js").ReadStreamState;
   opts: OpenAuthAuthorityPlaneOptions;
   onConnection: AuthorityClientOpts["onConnection"] | undefined;
 }
@@ -74,11 +79,30 @@ async function verifyCancellationGrant(dir: string, space: string, caller: impor
   });
 }
 
+/** Answers one channel read of a hosted run, over the plane's stores and its own signer (SPEC 14.8). */
+function runReads(deps: ManagerRunDeps): AuthAuthorityPlane["answerManagerRunRead"] {
+  const { space, dataAccount, recordsJsm, remoteIssuer, barrierReg } = deps;
+  const host = {
+    space, endpoint: "manager", accountPublicKey: dataAccount.pub, proofSecret: dataAccount.signingSeed, dir: deps.opts.dir, links: deps.links,
+    observeManagerGate: deps.observeLegacyManagerGate, resolvePluginChannelState: deps.resolvePluginChannelState,
+    readAdmission: (runId: string) => readCancellationAdmission(recordsJsm, space, "manager", runId),
+    readRunState: async (runId: string) => (await readRunRecord(await openRecordsBucket(remoteIssuer.nc, space), "manager", runId))?.status?.value.state,
+    readLifecycle: (owner: string, actor: string) => readLifecycleHeadForOperation(barrierReg, owner, actor),
+    readChannel: runChannelReader(deps), bound: boundReads(), refuseIfFenced: deps.refuseIfFenced,
+  };
+  return async ({ request, ...holder }) => {
+    deps.refuseIfFenced();
+    requireManagerAuthorityHolder(holder, String((request as { instanceId?: unknown })?.instanceId), 'manager run read needs scope "supervise"');
+    return answerRemoteRunRead(host, holder.owner, request);
+  };
+}
+
 /** The plane's manager run operations (goal-index scan, admin and participation authorization, run
  *  submit, admit, cancel and revoke, and run-attempt issuance), over the closure's deps. */
-export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "issueManagerRunAttempt"> {
+export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "answerManagerRunRead" | "issueManagerRunAttempt"> {
   const { server, space, dataAccount, cancelObservations, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
   return {
+    answerManagerRunRead: runReads(deps),
     scanManagerGoalIndex: async (holder) => {
       refuseIfFenced();
       const { owner } = holder;

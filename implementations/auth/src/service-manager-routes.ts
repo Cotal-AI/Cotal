@@ -13,7 +13,7 @@ import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, Request
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
 
-type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "liveRights" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerCapability" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "liveRights" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedLifecycleHead" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerCapability" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "answerManagerRunRead" | "cancelManagerRun">;
 
 /** Dispatch one already-authenticated manager-authority body through the fixed host validator. */
 export async function dispatchManagerAuthorityRequest(
@@ -77,6 +77,10 @@ export async function dispatchManagerAuthorityRequest(
     if (ctx.revokeManagerRun === undefined) throw new EpEnvelopeError("unimplemented", "this issuing host has no run revoke handler");
     return ctx.revokeManagerRun({ owner, scope: row.scope ?? [], request: body.request });
   }
+  if (request.kind === "manager-run-read") {
+    if (ctx.answerManagerRunRead === undefined) throw new EpEnvelopeError("unimplemented", "this issuing host does not answer for a run's channel reads", undefined, "not-executed");
+    return ctx.answerManagerRunRead({ owner, scope: row.scope ?? [], request: body.request });
+  }
   if (request.kind === "manager-run-attempt")
     return ctx.issueManagerRunAttempt({ owner, scope: row.scope ?? [], request: body.request });
   if (request.kind === "manager-service-maintenance")
@@ -86,8 +90,8 @@ export async function dispatchManagerAuthorityRequest(
       (!ctx.authorizeManagerCapability || lifecycle.managerCapabilityAuthorizationVersion !== 1))
     throw new EpEnvelopeError("unavailable", "This space uses live restrictions. The Manager must bind a current-grant reader before it can serve native commands.", undefined, "not-executed");
   const answer = await ctx.managerServiceAuthority({ owner, scope: row.scope ?? [], request: lifecycle });
-  return ctx.authorizeManagerCapability && (lifecycle.operation === "prepare" || lifecycle.managerCapabilityAuthorizationVersion === 1)
-    ? { ...answer, managerCapabilityAuthorizationVersion: 1 } : answer;
+  const capability = ctx.authorizeManagerCapability && (lifecycle.operation === "prepare" || lifecycle.managerCapabilityAuthorizationVersion === 1);
+  return { ...answer, ...(capability ? { managerCapabilityAuthorizationVersion: 1 } : {}), ...(ctx.answerManagerRunRead ? { managerRunReadVersion: 1 } : {}) };
 }
 
 const INTERACTIVE_RETIRE_KEYS = new Set(["owner", "actor", "lifecycleUid"]);
@@ -517,6 +521,10 @@ export async function handleManagerServiceAuthority(req: IncomingMessage, res: S
       if (e.code === "unavailable") return send(res, 503, { error: e.message, code: e.code, outcome: e.outcome });
       if (e.code === "permission-denied") return send(res, 403, { error: e.message, code: e.code, outcome: e.outcome });
     }
+    // A refusal of the read itself carries its code, and one for a run hosted elsewhere its detail. A refused sign-in
+    // or registration carries neither, so the manager can tell the two apart.
+    if (kind === "manager-run-read" && e instanceof EpEnvelopeError && (e.code !== "permission-denied" || e.details !== undefined))
+      return send(res, REFUSAL_STATUS[e.code] ?? 503, { error: reason, code: e.code, outcome: "not-executed", ...(e.details !== undefined ? { details: e.details } : {}) });
     if (e instanceof EpEnvelopeError && e.code === "unavailable") {
       if (kind === "manager-run-attempt" || (kind === "manager-service-authority" && request?.operation === "renewRunDriver"))
         return send(res, 503, { error: reason });

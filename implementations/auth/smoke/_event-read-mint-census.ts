@@ -166,7 +166,7 @@ const CALLERS: readonly string[] = [
   "channelPolicy @ packages/core/src/provision-observer-permissions.ts in function governedRows",
   "eventPayloadReadSubjects @ packages/core/src/channel-policy.ts in function channelPolicy",
   "eventPayloadReadSubjects @ packages/core/src/provision-observer-permissions.ts in function observerPermissions",
-  "eventReadAcl @ implementations/auth/src/ledger.ts in function ledgerAclResolver",
+  "eventReadAcl @ implementations/auth/src/ledger.ts in function readsOf",
   "eventReadAcl @ implementations/auth/src/chat-session-authority.ts in function chatAwareAclResolver",
   "ledgerAclResolver @ implementations/auth/src/callout-authority.ts in function serveCallout",
   "ledgerAclResolver @ implementations/auth/src/index.ts in <module>",

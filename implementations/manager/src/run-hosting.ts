@@ -49,6 +49,7 @@ import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedR
 import type { HostedRun } from "./hosted-run.js";
 import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
+import { runChannelReads, type HostedChannelReads } from "./run-channel-reads.js";
 import { liveManagerEffectCheck } from "./live-ingress.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -153,6 +154,8 @@ export interface RunHostingContext {
   readonly issueOperator?: (args: { identity: Identity; takeoverId: string; runId?: string; answers?: { runId: string; stepKey: string; amend?: true };
     /** The served `run-answer` subject, carried with `answers`. */
     served?: string }) => Promise<string>;
+  /** Signerless host: the issuing host's channel reads. Without them its runs wait on no channel. */
+  readonly channelReads?: HostedChannelReads;
 }
 
 /** The signerless callback set. RunHosting is remote exactly when ALL four are supplied; a partial
@@ -1294,6 +1297,7 @@ export class RunHosting {
         epoch: req.epoch,
         defaultCheckpointTimeout: req.timeout,
         admission: req.admission,
+        ...(this.remote ? { reads: runChannelReads(req.runId, this.ctx.channelReads, this.ctx.log) } : {}),
         onJournalActivated: () => { journalActivated = true; },
         restorationCloseSignal: restorationClose.signal,
         cancellationObserved: () => this.runs.get(req.runId) === holder

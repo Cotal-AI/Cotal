@@ -803,7 +803,7 @@ export class MeshHandler {
       throw new Error(`wait() cannot await a wildcard channel ("${channel}"); an await names one channel`);
     }
     const timers = waitTimers(req, ctx.requestId);
-    const waitBinding = {
+    let waitBinding: Record<string, unknown> = {
       ...ctx.resume,
       ...(channel !== undefined ? { waitChannel: channel } : {}),
       waitTimers: [timers.primary, timers.outer].filter((token) => token !== undefined),
@@ -825,7 +825,7 @@ export class MeshHandler {
       // same reason the live match path does: this is the ending, it just happened last time.
       await this.cancelTimer({ endpoint: this.binding.endpoint, token: ctx.requestId });
       await this.cancelTimer({ endpoint: this.binding.endpoint, token: waitTimeoutToken(ctx.requestId) });
-      return await this.messageAt(bound, ctx.requestId);
+      return await this.messageAt(bound, ctx.requestId, ctx.signal);
     }
 
     const timeoutAt = req.timeout === undefined ? undefined : this.now() + parseDuration(req.timeout);
@@ -848,6 +848,8 @@ export class MeshHandler {
     if (this.services) await this.services.waits.open(ctx.requestId, ev.channel);
     else await this.jsm.consumers.add(stream, waitConsumerConfig(this.binding.space, ctx.requestId, ev.channel));
     const consumer = this.services ? undefined : await this.js.consumers.get(stream, durable);
+    // An idle window's timer settles once. Traffic that turns up only after that starts a window this process keeps.
+    let windowEnds: number | undefined;
     // Set on each of the three paths that END the wait, and read by the cleanup below. A THROW is
     // not one of them — see the note there.
     let over = false;
@@ -880,11 +882,14 @@ export class MeshHandler {
         // settle until the run's own discharge swept it. The match path below already did this.
         const ended = await this.expired(outer ?? (idleFor === undefined ? primary : undefined));
         if (ended !== undefined) {
+          await this.recordRead(waitBinding, ctx);
           if (outer !== undefined && primary !== undefined) await this.cancelTimer(primary);
           over = true;
           return null;
         }
-        if (idleFor !== undefined && (await this.expired(primary)) !== undefined) {
+        const windowEnded = idleFor !== undefined && (windowEnds === undefined ? (await this.expired(primary)) !== undefined : this.now() >= windowEnds);
+        if (windowEnded) windowEnds ??= this.now();
+        if (windowEnded && (this.services?.waits.quiet(ctx.requestId, idleFor!) ?? true)) {
           if (outer !== undefined) await this.cancelTimer(outer);
           over = true;
           return { channel: ev.channel, at: this.now() };
@@ -895,6 +900,7 @@ export class MeshHandler {
               ack: () => this.services!.waits.ack(ctx.requestId, message.receipt),
             }))
           : await consumer!.fetch({ max_messages: 16, expires: WAIT_POLL_MS });
+        waitBinding = await this.recordPlace(waitBinding, ctx);
         for await (const m of batch) {
           if (hasStoredOrigin(m.headers)) { await m.ack(); continue; }
           const msg = decodeMessage(m.data);
@@ -902,7 +908,8 @@ export class MeshHandler {
             // ANY traffic resets an idle window, matched or not: "idle" is a fact about the
             // channel, not about the messages this program finds interesting.
             await m.ack();
-            await this.push(primary!, this.now() + idleFor);
+            if (windowEnds !== undefined) windowEnds = this.now() + idleFor;
+            else await this.push(primary!, this.now() + idleFor);
             continue;
           }
           if (msg === undefined || !matchesEvent(msg, m.subject, sender, matcher)) { await m.ack(); continue; }
@@ -1186,7 +1193,20 @@ export class MeshHandler {
   private async push(ref: CheckpointRef, deadline: number): Promise<void> { return this.pauseTimers.push(ref, deadline); }
   private async expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined> { return this.pauseTimers.expired(ref); }
   private async cancelTimer(ref: CheckpointRef): Promise<void> { return this.pauseTimers.cancelTimer(ref); }
-  private async messageAt(seq: number, requestId: string): Promise<unknown> { return this.pauseTimers.messageAt(seq, requestId); }
+  private async messageAt(seq: number, requestId: string, signal: CancelSignal): Promise<unknown> { return this.pauseTimers.messageAt(seq, requestId, signal); }
+  /** Record where a wait began once that is known, so a later attempt at the step goes on from there. */
+  private async recordPlace(binding: Record<string, unknown>, ctx: EffectContext): Promise<Record<string, unknown>> {
+    const place = this.services?.waits.place(ctx.requestId);
+    if (place === undefined || binding.waitAfter === place) return binding;
+    const placed = { ...binding, waitAfter: place };
+    await ctx.bind(placed);
+    return placed;
+  }
+  /** A wait that ran out of time resolves alike whether or not its channel could be read. The step's record tells. */
+  private async recordRead(binding: Record<string, unknown>, ctx: EffectContext): Promise<void> {
+    const waitReadAt = this.services?.waits.readAt(ctx.requestId);
+    if (waitReadAt !== undefined) await ctx.bind({ ...binding, waitReadAt });
+  }
   private async settle(ref: CheckpointRef, signal?: CancelSignal, relayed = false): Promise<CheckpointSettleFact> { return this.pauseTimers.settle(ref, signal, relayed); }
   private async awayUntil(until: number): Promise<boolean> { return this.now() < until && await brokerAway(this.nc); }
 

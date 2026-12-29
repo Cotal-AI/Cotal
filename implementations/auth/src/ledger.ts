@@ -1279,6 +1279,27 @@ async function assertLinkedGrant(links: LinkReader, row: ActorRow,
   await assertLinkHolds(links, { owner: t.owner, actor: t.act.actor, lifecycleUid: row.lifecycleUid! }, row.agentUid!);
 }
 
+/** What a grant row reads, with the event channels it may read only as activity set apart. */
+function readsOf(dir: string, row: ActorRow & { kind: ActorKind }, allowSubscribe: string[]): { allowSubscribe: string[]; literalSubscribe?: string[] } {
+  return row.kind === "managed-agent" ? eventReadAcl((owner, actor) => findActorUnified(dir, owner, actor), { ...row, allowSubscribe }) : { allowSubscribe };
+}
+
+/** The channels one exact lifecycle may read now, as {@link ledgerAclResolver} would issue them to it. `undefined`
+ *  when the lifecycle has no current row, or its starters or its permanent link do not cover it now. Throws when that
+ *  cannot be read. */
+export async function currentChannelReads(dir: string, links: LinkReader, { owner, actor, uid }: { owner: string; actor: string; uid: string },
+  pluginChannelsEnabled: boolean): Promise<string[] | undefined> {
+  const found = findActorUnified(dir, owner, actor);
+  if (found?.lifecycleUid !== uid) return undefined;
+  try {
+    const row = await readCurrentActorGrant(dir, links, { actor, lifecycleUid: uid, agentUid: found.agentUid }, owner, pluginChannelsEnabled);
+    return readsOf(dir, row, standingGrant(dir, row, pluginChannelsEnabled).allowSubscribe).allowSubscribe;
+  } catch (error) {
+    if (error instanceof SpawnerGrantRefusal || (error instanceof EpEnvelopeError && error.code === "permission-denied")) return undefined;
+    throw error;
+  }
+}
+
 /** The channel-ACL resolver over this ledger — the ONE resolver both the callout permission
  *  supplier uses today and the IdP bridge shares when it needs channel authority (gate 4's "shared
  *  by both"). Serves bearers from both spaces (unified read). A missing row throws (the callout
@@ -1292,7 +1313,7 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.
     const parentHasRun = directParentHasRun(row, (owner, actor) => findActorUnified(dir, owner, actor));
     return {
-      ...(row.kind === "managed-agent" ? eventReadAcl((owner, actor) => findActorUnified(dir, owner, actor), { ...row, allowSubscribe }) : { allowSubscribe }),
+      ...readsOf(dir, row, allowSubscribe),
       allowPublish,
       ...(row.eventPayloads === false ? { eventPayloads: false as const } : {}),
       ...(row.role ? { role: row.role } : {}),

@@ -318,14 +318,14 @@ export async function issueRemoteManagerAuthority(args: IssueRemoteManagerAuthor
 
 type ManagerGate = NonNullable<Awaited<ReturnType<ObserveManagerGate>>>;
 
-function runRequestError(what: string, detail: string): never {
+export function runRequestError(what: string, detail: string): never {
   throw new EpEnvelopeError("bad-request", `${what} request ${detail}`);
 }
 
 /** Closed parser for what every run request from a registered manager carries: the envelope, the
  *  assigned account and the process epoch. A field outside those and the request's own `fields` is
  *  refused, and `what` names the request in every refusal. */
-function parseRegisteredRunRequest(raw: unknown, kind: string, what: string, fields: readonly string[]) {
+export function parseRegisteredRunRequest(raw: unknown, kind: string, what: string, fields: readonly string[]) {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) runRequestError(what, "must be an object");
   const o = raw as Record<string, unknown>;
   const allowed = ["v", "kind", "space", "actor", "instanceId", "managerLifecycleUid", "requestId", "registrationProof", "accountPublicKey", "processEpoch", "identities", ...fields];
@@ -420,7 +420,7 @@ export async function handleRemoteRunSubmission(args: {
 
 /** Authenticate the requesting registered manager: assigned space/account, open gate owned by this
  *  owner's serve actor, current process epoch, and the current-registration proof. */
-async function authenticateRegisteredManager(
+export async function authenticateRegisteredManager(
   r: Pick<RemoteRunAdmissionRequest, "space" | "actor" | "instanceId" | "managerLifecycleUid" | "identities" | "registrationProof" | "accountPublicKey" | "processEpoch">,
   args: { owner: string; space: string; accountPublicKey: string; proofSecret: string | Uint8Array; observeManagerGate: ObserveManagerGate },
   what: string,
