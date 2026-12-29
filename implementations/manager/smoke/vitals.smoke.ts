@@ -10,6 +10,7 @@ import {
   MANAGER_VITALS_MAX_MOUNTS,
   measureManagerVitals,
   measureComputerVitals,
+  measureWatchedVitals,
   type ComputerVitalsDeps,
   type ManagerVitalsDeps,
 } from "../src/vitals.js";
@@ -214,4 +215,25 @@ for (const os of ["linux", "darwin", "win32"] as const) {
   await assert.rejects(() => measureComputerVitals({ ...fixture, cpuTimes: () => [] }), /topology/);
   await assert.rejects(() => measureComputerVitals({ ...fixture, cpuTimes: () => [{ user: 0, nice: 0, sys: 0, idle: 0, irq: 0 }] }), /did not advance/);
 }
-console.log("computer vitals live sample and cross-platform counter fixtures passed");
+for (const os of ["linux", "darwin", "win32"] as const) {
+  // Nothing here may look for volumes or read one: on macOS and Windows that starts a program.
+  const never = async () => { throw new Error("a sample for a viewer read a volume"); };
+  const disks = [{ mount: "/", totalBytes: 100, freeBytes: 40 }];
+  let read = 0;
+  const fixture: ComputerVitalsDeps = {
+    resources: deps({ platform: () => os, mounts: never, filesystem: never }),
+    cpuTimes: () => [{ user: read++ * 25, nice: 0, sys: 0, idle: (read - 1) * 75, irq: 0 }],
+    wait: never, clock: () => performance.now(), uptime: () => 123.8,
+  };
+  const sample = await measureWatchedVitals(disks, 60, new AbortController().signal, fixture);
+  assert.deepEqual(sample.filesystems, disks);
+  assert.equal(sample.cpu.utilisationPercent, 25);
+  assert.ok(sample.cpu.intervalMs >= 55, `the CPU figure covers the interval: ${sample.cpu.intervalMs}`);
+  assert.equal(Object.hasOwn(sample.cpu, "load1"), os !== "win32");
+  assert.deepEqual(Object.keys(sample).sort(), Object.keys(liveComputer).sort());
+  const stop = new AbortController(), from = performance.now(), cut = measureWatchedVitals(disks, 60_000, stop.signal, fixture);
+  setTimeout(() => stop.abort(), 20);
+  await assert.rejects(cut, /abort/i);
+  assert.ok(performance.now() - from < 2_000, "a sample that is no longer wanted ends at once");
+}
+console.log("computer vitals live sample, cross-platform counter fixtures and samples for a viewer passed");

@@ -247,12 +247,22 @@ const computerDeps: ComputerVitalsDeps = {
 };
 
 /** Sample the computer using the same memory and filesystem measurements as Manager vitals. */
-export async function measureComputerVitals(deps: ComputerVitalsDeps = computerDeps): Promise<ComputerVitals> {
+export function measureComputerVitals(deps: ComputerVitalsDeps = computerDeps): Promise<ComputerVitals> {
+  return sampleComputer(deps, os => measureFilesystems(deps.resources, os));
+}
+
+/** One sample for somebody who is looking at this computer now: CPU over the interval that ends with it, and fresh memory and load. The disks are given,
+ *  so no program runs and no volume is read for it. */
+export function measureWatchedVitals(filesystems: ComputerVitals["filesystems"], intervalMs: number, signal: AbortSignal, deps: ComputerVitalsDeps = computerDeps): Promise<ComputerVitals> {
+  return sampleComputer({ ...deps, wait: async () => { await delay(intervalMs, undefined, { signal }); } }, async () => filesystems);
+}
+
+async function sampleComputer(deps: ComputerVitalsDeps, disks: (os: NodeJS.Platform) => Promise<ComputerVitals["filesystems"]>): Promise<ComputerVitals> {
   const os = deps.resources.platform();
   if (!(["linux", "darwin", "win32"] as NodeJS.Platform[]).includes(os)) refusal(`computer vitals is unsupported on ${os}`);
   const cpu = await measureCpu(deps);
   const memory = await measureMemory(deps.resources, os);
-  const filesystems = await measureFilesystems(deps.resources, os);
+  const filesystems = await disks(os);
   return { sampledAt: deps.resources.now().toISOString(), cpu: os === "win32" ? cpu : { ...cpu, ...readLoad(deps.resources) },
     memory, filesystems, uptimeSeconds: integer(Math.floor(deps.uptime()), "system uptime") };
 }
