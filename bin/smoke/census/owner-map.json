@@ -2115,6 +2115,8 @@
   "tool:cotal_feedback.summary": "current:feedback",
   "tool:cotal_feedback.type": "current:feedback --type",
   "tool:cotal_inbox": "current:chat",
+  "tool:cotal_inbox.channel": "current:chat",
+  "tool:cotal_inbox.discard": "current:chat",
   "tool:cotal_inbox.peek": "current:chat",
   "tool:cotal_invoke": "current:invoke",
   "tool:cotal_invoke.args": "current:invoke --args",

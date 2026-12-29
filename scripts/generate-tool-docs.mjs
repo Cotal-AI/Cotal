@@ -58,7 +58,7 @@ const ANNOTATIONS = {
       "Serves the version-exact docs bundled with this release (offline). The connector builds the docs and their search index when the tool is first called. `refresh: true` adds an opt-in pull from docs.cotal.ai that is version-gated, so it can never return docs for a different version.",
   },
   cotal_inbox: {
-    effect: "clears only the messages it returns (nothing at all when peek is true)",
+    effect: "clears only the messages it returns, nothing at all when `peek` is true, and with `discard` the old channel posts it counts",
     availability: "always",
     notes:
       "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent, automatic traffic remains connector-owned: without `peek`, the call returns and clears only buffered quiet ambient. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
@@ -295,7 +295,7 @@ for (const s of specs) {
   lines.push("");
   if (s.name === "cotal_inbox") {
     lines.push(
-      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried.",
+      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried, and `discard: \"history\"` clears the old channel posts it counts.",
     );
     lines.push("");
   }

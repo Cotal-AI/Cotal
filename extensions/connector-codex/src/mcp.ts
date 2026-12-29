@@ -115,7 +115,7 @@ export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): Mc
     async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
       const spec = byName.get(name);
       if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
-      const input = name === "cotal_inbox" ? { peek: (args as { peek?: boolean }).peek, scope: "pull-only" } : args;
+      const input = name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args;
       return await spec.run(agent, config, input);
     },
   };
