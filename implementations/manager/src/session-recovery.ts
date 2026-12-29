@@ -1,4 +1,4 @@
-import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
+import { buildExecutionLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -564,7 +564,7 @@ export class SessionRecovery {
     const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), opts.role || undefined);
     Object.assign(opts, authority?.access);
     Object.assign(consent.opts, authority?.access);
-    const spec: ScopedLaunchSpec = await buildManagedLaunch(connector, consent.opts);
+    const spec: ScopedLaunchSpec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: a.launch.cwd });
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv, ...consent.env };
     return { spec, opts, continueSession, authority };
   }

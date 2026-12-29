@@ -27,7 +27,7 @@ Open the `.dmg`, drag **Cotal.app** to **Applications**, and open it from there.
 Run the x64 `.exe` installer, then open Cotal.
 </Tab>
 <Tab value="Linux">
-Install the `.deb` or `.rpm` with your distribution's package manager, then open Cotal from the app launcher. After that, Cotal updates itself on systems with APT or DNF5. Desktop needs WebKitGTK 4.1. On RHEL, AlmaLinux, or Rocky Linux 9, the Desktop `.rpm` cannot install. Use the [shell installer](installation.mdx#enterprise-linux-9) and the [headless CLI](headless-cli.mdx) instead.
+Install the `.deb` or `.rpm` with your distribution's package manager, then open Cotal from the app launcher. After that, Cotal updates itself on systems with APT or DNF5, and on Enterprise Linux 10. Desktop needs WebKitGTK 4.1. On RHEL, AlmaLinux, or Rocky Linux 9, the Desktop `.rpm` cannot install. Use the [shell installer](installation.mdx#enterprise-linux-9) and the [headless CLI](headless-cli.mdx) instead.
 </Tab>
 </Tabs>
 
@@ -52,9 +52,9 @@ If a space needs something from you, its row says what and has one button for it
 When the background service has a problem, Cotal looks for the cause by itself. **Home** then shows what it found and a button that names the change, such as **Restart background service**. If agents would stop, it lists them and asks first.
 
 When you switch accounts, Cotal removes the previous account's space credentials it can verify and safely delete. Desktop tells you if it left files in place.
-To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, a chat that is still connected may go on using its space. Cotal ends the conversation when you sign in to the same account again, and it then needs a new approval.
+To sign out, open **Settings** and choose **Sign out** beside the account. Desktop first says which agents stop. If it can't confirm that a saved conversation ended at sign-out, a chat that is still connected may go on using its space. Cotal ends the conversation when you sign in to the same account again, and it then needs a new approval. A chat that is just connecting while you sign out doesn't connect.
 
-Signing out also works when the account's server is gone or doesn't confirm it. After at most 20 seconds, Desktop signs out on this computer and says that the sign-in may stay valid at the server until it expires. It names a space that didn't confirm, since that space may still list this computer. It stays signed in only if something on this computer couldn't be finished, such as an agent host that didn't stop.
+Signing out also works when the account's server is gone or doesn't confirm it. Desktop waits at most 20 seconds for the servers. Then it signs out on this computer and says that the sign-in may stay valid at the server until it expires. Agents that have to stop first can take longer. It names each space that didn't confirm, since that space may still list this computer. It stays signed in only if something on this computer couldn't be finished, such as an agent host that didn't stop. If another agent host of that account may still be running, Desktop signs out and says that Cotal still has to clean up. A server that didn't answer also leaves the list of accounts. To sign in there again, choose **Add account**.
 
 <ScreenshotPlaceholder title="Spaces on this computer" description="Cotal Desktop showing a connected space with its switch on and another space with its switch off." screen="Cotal Desktop" />
 
@@ -80,6 +80,8 @@ unknown outcome instead of success.
 | **Not answering** | Cotal Cloud | Cloud can't reach the computer's existing connection in that space. |
 
 Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
+
+In Desktop, **More → Remove** deletes the program files for a supported standalone copy installed by Cotal, and nothing else in the folders around them. It needs the background service, which knows the running agents. Close the app first if you have it open in a terminal. Your sign-in, settings, and chats stay. If the app has updated itself since, Remove comes back after **Update** in the same place. Removal is unavailable for OpenCode, Hermes, Pi, and Jcode.
 
 On Windows, if an older standalone Codex blocks installation, choose **Update Codex** in the Codex row to let OpenAI's installer replace it.
 The row shows the folder before you choose **Update Codex** and keeps it visible if the update fails. If the installer finds an npm- or Bun-managed copy on your current Windows Path, the progress text says Cotal is keeping it. The row also says when Cotal is using the standalone location chosen by **Update Codex**, even if another copy comes first in terminals. If unrelated files block the update, choose **Open folder** to move them, then choose **Update Codex** again. If the installer has replaced Codex and Cotal hasn't finished verifying the new copy, the row says that the update isn't finished and offers **Try again**. That verifies the new copy without running the installer again. Verification can take up to a minute while Windows starts the new executable. If the folder is missing, choose **Check again** to see whether Codex needs a fresh install.
@@ -109,6 +111,7 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 - **Stop background service** is different from quitting the app. It stops the service and the agents it runs, and turns off its automatic start until you start it again. It works even when Cotal can't read which agents are running.
 - The folder picker browses the agent's computer, not the one with your browser open.
 - **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.
-- Agents run in the command-line apps listed there. If Claude Code isn't installed, Cotal uses the copy that the Claude desktop app downloads when you first open **Code** in it. If Codex isn't installed, it uses the one inside the ChatGPT desktop app on macOS and Linux. On Windows, Cotal doesn't use the ChatGPT desktop app yet.
+- For standalone Claude Code and Codex, **Sign out** affects the sign-in your terminal uses on this computer. Cotal asks before stopping the affected agents and checks for remaining sign-ins and running agents afterwards. To use another account, choose **Sign in** afterwards. Agents have no command to sign out of these apps. If `CLAUDE_CONFIG_DIR` is set for the background service, Cotal doesn't sign out Claude Code and says so: sign out in a terminal with the same setting.
+- Agents run in the command-line apps listed there. If Claude Code isn't installed, Cotal uses the copy that the Claude desktop app downloads when you first open **Code** in it. If Codex isn't installed, it uses the one inside the ChatGPT desktop app on macOS and Linux. If Codex isn't installed on Windows, install it in **Agent apps**. Cotal can't use the ChatGPT desktop app there yet.
 - If Desktop couldn't check an app's sign-in, choose **Check again** on its row.
 - After you install an agent app, your spaces can use it once the running agents finish and Cotal is done with the other agent apps. **Agent apps** says so while it waits.

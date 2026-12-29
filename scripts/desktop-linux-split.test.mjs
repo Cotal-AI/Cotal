@@ -693,7 +693,7 @@ test('the package update proof runs only on its own dispatch input', () => {
   assert.equal(workflow.jobs['package-update-build'].if, PROOF_ONLY);
   assert.equal(workflow.jobs['package-update-proof'].if, PROOF_ONLY);
   assert.deepEqual(workflow.jobs['package-update-proof'].needs, ['package-update-build']);
-  assert.deepEqual(workflow.jobs['package-update-proof'].strategy.matrix.route, ['timer', 'cli', 'app']);
+  assert.deepEqual(workflow.jobs['package-update-proof'].strategy.matrix, { system: ['ubuntu', 'fedora', 'enterprise-linux'], route: ['timer', 'cli', 'app'] });
   for (const [name, job] of Object.entries(workflow.jobs)) {
     if (name.startsWith('package-update-')) continue;
     assert.ok(!JSON.stringify(job.needs ?? []).includes('package-update-'), `${name} does not wait for the proof`);

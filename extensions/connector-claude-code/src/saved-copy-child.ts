@@ -5,11 +5,11 @@ import { ClaudeTranscriptSizeError } from "./transcript-file.js";
 const WORKER = resolve(import.meta.dirname, "../dist/saved-copy-worker.cjs");
 
 export function runClaudeTranscriptChild(input: number, size: bigint, cwd: string, source: string,
-  copy?: { output: number; destination: string }): Promise<void> {
-  const request = JSON.stringify({ size: String(size), owner: process.pid, cwd, source, destination: copy?.destination });
+  copy?: { output: number; destination: string; revision?: string; recordedCwd?: string }): Promise<void> {
+  const request = JSON.stringify({ size: String(size), owner: process.pid, cwd, source, destination: copy?.destination, revision: copy?.revision, recordedCwd: copy?.recordedCwd });
   const stdio = ["pipe", "pipe", "ignore", input, ...(copy ? [copy.output] : [])] as const;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [WORKER], { env: {}, stdio: [...stdio] });
+    const child = spawn(process.execPath, [WORKER], { env: {}, stdio: [...stdio], windowsHide: true });
     let response = "";
     child.stdout?.setEncoding("utf8").on("data", (text: string) => {
       response += text;

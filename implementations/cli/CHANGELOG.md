@@ -1,5 +1,49 @@
 # @cotal-ai/cli
 
+## 0.247.0
+
+### Minor Changes
+
+- d247cb6: `cotal up` serves files in every authenticated space that it starts, without `--serve artifacts`. `cotal up --serve none` starts a space without them, and later starts keep that choice, also after `cotal down`. A space that already runs does not change until `cotal down` and `cotal up`. A repeated `cotal up` no longer ends an upload or a download while the running daemon serves files and answers: it leaves the file service as it is, and renews its credential once that is past half its life. No agent gets a new permission from this. When a space cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, it starts as before and `cotal up` says why files are off.
+
+### Patch Changes
+
+- 69a2e01: On Linux, an agent that runs Codex without approvals no longer starts on a computer that blocks the user namespaces Codex's sandbox needs, such as a stock Ubuntu 24.04. None of its commands could run there. The launch says so and names what to install. An agent that asks for approvals, and one whose sandbox is `danger-full-access` or `external-sandbox`, starts as before.
+- 0cc56d1: See why a standalone CLI automatic update did not finish and whether a retry is scheduled in `cotal update --check` and `cotal daemon status`. On Windows, when an interrupted update paused the automatic updates, `cotal status` and the app's Settings say so too.
+- 73af5b9: `COTAL_JCODE_TUI=0 cotal up --detach` now reaches the background Manager, as `COTAL_CODEX_TUI` does. Without it, a Jcode agent of that Manager opened Jcode's terminal view and couldn't be put to sleep.
+- 2dadad3: The desktop app and `cotal host full-access` say in plainer words who can start Claude Code with Full access and what Never does. The app's first page now says what a space is, and its Settings say where the computer's name is shown.
+- 6f58c6a: A chat that is just connecting while you sign out no longer connects afterwards without a new approval, also when its account wasn't recorded. `cotal logout` asks a space that didn't answer once more, with new time. The desktop app asks again only in what is left of its time. In the desktop app, the message after **Sign out** names every space that didn't confirm, by its name, and only those. The app also signs out with the account's server gone when another agent host of that account may still run, and says that something is left to clean up. A server that didn't answer the sign-out is no longer kept in the list for the next sign-in.
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [936c0dd]
+- Updated dependencies [0cc56d1]
+- Updated dependencies [d247cb6]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+- Updated dependencies [251710a]
+- Updated dependencies [a99eb07]
+  - @cotal-ai/core@0.247.0
+  - @cotal-ai/workspace@0.247.0
+  - @cotal-ai/owner-session@0.247.0
+  - @cotal-ai/seat@0.247.0
+
+## 0.246.0
+
+### Patch Changes
+
+- Updated dependencies [1a3fa14]
+- Updated dependencies [becdc6d]
+- Updated dependencies [26e111f]
+- Updated dependencies [e7600b2]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+- Updated dependencies [e7600b2]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/workspace@0.246.0
+  - @cotal-ai/owner-session@0.246.0
+  - @cotal-ai/seat@0.246.0
+
 ## 0.245.0
 
 ### Minor Changes

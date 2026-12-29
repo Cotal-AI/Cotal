@@ -45,7 +45,7 @@ import { OpenCode2DeltaStream } from "./stream2.js";
 import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
 import { buildCotalTools2 } from "./tools.js";
 import { ReplyCheck } from "./reply-check.js";
-import { opencode2FailureCondition } from "./failure-condition.js";
+import { opencode2FailureCondition, type TurnFailure } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
@@ -57,6 +57,7 @@ import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCod
 import { openCodeForkSource } from "./fork-source2.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
+import { OPENCODE_NOT_RECOVERED, OPENCODE_UNLOADED } from "./startup.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
@@ -65,6 +66,7 @@ import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js
 import { createPersonal, personalModeOn } from "./personal2.js";
 import type { ConnectedOpenCode } from "./native-connected2.js";
 import { openCode2SkillSync } from "./skills.js";
+import { RULES_NOT_READ, rulesEdit2, rulesMarked } from "./permission-rules.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -155,6 +157,9 @@ type BindRoot = (id: string, directory: string | undefined) => Promise<void>;
 
 export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise<(() => Promise<void>) | void> {
   if (!hasIdentity()) return;
+  // OpenCode builds the agents of each location by itself, so each context gets the edit, also one the seat doesn't live in.
+  const settleRules = rulesMarked() ? rulesEdit2(ctx.agent) : undefined;
+  await settleRules?.();
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? previous.adopt?.(ctx) : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
@@ -168,7 +173,7 @@ export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise
     if (guard.__cotalOpencodeSetup !== state) return;
     delete guard.__cotalOpencodeSetup;
     if (!seatServer) return;
-    exitUnlessOpenCodeSetsUp("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
+    exitUnlessOpenCodeSetsUp(OPENCODE_UNLOADED);
   });
   const cleanupOf = (owner: OpenCode2Context) => async (): Promise<void> => {
     if (await seat!.takeover.leave(owner)) await finish();
@@ -177,7 +182,7 @@ export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
     ready: Promise.resolve().then(async () => {
-      seat = await setupSession(ctx, () => void finish(), bind);
+      seat = await setupSession(ctx, () => void finish(), bind, settleRules);
       state.complete = true;
       state.adopt = async (next) => (await seat!.takeover.arrive(next)) === "adopt" ? cleanupOf(next) : undefined;
       return cleanupOf(ctx);
@@ -190,7 +195,7 @@ export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise
     // OpenCode handles rejection by trying the original module. Let that setup cancel the exit.
     if (seatServer && replacing) {
       log("OpenCode could not set up the replacement Cotal plugin; waiting for fallback");
-      exitUnlessOpenCodeSetsUp("OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting");
+      exitUnlessOpenCodeSetsUp(OPENCODE_NOT_RECOVERED);
     }
     throw error;
   }
@@ -377,8 +382,16 @@ function createOpenCode2EventHolder(
   return { holder, stream, compaction };
 }
 
+/** The seat's session, once its rules are settled. OpenCode answers for a session when all its plugins are set up, and the first turn waits for
+ *  this. */
+async function withRules<T>(session: Promise<T>, settleRules?: () => Promise<boolean>): Promise<T> {
+  const answer = await session;
+  if (settleRules && !(await settleRules())) log(RULES_NOT_READ);
+  return answer;
+}
+
 /** Validate and register one session before queuing its agent start. */
-async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot): Promise<SeatHandle> {
+async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot, settleRules?: () => Promise<boolean>): Promise<SeatHandle> {
   const { serverUrl, serverAuth } = serverAddress();
   const launch = opencode2Launch(serverUrl);
   const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
@@ -440,7 +453,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   });
   const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
-  const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"),
+  const idleGate = new IdleGate(() => sessionSteer.inFlight(), (failure) => safeStatus("idle", undefined, failure),
     (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()));
   const agent = new MeshAgent(config, undefined, {
     commands: {
@@ -523,9 +536,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     return (persona !== undefined || reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
-  const safeStatus = async (status: PresenceStatus, activity?: string): Promise<void> => {
+  const safeStatus = async (status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
     try {
-      if (agent.connected) await agent.setStatus(status, activity);
+      if (agent.connected) await agent.setStatus(status, activity, failure);
     } catch {
       /* presence is best-effort — never throw into opencode, same rule as plugin.ts's safeStatus */
     }
@@ -728,7 +741,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
    *  batch driven below before its turn ran. The latter's position is still recorded, so a replay of
    *  it closes nothing either once an execution is running. An end at or before the running
    *  execution's start belongs to an earlier one, so it is not recorded and closes nothing. */
-  async function completeTurn(ev: OpenCode2Event, settle: () => void, succeeded: boolean, failure?: PresenceCondition): Promise<void> {
+  async function completeTurn(ev: OpenCode2Event, settle: () => void, succeeded: boolean, failure?: TurnFailure): Promise<void> {
     // An end with no log position closes nothing, but a submission in flight cannot order itself
     // against it, so it counts as a turn end for that submission's once task.
     if (!positioned(ev)) unorderedEnds += 1;
@@ -752,7 +765,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     // A failed turn says why before it reads idle, so no observer sees a bare idle for it. The
     // next turn's `working` clears it (connector-core).
     if (failure) await safeCondition(failure);
-    await idleGate.turnEnded();
+    await idleGate.turnEnded(failure?.message);
     // Not awaited: the event loop must keep consuming while the POST is unanswered, so a turn that
     // starts meanwhile sets `execution` and `drive` declines instead of submitting into it.
     void (async () => {
@@ -864,7 +877,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   const sessionReady: Promise<string | undefined> = resolveManagedSession({
     meshReady,
     aborted: () => stopping !== undefined || controller.signal.aborted,
-    resolve: () => preparedRoot ?? resolveRoot(),
+    resolve: () => withRules(preparedRoot ?? resolveRoot(), settleRules),
     adopt: (session) => {
       createdSession = sessionID = session.id!;
       createdDirectory = session.directory;
@@ -1058,7 +1071,7 @@ export async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSig
   asks: { event(type: string, data: Record<string, unknown>, log: OpenCode2Event["durable"]): void };
   events?: { path?: string; flush(id: string): void };
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
-  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, failure?: TurnFailure): Promise<void>;
   ack(): void;
   abandon(): void;
   inboxCancelled?(session: unknown, inboxId: unknown): void;
@@ -1095,7 +1108,7 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
   idleGate?: Pick<IdleGate, "executionStarted">;
   unboundDeletions?: Pick<UnboundDeletions, "seen">;
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
-  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, failure?: TurnFailure): Promise<void>;
   ack(): void;
   abandon(): void;
   inboxCancelled?(session: unknown, inboxId: unknown): void;

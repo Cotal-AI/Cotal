@@ -156,7 +156,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 - **Presence from events.** working/idle/waiting are derived from the app-server event stream;
   a user-input request's temporary waiting presence does not end the host turn. A completed
   native turn still yields `done` for its surfaced workflow turn after the host answers a
-  user-input request, even if no later command or MCP item runs. Explicit `blocked` and
+  user-input request, even if no later command or MCP item runs. A failed native turn yields
+  `blocked`, with the sentence of its condition as the note. Explicit `blocked` and
   `handoff` yields remain unchanged.
   Approval requests relay an `approval` condition. A failed turn maps its native
   `codexErrorInfo` into the closed condition vocabulary and preserves that value in

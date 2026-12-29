@@ -139,9 +139,11 @@ export function directPutChecks(args: { accept?: string[] }, measures: boolean):
 /** `put-begin` on a direct store, after the caller fence, size bounds, `admits`, {@link directPutChecks} and the
  *  storage limit. */
 export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { name: string; mediaType: string; size: number; digest: string; accept?: string[] },
-  guard: WriteGuard, reply: (what: string) => void, fits: (v: unknown) => boolean): Promise<ArtifactsPutBeginOutput> {
+  guard: WriteGuard, reply: (what: string) => void, fits: (v: unknown) => boolean, notAfter?: number): Promise<ArtifactsPutBeginOutput> {
   // Here and no earlier: the daily proof can fail while the upload waits for the storage limit.
   if (deps.proofFailed()) throw notExecuted("unavailable", `put-begin: ${DIRECT.proofFailed}`);
+  if (notAfter !== undefined && deps.objects.direct.supportsUploadLinkDeadline !== true)
+    throw notExecuted("failed-precondition", "put-begin: the store cannot sign a bounded upload link");
   const uploadId = randomBytes(16).toString("hex");
   // The bound check and the charge in one synchronous step: concurrent begins cannot pass it together.
   const over = deps.charges.charge(uploadId, caller, args.size, deps.now());
@@ -155,7 +157,8 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     const ttl = Math.min(deps.objects.direct.linkTtlSeconds, ARTIFACT_LINK_MAX_TTL_SECONDS);
     const row: UploadRow = {
       state: "open", digest: args.digest, owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size,
-      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000 + SIGNING_MS, deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
+      name: args.name, mediaType: args.mediaType, linkExpiresAt: Math.min(now + ttl * 1000 + SIGNING_MS, (notAfter ?? Infinity) * 1000),
+      deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
       configId: deps.objects.direct.configId, generation: generation!,
     };
     const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
@@ -163,7 +166,7 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     deps.charges.settle(uploadId);
     let upload;
     try {
-      upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size);
+      upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size, notAfter === undefined ? undefined : { notAfter });
       if (!(Date.parse(upload.expiresAt) <= row.linkExpiresAt)) throw new Error("the link ends later than its row says");
     } catch { await dropUpload(deps, uploadId, guard); throw unknown("unavailable", "put-begin: the store could not sign an upload link; retry"); }
     const out: ArtifactsPutBeginOutput = { uploadId, upload };
@@ -472,14 +475,23 @@ async function abort(deps: ClearDeps, caller: Caller, uploadId: string, guard: W
 
 /** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's. */
 export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRecord & { uploadId: string; generation: string }, args: { offset: number; accept?: string[] },
-  reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined) {
+  reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined, notAfter?: number) {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkFetch);
   if (args.offset > record.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${record.size}-byte artifact`);
   if (args.offset === record.size) { reply("the chunk reply"); return { data: "", complete: true }; }
   if (deps.proofFailed()) throw notExecuted("unavailable", `fetch-chunk: ${DIRECT.proofFailed}`);
   if (fits === undefined) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no link is sent");
   const length = Math.min(ARTIFACT_RANGE_MAX, record.size - args.offset);
-  const link = await deps.objects.direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length);
+  if (notAfter !== undefined && deps.objects.direct.supportsRangeLinkDeadline !== true)
+    throw notExecuted("failed-precondition", "fetch-chunk: the store cannot sign a bounded download link");
+  reply("signing the chunk link");
+  let link;
+  try {
+    link = await deps.objects.direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length,
+      notAfter === undefined ? undefined : { notAfter });
+  } catch { throw notExecuted("unavailable", "fetch-chunk: the store could not sign a download link; retry"); }
+  if (notAfter !== undefined && !(Date.parse(link.expiresAt) <= notAfter * 1000))
+    throw notExecuted("unavailable", "fetch-chunk: the signed link exceeds the serving deadline");
   const out = { link, length, complete: args.offset + length >= record.size };
   if (!fits(out)) throw notExecuted("failed-precondition", `fetch-chunk: ${DIRECT.linkTooBig}`);
   reply("the chunk reply");

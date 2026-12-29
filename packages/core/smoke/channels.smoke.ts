@@ -25,6 +25,7 @@ import {
   ChannelRegistryConflict,
   isReachable, chatSubject, DEV_OWNER, type CotalMessage, type Delivery, type MessageMeta,
 } from "../src/index.js";
+import { storedLongAgo } from "../src/endpoint-channel-route.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -47,13 +48,13 @@ const until = async (cond: () => boolean, timeoutMs = 8000, stepMs = 50): Promis
 };
 const textOf = (m: CotalMessage) => m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("");
 
-interface Rec { channel?: string; text: string; historical: boolean; kind?: MessageMeta["kind"] }
+interface Rec { channel?: string; text: string; historical: boolean; backlog?: true; kind?: MessageMeta["kind"] }
 function recorder(name: string, id: string, channels: string[], opts: { backfillFloor?: number } = {}) {
   const got: Rec[] = [];
   const ep = new CotalEndpoint({ space, servers, card: { name, kind: "agent", id }, channels, lifecycleUid: mintLifecycleUid(), ...opts });
   ep.on("error", () => {});
   ep.on("message", (m: CotalMessage, d: Delivery, meta?: MessageMeta) => {
-    got.push({ channel: m.channel, text: textOf(m), historical: meta?.historical ?? false, kind: meta?.kind });
+    got.push({ channel: m.channel, text: textOf(m), historical: meta?.historical ?? false, backlog: meta?.backlog, kind: meta?.kind });
     d.ack();
   });
   return { ep, got };
@@ -170,6 +171,9 @@ try {
   await B.ep.start();
   check("replay channel backfills history (historical)", await until(() => B.got.filter((g) => g.channel === "log" && g.historical).length === 2));
   check("no-replay channel does not backfill", has(B.got, "chat-hist-1").length === 0);
+  check("a post replayed for a join is marked as backlog", B.got.filter((g) => g.channel === "log" && g.backlog).length === 2, B.got);
+  const storedAt = (ms: number) => storedLongAgo({ time: new Date(Date.now() - ms) } as never).backlog;
+  check("a stored post is backlog once the broker has held it for over five minutes", storedAt(6 * 60_000) === true && storedAt(4 * 60_000) === undefined);
 
   B.got.length = 0;
   await A.multicast("log-live-1", { channel: "log" });
@@ -177,6 +181,7 @@ try {
   await until(() => has(B.got, "log-live-1").length === 1 && has(B.got, "chat-live-1").length === 1);
   check("live delivery, no dup, not historical", has(B.got, "log-live-1").length === 1 && has(B.got, "log-live-1")[0].historical === false && has(B.got, "chat-live-1").length === 1);
   check("multicast is authenticated kind=channel", has(B.got, "log-live-1")[0].kind === "channel");
+  check("a live post is no backlog", has(B.got, "log-live-1")[0].backlog === undefined && has(B.got, "chat-live-1")[0].backlog === undefined);
 
   // ---- kind authentication: a forged payload `to` can't masquerade as a DM (§5 regression) ----
   // Raw-publish a chat message carrying a forged `to: <B's id>` straight to A's chat subject.

@@ -16,6 +16,7 @@ export interface AppServerAsk {
   boundMs: number;
   /** `-c key=value` overrides, as the seat's own app-server receives them. */
   configOverrides?: readonly (readonly [string, string])[];
+  experimentalApi?: true;
 }
 
 /** The `result` of `method`, sent after `initialize`. Rejects when the server answers an error, exits
@@ -69,9 +70,9 @@ export async function askAppServer(o: AppServerAsk): Promise<unknown> {
         clearTimeout(timer);
         reject(new Error(`codex app-server stdin failed before ${o.method} answered (${e.message})`));
       });
-      child.stdin!.write(
-        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "cotal", title: "Cotal", version: "0.0.0" } } }) + "\n",
-      );
+      const clientInfo = { name: "cotal", title: "Cotal", version: "0.0.0" };
+      const params = o.experimentalApi ? { clientInfo, capabilities: { experimentalApi: true } } : { clientInfo };
+      child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params }) + "\n");
       child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }) + "\n");
     });
   } finally {

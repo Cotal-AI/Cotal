@@ -35,6 +35,7 @@ export * from "./manager-shutdown.js";
 export * from "./manager-name.js";
 export { loadRoster } from "./manager-roster.js";
 export * from "./seat-cap.js";
+export * from "./serve-choice.js";
 export * from "./manager-max-agents.js";
 export * from "./flags.js";
 // Lifted to @cotal-ai/core so the connector roster escapes presence text by the same rule;
@@ -51,12 +52,14 @@ export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
 export { chatNode, ChatNodeRefused } from "./chat-node.js";
+export { windowsAgentPath } from "./windows-agent-path.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
   linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
   updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
 } from "./update-closure.js";
 export * from "./update-check.js";
+export * from "./update-attempt-notice.js";
 export * from "./chat-name.js";
 export * from "./present.js";
 export * from "./space-streams.js";

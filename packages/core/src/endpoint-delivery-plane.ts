@@ -14,7 +14,7 @@ import { DELIVERY_LIMIT_HEADER, HISTORY_NO_COUNT } from "./backup-config.js";
 import { isRestoredConsumer, validatePersistentConsumer } from "./backup.js";
 import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { isPlane3DeliveryFrame, type Plane3DeliveryFrame } from "./endpoint-delivery-frame.js";
-import { channelSubjectInSpace, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
+import { channelSubjectInSpace, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS, storedLongAgo } from "./endpoint-channel-route.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { deliveryLimitOf, fitHistoryPage, type HistoryPage } from "./endpoint-options.js";
@@ -1489,7 +1489,7 @@ export class EndpointDeliveryPlane {
         if (canReceive && !canReceive(raw.channel)) { m.ack(); continue; }
         const msg = authenticatedChannelMessage(raw.msg, raw.channel);
         if (msg.from?.id === this.identity.card.id) { m.ack(); continue; } // own echo (defensive)
-        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, nc, stopped), { historical: false, kind: "channel" } satisfies MessageMeta);
+        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, nc, stopped), { historical: false, kind: "channel", ...storedLongAgo(m) } satisfies MessageMeta);
       }
     })().catch((e) => { if (current()) this.emit("error", e as Error); }).finally(() => {
       if (this.dlvPump === pump) this.stopDlv();

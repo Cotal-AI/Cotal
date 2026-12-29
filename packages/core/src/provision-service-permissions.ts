@@ -15,7 +15,7 @@ import { acceptedBucket, issuedBucket } from "./issued-authority.js";
 import { admissionBucket, admissionKey, revocationKey } from "./run-admission.js";
 import { runSubmissionKey } from "./run-submission.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
-import { lifecycleHeadKey, uidReservationKey, issuanceGateKey, staticSlotKey, STATIC_SLOT_PREFIX, epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
+import { ARTIFACTS_SERVE_DEADLINE_KEY, lifecycleHeadKey, uidReservationKey, issuanceGateKey, staticSlotKey, STATIC_SLOT_PREFIX, epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 
 /** The subject of the channel registry key clients choose their plugin channel route from. Every
@@ -431,9 +431,11 @@ export function sessionLedgerPermissions(space: string, pr: MintPrincipal, pin: 
 export function endpointServeExecutorPermissions(
   space: string,
   pr: MintPrincipal,
-  pin: { endpoint: string; instanceId: string },
+  pin: { endpoint: string; instanceId: string; changeArtifactsDeadline?: true },
 ): Record<string, unknown> {
   const AUTH = epAuthBucket(space), REC = recordsBucket(space);
+  if (pin.changeArtifactsDeadline && pin.endpoint !== "artifacts")
+    throw new Error("deadline registration authority is only available for artifacts");
   // DERIVED from (endpoint, instanceId) via the core builders — never a caller literal.
   const gateKey = epgateKey(pin.endpoint, pin.instanceId);
   const credPrefix = epcredFamilyPrefix(pin.endpoint, pin.instanceId);
@@ -457,6 +459,7 @@ export function endpointServeExecutorPermissions(
         // two records-store keys (spec CAS + governance slot/promote). The value-publish carries
         // the key on the subject, so each grant names exactly this instance's keys.
         `$KV.${AUTH}.${gateKey}`,
+        ...(pin.changeArtifactsDeadline === true ? [`$KV.${AUTH}.${ARTIFACTS_SERVE_DEADLINE_KEY}`] : []),
         `$KV.${AUTH}.${repairKey}`,
         `$KV.${AUTH}.${credPrefix}.>`,
         ...recordKeys.map((k) => `$KV.${REC}.${k}`),

@@ -20,7 +20,22 @@ try {
  assert.deepEqual(updater.status().installResult, { kind: "retry", version: "2.0.0" });
  writeFileSync(path, JSON.stringify({ version: "1.0.0", failures: 2, result: "version 1.0.0 failed twice; waiting for a newer version or manual update", next: Date.now() + 3600_000 }));
  assert.equal(updater.status().installResult, undefined, "a version that runs by now is not one that couldn't be installed");
- const { recordUpdateCompletion, writeUpdateRecovery, clearUpdateRecovery } = await import("@cotal-ai/workspace");
+ const { recordUpdateCompletion, writeUpdateRecovery, clearUpdateRecovery, UPDATE_HANDOFF_INTERRUPTED } = await import("@cotal-ai/workspace");
+ if (process.platform === "win32") {
+  const nonce = "a".repeat(32);
+  writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 1, result: UPDATE_HANDOFF_INTERRUPTED, next: Date.now() + 3600_000 }));
+  writeFileSync(join(home, "update-windows-paused.json"), JSON.stringify({ v: 1, nonce, bootId: 1 }), { mode: 0o600 });
+  const paused = updater.status();
+  assert.deepEqual(paused.windowsPause, { version: "2.0.0" });
+  assert.equal(paused.automatic, false);
+  assert.equal(paused.nextAttempt, undefined);
+  writeFileSync(join(home, "update-windows-clear.json"), JSON.stringify({ v: 1, nonce }), { mode: 0o600 });
+  const cleared = updater.status();
+  assert.equal(cleared.windowsPause, undefined);
+  assert.doesNotMatch(cleared.lastResult, /was interrupted/);
+  rmSync(join(home, "update-windows-paused.json"));
+  rmSync(join(home, "update-windows-clear.json"));
+ }
  const fallback = { version: "2.0.0", to: "1.0.0", reason: "3 starts in a row ended with an error before the daemon answered", at: "2026-12-05T04:00:00.000Z" };
  const sentence = "Cotal 2.0.0 did not start, so Cotal went back to 1.0.0. It will not install 2.0.0 again by itself; a newer version will be taken when there is one.";
  writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 2, result: sentence, next: Date.now() + 86_400_000, fallback }));
@@ -127,6 +142,16 @@ try {
   process.env.COTAL_NO_UPDATE_CHECK = "1";
   assert.equal(updater.status().automatic, false, "macOS environment opt-out disables scheduling");
   delete process.env.COTAL_NO_UPDATE_CHECK;
+  writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 1, result: "failed once", next: Date.now() + 3600_000 }));
+  assert.equal(typeof updater.status().nextAttempt, "string", "automatic updates on: the status names the next attempt");
+  const recovery = join(home, "update-recovery.json");
+  writeFileSync(recovery, "{", { mode: 0o600 });
+  const damaged = updater.status();
+  assert.deepEqual([damaged.automatic, damaged.nextAttempt, damaged.windowsPause], [false, undefined, undefined], "a damaged recovery record is not a Windows pause and names no next attempt");
+  rmSync(recovery);
+  writeUpdateChoices({ auto: false });
+  assert.equal(updater.status().nextAttempt, undefined, "automatic updates off: the status names no next attempt");
+  writeUpdateChoices({ auto: true });
   const { renderUpdateLaunchAgent, startLaunchUpdate, readLaunchUpdateResult, cleanLaunchUpdate, launchUpdatePid, launchUpdateDisposition, launchUpdateFailureCount } = await import("../daemon/update-launchd.js");
   assert.equal(readLaunchUpdateResult(), undefined);
   writeFileSync(join(home, "update-launchd-result.json"), JSON.stringify({ pid: -1, start: "bad", done: true }), { mode: 0o600 });

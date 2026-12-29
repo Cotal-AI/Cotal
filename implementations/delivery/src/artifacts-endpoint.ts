@@ -47,7 +47,7 @@ import type { GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, lifecycleWith } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
-import { startSweeps, UnheldUploads } from "./artifact-sweep.js";
+import { startSweeps, transferOver, UnheldUploads } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
@@ -191,7 +191,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       return {
         space: ctx.space, objects: set.objects, kv: set.sweepKv, locks, holdsUpload: (id: string) => verbs.staging.holds(id), unheld: unheld.under(scope.incarnation),
         fence: (what: string) => scope.fence.check(scope.generation, what),
-        emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`),
+        emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`), over: transferOver(ctx.delivery, ctx.log), dropUploads: (over) => verbs.staging.dropOver(over),
         ...directSweepFor(set, direct, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
       };
     },
@@ -273,6 +273,12 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       return { owners: answer.owners, serving: serving ? answer.serving : null };
     },
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
+    // With nothing installed, this process has signed nothing. Once it is bound under an end, it refuses a link that the
+    // store cannot end in time. So only an installed store can say no, and a space whose end has passed can get a later one.
+    signedLinkDeadlines: () => {
+      const storeDirect = installed?.objects.direct;
+      return storeDirect === undefined || (storeDirect.supportsUploadLinkDeadline === true && storeDirect.supportsRangeLinkDeadline === true);
+    },
     defs: (scope) => artifactsCommandDefs(scope, verbs, list),
     nativeConnections: () => [
       ...(installed ? [{ label: "artifact-data", binding: installed.data.native.binding() }] : []),

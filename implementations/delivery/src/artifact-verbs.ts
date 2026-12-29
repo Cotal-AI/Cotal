@@ -211,7 +211,8 @@ export class ArtifactVerbs {
     const begin = async (): Promise<ArtifactsPutBeginOutput> => {
       if (direct !== undefined) {
         const fence = writeFence(scope);
-        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
+        const notAfter = scope.deadlineRequired || direct.objects.direct.supportsUploadLinkDeadline ? scope.expiresAt : undefined;
+        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING), notAfter);
       }
       // Without a direct store an upload is held in this process until its commit while all held ones together fit,
       // and goes to the store block by block when they don't. The staging bound is checked and charged in one step.
@@ -221,7 +222,7 @@ export class ArtifactVerbs {
       if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
       scope.fence.check(scope.generation, "staging the upload");
       const uploadId = randomBytes(16).toString("hex");
-      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes }, streamed);
+      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes }, streamed ? scope.incarnation : undefined);
       return { uploadId };
     };
     return this.deps.admit === undefined ? begin() : this.deps.admit(caller, args.digest, args.size, begin);
@@ -241,15 +242,17 @@ export class ArtifactVerbs {
     // part of its window (E18).
     const fence = writeFence(scope);
     fence.reply("staging the chunk");
-    const first = this.staging.afterFirst(own(), bytes.byteLength);
-    if (first !== undefined) {
-      await first;
+    const found = own();
+    this.staging.under(found, scope.incarnation);
+    const ready = this.staging.ready(found, bytes.byteLength, (block) => this.holdsBlock("put-chunk", found, block));
+    if (ready !== undefined) {
+      await ready;
       fence.reply("staging the chunk");
     }
     const s = own();
     if (s.streamed?.failure !== undefined) {
       this.staging.drop(args.uploadId);
-      throw notExecuted("unavailable", "put-chunk: the store did not take a chunk sent before this one; the upload is dead, begin a new one");
+      throw notExecuted("unavailable", "put-chunk: the store does not have every chunk sent before this one; the upload is dead, begin a new one");
     }
     // A failed chunk ends the upload and says so: there is no resume (plan section 8).
     const refused = this.staging.appendRefusal(s, args.seq, bytes, ARTIFACT_CHUNK_MAX);
@@ -265,14 +268,19 @@ export class ArtifactVerbs {
     }
     const full = this.staging.append(s, bytes), received = s.received;
     if (s.streamed !== undefined && full.length > 0) {
-      try { await this.staging.write(s, full, (block) => this.writeBlock(s, block, fence.guard)); }
-      catch (e) {
+      try {
+        await this.staging.write(s, full, async (block) => {
+          await this.writeBlock(s, block, fence.guard);
+          // Another files service may have removed the blocks before this one by the time it landed.
+          fence.reply("the landing of a block");
+        });
+        fence.reply("the chunk's reply");
+      } catch (e) {
         this.staging.drop(args.uploadId);
         // The blocks of this chunk are the request's writes: once one was sent, it may have landed.
         throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
           undefined, fence.wrote() ? "unknown" : "not-executed");
       }
-      fence.reply("the chunk's reply");
     }
     return { received };
   };
@@ -282,6 +290,14 @@ export class ArtifactVerbs {
     const { uploads } = this.stores("put-chunk").objects;
     if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
     await uploads.putBlock(s.digest, s.id, block.index, block.bytes, guard);
+  }
+
+  /** Whether the store still has block `index` of a streamed upload. No answer refuses, and leaves the upload as it is. */
+  private async holdsBlock(command: string, s: StagedUpload, index: number): Promise<boolean> {
+    const { uploads } = this.stores(command).objects;
+    if (uploads === undefined) throw notExecuted("unavailable", `${command}: the space's store changed during the upload`);
+    try { return await uploads.holdsBlock(s.digest, s.id, index); }
+    catch (e) { throw notExecuted("unavailable", `${command}: the store does not say whether it still has what was sent before (${(e as Error).message}); retry`); }
   }
 
   /** The digest of a complete upload. Every block of a streamed one is in the store after this. */
@@ -313,6 +329,7 @@ export class ArtifactVerbs {
     scope.fence.check(scope.generation, "taking the upload for commit");
     // The upload stays charged until this settles (E20).
     const committed = await this.staging.commit(args.uploadId, async (s) => {
+      this.staging.under(s, scope.incarnation);
       if (s.received !== s.size)
         throw notExecuted("failed-precondition", `put-commit: ${s.received} of the declared ${s.size} bytes arrived; nothing was committed`);
       // Hash before the commit record is written (S2): it is only ever written for bytes this service hashed
@@ -331,6 +348,9 @@ export class ArtifactVerbs {
         if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-commit: ${tooSmall}; nothing was committed`);
         if (s.streamed !== undefined && objects.uploads === undefined)
           throw notExecuted("failed-precondition", "put-commit: the space's store changed during the upload; nothing was committed");
+        for (const last of s.streamed?.before ?? [])
+          if (!await this.holdsBlock("put-commit", s, last))
+            throw notExecuted("failed-precondition", "put-commit: blocks sent earlier were removed while another files service held the space; nothing was committed, begin a new upload");
         // Commit order (plan section 6): reservation, chunks, meta, possession. A blob is never visible
         // to the sweep without a live reservation in front of it.
         const reservationId = randomUUID();
@@ -395,9 +415,11 @@ export class ArtifactVerbs {
     const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
     const { row, meta, objects, gone } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args);
     const direct = this.deps.direct?.();
-    if (direct !== undefined)
+    if (direct !== undefined) {
+      const notAfter = scope.deadlineRequired || direct.objects.direct.supportsRangeLinkDeadline ? scope.expiresAt : undefined;
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
-        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined) as Promise<ArtifactsFetchChunkReply>;
+        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined, notAfter) as Promise<ArtifactsFetchChunkReply>;
+    }
     if (args.offset > meta.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${meta.size}-byte artifact`);
     if (!sctx.replyFits) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no chunk is sent");
     const fits = sctx.replyFits;

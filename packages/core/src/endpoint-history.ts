@@ -11,7 +11,7 @@ import { isConsumerAlreadyExists, isConsumerNotFound, isStreamNotFound } from ".
 import { effectiveReplay, effectiveReplayWindowMs, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isPermissionDenied } from "./permission-denied.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
+import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS, storedLongAgo } from "./endpoint-channel-route.js";
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
 import { readStored } from "./pull-window.js";
@@ -1170,7 +1170,10 @@ export class EndpointHistory {
       if (!msg || msg.from.id === this.identity.card.id) continue;
       if (receipts.has(JSON.stringify([row.subject, msg.id])) ||
           !this.parts.consumers.recordPluginReceipt(channel, row.subject, msg.id)) continue;
-      this.deps.emit("message", msg, delivery, { historical: initialReplay || Date.now() - msg.ts > PLUGIN_CHANNEL_CATCHUP_AGE_MS, kind: "channel" } satisfies MessageMeta);
+      this.deps.emit("message", msg, delivery, {
+        historical: initialReplay || Date.now() - msg.ts > PLUGIN_CHANNEL_CATCHUP_AGE_MS, kind: "channel",
+        ...(initialReplay ? { backlog: true } : storedLongAgo(row)),
+      } satisfies MessageMeta);
       if (++emitted % 128 === 0) await delay(0);
     }
     return emitted;
@@ -1252,7 +1255,7 @@ export class EndpointHistory {
     const parsed = parseSubject(sm.subject);
     if (!parsed || !this.deps.isFromSubjectSender(msg, parsed) || msg.from.id === this.identity.card.id) return false;
     if (liveIds?.delete(msg.id)) return false;
-    this.deps.emit("message", this.deps.authenticatedMessage(msg, parsed), noop, { historical: true, kind: "channel" } satisfies MessageMeta);
+    this.deps.emit("message", this.deps.authenticatedMessage(msg, parsed), noop, { historical: true, backlog: true, kind: "channel" } satisfies MessageMeta);
     return true;
   }
 

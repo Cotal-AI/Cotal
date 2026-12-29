@@ -24,7 +24,7 @@ class MemoryStore {
   async delete(key) { this.values.delete(key); }
 }
 /** The caller selects the machine home before entering; this helper never redirects its registry. */
-export async function createFixtureSpace({ root, machineHome, runtime, node, env: callerEnv, seatBearerSeconds, beforeIdpToken, ownerJwtLifetime }) {
+export async function createFixtureSpace({ root, machineHome, runtime, node, env: callerEnv, seatBearerSeconds, beforeIdpToken, ownerJwtLifetime, signInAs }) {
   const env = smokeTelemetryEnv(callerEnv);
   assert.equal(homeCotalDir(), machineHome, 'fixture registry must use the caller-selected machine home');
   const space = 'desktop-upgrade-fixture';
@@ -39,6 +39,12 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
   let origin;
   const idp = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
+    if (signInAs && req.method === 'POST' && req.url === '/api/auth/device/code') {
+      res.end(JSON.stringify({ device_code: 'fixture-device', user_code: 'FIXTURE', verification_uri: `${origin}/verify`, verification_uri_complete: `${origin}/verify?code=FIXTURE`, expires_in: 60, interval: 1 })); return;
+    }
+    if (signInAs && req.method === 'POST' && req.url === '/api/auth/device/token') {
+      res.end(JSON.stringify({ access_token: signInAs() === 'member' ? memberSession : session, expires_in: 3600 })); return;
+    }
     if (req.url === '/api/auth/jwks') { res.end(JSON.stringify({ keys: [jwk] })); return; }
     if (req.url === '/api/auth/token' && req.headers.authorization === `Bearer ${session}`) {
       await beforeIdpToken?.();

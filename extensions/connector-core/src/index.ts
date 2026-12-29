@@ -19,6 +19,7 @@ export * from "./durable-source.js";
 export * from "./delta-journal.js";
 export * from "./merged-source.js";
 export * from "./streamed-parts.js";
+export { showConnectedTurns, type ConnectedTurnEdge } from "./connected-turns.js";
 export * from "./event-wal.js";
 export * from "./subject-frontier.js";
 export * from "./agui-holder.js";

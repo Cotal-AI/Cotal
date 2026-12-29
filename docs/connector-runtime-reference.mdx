@@ -287,7 +287,9 @@ See [Hook acknowledgement](claude-connector-reference.mdx#hook-acknowledgement).
 After each read commit batch, `MeshAgent` emits `read-committed`. Its payload carries the
 wire ids whose acknowledgements committed and, in a separate list, ids confirmed as handed over
 after they left the bounded inbox. It carries no body, sender or minted receive key. A failed
-acknowledgement and an overflow eviction emit nothing. The event is passive: listener failures do
+acknowledgement and an overflow eviction emit nothing. Old posts that `cotal_inbox` cleared with
+`discard: "history"` are in the first list too, so the event does not prove that the session saw a post.
+The event is passive: listener failures do
 not alter the drain or stop another listener. The lists contain no empty or repeated ids, and an id
 in both inputs appears only in `committedIds`. A `handedOverIds` entry is not proof of broker
 acknowledgement and may be redelivered after process replacement.

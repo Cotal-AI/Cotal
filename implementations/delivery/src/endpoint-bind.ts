@@ -36,8 +36,8 @@
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
-  accountFromCreds, authorizeServeGrant, credsClaims, credsFingerprint, dialerFor, drainAndClose, epAuthBucket, epgateKey,
-  epServeGrantRows, EpEnvelopeError, epcredRowKey, credentialIdOf, idFromCreds, parseEndpointGate, parseLedgerRow, principalFromTags, principalKey, readSvcRecordLeader,
+  ARTIFACTS_SERVE_DEADLINE_KEY, ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS, accountFromCreds, authorizeServeGrant, credsClaims, credsFingerprint, dialerFor, drainAndClose, epAuthBucket, epgateKey,
+  epServeGrantRows, EpEnvelopeError, epcredRowKey, credentialIdOf, idFromCreds, parseArtifactsServeDeadline, parseEndpointGate, parseLedgerRow, principalFromTags, principalKey, readSvcRecordLeader,
   recordSpecKey, RECORD_KINDS, requestAccountBrokerFault, requestReaderRows, serveEndpoint, standaloneConnectOpts, watchNativeConnection, DEV_OWNER,
   type ClusterDocument, type ContractClosureManifest, type EpCommandDef, type EpServeGrant,
   type EpServeHandle, type EndpointReply, type NativeConnectionBinding, type ServiceNameAuthority,
@@ -77,6 +77,9 @@ export interface DaemonServedEndpoint {
   usage?: (serves: boolean) => Promise<unknown>;
   /** Fields this endpoint adds to a bound `serveState`, such as a direct store's failed daily proof. */
   serveExtras?: () => Record<string, unknown>;
+  /** Whether every link this endpoint signs can end with its serving credential. `false` where the installed store cannot
+   *  end one in time. Absent for an endpoint that signs none. */
+  signedLinkDeadlines?: () => boolean;
 }
 
 /** A staged, proven set of store connections, not yet serving. */
@@ -92,6 +95,7 @@ export interface StagedStores {
 
 /** The pinned tuple of an `open` gate. */
 interface GateTuple {
+  deadlinePolicy?: true;
   generation: number;
   processEpoch: number;
   registrationRevision: number;
@@ -108,6 +112,7 @@ export interface ServeState {
   credentialFingerprint: string;
   /** The operation id the adoption request that bound it carried. */
   adoptionOpId: string;
+  expiresAt: number;
 }
 
 /** The serve generations and the lease flag every handler checks before an effect. */
@@ -126,6 +131,8 @@ export interface ServeScope {
   /** The unbroken hold of the lease it serves under. A new bind keeps it, and a lease that was away changes it. */
   incarnation: number;
   fence: ServeFence;
+  expiresAt?: number;
+  deadlineRequired?: true;
 }
 
 /** One served candidate: its connection, its handle, and what it proved. */
@@ -137,6 +144,7 @@ interface Served {
   handle: EpServeHandle;
   native: { binding(): NativeConnectionBinding };
   state: ServeState;
+  expiryTimer?: ReturnType<typeof setTimeout>;
   /** Whether a request of the space, its publisher stated, has reached it. */
   proof: { reached: boolean };
 }
@@ -165,6 +173,7 @@ async function readGateLeader(jsm: JetStreamManager, space: string, endpoint: st
   return {
     state: row.state, generation: row.generation, processEpoch: row.processEpoch,
     registrationRevision: row.registrationRevision, nameAuthorityRevision: row.nameAuthorityRevision, principal: row.principal,
+    ...(row.deadlinePolicy ? { deadlinePolicy: row.deadlinePolicy } : {}),
   };
 }
 
@@ -187,7 +196,9 @@ export async function assertActiveServeCredential(jsm: JetStreamManager, args: {
   if (!m || m.header?.get("KV-Operation"))
     throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential's ledger row ${key} is absent or deleted; nothing binds`);
   const row = parseLedgerRow(m.data, key);
-  const sub = credsClaims(creds).sub;
+  const { sub, exp } = credsClaims(creds);
+  if (!Number.isSafeInteger(exp) || exp !== row.exp || exp! * 1000 <= Date.now())
+    throw new EpEnvelopeError("expired", `the ${endpoint} serve credential has no current ledger-matched expiry`);
   if (row.state !== "active")
     throw new EpEnvelopeError("permission-denied", `the ${endpoint} serve credential's ledger row is ${row.state}; nothing binds`);
   if (row.holderPrincipal !== principalKey(DEV_OWNER, serveId).key)
@@ -198,7 +209,22 @@ export async function assertActiveServeCredential(jsm: JetStreamManager, args: {
 
 const sameTuple = (a: GateTuple, b: GateTuple): boolean =>
   a.generation === b.generation && a.processEpoch === b.processEpoch && a.registrationRevision === b.registrationRevision
-  && a.nameAuthorityRevision === b.nameAuthorityRevision && a.principal === b.principal;
+  && a.nameAuthorityRevision === b.nameAuthorityRevision && a.principal === b.principal && a.deadlinePolicy === b.deadlinePolicy;
+
+async function assertArtifactsBindingDeadline(jsm: JetStreamManager, space: string, policyRequired: boolean, marked: boolean, expiresAt: number): Promise<boolean | undefined> {
+  const bucket = epAuthBucket(space);
+  const row = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${ARTIFACTS_SERVE_DEADLINE_KEY}` });
+  if (!row && !policyRequired) return undefined;
+  if (!row || row.header?.get("KV-Operation"))
+    throw new EpEnvelopeError("failed-precondition", "artifacts deadline policy is absent or deleted");
+  const deadline = parseArtifactsServeDeadline(row.data);
+  if (typeof deadline !== "number") return false;
+  if (expiresAt > deadline - ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS)
+    throw new EpEnvelopeError("expired", "artifacts serving credential exceeds the stored deadline");
+  if (!marked)
+    throw new EpEnvelopeError("failed-precondition", "a deadline is stored for artifacts, and this registration is not marked for it; the next credential the host mints marks it");
+  return true;
+}
 
 /** Re-derive the branded grant for `instanceId` from leader reads and the built-in contract. Refuses
  *  unless the gate is `open`, names `servePrincipal`, and holds the same whole tuple on both reads. */
@@ -293,7 +319,7 @@ export function assertRequestReaderClaims(requestCreds: string, grant: EpServeGr
 export class DaemonEndpointBinder {
   private nextGeneration = 0;
   /** Generations whose connection may still act: last-good and a binding candidate. */
-  private readonly live = new Set<number>();
+  private readonly live = new Map<number, number>();
   private served: Served | undefined;
   private unbound: string;
   /** The last bind's refusal, kept apart from {@link unbound}: set only when a bind under an unchanged
@@ -305,6 +331,7 @@ export class DaemonEndpointBinder {
   private incarnation = 0;
   private closed = false;
   private binding: Promise<unknown> | undefined;
+  private sawArtifactsDeadline = false;
   private readonly retiring = new Set<Promise<void>>();
   /** Requests refused since the last log line about them, and when the next line may come. */
   private refused = { count: 0, nextLogAt: 0 };
@@ -325,12 +352,16 @@ export class DaemonEndpointBinder {
 
   readonly fence: ServeFence = {
     check: (captured, what, outcome = "not-executed") => {
-      if (!this.live.has(captured) || !this.leaseHeld)
+      if (!this.generationLive(captured))
         throw new EpEnvelopeError("unavailable", outcome === "not-executed"
           ? `${this.opts.endpoint.endpoint}: the serving generation moved before ${what}; nothing was done, retry`
           : `${this.opts.endpoint.endpoint}: the serving generation moved before ${what}; an earlier write of this request may have landed, retry`, undefined, outcome);
     },
   };
+
+  private generationLive(generation: number): boolean {
+    return this.leaseHeld && (this.live.get(generation) ?? 0) * 1000 > Date.now();
+  }
 
   /** The reply gate for `generation`'s connection, run by the serve loop synchronously immediately
    *  before each publish (E18): once the generation ended, no reply it computed goes out, success or
@@ -338,7 +369,7 @@ export class DaemonEndpointBinder {
    *  success or any other refusal may follow a landed write, so it says `unknown`. */
   private replyGate(generation: number): (reply: EndpointReply) => EndpointReply {
     return (reply) => {
-      if (this.live.has(generation) && this.leaseHeld) return reply;
+      if (this.generationLive(generation)) return reply;
       const outcome = !reply.ok && reply.error?.outcome === "not-executed" ? "not-executed" : "unknown";
       return { v: 1, id: reply.id, ok: false, error: { code: "unavailable", outcome,
         message: `${this.opts.endpoint.endpoint}: the serving generation ended before the reply was sent; ${outcome === "not-executed" ? "nothing was done" : "an effect of this request may have landed"}, retry` } };
@@ -389,6 +420,15 @@ export class DaemonEndpointBinder {
     const dataAccount = accountFromCreds(args.creds);
     assertRequestReaderClaims(args.requestCreds, grant, dataAccount);
     await assertActiveServeCredential(args.jsm, { space: this.opts.space, endpoint, instanceId: args.instanceId, creds: args.creds, serveId: args.serveId });
+    const expiresAt = credsClaims(args.creds).exp!;
+    const readDeadline = async () => {
+      if (endpoint !== "artifacts") return undefined;
+      const marked = (await readGateLeader(args.jsm, this.opts.space, endpoint, args.instanceId)).deadlinePolicy === true;
+      const bounded = await assertArtifactsBindingDeadline(args.jsm, this.opts.space, marked || this.sawArtifactsDeadline, marked, expiresAt);
+      if (bounded !== undefined) this.sawArtifactsDeadline = true;
+      return bounded;
+    };
+    const deadlineRequired = await readDeadline();
     stillOurs("while the grant was derived");
     // Stage the store candidates and prove them before anything dials the serve candidate. Nothing that
     // serves now is touched until the whole set is confirmed.
@@ -398,10 +438,11 @@ export class DaemonEndpointBinder {
     // The generation exists, and is live, before the candidate can take a request: a quiesce from here
     // on ends it.
     const generation = ++this.nextGeneration;
+    const scope: ServeScope = { generation, incarnation, fence: this.fence, expiresAt, ...(deadlineRequired ? { deadlineRequired: true } : {}) };
     const proof = { reached: false };
     try {
       stillOurs("while the store candidates were proven");
-      this.live.add(generation);
+      this.live.set(generation, expiresAt);
       const dial = (creds: string, what: string) => dialerFor(this.opts.servers)({
         servers: this.opts.servers,
         ...standaloneConnectOpts({ creds, tls: this.opts.tls }),
@@ -420,14 +461,17 @@ export class DaemonEndpointBinder {
       // A request the candidate takes before `bound()` settles is served by the same handlers, against
       // the last-good store connections until the commit below; its reply row was proven by the claims
       // check above.
-      handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs({ generation, incarnation, fence: this.fence }), { public: true }, {
+      this.fence.check(generation, "the subscriptions are installed");
+      handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs(scope), { public: true }, {
         replyGate: this.replyGate(generation),
         requests: { nc: opened, dataAccount, onStated: () => { proof.reached = true; }, onRefused: (command, reason) => this.onRefused(command, reason) },
       });
       await handle.bound();
       await this.opts.hold?.("bound");
+      if (await readDeadline() !== deadlineRequired)
+        throw new EpEnvelopeError("expired", "artifacts deadline policy changed during adoption");
       stillOurs("while the serve candidate bound");
-      if (!this.live.has(generation)) throw new EpEnvelopeError("unavailable", `${endpoint}: the candidate's generation ended while it bound`);
+      this.fence.check(generation, "the candidate is installed");
     } catch (error) {
       this.live.delete(generation);
       try { await handle?.stop(); } catch { /* the connections close below */ }
@@ -438,16 +482,18 @@ export class DaemonEndpointBinder {
     }
     const state: ServeState = {
       endpoint, instanceId: args.instanceId, epoch: grant.epoch,
-      credentialFingerprint: credsFingerprint(args.creds), adoptionOpId: args.adoptionOpId,
+      credentialFingerprint: credsFingerprint(args.creds), adoptionOpId: args.adoptionOpId, expiresAt,
     };
     // ONE synchronous transition (E19): the lease and generation were proven just above with no await
     // since, and the store set, the sweep scope and the bound generation are published together. The
     // retirement of what served before is under way from here, so a quiesce or a close that comes at any
     // point after it ends this generation too and waits for the one before it.
-    const retireStores = staged?.install({ generation, incarnation, fence: this.fence });
+    const retireStores = staged?.install(scope);
     const previous = this.served;
     const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, proof };
     this.served = bound;
+    bound.expiryTimer = setTimeout(() => this.end(bound, "its serving deadline passed"), Math.max(0, expiresAt * 1000 - Date.now()));
+    bound.expiryTimer.unref();
     void this.retire(previous, retireStores);
     // It takes both connections to serve: without the one no request arrives, without the other no reply leaves.
     for (const [what, open] of [["serve", nc], ["request", requests]] as const)
@@ -473,6 +519,7 @@ export class DaemonEndpointBinder {
     const earlier = this.retired();
     const done = (async () => {
       if (served) {
+        clearTimeout(served.expiryTimer);
         try { await drainAndClose(served.requests, 5_000); } catch { /* already gone */ }
         try { await served.handle.stop(); } catch { /* its connection closes below */ }
         this.live.delete(served.generation);
@@ -496,14 +543,18 @@ export class DaemonEndpointBinder {
     if (this.served !== served) return;
     this.served = undefined;
     this.live.delete(served.generation);
+    void served.requests.close().catch(() => {});
     this.unbound = `${this.opts.endpoint.endpoint}: ${why}; it is served again after the next registration or renewal that succeeds`;
     this.opts.log(`! ${this.unbound}`);
     void this.retire(served);
   }
 
   /** `serveState`: what is bound now, or why nothing is. */
-  serveState(): { bound: true; state: ServeState & Record<string, unknown> } | { bound: false; cause: string } {
-    return this.served ? { bound: true, state: { ...this.served.state, reached: this.served.proof.reached, ...(this.opts.endpoint.serveExtras?.() ?? {}) } } : { bound: false, cause: this.unbound };
+  serveState(): ({ bound: true; state: ServeState & Record<string, unknown> } | { bound: false; cause: string }) & { signedLinkDeadlines?: boolean } {
+    if (this.served && !this.generationLive(this.served.generation)) this.end(this.served, "its serving deadline passed");
+    const bounded = this.opts.endpoint.signedLinkDeadlines?.(), features = bounded === undefined ? {} : { signedLinkDeadlines: bounded };
+    return this.served ? { ...features, bound: true, state: { ...this.served.state, reached: this.served.proof.reached, ...(this.opts.endpoint.serveExtras?.() ?? {}) } }
+      : { ...features, bound: false, cause: this.unbound };
   }
 
   /** Whether the endpoint's background work runs under the generation that serves now: `false` when
@@ -567,4 +618,3 @@ export class DaemonEndpointBinder {
     await this.opts.endpoint.close?.();
   }
 }
-

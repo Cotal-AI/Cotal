@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { createDiskFullState } from "./disk-state.js";
-import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, endsWithItsRequest, negotiateDaemonWorkerProtocol, type WorkerConnection, type WorkerRequest } from "./worker-protocol.js";
 import { retainAdmission, RetainStopBusy } from "./retain-admission.js";
 import type { AgentAppApproval, ConnectCheckResult, DaemonGenerationMeta, DaemonResponse, DaemonStatus, HostedManager, HostingCheckResult, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
@@ -31,6 +31,7 @@ import { createSignInAttempts, watchSignInDisconnect } from "./agent-app-sign-in
 import { isCancelled } from "./cancelled.js";
 import { ElsewhereSignInFailure } from "./agent-app-sign-in-elsewhere.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
+import { readSignOutInventory } from "./agent-app-sign-out.js";
 import type { ManagerControl } from "./manager-unit.js";
 
 type SignInAttempts = ReturnType<typeof createSignInAttempts>;
@@ -93,14 +94,16 @@ function managerUnavailable(op: string, cause: string) {
 const STARTING = {
   "agent-app-sign-in": "Starting the sign-in", "agent-app-update": "Starting the update",
   "agent-app-remove": "Starting the removal", "agent-app-setup": "Starting the setup",
+  "agent-app-sign-out": "Checking sign-out on this computer…",
 } as const;
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, machineHome, managers, signIns }: WorkerRequestDependencies,
   { write, disconnect }: WorkerConnection): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   // Every change has a name, so the app can stop it, and hear how it ended, while its request goes on.
   const attempt = req.op === "agent-apps" ? undefined : signIns.begin();
-  const stopWatching = attempt && req.op === "agent-app-sign-in" ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
+  const looks = req.op === "agent-app-sign-out" && "check" in req;
+  const stopWatching = attempt && endsWithItsRequest(req) ? watchSignInDisconnect(disconnect, () => signIns.cancel(attempt.attempt)) : undefined;
   const elsewhere = req.op === "agent-app-sign-in" && req.elsewhere;
   try {
     if (req.appVersion !== opts.version) {
@@ -130,15 +133,20 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       } : undefined;
       return agentAppRequest(req, "service", progress, {
         paths: opts.paths, signal: attempt?.signal,
+        signOutAgents: { home: machineHome, inventory: () => managers.agents(false), stop: (space, lifecycleUid) => managers.stopAgent(space, lifecycleUid) },
         runningAgents: async app => {
-          const inventory = await managers.agents(false);
-          return runningAgentCount(inventory, app);
+          const inventory = await readSignOutInventory({ home: machineHome, inventory: () => managers.agents(false) });
+          return inventory.rows ? runningAgentCount(inventory.rows, app) : undefined;
         },
       }, attempt, approve);
     };
-    const result = await (req.op === "agent-apps" ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
+    const result = await (req.op === "agent-apps" || looks ? run() : withAppChange(opts.paths, req.name, run, attempt?.signal));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if (req.op === "agent-app-sign-out" && isCommandFailure(error) && error.native?.code === "SIGN_OUT_INCOMPLETE") {
+      await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: "SIGN_OUT_INCOMPLETE" } } });
+      return;
+    }
     if (error instanceof AppChangeRunning) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, detail: { cause: APP_CHANGE_RUNNING } } });
       return;
@@ -152,7 +160,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: error.message } });
       return;
     }
-    if ((req.op === "agent-app-update" || req.op === "agent-app-remove") && isCommandFailure(error)) {
+    if ((req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-out") && isCommandFailure(error)) {
       await write({ ...base, ok: false, error: { code: error.native?.code === "SEATS_ACTIVE" ? "SEATS_ACTIVE" : error.code, message: error.message,
         ...(error.remedy === undefined ? {} : { remedy: error.remedy }),
         ...(error.outcome === "unknown" ? { outcome: "unknown" as const } : {}) } });
@@ -166,7 +174,9 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, ...(error.remedy === undefined ? {} : { remedy: error.remedy }) } });
       return;
     }
-    await write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
+    // The maker's sign-out may have run before this, so only a look can say how it stands.
+    await write({ ...base, ok: false, error: req.op === "agent-app-sign-out" ? { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "Cotal couldn't confirm the sign-out. Choose Check again." }
+      : { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
   } finally { stopWatching?.(); attempt?.settled(); }
 }
 

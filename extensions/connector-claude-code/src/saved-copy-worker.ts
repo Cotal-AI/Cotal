@@ -5,14 +5,15 @@ import { ClaudeTranscriptSizeError, claudeTranscriptLines } from "./transcript-f
 
 // Only descriptors inherited from the launcher are usable. The worker never opens a transcript by name.
 try {
-  const { size, owner, cwd, source, destination } = JSON.parse(readFileSync(0, "utf8"));
+  const { size, owner, cwd, source, destination, revision, recordedCwd } = JSON.parse(readFileSync(0, "utf8"));
   if (typeof size !== "string" || !/^[1-9]\d*$/.test(size) || !Number.isSafeInteger(owner) || typeof cwd !== "string" ||
-    !isClaudeSessionId(source) || (destination !== undefined && !isClaudeSessionId(destination))) throw new Error("invalid worker input");
+    !isClaudeSessionId(source) || (destination !== undefined && !isClaudeSessionId(destination)) ||
+    [revision, recordedCwd].some((value) => value !== undefined && typeof value !== "string")) throw new Error("invalid worker input");
   const checkOwner = () => {
     if (process.ppid !== owner) throw new Error("the launch process exited");
   };
   if (destination !== undefined) {
-    copyClaudeSavedTranscript(3, BigInt(size), 4, cwd, source, destination, undefined, { checkOwner });
+    copyClaudeSavedTranscript(3, BigInt(size), 4, cwd, source, destination, revision, { checkOwner }, recordedCwd);
     fsyncSync(4);
   } else if (!exactClaudeTranscriptLines(claudeTranscriptLines(3, BigInt(size), undefined, null, undefined, checkOwner), cwd, source)) {
     throw new Error("unexpected transcript scope");

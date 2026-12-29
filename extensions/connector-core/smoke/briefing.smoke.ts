@@ -188,7 +188,8 @@ cell("Claude Code's server instructions say how to answer before the channel rul
 
 cell("Claude Code's two parts hold the whole briefing once, and the owner's rules only in the launch's part", () => {
   const rules = "Ask Ada before you publish.";
-  for (const config of [{ ...cfg, guidance: rules }, { ...cfg, creds: "CREDS", guidance: rules }, { ...cfg, creds: "CREDS", capabilities: ["spawn", "run"], guidance: rules }]) {
+  const granted = [undefined, ["spawn"], ["run"], ["spawn", "run"]].map((capabilities) => ({ ...cfg, creds: "CREDS", capabilities, guidance: rules }));
+  for (const config of [{ ...cfg, guidance: rules }, ...granted]) {
     const server = claudeServerInstructions(config), launch = claudeLaunchInstructions(config);
     assert.deepEqual([...server.split("\n\n"), ...launch.split("\n\n")].sort(), briefing(config, "claude-code").split("\n\n").sort());
     assert.ok(launch.endsWith(`\n\n${rules}`) && !server.includes(rules), launch.slice(-60));

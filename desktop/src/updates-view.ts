@@ -83,7 +83,7 @@ function moveButton(failure: Failure | undefined): UpdateButton | undefined {
 
 function installButton(app: AppUpdate, receipt: AppUpdateReceipt | undefined, linux: boolean, version: string | undefined): UpdateButton | undefined {
   if (!app.version) return undefined;
-  if (linux) return app.phase === "available" ? { step: "update", label: "Update" } : undefined;
+  if (linux) return app.phase === "available" && app.installPause !== "paused" && app.installPause !== "running" ? { step: "update", label: "Update" } : undefined;
   // The release isn't ready for the updater yet. The version found before still has its installer.
   if (app.phase === "preparing") return newerVersion(app.version, version ?? "") ? INSTALLER : undefined;
   if (!["available", "ready", "failed", "download-failed"].includes(app.phase)) return undefined;
@@ -110,10 +110,10 @@ function policyView({ updates, facts }: UpdateInput, managed: boolean, known: Up
 /** Whether the person wants to hear of new versions, or nothing while nobody could say. On Linux without a package the service keeps it. */
 const notifies = (updates: UpdatesState, facts: Facts, known: UpdateStatus | undefined): boolean | undefined => facts.platform === "linux" ? known?.notify : updates.notify ?? known?.notify;
 
-function olderView({ service, facts }: UpdateInput): UpdateView["older"] {
+function olderView({ service, facts, busy }: UpdateInput): UpdateView["older"] {
   const status = answering(service), { pickup, portrait } = service;
   if (!status || status.generation != null || !anotherVersion(status, facts)) return undefined;
-  if (newerVersion(String(status.version), facts.version ?? "")) return { text: `The background service runs Cotal ${status.version}, which is newer than this app.`, action: { step: "check", label: "Check for updates" } };
+  if (newerVersion(String(status.version), facts.version ?? "")) return { text: `The background service runs Cotal ${status.version}, which is newer than this app.`, ...(busy ? {} : { action: { step: "check", label: "Check for updates" } }) };
   const runs = `The background service still runs Cotal ${status.version}.`;
   if (pickup?.reason === "another-installation" || portrait?.identityKnown === true && portrait.availability !== "absent" && !portrait.own) return { text: `${runs} Another copy of Cotal set it up, so this app can't update it.`, action: { step: "take-over", label: "Use this app" } };
   if (pickup?.reason === "generation-pending") return { text: `${runs} It is changing over now.` };
@@ -144,7 +144,8 @@ export function updateView(input: UpdateInput): UpdateView {
   const { app, receipt, stopped, checking, auto, finished, noService, dismissed, result } = updates;
   const linux = facts.platform === "linux", managed = app !== undefined && app.phase !== "unconfigured";
   const status = answering(service);
-  const policy = policyView(input, managed, serviceUpdates(status)), progress = updateProgress(input), older = olderView(input);
+  const policy = policyView(input, managed, serviceUpdates(status));
+  const progress = updateProgress(input), older = olderView(input);
 
   // The update stopped partway and took the service with it. Installing it again is the one thing that helps.
   const recovery = service.phase === "setup-interrupted" ? stoppedPartwayRecovery(stopped, app, busy) : undefined;
@@ -164,6 +165,16 @@ export function updateView(input: UpdateInput): UpdateView {
     const text = restartWaitProgress(receipt, status, undefined, true)?.text ?? `Cotal ${receipt!.target} is installed, but its background service has not answered.`;
     const action = service.phase === "stopped" ? START : RESTART;
     return { policy, progress, summary: text, state: "service-not-confirmed", action, ...(progress ? {} : { ended: { text, problem: true, action } }) };
+  }
+
+  // An offer can outlive a rollback, but a check unavailable without polkit cannot corroborate the receipt.
+  if (linux && !progress && !result && !updates.unconfirmed && !updates.failed && !updates.retrying
+      && receipt?.phase === "installed" && app && linuxResolveAction(app) === undefined && app.installPause !== "running"
+      && (app.phase === "unsupported" && !newerVersion(app.version, receipt.target)
+        || app.phase === "ready" && app.version === receipt.target)
+      && status?.version === receipt.target && newerVersion(receipt.target, facts.version ?? "")) {
+    const text = `${appliedUpdateSummary(receipt, facts.version, status, auto, true, facts.platform)} Quit and open this app again to use the new version.`;
+    return { policy, summary: text, state: "reopen-app", ended: { text, problem: false } };
   }
 
   const said = receipt && (finished || noService ? `Updated to Cotal ${receipt.target}.` : appliedUpdateSummary(receipt, facts.version, status, auto, service.phase !== "checking", facts.platform));

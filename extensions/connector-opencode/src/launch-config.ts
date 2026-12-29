@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
 import { connectorLaunchOptions, launchSkillLinks } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
+import { RULES_END } from "./permission-rules.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
 
@@ -25,9 +26,10 @@ export const ASKING_PERMISSION = {
   "cotal_*": "allow",
 };
 
-/** The permission rules a launch runs under. An `askPermissions` launch may not also set `permission`. */
+/** The permission rules a launch writes. Without `askPermissions` that is only the mark the plugin edits the person's rules in front of
+ *  (permission-rules.ts). An `askPermissions` launch may not also set `permission`. */
 export function launchPermission(opts: LaunchOpts): unknown {
-  if (!opts.askPermissions) return "allow";
+  if (!opts.askPermissions) return { [RULES_END]: "allow" };
   if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
     throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
   return ASKING_PERMISSION;

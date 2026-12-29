@@ -20,7 +20,8 @@ orchestrator decides.
 3. **The new owner** joins the lane's channel, compares this with the real state, checks that the old owner
    has stopped, and confirms to the one who decides. Until then the old owner is responsible.
 4. **If a lead changes,** the new lead takes over every planned check and every question without an answer,
-   sets a reminder of their own and tells the workers who leads them now. Only then does the old lead
+   with the time of each request. What the old lead asked counts as asked. The new lead sets a reminder of
+   their own and tells the workers who leads them now. Only then does the old lead
    remove theirs. A reminder in one conversation does not move by itself.
 5. **The one who decides** writes the confirmation, the time of the change and the next check into the
    record.

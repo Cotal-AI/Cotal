@@ -17,6 +17,12 @@ export function buildManagedLaunch(connector: ExecutionConnector, opts: LaunchOp
   return connector.buildManagedLaunch ? connector.buildManagedLaunch(opts) : connector.buildLaunch(opts);
 }
 
+/** The launch of an agent that comes back. A new agent is checked before its start is accepted (`SeatStart.prepareResume`). */
+export async function buildExecutionLaunch(connector: ExecutionConnector, opts: LaunchOpts & { cwd: string }): Promise<LaunchSpec> {
+  await connector.preflightLaunch?.(opts, opts.cwd);
+  return buildManagedLaunch(connector, opts);
+}
+
 export interface ConnectorExecution {
   resolveConnector(name: string): Promise<ExecutionConnector>;
   prepareConnector(name: string, cotal: string[], resolvedBinaries: Readonly<Record<string, string>>): Promise<void>;

@@ -4,7 +4,7 @@ import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat, windowsAgentPath } from "@cotal-ai/workspace";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
@@ -38,6 +38,16 @@ export function reopensStoppedRun(
 function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolean): NotCarried | undefined {
   if (!(runtime instanceof HostedPtyRuntime)) return undefined;
   return once && !spec.headless ? "once" : undefined;
+}
+
+/** Use the copied environment's spelling so Windows receives only one PATH entry. */
+function withLaunchPath(spec: LaunchSpec, path: string | undefined): LaunchSpec {
+  if (!spec.env) return spec;
+  const key = Object.keys(spec.env).find(name => name.toLowerCase() === "path" && spec.env?.[name] !== undefined);
+  if (key === undefined) return spec;
+  const value = spec.env[key]!;
+  const launch = windowsAgentPath(path ?? value);
+  return launch === value ? spec : { ...spec, env: { ...spec.env, [key]: launch } };
 }
 
 /** Keep launch provenance independent of status and runtime wire contracts. */
@@ -190,8 +200,7 @@ export class SeatCustody {
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
     // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
-    const path = this.deps.launchPath();
-    if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };
+    spec = withLaunchPath(spec, this.deps.launchPath());
     let handle: AgentHandle;
     // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
     // that handle has no custody reference, and the reservation names nothing.

@@ -307,7 +307,7 @@ try {
   {
     // Claude Code that only the Claude desktop app brings. The app replaces its copy when it updates, so no path of it may be kept.
     const manifest = loadExtensionsManifest();
-    const kept = { HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+    const kept = { HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA, APPDATA: process.env.APPDATA };
     const home = join(root, "claude-app-home"), ownBin = join(root, "claude-own-bin");
     const data = process.platform === "win32" ? join(home, "Claude-Data")
       : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(configHome, "Claude");
@@ -349,6 +349,7 @@ registry.register({
       connectors: [{ name: "claude", requires: ["claude"], eventPlane: false }],
     }] });
     process.env.HOME = process.env.LOCALAPPDATA = home;
+    process.env.APPDATA = join(home, "Roaming");
     process.env.PATH = ownBin;
     // This Manager is up before the connector is installed, so it has no row for it.
     const earlier = new Manager({ space: "desktop-app-earlier", servers, runtime: "pty", workspaceRoot, installedExtensions: true });

@@ -1,7 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { failureOf } from "../src/failures.ts";
+import { agentKey } from "../src/state/agents.ts";
 import { ROW_COPY, sidebarWord, surfaceOf } from "../src/surface-copy.ts";
-import { account, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, seats, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+
+test("Home hides a failed action only when a readable list has a running same-space successor", async context => {
+  const it = await started(context, working({ agents: [seats("acme", agent("writer"))] }));
+  const original = it.app.agents.inventory()!.agents[0]!;
+  const successor = agent("writer", { lifecycleUid: "writer-new" });
+  it.replies["agent-terminal"] = refused("OPERATION_FAILED", { message: "The terminal did not open." });
+  await it.app.agents.terminal(original);
+  assert.equal(it.state(agentKey(original)), "failed");
+  for (const [label, rows, expected] of [
+    ["readable with same-space successor", [seats("acme", successor)], ["writer-new"]],
+    ["readable with explicitly ended predecessor", [seats("acme", agent("writer", { state: "exited" }), successor)], ["writer-new"]],
+    ["readable without successor", [seats("acme")], ["uid-writer"]],
+    ["same name in another space", [seats("acme"), seats("other", successor)], ["writer-new", "uid-writer"]],
+    ["unreadable", [{ space: "acme", state: "unreadable" }], ["uid-writer"]],
+  ] as const) {
+    it.status = working({ agents: rows });
+    await it.app.service.read();
+    const { agents, kept } = it.app.agents.inventory()!;
+    assert.deepEqual([...agents, ...kept].map(row => row.lifecycleUid), expected, label);
+  }
+});
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
@@ -77,6 +100,46 @@ test("the headline calls the spaces connected only where all of them are", async
   assert.deepEqual(said(), ["apps-failed", false, "acme"]);
   const { fix } = it.app.home.get().rows.find(item => item.space === "acme")!;
   assert.deepEqual([fix?.action, fix?.label], ["start", "Try again"], "the space's agent host sets its apps up when it starts");
+});
+
+test("Home mentions unreadable saved spaces alongside an account whose refresh failed", async context => {
+  const it = await started(context, working(), given => {
+    given.replies.spaces = { spaces: [listed("acme")], refresh: "failed", failedProviders: [CLOUD], unreadable: 1 };
+  });
+  assert.equal(it.app.spaces.get().notice, "Your spaces from Cotal Cloud couldn't be refreshed. The list may be out of date. Some of your spaces couldn't be read on this computer, so there may be more than these.");
+});
+
+/** An agent host whose one agent app couldn't be set up. Each start has a process of its own. */
+const broken = (pid: number) => host("acme", { pid, connectors: [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }] });
+test("Home explains the agent app retry while it runs and when the apps still aren't ready", async context => {
+  const it = await started(context, working({ managers: [broken(1)] }));
+  const { home, spaces, operations } = it.app;
+  const row = () => home.get().rows.find(row => row.space === "acme")!;
+  assert.equal(row().fix?.label, "Try again");
+  it.replies["manager-start"] = undefined;
+  const retry = spaces.fix(row());
+  await settle();
+  const during = [home.get().surface.title, operations.of("space:acme")?.label, home.get().surface.openRow];
+  it.status = working({ managers: [broken(2)] });
+  it.last("manager-start").answer(broken(2));
+  await retry;
+  assert.deepEqual([during, home.get().surface.title], [["Trying to get your agent apps ready", "Setting up agent apps…", "acme"], "Your agent apps still aren't ready"]);
+  await it.say(working());
+  assert.deepEqual([home.get().surface.title, it.state("space:acme")], ["This computer is connected", undefined]);
+});
+
+for (const [name, answer, title, text] of [
+  ["it was refused", refused("OPERATION_FAILED", { message: "The agent host is ending." }), "Your agent apps still aren't ready", "The agent host is ending."],
+  ["nobody saw how it ended", refused("OPERATION_UNKNOWN", { message: "Cotal stopped waiting." }), "This may not have finished", "Cotal stopped waiting."],
+  ["a workflow put it off", { ...broken(1), reason: "The new Cotal version is waiting for workflow run r1 in space acme to finish." }, "Your agent apps still aren't ready", "A workflow is running in this space, so Cotal hasn't set up the agent apps again. Try again when the workflow has finished."],
+] as const) test(`Home doesn't say that the agent apps were set up again where they weren't: ${name}`, async context => {
+  const it = await started(context, working({ managers: [broken(1)] })), { home, spaces, operations } = it.app;
+  it.replies["manager-start"] = answer;
+  await spaces.fix(home.get().rows.find(row => row.space === "acme")!);
+  const { state, error, failure } = operations.of("space:acme")!, shown = failureOf(error, failure);
+  assert.deepEqual([state, shown.title, shown.text], ["failed", title, text]);
+  const { cause, title: head, description } = home.get().surface;
+  assert.deepEqual([cause, head, description], ["apps-failed", surfaceOf("apps-failed").title, surfaceOf("apps-failed").description]);
 });
 
 test("a computer that was used before is told that only its service is missing", async context => {
