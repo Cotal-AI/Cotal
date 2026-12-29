@@ -86,8 +86,12 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
       if (spawner.live && spawner.proof?.occurrence.kind === "issued-spawn")
         recordIssuedParentAdmission(opts.dir, space, "spawn", spawner.proof.occurrence.subject, spawner.proof.caller);
       const attested = attestedSpawn(deps, r, spawner, helper, enabled);
-      if (spawner.live && !attested)
+      if (spawner.live && !attested) {
+        const holder = nameHolder(deps, r, helper);
+        if (holder !== undefined)
+          throw new EpEnvelopeError("conflict", `The name "${t.actor}" is already taken by ${holder}. Start the helper under another name.`, undefined, "not-executed");
         throw new EpEnvelopeError("permission-denied", "The dedicated spawn requires the issuer's attested commit path.");
+      }
       const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner.parent);
       return { request: r, parent: spawner.parent, attested, ...(receiver && { receiver }) };
     },
@@ -115,6 +119,16 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
   };
 }
 
+/** Who already has the name that this start asks for. The row that an earlier try of the same start wrote is not another holder. */
+function nameHolder(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, helper: { owner: string; actor: string }): string | undefined {
+  const { space, opts: { dir } } = deps, held = findActorUnified(dir, helper.owner, helper.actor);
+  if (chatSessionAliasPresent(dir, helper.owner, helper.actor)) return "a chat session";
+  if (held === undefined) return undefined;
+  const receipt = r.spawn && readAttemptReceipt(dir, space, r.spawn.served);
+  if (receipt !== undefined && receipt.lifecycleUid === held.lifecycleUid) return undefined;
+  return held.kind === "interactive" ? "a signed-in person" : "another agent";
+}
+
 /** Check whether a served start has a recorded parent proof that would authorize an attested write. */
 function attestedSpawn(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>>,
   helper: Omit<Parameters<typeof assertWithinSpawnerGrant>[1], "parent">, enabled: boolean): boolean {
@@ -124,12 +138,7 @@ function attestedSpawn(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof auth
   if (!recorded || !matchesHostedStart(r.spawn, recorded.proof.occurrence)) return false;
   const read = (owner: string, actor: string) => findActorUnified(dir, owner, actor);
   try {
-    const held = read(helper.owner, helper.actor);
-    if (chatSessionAliasPresent(dir, helper.owner, helper.actor)) return false;
-    if (held) {
-      const receipt = readAttemptReceipt(dir, space, r.spawn.served);
-      if (!receipt || receipt.lifecycleUid !== held.lifecycleUid) return false;
-    }
+    if (nameHolder(deps, r, helper) !== undefined) return false;
     assertParentAdmissionCeiling(recorded.proof.caller, recorded.ceiling, helper, enabled, assertWithinRunDelegation);
     return captureManagedParent(read, space, { ...helper, parent: spawner.parent, lifecycleUid: mintLifecycleUid() }, recorded.proof, enabled, assertWithinRunDelegation, dir) !== undefined;
   } catch (e) { if (e instanceof EpEnvelopeError || e instanceof SpawnerGrantRefusal) return false; throw e; }

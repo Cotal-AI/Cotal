@@ -376,6 +376,66 @@ function runEnrollmentCells(r: Rig): Cell[] {
       must(answer.body.code === "permission-denied" && state?.uidClaimed === true && state.handoffConsumed === true && state.rowWritten === false && state.pinWritten === false, JSON.stringify(answer));
       must(findManagedActor(r.dir, r.owner, helper.actor) === undefined, "the locked write enrolled a helper of a stopped starter");
     } },
+    { id: "D29", label: "a starter that loses a right between the check and the locked write is told so: permission denied, with nothing left unknown and no row", run: async () => {
+      const middle = await r.start(r.parent(), { target: { capabilities: ["spawn"], role: undefined } });
+      answered(await r.door(commitBody(r, middle.request, mintLifecycleUid())));
+      const starter = findManagedActor(r.dir, r.owner, middle.actor);
+      if (!starter?.lifecycleUid) throw new Error("the starter was not enrolled");
+      const target = { owner: r.owner, actor: starter.actor, lifecycleUid: starter.lifecycleUid };
+      const helper = await r.start(starter, { target: { capabilities: [], role: undefined } }), uid = mintLifecycleUid();
+      const answer = await r.door(commitBody(r, helper.request, uid),
+        { parentHandoffKv: afterConsume(r.handoffs, () => { narrowAttestedManagedChild(r.dir, target, starter, { allowPublish: ["general"] }); }) });
+      refusedByWrite(answer, 403);
+      matchesCommitRefusal(answer);
+      const said = String(answer.body.error), state = stateOf(answer);
+      must(said.startsWith(`agent "${helper.actor}" would exceed its spawner's grant - delegation only narrows: post [chan.a] beyond [general]`), said);
+      must(answer.body.code === "permission-denied" && state?.uidClaimed === true && state.handoffConsumed === true && state.rowWritten === false && state.pinWritten === false, JSON.stringify(answer));
+      must(findManagedActor(r.dir, r.owner, helper.actor) === undefined, "the locked write enrolled a helper beyond its starter");
+    } },
+    { id: "D30", label: "a connected chat that starts a helper under a taken name hears that the name is taken and by whom; under a free name it is attested", run: async () => {
+      const parent = r.parent(), live = { liveAdmission: async () => ({ recheck: async () => {}, claim: async () => {} }) } as unknown as Parameters<Rig["door"]>[1];
+      const ask = async (actor?: string) => {
+        const helper = await r.start(parent, { command: "live-spawn", ...(actor !== undefined ? { actor } : {}) });
+        return { helper, answer: await r.door({ owner: r.owner, request: helper.request }, live) };
+      };
+      const free = await ask();
+      must(free.answer.status === 200 && free.answer.body.attested === true, `control: ${JSON.stringify(free.answer)}`);
+      const agent = r.name();
+      grantManagedActor(r.dir, { owner: r.owner, actor: agent, lifecycleUid: mintLifecycleUid(), tokenHash: "a".repeat(64), parent: `${r.owner}.${parent.actor}`,
+        scope: [], allowSubscribe: ["general"], allowPublish: ["general"], custody: { kind: "remote-manager", instanceId: INSTANCE } });
+      const chat = `chat_${"c".repeat(26)}`, admittedAt = Date.now();
+      must(createPendingChatSessionRow(r.dir, { owner: r.owner, actor: chat, lifecycleUid: mintLifecycleUid(), holderHash: "c".repeat(64),
+        scope: [], allowSubscribe: ["general"], allowPublish: [], admittedAt, expiresAt: admittedAt + 60_000, state: "pending",
+        parentPin: { actor: "cli", lifecycleUid: mintLifecycleUid(), headRevision: 1, rowDigest: "b".repeat(64) } }).created, "the fixture did not create its chat row");
+      for (const [actor, holder] of [[agent, "another agent"], [r.parent().actor, "a signed-in person"], [chat, "a chat session"]] as const) {
+        const { answer } = await ask(actor);
+        must(answer.status === 409 && answer.body.error === `The name "${actor}" is already taken by ${holder}. Start the helper under another name.`, `${holder}: ${JSON.stringify(answer)}`);
+      }
+    } },
+    { id: "D31", label: "a name held by an agent of another Manager is refused with what to do, before anything is claimed and also when it was taken after the check; the holder's row stays as it is", run: async () => {
+      const parent = r.parent(), heldAt = mintLifecycleUid();
+      const agentOf = (instanceId: string, lifecycleUid: string) => (actor: string) => grantManagedActor(r.dir, { owner: r.owner, actor, lifecycleUid, tokenHash: "d".repeat(64), parent: `${r.owner}.${parent.actor}`,
+        scope: [], allowSubscribe: ["general"], allowPublish: ["general"], custody: { kind: "remote-manager", instanceId } });
+      const elsewhere = (name: string) => `the name "${name}" is held by an agent that this Manager did not start; stop it where it was started, or choose another name`;
+      const early = await r.start(parent);
+      agentOf(mintLifecycleUid(), mintLifecycleUid())(early.actor);
+      const before = r.rowBytes(early.actor), first = await refuseHeldAlias(r, early, mintLifecycleUid());
+      must(first.body.error === elsewhere(early.actor) && r.rowBytes(early.actor) === before, JSON.stringify(first));
+      const person = (actor: string) => grantActor(r.dir, { owner: r.owner, actor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"] });
+      for (const [take, sentence] of [
+        [agentOf(INSTANCE, heldAt), (name: string) => `the alias "${name}" is held at lifecycle ${heldAt}`],
+        [agentOf(mintLifecycleUid(), mintLifecycleUid()), elsewhere],
+        [person, (name: string) => `the alias "${name}" is already held by an interactive grant`],
+      ] as const) {
+        const helper = await r.start(parent), uid = mintLifecycleUid();
+        let taken: string | undefined;
+        const answer = await r.door(commitBody(r, helper.request, uid), { parentHandoffKv: afterConsume(r.handoffs, () => { take(helper.actor); taken = JSON.stringify(loadActorLedger(r.dir).find(row => row.actor === helper.actor)); }) });
+        refusedByWrite(answer, 409);
+        matchesCommitRefusal(answer);
+        must(answer.body.error === `${sentence(helper.actor)}: the uid ${uid} is claimed and the handoff consumed, and no row was written`, JSON.stringify(answer));
+        must(taken !== undefined && JSON.stringify(loadActorLedger(r.dir).find(row => row.actor === helper.actor)) === taken, "the holder's row changed");
+      }
+    } },
   ];
 }
 
