@@ -146,11 +146,15 @@ const envFor = (o: LaunchOptsT): Record<string, string> => ({
   PATH: process.env.PATH ?? "",
   ...(o.lifecycleUid ? { COTAL_LIFECYCLE_UID: o.lifecycleUid } : {}),
 });
-const runAnswerStub: ConnectorT = {
-  kind: "connector", name: "run-answer-stub", requires: ["node"], eventChannel,
-  buildLaunch: (o): LaunchSpecT => ({ command: "node", args: [stub], env: envFor(o) }),
-};
-registry.register(runAnswerStub);
+/** Every launch, as "<seat> on <program>". A run's end stops its seats, so the manager's own list does not keep them. */
+const launches: string[] = [];
+const stubProgram = (name: string): ConnectorT => ({
+  kind: "connector", name, requires: ["node"], eventChannel,
+  buildLaunch: (o): LaunchSpecT => { launches.push(`${o.name} on ${name}`); return { command: "node", args: [stub], env: envFor(o) }; },
+});
+registry.register(stubProgram("run-answer-stub"));
+// A second program, so a spawn that names one is told apart from the program its persona pins.
+registry.register(stubProgram("run-answer-stub-two"));
 
 let mgr: InstanceType<typeof Manager> | undefined;
 let mgrB: InstanceType<typeof Manager> | undefined;
@@ -497,6 +501,26 @@ try {
     } finally {
       delete process.env.COTAL_DEFAULT_AGENT;
     }
+    // `agent` on a spawn chooses the program of that one seat, and the manager treats it as it treats
+    // the same start asked for directly by the run's starter.
+    writeFileSync(join(wsA, ".cotal", "agents", "pinned.md"), `---\nname: pinned\nrole: worker\nagent: run-answer-stub\ncapabilities: []\n---\n`);
+    const chosen = await settledRun('const h = await spawn("pinned", { agent: "run-answer-stub-two" });\nlog("seat", h.agent);\n', "agent-over-pin.cotal.js");
+    c("a spawn's agent comes before the program its saved persona pins",
+      stateOf(chosen.v) === "completed" && launches.at(-1) === "pinned on run-answer-stub-two", { status: chosen.v?.status, last: launches.at(-1) });
+    const inlineChosen = await settledRun('const h = await spawn({ name: "inl-agent", prompt: "You answer." }, { agent: "run-answer-stub-two" });\nlog("seat", h.agent);\n', "agent-inline.cotal.js");
+    c("an inline persona starts on the program the spawn names, with no default set on the manager",
+      stateOf(inlineChosen.v) === "completed" && launches.at(-1) === "inl-agent on run-answer-stub-two", { status: inlineChosen.v?.status, last: launches.at(-1) });
+    const launchedBefore = launches.length;
+    const directUnknown = await call("spawn", { name: "asked", agent: "no-such-program", events: false });
+    const said = directUnknown.ok ? undefined : directUnknown.error.message;
+    const runUnknown = await settledRun('await spawn("asked", { agent: "no-such-program", events: false });\n', "agent-unknown.cotal.js");
+    c("a program the manager does not know refuses the run's spawn with the words of the starter's own spawn, and nothing starts",
+      said !== undefined && said.includes("no-such-program") && stateOf(runUnknown.v) === "failed"
+        && runUnknown.v?.status?.failure?.message.includes(said) === true && launches.length === launchedBefore,
+      { direct: directUnknown, run: runUnknown.v?.status });
+    const wideChosen = await settledRun('await spawn("wide", { agent: "run-answer-stub-two" });\n', "agent-wide.cotal.js");
+    c("naming a program gives no right: the wider persona stays refused",
+      stateOf(wideChosen.v) === "failed" && wideChosen.v?.status?.failure?.message.includes("allowPublish secret") === true && launches.length === launchedBefore, wideChosen.v?.status);
     // A starter holding the admin set is exempt, as its own spawns are, and the admission says so.
     const adminId = newIdentity();
     const adminUid = mintLifecycleUid();
@@ -1481,7 +1505,7 @@ await successorRelay?.close();
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 129;
+const EXPECTED_CELLS = 133;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

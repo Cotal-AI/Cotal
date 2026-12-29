@@ -95,6 +95,12 @@ spawn. `runtime` names the terminal runtime of this one seat (`pty`, or an insta
 as `tmux`). Omitted, the seat uses the serving manager's own runtime. A name that manager cannot
 resolve refuses the spawn and starts nothing, and the other seats keep the runtime they already have.
 
+`agent` names the agent program of this one seat, such as `opencode`, for a saved persona and for an
+inline one. It comes before the program the saved persona names. Omitted, the persona's program
+applies, and then the serving manager's default. It gives the seat no right: the manager checks the
+start as it checks one without `agent`. A program that manager does not know refuses the spawn and
+starts nothing. Do not put a secret in `agent`, because the run's journal keeps a hash that covers it.
+
 
 ## Conclave membership [#conclave-membership]
 

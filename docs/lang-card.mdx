@@ -27,7 +27,7 @@ Effects obey the [await rule](#the-await-rule-l2013).
 | Effect | Call | Returns |
 | --- | --- | --- |
 | `participant` | `await participant({ name? })` | an admitted personal native session handle |
-| `spawn` | `await spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, permits?, supervise?, onFork?, events?, runtime? })` | `{ agent, persona, worktree?, role? }` |
+| `spawn` | `await spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, agent?, permits?, supervise?, onFork?, events?, runtime? })` | `{ agent, persona, worktree?, role? }` |
 | `turn` | `await turn(agent, { name, deadline? })` | `{ status: "done" \| "blocked" \| "handoff", to?, note?, at }` |
 | `ask` | `await ask(agent, { name, schema, deadline?, attempts? })` | the record the agent published |
 | `checkpoint` | `await checkpoint(name, prompt, { schema?, timeout?, onExpiry?, to? })` | a resolved or expired result, as described below |
@@ -68,6 +68,9 @@ agents cannot share a worktree, as reported by L3022 or L4008.
 On the mesh host, `cwd` requires an existing absolute directory and
 `placement: { endpoint, instanceId }` on the run's bound endpoint. The serving manager
 canonicalizes the directory. `worktree` is a separate logical identity.
+
+`agent` names the agent program for this one seat, such as `opencode`. It comes before the program
+a saved persona names. Editing it on a resumed run diverges.
 
 The host meters `permits: { turns?, wallClock? }`. Violations raise L4001.
 `supervise: { restarts, window? }` restarts the process under the same handle until its budget
