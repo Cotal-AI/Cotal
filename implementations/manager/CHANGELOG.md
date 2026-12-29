@@ -1,5 +1,33 @@
 # @cotal-ai/manager
 
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Allow a configured Manager to check live start rights for agents and workflows on the caller's existing connection. Current restrictions also govern workflow helper enrollment and cancellation. An agent keeps the ability to answer a pause addressed to its seat and despawn its own helpers.
+- f7bb81d: Hosted Managers with current-grant checks enabled now require a saved grant for hand-made agent credentials on checked commands.
+  
+  Ask the space operator for a grant and sign in again, or use a managed agent started by the Manager. Existing operator instruments retain their independent workflow authority.
+  
+  Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+
+### Patch Changes
+
+- f7bb81d: Waking or resuming a retained agent uses the capabilities currently granted to its lifecycle.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/seat@0.249.0
+
 ## 0.248.0
 
 ### Minor Changes

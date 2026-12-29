@@ -1,5 +1,12 @@
 # @cotal-ai/connector-codex
 
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+- f7bb81d: A session can ask for one right and check its own request when the service offers access requests.
+
 ## 0.248.0
 
 ### Patch Changes
