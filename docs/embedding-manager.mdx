@@ -420,6 +420,14 @@ lists depend on that link: its exchange no longer issues the `tags` capability, 
 replacement occurrence of the same parent does not restore it. The agent keeps its read and post
 access and its role. An agent with no recorded edge keeps its rights.
 
+`grantActor` always starts a new occurrence, also when the grant only gets wider. To add rights to a
+person's grant without ending those links, call `widenInteractiveGrant(dir, row, expected)` with the
+full current row as `expected`. It keeps the occurrence. It refuses and writes nothing unless the new
+row keeps the same lifecycle and every right of the stored one. `InteractiveGrantNotWidened` means that
+the row takes something away or changes another field than the label, or that the stored occurrence is
+not confirmed: `grantActor` can still write it, and the links end. `StoredGrantChanged` means that the
+grant changed since it was read: read it again and decide again.
+
 A grant can name the event channel of another person's agent and still give only the activity there,
 without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
 one managed agent's row. `read(owner, actor)` returns the current row of a starter, or `undefined`. A host

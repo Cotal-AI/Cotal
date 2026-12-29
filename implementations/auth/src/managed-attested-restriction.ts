@@ -73,3 +73,15 @@ function keepsForeignEventReads(current: Grant, proposed: Grant & Pick<ActorRow,
 function attestedChannelWithin(current: readonly string[], channel: string, pluginChannelsEnabled: boolean): boolean {
   return current.includes(channel) || patternInAllow(current, channel, pluginChannelsEnabled);
 }
+
+const interactiveFields = new Set(["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "eventPayloads", "label", "grantedAt"]);
+
+/** True when `next` holds every right `stored` holds, for the same lifecycle, and only its label may differ otherwise.
+ *  Scope words count literally, because a broader word can stand for other broker rows. A field not named here is no widening. */
+export function interactiveGrantWidens(stored: Omit<ActorRow, "grantedAt">, next: Omit<ActorRow, "grantedAt">): boolean {
+  return [stored, next].every(row => Object.entries(row).every(([field, value]) => value === undefined || interactiveFields.has(field))) &&
+    stored.lifecycleUid !== undefined && stored.lifecycleUid === next.lifecycleUid &&
+    stored.owner === next.owner && stored.actor === next.actor && stored.eventPayloads === next.eventPayloads &&
+    (stored.role === undefined || stored.role === next.role) && stored.scope.every(scope => next.scope.includes(scope)) &&
+    grantFieldsWithin(next, stored, true) && keepsForeignEventReads(next, stored);
+}
