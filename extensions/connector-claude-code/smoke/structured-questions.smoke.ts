@@ -4,7 +4,7 @@
  *
  * Covered: in "plan", where Claude Code asks for every tool that may change something, the seat itself lets the agent read and answer
  * Cotal messages. Every other tool, reason, source and mode goes to the owner. The list of those tools and the tools that ask are together
- * the tools a seat has. While a question waits the roster says so with the tool's name and no input, and the turn's end still counts.
+ * the tools a seat has. While a question waits the roster says so beside the status, which stays as it is, and the turn's end still counts.
  *
  * Run: pnpm smoke:claude-structured-questions
  */
@@ -41,8 +41,8 @@ async function rig(mode: string | undefined) {
   const inside = agent as unknown as { ep: unknown; agentEndpoint: unknown; _connected: boolean; pollTurns(): Promise<void> };
   inside.ep = {
     principal: { owner: "local", actor: "seat" },
-    setStatus: async (status: string, activity?: string) => { shown.push(activity ? `${status} ${activity}` : status); },
-    setActivity: async () => {},
+    setStatus: async (status: string, activity?: string) => { shown.push(activity === undefined ? status : `${status}: ${activity}`); },
+    setActivity: async (activity: string) => { shown.push(`: ${activity}`); },
     setCondition: async (condition: { code: string } | null) => { shown.push(condition ? `(${condition.code})` : "(none)"); },
     invokeService: async (_endpoint: string, command: string, args: { goalId: string; status: string }) => {
       if (command === "turn-pending") return { reply: { ok: true, data: { turns: pending, notices: true } } };
@@ -126,15 +126,20 @@ async function rig(mode: string | undefined) {
 {
   const { asked, shown, yields, question, answer, end } = await rig("default");
   const id = await question("Bash", { mcp_server: undefined, decision_reason_type: "rule" }, { command: SECRET });
-  check("while a question waits the roster says so, with the tool's name and not its input", shown.join(", ") === "waiting Bash, (approval)" && !shown.join().includes(SECRET), shown);
+  check("while a question waits the roster says so, and the status and the activity stay", shown.join(", ") === "(approval)", shown);
   shown.length = 0;
   await asked[0]!.hooks.deliver({ option: "allow" });
   await flush();
-  check("once it is answered the agent works on", shown.join(", ") === "(none), working" && answer(id)?.behavior === "allow", { shown, said: answer(id) });
+  check("once it is answered the roster stops saying so", shown.join(", ") === "(none)" && answer(id)?.behavior === "allow", { shown, said: answer(id) });
+  shown.length = 0;
+  const own = await question("AskUserQuestion", { mcp_server: undefined, decision_reason_type: undefined }, { questions: [{ question: "Which one?", header: "Pick", multiSelect: false, options: [{ label: "A", description: "a" }, { label: "B", description: "b" }] }] });
+  check("a question of the agent's own is shown as one", shown.join(", ") === "(input)", { shown, said: answer(own) });
+  await asked[1]?.hooks.deliver({ option: "deny" });
+  await flush();
   shown.length = 0;
   await question("Bash", { mcp_server: undefined, decision_reason_type: "rule" }, { command: SECRET });
   await end();
-  check("a turn that ends with a question open still ends its workflow turn", yields.join() === "goal-1 done" && shown.at(-1) === "idle", { yields, shown });
+  check("a turn that ends with a question open still ends its workflow turn", yields.join() === "goal-1 done" && shown.join(", ") === "(approval), (none), idle", { yields, shown });
 }
 
 // ── a question that is withdrawn while the mode is looked up ──

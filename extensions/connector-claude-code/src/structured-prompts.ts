@@ -49,8 +49,8 @@ export class StructuredPrompts {
   private readonly used = new Set<string>();
   /** Requests that wait to hear which mode Claude Code is in. */
   private readonly looking = new Set<string>();
-  /** The tool the roster says this seat waits for. */
-  private shown?: string;
+  /** What the roster says this seat waits for. */
+  private shown?: "approval" | "input";
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport, private readonly fatal: () => void) {}
 
@@ -113,14 +113,14 @@ export class StructuredPrompts {
     this.showWaiting();
   }
 
-  /** Everyone in the space reads presence, so it names the tool that waits for an answer and never its input. A turn that goes on is `working`
-   *  again: from `waiting`, its end would not count as the end of a turn. */
+  /** The roster says that a question waits, as a condition beside the status. The turn is still open, so its status and the agent's own activity
+   *  stay as they are. */
   private showWaiting(): void {
-    const tool = [...this.open.values()].find((hold) => !hold.handed)?.tool;
-    if (tool === this.shown) return;
-    this.shown = tool;
-    void this.agent.setStatus(tool ? "waiting" : "working", tool).catch(() => {});
-    if (tool) void this.agent.setCondition(reportedCondition(tool === "AskUserQuestion" ? "input" : "approval", { source: "can_use_tool" })).catch(() => {});
+    const hold = [...this.open.values()].find((one) => !one.handed);
+    const code = !hold ? undefined : hold.tool === "AskUserQuestion" ? "input" : "approval";
+    if (code === this.shown) return;
+    this.shown = code;
+    void this.agent.setCondition(code ? reportedCondition(code, { source: "can_use_tool" }) : null).catch(() => {});
   }
 
   cancel(id: unknown): void {
