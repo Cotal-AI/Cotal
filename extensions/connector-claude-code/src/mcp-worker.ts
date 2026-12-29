@@ -149,7 +149,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);
 
-  const specs = cotalToolSpecs(config, "claude-code", env, undefined, claude.inboxDeliveryNote);
+  const specs = cotalToolSpecs({ ...config, liveRightsAsk: true }, "claude-code", env, undefined, claude.inboxDeliveryNote, undefined, true);
   const byName = new Map(specs.map((s) => [s.name, s]));
   const fork = buildWorkerFork(env, surface.claudePid, config.lifecycleUid, () => feed);
 

@@ -10,6 +10,7 @@ import { useState } from "react";
 import { applicationName, shownAgentName } from "../agents";
 import { suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
+import { Copy } from "../components/Copy";
 import { FixCard } from "../components/FixCard";
 import { Icon } from "../components/Icon";
 import { Mark, type Tone } from "../components/Mark";
@@ -41,7 +42,7 @@ export function AgentApps() {
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
       <p className="mt-2 max-w-[60ch] text-muted-foreground">{platform === "win32"
-        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. On Windows it doesn't use the ChatGPT desktop app yet."
+        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. If Codex isn't installed, install it below. Cotal can't use the ChatGPT desktop app on Windows yet."
         : "Your spaces run agents in these command-line apps. If Claude Code or Codex isn't installed, Cotal uses the one inside the Claude or ChatGPT desktop app."}</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
@@ -66,6 +67,17 @@ function Logo({ item }: { item: AgentApp }) {
     <span className="grid size-9 shrink-0 place-items-center rounded-lg border bg-background">
       {source ? <img src={source} alt="" className={cn("object-contain", FULL.has(item.name) ? "size-5" : "size-6")} /> : <Icon icon={CommandLineIcon} size={20} />}
     </span>
+  );
+}
+
+/** A command for the person's own terminal. Cotal doesn't run it. */
+function Command({ title, value, name }: { title: string; value: string; name: string }) {
+  return (
+    <div className="grid justify-items-start gap-1.5">
+      <p>{title}</p>
+      <code className="font-mono text-xs break-all whitespace-pre-wrap select-all">{value}</code>
+      <Copy value={value} name={name} />
+    </div>
   );
 }
 
@@ -119,8 +131,8 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
     }
   };
   const asks = !operation && action?.kind === "replace" && !item.pendingCodexUpdate && replace[name] !== undefined;
-  // The way to the setting gives way to whatever else goes on in the row. The reason then stands with the other lines.
-  const blocked = !operation && !asks && !spaces.length && obstacle?.setting ? obstacle : undefined;
+  // The way out gives way to whatever else goes on in the row. The reason then stands with the other lines.
+  const blocked = !operation && !asks && !spaces.length && (obstacle?.setting || obstacle?.command) ? obstacle : undefined;
   return (
     <Row name={title} id={`app-${name}`} title={<>{title}{item.maker && <span className="ml-2 font-normal text-muted-foreground">{item.maker}</span>}</>} media={<Logo item={item} />} operation={operation}
       instead={folder && <Button size="sm" onClick={() => void app.apps.openCodexFolder(item)}>Open folder</Button> || undefined}
@@ -160,7 +172,13 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         </div>
         : failed && older ? <p className="text-muted-foreground break-words">The older Codex is in {older}.</p>
         : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div>
-        : blocked ? (
+        : blocked?.command ? (
+          <div className="grid gap-3 rounded-lg bg-muted px-3 py-2.5">
+            <p>{blocked.reason}</p>
+            <Command title={`An administrator can allow it with this command in a terminal. ${blocked.command.effect}`} value={blocked.command.run} name={`Copy the command that allows it: ${title}`} />
+            <Command title="Then choose Check again. To take it back later, run this:" value={blocked.command.undo} name={`Copy the command that takes it back: ${title}`} />
+          </div>
+        ) : blocked ? (
           <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
             <div className="min-w-0 flex-1 basis-56 space-y-1">
               <p>{blocked.reason}</p>

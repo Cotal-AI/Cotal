@@ -27,10 +27,13 @@ import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
 import { gatewayReadParent, inboxPeekToolSpec } from "./tool-specs-gateway-reads.js";
 import { anycastStatusToolSpec, anycastToolSpec, getStatusToolSpec, statusToolSpec } from "./tool-specs-status.js";
 import { artifactFetchSpec, artifactSendSpec, artifactUnshareSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
+import { currentToolConfig, guardSessionTool, managerToolOffered, sessionLiveRights } from "./session-capabilities.js";
+import { liveRightAskSpec } from "./tool-specs-rights.js";
 import { tagsOffered, tagsToolSpec } from "./tool-specs-tags.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
 import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
+export { currentToolConfig, fixedToolCatalogConfig } from "./session-capabilities.js";
 
 function rosterDescription(value: unknown): string {
   const description = typeof value === "string" ? value.trim() : "";
@@ -221,6 +224,7 @@ function sendNoDefaultRemedy(access: ChannelAccess, reading: readonly string[], 
 /** The channel a post that names none goes to, for a surface that shows the call. */
 export function defaultSendChannel(agent: MeshAgent): string | undefined {
   const joined = agent.joinedChannels();
+  if (logicPortOf(agent).read.mediatedChannels?.()) return joined.find(isConcreteChannel);
   return defaultPostChannel(agent.channelAccess(), joined, joined.some(hasPluginRoot) ? logicPortOf(agent).read.channelRoutingMode() : "legacy");
 }
 
@@ -235,8 +239,10 @@ export async function orientationCard(
   env?: NodeJS.ProcessEnv,
   offered?: ReadonlySet<string>,
 ): Promise<string> {
+  const roster = await agent.readRoster();
+  config = currentToolConfig(agent, config);
   const visible: OrientationTool[] = cotalToolSpecs(config, source, env, offered).map((s) => ({ name: s.name, title: s.title }));
-  return renderOrientation(buildOrientation(agent, config, visible, Date.now(), await agent.readRoster()));
+  return renderOrientation(buildOrientation(agent, config, visible, Date.now(), roster, sessionLiveRights(agent) === "unavailable"));
 }
 
 /** The `cotal_send` success line: where the post went and the next move. It names the channel and
@@ -424,6 +430,7 @@ export function cotalToolSpecs(
   offered?: ReadonlySet<string>,
   emptyInboxNote?: (read: readonly string[]) => string | undefined,
   folders?: AttachmentFolders,
+  fixedCatalog = false,
 ): CotalToolSpec[] {
   // Manager-op tools (cotal_spawn / cotal_persona / cotal_personas) ride the `spawn` capability — publish to the
   // privileged control subject. The AUTH layer is the real boundary: on an authed mesh an agent
@@ -436,10 +443,11 @@ export function cotalToolSpecs(
   // Gate on AUTHENTICATED, not on "has static creds". A user-auth agent carries no static creds by
   // construction, so `!config.creds` read every one of them as open mode and advertised both tools
   // to every agent on a user-auth mesh — inverting the guarantee the paragraph above states.
-  const canSpawn = !isAuthed(config) || (config.capabilities?.includes("spawn") ?? false);
+  const listAhead = fixedCatalog && config.userAuth !== undefined;
+  const canSpawn = !isAuthed(config) || listAhead || (config.capabilities?.includes("spawn") ?? false);
   // The same rule for the workflow-run door (SPEC 14.3): the `run` capability mints the manager's
   // run-* rows, so cotal_run is advertised only where the wire would admit it.
-  const canRun = !isAuthed(config) || (config.capabilities?.includes("run") ?? false);
+  const canRun = !isAuthed(config) || listAhead || (config.capabilities?.includes("run") ?? false);
   const specs: CotalToolSpecDecl[] = [
     {
       name: "cotal_orientation",
@@ -449,8 +457,8 @@ export function cotalToolSpecs(
         "your capabilities, the tools available to you (grouped into a core loop plus the rest), who's " +
         "present, your status/attention, and how many messages are unread. Call this first to get your " +
         "bearings; it's read-only and safe to re-check anytime.",
-      async run(agent) {
-        const card = await orientationCard(agent, config, source, env, offered);
+      async run(agent, sessionConfig) {
+        const card = await orientationCard(agent, sessionConfig, source, env, offered);
         const issue = agent.connectionIssue;
         return ok(
           agent.connected
@@ -701,6 +709,7 @@ export function cotalToolSpecs(
           throw new Error(`${(e as Error).message}. The message was not sent.`, { cause: e });
         });
         try {
+          const mediated = logicPortOf(agent).read.mediatedChannels?.() === true;
           const access = await rights();
           const joined = agent.joinedChannels();
           const needsRoute = channel === undefined
@@ -708,18 +717,18 @@ export function cotalToolSpecs(
             : hasPluginRoot(channel);
           const route = needsRoute && isAuthed(config) ? logicPortOf(agent).read.channelRoutingMode() : "legacy";
           const isolated = route === "isolated";
-          const target = channel ?? defaultPostChannel(access, joined, route);
+          const target = channel ?? (mediated ? joined.find(isConcreteChannel) : defaultPostChannel(access, joined, route));
           if (route === undefined && (target === undefined || hasPluginRoot(target))) return err(`Couldn't send: ${ROUTING_UNKNOWN}`);
           if (target === undefined) return err(`Couldn't send: ${sendNoDefaultRemedy(access, joined, isolated)}.${channelAccessNotice(access)}`);
           // Bound by the post ACL before touching the mesh, as cotal_join is by the read ACL. Only a
           // mesh that enforces ACLs refuses the post, so only there is it refused here.
-          if (isAuthed(config) && !access.canPost(target, isolated))
+          if (!mediated && isAuthed(config) && !access.canPost(target, isolated))
             return err(
               `Can't post to #${target}: ${outsideChannelAccess("post", access)}. Nothing was sent.${channelAccessNotice(access)}`,
             );
           const receipt = await agent.describeSendChannel(target);
           const now = await rights();
-          if (isAuthed(config) && !now.canPost(target, isolated))
+          if (!mediated && isAuthed(config) && !now.canPost(target, isolated))
             return err(`Can't post to #${target}: ${outsideChannelAccess("post", now)}. Nothing was sent.${channelAccessNotice(now)}`);
           const m = await agent.send(msg, target, mentions);
           return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay) + `\nmessage_id: ${m.id}`);
@@ -942,7 +951,7 @@ export function cotalToolSpecs(
         const route = hasPluginRoot(channel) && isAuthed(config) ? logicPortOf(agent).read.channelRoutingMode() : "legacy";
         if (route === undefined) return err(`Couldn't join: ${ROUTING_UNKNOWN}`);
         const isolated = route === "isolated";
-        if (!access.canRead(channel, isolated))
+        if (!logicPortOf(agent).read.mediatedChannels?.() && !access.canRead(channel, isolated))
           return err(
             `Can't join #${channel}: ${outsideChannelAccess("read", access)}.${channelAccessNotice(access)}`,
           );
@@ -1018,8 +1027,9 @@ export function cotalToolSpecs(
   return [
     ...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), artifactUnshareSpec(), turnImagesSpec(),
     inboxPeekToolSpec, ...runReadToolSpecs, anycastStatusToolSpec, getStatusToolSpec,
+    ...(config.liveRightsAsk ? [liveRightAskSpec] : []),
   ]
-    .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
+    .filter((spec) => managerToolOffered(config, spec.name, canSpawn, canRun))
     .filter((spec) => {
       const parent = gatewayReadParent(spec.name);
       return (!parent || offered?.has(parent) === true) && (canRun || (parent ?? spec.name) !== "cotal_run");
@@ -1028,6 +1038,6 @@ export function cotalToolSpecs(
     // connector holds them. A seat a manager launched is handed the images themselves, so a host
     // that names no tool set offers nothing here.
     .filter((spec) => spec.name !== TURN_IMAGES_TOOL || offered?.has(TURN_IMAGES_TOOL) === true)
-    .filter((spec) => artifactsOffered(config, spec.name) && tagsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
-    .map((spec) => ({ ...spec, schema: z.strictObject(spec.schema ?? {}) }));
+    .filter((spec) => (listAhead || artifactsOffered(config, spec.name)) && tagsOffered(config, spec.name) && (!offered || offered.has(spec.name)))
+    .map((spec) => guardSessionTool({ ...spec, schema: z.strictObject(spec.schema ?? {}) }, listAhead));
 }

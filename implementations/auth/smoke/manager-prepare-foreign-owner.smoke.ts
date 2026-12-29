@@ -47,13 +47,13 @@ async function run(dir: string): Promise<void> {
   for (const owner of [ownerA, ownerB]) grantActor(dir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
   const auth = await createSpaceAuth(space);
   const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
-  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array }>();
+  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array; created: Date }>();
   const kv = {
     get: async (key: string) => rows.get(key) ?? null,
     put: async (key: string, value: Uint8Array, { previousSeq }: { previousSeq: number }) => {
       assert.equal(previousSeq, 0);
       assert.equal(rows.has(key), false);
-      rows.set(key, { operation: "PUT", revision: 1, value });
+      rows.set(key, { operation: "PUT", revision: 1, value, created: new Date() });
       return 1;
     },
   } as ManagerIssuanceDeps["authKv"];
@@ -65,7 +65,7 @@ async function run(dir: string): Promise<void> {
     server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
     authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
     registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => { signings++; return auth; },
-    composedSourceIsLive: unreachable, onConnection: undefined,
+    composedSourceIsLive: unreachable, readRunCredentialAdmission: unreachable, recordRunCaller: unreachable, onConnection: undefined,
   });
   const dispatchCtx = {
     space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,

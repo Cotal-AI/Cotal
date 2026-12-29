@@ -1,9 +1,10 @@
 /** The authority plane's managed-agent family: retained-agent validation, managed-agent enrollment and
  *  its verification, prepare-retirement, and the managed runtime check. */
-import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession } from "@cotal-ai/core";
+import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession, sessionTransferOf } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
+import { sessionTransferReceiver } from "./session-transfer-names.js";
 import { SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClientOpts } from "./authority-client.js";
@@ -12,9 +13,11 @@ import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
 import { assertManagedParentContinuity, assertParentAdmissionCeiling, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
 import type { IssuerSession, IssuedSourceRef } from "@cotal-ai/core";
-import { recordedParentProof, type HostedParentDeps, type HostedResult, type UidPolicy } from "./managed-hosted-admission.js";
-import { runParentAdmissionKey } from "./managed-parent-admission.js";
+import { matchesHostedStart, readAttestedRunAdmission, recordedParentProof, type HostedParentDeps, type HostedResult, type UidPolicy } from "./managed-hosted-admission.js";
+import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
 import { AttestedWriteRefusal, nothingWritten, writeAttestedManagedChild, type AttestedWriteDeps } from "./managed-attested-write.js";
+import { readAttemptReceipt } from "./managed-attempt-receipt.js";
+import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
 import type { KV } from "@nats-io/kv";
 
@@ -31,6 +34,7 @@ export interface ManagedAgentDeps {
   parentHandoffKv?: KV;
   claimUid: AttestedWriteDeps["claimUid"];
   takeObservedSpawnRequest: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
   readRunStarterAdmission: (runId: string) => Promise<Awaited<ReturnType<typeof readRunAdmission>>["admission"]>;
   deprovisionManagedFootprint: (owner: string, actor: string, lifecycleUid: string, memberChannels: string[]) => Promise<void>;
   managedRetirement: ReturnType<typeof managedRetirementAuthority>;
@@ -69,7 +73,8 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
       // ledger walk, and for a run also by the grant its admission froze (SPEC 13.6). The read is
       // the set the enrollment provisions; any other list the target omits is measured as empty.
       const t = r.target;
-      const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission });
+      const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: takeObservedSpawnRequest,
+        readAdmission: runId => readAttestedRunAdmission(readRunStarterAdmission, runId), liveAdmission: deps.liveAdmission });
       const { enabled } = await resolvePluginChannelState(space);
       const helper = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe: resolveReadAcl(t.subscribe ?? [], t.allowSubscribe, enabled), allowPublish: t.allowPublish ?? [], role: t.role };
       if (spawner.run !== undefined) {
@@ -78,7 +83,13 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, helper, enabled);
       }
       assertWithinSpawnerGrant(opts.dir, { ...helper, parent: spawner.parent }, "spawn", enabled);
-      return { request: r, parent: spawner.parent, attested: attestedSpawn(deps, r, spawner, helper, enabled) };
+      if (spawner.live && spawner.proof?.occurrence.kind === "issued-spawn")
+        recordIssuedParentAdmission(opts.dir, space, "spawn", spawner.proof.occurrence.subject, spawner.proof.caller);
+      const attested = attestedSpawn(deps, r, spawner, helper, enabled);
+      if (spawner.live && !attested)
+        throw new EpEnvelopeError("permission-denied", "The dedicated spawn requires the issuer's attested commit path.");
+      const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner.parent);
+      return { request: r, parent: spawner.parent, attested, ...(receiver && { receiver }) };
     },
     commitManagedAgentEnrollment: args => commitManagedAgentEnrollment(deps, args),
     verifyManagedAgentPrepareRetirement: async ({ owner, scope, request }) => {
@@ -104,16 +115,23 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
   };
 }
 
-/** True only for an enrollment of a served issued spawn, with no run, on a plane that holds the child handoff store, whose recorded parent admission matches the caller's current grant occurrence, holds the request within its ceiling and whose edge would verify: the commit could succeed. It reads only. */
+/** Check whether a served start has a recorded parent proof that would authorize an attested write. */
 function attestedSpawn(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>>,
   helper: Omit<Parameters<typeof assertWithinSpawnerGrant>[1], "parent">, enabled: boolean): boolean {
-  if (r.spawn === undefined || r.spawn.runId !== undefined || deps.parentHandoffKv === undefined) return false;
-  const recorded = recordedParentProof(deps.opts.dir, deps.space, spawner);
-  if (recorded?.proof.occurrence.kind !== "issued-spawn") return false;
-  const read = (owner: string, actor: string) => findActorUnified(deps.opts.dir, owner, actor);
+  if (r.spawn === undefined || deps.parentHandoffKv === undefined) return false;
+  const { space, opts: { dir } } = deps;
+  const recorded = recordedParentProof(dir, space, spawner);
+  if (!recorded || !matchesHostedStart(r.spawn, recorded.proof.occurrence)) return false;
+  const read = (owner: string, actor: string) => findActorUnified(dir, owner, actor);
   try {
+    const held = read(helper.owner, helper.actor);
+    if (chatSessionAliasPresent(dir, helper.owner, helper.actor)) return false;
+    if (held) {
+      const receipt = readAttemptReceipt(dir, space, r.spawn.served);
+      if (!receipt || receipt.lifecycleUid !== held.lifecycleUid) return false;
+    }
     assertParentAdmissionCeiling(recorded.proof.caller, recorded.ceiling, helper, enabled, assertWithinRunDelegation);
-    return captureManagedParent(read, deps.space, { ...helper, parent: spawner.parent, lifecycleUid: mintLifecycleUid() }, recorded.proof, enabled, assertWithinRunDelegation, deps.opts.dir) !== undefined;
+    return captureManagedParent(read, space, { ...helper, parent: spawner.parent, lifecycleUid: mintLifecycleUid() }, recorded.proof, enabled, assertWithinRunDelegation, dir) !== undefined;
   } catch (e) { if (e instanceof EpEnvelopeError || e instanceof SpawnerGrantRefusal) return false; throw e; }
 }
 
@@ -122,7 +140,7 @@ async function commitManagedAgentEnrollment(deps: ManagedAgentDeps, args: Parame
   if (deps.parentHandoffKv === undefined) throw new AttestedWriteRefusal("unavailable", "attested enrollment needs the child handoff store, which this plane does not hold", nothingWritten());
   return writeAttestedManagedChild({
     space: deps.space, dir: deps.opts.dir, proofSecret: deps.dataAccount.signingSeed, observeManagerGate: deps.observeLegacyManagerGate,
-    takeObservedSpawnRequest: deps.takeObservedSpawnRequest, readRunStarterAdmission: deps.readRunStarterAdmission, parentHandoffKv: deps.parentHandoffKv,
+    takeObservedSpawnRequest: deps.takeObservedSpawnRequest, liveAdmission: deps.liveAdmission, readRunStarterAdmission: deps.readRunStarterAdmission, parentHandoffKv: deps.parentHandoffKv,
     admitAndConsume: admitAndConsumeHostedParent,
     server: deps.server, issuerAuth: deps.issuerAuth, composedSourceIsLive: deps.composedSourceIsLive, resolvePluginChannelState: deps.resolvePluginChannelState,
     claimUid: deps.claimUid, serializedForAlias: deps.serializedForAlias, refuseIfFenced: deps.refuseIfFenced,
@@ -141,7 +159,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
   const subscribe = t.subscribe ?? [];
   // An omitted or empty read list reads the subscribe set, so the bound, the row and the
   // footprint all take the read set it resolves to.
-  const { lifecycleUid, row, allowSubscribe } = await serializedForAlias(opts.dir, owner, t.actor, async () => {
+  const { lifecycleUid, row, allowSubscribe, receiver } = await serializedForAlias(opts.dir, owner, t.actor, async () => {
         // The custody this enrollment attests: the instance the authorized request names, checked
         // against its current registration above. Never a field of the participant's target.
         const custody = { kind: "remote-manager" as const, instanceId: r.instanceId };
@@ -156,7 +174,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
         }
         const spawner = existing?.tokenHash === t.tokenHash ? undefined : await resolveRemoteSpawner({
-          request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission,
+           request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission, liveAdmission: deps.liveAdmission,
         });
         const { enabled } = await resolvePluginChannelState(space);
         const allowSubscribe = resolveReadAcl(subscribe, t.allowSubscribe, enabled);
@@ -169,6 +187,8 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           }
           assertWithinSpawnerGrant(opts.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
         }
+        const receiver = sessionTransferReceiver(opts.dir, owner, t.actor, spawner?.parent ?? existing?.parent ?? "");
+        const transfer = sessionTransferOf(t.actor);
         const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
           enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
         const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
@@ -182,7 +202,11 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             !await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild))) {
           throw new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
         }
-        const proof = await authorizeHostedParent(deps, r.spawn?.served, handoffChild, spawner, grant, enabled);
+         const proof = await authorizeHostedParent(deps, r.spawn?.served, handoffChild, spawner, grant, enabled);
+         if (spawner?.live) {
+           if (!proof) throw new EpEnvelopeError("permission-denied", "The dedicated spawn has no verified base parent evidence.");
+           await spawner.live.recheck();
+         }
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
         const decided = withManagedGrantTransaction(opts.dir, (tx) => {
@@ -232,8 +256,11 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             lifecycleUid,
             tokenHash: t.tokenHash,
             custody,
+            ...(transfer !== undefined ? { sessionTransfer: transfer } : {}),
           };
-          const row = tx.grantManaged(child, enabled, proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir));
+           const edge = proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir);
+           if (spawner.live && !edge) throw new EpEnvelopeError("permission-denied", "The dedicated spawn could not bind the helper to its verified parent chain.", undefined, "not-executed");
+           const row = tx.grantManaged(child, enabled, edge);
           return { lifecycleUid, row, wrote: true };
         });
         const { lifecycleUid, row } = decided;
@@ -254,7 +281,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
           throw e;
         }
         // The answer keeps the request's own spelling unless an edit took something from it.
-        return { lifecycleUid, row, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
+        return { lifecycleUid, row, receiver, allowSubscribe: allowSubscribe.every((channel) => patternInAllow(recorded, channel, enabled)) ? allowSubscribe : recorded };
   });
   return {
     v: 1,
@@ -276,6 +303,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
       allowSubscribe,
       allowPublish: row.allowPublish,
       agentBearerExchangeUrl,
+      ...(receiver && { receiver }),
     },
   };
 }
@@ -284,6 +312,8 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
 async function admitHostedParent(deps: HostedParentDeps, kv: NonNullable<HostedParentDeps["parentHandoffKv"]>, served: string, handoffChild: unknown,
   spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>> | undefined, grant: Parameters<typeof assertParentAdmissionCeiling>[2], enabled: boolean) {
   const { opts: { dir }, space, server, issuerAuth } = deps;
+  if (spawner?.live && spawner.proof?.occurrence.kind === "issued-spawn")
+    recordIssuedParentAdmission(dir, space, "spawn", served, spawner.proof.caller);
   const recorded = recordedParentProof(dir, space, spawner);
   if (!recorded) return undefined;
   const { proof, ceiling } = recorded;
@@ -293,6 +323,7 @@ async function admitHostedParent(deps: HostedParentDeps, kv: NonNullable<HostedP
       const subject = proof.occurrence.subject;
       await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session =>
         verifyIssuedSpawnDelegation(session.store, deps.composedSourceIsLive(session), space, proof.caller, subject));
+      await spawner?.live?.recheck();
       return true;
     }
     if (!spawner?.run) return false;
@@ -331,6 +362,7 @@ export async function admitAndConsumeHostedParent(deps: HostedParentDeps, served
     claim = "held";
   }
   try {
+    await spawner?.live?.claim();
     if (await consumeChildHandoff(kv, deps.space, served)) return { outcome: "spent", proof };
     return { outcome: await childHandoffWasConsumed(kv, deps.space, served) ? "already-consumed" : "consume-failed", claim };
   } catch (error) {

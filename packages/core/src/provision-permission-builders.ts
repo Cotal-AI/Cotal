@@ -6,6 +6,7 @@ import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, isTransferStream } from "./subjects.js";
 import { DEV_OWNER, spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, artifactsSharerCallerCapabilities, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epReservedDescribeGrantRows, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, MANAGER_AGENT_APPS_SCOPE, MANAGER_AGENT_SKILLS_SCOPE, isSkillsOnlyScope, MANAGER_SKILL_COMMANDS, type EpCapability } from "./endpoint-grants.js";
+import { sessionTransferCallerCapabilities, sessionTransferOf } from "./session-transfer.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
 import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
@@ -61,7 +62,7 @@ export function channelHistoryRows(reader: string, routes: readonly ChannelRoute
  * lists the caller's own agents: the Manager bounds it to the caller's owner unless the caller
  * holds admin. The standing spawn set carries none of them, because it reaches every manager in
  * the space through the class rail. */
-const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list-dir", "harness-commands", "ps"] as const);
+export const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list-dir", "harness-commands", "ps"] as const);
 
 /** The reads a person's own manager view carries whatever their scope (SPEC 13.21): `inspect`
  * resolves a seat's name before every seat command, and `ps` lists their agents. The Manager bounds
@@ -69,9 +70,9 @@ const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list
 const PERSON_VIEW_READS = Object.freeze(["inspect", "ps"] as const);
 
 /** The saved-session read a person's own manager view carries when it also holds `spawn` (Manager
- * revision 59). Only an interactive ledger row mints it: a managed seat, a static mint and the
- * operator instruments never hold it, and the Manager answers it only for the owner it runs for. */
-const PERSON_SESSION_READS = Object.freeze(["harness-sessions"] as const);
+ * revision 59), and the two commands that move such a session to another of their computers. Only an interactive ledger row mints it: a managed seat, a static mint and the
+ * operator instruments never hold one, and the Manager answers them only for the owner it runs for. */
+const PERSON_SESSION_COMMANDS = Object.freeze(["harness-sessions", "chat-receive", "chat-send"] as const);
 
 /** The person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21): its inbox,
  *  the `owner` row for each command the agent cluster admits with that word, and the reply read. It
@@ -95,6 +96,17 @@ export function fileSharerPermissions(space: string, pr: MintPrincipal): Record<
   if (pr.owner !== DEV_OWNER) throw new Error(`permissionsFor(file-sharer): it is made only under the owner "${DEV_OWNER}", which no sign-in gives (SPEC 13.23)`);
   if (!pr.lifecycleUid) throw new Error("permissionsFor(file-sharer): a lifecycleUid is required: the caller rows name it (SPEC 13.23)");
   const own = epCallerGrantRows(space, artifactsSharerCallerCapabilities(), { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
+  return { pub: { allow: [...own.pub, `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
+}
+
+/** One name of a saved session's transfer (SPEC 13.22): its inbox, a request row for each command of its side, the
+ *  reply read, and the contract read by digest that every caller holds. It holds no presence, message, channel or
+ *  serve row, so it is no agent on the mesh. */
+export function sessionTransferPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  const transfer = sessionTransferOf(pr.actor);
+  if (!transfer) throw new Error("permissionsFor(session-transfer): the name is not one of a session transfer (SPEC 13.22)");
+  if (!pr.lifecycleUid) throw new Error("permissionsFor(session-transfer): a lifecycleUid is required: the caller rows name it (SPEC 13.22)");
+  const own = epCallerGrantRows(space, sessionTransferCallerCapabilities(transfer.side), { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) });
   return { pub: { allow: [...own.pub, `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`, ...own.sub] } };
 }
 
@@ -132,7 +144,7 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
       ? [...personSeatCapabilities(pr.owner), ...PERSON_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))]
       : []),
     ...(opts.ledgerKind === "interactive" && caps.includes("spawn")
-      ? PERSON_SESSION_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))
+      ? PERSON_SESSION_COMMANDS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))
       : []),
   ];
   const caller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) }, opts);

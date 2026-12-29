@@ -55,7 +55,7 @@ registry.register(
     connector: { name: "chats", title: "Set up chats", explain: "Not offered here.", run() { appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ offchat: true }) + "\\n"); return "ran"; } },
     status: () => [{ action: "connector", label: "Chats", state: "off", text: "not supported on this platform" }] });
 registry.register(
-  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, launchObstacle: () => JSON.parse(process.env.CHAT_OBSTACLE ?? "null") ?? undefined, buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
+  { kind: "connector", name: "fakechat", requires: ["fakechat-bin"], setup: ref, launchObstacle: async found => (process.env.CHAT_OBSTACLE_FOUND ? { reason: JSON.stringify(found) } : JSON.parse(process.env.CHAT_OBSTACLE ?? "null") ?? undefined), buildLaunch: () => ({ command: "fakechat-bin", args: [] }) },
   { kind: "connector-setup", name: "fakechat", requires: ["fakechat-bin"],
     // The window between the handler's one resolution and building the run's input: the daemon asks available() there, so removing the
     // space's record here is what a second lookup would see. Only the fixture's own variable and an existing file trigger it.
@@ -130,11 +130,14 @@ try {
   // What the connector says is in the way of its agents here. Only a setting that the app knows makes it certain.
   const said = "A setting is in the way.", standsIn = (apps: unknown) => Object.fromEntries((apps as Array<{ name: string; obstacle?: unknown }>).map(({ name, obstacle }) => [name, obstacle]));
   check(standsIn(rows).fakechat === undefined && standsIn(rows).offchat === undefined, `an app whose connector knows of nothing, or can't say, lists nothing: ${JSON.stringify(standsIn(rows))}`);
-  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined], [{ reason: " ", setting: "windows-developer-mode" }, undefined]]) {
+  for (const [given, shown] of [[{ reason: said, setting: "windows-developer-mode" }, { reason: said, setting: "windows-developer-mode" }], [{ reason: said }, { reason: said }], [{ reason: said, setting: "another", url: "https://x.example" }, { reason: said }], [{ reason: said, command: { run: "sudo true", effect: "It allows it.", undo: "sudo false" } }, { reason: said }], [{ setting: "windows-developer-mode" }, undefined], [{ reason: " ", setting: "windows-developer-mode" }, undefined]]) {
     env = { ...baseEnvWithService(), CHAT_OBSTACLE: JSON.stringify(given) };
     const obstacle = standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat;
     check(JSON.stringify(obstacle) === JSON.stringify(shown), `the list carries what the connector says is in the way (${Object.keys(given!).join(", ")}): ${JSON.stringify(obstacle)}`);
   }
+  env = { ...baseEnvWithService(), CHAT_OBSTACLE_FOUND: "1" };
+  const found = JSON.parse((standsIn(last(await request({ op: "agent-apps" })).result?.apps).fakechat as { reason: string }).reason) as { resolvedBinaries: Record<string, string>; resolvedPath: string };
+  check(JSON.stringify(found.resolvedBinaries) === JSON.stringify({ "fakechat-bin": join(appBin, "fakechat-bin") }) && found.resolvedPath.split(":").includes(appBin), `the connector hears which programs were found: ${JSON.stringify(found)}`);
   env = baseEnvWithService();
 
   const setup = last(await request({ op: "agent-app-setup", name: "fakechat" }));
@@ -190,6 +193,24 @@ try {
   const refused = last(await request({ op: "agent-app-setup", name: "no-such-app" }));
   check(!refused.ok && refused.error?.code === "TARGET_NOT_FOUND", `an unknown app is refused: ${JSON.stringify(refused)}`);
   check(ran().length === 2, "an unknown app is refused and added no run: two runs in total");
+
+  // A command that an administrator is asked to run comes only from Cotal's own connector.
+  const official = join(manifest, "node_modules", "@cotal-ai", "connector-codex"), command = { run: "sudo true", effect: "It allows it.", undo: "sudo false" };
+  mkdirSync(join(official, "node_modules", "@cotal-ai"), { recursive: true, mode: 0o700 });
+  symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(official, "node_modules", "@cotal-ai", "core"));
+  writeFileSync(join(official, "package.json"), JSON.stringify({ name: "@cotal-ai/connector-codex", version: "0.0.0", type: "module" }));
+  writeFileSync(join(official, "index.js"), `import { registry } from "@cotal-ai/core";
+const ref = { kind: "connector-setup", name: "codex" };
+registry.register({ kind: "connector", name: "codex", requires: ["codex"], setup: ref, launchObstacle: async () => (${JSON.stringify({ reason: said, command })}), buildLaunch: () => ({ command: "codex", args: [] }) },
+  { ...ref, requires: ["codex"], connector: { name: "chats", title: "Set up chats", explain: "Not run here.", run: () => "ran" } });
+`);
+  writeFileSync(join(appBin, "codex"), "#!/bin/sh\necho 0.180.0\n", { mode: 0o755 });
+  const saved = JSON.parse(readFileSync(join(manifest, "extensions.json"), "utf8")) as { extensions: { pkg: string }[] };
+  writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [saved.extensions.find(item => item.pkg === "@fixture/chat"), {
+    pkg: "@cotal-ai/connector-codex", version: "0.0.0", spec: "@cotal-ai/connector-codex@0.0.0", provides: [{ kind: "connector", name: "codex" }, { kind: "connector-setup", name: "codex" }], commands: [],
+    connectors: [{ name: "codex", requires: ["codex"], eventPlane: false, setup: { kind: "connector-setup", name: "codex" } }] }] }));
+  const ours = standsIn(last(await request({ op: "agent-apps" })).result?.apps).codex;
+  check(JSON.stringify(ours) === JSON.stringify({ reason: said, command }), `the list carries the command that Cotal's own connector gives: ${JSON.stringify(ours)}`);
   console.log(`daemon-desktop-agent-app-setup: ${checks} checks passed`);
 } catch (error) {
   console.log(`FAILED: ${String(error instanceof Error ? error.message : error).split("\n")[0]}`);

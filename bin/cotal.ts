@@ -207,6 +207,16 @@ function executionLaunchEntry(root: string, entry: string): string {
   return logical;
 }
 
+/** Whether this start came through npm's own `cotal` command for this copy, a link that leads straight to it. npm 12 leaves out the start file that would say so with a
+ *  marker. The background service, a Manager and an agent start `dist/cotal.js` itself. The shell installer's launcher starts a link of the same shape: its prefix is the
+ *  one with the Node the launcher starts, and that copy, which has its own update and its own launcher, is never handed over. */
+export function npmCommandLink(root: string, entry: string): boolean {
+  try {
+    const modules = dirname(realpathSync.native(root)), prefix = dirname(dirname(modules));
+    return !existsSync(join(prefix, "nodebin", "node")) && lstatSync(resolve(entry)).isSymbolicLink() && executionLaunchEntry(root, entry) === join(prefix, "bin", "cotal");
+  } catch { return false; }
+}
+
 function rawExecutionLaunchBinding(root: string, entry: string): NonNullable<ExecutionDescriptor["launch"]> {
   const logical = resolve(entry), physical = realpathSync.native(logical);
   const canonicalRoot = realpathSync.native(root);
@@ -798,9 +808,10 @@ export function npmHandover(io: HandoverIo, marked: boolean): { command: string 
 }
 
 /** Run the app's command in place of this process when {@link npmHandover} says so: the same process id, terminal, input and arguments, and the
- *  app's exit code. The marker is removed first, so nothing this process starts, and not the app either, can hand over again. */
-export function handOverToApp(io: HandoverIo): void {
-  const marked = io.env.COTAL_NPM_COMMAND === "1";
+ *  app's exit code. The marker is removed first, so nothing this process starts, and not the app either, can hand over again. `linked` stands for the
+ *  marker where npm's command leads here directly. */
+export function handOverToApp(io: HandoverIo, linked = false): void {
+  const marked = linked || io.env.COTAL_NPM_COMMAND === "1";
   delete io.env.COTAL_NPM_COMMAND;
   let decision: ReturnType<typeof npmHandover>;
   try { decision = npmHandover(io, marked); } catch { return; }
@@ -842,9 +853,10 @@ export function startExecutionProgram(): void {
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
   const direct = startedHere();
   if (direct && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
+  const linked = direct && npmCommandLink(packageRoot, process.argv[1]!);
   const handOver = (selectedRoot: string, runs: boolean): void => {
-    // Looking up this account's home folder can fail, so only a start that npm's command marked does it.
-    try { if (process.platform === "linux" && process.env.COTAL_NPM_COMMAND === "1") handOverToApp(handoverIo(packageRoot, selectedRoot, runs)); }
+    // Looking up this account's home folder can fail, so only a start through npm's command does it.
+    try { if (process.platform === "linux" && (linked || process.env.COTAL_NPM_COMMAND === "1")) handOverToApp(handoverIo(packageRoot, selectedRoot, runs), linked); }
     catch { /* It goes on as without the app: this copy runs, or says why it can't. */ }
     delete process.env.COTAL_NPM_COMMAND;
   };
@@ -865,7 +877,8 @@ export function startExecutionProgram(): void {
         value: JSON.parse(readFileSync(join(selected.root, "package.json"), "utf8")).version,
       });
     }
-    if (selected.retained || !direct) process.argv[1] = join(selected.root, "dist", "cotal.js");
+    // A program that this one starts with its own path must not come through npm's command again.
+    if (selected.retained || !direct || linked) process.argv[1] = join(selected.root, "dist", "cotal.js");
     void import(pathToFileURL(selected.entry).href);
   }
 }

@@ -25,6 +25,10 @@ const none = [app("claude", "Claude Code", "missing", { install: { source: "clau
 
 /** A signed-in Codex, set up for the person's own chats, with something in the way of its agents. */
 const blocked = obstacle => app("codex", "Codex", "signed-in", { maker: "OpenAI", version: "0.182.0", obstacle, chats: { title: "Set up chats", explain: "Adds the Cotal tools to the Codex chats you open yourself.", rows: [{ action: "connector", label: "Chats", state: "off", text: "not set up" }], setup: true } });
+/** What Codex's connector says on Ubuntu 24.04, for the Codex that OpenAI's installer puts there. */
+const SANDBOX = { reason: "Codex agents can't start on this computer yet. Codex runs their commands in a sandbox, and this system doesn't let it make one.", command: {
+  run: "printf '%s\\n' 'abi <abi/4.0>,' 'profile cotal-codex-1000 \"/home/ada/.codex/packages/standalone/releases/*/bin/codex\" flags=(unconfined) {' '  userns,' '}' | sudo dd of=/etc/apparmor.d/cotal-codex-1000 conv=excl status=none && sudo apparmor_parser -r /etc/apparmor.d/cotal-codex-1000",
+  effect: JSON.parse(/effect: (".*"),/.exec(readFileSync(new URL("../../../extensions/connector-codex/src/sandbox-permission.ts", import.meta.url), "utf8"))[1]), undo: "sudo apparmor_parser -R /etc/apparmor.d/cotal-codex-1000; sudo rm /etc/apparmor.d/cotal-codex-1000" } };
 const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
 
 /** The same, once Claude Code was installed. */
@@ -258,6 +262,11 @@ export const scenes = [
     await waitForText("couldn't check whether Windows")(page);
     if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("a setting is offered that nobody knows to be in the way");
   } },
+  { name: "apps-linux-sandbox", native: { ...working, platform: "linux", apps: [apps[0], blocked(SANDBOX), ...none.slice(2)] }, act: apps_, expect: async page => {
+    await waitForText("doesn't let it make one.")(page);
+    await waitForText(SANDBOX.command.effect)(page);
+    for (const name of ["Copy the command that allows it: Codex", "Copy the command that takes it back: Codex"]) if (await page.getByRole("button", { name }).count() !== 1) throw new Error(`there is no button "${name}"`);
+  } },
   { name: "codex-replace-asks", native: { ...working, platform: "win32", apps: none, refusals: { "agent-app-install": { code: "OPERATION_FAILED", message: "Older Codex.", native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: "C:\\Users\\ada\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin" } } } } }, act: steps(apps_, press("button", "Install: Codex")), expect: waitForText("The older Codex is in") },
   { name: "chats-ask-which-space", native: { ...working, apps: [app("claude", "Claude Code", "signed-in", { version: "2.1.332", chats: { title: "Your own chats", setup: true, rows: [{ action: "connector", state: "off" }] } }), ...none.slice(1)], status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] } }, act: steps(apps_, press("button", /Set up chats/)), expect: waitForText("Which space should your chats"), waits: true },
   { name: "apps-other-copy", native: { ...working, replies: { "agent-apps": { management: "other-copy", serviceOwner: { kind: "cli" }, apps } } }, act: apps_, expect: waitForText("Another copy of Cotal") },
@@ -278,8 +287,8 @@ export const scenes = [
   // An account without a name, whose server is gone.
   ...["settings-account-gone", "settings-sign-out-unconfirmed"].map((name, at) => ({ name, native: { ...working, status: { ...working.status, account: { ...gone, accounts: [gone, account([connected])] } },
     replies: { "logout-review": { kind: "logout-review", idp: GONE, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { kind: "logout", serverRevoked: false, localLoginCleared: true, removedRegistrations: [] } } },
-    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/)) : settings, expect: async page => {
-      await (at ? page.getByText("127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
+    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/), page => page.evaluate(account => window.__status({ account }), working.status.account)) : settings, expect: async page => {
+      await (at ? page.getByText("To sign in there again, choose Add account in Settings and enter http://127.0.0.1:4780.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
       if (await page.getByText(gone.sub).count()) throw new Error("an account's id is shown");
     } })),
   { name: "settings-remove-spaces-asks", native: { ...working, status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] }, reviews: { acme: ["reviewer"], launch: [] } }, act: steps(settings, press("button", "Turn off spaces: Cotal Cloud")), expect: waitForText("Turn off your spaces at Cotal Cloud"), waits: true },
@@ -343,6 +352,12 @@ export const scenes = [
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
     if (await page.locator("main").getByText("sign in again").count()) throw new Error("the account still asks for a sign-in");
+  } },
+  // The file can be read again. The form that was open doesn't come back by itself.
+  { name: "settings-accounts-read-again", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] }),
+    waitForText("Cotal can't read your saved accounts"), page => page.evaluate(account => window.__status({ account }), working.status.account)), expect: async page => {
+    await page.getByRole("button", { name: "Add account" }).waitFor();
+    if (await page.getByLabel("Web address").count()) throw new Error("the form came back by itself");
   } },
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);

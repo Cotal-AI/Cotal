@@ -502,7 +502,7 @@
       "post": {
         "operationId": "auth-host-verify-enrollment",
         "summary": "Verify a managed agent host decision",
-        "description": "Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. An enrollment answers attested, which is true only for a served issued spawn with no run whose recorded parent admission matches the caller's current grant. Reading it writes nothing. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label writes are refused and it keeps its other access. A later grant to the same parent does not restore it.",
+        "description": "Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. A served issued spawn or an admitted workflow run's spawn can be attested when its recorded parent admission matches the starter's current grant and the name is free or already held by this start. An attested value of true means the start has recorded proof for an attested enrollment; the agent's permission to use tags is checked again on every call. Reading attested writes nothing. For the source's name of a session transfer an enrollment also answers receiver, the computer that this host recorded as the one that waits for the chat, and the host platform hands it to the Manager with the enrollment. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label edits and lists are refused and it keeps its other access. A later grant to the same parent does not restore it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -594,7 +594,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -621,7 +626,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -704,7 +714,35 @@
                         },
                         "attested": {
                           "type": "boolean",
-                          "description": "True only for a served issued spawn with no run whose recorded parent admission matches the caller's current grant. A host that predates the field leaves it out, which reads as false."
+                          "description": "True only for a served issued spawn or an admitted workflow run's spawn whose recorded parent admission matches the starter's current grant and the name is free or already held by this start. Tag permission is checked again on every call. A host that predates the field leaves it out, which reads as false."
+                        },
+                        "receiver": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "Present only for the source's name of a session transfer: the computer that this host recorded as the one that waits for the chat.",
+                          "properties": {
+                            "transfer": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{32}$"
+                            },
+                            "owner": {
+                              "type": "string"
+                            },
+                            "instanceId": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9]{26,32}$"
+                            },
+                            "lifecycleUid": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9]{26,32}$"
+                            }
+                          },
+                          "required": [
+                            "transfer",
+                            "owner",
+                            "instanceId",
+                            "lifecycleUid"
+                          ]
                         }
                       },
                       "required": [
@@ -872,7 +910,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -889,7 +932,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -900,11 +948,23 @@
             }
           },
           "503": {
-            "description": "A commit refusal with the code unavailable: the claim, the consume or the write did not complete, and state says what is unknown.",
+            "description": "State the door needs could not be read, for example at the first read of the run's admission. A refused commit carries code and state; the claim, the consume or the write may also not have completed, and state says what is unknown.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CommitRefusal"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/CommitRefusal"
+                    }
+                  ]
                 }
               }
             }

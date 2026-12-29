@@ -440,8 +440,9 @@ input that is not valid refuses the same way, naming each field and why: the act
 `artifacts`, `artifacts-read`, `run`, `spawn`, `supervise`, `tags` and `role:<r>`. Nothing is written. A channel needs no creation, so a grant may name one
 that has no message or registry entry yet.
 You can grant `tags` to an agent. A Manager-started agent can list and edit display labels with its
-own credential using `cotal_tags`. Every start in its chain must be an issued spawn up to a live,
-signed-in session of the same owner. The agent and each link need `tags` and channel read access.
+own credential using `cotal_tags`. Every start in its chain must be an issued spawn or a start by a
+workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags`
+and channel read access.
 A started agent reads the tool details of another person's agent only when every starter, up to an administrator or the top of its chain, holds that exact event channel.
 Where it gets the activity alone, `actor list` and `auth grants` mark the channel `(activity only)`, and JSON names it in `activityOnlySubscribe`.
 When you start an agent in a terminal, on a space this computer hosts with sign-in, the command also names the channels that give it only the activity.

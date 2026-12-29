@@ -5,7 +5,8 @@ import { z } from "zod";
 import { afterRecallMark, AUTOMATIC_QUEUE_STALL_MS, type MeshAgent, type InboxItem, type InboxScope } from "./agent.js";
 import { attributionSafe, fmtDeliveryItem, fmtFrom } from "./framing.js";
 import type { AgentConfig } from "./config.js";
-import { ok, type CotalToolSpecDecl, type ToolCall, type ToolResult } from "./tool-specs-shared.js";
+import { discardHistory } from "./inbox-discard.js";
+import { err, ok, type CotalToolSpecDecl, type ToolCall, type ToolResult } from "./tool-specs-shared.js";
 
 /** A notice that does not take, hold, or acknowledge any queued delivery. */
 export function stalledInboxNotice(agent: MeshAgent): string | undefined {
@@ -397,6 +398,23 @@ function oneReadAtATime<A>(
   };
 }
 
+interface InboxArgs { peek?: boolean; scope?: "pull-only"; discard?: "history"; channel?: string }
+type InboxRun = (agent: MeshAgent, config: AgentConfig, args: InboxArgs, call?: ToolCall) => Promise<ToolResult>;
+
+/** `read`, and beside it the discard, which waits its turn among the reads. What it may clear is listed when the call starts, so a post
+ *  that arrives while it waits stays. It leaves the notices about lost posts for the next read. */
+function withDiscard(read: InboxRun): InboxRun {
+  const clear = oneReadAtATime<{ listed: ReadonlySet<string>; channel?: string }>(async (agent, _config, { listed, channel }, call) =>
+    ok(call?.signal?.aborted ? "Nothing was cleared, because the caller had gone."
+      : [inboxConnectionWarning(agent), discardHistory(agent, listed, channel)].filter(Boolean).join("\n\n")));
+  return async (agent, config, args, call) => {
+    if (args.discard && args.peek) return err("cotal_inbox takes peek or discard, not both: peek shows without clearing, discard clears without showing.");
+    if (args.channel !== undefined && !args.discard) return err('channel limits a discard, so pass it together with discard: "history".');
+    if (!args.discard) return read(agent, config, args, call);
+    return clear(agent, config, { listed: new Set(agent.inboxKeys()), channel: args.channel }, call);
+  };
+}
+
 /** The read position for an oversized message, after dropping positions of messages no longer offered. */
 function partCursor(agent: MeshAgent, offered: readonly InboxItem[]): Map<string, number> {
   let m = partOffsets.get(agent);
@@ -601,13 +619,15 @@ export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => str
       name: "cotal_inbox",
       title: "Cotal: read incoming messages",
       description:
-        "Read messages other agents have sent you since you last checked: channel broadcasts, direct messages, and role requests. It clears ONLY what it actually returns to you (nothing at all when peek is true), and one call carries at most a receivable window: direct messages and role requests first, then a current mention of you, then other channel traffic, with replayed history last. A peek shows a current mention of you before older direct messages too, and still clears nothing. A peek shows a newer direct message or role request before an older one that fills that window, and still clears nothing. When the window holds a mention back, the reply says so. Anything that does not fit stays buffered and is named in the reply, so call again for the next batch. A single message larger than one whole response is delivered in parts: once no smaller mail is waiting, each call carries the next part of it, a peek shows the current part without moving on, and the message is cleared only after its last part goes out. In focus mode it also pulls back the channel chatter held since you entered focus. If exclusion tracking makes a channel's focus recall unsafe, new non-historical mentions on that unmuted channel wake to pull their buffered bodies, never automatic injection, including on quiet channels. Ambient handling is unchanged, and the incomplete-recall warning still names unsafe channels. " +
+        "Read messages other agents have sent you since you last checked: channel broadcasts, direct messages, and role requests. It clears ONLY what it actually returns to you, and nothing at all when peek is true. The one exception is discard: it clears old channel posts without returning them. One call carries at most a receivable window: direct messages and role requests first, then a current mention of you, then other channel traffic, with replayed history last. A peek shows a current mention of you before older direct messages too, and still clears nothing. A peek shows a newer direct message or role request before an older one that fills that window, and still clears nothing. When the window holds a mention back, the reply says so. Anything that does not fit stays buffered and is named in the reply, so call again for the next batch. A single message larger than one whole response is delivered in parts: once no smaller mail is waiting, each call carries the next part of it, a peek shows the current part without moving on, and the message is cleared only after its last part goes out. In focus mode it also pulls back the channel chatter held since you entered focus. If exclusion tracking makes a channel's focus recall unsafe, new non-historical mentions on that unmuted channel wake to pull their buffered bodies, never automatic injection, including on quiet channels. Ambient handling is unchanged, and the incomplete-recall warning still names unsafe channels. " +
         "When the connection is not ready, the reply says so and still returns locally buffered messages; an empty local buffer does not prove no new mesh messages exist. Exhausted channel drop tracking is reported even with an empty inbox; non-historical mentions on unmuted channels wake to pull their buffered bodies while ambient traffic stays suppressed. " +
         "If your stored copies reached their limit, 1000 unless an operator set another, the reply says earlier channel posts may have been dropped and that channel history may still hold them. If the local inbox fills and drops unread channel posts, the reply tells you how many it omitted and that channel history may still hold them. A peek keeps these notices for the next read.",
       schema: {
         peek: z.boolean().optional().describe("If true, show messages without clearing them."),
+        discard: z.enum(["history"]).optional().describe("\"history\" clears the old channel posts from your inbox without showing them. The answer says how many were cleared, names up to five of their channels, and counts what still waits. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived, except a stored post whose sender time is newer than that. They stay in the channel's history as long as the channel keeps them, but no cotal_* tool reads it. Direct messages, role requests and new posts stay in your inbox."),
+        channel: z.string().min(1).optional().describe("With discard: only the old posts of this channel."),
       },
-      run: oneReadAtATime(async (agent, _config, { peek, scope }: { peek?: boolean; scope?: "pull-only" }, call) => {
+      run: withDiscard(oneReadAtATime(async (agent, _config, { peek, scope }: InboxArgs, call) => {
         // A host that owns automatic delivery restricts clearing reads to pull-only. A peek clears
         // nothing, so it may show that queue too: the host still delivers and acks it at the boundary.
         const pulls = scope !== undefined && peek !== true;
@@ -785,7 +805,7 @@ export function inboxToolSpecs(emptyInboxNote?: (read: readonly string[]) => str
           void stuck;
         }
         return reply(text);
-      }),
+      })),
     },
   ];
 }

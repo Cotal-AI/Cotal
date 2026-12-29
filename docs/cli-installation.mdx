@@ -399,7 +399,7 @@ The setting applies to everyone who uses Cotal on the computer. From a terminal,
 newer version, and nothing installs until someone updates.
 
 On RPM systems the updater works with DNF5, and with DNF4 from version 4.20, the DNF of Enterprise Linux 10 (tested on AlmaLinux,
-Rocky Linux and CentOS Stream 10). With another DNF it installs nothing: Settings can ask for DNF although the system has one, and
+Rocky Linux and CentOS Stream 10). With another DNF it installs nothing: Settings says that Cotal needs DNF 4.20 or newer, and
 `cotal update --self` reports "The update didn’t start."
 An app from before DNF4 support behaves the same on Enterprise Linux 10 until you install a newer package that has it once by hand.
 On DNF4 a version lock counts even when its `versionlock` plugin is switched off in the plugin's own settings.

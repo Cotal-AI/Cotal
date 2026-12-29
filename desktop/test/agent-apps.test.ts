@@ -113,7 +113,7 @@ test("a row says when Cotal uses the desktop app's copy, and when it can't tell 
 
 test("an app whose agents can't start on this system offers nothing, installed or not", () => {
   const jcode = app("jcode", "missing", { title: "Jcode", unmanaged: "never" }), hermes = app("hermes", "missing", { title: "Hermes", unmanaged: "terminal" });
-  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows."], [hermes, "On Windows, Cotal can't start Hermes agents. Start them yourself in a terminal."]] as [AgentApp, string][])
+  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows. The other apps in this list don't need it."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows. The other apps in this list don't need it."], [hermes, "On Windows, Cotal can't start Hermes agents. Start them yourself in a terminal."]] as [AgentApp, string][])
     assert.deepEqual(appStatus(row, "win32"), { tone: "off", text });
   assert.equal(appStatus({ ...jcode, unmanaged: undefined }, "win32").action?.kind, "install", "control");
   assert.equal(suggestedApp([jcode, hermes]), undefined, "and it is never the one to begin with");
@@ -134,6 +134,12 @@ test("a sign-in that its agents can't use isn't ready, and neither is one that n
   for (const [platform, obstacle] of [["darwin", certain], ["linux", certain], ["win32", other]] as const) for (const state of ["signed-in", "installed"] as const) {
     const shown = appStatus(app("codex", state, { obstacle }), platform);
     assert.deepEqual([shown.tone, shown.obstacle], ["installed", { reason: certain.reason }], `${platform} ${obstacle.setting} ${state}`);
+  }
+  // What an administrator can run is as certain, on every system.
+  const allowed = { reason: "This system doesn't let Codex make its sandbox.", command: { run: "sudo a", effect: "It allows it.", undo: "sudo b" } };
+  for (const state of ["signed-in", "installed", "signed-out"] as const) {
+    const shown = appStatus(app("codex", state, { obstacle: allowed }), "linux");
+    assert.deepEqual([shown.tone, shown.obstacle], ["warn", allowed], state);
   }
   // Another step comes first there, and it says nothing about starting agents.
   assert.equal(appStatus(app("codex", "signed-in", { obstacle: certain, pendingCodexUpdate: "C:\\Codex" }), "win32").obstacle, undefined);

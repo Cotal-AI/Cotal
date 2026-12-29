@@ -496,7 +496,8 @@ export function App({
       void deleteChannel({ ...controlCtx, space: ep.space }, c.channel).then((r) => {
         if (!r.ok) return setNotice(`delchan: ${r.error}`);
         discardChatHistory(c.channel);
-        setNotice(`deleted #${c.channel} · ${r.purged} messages purged`);
+        const labels = r.displayLabels === "cleared" ? "cleared" : r.displayLabels === "restored-empty" ? "none (restored store is read-only)" : "none to clear";
+        setNotice(`deleted #${c.channel} · ${r.purged} messages purged · display labels: ${labels}`);
         setActiveChannel((ch) => (ch === c.channel ? null : ch));
       });
     }

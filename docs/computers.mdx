@@ -64,6 +64,8 @@ Signing out also works when the account's server is gone or doesn't confirm it. 
 
 In Cloud, **Computers** reports status for the space you selected. A computer on your account may not be enabled in that space.
 
+If two copies of Cotal run on one machine, for example under two user accounts, each is a computer of its own there. To let your account show them together, each copy reports two codes: one for the machine and one for its current start. They are made from the system's machine ID and your account, so they don't reveal the ID, and nobody can match them with another account's. They grant nothing.
+
 Agent app installation and maintenance run as the account that enrolled the background service.
 They do not request administrator access or install an app for other operating-system accounts.
 Cotal offers Update or Remove only when the installed connector declares the maker's procedure for
@@ -112,6 +114,6 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 - The folder picker browses the agent's computer, not the one with your browser open.
 - **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.
 - For standalone Claude Code and Codex, **Sign out** affects the sign-in your terminal uses on this computer. Cotal asks before stopping the affected agents and checks for remaining sign-ins and running agents afterwards. To use another account, choose **Sign in** afterwards. Agents have no command to sign out of these apps. If `CLAUDE_CONFIG_DIR` is set for the background service, Cotal doesn't sign out Claude Code and says so: sign out in a terminal with the same setting.
-- Agents run in the command-line apps listed there. If Claude Code isn't installed, Cotal uses the copy that the Claude desktop app downloads when you first open **Code** in it. If Codex isn't installed, it uses the one inside the ChatGPT desktop app on macOS and Linux. On Windows, Cotal doesn't use the ChatGPT desktop app yet.
+- Agents run in the command-line apps listed there. If Claude Code isn't installed, Cotal uses the copy that the Claude desktop app downloads when you first open **Code** in it. If Codex isn't installed, it uses the one inside the ChatGPT desktop app on macOS and Linux. If Codex isn't installed on Windows, install it in **Agent apps**. Cotal can't use the ChatGPT desktop app there yet.
 - If Desktop couldn't check an app's sign-in, choose **Check again** on its row.
 - After you install an agent app, your spaces can use it once the running agents finish and Cotal is done with the other agent apps. **Agent apps** says so while it waits.

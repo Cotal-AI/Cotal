@@ -25,6 +25,7 @@
  */
 import {
   ARTIFACTS_ENDPOINT, artifactsClusterArtifacts, artifactsContractArtifactValues, credsClaims, describeEndpoint, DEV_OWNER, dialerFor, drainAndClose,
+  LIVE_CHANNEL_ENDPOINT, liveChannelContracts,
   mintCreds, mintLifecycleUid, newIdentity, standaloneConnectOpts, type ControlReply, type Profile, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
@@ -66,7 +67,14 @@ export const DAEMON_ENDPOINT_BOOTSTRAPS: Readonly<Record<string, () => DaemonEnd
       { profile: "artifact-sweeper" as const, kind: ARTIFACT_SWEEPER_CREDS_KIND },
     ],
   }),
+  [LIVE_CHANNEL_ENDPOINT]: () => liveChannelBootstrap(),
 });
+
+/** Use the same explicit post switch as the hosted Delivery service. */
+export function liveChannelBootstrap(post = false, ask = false): DaemonEndpointBootstrap {
+  const { cluster, artifactValues } = liveChannelContracts(post, ask);
+  return { endpoint: LIVE_CHANNEL_ENDPOINT, cluster, artifactValues, storeCreds: [] };
+}
 
 /** Parse the endpoint names `cotal up --serve` takes: comma-separated, deduplicated, each one an
  *  endpoint the signer holder can bootstrap. Throws naming the unknown names and the known ones. */
@@ -245,7 +253,7 @@ async function handOver(
   }
   const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint, change)
     : change ? await remintDaemonEndpointServeWithDeadline(reg, endpoint, change) : await remintDaemonEndpointServe(reg, endpoint);
-  const requests = mode === "register" ? await renewRequestAccount(reg, store) : await readRequestAccount(store, space);
+  const requests = mode === "register" ? await renewRequestAccount(reg, store, name) : await readRequestAccount(store, space);
   if (requests === undefined) throw new Error(`${name}: space "${space}" has no request account, so its daemon could take no request; a restart registers the endpoint again and makes one`);
   await store.put(daemonEndpointKey(space, name, DAEMON_ENDPOINT_REQUEST_CREDS_KIND), await mintRequestReader(requests, { endpoint: name, instanceId, commands: minted.grant.commands }));
   for (const cred of endpoint.storeCreds)

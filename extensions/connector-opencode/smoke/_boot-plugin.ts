@@ -2,24 +2,35 @@ import { cotal } from "../src/plugin.js";
 import { setupCotal } from "../src/plugin2.js";
 import type { OpenCode2Context, OpenCode2Event, OpenCode2ToolEditor } from "../src/opencode2-types.js";
 
-/** Boot the plugin the way its implementation is written.
- *
- *  `cotal` carries opencode's `Plugin` type, `(input: PluginInput, options?) => Promise<Hooks>`, but
- *  the implementation declares no parameters at all: it reads its whole configuration from the
- *  environment (`configFromEnv`), so a smoke that hands it a fabricated `PluginInput` would be
- *  asserting a structure nothing reads. The smokes boot it with no host input, and this is the one
- *  place that says so: the day the plugin starts reading `input`, this helper is what has to grow a
- *  real one, and every smoke picks the change up together. */
-export const bootPlugin = cotal as () => ReturnType<typeof cotal>;
+type Hooks1 = Awaited<ReturnType<typeof cotal>>;
 
-/** Tear a 1.x arm down and keep the smoke running. `dispose` ends its host process once the teardown
+/** How each booted 1.x seat ends itself. */
+const stops = new WeakMap<object, () => void>();
+
+/** Load the plugin as OpenCode 1.x does. It reads its configuration from the environment
+ *  (`configFromEnv`) and only the project's `directory` from OpenCode's `PluginInput`, so a smoke
+ *  hands over that alone, and most of them nothing. */
+export async function bootPlugin(directory?: string): Promise<Hooks1> {
+  const hooks = await cotal((directory === undefined ? undefined : { directory }) as never);
+  const stop = (globalThis as Record<symbol, { exit?: () => void } | undefined>)[Symbol.for("cotal.once-handoff")]?.exit;
+  if (hooks.dispose && stop) stops.set(hooks, stop);
+  return hooks;
+}
+
+/** The stop a 1.x seat runs when it ends itself: the teardown of every other stop, then the exit of its process, with code 1. */
+export const seatStop = (hooks: object): (() => void) => stops.get(hooks)!;
+
+/** Tear a 1.x arm down and keep the smoke running. A stop ends its host process once the teardown
  *  has run, so a smoke that boots several arms in one process, or still has to report after the
- *  teardown, stands in for that exit while the call runs. */
-export async function disposeInProcess(hooks: { dispose?: () => Promise<void> } | undefined): Promise<void> {
+ *  teardown, stands in for that exit until it comes. */
+export async function disposeInProcess(hooks: object | undefined): Promise<void> {
+  if (!hooks || !stops.has(hooks)) return;
   const exit = process.exit;
-  process.exit = (() => undefined) as typeof process.exit;
   try {
-    await hooks?.dispose?.();
+    await new Promise<void>((ended) => {
+      process.exit = (() => ended()) as unknown as typeof process.exit;
+      seatStop(hooks)();
+    });
   } finally {
     process.exit = exit;
   }

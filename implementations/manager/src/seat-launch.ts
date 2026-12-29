@@ -9,6 +9,7 @@ import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manife
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
 import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
+import { SessionTransfers } from "./session-transfers.js";
 import { listDirectory } from "./list-dir.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
@@ -281,6 +282,8 @@ export class SeatLaunch {
   private readonly seatStart: SeatStart;
   /** The `harness-sessions` read and the handles a spawn's `resume` resolves. */
   readonly harnessSessions: HarnessSessions;
+  /** Saved sessions on their way from and to other computers. */
+  readonly sessionTransfers: SessionTransfers;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatLaunchDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "servePlane">, private readonly state: ManagerStartState) {
     this.harnessSessions = new HarnessSessions(parts, {
@@ -296,6 +299,11 @@ export class SeatLaunch {
           seat.handedOff || seat.terminalizing || seat.suppressCleanup || seat.restart?.recovering || seat.handle.status() !== "running") return undefined;
         return seat.control;
       },
+    });
+    this.sessionTransfers = new SessionTransfers({
+      sessions: this.harnessSessions,
+      instanceId: () => this.managerInstanceId,
+      names: () => config.remoteAuthority && { space: config.space, servers: config.servers, authority: config.remoteAuthority, retirement: deps.retirement().pending },
     });
     this.seatStart = new SeatStart(config, deps, parts, {
       sessionChoice: (...args) => this.sessionChoice(...args),
@@ -621,7 +629,7 @@ export class SeatLaunch {
    * operator named. Any other caller with no issued generation, or whose evidence does not resolve,
    * hands on no grant. The evidence's own standing decides the rest.
    */
-  async staticSpawnBound(caller: EpCaller | undefined, run: Extract<SpawnRun, { admission: RunAdmission }> | undefined): Promise<StaticSpawnBound> {
+  async staticSpawnBound(caller: EpCaller | undefined, run: Extract<SpawnRun, { admission: RunAdmission }> | undefined, mediated = false): Promise<StaticSpawnBound> {
     if (this.deps.meshMode() !== "static" || caller === undefined) return { kind: "exempt" };
     // The driver's own credential is not the run's authority, and the starter's evidence may have
     // expired or changed since: the admission recorded both the ceiling and the verdict.
@@ -656,7 +664,7 @@ export class SeatLaunch {
       const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: false }, (s) =>
         s.store.resolve(ref, s.sourceIsLive));
       const issued = issuedSpawnerStanding(evidence);
-      return issued === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued };
+      return mediated || issued === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt", issued };
     } catch (e) {
       return { kind: "none", reason: `its issued evidence does not resolve: ${rejectionText(e)}` };
     }
@@ -721,7 +729,7 @@ export class SeatLaunch {
   async defaultCapabilities(reported: readonly string[] | undefined, bound: StaticSpawnBound, spawner: string | undefined, channelMode: ChannelMode, caller?: EpCaller): Promise<string[] | undefined> {
     if (this.deps.meshMode() === "open") return undefined;
     if (reported === undefined) {
-      const held = await this.personFileCapability(bound, spawner, caller);
+      const held = await this.personFileCapability(bound, spawner, channelMode, caller);
       return held === undefined ? undefined : [held];
     }
     if (!mayFetchArtifacts(reported)) return undefined;
@@ -732,7 +740,9 @@ export class SeatLaunch {
     if (this.deps.meshMode() === "static") return most(() => bound.issued !== undefined);
     if (this.config.remoteAuthority) return most(() => true);
     const p = spawner === undefined ? null : parsePrincipalKey(spawner);
-    const held = p ? (await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, this.config.space), owner: p.owner, actor: p.actor }))?.scope ?? [] : [];
+    const { space } = this.config;
+    const held = p ? (await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: p.owner, actor: p.actor,
+      standing: { space, pluginChannelsEnabled: channelMode.enabled } }))?.scope ?? [] : [];
     return most((token) => ["admin", ARTIFACTS_CAPABILITY, token].some((scope) => held.includes(scope)));
   }
 
@@ -756,30 +766,31 @@ export class SeatLaunch {
     }
     const admitted = mode === "open" ? undefined : heldFileCapability(delegation?.scope ?? []);
     if (admitted === undefined || (hosted && caller.actor !== CLI_USER_ACTOR)) return admitted;
-    const now = await this.currentFileCapability(caller);
+    const now = await this.currentFileCapability(caller, channelMode);
     return now === ARTIFACTS_CAPABILITY ? admitted : now;
   }
 
   /** The file permission in the current grant of `starter`, a person on a hosted space and anyone on another
    *  signed-in one. Undefined where it holds none, where the grant cannot be read, and for a managed agent that
    *  bears the name of the person's own row. */
-  private async currentFileCapability(starter: { owner: string; actor: string }): Promise<string | undefined> {
+  private async currentFileCapability(starter: { owner: string; actor: string }, channelMode: ChannelMode): Promise<string | undefined> {
     const hosted = this.config.remoteAuthority, { space } = this.config;
     if (hosted && starter.owner !== hosted.owner) return undefined;
     try {
       if (hosted) return heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []);
-      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor });
+      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor,
+        standing: { space, pluginChannelsEnabled: channelMode.enabled } });
       return starter.actor === CLI_USER_ACTOR && grant?.kind !== "interactive" ? undefined : heldFileCapability(grant?.scope ?? []);
     } catch { return undefined; }
   }
 
   /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their
    *  current grant says. Undefined for every other starter, and where the grant cannot be read. */
-  private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, caller: EpCaller | undefined): Promise<string | undefined> {
+  private async personFileCapability(bound: StaticSpawnBound, spawner: string | undefined, channelMode: ChannelMode, caller: EpCaller | undefined): Promise<string | undefined> {
     if (this.deps.meshMode() === "static") return bound.kind === "exempt" && bound.issued === "instrument" ? ARTIFACTS_CAPABILITY : undefined;
     const p = spawner === undefined ? null : parsePrincipalKey(spawner);
     if (bound.kind !== "exempt" || p?.actor !== CLI_USER_ACTOR || caller?.actor !== CLI_USER_ACTOR || caller.owner !== p.owner) return undefined;
-    return await this.currentFileCapability(p);
+    return await this.currentFileCapability(p, channelMode);
   }
 
   /** Spawn a teammate by persona ref (`name` loads `.cotal/agents/<name>.md`; the peer presents

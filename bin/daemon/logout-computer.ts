@@ -37,6 +37,7 @@ import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js"
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { excludeLifetime } from "./lifetime.js";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { AgentsStillRun } from "./left-agents.js";
 import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, within, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import { encode, isAgentLifecycleUid, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type LogoutChange, type LogoutMode, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type ReviewedLogout } from "./protocol.js";
@@ -482,11 +483,11 @@ export async function reviewAgentRows(spaces: string[], managers: LogoutScope["m
   // A list that couldn't be read says nothing about any space.
   if (!rows) return spaces.map(space => ({ space, agents: null }));
   const inventory = new Map(rows.map(row => [row.space, row]));
-  return spaces.map(space => {
+  return Promise.all(spaces.map(async space => {
     const row = inventory.get(space);
     const state = managers.status(space).state;
     const agents: NonNullable<LogoutReview["spaces"][number]["agents"]> = [];
-    if (state === "starting" || state === "restarting" || row?.state === "unreadable" || (!row && (managers.hasLiveChild(space) || state === "answering"))) return { space, agents: null };
+    if (state === "starting" || state === "restarting" || row?.state === "unreadable" || (!row && (managers.hasLiveChild(space) || state === "answering" || await managers.agentsLeft(space)))) return { space, agents: null };
     const seen = new Set<string>();
     for (const agent of row?.agents ?? []) {
       if (agent.state !== "running") continue;
@@ -496,7 +497,7 @@ export async function reviewAgentRows(spaces: string[], managers: LogoutScope["m
       agents.push({ id, name: agent.name, application: agent.application });
     }
     return { space, agents };
-  });
+  }));
 }
 
 function logoutInspectionRefusal(normalized: string, error: unknown): LogoutErrorEnvelope {
@@ -677,6 +678,7 @@ async function disconnectSpacesForLogout(
     spaces = fresh.result.spaces.map(row => row.space);
     if (spaces.some(space => !preflighted.has(space))) return reviewChanged(fresh.result);
   }
+  const stillRun = new Map<string, AgentsStillRun>();
   for (const space of spaces) {
     const remaining = spaces.filter(s => s !== space && !disconnectedSpaces.includes(s));
     const remainNote = () => [
@@ -697,7 +699,11 @@ async function disconnectSpacesForLogout(
     const spaceAgents = preAgents.get(space) ?? [];
     let mgrOut: Awaited<ReturnType<typeof managers.disconnect>>;
     try {
-      mgrOut = await managers.disconnect(space, { account: true, local: here.has(space) || limit?.aborted === true, limit });
+      mgrOut = await managers.disconnect(space, { account: true, local: here.has(space) || limit?.aborted === true, limit }).catch(error => {
+        if (!(error instanceof AgentsStillRun)) throw error;
+        stillRun.set(space, error);
+        return undefined;
+      });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const remedy = adaptRemedyForDaemonState(error instanceof HostedManagerRefusal ? error.remedy : undefined, normalized, serviceStopped);
@@ -717,7 +723,7 @@ async function disconnectSpacesForLogout(
     } else if (mgrOut?.registrationMayStay) {
       skippedManagerServices.push({ space, text: `${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)` });
     }
-    if (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined) {
+    if (!stillRun.has(space) && (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined)) {
       const raw = afterManager.reason ?? `Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}`;
       const remedy = adaptRemedyForDaemonState(afterManager.next, normalized, serviceStopped);
       return {
@@ -745,9 +751,23 @@ async function disconnectSpacesForLogout(
         };
       }
     }
-    if (hadManager || hadService) disconnectedSpaces.push(space);
+    if ((hadManager || hadService) && !stillRun.has(space)) disconnectedSpaces.push(space);
   }
-  return undefined;
+  return agentsStillRun(stillRun, disconnectedSpaces, stoppedAgents, normalized, serviceStopped);
+}
+
+/** Every space was left, and in these the agents aren't known to have ended. The sign-in stays for another try. */
+function agentsStillRun(spaces: ReadonlyMap<string, AgentsStillRun>, disconnectedSpaces: readonly string[], stoppedAgents: LogoutRunningAgent[], normalized: string, serviceStopped: boolean): LogoutErrorEnvelope | undefined {
+  const [first] = spaces;
+  if (!first) return undefined;
+  const remedy = adaptRemedyForDaemonState(first[1].remedy, normalized, serviceStopped);
+  return {
+    code: "MANAGER_UNAVAILABLE",
+    outcome: "refused",
+    message: `disconnecting ${[...spaces].map(([space, { message }]) => `${space} did not finish (${message})`).join(", and ")}. Sign-out stopped (${disconnectedSpaces.length ? `already disconnected: ${disconnectedSpaces.join(", ")}, ` : ""}your sign-in was kept)`,
+    ...(remedy ? { remedy } : {}),
+    detail: { failedSpace: first[0], stillConnectedSpaces: [], stoppedAgents, rawReason: stripCommandLine(first[1].message) },
+  };
 }
 
 type DaemonLogoutOutcome = { ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope };
@@ -792,6 +812,7 @@ async function disconnectLocalLogoutSpaces(opts: {
   skipped: string[];
 }): Promise<void> {
   const { home, spaces, managers, services, disconnected, skipped } = opts;
+  const stillRun: string[] = [];
   for (const space of spaces) {
     const dir = join(home, "daemon", spaceSegment(space));
     const artifacts = ["manager-host.json", "manager-cleanup.json", "manager-refusal.json", "service-connect.json", "service-store", "register-request.json", "service-identity.json"];
@@ -800,7 +821,11 @@ async function disconnectLocalLogoutSpaces(opts: {
     const service = hasServiceArtifacts(home, space, services);
     try {
       if (child || present.some(name => name.startsWith("manager-"))) {
-        const out = await managers.disconnect(space, { account: true, local: true });
+        const out = await managers.disconnect(space, { account: true, local: true }).catch(error => {
+          if (!(error instanceof AgentsStillRun)) throw error;
+          stillRun.push(`${space}: ${error.message}`);
+          return undefined;
+        });
         if (out?.skippedRemoteInstanceId) skipped.push(`${space}: local Manager stopped; its remote registration was not removed`);
         else if (out?.registrationMayStay) skipped.push(`${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)`);
       }
@@ -811,6 +836,7 @@ async function disconnectLocalLogoutSpaces(opts: {
     }
     if (child || present.length || service) disconnected.push(space);
   }
+  if (stillRun.length) throw new AgentsStillRun("MANAGER_UNAVAILABLE", stillRun.join("; "), "sign out again");
 }
 
 function localOnlyFailure(message: string, disconnectedSpaces: readonly string[], changed = false): { ok: false; error: LogoutErrorEnvelope } {
@@ -879,8 +905,9 @@ async function performLocalOnlyLogoutSteps(opts: {
       if (refusal) return { ok: false, error: refusal };
     }
     await disconnectLocalLogoutSpaces({ home, spaces: targetSpaces, managers, services, disconnected: disconnectedSpaces, skipped: skippedServices });
-  } catch {
-    return localOnlyFailure("Cotal couldn't finish disconnecting your spaces, so it kept your saved sign-in.", disconnectedSpaces);
+  } catch (error) {
+    const why = error instanceof AgentsStillRun ? ` (${error.message})` : "";
+    return localOnlyFailure(`Cotal couldn't finish disconnecting your spaces${why}, so it kept your saved sign-in.`, disconnectedSpaces);
   }
   const { session } = plan;
   const sub = session?.sub;
@@ -959,6 +986,13 @@ async function executeLocalOnlyDaemonLogout(opts: {
   }
 }
 
+/** What a sign-out left open at the spaces, for the window's sentence about it. */
+type LeftOpen = Pick<Extract<LogoutResult, { readonly localLoginCleared: boolean }>, "unconfirmedSpaces" | "unconfirmedConversations" | "conversationCheck"> & { readonly conversationCleanupRetried?: true };
+const leftOpen = ({ unconfirmedSpaces, unconfirmedConversations, conversationCheck, conversationCleanupRetried }: LeftOpen): Record<string, unknown> => ({
+  ...(unconfirmedSpaces ? { unconfirmedSpaces } : {}), ...(unconfirmedConversations ? { unconfirmedConversations } : {}),
+  ...(conversationCheck ? { conversationCheck } : {}), ...(conversationCleanupRetried ? { conversationCleanupRetried } : {}),
+});
+
 async function finalizeDaemonIdpSignOut(opts: {
   home: string;
   normalized: string;
@@ -983,7 +1017,7 @@ async function finalizeDaemonIdpSignOut(opts: {
     if (!local) registerConversationSignOut();
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
     if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
-      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, native: { detail: result }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
@@ -1035,6 +1069,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           ...(error.remedy ? { remedy: error.remedy } : {}),
           outcome: error.outcome,
           ...(changed.length ? { changed } : {}),
+          ...(opts.finishHere && error.code === "OPERATION_PARTIAL" ? { detail: leftOpen({ ...(error.native?.detail as Partial<LeftOpen> | undefined), ...unconfirmed }) } : {}),
         },
       };
     }

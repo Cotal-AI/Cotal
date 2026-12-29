@@ -40,6 +40,8 @@ export interface StagedUpload {
   tailFill: number;
   received: number;
   nextSeq: number;
+  /** When it ends at the latest, in Unix milliseconds. Set at its begin, and nothing moves it. */
+  endsAt: number;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -51,13 +53,20 @@ export interface StreamedState {
   hash: Hash;
   /** How many full blocks were handed out to be written. */
   written: number;
+  /** The hold of the lease that its last request came under. */
+  incarnation: number;
+  /** The last block handed out before each change of that hold. Another daemon may have served in between, and its
+   *  sweep removes the blocks of an upload it does not know. */
+  before: Set<number>;
+  /** After the last such change: that block, and the question whether it is still stored, once a chunk has asked. */
+  recheck?: { block: number; asked?: Promise<void> };
   /** The write of block 0, while it is on its way. */
   first?: Promise<void>;
   /** The bytes of the writes that have not settled. */
   unsettled: number;
-  /** The bytes of the chunks that wait for block 0 before they are taken. */
+  /** The bytes of the chunks that wait before they are taken ({@link StagingLedger.ready}). */
   waiting: number;
-  /** The first write that failed. */
+  /** The first write that failed, or a block found gone. */
   failure?: { error: unknown };
   /** Called when the last write on its way settles. */
   idle?: () => void;
@@ -65,7 +74,7 @@ export interface StreamedState {
 /** One full block of a streamed upload, for the store. */
 export interface StreamedBlock { index: number; bytes: Buffer }
 /** The most bytes of one streamed upload that may wait for the store's answer: blocks on their way, and chunks that
- *  wait for block 0. It does not bound the requests no handler has begun with. A client that sends its next chunk
+ *  are not taken yet. It does not bound the requests no handler has begun with. A client that sends its next chunk
  *  after the answer to the one before has at most one chunk there. */
 export const STREAM_WINDOW_BYTES = 16 * 1024 * 1024;
 /** The longest a timer can wait. */
@@ -124,16 +133,29 @@ export class StagingLedger {
     return undefined;
   }
 
-  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">, streamed: boolean): void {
+  /** Begin an upload. `streamedUnder` is the hold of the lease a streamed one begins under. A streamed upload also has
+   *  the time that sending its bytes may take. */
+  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "endsAt" | "timer">, streamedUnder?: number): void {
+    const endsAt = Date.now() + this.ttlMs + (streamedUnder === undefined ? 0 : artifactSendMs(upload.size));
     this.open.set(uploadId, {
-      ...upload, id: uploadId, ...(streamed ? { streamed: { hash: createHash("sha256"), written: 0, unsettled: 0, waiting: 0 } } : {}),
-      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer: this.lapse(uploadId, streamed ? upload.size : 0),
+      ...upload, id: uploadId, ...(streamedUnder === undefined ? {} : { streamed: { hash: createHash("sha256"), written: 0, incarnation: streamedUnder, before: new Set<number>(), unsettled: 0, waiting: 0 } }),
+      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, endsAt, timer: this.lapse(uploadId, endsAt),
     });
   }
 
-  /** Drop `uploadId` when its time is over. A streamed upload also has the time that sending its bytes may take. */
-  private lapse(uploadId: string, streamedBytes: number): ReturnType<typeof setTimeout> {
-    const timer = setTimeout(() => this.drop(uploadId), Math.min(this.ttlMs + artifactSendMs(streamedBytes), TIMER_MAX_MS));
+  /** Note that a request for `s` came under the hold of the lease `incarnation`. */
+  under(s: StagedUpload, incarnation: number): void {
+    const { streamed } = s;
+    if (streamed === undefined || streamed.incarnation === incarnation) return;
+    streamed.incarnation = incarnation;
+    if (streamed.written === 0) return;
+    streamed.before.add(streamed.written - 1);
+    streamed.recheck = { block: streamed.written - 1 };
+  }
+
+  /** Drop `uploadId` when its time is over. */
+  private lapse(uploadId: string, endsAt: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => this.drop(uploadId), Math.min(Math.max(endsAt - Date.now(), 0), TIMER_MAX_MS));
     timer.unref?.();
     return timer;
   }
@@ -151,6 +173,11 @@ export class StagingLedger {
     clearTimeout(s.timer);
     this.open.delete(uploadId);
     release(s);
+  }
+
+  /** Drop every open upload whose caller is over. */
+  async dropOver(over: (caller: Caller) => Promise<boolean>): Promise<void> {
+    for (const [id, s] of [...this.open]) if (await over(s.caller)) this.drop(id);
   }
 
   /** Why `bytes` cannot be appended at `seq`, or `undefined` when it can. Nothing is changed. */
@@ -185,20 +212,35 @@ export class StagingLedger {
     return full;
   }
 
-  /** What a chunk of `bytes` waits for before it is taken: block 0 of its upload, while that is on its way. So a
-   *  chunk that was not taken yet can be refused without ending the upload. Undefined when there is nothing to
-   *  wait for, or when {@link appendRefusal} refuses the chunk as too fast. */
-  afterFirst(s: StagedUpload, bytes: number): Promise<void> | undefined {
+  /** What a chunk of `bytes` waits for before it is taken, so that one that was not taken yet can be refused without
+   *  ending the upload. That is block 0 of its upload, while it is on its way, and after a change of the hold the
+   *  answer of `stored`, whether the last block sent before is still there. So no block follows one that is gone.
+   *  Rejects when `stored` does, and then the next chunk asks again. Undefined when there is nothing to wait for, or
+   *  when {@link appendRefusal} refuses the chunk as too fast. */
+  ready(s: StagedUpload, bytes: number, stored: (block: number) => Promise<boolean>): Promise<void> | undefined {
     const { streamed } = s;
-    if (streamed?.first === undefined || tooFast(streamed, bytes)) return undefined;
-    streamed.waiting += bytes;
+    if (streamed === undefined || tooFast(streamed, bytes)) return undefined;
+    const { recheck, first } = streamed;
     const taken = (): void => { streamed.waiting -= bytes; };
-    return streamed.first.then(taken, taken);
+    if (recheck !== undefined) {
+      recheck.asked ??= this.still(streamed, recheck.block, stored).catch((e: unknown) => { recheck.asked = undefined; throw e; });
+      streamed.waiting += bytes;
+      // Kept once it is settled, so chunks that come right after the answer do not pass the ones that waited for it.
+      return recheck.asked.finally(taken);
+    }
+    if (first === undefined) return undefined;
+    streamed.waiting += bytes;
+    return first.then(taken, taken);
   }
 
-  /** Hand full blocks of a streamed upload to `put`. Settles once each of them has: rejects when one failed. The
-   *  sweep finds an upload by its block 0, so no other block is sent before that one landed, and none at all when
-   *  it did not. */
+  /** Mark the upload as failed unless every block sent so far landed and `block`, the last one, is stored now. */
+  private async still(streamed: StreamedState, block: number, stored: (block: number) => Promise<boolean>): Promise<void> {
+    if (await this.landed(streamed) && !await stored(block)) streamed.failure = { error: new Error(`block ${block} is not in the store any more`) };
+  }
+
+  /** Hand full blocks of a streamed upload to `put`, which rejects unless the block landed while the hold of the
+   *  lease it was sent under lasted. Settles once each of them has: rejects when one failed. The sweep finds an
+   *  upload by its block 0, so no other block is sent before that one landed, and none at all when it did not. */
   async write(s: StagedUpload, blocks: StreamedBlock[], put: (block: StreamedBlock) => Promise<void>): Promise<void> {
     const { streamed } = s;
     if (streamed === undefined) throw new Error(`upload ${s.id} is held in memory; it has no block to write`);
@@ -215,7 +257,12 @@ export class StagingLedger {
       } finally {
         if (block.index === 0) streamed.first = undefined;
         streamed.unsettled -= block.bytes.byteLength;
-        if (streamed.unsettled === 0) { this.writing.delete(s); streamed.idle?.(); }
+        if (streamed.unsettled === 0) {
+          const { idle } = streamed;
+          this.writing.delete(s);
+          streamed.idle = undefined;
+          idle?.();
+        }
       }
     };
     const writes = blocks.map((block) => {
@@ -229,14 +276,17 @@ export class StagingLedger {
 
   /** Wait until no write of a streamed upload is on its way, and say whether every one landed. */
   async landed(streamed: StreamedState): Promise<boolean> {
-    if (streamed.unsettled > 0) await new Promise<void>((resolve) => { streamed.idle = resolve; });
+    if (streamed.unsettled > 0) await new Promise<void>((resolve) => {
+      const { idle } = streamed;
+      streamed.idle = () => { idle?.(); resolve(); };
+    });
     return streamed.failure === undefined;
   }
 
   /** Take the open upload `uploadId` for commit: it stops being addressable, and stays charged until
    *  `run` settles. On success, or a refusal `restorable` rejects, its buffers are released. A refusal
    *  `restorable` accepts (one raised before any write, such as the serve fence) puts the same upload
-   *  back, open and charged, so the generation that serves next can still commit it (E18). */
+   *  back, open and charged until its own end, so the generation that serves next can still commit it (E18). */
   async commit<T>(uploadId: string, run: (s: StagedUpload) => Promise<T>, restorable: (error: unknown) => boolean = () => false): Promise<T> {
     const s = this.open.get(uploadId);
     if (s === undefined) throw new Error(`no upload ${uploadId} is open`);
@@ -248,7 +298,7 @@ export class StagingLedger {
     catch (e) {
       this.committing.delete(s);
       if (restorable(e)) {
-        s.timer = this.lapse(uploadId, 0);
+        s.timer = this.lapse(uploadId, s.endsAt);
         this.open.set(uploadId, s);
       } else release(s);
       throw e;

@@ -128,6 +128,42 @@ try {
   check("a read that reaches the start of retained history says complete", whole.complete === true, whole);
   check("...and carries the whole backlog, oldest-first", whole.items?.length === 6 && textOf(whole.items[0]) === "scrollback line 1", whole.items?.map(textOf));
 
+  const historyPart = (daemon as unknown as { history: Pick<CotalEndpoint, "channelHistory"> }).history;
+  const originalHistory = historyPart.channelHistory;
+  let releaseHistory!: () => void;
+  let historyRead!: () => void;
+  const held = new Promise<void>((resolve) => { releaseHistory = resolve; });
+  const started = new Promise<void>((resolve) => { historyRead = resolve; });
+  historyPart.channelHistory = async (...args) => {
+    const items = await originalHistory.call(historyPart, ...args);
+    historyRead();
+    await held;
+    return items;
+  };
+  const principal = principalKey(DEV_OWNER, rId.id).key;
+  const readerBinding = reader.nativeConnections()[0];
+  const inFlight = reader.readHistory("ops", { limit: 1 }).then(
+    () => "served", (error: Error) => error.message,
+  );
+  let heldTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([started, new Promise<never>((_, reject) => {
+      heldTimer = setTimeout(() => reject(new Error("the read did not reach delivery storage")), 4000);
+    })]);
+    await mgr.commitAcl(principal, uidR, ["bulk", "bulk2", "many"]);
+  } finally {
+    clearTimeout(heldTimer);
+    historyPart.channelHistory = originalHistory;
+    releaseHistory();
+  }
+  const released = await inFlight;
+  check("a history page held in delivery cannot leave after the ACL is narrowed", /no longer within your read ACL/.test(released), released);
+  await mgr.commitAcl(principal, uidR, ["ops", "bulk", "bulk2", "many"]);
+  const restored = await reader.readHistory("ops", { limit: 1 });
+  const bindingAfter = reader.nativeConnections()[0];
+  check("restoration within the issued ceiling works on the same connection", readerBinding !== undefined &&
+    readerBinding.serverId === bindingAfter?.serverId && readerBinding.cid === bindingAfter?.cid && restored.items.length === 1);
+
   // 3. A PAGE THAT CANNOT BE SENT IS NOT A PAGE. The reply rides one NATS message, so `limit` alone is
   // the wrong bound: a full page of large messages serializes past `max_payload`, the respond throws
   // inside serveControl's swallow, and the caller gets a bare request timeout indistinguishable from a

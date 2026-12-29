@@ -86,6 +86,7 @@ function Headline({ surface, linked, first }: { surface: HomeSurface; linked: bo
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <Button id="recover" onClick={act}>{action.label}{action.step === "dashboard" && <Icon icon={ArrowUpRight01Icon} />}</Button>
           {signIn && first && <Button variant="ghost" onClick={() => setHost(true)}>Use another server</Button>}
+          {signIn && first && <p className="w-full max-w-[60ch] text-muted-foreground">You need another server only if your company or project runs its own.</p>}
         </div>
       )}
       {!action && openRow && <div className="mt-4"><Button id="show-space" onClick={() => app.show(openRow)}>Show this space</Button></div>}

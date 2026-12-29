@@ -71,7 +71,7 @@ const LINUX_UNSUPPORTED_SENTENCES: Record<string, string> = {
   "no-systemd": "Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package.",
   "no-polkit": "Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it.",
   "no-apt": "Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it.",
-  "no-dnf": "Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "no-dnf": "Cotal needs DNF 4.20 or newer to update itself, and this computer doesn’t have it. To update, install the newest Cotal package.",
   "unknown-format": "Cotal couldn’t tell how it was installed, so it can’t update itself. Install the newest Cotal package for this system.",
 };
 const LINUX_UNSUPPORTED_REASONS = new Set<string>(Object.keys(LINUX_UNSUPPORTED_SENTENCES));

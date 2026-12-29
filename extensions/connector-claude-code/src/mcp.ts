@@ -14,7 +14,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   configFromEnv,
-  cotalToolSpecs,
   envFlag,
   hasIdentity,
   prepareInlineDelivery,
@@ -25,7 +24,6 @@ import {
   serveGatewayStdio,
   DOCS_VERSION,
   registerOnceExit,
-  type ToolResult,
 } from "@cotal-ai/connector-core";
 import { homedir } from "node:os";
 import { dirname, join, parse } from "node:path";
@@ -40,6 +38,7 @@ import { createClaudeWorker, connectorVersion, WORKER_API_VERSION } from "./mcp-
 import { createClaudeSupervisorGuards, type ClaudeNegotiatedCapabilities } from "./seat-guards.js";
 import type { ClaudeHandoffState, ClaudeSupervisorSurface, ClaudeWorkerHandle, ClaudeWorkerModule } from "./seat-surface.js";
 import { createClaudeSwapCoordinator } from "./seat-swap.js";
+import { watchSeatToolCatalog } from "./seat-tool-catalog.js";
 import { deriveOwnClaudeAnchor, type LoadedClaudeWorker } from "./worker-loader.js";
 
 /** Mesh selection and approval details for a plain Claude Code session. */
@@ -262,14 +261,6 @@ function requireControl(env: NodeJS.ProcessEnv): NonNullable<ReturnType<typeof c
   return control;
 }
 
-function toolResultContent(r: ToolResult) {
-  const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
-  if (r.structured) content.push({ type: "text" as const, text: JSON.stringify(r.structured) });
-  for (const image of r.images ?? []) content.push({ type: "image" as const, data: image.data, mimeType: image.mimeType });
-  const structured = r.structured ? { structuredContent: r.structured } : {};
-  return r.isError ? { content, ...structured, isError: true as const } : { content, ...structured };
-}
-
 function createToolCutoverGate() {
   let active = 0;
   let gate: Promise<void> | undefined;
@@ -318,6 +309,7 @@ async function startSession(
   let negotiated: ClaudeNegotiatedCapabilities = { claudeChannel: channelFlag ?? false };
   let controlHandle: ClaudeControlServerHandle | undefined;
   let mcp: McpServer | undefined;
+  let stopWatchingTools: (() => void) | undefined;
   let stopping: Promise<void> | undefined;
   let shuttingDown = false;
 
@@ -351,6 +343,7 @@ async function startSession(
       opts.input.off("end", onInputClose);
       opts.input.off("close", onInputClose);
       swap?.cleanup();
+      stopWatchingTools?.();
       controlHandle?.close();
       guards.retireWorker(activeWorkerId);
       try {
@@ -389,6 +382,7 @@ async function startSession(
       activeWorker = worker;
       activeWorkerId = workerId;
       activeLoaded = loaded;
+      if (mcp) watchTools(mcp);
     },
     isStopping: () => shuttingDown || stopping !== undefined,
     warn,
@@ -419,13 +413,12 @@ async function startSession(
     },
   );
   mcp = server;
-  for (const spec of cotalToolSpecs(config, "claude-code", env)) {
-    server.registerTool(
-      spec.name,
-      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-      async (args: Record<string, unknown>) => toolResultContent(await toolGate.run(() => activeWorker.callTool(spec.name, args))),
-    );
+  function watchTools(server: McpServer) {
+    stopWatchingTools?.();
+    stopWatchingTools = watchSeatToolCatalog(server, activeWorker, config, env,
+      (name, args) => toolGate.run(() => activeWorker.callTool(name, args)));
   }
+  watchTools(server);
 
   opts.input.once("end", onInputClose);
   opts.input.once("close", onInputClose);

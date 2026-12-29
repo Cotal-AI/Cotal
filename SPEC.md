@@ -1406,6 +1406,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
 | `file-sharer` | the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` of the `artifacts` endpoint (§13.23) | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | static mint only, with a lifecycle UID; one-hour default; no message, presence, channel, delivery or serve row |
+| `session-transfer` | request rows of the `artifacts` endpoint for one side of one transfer (§13.22): `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` at the source; `describe`, `fetch-begin`, `fetch-chunk` and `unshare` at the target | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | minted by the auth callout for a name that the host gave out, with its lifecycle UID; bound to the bearer's expiry; no message, presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
 | `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
 | scoped host profiles | least-privilege per function | least-privilege per function | The former allow-all `manager` is **deleted**; its host duties split into scoped, single-function creds (`supervisor`, `provisioner`, `delivery`, `membership-rw`, `operator`, `purger`, `teardown`, `channel-writer`, …). No allow-all credential exists. Appendix B summarizes them; the concrete grant lists are **generated from the §13.9 ownership matrix** into `provision.ts` (the matrix is the single oracle; `provision.ts` is its artifact, Appendix B its summary). |
@@ -1451,7 +1452,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 73. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 75. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1521,6 +1522,9 @@ file permission of a helper whose persona takes its starter's (§13.23). From a 
 run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
+Revision 74 adds `chat-receive` and `chat-send`, defined with the agent's commands (§13.22, a saved
+session from another computer). It changes no other command or grant.
+
 Revision 73 changes the `vitals` output to report the computer's aggregate CPU utilisation as a
 percentage from 0 to 100 and the measurement interval in milliseconds. Each reading MUST either
 be present or have a corresponding reason in `unavailable`, never both. A reply with all readings
@@ -3109,7 +3113,9 @@ into that subject. Each observed subject enrolls one helper: the first enrollmen
 the observation window takes it for that enrollment's helper (`target.actor`) and token digest, and a
 later request naming the same helper under the same digest is that enrollment retried and is answered
 again. A subject the host did not observe, or one taken for another helper or digest, MUST be refused
-with `permission-denied`, as MUST one whose caller belongs to another owner. Without `runId` the
+with `permission-denied`, as MUST one whose caller belongs to another owner. An observed
+`chat-receive` or `chat-send` request admits one name of a saved session's transfer by the same rules
+(§13.22). Without `runId` the
 observed caller is the parent. With it, the run MUST be admitted on the requesting instance and not
 revoked, and the caller MUST be that run's driver
 (§14.8); the parent is then the run's starter, and the admission's `delegation` bounds the helper as
@@ -6770,6 +6776,22 @@ refuses the publish. With signed `run` but no eligible parent, the manager retur
 issuance never retries on the legacy rail. The `agent` profile and every other view keep that rail,
 apart from a listing generation's rows (below).
 
+In a user-auth space the Manager MUST check current `spawn` or `run` authority before accepting
+a request that relies on it. Reply `permission-denied` if that right no longer holds or `unavailable`
+if authority cannot be verified, both with `not-executed`. A scope cut does not cancel accepted
+work. An admitted workflow's own `turn`, `inspect` and `despawn` do not require the starter to keep
+`run` and may reach seats of the same owner on another Manager when the workflow's credential covers
+the request. An admitted workflow starts a further helper only while its starter may start an
+agent itself (§14.8), and a live restriction that withholds `spawn` or `run` from the starter
+refuses that helper too.
+A helper's rights MUST stay within both the admission's delegation and the starter's current grant (§14.8).
+Refuse further helper starts with `permission-denied` and `not-executed` if the run has been
+cancelled or the starter's admitted lifecycle has been retired or its grant revoked.
+A person's self-form `run-answer` keeps its existing authority without current `run`.
+A person who keeps explicit `spawn` and holds a `deployer` connection keeps `launch`,
+`harness-commands`, `list-dir`, `models`, `ps` (class and scatter), `resolve-cwd`, `run-ps`,
+`run-status` and `status` until that sign-in ends, up to 900 seconds from issuance.
+
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
 the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
 adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
@@ -9557,6 +9579,137 @@ checks the same at preflight and again just before each seat launches, against t
 runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
 consumes the value and never passes it to the harness as an argument.
 
+**A saved session from another computer.** A person takes a saved session of one computer, the source,
+and starts a fork of it on another, the target. Both Managers are registered for that person, in one
+space. The session travels as a file of the `artifacts` endpoint (§13.23), shared with a receiver that
+exists only for this transfer.
+
+`chat-receive` and `chat-send` are untargeted ephemeral commands with capability
+`manager.sessions.transfer`. That capability MUST be minted only where `manager.sessions.read` may be,
+under the same conditions, and each Manager MUST answer the two commands only to a person, never to an
+agent, of the owner it is registered for. A Manager registered for no single owner, one whose space's
+file service does not answer it, and one whose host gives out no name for a transfer answer
+`unimplemented`, `not-executed`. A connector that cannot export a saved session, or cannot read a
+received one, is refused with `failed-precondition`, `not-executed`.
+
+`chat-receive` is asked of the target. Its closed input is one of:
+
+```ts
+{ agent: string; cwd: string; size: integer; source: { instanceId: string } }  // opens a transfer
+{ transfer: string; file: { digest: string; ref: string } }                     // names the file that arrived
+{ transfer: string }                                                             // asks how it stands
+{ transfer: string; end: true }                                                  // gives it up
+```
+
+`agent` and `cwd` are those of `harness-sessions`, and `size` is the size that the source answers for
+the session. Before it opens a transfer, the Manager checks that this caller may start an agent of that harness in that folder,
+that its own disk has room for `size` and that it runs no other transfer. Its closed output is:
+
+```ts
+{
+  transfer: string;                                       // 32 lowercase hexadecimal digits
+  state: "open" | "receiving" | "ready" | "ended";
+  expiresAt: string;
+  receiver?: { actor: string; lifecycleUid: string };     // while `open`
+  received?: integer;                                     // while `receiving`
+  handle?: string;                                        // when `ready`
+  reason?: string;                                        // when `ended`: a fixed sentence
+}
+```
+
+A target that runs a transfer already refuses to open another one. When that transfer is the caller's
+own, the refusal carries its id, so that the caller can end it.
+
+`chat-send` is asked of the source. Its closed input is `{ handle, measure: true }`,
+`{ handle, transfer, target: { instanceId }, receiver: { actor, lifecycleUid } }`, `{ transfer }` or
+`{ transfer, end: true }`. `handle` is an `ncs1_` handle that this Manager's `harness-sessions` issued to
+this caller. No command takes a path. `measure` answers `{ size }`, the session's size in bytes, and
+nothing else. It checks the caller, the handle and the session as a send does and refuses what a send
+would refuse for them. It opens no transfer, and the handle stays good for a send or a `spawn`. Every
+other form answers
+`{ transfer, state: "sending" | "sent" | "ended", size?, sent?, file?: { digest, ref }, reason? }`, with
+`file` once the state is `sent`. A Manager MAY bound how many sessions it sends at once.
+
+**What the source does.** It redeems the handle by the rules of a `spawn`, so a session that changed
+since the list is refused. It copies the session to a private file as a fork on the same computer does,
+computes the SHA-256, and puts the bytes, under a file name that is the transfer id, into the space's
+file store. Then it shares the file with the receiver, naming its `lifecycleUid`. The session itself is
+only read. Before it stores a byte, the source MUST compare the owner, the transfer id, the target's
+instance and the receiver's `lifecycleUid` of the request with the record of the receiver that the host
+sent with the source's own name. One difference refuses the request. It MUST NOT look the receiver up in
+the roster.
+
+**What the target does.** It fetches the file named in the request into a private file, MUST NOT write
+more than `size` bytes, and compares size and SHA-256 with the opened transfer and that request. Then
+it gives the share up. A difference ends the transfer. `ready` carries a handle of the kind `harness-sessions` issues, for the received copy, the
+same caller, harness and folder. A `spawn` with that handle forks the copy by the rules for a store
+handle. It checks again that the caller may start an agent there. A handle that lapsed is issued anew
+for as long as the transfer stands. One transfer gives one start: the first handle that a `spawn`
+redeems voids every other one, and a start whose outcome is unknown ends the transfer too.
+
+**The two names.** Each Manager gets one name for its side of one transfer from the space's host:
+`transfer_<transfer id>_in` at the target, `transfer_<transfer id>_out` at the source. The name holds one
+capability and nothing else: `artifacts` at the source, `artifacts-read` at the target. Its credential
+carries only the file requests its side makes. It has no channel, no role, no tag and no right to send
+messages or to start agents, and it runs no agent. It MUST NOT appear in the roster or count as an agent.
+The Manager keeps its secret and its credential in memory and MUST NOT write either to disk or hand it to
+a seat. The host issues the name only for a `chat-receive` or `chat-send` request that it observed from a
+person of that owner, and only while that person's own grant holds the capability, or `admin`, which covers it. For it the target of
+the enrollment MUST carry that one capability, no channel, no role and no other field. The host MUST
+refuse a name of either form for every other enrollment and for a person's own grant. For each transfer
+it keeps the transfer id, the owner, the side, the Manager's instance, the `lifecycleUid` and its own
+opening time. Its answer to the source carries that record of the receiver, and it issues the source's
+name only while the receiver's stands. Access and cleanup MUST follow that record and the lifecycle in
+it, never the form of a name alone.
+
+A credential of either name lives at most 10 minutes. The host MUST refuse to renew it when the person
+left the space or lost the capability, so that is the longest time it works afterwards.
+
+**The end.** A transfer ends when the caller ends it, when a check fails, when the caller starts the
+received copy, and at `expiresAt` in any case. `expiresAt` is set when it opens, from its size, at most
+2 hours later, and it never moves. The host ends both names 2 hours after its own opening time at the
+latest, and no renewal moves that. At the end the target removes its copy, each side gives up the share
+it knows of unless that is done already, and each Manager has its name retired. A Manager writes the name and its lifecycle to its
+own state as soon as the host has answered, and never the secret. So after a restart it retires what it
+finds there and starts nothing again. The host retires a name whose answer never reached its Manager at
+its own end, 2 hours after it opened the name, at the latest.
+
+**What stays in the store.** Only the two names hold the bytes: the source's until the file is shared,
+also when the share is refused, and from then on the share made for the target's. The service removes
+them at its next cleanup after that share was given up, or after the name that holds them was retired
+(§13.23, Lifetime). That needs no running Manager. A host that is down retires the names when it is back.
+An upload that never became a file opens for nobody. The service ends it at that cleanup too and removes
+its chunks as those of every ended upload, in the reference a little over an hour later. That hour
+starts again when the service does. In the reference the chunks also have a latest end that no restart
+moves: an hour after the upload began and one second for every 256 KiB of its declared size. The first
+cleanup after it that finds neither a reservation nor a meta record for the digest removes them. A chunk
+that reaches the store after that removal opens for nobody either. The reference finds it by itself and
+removes it within about four days, or later when the service was down in that time. Backups and older
+versions that the store's operator keeps are outside this rule.
+
+**What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
+folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the
+`spawn` names on the target. A line of the received session that names a permission mode, a folder, a
+tool or a setting is part of the conversation only and MUST NOT take effect there. A session that is not
+of the harness, or that the harness's connector cannot read whole, is refused, never shortened.
+
+**Records.** Both Managers record who asked, source, target, size and result. No log, reply or record
+carries a line, a title or a folder of the session.
+
+| Case | Result |
+| --- | --- |
+| The caller is another owner, or an agent | `permission-denied`, `not-executed` |
+| The person's grant holds neither the file permission nor `admin` | `permission-denied`, `not-executed`: no name is issued |
+| The handle is unknown, taken, lapsed, or its session changed | `failed-precondition`, `not-executed` |
+| The receiver is of another owner, or was not opened for this transfer | `permission-denied`, `not-executed` |
+| The target runs a transfer already, or has no room, or the source sends as many as it takes at once | `resource-exhausted`, `not-executed`, with the transfer id when it is the caller's own |
+| An earlier request for the same transfer is still being ended | `unavailable`, `not-executed` |
+| The space's file store has no room | the transfer ends, with the size and the store's own reason |
+| The file differs in size or SHA-256 | the transfer ends, and no handle is issued |
+| A command names no transfer of this caller | `not-found`, `not-executed` |
+
+A Manager at an earlier revision answers `unimplemented`, `not-executed`.
+
 **Reader rules.**
 
 - A reader MUST drop a value that does not match the closed schemas, and a prompt with two options
@@ -9673,7 +9826,7 @@ authenticated space that `cotal up` starts. `cotal up --serve none` starts the s
 space's request account when the space first serves this endpoint, and ends a bind that no request of the
 space has reached within 60 seconds.
 
-**Callers.** An agent holds request rows for these commands only when minted with a capability token
+**Callers.** An agent holds native request rows for these commands only when minted with a capability token
 for them. `artifacts` adds the rows of all ten commands. `artifacts-read` adds the rows of
 `fetch-begin` and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential
 carries any of them. A persona takes its starter's file permission when it omits `capabilities`, or when it
@@ -9718,6 +9871,62 @@ credential's access: the caller fence below refuses every command that starts af
 passed the fence before may still complete. The authority MUST be able to end a lifecycle that was never
 opened, so that it cannot be opened later. A share that the service made stays with its recipient. Every
 caller check in this section still applies.
+
+In a user-auth space, an agent's native `list`, `confirm-attach`, `pin`, `put-begin`, `put-commit` and `share`
+MUST check current `artifacts` authority. Native `put-chunk` stages no more than the declared size.
+Native fetch commands MUST check current `artifacts` or `artifacts-read` authority. A scope refusal is
+`permission-denied`; an unavailable check is `unavailable`. When a call is refused before its first
+effect, the outcome is `not-executed`.
+
+For a `local` file sharer's five native file operations in a user-auth space, the server MUST verify
+the marked read-ACL row for the caller's current lifecycle. The actor grant lookup does not apply to
+this service profile. An absent, unmarked or different lifecycle is refused as `permission-denied`;
+an unreadable row is `unavailable`. `describe` remains a contract read.
+
+**Dedicated file ingress for live rights.** The ten file commands each have a class request at
+`cotal.<space>.ep.one.artifacts.live-<command>.<owner>.<actor>.<lifecycleUid>.<nonce>`. A versioned
+caller uses `ep.v1.one` and places the issued generation before the nonce. The envelope names the
+dedicated command and pins the native contracts. Only a service configured for live file rights
+subscribes to these subjects; the caller MUST NOT fall back to a native write or read.
+
+A live channel restriction MUST be refused if a native login of the lifecycle or an affected helper could retain
+the restricted channel. A new login MUST honor recorded restrictions, including restrictions of the caller's starters.
+An existing mediated lifecycle MUST keep that profile. A host that cannot serve it MUST refuse activation.
+A retained launch uses the current standing grant with those restrictions applied. A temporary live addition
+remains available only through the mediated checks and does not become a standing launch permission.
+Scoped Manager, session and DM-reader views carry no native channel rows and do not select a channel profile.
+After removal or expiry of a channel read grant, a fresh grant does not restore the old follow cursor.
+The `ask-right` command of the `delivery` endpoint is off unless the host turns it on. A host that
+serves requests for more rights itself MUST leave it off in that space, so that one service decides them.
+When live restrictions are enabled, a Manager that cannot read the current grant MUST refuse covered native commands
+as `unavailable`, `not-executed`. The caller may still read its own goal outcome with `goal-result`.
+The caller of `run-cancel` needs current `run` authority, or current `admin` for a person.
+The starter's own loss of `run` does not stop another caller that §14.8 admits.
+A running workflow cannot enroll helpers with rights withheld from its starter.
+An agent whose `spawn` right ended may still despawn a helper started by that exact lifecycle,
+subject to the Manager's current target check. A self-targeted `run-answer` without current `run`
+is limited to an open addressed pause on the Manager hosting the seat.
+
+On Delivery revision 5, `delivery.post` also accepts `{channel, check: true}`. It applies the same
+broker attribution and current post-right check as a post, returning `{decision: "allowed"}` only
+on success. It writes no message. A file sender whose standing ACL does not allow posting can use
+this check before uploading. The service still checks the post and the attachment separately.
+
+The service MUST verify the broker-attributed connection, lifecycle and generation. It MUST check
+current `artifacts` for each call. The two fetch commands also accept `artifacts-read`. `unshare`
+requires an exact active share participant and no current file or channel right. Channel fetch and
+list require current read access; channel attachment and pin require current post access. The file
+and channel authority come from the same rights snapshot, subject to owner and delegation bounds.
+The service MUST check again at the first write or before releasing file bytes, metadata or a link.
+Live `confirm-attach` requires the post's delivery service to have written `Cotal-Post-Lifecycle`
+for the caller's current lifecycle on the reserved mediated post subject.
+
+A broker-store commit refused for lack of the file right discards the staged upload and releases its
+charge. A live direct-store commit MUST check again immediately before writing its publishing intent.
+Once the intent is written, the service can finish the commit without the caller, including through
+recovery. A retry after removal is refused even if the earlier commit stored the file. An issued
+direct link keeps its expiry, up to 300 seconds. A download link covers at most 8 MiB. Bytes sent
+using an upload link stay in staging until committed or cleaned up.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
@@ -9845,7 +10054,15 @@ lifecycle that confirmed the attachment.
 **Lifetime.** A commit's reservation protects its bytes for 24 hours. A share protects them as an
 attachment does, and it consumes the reservation as a confirm does. A digest with no live
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
-commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
+commit, and an old possession row never authorizes it.
+
+What a name of a saved session's transfer (§13.22) holds ends with that name. Once its lifecycle was
+retired, the server's next cleanup ends the lifecycle's unfinished uploads, its reservations and every
+share made for it, as if their time were over. The server learns that from the record which retirement
+leaves for that exact lifecycle, never from the form of a name. While that record is absent or cannot be
+read, each keeps its own time.
+
+When a reservation lapses for a commit that
 finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. When no record names that commit and a value
 the server cannot verify stands in the place of one that may, or of the possession row, it does not emit that
@@ -10014,7 +10231,7 @@ audit records the purge and the proved endpoint caller. A restore refuses the pu
 label set before any removal; an empty or absent set can proceed without a label write. The success
 reply member `result` is `cleared`, `restored-empty` or `lost`. `lost` is answered, as not executed with no label write, when the broker reports lost messages in the label stream and the channel's own row is absent or holds no labels; the caller then removes history and registry and reports the labels as not cleared. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
 the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
-the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
+the same restored rules. When it removed nothing and the name has no label row, a space without Auth writes none. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
 version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static
 space has no label service and static credentials hold no label request rows. If label clearing is
 unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
@@ -10028,8 +10245,9 @@ It grants the sixth, `label-purge`,
 when the credential belongs to an interactive grant whose signed scope includes `admin`; the
 `channel-purger` view holds only that one.
 A person may use these commands from their own signed-in web or terminal session.
-A Manager-started agent may also use `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, when every start in its chain is an issued spawn, the chain reaches a live interactive root of the same owner, and the agent and each link above it hold `tags` and channel read on that channel in their current grant. For `label-list-many`, a chain that does not verify or a link without `tags` refuses the whole call, and a name that the agent or a link above it cannot read is omitted like any unreadable name. A started agent cannot call `label-purge`, which still needs `admin`.
-An agent started by a workflow run and a connected chat cannot call any label command, even if granted `tags`.
+A Manager-started agent may also use `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, when every start in its chain is an issued spawn or a start by an admitted workflow run whose recorded parent is the run's starter (§14.8), the chain reaches a live interactive root of the same owner, and the agent and each link above it hold `tags` and channel read on that channel in their current grant. For `label-list-many`, a chain that does not verify or a link without `tags` refuses the whole call, and a name that the agent or a link above it cannot read is omitted like any unreadable name. A started agent cannot call `label-purge`, which still needs `admin`.
+The end or revocation of a run (§14.8) does not by itself end this for an agent of that run that is still running. The agent may go on using these commands until it is stopped, its grant is revoked, or it or a link above it no longer passes these checks.
+A connected chat cannot call any label command, even if granted `tags`.
 For `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, the handler checks the broker-authenticated caller, its live grant with `tags`, and channel read against both the current grant and the issued subscribe permissions. A person's grant must be a proved interactive delegation root, and a started agent's chain must verify as above. The handler checks all of this before an admission and again before the reply.
 Revocation blocks new admissions; an edit already admitted may still commit afterward.
 If the final check refuses, a committed label and its audit entry remain.
@@ -13295,6 +13513,12 @@ single-function profiles, each granting only the verbs its function needs and no
   `share` and `unshare` of the `artifacts` endpoint under its own caller triple, and the direct get of a
   contract by its digest. Its subscriptions are its own reply read and its own `_INBOX_<connId>.>`. The
   auth callout never mints it.
+- `session-transfer`: one of the two names of a saved session's transfer (§13.22), minted by the auth
+  callout and bound to the bearer's expiry, at most 10 minutes. Its publish rows are request rows of the
+  `artifacts` endpoint under its own caller triple, and the direct get of a contract by its digest. The
+  source holds `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare`. The target holds
+  `describe`, `fetch-begin`, `fetch-chunk` and `unshare`. Its subscriptions are its own reply read and its
+  own `_INBOX_<connId>.>`.
 - `presence-keeper`: one-shot, with a one-hour default lifetime. A holding Manager with local signing
   authority mints it locally, or a remote Manager obtains it through `keepPresence` (§13.6). Its
   only publish rows are `$KV.cotal_presence_<space>.<owner>.<actor>` for the target alias and
@@ -13371,10 +13595,14 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |
+| 2026-12-28 | **Deleting an unknown channel in a space without Auth writes no label row (§13.24).** When the purge removed nothing and the name has no label row, no row is written. A space with Auth is unchanged. |
+| 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22, §13.23), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. What a name holds in the file service ends with it. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
 | 2026-12-28 | **Expired credential rows of the `artifacts` endpoint are removed (§13.1, §13.12).** Every renewal of that endpoint's serving credential left one ledger row and one key record for the life of the space, and each registration walked them all. A mint now purges the rows whose credential expired more than 24 hours ago, with the record of the row's key, unless that record is still needed to prune the key from the saved account claim; a barrier leaves rows more than 23 hours past out. No wire shape changes. A reader of an earlier release that treats every deletion in the family as corruption reports the purge marker as such for an hour after each purge, which is all the time beside a newer host that keeps renewing; its answer is then "unknown". |
 | 2026-12-28 | **A retiring lifecycle's read row carries `retiring: true` in every space (Appendix B), additive.** The fence sets the marker with its own update, also on a row that is already empty. A write that gives a channel back refuses a marked row. Readers in a space without access rules decide as before. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
 | 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
+| 2026-12-27 | **Agents started by admitted workflow runs can use channel display labels (§13.24, §14.8), additive.** The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many` when a start by a run records the run's starter as its parent. No subject, schema, digest or service revision changes. |
 | 2026-12-27 | **MCP servers from Cloud are on from the start for one's own agents (§13.22).** An agent that a Manager registered for one owner launches for that owner accepts `mcp-change` without `cotal host mcp allow`. `cotal host mcp deny` stays the way to switch it off. Where another person's account is signed in on the same computer account it is off, also after `allow` and also for an agent that already runs. No schema or digest changes. |
 | 2026-12-27 | **Cutting an agent and reading access (§10, §13.9, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, §15.9, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see`, `call` and `manage`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. `ai.cotal.auth` Revision 6 also adds `access-outgoing` and `access-incoming`. They report effective access (§15.3) at one committed policy revision and write nothing. In this revision, only an active member acting as a person from their own signed-in session may call these commands. A space owner acting as a person may read any recorded person or agent, any channel name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. A reply MUST NOT carry the ID, selectors, author, effect or count of any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of withheld rows. If the committed revision or store at release differs from the one the page read or the cursor names, the read is refused. |
 | 2026-12-27 | **An agent that a person starts takes that person's file permission by default (§13.23), additive.** The launcher adds `artifacts` or `artifacts-read`, whichever the person's own current grant names, when the persona omits `capabilities` or asks for its starter's file permission beside a list that is not empty. An agent's spawn follows the same condition. The launcher adds none where it cannot read that grant. Any other list stands unchanged. |

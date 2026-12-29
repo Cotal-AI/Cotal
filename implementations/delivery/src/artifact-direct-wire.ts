@@ -83,9 +83,9 @@ export function directSweepFor(set: SetLike, state: DirectState, fence: (what: s
   const objects = set.objects;
   const index = set.directIndex, charges = state.charges;
   return {
-    direct: async (now, locks) => {
+    direct: async (now, locks, over) => {
       await dailyProof(objects, state, fence, log, now);
-      return directSweep({ objects, index, kv: set.sweepKv, charges, locks, fence, now, log });
+      return directSweep({ objects, index, kv: set.sweepKv, charges, locks, fence, now, log, over });
     },
   };
 }
