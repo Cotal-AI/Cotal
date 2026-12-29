@@ -13,7 +13,7 @@ import {
 import { observeGate, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { isMediatedChannelProfile } from "./live-channel-admission.js";
 import type { LiveChannelReads } from "./live-rights.js";
-import { captureGrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, readGenerationRoot } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, isIndependentDelegationRoot } from "./managed-parent-edge.js";
 import type { DisplayLabelAccess } from "./display-labels.js";
 import type { ServiceLiveRights } from "./service-live-rights.js";
@@ -60,6 +60,11 @@ export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps,
   deps.refuse();
   const actorSource = actorLedgerSource(space, owner, actor, uid);
   let sawActor = false, sawRoot = false;
+  const rootIsLive = async (credid: string) => {
+    if ((await observeGate(deps.registry, uid))?.row.state !== "open") return false;
+    await authorizeNativeCredential(deps.reader(), { owner, actor, uid, credid }, Date.now, true);
+    return true;
+  };
   const { evidence } = await deps.issuer.run((session) => session.store.resolve({ space, ...caller }, async (source) => {
     if (sameSource(source, actorSource)) {
       sawActor = true;
@@ -67,11 +72,15 @@ export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps,
     }
     if (source.bucket !== epAuthBucket(space) || source.space !== space || !source.key.startsWith(`cred.${uid}.`)) return false;
     const credid = assertCredentialIdTail(source.key.split(".")[2], "display label root credential");
-    if (source.key !== credRowKey(uid, credid) || sawRoot || (await observeGate(deps.registry, uid))?.row.state !== "open") return false;
-    await authorizeNativeCredential(deps.reader(), { owner, actor, uid, credid }, Date.now, true);
+    if (source.key !== credRowKey(uid, credid) || sawRoot || !await rootIsLive(credid)) return false;
     sawRoot = true;
     return true;
   }));
+  if (sawActor && !sawRoot) {
+    // A sign-in with its own issued caller names no root in its evidence. The callout recorded it beside the generation.
+    const recorded = readGenerationRoot(dir, space, caller);
+    sawRoot = recorded !== undefined && await rootIsLive(recorded);
+  }
   if (sawActor && sawRoot) return evidence.permissions;
 }
 

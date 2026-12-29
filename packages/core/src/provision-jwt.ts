@@ -643,7 +643,8 @@ export interface MintOpts {
   listing?: ListingBinding;
   /** Private composition: mirror explicit endpoint request rows on this agent's listing rail. */
   listingEndpointCalls?: true;
-  /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
+  /** Adds display-label callers to the generation the ordinary user-auth callout issued: the listing generation, or the
+   *  credential's own when it carries the listing. */
   displayLabels?: true;
   /** Adds only the purge command to an ordinary user-auth listing generation. */
   displayLabelPurge?: true;

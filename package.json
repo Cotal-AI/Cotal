@@ -1626,6 +1626,7 @@
     "smoke:artifacts-signed-in": "tsx implementations/auth/smoke/artifacts-signed-in.smoke.ts",
     "smoke:hosted-live-manager": "tsx implementations/auth/smoke/hosted-live-manager.smoke.ts",
     "smoke:artifacts-grant-change": "tsx implementations/auth/smoke/artifacts-grant-change.smoke.ts",
+    "smoke:live-channel-tags": "tsx implementations/auth/smoke/live-channel-tags.smoke.ts",
     "smoke:live-rights": "tsx implementations/auth/smoke/live-rights.smoke.ts",
     "smoke:live-rights-review": "tsx implementations/auth/smoke/live-rights-review.smoke.ts",
     "smoke:current-capability-grant": "tsx implementations/auth/smoke/current-capability-grant.smoke.ts",

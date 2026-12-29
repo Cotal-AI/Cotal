@@ -1,6 +1,6 @@
 import { readFileSync, rmSync, statSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
-import { assertValidChannel, contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
+import { assertCredentialIdTail, assertValidChannel, contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type EpCaller, type IssuedCaller, type RunDelegation } from "@cotal-ai/core";
 
 type Grant = { owner: string; actor: string; lifecycleUid: string };
@@ -74,6 +74,21 @@ export function recordParentAdmission(dir: string, space: string, kind: ParentAd
 
 export function readParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string): ParentAdmissionEvidence | undefined {
   return readOccurrence(path(dir, kind, [space, key]));
+}
+
+/** The root credential an issued generation was signed in with. Its evidence names only the actor grant, so a request that
+ *  must prove the root reads it here. Written once, before the accepted row; a failed write fails the sign-in. */
+export function recordGenerationRoot(dir: string, space: string, caller: IssuedCaller, credentialId: string): void {
+  mkSecretDir(join(dir, "parent-evidence"));
+  writeSecretFileCreateOnly(path(dir, "generation-root", [space, generationKey(caller)]), JSON.stringify({ credentialId }));
+}
+
+/** Undefined when no root was recorded. A record that cannot be read throws. */
+export function readGenerationRoot(dir: string, space: string, caller: IssuedCaller): string | undefined {
+  let text: string;
+  try { text = readFileSync(path(dir, "generation-root", [space, generationKey(caller)]), "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  return assertCredentialIdTail((JSON.parse(text) as { credentialId?: unknown }).credentialId as string, "recorded root credential");
 }
 
 export function recordIssuedParentAdmission(dir: string, space: string, kind: "spawn" | "run", key: string, caller: IssuedCaller): void {
