@@ -417,8 +417,32 @@ test("a sign-out that left something to clean up says so, also where the account
   const looks = it.sent("repair-plan").length;
   await accounts.confirm(CLOUD);
   await settle();
-  assert.deepEqual(accounts.get().outcomes[CLOUD], { text: "You're signed out on this computer. Cotal still has to clean up after some of your spaces.", action: { kind: "none" }, problem: true });
+  assert.deepEqual(accounts.get().outcomes[CLOUD], { text: "You're signed out on this computer. Cotal Cloud didn't confirm it, so this sign-in may stay valid there until it expires. Cotal still has to clean up after some of your spaces.", action: { kind: "none" }, problem: true });
   assert.ok(it.sent("repair-plan").length > looks, "what is left has its own card and button");
+});
+
+test("an unfinished sign-out names the spaces that didn't confirm it, and the conversations nobody saw the end of", async context => {
+  const it = await started(context, undefined, given => { given.replies.spaces = { spaces: [listed("acme", "Acme Inc."), listed("team", "Team")] }; }), { accounts } = it.app;
+  const end = async (revoked: boolean, detail: Record<string, unknown>) => {
+    it.replies["logout-review"] = review();
+    await accounts.askSignOut(CLOUD);
+    it.replies.logout = () => refused("OPERATION_PARTIAL", { message: "some spaces are left", detail, changed: [...(revoked ? [{ kind: "idp-session", idp: CLOUD, revoked: true }] : []), { kind: "local-login", idp: CLOUD, cleared: true }] as never });
+    await accounts.confirm(CLOUD);
+    await settle();
+    return accounts.get().outcomes[CLOUD]?.text;
+  };
+  assert.equal(await end(false, { unconfirmedSpaces: ["acme", "team"], unconfirmedConversationCount: 2 }), "You're signed out on this computer. Cotal Cloud didn't confirm it, so this sign-in may stay valid there until it expires. The spaces Acme Inc. and Team didn't confirm it either, so they may still list this computer. Cotal still has to clean up after some of your spaces. Cotal couldn't confirm that 2 saved conversations ended, so they may still be able to use their spaces.");
+  assert.equal(await end(true, { unconfirmedSpaces: ["acme"] }), "You're signed out on this computer. The space Acme Inc. didn't confirm it, so it may still list this computer. Cotal still has to clean up after some of your spaces.");
+  assert.equal(await end(true, {}), "You're signed out on this computer. Cotal still has to clean up after some of your spaces.");
+});
+
+test("a server that didn't confirm the sign-out leaves the list, so the message says what to type to come back", async context => {
+  const server = "https://cotal.example.com/api/auth", it = await started(context, working({ account: account([], { idpUrl: server }) })), { accounts } = it.app;
+  it.replies["logout-review"] = { ...review(), idp: server, spaces: [] };
+  await accounts.askSignOut(server);
+  it.replies.logout = () => { it.status = working({ account: undefined }); return { localLoginCleared: true, serverRevoked: false }; };
+  await accounts.confirm(server);
+  assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. cotal.example.com didn't confirm it, so this sign-in may stay valid there until it expires. To sign in there again, choose Add account in Settings and enter cotal.example.com.");
 });
 
 test("an approval page that can't be opened safely ends the sign-in and says so, and one that expired isn't opened", async context => {
