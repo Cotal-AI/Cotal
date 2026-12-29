@@ -65,7 +65,7 @@ function earlierTeamBoot(root: string, space: string, journal: StackJournal, man
   const last = earlier.at(-1);
   if (!last) return undefined;
   if (!freshTeamAgentsEnded(root, journal.operation)) {
-    const tabs = teamTabsToClose(findFreshTeamInputs(root, last.deploymentId));
+    const tabs = teamTabsToClose(findFreshTeamInputs(root, last.deploymentId), journal.mode);
     refuse("LIFECYCLE_BLOCKED", "this root records an earlier team boot, and nothing shows that the last stop ended that team's agents; a second boot could start them twice", detail,
       `${tabs ? `${tabs}. Then ` : ""}start this stack again with \`cotal up\` in ${root}. To start the team from its file instead, run \`cotal down --with-agents\` after that, then this boot again. Or ${inspect}`);
   }

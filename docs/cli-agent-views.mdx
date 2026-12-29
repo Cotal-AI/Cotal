@@ -487,6 +487,10 @@ runtimes keep none. A restarted Manager takes such an agent's access away and le
 open in its tab, so close that tab yourself. `team boot` names these agents, and asks each time
 before it starts such a team again. `--yes` answers it.
 
+On an open space a restarted Manager takes no agent back, tmux included. The agent goes on in its
+tab after both stops, so close that tab yourself. `team boot` names these agents there too, and asks
+each time.
+
 The broker requires its kernel-exit receipt. Auth and delivery use their settled process
 stop and released custody; that is not proof of credential, lease or authority retirement. A generic
 process stop now records a `process-exit` receipt on the stopped instance when that stop signalled

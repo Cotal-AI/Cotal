@@ -201,7 +201,7 @@ async function managerImpact(journal: StackJournal, members: readonly Member[], 
  *  was killed or was already gone may have left one. */
 function recordEndedAgents(journal: StackJournal, plan: ServiceAdapterStopPlan | undefined, killed: boolean): void {
   if (killed || !plan?.subjects.every((row) => row.action === "stop") || journal.members.find((row) => row.role === "manager")?.state !== "stopped") return;
-  try { recordFreshTeamStop(journal.root, journal.space, journal.operation.id); } catch { /* The next team boot then asks for a stop that ends the agents. */ }
+  try { recordFreshTeamStop(journal.root, journal.space, journal.operation.id, journal.mode); } catch { /* The next team boot then asks for a stop that ends the agents. */ }
 }
 
 /** A stop queued during startup waits for native launch work and cleanup, not other stop blockers. */

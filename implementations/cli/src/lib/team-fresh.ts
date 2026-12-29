@@ -3,6 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { canonicalRoot, protectedLocalDirectory } from "@cotal-ai/workspace";
 import { z } from "zod";
+import type { StackMode } from "./stack-journal.js";
 
 const ID = /^[a-f0-9]{16}$/;
 const MAX_BYTES = 256 * 1024;
@@ -59,7 +60,8 @@ const Inputs = z.strictObject({
   sources: z.record(z.string(), z.string()),
   runtime: z.string().min(1),
   agents: z.array(z.string().min(1)),
-  /** Whether a restarted Manager can take these agents back and end them. An earlier version recorded nothing about it. */
+  /** Whether a restarted Manager can take these agents back and end them. An earlier version recorded nothing about it. On
+   *  an open space the mode decides instead, whatever this says. */
   takenBack: z.boolean().optional(),
 });
 export type FreshTeamInputs = z.infer<typeof Inputs>;
@@ -85,17 +87,18 @@ export function findFreshTeamInputs(root: string, id: string): FreshTeamInputs |
   } catch { return undefined; }
 }
 
-/** Whether a Manager can end an agent that an earlier Manager started in `runtime`: its seat record then names the seat's
- *  own process. The runtimes that open a tab in another program record none on Windows, nor does a runtime we don't know. */
-export const agentsTakenBack = (runtime: string): boolean =>
-  runtime === "pty" || runtime === "tmux" || (process.platform !== "win32" && ["cmux", "orca", "herdr"].includes(runtime));
+/** Whether a stop, or the next Manager's stop, ends an agent that a Manager started in `runtime`: its seat record then names
+ *  the seat's own process. The runtimes that open a tab in another program record none on Windows, nor does a runtime we don't
+ *  know. On an open space no Manager takes an agent back, so only the built-in runtime ends its agents there. */
+export const agentsTakenBack = (runtime: string, mode: StackMode): boolean =>
+  runtime === "pty" || (mode !== "open" && (runtime === "tmux" || (process.platform !== "win32" && ["cmux", "orca", "herdr"].includes(runtime))));
 
 /** Which tabs to close before the team of an earlier boot starts again, or undefined when a stop ends its agents. Where a
  *  restarted Manager can't take an agent back, it takes the agent's sign-in away and leaves the program open in its tab, so
- *  no later stop shows that the program ended. */
-export function teamTabsToClose(inputs: FreshTeamInputs | undefined): string | undefined {
-  if (!inputs) return "if this team's agents run in cmux, Orca or Herdr, they can keep running in their own tabs after a stop, so close those tabs first";
-  if (inputs.takenBack ?? (inputs.runtime === "pty" || inputs.runtime === "tmux")) return undefined;
+ *  no later stop shows that the program ended. On an open space the agent has no sign-in and goes on in its tab. */
+export function teamTabsToClose(inputs: FreshTeamInputs | undefined, mode: StackMode): string | undefined {
+  if (!inputs) return `if this team's agents run in ${mode === "open" ? "tmux, " : ""}cmux, Orca or Herdr, they can keep running in their own tabs after a stop, so close those tabs first`;
+  if (mode === "open" ? agentsTakenBack(inputs.runtime, mode) : inputs.takenBack ?? (inputs.runtime === "pty" || inputs.runtime === "tmux")) return undefined;
   if (!inputs.agents.length) return undefined;
   return `this team's agents run in ${inputs.runtime} and can keep running in their own tabs after a stop, so close those tabs first: ${inputs.agents.join(", ")}`;
 }
@@ -105,12 +108,14 @@ export function teamTabsToClose(inputs: FreshTeamInputs | undefined): string | u
 const Stop = z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("fresh-team-stop"), operation: z.string().min(1) });
 const STOP_FILE = "team-boot-stopped.json";
 
-/** Record under a root with a team boot that stop `operation` left no agent. Anything still in the space's seat records speaks
- *  against it: a sleeping agent, which no stop plan names and the next Manager brings back, or a retirement that is not finished. */
-export function recordFreshTeamStop(root: string, space: string, operation: string): void {
+/** Record under a root with a team boot that stop `operation` left no agent its manager had. Anything still in the space's seat
+ *  records speaks against it: a sleeping agent, which no stop plan names and the next Manager brings back, or a retirement that
+ *  is not finished. On an open space nobody reads the reference of an agent that an earlier stop left running, and it stays
+ *  there. {@link teamTabsToClose} makes the next boot ask about that agent instead. */
+export function recordFreshTeamStop(root: string, space: string, operation: string, mode: StackMode): void {
   if (!listFreshTeamAttempts(root).valid.length) return;
   const seats = realDirNoSymlink(root, ".cotal", "seat-records", space);
-  if (seats && readdirSync(seats).length) return;
+  if (seats && readdirSync(seats).some((name) => mode !== "open" || !name.endsWith(".runtime-ref"))) return;
   writeSecretFileAtomic(join(realDirNoSymlink(root, ".cotal")!, STOP_FILE), JSON.stringify(Stop.parse({ schemaVersion: 1, kind: "fresh-team-stop", operation }), null, 2) + "\n");
 }
 

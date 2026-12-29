@@ -105,7 +105,7 @@ function teamSources(file: string): Record<string, string> {
  *  agents ran where a stop can leave them running. The team starts from the files as they are now, with the grant of the
  *  person who boots it now, in every case. False when the operator declines. */
 async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<boolean> {
-  const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
+  const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs, plan.mode), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
   const open: string[] = [];
   if (!before) open.push("the last boot of this team left no record of the files it read");
   else {
@@ -234,7 +234,7 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
     const evidence = summaryEvidence(journal);
     let summaryRecorded = false;
     // Without this record the next boot of this stack asks before it starts the team.
-    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name), takenBack: agentsTakenBack(plan.runtime) }); } catch { /* The boot stands. */ }
+    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name), takenBack: agentsTakenBack(plan.runtime, plan.mode) }); } catch { /* The boot stands. */ }
     try {
       writeFreshTeamSummary(plan.root, {
         schemaVersion: 1, kind: "fresh-team-summary", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode,
