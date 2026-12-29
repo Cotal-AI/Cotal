@@ -141,7 +141,7 @@ try {
     await until(() => a.connected, 10_000);
     const pushed: string[] = [];
     let policy: WakePolicy | undefined;
-    const handle = createClaudeHandle({ surfaced: (items) => policy?.surfaced(items), refused: () => policy?.refused() });
+    const handle = createClaudeHandle({ surfaced: (items) => policy?.surfaced(items), wakePromptSeen: (spent) => policy?.promptSeen(spent) ?? false });
     policy = createWakePolicy(a, async (params) => { pushed.push(String(params.content)); }, () => {}, () => byCommand ? async (text) => { pushed.push(text); } : undefined);
     stops.push(() => policy?.stop());
     policy.setChannelActive(true);

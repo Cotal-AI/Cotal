@@ -567,8 +567,8 @@ delivers, the other only wakes:
   the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
   task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
-  reply identifies the most recent confirmed hook handoff by count and event, and the messages the
-  last `cotal_inbox` read cleared by count and `message_id`. It does not return
+  reply identifies the most recent confirmed hook handoff by count and event, and the messages
+  `cotal_inbox` cleared last by count and `message_id`. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
   hook output was written, not that Claude read or acted on it.
   A message is **acked only once the hook reply carrying it has cleared both legs of its journey**:

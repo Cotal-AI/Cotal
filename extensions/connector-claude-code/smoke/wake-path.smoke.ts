@@ -133,7 +133,7 @@ const byCommand = createWakePolicy(agent, async () => {}, () => {}, () => module
 // Wired to the wake policy as `mcp.ts` wires it: a frame that surfaces an item spends its nudge.
 const claude = createClaudeHandle({
   surfaced: (items) => { wake.surfaced(items); byCommand.surfaced(items); },
-  refused: () => byCommand.refused(),
+  wakePromptSeen: (spent) => byCommand.promptSeen(spent),
 });
 const inboxSpec = cotalToolSpecs(agent.config, "claude-code", undefined, undefined, claude.inboxDeliveryNote).find((s) => s.name === "cotal_inbox")!;
 const controlServer = startControlServer(agent, { path: socketPath, token: TOKEN, version: 1 }, claude.handle, {
@@ -452,21 +452,22 @@ try {
   const readId = agent.peekInbox("all").find((i: InboxItem) => i.text.includes("dm-read"))!.id;
   const read = (await inboxSpec.run(agent, agent.config, {})).text;
   await fireHook({ hook_event_name: "Stop" });
-  const gate = createSessionGate(agent, claude.handle);
-  await gate.handle(agent, { hook_event_name: "UserPromptSubmit", prompt: submitted[0] }, {} as never);
   const refused = await fireHookViaRealRelay({ hook_event_name: "UserPromptSubmit", prompt: submitted[0] });
   check("a wake whose message was read meanwhile starts no turn",
-    read.includes("dm-read") && JSON.parse(refused.stdout || "{}").decision === "block" && agent.status === "idle" && !gate.exportState().turnOpen,
-    { said: refused.stdout, status: agent.status, gate: gate.exportState().turnOpen });
+    read.includes("dm-read") && JSON.parse(refused.stdout || "{}").decision === "block" && agent.status === "idle", { said: refused.stdout, status: agent.status });
   const nothing = (await inboxSpec.run(agent, agent.config, {})).text;
-  check("an empty inbox names the message the last read cleared", nothing.includes(`Your last cotal_inbox read cleared 1 message (${readId}).`), nothing);
+  const cleared = `The last messages cotal_inbox cleared for you: 1 message (${readId}).`;
+  check("an empty inbox names the message cotal_inbox cleared last", nothing.includes(cleared), nothing);
   await dmOtto("dm-late: comes while that prompt is still open");
   await waitFor("the late message to buffer", () => stillPending("dm-late"));
+  const peeked = (await inboxSpec.run(agent, agent.config, { peek: true })).text;
   answerSubmit();
   await waitFor("a wake of its own for the late message", () => submitted.length === 2);
   const late = await fireHook({ hook_event_name: "UserPromptSubmit", prompt: submitted[1] });
   check("a message that comes after the refusal gets its own wake, and the turn has its text", injected(late).includes("dm-late"), { submitted, late });
   await waitFor("its commit", () => !stillPending("dm-late"));
+  const afterPeek = (await inboxSpec.run(agent, agent.config, {})).text;
+  check("a peek at a later message changes nothing about what cotal_inbox cleared last", peeked.includes("dm-late") && afterPeek.includes(cleared), { peeked, afterPeek });
   answerSubmit();
   await agent.setAttention("dnd");
   await dmOtto("dm-read-too: read in the running turn");
@@ -475,10 +476,14 @@ try {
   await fireHook({ hook_event_name: "Stop" });
   await pub.multicast("a post that wakes nobody in dnd", { channel: "team" });
   await waitFor("the post to buffer", () => stillPending("a post that wakes nobody"));
-  await fireHook({ hook_event_name: "UserPromptSubmit", prompt: submitted[2] });
+  const gate = createSessionGate(agent, claude.handle);
+  await gate.handle(agent, { hook_event_name: "UserPromptSubmit", prompt: submitted[2] }, {} as never);
+  check("the refused prompt leaves no turn open for the seat", !gate.exportState().turnOpen && agent.status === "idle", { gate: gate.exportState().turnOpen, status: agent.status });
   answerSubmit();
   await sleep(300);
   check("a post that wakes nobody asks for no wake after a refused one", submitted.length === 3 && stillPending("a post that wakes nobody"), submitted);
+  const typed = await fireHook({ hook_event_name: "UserPromptSubmit", prompt: submitted[2] });
+  check("a person who types the wake's own words gets a turn", agent.pendingWake() === 0 && !typed?.includes("block") && agent.status === "working", { typed, status: agent.status });
   moduleOn = false;
   await agent.setAttention("open");
   await inboxSpec.run(agent, agent.config, {});

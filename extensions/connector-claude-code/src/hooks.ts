@@ -310,8 +310,8 @@ interface ClaudeHandleDeps {
   events?: () => EventHolder | undefined;
   /** Told which inbox items a frame surfaced; pass {@link WakePolicy.surfaced}. */
   surfaced?: (items: readonly InboxItem[]) => void;
-  /** Told that a wake's own prompt was refused; pass {@link WakePolicy.refused}. */
-  refused?: () => void;
+  /** Asked about each prompt with a wake's text; pass {@link WakePolicy.promptSeen}. */
+  wakePromptSeen?: (spent: boolean) => boolean;
   /** False when native ingress owns delivery and these hooks observe lifecycle only. */
   delivery?: boolean;
   /** Allow run-turn lifecycle and exact yield correlation while peer inbox delivery stays disabled. */
@@ -340,24 +340,19 @@ export const HOOK_CONTEXT_CHARS = 9_000;
 const WAITING_NOTE_RESERVE = 160;
 /** How many message ids the answer of an empty inbox names. */
 const READ_IDS_NAMED = 5;
-/** The prompts the command module submits to wake the session. */
+/** The prompts the command module submits to wake the session. Claude Code starts one that was submitted during a turn only after it, and the
+ *  agent can have read everything in that turn. The prompt is spent then, and refused. */
 const MESSAGES_WAKE = "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
 const WORK_WAKE = "Cotal work is waiting. The connector will deliver it through the next prompt hook.";
 const SPENT_WAKE = { decision: "block", reason: "Cotal: nothing is waiting to be delivered any more, so no turn starts.",
   hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } };
-
-/** Whether this is a wake prompt with nothing left to hand over. Claude Code starts a prompt that was submitted during a turn only after it,
- *  and the agent can have read everything in that turn. */
-function isSpentWake(agent: MeshAgent, ev: HookEvent): boolean {
-  return ev.hook_event_name === "UserPromptSubmit" && (ev.prompt === MESSAGES_WAKE || ev.prompt === WORK_WAKE) && agent.pendingWake() === 0;
-}
 
 /** Names what was handed over last, by a `cotal_inbox` read and by a hook, without its content. */
 function emptyInboxNote(read: readonly string[], hook: { count: number; event: string } | undefined): string | undefined {
   if (!read.length && !hook) return undefined;
   const messages = (count: number) => `${count} message${count === 1 ? "" : "s"}`;
   return ["No unread messages remain.",
-    ...(read.length ? [`Your last cotal_inbox read cleared ${messages(read.length)} (${read.length > READ_IDS_NAMED ? "the last ones: " : ""}${read.slice(-READ_IDS_NAMED).join(", ")}).`] : []),
+    ...(read.length ? [`The last messages cotal_inbox cleared for you: ${messages(read.length)} (${read.length > READ_IDS_NAMED ? "the last ones: " : ""}${read.slice(-READ_IDS_NAMED).join(", ")}).`] : []),
     ...(hook ? [`The most recent confirmed Claude Code hook handoff carried ${messages(hook.count)} as additionalContext (${hook.event}).`] : []),
     "This is a delivery receipt, not a new message."].join(" ");
 }
@@ -752,10 +747,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // The turn before this event ends first: its run is closed and the seat reads idle before the
     // next prompt, tool or session end is handled.
     if (deps.replyFirst) await ending;
-    if (isSpentWake(agent, ev)) {
-      deps.refused?.();
-      return SPENT_WAKE;
-    }
+    if (event === "UserPromptSubmit" && (ev.prompt === MESSAGES_WAKE || ev.prompt === WORK_WAKE) && deps.wakePromptSeen?.(agent.pendingWake() === 0)) return SPENT_WAKE;
     try {
       // Only the main session's work dates this seat. Notifications and lifecycle resets are not progress.
       if (ev.agent_id === undefined && (event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolBatch" || event === "Stop"))
@@ -951,8 +943,9 @@ export interface WakePolicy {
   /** These items rode a hook frame, which spends the nudge that announced them. If that frame's
    *  reply never reached the runtime, their next redelivery is news to the session again. */
   surfaced(items: readonly InboxItem[]): void;
-  /** The prompt hook refused a wake that had nothing left to hand over. */
-  refused(): void;
+  /** A prompt with a wake's text reached the prompt hook, `spent` when nothing is left to hand over. True when it must start no turn: it is
+   *  spent, and this policy submitted it. A person can type the same words. */
+  promptSeen(spent: boolean): boolean;
   /** Teardown: stop the retry timer. */
   stop(): void;
 }
@@ -1002,6 +995,7 @@ export function createWakePolicy(
   const announced = new WeakMap<InboxItem, readonly InboxItem[]>();
   let commandWakeOpen = false;
   let commandWakeRetry = false;
+  let promptsOut = 0; // submitted wake prompts that no prompt hook has seen yet
   /** Wake-eligible work, run turns included, that no live notice covers: what a retry still owes. */
   const owed = (): number => agent.pendingWake((item) => announced.has(item));
 
@@ -1039,6 +1033,7 @@ export function createWakePolicy(
     if (!submit || commandWakeOpen) return;
     commandWakeOpen = true;
     const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0 ? WORK_WAKE : MESSAGES_WAKE;
+    if (!pullHint) promptsOut++;
     void submit(notice).then(
       () => {
         if (isMentionWake) pendingMentionWake = undefined;
@@ -1046,6 +1041,7 @@ export function createWakePolicy(
       },
       (error: Error) => {
         for (const item of covered) announced.delete(item);
+        if (!pullHint && promptsOut > 0) promptsOut--;
         log(`command wake failed: ${error.message}`);
         commandWakeRetry = true;
       },
@@ -1141,12 +1137,16 @@ export function createWakePolicy(
     surfaced(items: readonly InboxItem[]): void {
       for (const item of items) announced.delete(item);
     },
-    refused(): void {
-      // The refused prompt handed nothing over, so an item it announced that can't be read yet, a role request whose take is undecided, is
+    promptSeen(spent: boolean): boolean {
+      if (promptsOut === 0) return false;
+      promptsOut--;
+      if (!spent) return false;
+      // The refused prompt hands nothing over, so an item it announced that can't be read yet, a role request whose take is undecided, is
       // announced again once it can.
       for (const item of agent.inboxPending("automatic")) announced.delete(item);
       // A message that came after the refusal, while the command was still open, was left to that command's prompt. Look again once it is answered.
       if (commandWakeOpen) commandWakeRetry = true;
+      return true;
     },
     stop(): void {
       clearRetry(true);
