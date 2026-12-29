@@ -51,7 +51,8 @@
  *
  * COTAL_HOME is sandboxed; kills only what it starts. Needs nats-server on PATH.
  * Run: pnpm smoke:user-auth-launch:live   (pnpm build first — the subprocesses run built dist)
- * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack.
+ * pnpm smoke:default-persona-launch:live runs the narrower launch matrix on this same stack, and
+ * pnpm smoke:team-boot-again-login:live starts a team again that a signed-in person booted before.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
@@ -71,6 +72,7 @@ import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
 import { checkDefaultPersonaLaunches, checkLocalDefaultPersona, checkTeamFilePermission, installLaunchWitness } from "./_default-persona-launch.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
+import { checkTeamBootAgain } from "./_team-boot-again.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-ua-home-"));
@@ -191,6 +193,24 @@ let other: { root: string; home: string; env: Record<string, string>; sandbox: S
 let second: { home: string; env: Record<string, string>; roots: { root: string; sandbox: SmokeSandboxAnchor }[]; bare?: string } | undefined;
 // E5's TLS host, its proxy and the participant that joined it, likewise.
 let caRig: { hostRoot: string; hostHome: string; hostEnv: Record<string, string>; sandbox: SmokeSandboxAnchor; joinRoot: string; joinHome: string; joinEnv: Record<string, string>; proxy: HttpsServer } | undefined;
+async function teamBootAgainScenario(): Promise<void> {
+  delete childEnv.COTAL_NAME;
+  delete childEnv.COTAL_ID;
+  childEnv.COTAL_NO_PROMPT = "1";
+  writeFileSync(join(root, ".mcp.json"), '{"mcpServers":{"cotal":{"command":"node"}}}\n');
+  childEnv.PATH = `${installLaunchWitness(home)}:${childEnv.PATH}`;
+  const ext = await cotal(["ext", "add", CLAUDE]);
+  if (ext.status !== 0) throw new Error(ext.out);
+  const another = await ba.api.signUpEmail({ body: { email: "another@example.test", password: "correct-horse-battery", name: "Another 43" }, returnHeaders: true });
+  const cookies = { first: cookie, second: another.headers.get("set-cookie")!.split(";")[0]! };
+  const signIn = async (person: "first" | "second") =>
+    (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approveDevice({ base, cookie: cookies[person], origin }, p.userCode) })).sub;
+  await checkTeamBootAgain({ cotal, check, home, root, space: SPACE, server: SERVER, idp: base, signIn, firstName: "human", reachable: () => isReachable(SERVER),
+    readScope: (actor, owner) => loadActorLedger(userAuthStateDir(root, SPACE)).find((row) => row.actor === actor && (owner === undefined || row.owner === owner))?.scope });
+  console.log(`TEAM BOOT AGAIN, SIGNED IN: ${pass} passed, ${fail} failed`);
+  process.exitCode = fail || pass !== 7 ? 1 : 0;
+}
+
 async function defaultPersonaScenario(): Promise<void> {
   delete childEnv.COTAL_NAME;
   delete childEnv.COTAL_ID;
@@ -226,7 +246,8 @@ async function defaultPersonaScenario(): Promise<void> {
 }
 
 try {
-  if (personaOnly) await defaultPersonaScenario();
+  if (process.argv.includes("--team-again")) await teamBootAgainScenario();
+  else if (personaOnly) await defaultPersonaScenario();
   else {
   // ---------- A. up --user-auth ----------
   console.log("A) cotal up --user-auth --idp <real IdP> --auth-timeout 3 --detach");

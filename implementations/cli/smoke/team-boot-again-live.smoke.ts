@@ -1,0 +1,254 @@
+/**
+ * LIVE e2e: a team that `cotal team boot` started is stopped and started again from its file, on a static-auth stack with
+ * the Jcode stand-in as its agents' program.
+ *
+ *  A. A second boot while the stack runs starts nothing.
+ *  B. After a stop that left no record that the agents ended, a boot refuses and names the two commands that help.
+ *  C. After a stop that ended the agents, `cotal down` with or without `--with-agents`, a boot of the same file starts the
+ *     stopped stack and a new run of the agent. Of two such boots at the same moment, one starts it.
+ *  D. After a stop that left an agent asleep a boot refuses. Once that agent is ended, the team starts with one of it.
+ *  E. A changed team file or persona, a boot that left no record of its files, and a file at another path do not start by
+ *     themselves. With `--yes` the changed files start the team they describe now.
+ *  F. An agent in tmux goes on running after a plain `cotal down`, and a boot refuses. The two commands it names take that
+ *     agent back and end it. A runtime that gives its agents no reference, as cmux, Orca and Herdr do, leaves no record of
+ *     such an agent either. A boot refuses then too, names the agent, and after each later stop still asks.
+ *
+ * COTAL_HOME is sandboxed, the child environment carries no `COTAL_` variable of the runner, and the stack is stopped here.
+ * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one. Run: pnpm smoke:team-boot-again:live
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { shellPath } from "@cotal-ai/workspace";
+
+const WT = resolve(import.meta.dirname, "..", "..", "..");
+const CLI = join(WT, "bin", "dist", "cotal.js");
+const SERVER = `nats://127.0.0.1:${await freePort()}`, SPACE = `team-again-${process.pid}`;
+const base = mkdtempSync(join(tmpdir(), "cotal-team-again-"));
+const home = join(base, "home"), configDir = join(base, "xdg"), runtimeDir = join(base, "runtime"), project = join(base, "project"), bin = join(base, "bin");
+// The product refuses a local-record store that is not private, so every folder here is 0700.
+for (const dir of [home, configDir, runtimeDir, project, bin]) mkdirSync(dir, { mode: 0o700 });
+const sandbox = recordSmokeSandbox({ root: project, cotalHome: home, xdgConfigHome: configDir });
+const env: Record<string, string> = {};
+for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !key.startsWith("COTAL_") && key !== "FORCE_COLOR") env[key] = value;
+Object.assign(env, { HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, XDG_RUNTIME_DIR: runtimeDir, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_PROMPT: "1", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` });
+writeFileSync(join(bin, "jcode"), `#!/bin/sh\nexec ${shellPath(process.execPath)} ${shellPath(join(WT, "extensions", "connector-jcode", "smoke", "fake-jcode.mjs"))} "$@"\n`, { mode: 0o755 });
+
+// The Manager's environment has no TMUX_TMPDIR, so the tmux it finds first on PATH sets the private server itself.
+const realTmux = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim(), tmuxDir = join(base, "tmux");
+if (!realTmux) throw new Error("this suite needs tmux on PATH");
+mkdirSync(tmuxDir, { mode: 0o700 });
+writeFileSync(join(bin, "tmux"), `#!/bin/sh\nunset TMUX TMUX_PANE\nTMUX_TMPDIR=${shellPath(tmuxDir)} exec ${shellPath(realTmux)} "$@"\n`, { mode: 0o755 });
+const tmux = (...args: string[]) => spawnSync(join(bin, "tmux"), args, { env, encoding: "utf8" });
+/** The process of each agent program that is open on that server. A pane is gone as soon as its program ends. */
+const programs = (): string => tmux("list-panes", "-a", "-F", "#{pane_pid}").stdout.trim().split("\n").sort().join();
+const keptRuntime = join(base, "kept-runtime");
+mkdirSync(keptRuntime, { mode: 0o700 });
+writeFileSync(join(keptRuntime, "package.json"), JSON.stringify({ name: "kept-runtime", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
+copyFileSync(join(WT, "implementations", "cli", "smoke", "fixtures", "kept-runtime.mjs"), join(keptRuntime, "index.js"));
+
+const { check, finish } = createSuite();
+const cotal = (...args: string[]) => {
+  const options = { cwd: project, env, encoding: "utf8" as const, timeout: 180_000 };
+  assertSmokeSandboxDown(sandbox, args, options);
+  const run = spawnSync(process.execPath, [CLI, ...args], options);
+  return { status: run.status, stdout: run.stdout, out: `${run.stdout}${run.stderr}` };
+};
+type Run = ReturnType<typeof cotal>;
+/** The same call without waiting for it, so two can run at the same moment. */
+const cotalNow = (...args: string[]): Promise<Run> => new Promise((done, failed) => {
+  const child = spawn(process.execPath, [CLI, ...args], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (text: string) => { stdout += text; });
+  child.stderr.setEncoding("utf8").on("data", (text: string) => { stderr += text; });
+  child.on("error", failed).on("close", (status) => done({ status, stdout, out: `${stdout}${stderr}` }));
+});
+type Envelope = { completeness?: string; error?: { code?: string; message?: string; remedy?: string }; warnings?: { code: string; message: string }[]; result?: Record<string, unknown> };
+const envelope = (run: Run): Envelope | undefined => { try { return JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "") as Envelope; } catch { return undefined; } };
+/** The managed agents by name with their run, or undefined when `ps` could not read them all. */
+const agents = (): Map<string, string> | undefined => {
+  const read = envelope(cotal("ps", "--space", SPACE, "--json")), items = read?.result?.items;
+  return read?.completeness === "complete" && Array.isArray(items)
+    ? new Map(items.map((row: { name?: unknown; lifecycleUid?: unknown }) => [String(row.name), String(row.lifecycleUid)])) : undefined;
+};
+const running = async (...wanted: string[]): Promise<Map<string, string> | undefined> => {
+  let seen = agents();
+  for (const until = Date.now() + 60_000; !wanted.every((name) => seen?.has(name)) && Date.now() < until; seen = agents()) await sleep(2_000);
+  return seen;
+};
+const onMesh = (state: string | undefined) => ["idle", "waiting", "working"].includes(state ?? "");
+/** Wait until this run of the agent is on the mesh itself: it is listed as soon as it is started, and the list matches an
+ *  earlier run by name too. Returns its last state there. */
+const ready = async (name: string): Promise<string | undefined> => {
+  const state = () => {
+    const rows = envelope(cotal("ps", "--space", SPACE, "--json"))?.result?.items as { name?: string; mesh?: string; presenceIdentityVerified?: boolean }[] | undefined;
+    const row = rows?.find((one) => one.name === name);
+    return row?.presenceIdentityVerified === true ? row.mesh : undefined;
+  };
+  let seen = state();
+  for (const until = Date.now() + 180_000; !onMesh(seen) && Date.now() < until; seen = state()) await sleep(2_000);
+  return seen;
+};
+/** The names of what is left in the space's seat records. After a plain stop of awake agents that is nothing. */
+const seatRecords = (): string[] => { try { return readdirSync(join(project, ".cotal", "seat-records", SPACE)); } catch { return []; } };
+/** Stop the stack. While an agent is still being started or ended the Manager refuses, so it is asked again for a while. */
+const stop = async (...more: string[]): Promise<Run> => {
+  let run = cotal("down", "--yes", ...more, "--json");
+  for (const until = Date.now() + 90_000; run.status !== 0 && run.out.includes("LIFECYCLE_BLOCKED") && Date.now() < until; run = cotal("down", "--yes", ...more, "--json")) await sleep(3_000);
+  return run;
+};
+const manifest = (names: string[], runtime = "pty") => writeFileSync(join(project, "team.yaml"),
+  `apiVersion: cotal/v1\nkind: Mesh\nspace: ${SPACE}\nbroker:\n  servers: ${SERVER}\nagent: jcode\nruntime: ${runtime}\nchannels:\n  lab:\n    description: The lab channel.\nagents:\n` +
+  names.map((name) => `  ${name}:\n    persona: ./watch.md\n    model: gpt-6.2-sol\n`).join(""));
+const persona = (text: string) => writeFileSync(join(project, "watch.md"), `---\nname: watch\nrole: observer\n---\n${text}\n`);
+const BOOT = ["team", "boot", "team.yaml"];
+const boot = (...more: string[]) => cotal(...BOOT, ...more, "--json");
+/** A boot that asked for a yes because of `why`, and started nothing. */
+const askedFor = (run: Run, why: RegExp) => run.status !== 0 && envelope(run)?.error?.code === "USAGE_INVALID" && why.test(envelope(run)?.error?.message ?? "") && envelope(run)?.error?.remedy?.includes("--yes") === true && agents() === undefined;
+/** A boot that started its stack. Its receipt is partial: it doesn't check that the agents joined. */
+const booted = (run: Run) => envelope(run)?.result?.kind === "fresh-team-boot" && [undefined, "OPERATION_PARTIAL"].includes(envelope(run)?.error?.code);
+const resumed = (run: Run) => (envelope(run)?.result?.resumedStopped as { members?: { role: string }[] } | null | undefined)?.members?.map((row) => row.role).sort().join();
+/** The managed agents once `name` is no longer one of them. */
+const without = async (name: string): Promise<Map<string, string> | undefined> => {
+  let seen = agents();
+  for (const until = Date.now() + 60_000; (!seen || seen.has(name)) && Date.now() < until; seen = agents()) await sleep(2_000);
+  return seen;
+};
+const list = (seen: Map<string, string> | undefined) => seen && [...seen.keys()].sort().join();
+/** A boot refused because an agent of the last one can still run. Its remedy names these steps, in this order. */
+const refusedFor = (run: Run, ...steps: string[]) => {
+  const remedy = envelope(run)?.error?.remedy ?? "", at = steps.map((step) => remedy.indexOf(step));
+  return run.status === 2 && envelope(run)?.error?.code === "LIFECYCLE_BLOCKED" && at.every((place, i) => place >= 0 && (i === 0 || place > at[i - 1]!));
+};
+const onlyOne = (pids: string) => /^\d+$/.test(pids);
+
+let up = false;
+try {
+  manifest(["observer"]);
+  persona("Respond only to test prompts.");
+  const connector = cotal("ext", "add", join(WT, "extensions", "connector-jcode")), created = cotal("space", "create", SPACE);
+  if (connector.status !== 0 || created.status !== 0) throw new Error(`the sandbox was not prepared:\n${connector.out}\n${created.out}`);
+  up = true;
+  const first = boot(), one = await running("observer");
+  check("a team boot starts the stack and the team's agent", booted(first) && list(one) === "observer", { first: first.out.slice(-900), one: list(one) });
+
+  console.log("\nA. while the stack runs");
+  const twice = boot();
+  check("a second boot starts nothing", twice.status === 2 && envelope(twice)?.error?.code === "LIFECYCLE_BLOCKED" && list(agents()) === "observer", twice.out.slice(-900));
+
+  console.log("\nB. after a stop that doesn't show that the agents ended");
+  // An earlier version leaves no such record, and neither does a stop that left an agent running.
+  const bare = await stop(), shown = join(project, ".cotal", "team-boot-stopped.json"), wasShown = existsSync(shown), left = seatRecords();
+  rmSync(shown, { force: true });
+  const kept = boot();
+  check("a boot refuses and names cotal up and the stop that ends the agents",
+    bare.status === 0 && kept.status === 2 && envelope(kept)?.error?.code === "LIFECYCLE_BLOCKED" &&
+      ["`cotal up`", "`cotal down --with-agents`"].every((step) => envelope(kept)?.error?.remedy?.includes(step)), { bare: bare.out.slice(-600), kept: kept.out.slice(-900) });
+
+  console.log("\nC. after a stop that ended the agents");
+  const back = cotal("up", "--detach", "--json"), ended = await stop("--with-agents"), preview = cotal("team", "boot", "team.yaml", "--dry-run", "--json");
+  check("after those two steps the preview names no earlier boot in the way", back.status === 0 && ended.status === 0 && preview.status === 0 && !envelope(preview)?.warnings?.some((row) => row.code === "LIFECYCLE_BLOCKED"),
+    { back: back.out.slice(-600), ended: ended.out.slice(-600), preview: preview.out.slice(-600) });
+  const pair = await Promise.all([cotalNow(...BOOT, "--json"), cotalNow(...BOOT, "--json")]);
+  const again = pair.find(booted), refused = pair.find((run) => run !== again), fresh = await running("observer");
+  check("of two boots of the same file at the same moment one starts the stopped stack, its Manager included, and a new run of the agent; the other is refused",
+    again !== undefined && resumed(again) === "broker,delivery,manager" && refused?.status === 2 && !booted(refused) && list(fresh) === "observer" && fresh?.get("observer") !== one?.get("observer"),
+    { pair: pair.map((run) => run.out.slice(-900)), one: [...one ?? []], fresh: [...fresh ?? []] });
+  const awake = await ready("observer");
+  check("control: the agent is ready before the plain stop", onMesh(awake), { awake, listed: cotal("ps", "--space", SPACE, "--json").out.slice(-1200) });
+  const plain = await stop(), kin = seatRecords(), same = boot(), anew = await running("observer");
+  check("after a plain cotal down, which ends these agents too, the same file starts the team again without a question, with a new run of the agent",
+    wasShown && plain.status === 0 && booted(same) && resumed(same) === "broker,delivery,manager" && list(anew) === "observer" && anew?.get("observer") !== fresh?.get("observer"),
+    { wasShown, seatRecords: [left, kin], plain: plain.out.slice(-600), same: same.out.slice(-900), fresh: [...fresh ?? []], anew: [...anew ?? []] });
+
+  console.log("\nD. after a stop that left the agent asleep");
+  // A starting agent is refused as one that can never sleep, so the test waits until it is ready.
+  const settled = await ready("observer");
+  let slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json");
+  for (const until = Date.now() + 60_000; slept.status !== 0 && Date.now() < until; slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json")) await sleep(3_000);
+  const seat = join(project, ".cotal", "seat-records", SPACE, "observer.json");
+  const record = () => existsSync(seat) && (JSON.parse(readFileSync(seat, "utf8")) as { state?: string }).state;
+  const inBed = record();
+  check("control: the agent is asleep before the stop", slept.status === 0 && inBed === "asleep", { settled, slept: slept.out.slice(-600), inBed });
+  const halt = await stop(), stillAsleep = record();
+  const early = boot();
+  check("after a plain cotal down with the agent asleep a boot refuses and names the same two steps",
+    halt.status === 0 && stillAsleep === "asleep" && early.status === 2 && envelope(early)?.error?.code === "LIFECYCLE_BLOCKED" &&
+      ["`cotal up`", "`cotal down --with-agents`"].every((step) => envelope(early)?.error?.remedy?.includes(step)),
+    { halt: halt.out.slice(-600), stillAsleep, early: early.out.slice(-900) });
+  const roused = cotal("up", "--detach", "--json"), sleeper = await running("observer"), over = await stop("--with-agents"), next = boot(), single = await running("observer");
+  check("after those two steps the team starts with one run of that agent, a new one",
+    roused.status === 0 && sleeper?.get("observer") === anew?.get("observer") && over.status === 0 && booted(next) && list(single) === "observer" && single?.get("observer") !== anew?.get("observer"),
+    { roused: roused.out.slice(-600), sleeper: [...sleeper ?? []], over: over.out.slice(-600), next: next.out.slice(-900), anew: [...anew ?? []], single: [...single ?? []] });
+
+  console.log("\nE. what does not start by itself");
+  await stop();
+  persona("Respond only to test prompts, in one sentence.");
+  const reworded = boot();
+  check("a changed persona is named and refused without --yes, and nothing starts", askedFor(reworded, /the persona file \S+watch\.md changed since/) && !envelope(reworded)?.error?.message?.includes("the team file"), reworded.out.slice(-900));
+  manifest(["observer", "helper"]);
+  const changed = boot();
+  check("so is a changed team file", askedFor(changed, /the team file, the persona file \S+watch\.md changed since/), changed.out.slice(-900));
+  copyFileSync(join(project, "team.yaml"), join(project, "other.yaml"));
+  const other = cotal("team", "boot", "other.yaml", "--yes", "--json");
+  check("a file at another path is refused, also with --yes", other.status === 2 && envelope(other)?.error?.code === "CONFLICT" && agents() === undefined, other.out.slice(-900));
+  const inputs = () => readdirSync(join(project, ".cotal")).filter((name) => name.startsWith("team-boot-inputs-"));
+  const earlier = inputs(), said = boot("--yes"), both = await running("observer", "helper");
+  check("with --yes the changed files start the team they describe now", booted(said) && list(both) === "helper,observer", { said: said.out.slice(-900), both: list(both) });
+  await stop("--with-agents");
+  // An earlier version writes no such record. The records of the boots before the last one stay, and say nothing about it.
+  const last = String(envelope(said)?.result?.deploymentId), records = inputs();
+  rmSync(join(project, ".cotal", `team-boot-inputs-${last}.json`), { force: true });
+  const unknown = boot();
+  check("a team whose last boot left no record of its files is refused without --yes, whatever the boots before it recorded",
+    earlier.length > 0 && records.length === earlier.length + 1 && records.includes(`team-boot-inputs-${last}.json`) && askedFor(unknown, /left no record of the files it read/), { earlier, records, unknown: unknown.out.slice(-900) });
+
+  console.log("\nF. after a stop that left the agent running");
+  const added = [cotal("ext", "add", join(WT, "extensions", "tmux")), cotal("ext", "add", keptRuntime)];
+  if (added.some((run) => run.status !== 0)) throw new Error(`the runtimes were not installed:\n${added.map((run) => run.out).join("\n")}`);
+  manifest(["observer"], "tmux");
+  const inTmux = boot("--yes"), tmuxRun = await running("observer"), joined = await ready("observer"), program = programs();
+  check("control: the agent is on the mesh, in one tmux window", booted(inTmux) && onMesh(joined) && onlyOne(program), { inTmux: inTmux.out.slice(-900), joined, program });
+  rmSync(shown, { force: true });
+  const released = await stop(), traces = seatRecords(), blocked = boot(), outlived = programs();
+  check("in tmux the agent goes on after a plain cotal down, which records no end; a boot refuses, names the runtime to start with, and starts nothing beside it",
+    released.status === 0 && !existsSync(shown) && traces.length > 0 && refusedFor(blocked, "`cotal up --runtime tmux`", "`cotal down --with-agents`") && !envelope(blocked)?.error?.remedy?.includes("tabs") && outlived === program,
+    { released: released.out.slice(-600), recorded: existsSync(shown), traces, blocked: blocked.out.slice(-900), program, outlived });
+  const upTmux = cotal("up", "--runtime", "tmux", "--detach", "--json"), taken = await running("observer"), through = programs(), closed = await stop("--with-agents"), empty = programs(), nextTmux = boot(), newRun = await running("observer"), after = programs();
+  check("those two steps take the agent back and end it, and the team starts with one of it, a new one",
+    upTmux.status === 0 && taken?.get("observer") === tmuxRun?.get("observer") && through === program && closed.status === 0 && empty === "" && booted(nextTmux) && list(newRun) === "observer" && newRun?.get("observer") !== tmuxRun?.get("observer") && onlyOne(after) && after !== program,
+    { upTmux: upTmux.out.slice(-600), taken: [...taken ?? []], through, closed: closed.out.slice(-600), empty, nextTmux: nextTmux.out.slice(-900), newRun: [...newRun ?? []], after });
+  await stop("--with-agents");
+
+  manifest(["observer"], "kept");
+  const inTab = boot("--yes"), present = await ready("observer"), tab = programs();
+  check("control: the agent is on the mesh, in one terminal of the runtime without references", booted(inTab) && onMesh(present) && onlyOne(tab), { inTab: inTab.out.slice(-900), present, tab });
+  rmSync(shown, { force: true });
+  const parted = await stop(), nothing = seatRecords(), warned = boot(), stays = programs();
+  check("there the agent goes on too and leaves no seat record; the stop records no end, and a boot refuses, names the agent's tab before the commands, and starts nothing beside it",
+    parted.status === 0 && !existsSync(shown) && nothing.length === 0 && refusedFor(warned, "run in kept", "close those tabs first: observer", "`cotal up --runtime kept`", "`cotal down --with-agents`") && stays === tab,
+    { parted: parted.out.slice(-600), recorded: existsSync(shown), nothing, warned: warned.out.slice(-900), tab, stays });
+  // What Cotal does today: the restarted Manager can't reach that program, so it is open after both stops. A repair of that
+  // ends it, and turns these two cells red.
+  for (const [how, more] of [["cotal down --with-agents", ["--with-agents"]], ["a plain cotal down", []]] as const) {
+    const back = cotal("up", "--runtime", "kept", "--detach", "--json"), known = await without("observer"), halted = await stop(...more), asked = boot(), open = programs();
+    check(`after cotal up and ${how} its program is still open, so a boot names it and asks, and starts nothing beside it`,
+      back.status === 0 && known !== undefined && !known.has("observer") && halted.status === 0 && askedFor(asked, /run in kept .*close those tabs first: observer/) && open === tab,
+      { back: back.out.slice(-600), known: [...known ?? []], halted: halted.out.slice(-600), asked: asked.out.slice(-900), tab, open });
+  }
+} finally {
+  if (up) {
+    const down = await stop("--with-agents"), idle = down.status !== 0 && down.out.includes("needs the stack's running manager") ? cotal("down", "--yes") : down;
+    check("the stack is stopped at the end", idle.status === 0, idle.out.slice(-900));
+  }
+  // Exactly this suite's own server, with the program that no stop reached. It ends its own work before it exits.
+  const orphans = programs().split(",").filter(Boolean).map(Number);
+  tmux("kill-server");
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  for (const until = Date.now() + 20_000; orphans.some(alive) && Date.now() < until;) await sleep(200);
+  rmSync(base, { recursive: true, force: true });
+}
+finish();

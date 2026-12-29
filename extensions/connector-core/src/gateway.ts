@@ -37,9 +37,11 @@ import type { AttachmentFolders } from "./tool-specs-artifacts.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
 import { GATEWAY_READ_TOOLS, gatewayReadHelp, gatewayReadParent } from "./tool-specs-gateway-reads.js";
 import { canSessionAsk, LIVE_RIGHT_ASK_TOOL } from "./session-capabilities.js";
+import { hostTools, runHostTool, type GatewayHostTool, type GatewayHostTools } from "./gateway-host-tools.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 export { GATEWAY_READ_TOOLS } from "./tool-specs-gateway-reads.js";
+export type { GatewayHostTool, GatewayHostToolBlock, GatewayHostToolResult, GatewayHostTools } from "./gateway-host-tools.js";
 
 /** Thrown by {@link GatewayHost.open} when, and only when, the issuer reports that the name already
  *  exists. It is the one failure that moves `cotal_connect` to the next candidate name. An auth,
@@ -79,7 +81,8 @@ export interface GatewayConnection {
   readonly agent: MeshAgent;
   readonly config: AgentConfig;
   /** The tools this connection may call. Defaults to {@link GATEWAY_TOOLS}.
-   *  Only tools the embedder registers count; opt-in reads use the parent tool's entry. */
+   *  Only tools the embedder registers count; opt-in reads use the parent tool's entry. One of the
+   *  embedder's own {@link GatewayOptions.hostTools} runs only where this names it. */
   readonly tools?: ReadonlySet<string>;
   /** Where this connection's {@link GATEWAY_FILE_TOOLS} work, set only by a host that runs on the
    *  computer the conversation works on. Without it those tools are not offered, whatever `tools`
@@ -323,6 +326,9 @@ export interface GatewayOptions {
   /** The tools to register, within {@link NATIVE_GATEWAY_TOOLS}, {@link GATEWAY_ENDPOINT_TOOLS} and {@link GATEWAY_READ_TOOLS}. Defaults to {@link GATEWAY_TOOLS}.
    *  Registering a tool offers it to no connection by itself: see {@link GatewayConnection.tools}. */
   tools?: ReadonlySet<string>;
+  /** The embedder's own tools, beside Cotal's. A call needs a connection that its account owns and
+   *  whose {@link GatewayConnection.tools} names the tool, and it ends after at most `waitSeconds`. */
+  hostTools?: GatewayHostTools;
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
    *  within the person's own access, and hands the canonical selection to {@link GatewayHost.open}. */
   selection?: boolean;
@@ -592,6 +598,35 @@ function registerRoutedGatewayTools(
   }
 }
 
+/** The embedder's own tools, behind the same door as Cotal's: an authenticated account and a connection it owns. */
+function registerHostTools(server: GatewayToolServer, host: GatewayHost, tools: readonly GatewayHostTool[], seconds: number, wake: GatewayOptions["wake"]): void {
+  for (const tool of tools)
+    server.registerTool(
+      tool.name,
+      {
+        title: tool.title,
+        annotations: tool.annotations,
+        description: `${tool.description} Requires this conversation's connection_id from cotal_connect.`,
+        inputSchema: z.strictObject({ ...tool.schema, connection_id: CONNECTION_ID }),
+      },
+      async (args: Record<string, unknown>, extra) => {
+        const { connection_id, ...rest } = args as { connection_id: string } & Record<string, unknown>;
+        let account: string;
+        try {
+          account = host.account(extra.authInfo, extra._meta);
+        } catch (e) {
+          return refuse(`not authenticated: ${errorText(e)}`);
+        }
+        const c = await host.find(account, connection_id);
+        if (!c) return connectionRequired(host, account);
+        if (!c.tools?.has(tool.name)) return refuse(`${tool.name} is not available on this connection.`);
+        const result = await runHostTool(tool, c, rest, extra.signal, seconds);
+        const notice = waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
+        return notice ? { ...result, content: [...result.content, notice] } : result;
+      },
+    );
+}
+
 /**
  * Register the remote surface on `server`: `cotal_connect`, `cotal_disconnect`, `cotal_wait`, and
  * each tool in {@link GATEWAY_TOOLS}. Only `cotal_overview` may omit `connection_id`, and only a
@@ -621,6 +656,7 @@ export function registerCotalGatewayTools(
   const offered = options.tools ?? GATEWAY_TOOLS;
   for (const name of offered)
     if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name) && !GATEWAY_READ_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
+  const own = hostTools(options.hostTools);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) =>
     (name === LIVE_RIGHT_ASK_TOOL ? canSessionAsk(c.agent) : (c.tools ?? GATEWAY_TOOLS).has(gatewayReadParent(name) ?? name)) &&
@@ -934,6 +970,7 @@ export function registerCotalGatewayTools(
   );
 
   registerRoutedGatewayTools(server, host, source, offered, toolsOf, holdFor, wake);
+  registerHostTools(server, host, own, waitSeconds, wake);
 }
 
 /** How a conversation hears messages when nothing can wake it: the last part of
@@ -991,6 +1028,8 @@ export interface GatewayRequest {
   connectContext?: boolean;
   /** See {@link GatewayOptions.tools}. */
   tools?: ReadonlySet<string>;
+  /** See {@link GatewayOptions.hostTools}. */
+  hostTools?: GatewayHostTools;
   /** See {@link GatewayOptions.approvalResume}. */
   approvalResume?: boolean;
   /** See {@link GatewayOptions.selection}. */
@@ -1030,7 +1069,7 @@ export async function handleGatewayRequest(host: GatewayHost, r: GatewayRequest)
   const approvalHoldSeconds = r.approvalHoldSeconds
     ?? (r.approvalResume ? Math.max(0, (r.waitSeconds ?? GATEWAY_WAIT_SECONDS) - APPROVAL_SETTLE_SECONDS) : 0);
   registerCotalGatewayTools(server, host, r.source, {
-    approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, tools: r.tools,
+    approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, tools: r.tools, hostTools: r.hostTools,
     ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }),
   });
   if (r.events) {

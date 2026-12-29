@@ -54,6 +54,8 @@ const { agentLifecycleSecretFilePaths } = await import("@cotal-ai/workspace");
 const { Manager, RunHosting } = await import("../../implementations/manager/dist/index.js");
 // Importing the runtime is what registers the `cotal-lang` run host the manager resolves.
 const { runWorkflow, RunJournalStore } = await import("../../implementations/runtime/dist/index.js");
+// Importing auth registers the provider the Manager on the user-marked workspace needs to start.
+await import("@cotal-ai/auth");
 const { MeshAgent } = await import("@cotal-ai/connector-core");
 const { bootBroker } = await import("../../implementations/manager/smoke/_boot-broker.js");
 // The delivery daemon: the liveness oracle a manager restart on an auth mesh verify-evicts through

@@ -1,4 +1,4 @@
-import { ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, mayFetchArtifacts, type CotalEndpoint } from "@cotal-ai/core";
+import { ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, mayFetchArtifacts, TAGS_CAPABILITY, type CotalEndpoint } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { watchOwnLiveRights, type LiveRightsResult } from "./live-rights-client.js";
@@ -21,6 +21,10 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
   let watching = false;
   let renewedFor: readonly string[] | undefined;
   let renewing = false;
+  let answered = false;
+  const checkedLive = endpoint.mediatedArtifacts || agent.config.mediatedCapabilityIngress === true || agent.config.mediatedManagerIngress === true;
+  // A host without live rights never answers. A session whose calls are not checked live then keeps what its sign-in grants.
+  const unread = (): LiveRightsResult => checkedLive || answered ? "unavailable" : undefined;
   const change = () => {
     onChange();
     agent.emit("capabilities-changed");
@@ -42,8 +46,10 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
       if (signal.aborted) return;
       const before = currentCapabilities(agent);
       const wasUnavailable = state.rights === "unavailable";
-      state.rights = rights && rights !== "unavailable" ? { ...rights, scope: [...new Set(rights.scope)].sort() }
-        : agent.config.mediatedManagerIngress ? "unavailable" : rights;
+      if (rights && rights !== "unavailable") {
+        answered = true;
+        state.rights = { ...rights, scope: [...new Set(rights.scope)].sort() };
+      } else state.rights = rights === undefined && !agent.config.mediatedManagerIngress ? undefined : unread();
       const current = currentCapabilities(agent);
       if (!sameCapabilities(before, current) || wasUnavailable !== (state.rights === "unavailable")) change();
       if (rights && rights !== "unavailable" && rights.revision !== askRevision) {
@@ -67,7 +73,7 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
         renewing = false;
       }
     }).catch(() => {
-      if (!signal.aborted) { state.rights = "unavailable"; change(); }
+      if (!signal.aborted) { state.rights = unread(); change(); }
     }).finally(() => {
       watching = false;
       if (signal.aborted) start();
@@ -114,8 +120,9 @@ function currentCapabilities(agent: MeshAgent, config = agent.config): readonly 
   const native = state.bearer ?? [];
   const canUse = (capability: string) => (state.mediatedArtifacts && isFileCapability(capability)) || native.includes(capability);
   if (config?.mediatedManagerIngress) return live.filter(capability => isStartCapability(capability) || canUse(capability));
-  // Sessions on native Manager routes keep the catalog their standing bearer grants.
-  return [...live.filter(capability => !isStartCapability(capability) && canUse(capability)), ...native.filter(isStartCapability)];
+  // Sessions on native Manager routes keep the start tools their standing bearer grants, and the tags tool while no answer comes.
+  return [...live.filter(capability => !isStartCapability(capability) && canUse(capability)),
+    ...native.filter(capability => isStartCapability(capability) || (state.rights === "unavailable" && capability === TAGS_CAPABILITY))];
 }
 
 export function currentToolConfig(agent: MeshAgent, config: AgentConfig): AgentConfig {

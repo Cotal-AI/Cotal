@@ -17,11 +17,13 @@ interface SchedulerState {
   enabled: boolean;
   instances: number;
   mutations: string[];
-  failRun?: boolean;
+  /** Refuse Run. A function runs first: what happens while the start is under way. */
+  failRun?: boolean | (() => void);
   onRun?: () => void;
   /** What Task Scheduler does at End. Without it, End fails the cell. */
   end?: () => void;
-  failReadAfterEnable?: boolean;
+  /** Fail one read of the task, the first after this action. */
+  failReadAfter?: "/ENABLE" | "/Run";
   failedReads: number;
 }
 
@@ -39,10 +41,10 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
         const name = JSON.parse(args.at(-1)!) as string | null;
         if (name === null) return ok(JSON.stringify({ sid: task.sid }));
         assert.equal(name, task.unit);
-        if (state.failReadAfterEnable && state.mutations.at(-1) === "/ENABLE") {
-          state.failReadAfterEnable = false;
+        if (state.failReadAfter && state.mutations.at(-1) === state.failReadAfter) {
+          state.failReadAfter = undefined;
           state.failedReads++;
-          return refused("fixture could not read the task after enabling it");
+          return refused("fixture could not read the task");
         }
         if (!state.present) return ok(JSON.stringify({ present: false }));
         return ok(JSON.stringify({ present: true, enabled: state.enabled, instances: state.instances,
@@ -59,6 +61,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: Sched
         if (action === "/DISABLE") state.enabled = false;
         else if (action === "/ENABLE") state.enabled = true;
         else if (action === "/Run") {
+          if (typeof state.failRun === "function") state.failRun();
           if (state.failRun) return refused("fixture refused the native Run");
           state.instances = 1;
           state.onRun?.();

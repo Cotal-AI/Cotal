@@ -7,15 +7,19 @@
  *  nothing is replayed. */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { resolveAuthProvider, type BrokerTransport } from "@cotal-ai/core";
+import { resolve } from "node:path";
+import * as prompts from "@clack/prompts";
+import { oneLine, resolveAuthProvider, type BrokerTransport } from "@cotal-ai/core";
 import {
-  CommandFailure, acquireMaintenanceLock, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, releaseMaintenanceLock,
-  shellPath, workspaceSecretStore, writeResult, type MaintenanceLock, type OutputWarning, type Report,
+  CLI_USER_ACTOR, CommandFailure, ConfirmationRequired, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, releaseMaintenanceLock,
+  shellPath, userAuthStateDir, workspaceSecretStore, writeResult, type MaintenanceLock, type OutputWarning, type Report,
 } from "@cotal-ai/workspace";
-import { buildLaunchSpec, genRunId, manifestToChannels, teamFilePermission, writeLaunchSpec } from "../lib/manifest/apply.js";
+import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFilePermission, writeLaunchSpec } from "../lib/manifest/apply.js";
+import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
-import { readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
-import { writeFreshTeamAttempt, writeFreshTeamSummary } from "../lib/team-fresh.js";
+import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
+import { findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
+import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
 import { assertManagerLogin, assertUserStackTransport, preflightUserStack, userLoginState } from "./stack-user-auth.js";
 import { controllerStackNative, holdForegroundStack, prepareFreshTeamBoot, prepareResumeTeamBoot, recheckFreshTeamBoot, type FreshTeamBootPlan } from "./up.js";
@@ -30,6 +34,8 @@ export interface ControllerTeamBootRequest {
   transport: BrokerTransport;
   foreground: boolean;
   presentation: "rich" | "json" | "plain";
+  /** Start a team that ran here before without asking, also when its file changed. */
+  yes: boolean;
   retry: () => string;
 }
 
@@ -85,11 +91,48 @@ function bootView(data: ControllerTeamBootResult, journal: StackJournal): Report
   ] };
 }
 
+/** The SHA-256 of the team file and of each persona file it names, by path. Read before the boot resolves them, so a file
+ *  that changes in between is recorded with its earlier bytes and the next boot asks. */
+function teamSources(file: string): Record<string, string> {
+  const digest = (path: string) => { try { return createHash("sha256").update(readFileSync(path)).digest("hex"); } catch { return "unreadable"; } };
+  let personas: string[] = [];
+  try { personas = personaReferences(readFileSync(file, "utf8"), file).map((row) => row.persona); } catch { /* The boot's own read refuses it. */ }
+  return Object.fromEntries([file, ...personas].map((path) => [path, digest(path)]));
+}
+
+/** The checks before a team that an earlier boot of this stack started is started again. Another signed-in person is
+ *  refused. The operator says yes when a file changed since, when the earlier boot left no record to compare, or when its
+ *  agents ran where a stop can leave them running. The team starts from the files as they are now, with the grant of the
+ *  person who boots it now, in every case. False when the operator declines. */
+async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<boolean> {
+  const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
+  const open: string[] = [];
+  if (!before) open.push("the last boot of this team left no record of the files it read");
+  else {
+    const changed = [...new Set([...Object.keys(before), ...Object.keys(sources)])].filter((path) => before[path] !== sources[path]);
+    if (changed.length) open.push(`${changed.map((path) => path === plan.manifestPath ? "the team file" : `the persona file ${path}`).join(", ")} changed since the last boot of this team`);
+  }
+  if (plan.mode === "user") {
+    const login = await resolveAuthProvider().userStatus({ store: workspaceSecretStore(plan.root), dir: userAuthStateDir(plan.root, plan.space, { readOnly: true }), space: plan.space, actor: CLI_USER_ACTOR }).catch(() => undefined);
+    if (login?.owner === undefined) throw new CommandFailure("refused", "AUTH_REQUIRED", "the signed-in person could not be read, so they were not compared with the one who booted this team before; nothing was started", { target, remedy: `sign in with \`cotal login\`, then retry with ${request.retry()}` });
+    const owner = launchSpecOwner(plan.root, earlierBoot);
+    if (owner === undefined) open.push(`the last boot left no readable record of who started it, and the team will run as ${login.login?.name ? `${login.login.name} (${login.owner})` : login.owner}`);
+    else if (owner !== login.owner) throw new CommandFailure("refused", "CONFLICT", "another person booted this team before; nothing was started", { target, remedy: "sign in as that person with `cotal login`, or boot the file as a new space in another folder prepared with `cotal space create <space>`" });
+  }
+  if (tabs) open.push(tabs);
+  if (!open.length || request.yes) return true;
+  const why = open.join("; ");
+  if (!canPrompt() || request.presentation === "json") throw new ConfirmationRequired(`${why}; nothing was started`, { target, remedy: `${tabs ? "close those tabs and check the files" : "check the files"}, then retry with ${request.retry()} and --yes` });
+  return await prompts.confirm({ message: `${oneLine(why[0]!.toUpperCase() + why.slice(1))}. Start the team as its files say now?`, initialValue: false }) === true;
+}
+
 /** Boot a manifest as a fresh controller stack. The caller has made the prepared root the cwd. */
 export async function controllerTeamBoot(request: ControllerTeamBootRequest): Promise<void> {
   // Freeze every input before the first effect. A root without a stack journal takes the fresh
-  // route. A root whose journal records a completed stop with a never-attempted manager resumes
-  // that exact stack; every other recorded stack refuses with its exact reason. Nothing is written.
+  // route. A root whose journal records a completed stop resumes that exact stack when its manager
+  // was never attempted, or when an earlier boot of this file started it and the stop ended its
+  // agents; every other recorded stack refuses with its exact reason. Nothing is written.
+  const sources = teamSources(resolve(request.file));
   const recorded = readStackJournal(process.cwd())?.journal;
   let binding: StackResumeBinding | undefined;
   let plan: FreshTeamBootPlan;
@@ -103,7 +146,7 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
       const restart = `${atRoot} up --space ${space}${stackStartedWithoutManager(recorded) ? " --no-manager" : ""}`;
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `"${request.space}" is already up at this root and no \`cotal down\` has stopped it; a team boot starts only a stopped stack, so nothing was booted`, { target: { root: recorded.root, space: request.space, operation: recorded.operation.id }, remedy: `inspect the recorded stack with ${codeSpan(`cotal service --space ${space}`)}, or preview a stop with ${codeSpan(`${atRoot} down --space ${space} --dry-run`)}. After stopping it, restart the recorded stack with ${codeSpan(restart)}` });
     }
-    binding = stackResumeEligibility(recorded.root, request.space, { server: recorded.server, mode: recorded.mode });
+    binding = stackResumeEligibility(recorded.root, request.space, { server: recorded.server, mode: recorded.mode, manifestPath: resolve(request.file) });
     plan = await prepareResumeTeamBoot(request.file, { space: request.space, transport: request.transport, recorded: { server: binding.server, mode: binding.mode, ...(binding.broker.host ? { host: binding.broker.host } : {}) } });
   }
   if (plan.prepared.agents.length === 0 && plan.prepared.manifest.channels.length === 0)
@@ -130,11 +173,15 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
     await assertManagerLogin(plan.root, plan.space, request.retry, "nothing was started or written");
   }
   if (readMaintenanceJournal(plan.root)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this root retains a maintenance or recovery attempt; team boot cannot substitute an ordinary startup", { target: { root: plan.root, space: plan.space } });
-  const lock = acquireMaintenanceLock(plan.root, { operation: "team boot" });
+  if (binding?.earlierBoot !== undefined && !await startAgain(request, plan, binding.earlierBoot, sources)) {
+    prompts.cancel("Nothing was started.");
+    return;
+  }
+  const lock = acquireStackOperationLock(plan.root, "team boot");
   let starting = false;
   const start = () => {
     starting = true;
-    return startTeamBoot(request, plan, binding, lock);
+    return startTeamBoot(request, plan, binding, sources, lock);
   };
   try {
     if (request.foreground) await holdForegroundStack(plan.root, plan.space, start);
@@ -146,16 +193,16 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
 }
 
 /** Run the pinned boot and release its lock before the foreground hold can stop the stack. */
-async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, binding: StackResumeBinding | undefined, lock: MaintenanceLock): Promise<void> {
+async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, binding: StackResumeBinding | undefined, sources: Record<string, string>, lock: MaintenanceLock): Promise<void> {
   let result!: ControllerTeamBootResult;
   let journal!: StackJournal;
   let storeWarnings: OutputWarning[] = [];
   try {
-    if (binding) recheckStackResume(binding); else await recheckFreshTeamBoot(plan);
+    if (binding) recheckStackResume(binding, plan.manifestPath); else await recheckFreshTeamBoot(plan);
     const deploymentId = genRunId();
     try { writeFreshTeamAttempt(plan.root, { schemaVersion: 1, kind: "fresh-team-attempt", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode, manifestPath: plan.manifestPath, createdAt: new Date().toISOString() }); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "fresh boot intent creation or its durability did not confirm; no trust preparation, launch spec or listener was requested", { target: { space: plan.space, deploymentId, root: plan.root }, remedy: "inspect the exact intent path before deciding whether any further boot can be attempted" }); }
-    if (binding) recheckStackResume(binding, deploymentId); else await recheckFreshTeamBoot(plan, { deploymentId });
+    if (binding) recheckStackResume(binding, plan.manifestPath, deploymentId); else await recheckFreshTeamBoot(plan, { deploymentId });
     const started = await startControllerStack({
       maintenanceLock: lock, root: plan.root, space: plan.space, server: plan.server, transport: plan.transport, runtime: plan.runtime, noManager: false, mode: plan.mode,
       ...(plan.idp !== undefined ? { idp: plan.idp } : {}), ...(plan.host ? { host: plan.host } : {}), ...(plan.maxSessions !== undefined ? { maxSessions: plan.maxSessions } : {}), ...(plan.logFile !== undefined ? { logFile: plan.logFile } : {}), ...(plan.logfileSizeLimit !== undefined ? { logfileSizeLimit: plan.logfileSizeLimit } : {}), ...(plan.logfileMaxNum !== undefined ? { logfileMaxNum: plan.logfileMaxNum } : {}),
@@ -186,6 +233,8 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
     storeWarnings = started.storeWarnings ?? [];
     const evidence = summaryEvidence(journal);
     let summaryRecorded = false;
+    // Without this record the next boot of this stack asks before it starts the team.
+    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name) }); } catch { /* The boot stands. */ }
     try {
       writeFreshTeamSummary(plan.root, {
         schemaVersion: 1, kind: "fresh-team-summary", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode,
