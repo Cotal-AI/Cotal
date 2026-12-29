@@ -278,8 +278,8 @@ export const scenes = [
   // An account without a name, whose server is gone.
   ...["settings-account-gone", "settings-sign-out-unconfirmed"].map((name, at) => ({ name, native: { ...working, status: { ...working.status, account: { ...gone, accounts: [gone, account([connected])] } },
     replies: { "logout-review": { kind: "logout-review", idp: GONE, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { kind: "logout", serverRevoked: false, localLoginCleared: true, removedRegistrations: [] } } },
-    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/)) : settings, expect: async page => {
-      await (at ? page.getByText("127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
+    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/), page => page.evaluate(account => window.__status({ account }), working.status.account)) : settings, expect: async page => {
+      await (at ? page.getByText("To sign in there again, choose Add account in Settings and enter http://127.0.0.1:4780.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
       if (await page.getByText(gone.sub).count()) throw new Error("an account's id is shown");
     } })),
   { name: "settings-remove-spaces-asks", native: { ...working, status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] }, reviews: { acme: ["reviewer"], launch: [] } }, act: steps(settings, press("button", "Turn off spaces: Cotal Cloud")), expect: waitForText("Turn off your spaces at Cotal Cloud"), waits: true },
@@ -343,6 +343,12 @@ export const scenes = [
     await waitForText("Cotal can't read your saved accounts")(page);
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
     if (await page.locator("main").getByText("sign in again").count()) throw new Error("the account still asks for a sign-in");
+  } },
+  // The file can be read again. The form that was open doesn't come back by itself.
+  { name: "settings-accounts-read-again", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] }),
+    waitForText("Cotal can't read your saved accounts"), page => page.evaluate(account => window.__status({ account }), working.status.account)), expect: async page => {
+    await page.getByRole("button", { name: "Add account" }).waitFor();
+    if (await page.getByLabel("Web address").count()) throw new Error("the form came back by itself");
   } },
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);

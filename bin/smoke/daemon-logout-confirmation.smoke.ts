@@ -11,7 +11,7 @@ import { loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
 import { spawn as spawnPty } from "@lydell/node-pty";
 import { registry, type Command } from "@cotal-ai/core";
 import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { isCommandFailure, recordMesh, shellPath } from "@cotal-ai/workspace";
+import { isCommandFailure, recordMesh, shellPath, type ConversationSignOut } from "@cotal-ai/workspace";
 import { logoutReviewViaDaemon, logoutViaDaemon, serviceViaDaemon } from "../daemon/client.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
@@ -74,7 +74,7 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
   setAccount("initial-owner");
   const spaces = new Map(initial);
   const effects = { stops: 0, disconnects: 0, requests: 0, reviews: 0 };
-  const hooks: { preflight?: () => Promise<void>; managers?: () => Promise<string[]>; reviewed?: (review: LogoutReview) => void; disconnect?: (local: boolean) => void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
+  const hooks: { preflight?: () => Promise<void>; managers?: () => Promise<string[]>; reviewed?: (review: LogoutReview) => void; disconnect?: (local: boolean) => { registrationMayStay: true } | void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
   /** Change the space's list on its way out, in the answer and in a refusal alike. */
   const damaged = (frame: DaemonResponse): DaemonResponse => {
     const copy = structuredClone(frame) as { result?: Record<string, unknown>; error?: { review?: Record<string, unknown> } };
@@ -102,11 +102,11 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
             : { space, state: "read", observedAt, agents }); },
           preflightDisconnect: async () => { await hooks.preflight?.(); },
           async disconnect(space, options) {
-            hooks.disconnect?.(options?.local === true);
+            const left = hooks.disconnect?.(options?.local === true);
             effects.disconnects++;
             effects.stops += spaces.get(space)?.length ?? 0;
             spaces.delete(space);
-            return undefined;
+            return left || undefined;
           },
         };
       },
@@ -386,6 +386,29 @@ await cell("a Manager nobody was asked about doesn't keep the sign-in where the 
     if (left) assert.deepEqual([answer.ok, answer.error.code, answer.error.changed, pendingLogoutCleanups(f.home).length], [false, "OPERATION_PARTIAL", [{ kind: "local-login", idp, cleared: true }], 1]);
     else assert.deepEqual([answer.ok, answer.result.serverRevoked, pendingLogoutCleanups(f.home).length], [true, false, 0]);
     result += `${left ? "left" : "control"} ${counts(f)}; `;
+  });
+  return result;
+});
+
+await cell("an unfinished sign-out hands the window the spaces and conversations that didn't confirm it", async () => {
+  let result = "";
+  for (const unfinished of [true, false]) await fixture([["alpha", []]], async f => {
+    process.env.COTAL_HOME = f.home;
+    recordMesh({ space: "alpha", server: "nats://127.0.0.1:1", root: f.home, mode: "user", origin: "catalog", catalogRole: "member", catalogOwner: createHash("sha256").update(`${new URL(idp).origin}\0initial-owner`).digest("hex"),
+      userAuth: { provider: "cotal", idp: { url: idp, issuer: idp, audience: "cotal" } }, ts: observedAt });
+    f.hooks.managers = async () => unfinished ? ["alpha", "beta"] : ["alpha"];
+    f.hooks.disconnect = () => ({ registrationMayStay: true });
+    const chat: ConversationSignOut = { kind: "conversation-sign-out", name: "unfinished-sign-out", retire: async () => [{ label: "private name", space: "alpha" }] };
+    registry.register(chat);
+    try {
+      const answer = await askBridge(f, { op: "logout", idp, stopAgents: true, reviewed: consent((await askBridge(f, { op: "logout-review", idp })).result) });
+      assert.deepEqual([f.signedIn(), f.effects.disconnects, answer.ok], [false, 1, !unfinished]);
+      const { unconfirmedSpaces, unconfirmedConversationCount, unconfirmedConversationsAllMemberSpaces } = unfinished ? answer.error.detail : answer.result;
+      assert.deepEqual([unconfirmedSpaces, unconfirmedConversationCount, unconfirmedConversationsAllMemberSpaces], [["alpha"], 1, true]);
+      if (unfinished) assert.deepEqual([answer.error.code, answer.error.changed], ["OPERATION_PARTIAL", [{ kind: "local-login", idp, cleared: true }]]);
+      assert.ok(!JSON.stringify(answer).includes("private name"));
+    } finally { registry.unregister(chat.kind, chat.name); }
+    result += `${unfinished ? "unfinished" : "control"} ${counts(f)}; `;
   });
   return result;
 });

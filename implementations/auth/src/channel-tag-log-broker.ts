@@ -30,6 +30,14 @@ function requestLogCoordinates(space: string) {
 function finite(value: number, max = Number.MAX_SAFE_INTEGER) { return Number.isSafeInteger(value) && value > 0 && value <= max; }
 const unavailable = (cause: unknown): never => { throw new ChannelTagStoreUnavailable("cannot read the private head", cause); };
 
+export function standaloneBrokerSession(nc: NatsConnection, serverId: string) {
+  if (nc.info?.server_id !== serverId || nc.isClosed() || nc.isDraining() || nc.info?.cluster || nc.info?.connect_urls?.length
+    || nc.info?.headers !== true || !finite(nc.info.client_id) || !finite(nc.info.max_payload)) {
+    throw new ChannelTagStoreUnavailable("standalone broker session unproved");
+  }
+  return { server: nc.info.server_id, client: nc.info.client_id, payload: nc.info.max_payload };
+}
+
 function configFor(placement: RequestLogPlacement, limits: RequestLogLimits) {
   const { stream, subject } = requestLogCoordinates(placement.space);
   return { name: stream, subjects: [subject], storage: StorageType.File, retention: RetentionPolicy.Limits, discard: DiscardPolicy.New,
@@ -47,19 +55,24 @@ function streamLimits(info: StreamInfo): RequestLogLimits {
 const configDigest = (placement: RequestLogPlacement, limits: RequestLogLimits, info: StreamInfo) =>
   logDigest(JSON.stringify([configFor(placement, limits), info.config.duplicate_window]));
 
-function validateStream(placement: RequestLogPlacement, info: StreamInfo, created: string, limits: RequestLogLimits) {
-  const c = info.config, expected = configFor(placement, limits);
-  if (info.created !== created || c.metadata?.cotal_tag_incarnation !== placement.incarnation) {
-    throw new ChannelTagStoreUnavailable("ChannelTagStoreReplaced: the broker store does not match the provisioned incarnation");
+export function validatePinnedStream<T extends object>(info: StreamInfo, created: string, incarnation: string, expected: T, errors: { replaced: string; unsupported: string }) {
+  const c = info.config;
+  if (info.created !== created || c.metadata?.cotal_tag_incarnation !== incarnation) {
+    throw new ChannelTagStoreUnavailable(errors.replaced);
   }
-  const mismatch = Object.entries(expected).find(([key, value]) => key !== "metadata" && !isDeepStrictEqual(c[key as keyof typeof c], value)
-    && !(value === false && c[key as keyof typeof c] === undefined));
-  if (mismatch
-    || c.allow_msg_ttl || c.allow_msg_schedules || c.allow_msg_counter || c.allow_atomic || c.allow_batched
+  const mismatch = Object.entries(expected).find(([key, value]) => key !== "metadata" && !isDeepStrictEqual(Reflect.get(c, key), value)
+    && !(value === false && Reflect.get(c, key) === undefined));
+  if (mismatch || c.allow_msg_ttl || c.allow_msg_schedules || c.allow_msg_counter || c.allow_atomic || c.allow_batched
     || c.no_ack || c.sealed || c.mirror || c.sources?.length || c.subject_transform || c.republish || c.first_seq && c.first_seq !== 1
-    || c.persist_mode && c.persist_mode !== PersistMode.Default) {
-    throw new Error(`ChannelTagStoreUnsupported: the stream cannot retain the private ordered head${mismatch ? ` (${mismatch[0]})` : ""}`);
-  }
+    || c.persist_mode && c.persist_mode !== PersistMode.Default) throw new Error(`${errors.unsupported}${mismatch ? ` (${mismatch[0]})` : ""}`);
+}
+
+function validateStream(placement: RequestLogPlacement, info: StreamInfo, created: string, limits: RequestLogLimits) {
+  const expected = configFor(placement, limits);
+  validatePinnedStream(info, created, placement.incarnation, expected, {
+    replaced: "ChannelTagStoreReplaced: the broker store does not match the provisioned incarnation",
+    unsupported: "ChannelTagStoreUnsupported: the stream cannot retain the private ordered head",
+  });
 }
 
 async function connectLog(options: RequestLogConnection) {
@@ -70,13 +83,7 @@ async function connectLog(options: RequestLogConnection) {
   if (broker.state !== "matched") throw new Error("ChannelTagStoreAccountUnproved: cannot bind the broker account");
   if (!proofs?.witness) throw new ChannelTagStoreUnavailable("independent witness required");
   if (!proofs.authority) throw new ChannelTagStoreUnavailable("independent writer epoch required");
-  const session = () => {
-    if (nc.info?.server_id !== broker.serverId || nc.isClosed() || nc.isDraining() || nc.info?.cluster || nc.info?.connect_urls?.length
-      || nc.info?.headers !== true || !finite(nc.info.client_id) || !finite(nc.info.max_payload)) {
-      throw new ChannelTagStoreUnavailable("standalone broker session unproved");
-    }
-    return { client: nc.info.client_id, payload: nc.info.max_payload };
-  };
+  const session = () => standaloneBrokerSession(nc, broker.serverId);
   const boundSession = session();
   const checkSession = () => {
     if (!isDeepStrictEqual(session(), boundSession)) throw new ChannelTagStoreUnavailable("broker connection identity changed");
@@ -170,7 +177,7 @@ function pointFor(bound: LogBinding, head: RegistrationHead, id: string, body: U
 function reservedSlots(history: RequestLogHistory, event: RequestLogEvent) {
   const owed = [...history.rows.values()].reduce((sum, row) => sum + row.slots, 0);
   if (event.kind === "checkpoint") return owed;
-  if (event.kind === "registration" || event.kind === "genesis") return owed + commonControlSlots + checkpointSlots;
+  if (event.kind === "registration" || event.kind === "genesis" || event.kind === "policy") return owed + commonControlSlots + checkpointSlots;
   if (event.kind === "control") return owed + checkpointSlots;
   return owed;
 }
@@ -200,7 +207,7 @@ function decodeMessage(bound: LogBinding, history: RequestLogHistory, message: S
   const point = pointFor(bound, head, id, message.data, header.toString(), previous);
   if (event.kind === "external" && !bound.proofs.witness.external(point, message.data)) throw new Error("unproved external fixture transition");
   if (!applyLogEvent(history.rows, history.snapshot?.head, head, event, message.seq, id, previous?.id, logDigest(message.data))
-    || (event.kind === "genesis" || event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save") && !requestRegFits(bound, head)
+    || (event.kind === "genesis" || event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save" || event.kind === "policy") && !requestRegFits(bound, head)
     || !fits(bound, history, message.data, header.toString(), event)) {
     throw new Error("invalid typed transition or reservation");
   }
@@ -317,9 +324,9 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   if (!applyLogEvent(rows, history.snapshot?.head, head, event, point.seq, id, previous?.id, logDigest(body))) {
     throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
   }
-  if ((event.kind === "registration" || event.kind === "control") && !requestRegFits(bound, head)) return "unavailable";
+  if ((event.kind === "registration" || event.kind === "control" || event.kind === "policy") && !requestRegFits(bound, head)) return "unavailable";
   if (!fits(bound, { ...history, rows }, body, encodedHeader, event)) {
-    return event.kind === "registration" || event.kind === "control"
+    return checkpointTarget(event)
       ? checkpointRequestLog(bound, history, head, event) : "unavailable";
   }
   logTime(bound);
@@ -342,6 +349,14 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
     return "landed";
   });
   return result === "authority" ? "unavailable" : result;
+}
+
+/** True when the head fits both retained forms and the policy entry fits directly or after one checkpoint. */
+export function policyLogFits(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead): boolean {
+  const previous = history.points.at(-1), id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
+  const event = { kind: "policy" as const, epoch: bound.epoch }, body = Buffer.from(JSON.stringify(head));
+  const header = headerFor(bound, id, event, previous).toString();
+  return requestRegFits(bound, head) && (fits(bound, history, body, header, event) || checkpointFits(bound, history, head, event));
 }
 
 export function registrationRoom(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, row: Registration): "fits" | "checkpoint" | "full" {
@@ -369,11 +384,13 @@ function newestOpenMarker(history: RequestLogHistory) {
   });
 }
 
+const checkpointTarget = (event: RequestLogEvent): boolean =>
+  event.kind === "registration" || event.kind === "control" || event.kind === "policy";
+
 function targetFitsCheckpoint(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
   event: RequestLogEvent, checkpoint: RequestCheckpoint, checkpointPoint: RequestLogPoint,
   checkpointBody: Uint8Array, checkpointHeader: string,
 ) {
-  if (event.kind !== "registration" && event.kind !== "control") return false;
   const rows = new Map(checkpoint.rows.map(({ attempt, ...row }) => [attempt, row]));
   const id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
   const header = headerFor(bound, id, event, checkpointPoint).toString();
@@ -387,9 +404,9 @@ function targetFitsCheckpoint(bound: LogBinding, history: RequestLogHistory, hea
 function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, target: RequestLogEvent,
   leaving?: CheckpointLeaving, nonce = randomUUID(),
 ) {
-  if (target.kind !== "registration" && target.kind !== "control") return undefined;
+  if (!checkpointTarget(target) || leaving && target.kind !== "registration") return undefined;
   const previous = history.points.at(-1);
-  if (!previous || !history.snapshot || target.kind === "registration" && !requestRegFits(bound, head)) return undefined;
+  if (!previous || !history.snapshot || (target.kind === "registration" || target.kind === "policy") && !requestRegFits(bound, head)) return undefined;
   const checkpoint = checkpointFor(history, leaving), event = { kind: "checkpoint" as const, epoch: bound.epoch };
   const id = `${bound.placement.incarnation}:${nonce}`, body = Buffer.from(encodeCheckpoint(checkpoint));
   const header = headerFor(bound, id, event, previous, true), encodedHeader = header.toString();

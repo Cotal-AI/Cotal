@@ -41,7 +41,8 @@ function parseReply(text: string, runtimeId: string, ceiling: number, inlineFall
   return { ...reply, sessionId: reply.sessionId, revision: reply.revision };
 }
 
-function stageRoot(): string {
+/** The private folder of this account that copies of sessions pass through. */
+export function stageRoot(): string {
   const home = realpathSync(userInfo().homedir);
   const owner = process.getuid!();
   const info = lstatSync(home);

@@ -516,16 +516,23 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
       ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     };
   }
-  const unconfirmedSpaces = Array.isArray(r.unconfirmedSpaces) ? r.unconfirmedSpaces.filter((s): s is string => typeof s === "string") : [];
-  const unconfirmed: unknown[] = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations : [];
-  const allMemberSpaces = unconfirmed.length > 0 && memberSpaces
-    && unconfirmed.every(item => item && typeof item === "object" && "space" in item && typeof item.space === "string" && memberSpaces.has(item.space));
   return {
     kind: "logout",
     ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
     ...(typeof r.localLoginCleared === "boolean" ? { localLoginCleared: r.localLoginCleared } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...leftOpen(r, memberSpaces),
+  };
+}
+
+/** The spaces and conversations that didn't confirm a sign-out, in the fields that the window knows. */
+function leftOpen(r: Record<string, unknown>, memberSpaces?: ReadonlySet<string>): Record<string, unknown> {
+  const unconfirmedSpaces = Array.isArray(r.unconfirmedSpaces) ? r.unconfirmedSpaces.filter((s): s is string => typeof s === "string") : [];
+  const unconfirmed: unknown[] = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations : [];
+  const allMemberSpaces = unconfirmed.length > 0 && memberSpaces
+    && unconfirmed.every(item => item && typeof item === "object" && "space" in item && typeof item.space === "string" && memberSpaces.has(item.space));
+  return {
     ...(unconfirmedSpaces.length ? { unconfirmedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
     ...(unconfirmed.length ? { unconfirmedConversationCount: unconfirmed.length } : {}),
@@ -548,6 +555,7 @@ function logoutMemberSpaces(home: string, idp: string): ReadonlySet<string> {
 export function sanitizeDesktopLogoutError(
   err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"],
   targetPlatform: NodeJS.Platform = process.platform,
+  memberSpaces?: ReadonlySet<string>,
 ): Record<string, unknown> {
   const repair = isFileAccessTargets(err.repair?.targets) ? { targets: err.repair.targets.map(copyAccessTarget) } : undefined;
   if (err.code === "REVIEW_REQUIRED" && repair) return { code: err.code, outcome: "refused", message: "Review which files need access restored before making changes.", repair };
@@ -685,6 +693,7 @@ export function sanitizeDesktopLogoutError(
     ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
     message: plainMessage,
     ...("changed" in err && err.changed ? { changed: err.changed } : {}),
+    ...(err.code === "OPERATION_PARTIAL" && detailRaw ? { detail: leftOpen(detailRaw, memberSpaces) } : {}),
   };
 }
 
@@ -720,7 +729,7 @@ async function desktopLogout(
       });
       return outcome.ok
         ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result, memberSpaces) }
-        : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error) };
+        : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error, undefined, memberSpaces) };
     }
     throw mapped;
   }
@@ -735,7 +744,7 @@ async function desktopLogout(
   if (!damaged && !reply.ok && reply.error.code === "UNKNOWN_FIELD") reply = await exchangeDesktopRequest(client, req, progress);
   if (!reply.ok) {
     if (((req.reviewed || req.deleteDamagedSession !== undefined) && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code)) || unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
-    return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
+    return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error, undefined, memberSpaces) };
   }
   return "result" in reply
     ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result, memberSpaces) }

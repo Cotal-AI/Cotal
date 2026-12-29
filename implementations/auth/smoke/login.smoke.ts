@@ -1038,7 +1038,7 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
   // A scripted IdP whose second /device/token poll fails the way a restarting edge does, then approves.
   // `http502` fails every poll after the first; the two stalls leave the first poll open.
   let polls = 0;
-  let failure: "html521" | "drop" | "http502" | "headers" | "body" | "timeout" | "plain" = "plain";
+  let failure: "html521" | "drop" | "http502" | "headers" | "body" | "timeout" | "refusal" | "plain" = "plain";
   const pollStartedAt: number[] = [], pollClosedAt: number[] = [];
   const jwtFor = (sub: string) =>
     `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub, iss: "x" })).toString("base64url")}.sig`;
@@ -1064,6 +1064,7 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
       if (failure === "body") return void res.writeHead(200, { "content-type": "application/json" }).write("{");
       if (polls >= 2 && failure === "http502") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
       if (polls === 2 && failure === "html521") return void res.writeHead(521, { "content-type": "text/html" }).end("<html>Web server is down</html>");
+      if (polls === 1 && failure === "refusal") return void res.writeHead(400, { "content-type": "application/json" }).write('{"error":');
       if (polls === 2 && failure === "drop") return void req.socket.destroy();
       return polls >= 3 ? send(200, { access_token: "opaque-unanswered-session", expires_in: 3600 }) : send(400, { error: "authorization_pending" });
     }
@@ -1100,6 +1101,9 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
     const secondWait = (pollStartedAt[2] ?? 0) - (pollClosedAt[1] ?? Infinity);
     check("two device poll timeouts double the waits before retry and approval still works", polls === 3 && firstWait >= 1_800 && secondWait >= 3_800 &&
       !(session instanceof Error) && session.token === "opaque-unanswered-session", { polls, firstWait, secondWait });
+    polls = 0; failure = "refusal";
+    const after = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then((r) => r, (e) => e);
+    check("a refusal that stalls mid-body on one poll does not end the sign-in", polls === 3 && !(after instanceof Error) && after.token === "opaque-unanswered-session", { polls, after: String(after?.message ?? after?.token) });
   } finally {
     if (previousTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
     else process.env.COTAL_IDP_TIMEOUT_MS = previousTimeout;
@@ -1150,6 +1154,10 @@ console.log("E) hostile-IdP responses");
     "/api/auth/device/token": { status: 200, body: { access_token: "opaque-session", expires_in: 1e12 } },
   };
   await rejects("an absurd (finite but unbounded) session lifetime is refused, not echoed as 'until year 33000'",
+    () => deviceLogin({ idpUrl: fakeBase, clientId: CLIENT_ID, onPrompt: () => {} }), "malformed token response");
+
+  script = { "/api/auth/device/code": { status: 200, body: grantBody({}) }, "/api/auth/device/token": { status: 200, body: null } };
+  await rejects("a token response of null is refused in words",
     () => deviceLogin({ idpUrl: fakeBase, clientId: CLIENT_ID, onPrompt: () => {} }), "malformed token response");
 
   // Prove-then-save: a device flow that "succeeds" but whose session can't mint a JWT must
@@ -1219,7 +1227,7 @@ console.log("E) hostile-IdP responses");
   await rejects("an IdP that stalls mid-body is a legible timeout, not a raw body-read error",
     () => fetchIdpJwt(stallBase, "sess"), "idp request to");
   const cut = await deviceLogin({ idpUrl: stallBase, clientId: CLIENT_ID, onPrompt: () => {} }).catch((error: unknown) => error);
-  check("a refusal that stalls mid-body doesn't say what answers there", cut instanceof IdpDeviceAuthorizationRefusedError && !isNotCotal(cut), String(cut));
+  check("a refusal that stalls mid-body is no answer", cut instanceof IdpUnreachableError && !isNotCotal(cut) && /timed out reading the response body/.test(cut.message), String(cut));
   if (prev === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
   else process.env.COTAL_IDP_TIMEOUT_MS = prev;
   stall.closeAllConnections();

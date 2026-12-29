@@ -959,6 +959,13 @@ async function executeLocalOnlyDaemonLogout(opts: {
   }
 }
 
+/** What a sign-out left open at the spaces, for the window's sentence about it. */
+type LeftOpen = Pick<Extract<LogoutResult, { readonly localLoginCleared: boolean }>, "unconfirmedSpaces" | "unconfirmedConversations" | "conversationCheck"> & { readonly conversationCleanupRetried?: true };
+const leftOpen = ({ unconfirmedSpaces, unconfirmedConversations, conversationCheck, conversationCleanupRetried }: LeftOpen): Record<string, unknown> => ({
+  ...(unconfirmedSpaces ? { unconfirmedSpaces } : {}), ...(unconfirmedConversations ? { unconfirmedConversations } : {}),
+  ...(conversationCheck ? { conversationCheck } : {}), ...(conversationCleanupRetried ? { conversationCleanupRetried } : {}),
+});
+
 async function finalizeDaemonIdpSignOut(opts: {
   home: string;
   normalized: string;
@@ -983,7 +990,7 @@ async function finalizeDaemonIdpSignOut(opts: {
     if (!local) registerConversationSignOut();
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
     if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
-      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, native: { detail: result }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
@@ -1035,6 +1042,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           ...(error.remedy ? { remedy: error.remedy } : {}),
           outcome: error.outcome,
           ...(changed.length ? { changed } : {}),
+          ...(opts.finishHere && error.code === "OPERATION_PARTIAL" ? { detail: leftOpen({ ...(error.native?.detail as Partial<LeftOpen> | undefined), ...unconfirmed }) } : {}),
         },
       };
     }

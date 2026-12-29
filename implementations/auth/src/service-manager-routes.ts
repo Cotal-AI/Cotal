@@ -375,7 +375,7 @@ export async function handleVerifyManagedAgentEnrollment(
     if (request.kind === "manager-managed-agent-enrollment") {
       const enrollment = raw.request as import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
       if (commit !== undefined) return await commitEnrollment(res, ctx, { owner, scope, request: enrollment, commit });
-      const { request: verified, parent, attested } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
+      const { request: verified, parent, attested, receiver } = await ctx.verifyManagedAgentEnrollment({ owner, scope, request: enrollment });
       return send(res, 200, {
         authorized: true,
         owner,
@@ -384,6 +384,7 @@ export async function handleVerifyManagedAgentEnrollment(
         serveEpoch: verified.serveEpoch,
         parent,
         attested,
+        ...(receiver && { receiver }),
       });
     }
     const verified = await ctx.verifyManagedAgentPrepareRetirement({

@@ -47,7 +47,7 @@ import type { GenerationRow } from "./artifact-direct-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals, lifecycleWith } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
-import { startSweeps, UnheldUploads } from "./artifact-sweep.js";
+import { startSweeps, transferOver, UnheldUploads } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
@@ -191,7 +191,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       return {
         space: ctx.space, objects: set.objects, kv: set.sweepKv, locks, holdsUpload: (id: string) => verbs.staging.holds(id), unheld: unheld.under(scope.incarnation),
         fence: (what: string) => scope.fence.check(scope.generation, what),
-        emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`),
+        emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`), over: transferOver(ctx.delivery, ctx.log), dropUploads: (over) => verbs.staging.dropOver(over),
         ...directSweepFor(set, direct, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
       };
     },

@@ -1,5 +1,6 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
+import { agentExchangeUrl, exchangeAgentToken } from "./agent-exchange.js";
 import { readKeptSignIns, signInKeys } from "./kept-sign-ins.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
 import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
@@ -915,6 +916,7 @@ export const cotalAuthProvider: AuthProvider = {
   validateRetainedAgent: validateLocalRetainedAgent,
 
   agentBearerCommand: "agent-bearer",
+  exchangeAgentToken: ({ exchangeUrl, space, ...body }) => exchangeAgentToken({ exchangeUrl: agentExchangeUrl(exchangeUrl, "the exchange URL"), space, body }),
 };
 
 

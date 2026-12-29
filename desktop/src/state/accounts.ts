@@ -1,7 +1,7 @@
 import { codeOf, uncertain, unknownToService } from "../lib/bridge";
 import { Store } from "../lib/store";
 import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessRestored, accessTargets, ACCESS_QUESTION, accessTargetCopy, changedLogoutAccount, logoutOutcome, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor, reviewRequired, type LogoutReview } from "../logout-review";
-import { canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, isCotalCloudIdp, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
+import { addressToType, canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, isCotalCloudIdp, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
 import { SIGN_IN_FILE_RESTART, signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
 import type { SpaceRow } from "../space-rows";
@@ -40,7 +40,6 @@ export interface AccountsState {
 
 export const accountKey = (provider: string): string => `account:${canonicalProvider(provider)}`;
 export const SIGN_IN_FILE_OPERATION = "sign-in-file";
-const SIGNED_OUT_UNFINISHED = "You're signed out on this computer. Cotal still has to clean up after some of your spaces.";
 const without = <T>(all: Readonly<Record<string, T>>, provider: string): Readonly<Record<string, T>> => { const { [canonicalProvider(provider)]: _, ...rest } = all; return rest; };
 
 /** Signing in and out. Each account has its own row. Two sign-ins take turns, because the background service takes one at a time. */
@@ -217,20 +216,21 @@ export class Accounts extends Store<AccountsState> {
 
   private signOut(provider: string, { review, file }: Extract<AccountQuestion, { kind: "sign-out" }>): Promise<void> {
     const target = { provider, localFile: file };
+    const left = (result: Record<string, unknown>, unfinished = false) => conversationLogoutNotice(result, hostOf(provider), this.spaces.label, { address: addressToType(provider), unfinished });
     return this.app.operations.run(accountKey(provider), { label: `Signing out of ${hostOf(provider)}…`, failure: "Cotal couldn't finish signing out", way: "leave" }, async ({ update }) => {
       try {
         const result = await this.app.bridge.request(logoutRequest(target, reviewedLogout(review)), { onEvent: frame => { if (frame.event === "logout-cleanup") update({ line: "Ending saved conversations…" }); } });
         if (result.localLoginCleared === false) this.put("outcomes", provider, { text: "You're still signed in. Cotal kept the newer sign-in.", action: { kind: "none" }, problem: true });
         else if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn't confirm that you're signed out.");
         else {
-          const notice = file ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result, hostOf(provider), this.spaces.label);
+          const notice = file ? localOnlyLogoutNotice(result) : left(result);
           if (notice) this.app.tell(notice);
         }
       } catch (error) {
         const again = error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED" && error.review !== undefined ? this.changed(provider, review, error, file) : false;
         const cleared = error instanceof DaemonRefusal && error.code === "OPERATION_PARTIAL" && error.changed?.some(item => item.kind === "local-login" && item.cleared === true && sameProvider(item.idp, provider));
         // The check that follows finds what is left and offers to finish it.
-        if (cleared) { this.put("outcomes", provider, { text: SIGNED_OUT_UNFINISHED, action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
+        if (cleared) { this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, true), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
         else if (!again) this.refused(provider, error, file, false);
       }
       await this.settle();
