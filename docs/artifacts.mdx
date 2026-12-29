@@ -170,6 +170,11 @@ The sender needs the `artifacts` capability. The recipient needs `artifacts` or 
 `artifacts-read` it opens the file. Ending the share requires `artifacts` on the native route; the
 dedicated live route allows an exact share participant to end it even after losing its file right.
 The `ref` opens nothing for anyone else.
+
+An agent on a version before 0.241.0 is shown the file's digest and no `ref`. After its update, give
+`cotal_artifact_fetch` the digest alone. That opens the file while the share stands and the agent is still the one
+it was sent to: an update, a reconnect or a wake keeps that, and a new start of the agent does not.
+
 When the agent is offline or asleep, the reply says that delivery of the message is not confirmed, as for any
 [direct message](connector-runtime-reference.mdx#send-receipts).
 
@@ -319,6 +324,12 @@ own record, it logs `artifact.undecided-commit` too, since no later cleanup asks
 the daemon found at that moment. Bytes are removed once nothing attaches or shares
 them and no upload is pending, and an upload after that is a new upload: the earlier one gives no right
 to attach.
+
+An upload that was cut before it finished opens for nobody. The daemon writes a large one to the store as
+it arrives, and removes what came at the latest once the upload's own time is over: an hour from its start
+and one second for every 256 KiB of its size. A part that reaches the store only after that goes within
+about four days, or later when the daemon was down in that time. While the store holds or saves the same
+file from another upload, those parts can stay as long as that file does.
 
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.

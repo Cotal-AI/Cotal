@@ -1628,6 +1628,302 @@ Content type: `application/json`.
 }
 ```
 
+## Review live rights [#auth-host-live-rights-review]
+
+```http
+POST /live-rights/review
+```
+
+Read the current live rights, revision, active additions, restrictions and pending asks for one target lifecycle in this space. Requires the loopback exchange capability as a bearer token, application/json, no Origin header and a fresh idpToken. The host derives the reviewer from the verified idpToken and checks that person's current cli interactive grant; the reviewer cannot be supplied in the body. Served only when the host enabled live rights; when live rights is off, returns 503 with code unavailable and outcome not-executed. 200, 400, 413, 503 and proof or authority 403 responses carry Cache-Control: no-store; 401, 405, 415, 429 and Origin 403 responses do not.
+
+### Parameters
+
+No operation parameters.
+
+### Request body
+
+The request uses the schema below.
+
+Required: yes.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/LiveRightsReviewRequest"
+}
+```
+
+### Responses
+
+#### HTTP 200
+
+The target's current live rights, revision and pending asks visible to this reviewer. The answer shows only what this reviewer may change. Rights, additions and restrictions that the reviewer may not take away are left out, and so are asks for rights the reviewer may not give. An empty list is therefore not proof that the target holds nothing. An addition that is not in effect at the moment is still listed, so that it can be removed.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/LiveRightsReviewResult"
+}
+```
+
+#### HTTP 400
+
+Malformed JSON, missing or extra fields, or an invalid target lifecycle. Body carries code bad-request and outcome not-executed.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 401
+
+Missing or invalid loopback capability.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 403
+
+An Origin header, an expired or invalid idpToken, a missing cli interactive grant, a target that ended or is not current, or a reviewer who cannot govern the target.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 405
+
+Only POST is accepted.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 413
+
+Request exceeds the 65536-byte body limit. Body carries code bad-request and outcome not-executed.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 415
+
+Content-Type must be application/json.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 429
+
+Invalid-capability attempts exceeded the rolling-minute limit.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 503
+
+Live rights is disabled on this host (code unavailable, outcome not-executed), authority state could not be read, or verification failed unexpectedly (code unavailable, outcome unknown).
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+## Edit live rights [#auth-host-live-rights-edit]
+
+```http
+POST /live-rights/edit
+```
+
+Add, restrict, narrow, remove or decide a pending ask on one target lifecycle's live rights. Requires the loopback exchange capability as a bearer token, application/json, no Origin header and a fresh idpToken. The host derives the reviewer from the verified idpToken and checks that person's current cli interactive grant; the reviewer cannot be supplied in the body. Replaying the same operationId with the same body and reviewer returns the recorded result without writing again. Served only when the host enabled live rights; when live rights is off, returns 503 with code unavailable and outcome not-executed. 200, 400, 409, 412, 413, 503, proof or authority 403 and capacity-limit 429 responses carry Cache-Control: no-store; 401, 405, 415, Origin 403 and capability-throttle 429 responses do not.
+
+### Parameters
+
+No operation parameters.
+
+### Request body
+
+The request uses the schema below.
+
+Required: yes.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/LiveRightsEditRequest"
+}
+```
+
+### Responses
+
+#### HTTP 200
+
+The edit committed or replayed an earlier recorded decision for the same operationId.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/LiveRightsEditResult"
+}
+```
+
+#### HTTP 400
+
+Malformed JSON, missing or extra fields, invalid target lifecycle, unsupported right or edit shape, or expiry outside the next eight hours. Body carries code bad-request and outcome not-executed.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 401
+
+Missing or invalid loopback capability.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 403
+
+An Origin header, an expired or invalid idpToken, a missing cli interactive grant, a target that ended or is not current, a reviewer who lacks authority or the affected rights, a right above what the target may hold, or an approval that goes beyond the ask.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 405
+
+Only POST is accepted.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 409
+
+The expectedRevision is stale, operationId belongs to another decision, the ask is no longer pending, or the grant is no longer in force or already holds those rights.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 412
+
+Channel mediation is not verified for this lifecycle or a native channel login would retain the restricted right.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 413
+
+Request exceeds the 65536-byte body limit. Body carries code bad-request and outcome not-executed.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 415
+
+Content-Type must be application/json.
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 429
+
+Invalid-capability attempts exceeded the rolling-minute limit, or the lifecycle's live rights grant or receipt history reached its capacity limit (code resource-exhausted).
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
+#### HTTP 503
+
+Live rights is disabled on this host (code unavailable, outcome not-executed), authority state could not be read, or verification failed unexpectedly (code unavailable, outcome unknown).
+
+Content type: `application/json`.
+
+```json
+{
+  "$ref": "#/components/schemas/Error"
+}
+```
+
 ## Schemas
 
 These schemas describe the HTTP request and response wrappers. The downloadable specification includes the referenced definitions.
@@ -3155,5 +3451,496 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     "instanceId",
     "state"
   ]
+}
+```
+
+### LiveRight
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "channel"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "read",
+            "post"
+          ]
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Concrete ordinary chat channel name."
+        }
+      },
+      "required": [
+        "kind",
+        "action",
+        "channel"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "capability"
+        },
+        "capability": {
+          "type": "string",
+          "enum": [
+            "artifacts",
+            "artifacts-read",
+            "spawn",
+            "run"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "capability"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}
+```
+
+### LiveRightsReviewRequest
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "idpToken": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fresh IdP proof of the reviewing person."
+    },
+    "target": {
+      "$ref": "#/components/schemas/LifecycleTarget"
+    }
+  },
+  "required": [
+    "idpToken",
+    "target"
+  ],
+  "additionalProperties": false
+}
+```
+
+### LiveRightsReviewResult
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "scope": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowSubscribe": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowPublish": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "grants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "rights": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveRight"
+            }
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Recorded grant expiry in Unix milliseconds. It can come back earlier than asked because it never outlives the target's own grant."
+          }
+        },
+        "required": [
+          "id",
+          "rights",
+          "expiresAt"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "restrictions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "rights": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveRight"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "rights"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "mediatedChannels": {
+      "type": "boolean"
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "state": {
+            "const": "pending"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "requested": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveRight"
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "revision",
+          "expiresAt",
+          "requested"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "revision",
+    "scope",
+    "allowSubscribe",
+    "allowPublish",
+    "grants",
+    "restrictions",
+    "mediatedChannels",
+    "pending"
+  ],
+  "additionalProperties": false
+}
+```
+
+### LiveRightsEdit
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "add"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/components/schemas/LiveRight"
+          },
+          "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Grant expiry in Unix milliseconds, bounded to eight hours ahead. The recorded expiry can come back earlier than asked because it never outlives the target's own grant."
+        }
+      },
+      "required": [
+        "kind",
+        "operationId",
+        "expectedRevision",
+        "rights",
+        "expiresAt"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "restrict"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/components/schemas/LiveRight"
+          },
+          "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+        }
+      },
+      "required": [
+        "kind",
+        "operationId",
+        "expectedRevision",
+        "rights"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "narrow"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "grantId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "rights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/components/schemas/LiveRight"
+          },
+          "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+        }
+      },
+      "required": [
+        "kind",
+        "operationId",
+        "expectedRevision",
+        "grantId",
+        "rights"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "remove"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "grantId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        }
+      },
+      "required": [
+        "kind",
+        "operationId",
+        "expectedRevision",
+        "grantId"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "decide"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "askId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "decision": {
+          "const": "approve"
+        },
+        "rights": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/components/schemas/LiveRight"
+          },
+          "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Grant expiry in Unix milliseconds, bounded to eight hours ahead. The recorded expiry can come back earlier than asked because it never outlives the target's own grant."
+        }
+      },
+      "required": [
+        "kind",
+        "operationId",
+        "expectedRevision",
+        "askId",
+        "decision",
+        "rights",
+        "expiresAt"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "decide"
+        },
+        "operationId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "askId": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "decision": {
+          "const": "deny"
+        }
+      },
+      "required": [
+        "kind",
+        "operationId",
+        "expectedRevision",
+        "askId",
+        "decision"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}
+```
+
+### LiveRightsEditRequest
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "idpToken": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fresh IdP proof of the reviewing person."
+    },
+    "target": {
+      "$ref": "#/components/schemas/LifecycleTarget"
+    },
+    "edit": {
+      "$ref": "#/components/schemas/LiveRightsEdit"
+    }
+  },
+  "required": [
+    "idpToken",
+    "target",
+    "edit"
+  ],
+  "additionalProperties": false
+}
+```
+
+### LiveRightsEditResult
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "grantId": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "description": "Present for add, restrict, narrow, remove and approve decisions; omitted for deny decisions."
+    }
+  },
+  "required": [
+    "revision"
+  ],
+  "additionalProperties": false
 }
 ```

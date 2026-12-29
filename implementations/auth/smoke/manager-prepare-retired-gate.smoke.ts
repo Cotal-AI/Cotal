@@ -38,13 +38,13 @@ async function run(dir: string): Promise<void> {
   grantActor(dir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
   const auth = await createSpaceAuth(space);
   const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
-  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array }>();
+  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array; created: Date }>();
   const kv = {
     get: async (key: string) => rows.get(key) ?? null,
     put: async (key: string, value: Uint8Array, { previousSeq }: { previousSeq: number }) => {
       assert.equal(previousSeq, 0);
       assert.equal(rows.has(key), false);
-      rows.set(key, { operation: "PUT", revision: 1, value });
+      rows.set(key, { operation: "PUT", revision: 1, value, created: new Date() });
       return 1;
     },
   } as ManagerIssuanceDeps["authKv"];
@@ -70,7 +70,7 @@ async function run(dir: string): Promise<void> {
     dispatchManagerAuthorityRequest(dispatchCtx, owner, { request: candidate }) as Promise<RemoteManagerAuthorityMaterial>;
   const snapshot = (key: string) => { const row = rows.get(key); return row && { revision: row.revision, bytes: Buffer.from(row.value) }; };
   const store = (key: string, row: unknown, revision: number) =>
-    rows.set(key, { operation: "PUT", revision, value: new TextEncoder().encode(JSON.stringify(row)) });
+    rows.set(key, { operation: "PUT", revision, value: new TextEncoder().encode(JSON.stringify(row)), created: new Date() });
 
   async function assertPrepareRefused(request: RemoteManagerAuthorityRequest, who: string, code: string) {
     const key = epgateKey("manager", request.instanceId);

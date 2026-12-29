@@ -20,6 +20,9 @@
  * Revision 5 adds `share` and `unshare`: one file for one agent's lifecycle, for a direct message. The caller
  * names the share with a `ref` of its own, and `fetch-begin` and `fetch-chunk` take that `ref` in place of a
  * channel.
+ *
+ * Revision 6 lets `fetch-begin` take the digest alone, for a caller that was told of a file sent to it but not of
+ * its `ref`. The answer then names the `ref`, and `fetch-chunk` is asked with that.
  */
 import { ARTIFACT_PART_KIND } from "./artifact.js";
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
@@ -64,7 +67,7 @@ export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 export const ARTIFACTS_LIST_PAGE_LIMIT = 100;
 
 /** The contract revision this module publishes. */
-export const ARTIFACTS_CONTRACT_REVISION = 5;
+export const ARTIFACTS_CONTRACT_REVISION = 6;
 /** What a revision 3 caller may say it can do: take a short-lived link instead of inline bytes. */
 export const ARTIFACTS_ACCEPT_LINK = "link";
 /** The largest range one direct `fetch-chunk` link covers. */
@@ -199,9 +202,11 @@ export interface ArtifactsPutCommitInput { uploadId: string }
 export interface ArtifactsPutCommitOutput { digest: string; size: number }
 /** Where a fetch reads: a channel the file is attached in, or a share by its ref (revision 5). */
 export type ArtifactsFetchFrom = { channel: string } | { ref: string };
-export type ArtifactsFetchBeginInput = { digest: string } & ArtifactsFetchFrom;
-/** Commit-time store metadata, never the carrying message's claims. */
-export interface ArtifactsFetchBeginOutput { name: string; mediaType: string; size: number }
+/** With neither a channel nor a ref (revision 6): the open share of the digest, for the calling lifecycle, that lapses last. */
+export type ArtifactsFetchBeginInput = { digest: string } & (ArtifactsFetchFrom | { channel?: undefined; ref?: undefined });
+/** Commit-time store metadata, never the carrying message's claims. `ref` is there only when the request named the
+ *  digest alone: the share that was found, which `fetch-chunk` is then asked with. */
+export interface ArtifactsFetchBeginOutput { name: string; mediaType: string; size: number; ref?: string }
 export type ArtifactsFetchChunkInput = { digest: string; offset: number; accept?: ArtifactsAccept } & ArtifactsFetchFrom;
 /** Inline bytes: every store at revision 2, and a store without the direct path at revision 3. */
 export interface ArtifactsFetchChunkOutput { data: string; complete: boolean }
@@ -231,9 +236,13 @@ const PUT_CHUNK_OUTPUT = closed(["received"], { received: SIZE });
 const PUT_COMMIT_INPUT = closed(["uploadId"], { uploadId: UPLOAD_ID });
 const PUT_COMMIT_OUTPUT = closed(["digest", "size"], { digest: DIGEST, size: SIZE });
 const FETCH_BEGIN_INPUT = {
-  oneOf: [closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL }), closed(["digest", "ref"], { digest: DIGEST, ref: REF })],
+  oneOf: [
+    closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL }),
+    closed(["digest", "ref"], { digest: DIGEST, ref: REF }),
+    closed(["digest"], { digest: DIGEST }),
+  ],
 };
-const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE });
+const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE, ref: REF });
 const FETCH_CHUNK_INPUT = {
   oneOf: [
     closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT }),

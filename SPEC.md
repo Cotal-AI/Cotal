@@ -9680,8 +9680,12 @@ them at its next cleanup after that share was given up, or after the name that h
 (§13.23, Lifetime). That needs no running Manager. A host that is down retires the names when it is back.
 An upload that never became a file opens for nobody. The service ends it at that cleanup too and removes
 its chunks as those of every ended upload, in the reference a little over an hour later. That hour
-starts again when the service does. Backups and older versions that the store's operator keeps are
-outside this rule.
+starts again when the service does. In the reference the chunks also have a latest end that no restart
+moves: an hour after the upload began and one second for every 256 KiB of its declared size. The first
+cleanup after it that finds neither a reservation nor a meta record for the digest removes them. A chunk
+that reaches the store after that removal opens for nobody either. The reference finds it by itself and
+removes it within about four days, or later when the service was down in that time. Backups and older
+versions that the store's operator keeps are outside this rule.
 
 **What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
 folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the
@@ -9800,8 +9804,13 @@ revision 5 does not carry their request rows, so the broker refuses them until i
 then it opens a file shared with its agent, because it holds the fetch rows, and can neither share a file
 nor end a share.
 
+**Revision 6 (contract note).** Revision 6 lets `fetch-begin` take a `digest` with neither `channel` nor
+`ref`, for a client that was shown a shared file without its `ref`, as clients from before revision 5 show
+it. The answer to that form carries the `ref`, and no other answer does. No command is added and no capability
+changes. A server of an earlier revision refuses the form (`bad-request`).
+
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 5, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 6, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, by default in an
 authenticated space that `cotal up` starts. `cotal up --serve none` starts the space without it.
 
@@ -9810,7 +9819,7 @@ authenticated space that `cotal up` starts. `cotal up --serve none` starts the s
 | `put-begin` | `{name, mediaType, size, digest, accept?}` | `{uploadId, upload?}` | no |
 | `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
 | `put-commit` | `{uploadId}` | `{digest, size}` | no |
-| `fetch-begin` | `{digest, channel}` or `{digest, ref}` | `{name, mediaType, size}` | yes |
+| `fetch-begin` | `{digest, channel}`, `{digest, ref}` or `{digest}` | `{name, mediaType, size, ref?}` | yes |
 | `fetch-chunk` | `{digest, channel, offset, accept?}` or `{digest, ref, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
@@ -10023,8 +10032,8 @@ content of that message. They stay readable with it after the share has ended. T
 name, as every direct message does (§8). When a later lifecycle of the recipient receives it, the `ref` opens
 nothing for that one.
 
-A rule that narrows who may send an agent direct messages applies to `share` and to every fetch with a
-`ref`. This revision defines no such rule (§15.1).
+A rule that narrows who may send an agent direct messages applies to `share`, to every fetch with a `ref`
+and to every share that a fetch with a digest alone considers. This revision defines no such rule (§15.1).
 
 **Serving across a lease change.** The server checks that it still serves the endpoint immediately
 before every store write and before every reply, a refusal included, and a request that would take a
@@ -10042,6 +10051,15 @@ made for. For a caller whose own lifecycle is current, and while the server can 
 every other case has one refusal, an unknown `ref` included: `not-found`, `nothing is shared with you under
 that ref`. Each chunk repeats all checks. A client MUST
 verify the fetched bytes against the digest before use.
+
+A `fetch-begin` with a digest alone checks no channel, and it finds no file that is only attached in one. It
+opens one of the digest's shares, and only one that a fetch with its `ref` would open for the caller at that
+moment. Of several it takes the one that lapses last, and of those that lapse at the same time the one with
+the lowest `ref`. The answer carries that `ref`, and the client sends it with each `fetch-chunk`. When no
+share fits, the refusal is the same whatever the reason: `not-found`, `nothing is shared with you under that
+digest`. The server reads at most 1,000 share records of one digest, including those it still keeps of ended
+shares. When there are more it reads none of them and answers every caller `unavailable`, and the client asks
+again with the file's `ref`. The server runs one such lookup at a time for each caller.
 
 **List.** `list` applies the same read check, then returns the channel's live attachments in digest
 order, paged so that each reply fits the broker's limit. A lapsed, unpinned attachment is not listed
@@ -13594,6 +13612,8 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-29 | **A shared file opens by its digest alone (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 6. `fetch-begin` takes a `digest` with neither `channel` nor `ref` and opens, for the recipient's lifecycle and the sharing one only, the share of that digest that lapses last. The answer names its `ref`, which `fetch-chunk` takes as before. A file that a client from before revision 5 showed without its `ref` can so be opened after an update. No command and no capability is added, and the two earlier forms are unchanged. |
+| 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |
 | 2026-12-28 | **Deleting an unknown channel in a space without Auth writes no label row (§13.24).** When the purge removed nothing and the name has no label row, no row is written. A space with Auth is unchanged. |
 | 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22, §13.23), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. What a name holds in the file service ends with it. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
 | 2026-12-28 | **Expired credential rows of the `artifacts` endpoint are removed (§13.1, §13.12).** Every renewal of that endpoint's serving credential left one ledger row and one key record for the life of the space, and each registration walked them all. A mint now purges the rows whose credential expired more than 24 hours ago, with the record of the row's key, unless that record is still needed to prune the key from the saved account claim; a barrier leaves rows more than 23 hours past out. No wire shape changes. A reader of an earlier release that treats every deletion in the family as corruption reports the purge marker as such for an hour after each purge, which is all the time beside a newer host that keeps renewing; its answer is then "unknown". |

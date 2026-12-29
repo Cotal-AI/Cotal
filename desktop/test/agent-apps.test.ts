@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { appStatus, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, refusalDetail, pickupOf, signInUrl, suggestedApp, type AgentApp } from "../src/agent-apps-model.ts";
+import { appStatus, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, refusalDetail, signInUrl, suggestedApp, type AgentApp } from "../src/agent-apps-model.ts";
 import { DaemonRefusal } from "../src/model.ts";
 
 const app = (name: string, state: AgentApp["state"], extra: Partial<AgentApp> = {}): AgentApp => ({ name, title: name.toUpperCase(), maker: "Maker", state, install: { source: `${name}.example` }, ...extra });
@@ -46,31 +46,24 @@ test("what finished is worked out from what is known now", () => {
   const cases: [Parameters<typeof finishedMessage>, string][] = [
     [[pi, { did: "installed" }, service], "Pi is installed."],
     [[codex, { did: "installed", pathAdded: "your user PATH" }, service], "Codex is installed. Cotal added its folder to your user PATH."],
-    [[pi, { did: "installed" }, { ...service, wait: "agents-running" }], "Pi is installed. Your spaces can use it once the running agents finish."],
-    [[pi, { did: "installed" }, { ...service, wait: "unconfirmed" }], "Pi is installed. Cotal couldn't confirm that the background service can use it. Choose Check again."],
-    [[pi, { did: "installed" }, { ...service, wait: "apps-changing" }], "Pi is installed. Your spaces can use it once Cotal is done with the other agent apps."],
-    [[pi, { did: "installed" }, { management: "local", wait: "agents-running" }], "Pi is installed."],
-    [[hermes, { did: "installed" }, { ...service, wait: "agents-running" }], "uv is installed. The background service can’t pick it up while agents are running."],
+    [[pi, { did: "installed" }, { ...service, usable: true }], "Pi is installed."],
+    [[hermes, { did: "installed" }, service], "uv is installed."],
     [[codex, { did: "updated" }, service], "Codex is updated."],
     [[codex, { did: "signed in" }, service], "Codex is signed in."],
     [[codex, { did: "signed in", pathAdded: "your user PATH" }, { management: "local" }], "Codex is ready. Cotal added its folder to your user PATH."],
-    [[codex, { did: "signed in", found: true }, service], "Codex is ready."],
-    [[codex, { did: "signed in", found: true }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
-    [[codex, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in. Your spaces can use it once the running agents finish."],
+    [[codex, { did: "signed in" }, { ...service, usable: true }], "Codex is ready."],
+    [[codex, { did: "signed in" }, { management: "other-copy", owner: { kind: "cli" }, usable: true }], "Codex is signed in."],
     [[codex, { did: "signed in" }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
     // Something is in the way of its agents, for sure or maybe, so nothing is promised.
     ...[{ reason: "x", setting: "windows-developer-mode" as const }, { reason: "x" }].flatMap(obstacle => [
       [[{ ...codex, obstacle }, { did: "signed in" }, { management: "local" }], "Codex is signed in."],
-      [[{ ...codex, obstacle }, { did: "signed in", found: true, pathAdded: "your user PATH" }, service], "Codex is signed in. Cotal added its folder to your user PATH."],
-      [[{ ...codex, obstacle }, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in."],
+      [[{ ...codex, obstacle }, { did: "signed in", pathAdded: "your user PATH" }, { ...service, usable: true }], "Codex is signed in. Cotal added its folder to your user PATH."],
       [[{ ...codex, obstacle }, { did: "chats" }, service], "Codex is set up for your chats."],
     ] as [Parameters<typeof finishedMessage>, string][]),
     [[codex, { did: "chats" }, service], "Codex is set up for your chats."],
     [[codex, { did: "chats", space: "Acme" }, service], "Codex is set up for your chats. Open a new chat to see whether it reaches Acme."],
   ];
   for (const [given, text] of cases) assert.equal(finishedMessage(...given), text);
-  for (const [said, meant] of [[{ state: "refreshed" }, {}], [{ state: "pending", reason: "agents-running" }, { wait: "agents-running" }], [{ state: "pending", reason: "generation-pending" }, { wait: "unconfirmed" }], [{ state: "pending" }, { wait: "unconfirmed" }], [undefined, undefined], [{}, undefined]] as const)
-    assert.deepEqual(pickupOf(said), meant);
 });
 
 test("a row says where each app stands and offers the one next step", () => {

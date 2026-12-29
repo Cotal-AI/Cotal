@@ -35,6 +35,10 @@ Your signed-in client can read the library and choose skills for your own agents
 registered. The client needs the explicit `agent-skills` scope for that computer's Manager. An
 existing sign-in does not gain this scope. On an older Manager, use the commands on the computer.
 
+The computer checks your right with the sign-in service at every request. If that service does not
+answer within five seconds, the request is refused as `unavailable`. Read the selection before you
+send a change again.
+
 Run [`cotal host skills deny`](cli-agents-reference.mdx#host-skills) there to block adding and
 changing. Reading and switching off stay possible. A remote change to a sleeping agent takes
 effect at its next start.

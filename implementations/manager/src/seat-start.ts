@@ -15,6 +15,7 @@ import { removeSeatStore } from "@cotal-ai/core/seat-store";
 import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
+import { inlineOpenCodePermissionForLaunch } from "./inline-opencode-permission.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -1111,13 +1112,18 @@ export class SeatStart {
       // grant (the static issuance, the user-auth ledger, a hosted enrollment that may replace the
       // uid) and before launch, so a refused grant leaves neither file and the snapshot carries the
       // final uid. A copy that loses a create race throws, and the finally rolls the grant back.
+      let inlineSha256: string | undefined;
       if (inline) {
-        configPath = writeInlineSnapshot(this.config.workspaceRoot, lifecycleUid, { name, role, model, variant, description: def.description, tags: def.tags, body: def.persona });
+        const permission = runtime.spawnDelegated ? undefined : inlineOpenCodePermissionForLaunch(agent, launchOptions);
+        if (permission) launchOptions = { permission };
+        ({ path: configPath, sha256: inlineSha256 } = writeInlineSnapshot(this.config.workspaceRoot, lifecycleUid, {
+          name, role, model, variant, description: def.description, tags: def.tags, body: def.persona, permission,
+        }));
         snapshotUid = lifecycleUid;
         if (catalogCopy) saveAgentFile(agentFilePath(this.config.workspaceRoot, ref), catalogCopy, { createOnly: true });
       }
       if (configPath === undefined) throw new Error("internal: the persona file is missing at launch");
-      const configSha256 = this.fileDigest(configPath);
+      const configSha256 = inlineSha256 ?? this.fileDigest(configPath);
       const manifestPath = opts.launchRef
         ? join(this.config.workspaceRoot, ".cotal", "run", `${opts.launchRef.runId}.json`)
         : undefined;

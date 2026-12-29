@@ -1,4 +1,4 @@
-import { drainAndClose } from "@cotal-ai/core";
+import { drainAndClose, outlastOutages } from "@cotal-ai/core";
 /**
  * `cotal run` — the workflow-run operator surface.
  *
@@ -109,7 +109,6 @@ import {
   shellPath,
 } from "@cotal-ai/workspace";
 import { startStackManagerRemedy } from "@cotal-ai/workspace/control";
-import { outlastOutages } from "./broker-away.js";
 import { offlineWorkflow, sourceOf } from "./offline-command.js";
 import { seatTurnCommand } from "./seat-turn-command.js";
 import { openRequestKeys, printRunDetail, printRunList, runReceipt } from "./workflow-views.js";
