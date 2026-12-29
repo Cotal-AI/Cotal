@@ -81,7 +81,7 @@ const restart = async (serve = true, clean = false) => {
   await run(["down", "--yes"], 60_000);
   // A fresh store, so nothing is live: the index and the objects of the space go with the mesh down.
   if (clean) await run(["clean", "store", "--force"], 60_000);
-  return run(["up", "--detach", "--server", server, "--space", space, "--no-manager", ...(serve ? ["--serve", "artifacts"] : [])], 240_000);
+  return run(["up", "--detach", "--server", server, "--space", space, "--no-manager", "--serve", serve ? "artifacts" : "none"], 240_000);
 };
 
 try {
