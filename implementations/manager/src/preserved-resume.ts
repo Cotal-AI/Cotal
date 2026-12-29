@@ -71,7 +71,7 @@ interface PreparedResume {
 
 type MaterializedResume = PreparedResume & { spec: LaunchSpec };
 type RetainedLaunchAuthority = Pick<LaunchOpts, "id" | "creds" | "userAuth" | "role"> & { access: RetainedAccess; rootExpiresAt?: number };
-type RetainedAuthorityPurpose = "relaunch" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
+type RetainedAuthorityPurpose = "relaunch" | "wake" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
 
 /** What {@link PreservedResume} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -723,7 +723,8 @@ export class PreservedResume {
     purpose: RetainedAuthorityPurpose = "relaunch",
   ): Promise<RetainedLaunchAuthority> {
     // Adoption already checked the references. In-process recovery has its own live launch options.
-    const referenceError = purpose === "adopt-running" || purpose === "restart-in-process" ? undefined : this.inventoryReferenceError(entry);
+    const referenceError = purpose === "adopt-running" || purpose === "restart-in-process" ? undefined
+      : this.inventoryReferenceError(entry, purpose === "wake" || purpose === "keep-stopped" || purpose === "stop");
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
     const access = retainedAccess(entry.launch);
     this.validateRetainedEventChannels(entry, access);

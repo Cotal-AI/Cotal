@@ -443,6 +443,11 @@ a file. If you want questions, start the agent with `askPermissions` (see [promp
   before 2.0.24, gets one line in the seat's log that says so. Your denials hold there. An `ask` rule
   waits for an answer, and `"*": "deny"` takes the four tools above too.
 
+An inline managed agent can be kept asleep after a verified host restart if the Manager saved its
+`launchOptions.permission` map. `cotal wake` rechecks the agent's current Cotal authority and
+reopens the same conversation with the saved map in its original order, using the same precedence
+as a new launch. The Manager refuses to reopen the seat if the saved map is missing or changed.
+
 ## Prompts
 
 By default an agent asks nothing (see [permissions](#permissions)). A launch with
