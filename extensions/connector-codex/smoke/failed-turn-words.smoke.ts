@@ -285,6 +285,9 @@ for (const cycle of [["20"], ["20", "40"]]) {
   mesh.connected = true;
   await sleep(700);
   check("a failed turn that ended while the mesh was away still says why", writes.length === 4 && JSON.stringify(writes[3]) === JSON.stringify(failed), writes);
+  loop.resetForCrash();
+  await sleep(30);
+  check("a turn whose app-server died says that it failed", JSON.stringify(writes.at(-1)) === JSON.stringify(["waiting", "restarting codex", "The turn failed."]), writes);
   loop.clearErrorRetry();
 }
 finish();
