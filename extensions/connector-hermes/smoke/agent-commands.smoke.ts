@@ -496,8 +496,34 @@ async function stepsLost(a: Adapter): Promise<void> {
     send(again.sock, { t: "busy", count: 0 });
     await tick();
     check("and its end is the step's", agent.ended.at(-1) === "kept:done", agent.ended);
+    await refusedAcrossReconnect(again);
   } finally {
     again.sock.destroy();
+  }
+}
+
+/** The adapter reconnects in the middle of a step, and Hermes's hooks run before it has said what is in progress. */
+async function refusedAcrossReconnect(a: Adapter): Promise<void> {
+  agent.step("refused");
+  const frame = await a.next();
+  send(a.sock, { t: "busy", count: 1 });
+  send(a.sock, { t: "turn_taken", id: frame.id });
+  await tick();
+  a.sock.destroy();
+  await tick();
+  const back = await adapter();
+  try {
+    await tick();
+    check("an adapter that has not said what is in progress is not idle", bridge!.idle() === false);
+    for (const hook of [{ hook_event_name: "api_request_error", reason: "auth", status: 401, retry: false }, { hook_event_name: "on_session_end" }])
+      await hermesHookHandle(agent as unknown as MeshAgent, { ...hook, session: "op" }, bridge);
+    send(back.sock, { t: "busy", count: 1 });
+    send(back.sock, { t: "turn_done", id: frame.id, outcome: "success", session: "op" });
+    send(back.sock, { t: "busy", count: 0 });
+    await tick();
+    check("a refusal reported before that still ends the step", agent.ended.at(-1) === "refused:The model provider refused the sign-in (401).", agent.ended);
+  } finally {
+    back.sock.destroy();
   }
 }
 
@@ -556,6 +582,8 @@ try {
   const a = await adapter();
   await tick();
   check("an authenticated subscribe is reported", subscribed === 1);
+  send(a.sock, { t: "busy", count: 0 });
+  await tick();
   check("a subscribed adapter with nothing in progress is idle", bridge.idle() === true);
   await section("turns", () => frames(a));
   await section("usage", () => usage(a));

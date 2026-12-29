@@ -421,7 +421,8 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   let pushes = 0;
   /** Receive keys of deliveries the host would not take, each held back until its timer frees it. */
   const deferred = new Set<string>();
-  /** Cotal messages and turns the subscribed adapter has in progress, as it last reported. */
+  /** Cotal messages and turns the subscribed adapter has in progress, as it last reported. Unset from
+   *  its subscribe until its first report: a turn may be running then, so the bridge is not idle. */
   let busy: number | undefined;
   let pendingOutbound = 0;
   const sleep = bridgeSleep(() => adapter, () => ({ busy, awaitingId, desk, pendingOutbound }), () => { pump(); maybeIdle(); });
@@ -475,10 +476,10 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   };
 
   let checkpointChanged: (() => void) | undefined, checkpointPending = false;
-  const idle = (): boolean => !sleep.held && adapter !== undefined && (busy ?? 0) === 0 && desk.pending() === 0;
+  const idle = (): boolean => !sleep.held && adapter !== undefined && busy === 0 && desk.pending() === 0;
   const skillIdle = (): boolean => idle() && !awaitingDelivery;
   const maybeIdle = (): void => {
-    if (busy === 0 && idle()) desk.endTurns();
+    if (idle()) desk.endTurns();
     if (checkpointPending && idle()) {
       checkpointPending = false;
       checkpointChanged?.();

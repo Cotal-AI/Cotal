@@ -189,11 +189,12 @@ progress and no turn of the owner waits. Steps that wait at the same time go in 
 sidecar offers a step that the gateway refuses again after 30 seconds.
 
 The adapter reports the end of that turn with Hermes's outcome, and the step ends with it, whatever
-the other chats do. It yields `done` when Hermes delivered the model's answer. It yields `blocked`,
-with the reason, in these cases:
+the other chats do. It yields `done` when Hermes reports that the turn succeeded and the model was
+called. It yields `blocked`, with the reason, in these cases:
 
 - the provider refused the turn's last model request
 - the turn was stopped
+- Hermes reported that the turn failed
 - Hermes ended the turn without asking the model
 - the gateway went away before it reported the end
 

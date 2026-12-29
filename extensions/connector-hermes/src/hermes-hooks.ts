@@ -44,7 +44,7 @@ async function clearFailure(agent: MeshAgent, session: unknown): Promise<void> {
   if (failedRequests.delete(session)) await agent.setCondition(lastFailure() ?? null);
 }
 
-/** Why a turn the gateway took did not do its work, or undefined when it ended with the model's answer. */
+/** Why a turn the gateway took did not do its work, or undefined when Hermes called its model and reported success. */
 export function turnFailure(end: TurnEnd | undefined): string | undefined {
   if (!end) return "The Hermes gateway went away before it finished this turn, so how it ended is not known.";
   const refused = end.session === undefined ? undefined : failedRequests.get(end.session);
@@ -66,7 +66,7 @@ async function endWork(agent: MeshAgent, failure: ReturnType<typeof lastFailure>
 /**
  * Run when the bridge may have gone idle. Hermes runs several chats at once and the seat has one
  * status, so the seat is idle once no chat has a Cotal message or turn in progress. This also ends a
- * run Hermes gave up on, as when its provider refused the request: that one returns before both
+ * run Hermes gave up on, as when its provider refused the request: most of those return before both
  * `post_llm_call` and `on_session_end`, also from under an approval nobody answered.
  */
 export async function gatewayIdle(agent: MeshAgent, bridge: Pick<BridgeServer, "idle"> | undefined): Promise<void> {

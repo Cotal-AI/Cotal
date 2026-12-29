@@ -258,7 +258,7 @@ See [Agent commands](hermes-connector-reference.mdx#agent-commands) for which co
 
 A [workflow](workflows.mdx) step for this agent runs in the same conversation as your own turns, after the ones that wait.
 Peers still get answers in their own conversations meanwhile.
-The step ends with its turn. It is `blocked`, with the reason, when the model provider refused it, the turn was stopped or the gateway went away.
+The step ends with its turn. It is `blocked`, with the reason, when the model provider refused it, the turn failed or was stopped, or the gateway went away.
 See [Workflow steps](hermes-connector-reference.mdx#workflow-steps) for the details.
 
 ## Route answers to the right session [#how-an-answer-finds-its-session]
