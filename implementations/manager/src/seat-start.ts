@@ -12,7 +12,7 @@ import { attestLaunchOwner } from "./launch-owner-match.js";
 import { otherPerson } from "./other-person.js";
 import { writeRetainedControlRecord } from "./control-custody.js";
 import { removeSeatStore } from "@cotal-ai/core/seat-store";
-import { awaitControlWakeStatus, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
+import { awaitControlWakeStatus, awaitSeatOver, CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS, claudeWakeRemedy, controlWakeStatus, reconcileControlWakeChannel } from "./control-wake-status.js";
 import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
@@ -238,10 +238,11 @@ export class SeatStart {
         ? `Channel state became ${wake.channelActive ? "active" : "off"} after startup established ${expected ? "active" : "off"}`
         : "the final Channel state could not be proved" };
     }
+    const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
+    if (updateError) await awaitSeatOver(() => stopped() || ended());
     // A stop during these reads has its own terminal: neither a success nor a wake failure is said over it.
     if (stopped()) { hooks?.onTerminalDeferred?.(); return { ok: false, error: `${managed.name} was stopped before its startup ended` }; }
     managed.startupDiagnostics = this.startupDiagnostics(startup, wake);
-    const updateError = channelUpdate && "error" in channelUpdate ? channelUpdate.error : undefined;
     if (updateError) managed.startupDiagnostics.commandReaderReason = updateError;
     if (startup === "pending") {
       managed.startupDiagnostics.commandReaderReason = "startup outcome is pending, so idle-wake startup proof was not taken";

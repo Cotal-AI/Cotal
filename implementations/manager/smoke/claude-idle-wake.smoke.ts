@@ -54,9 +54,10 @@ async function until(probe: () => boolean | Promise<boolean>, ms: number): Promi
   return false;
 }
 
-type WakeStandIn = { endpoint: ControlEndpoint; server: Server; dropReader(): void; beforeStatus?: () => void };
+type WakeStandIn = { endpoint: ControlEndpoint; server: Server; dropReader(): void; beforeStatus?: () => void; breaksStatus?: boolean };
 
-/** `beforeStatus` runs inside the handler of every status request, before its reply is sealed, so a flag it sets is set before the caller can read that reply. */
+/** `beforeStatus` runs inside the handler of every status request, before its reply is sealed, so a flag it sets is set before the caller can read that reply.
+ *  With `breaksStatus` the connection of a status request closes without a reply, as it does when the program behind it ends. */
 function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"): WakeStandIn {
   const endpoint = { path: join(root, `${name}.sock`), token: randomUUID().replaceAll("-", "").repeat(2), version: CONTROL_PROTOCOL_VERSION };
   let active = true;
@@ -71,6 +72,7 @@ function wakeControlStandIn(root: string, name: string, mode: "refused" | "lost"
     }
     if (frame.op === "wake-status") {
       standIn.beforeStatus?.();
+      if (standIn.breaksStatus) return void socket.destroy();
       return void socket.end(seal(JSON.stringify({ ok: true, connectorVersion: "stand-in", channelActive: active,
         commandReaderAttached: reader, commandReaderAwaiting: false })).line);
     }
@@ -103,8 +105,9 @@ async function olderRuleOnce(): Promise<SpawnOutcome | undefined> {
 
 /** The same check, ended by a despawn of the seat, by the manager's own stop or by the end of the seat's program, with
  *  about ten seconds of its bound left. A number ends it that many ms into the check, for a reader that is awaited.
- *  `"reading"` ends it as the first status request is answered, so the end is in place before any read of the seat's state ends. */
-async function stoppedWake(standIn: WakeStandIn, by: "despawn" | "manager" | "program", once: boolean, stopAt: number | "reading"): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
+ *  `"reading"` ends it as the first status request is answered, so the end is in place before any read of the seat's state ends.
+ *  `"broken"` breaks every status request and ends it 300 ms after the first one. */
+async function stoppedWake(standIn: WakeStandIn, by: "despawn" | "manager" | "program", once: boolean, stopAt: number | "reading" | "broken"): Promise<{ reply: unknown; tookMs: number; done: string[] }> {
   const done: string[] = [];
   let leaseStopping = false, status: "running" | "exited" = "running";
   const handle = { status: () => status, waitForExit: async () => {}, exitInfo: () => ({ code: 1, diagnostic: "the program's last words" }) };
@@ -113,13 +116,14 @@ async function stoppedWake(standIn: WakeStandIn, by: "despawn" | "manager" | "pr
   const seat = Object.assign(Object.create(SeatStart.prototype), { watchExit() { if (by === "program") done.push("exit watched"); }, stopAndTrack() { done.push("stopped again"); },
     endOnceBeforeServe() { done.push("task ended"); }, deps: { leaseStopping: () => leaseStopping } }) as WakeCheck;
   const began = Date.now();
+  let timer = typeof stopAt === "number" ? setTimeout(stop, stopAt) : undefined;
   if (stopAt === "reading") standIn.beforeStatus = stop;
-  const timer = stopAt === "reading" ? undefined : setTimeout(stop, stopAt);
+  if (stopAt === "broken") { standIn.breaksStatus = true; standIn.beforeStatus = () => { timer ??= setTimeout(stop, 300); }; }
   try {
     const reply = await seat.recordIdleWake(managed, "ready", began - 25_000, 0, { onOutcome: (o) => { done.push(`outcome ${o.kind}${o.kind === "failed" && o.cause ? ` ${o.cause}` : ""}`); }, onTerminalDeferred: () => { done.push("terminal left to the stop"); } });
     if (by !== "program" && managed.startupDiagnostics !== undefined) done.push("startup recorded");
     return { reply, tookMs: Date.now() - began, done };
-  } finally { clearTimeout(timer); standIn.beforeStatus = undefined; }
+  } finally { clearTimeout(timer); standIn.beforeStatus = undefined; standIn.breaksStatus = false; }
 }
 
 try {
@@ -208,7 +212,15 @@ try {
             assert.deepEqual([end.reply, end.done], [{ ok: false, error: "stand-in: the seat exited before startup confirmation completed. Its last output: the program's last words" }, ["exit watched", ...(isOnce ? ["task ended"] : []), "outcome failed startup-not-confirmed"]],
               `a ${isOnce ? "once" : "standing"} seat whose program ends while its reader is awaited says so and what the program said`);
             assert.ok(end.tookMs < 5_000, `the program's end ends the wait: ${end.tookMs} ms`);
+            const broken = await stoppedWake(standIn, "program", isOnce, "broken");
+            assert.deepEqual([broken.reply, broken.done], [end.reply, end.done], "a program whose end breaks the check before the runtime reports it is named the same way");
+            const cut = await stoppedWake(standIn, "despawn", isOnce, "broken");
+            assert.deepEqual([cut.reply, cut.done], [{ ok: false, error: "stand-in was stopped before its startup ended" }, ["terminal left to the stop"]], "a despawn that breaks the check is named as a stop");
           }
+          standIn.breaksStatus = true;
+          const silent = await wakeOutcome(standIn.endpoint);
+          assert.equal(silent?.kind === "failed" ? silent.cause : silent?.kind, "wake-not-proven", "a program that runs on without answering the check has no proven wake");
+          standIn.breaksStatus = false;
         }
       } finally { await new Promise<void>((resolve) => standIn.server.close(() => resolve())); }
     }
