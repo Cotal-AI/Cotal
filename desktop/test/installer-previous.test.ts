@@ -17,6 +17,7 @@ interface Place { root: string; directory: string }
 interface Kept { version: string; programs: Record<string, string>; records: Record<string, string>; swapping?: boolean; resumed?: boolean }
 const previous = await import(new URL('previous-version.mjs', installers).href) as {
   PROGRAMS: string[];
+  FOLDER: string;
   strictRecords(local: string, roaming: string): Record<string, string>;
   keep(given: Place & { version: string; records: Record<string, string>; ready?: () => void }): Promise<void>;
   recorded(given: Place & { version: string }): Kept | undefined;
@@ -54,6 +55,7 @@ function place(context: TestContext) {
   install(root, OLD);
   // The person's own data lies in the same folder.
   put(join(root, 'daemon/space.a/manager.json'), 'theirs');
+  put(join(root, 'previous/mine.txt'), 'theirs');
   put(join(root, 'daemon/space.a/service-identity.json'), 'identity');
   put(join(roaming, 'Cotal/seed/stamp.json'), 'stamp');
   return { home, local, roaming, root, directory, records: () => previous.strictRecords(local, roaming) };
@@ -74,7 +76,7 @@ test('the kept version comes back exactly as it was, with nothing of the new one
   await previous.check({ ...at, record, files: sameFiles });
   await previous.putBack({ ...at, record });
   const folder = previous.forget(at);
-  assert.equal(folder, join(at.root, 'previous'));
+  assert.equal(folder, join(at.root, previous.FOLDER));
   assert.equal(previous.kept({ ...at, version: OLD }), undefined);
   fs.rmSync(folder!, { recursive: true });
   assert.deepEqual(contents(at.root), before);
@@ -89,7 +91,7 @@ test('what was kept is only used when it is still what was there before', async 
     const at = place(context);
     await previous.keep({ ...at, version: OLD, records: {} });
     const record = previous.kept({ ...at, version: OLD })!;
-    put(join(at.root, 'previous', damage), 'something else');
+    put(join(at.root, previous.FOLDER, damage), 'something else');
     await assert.rejects(previous.check({ ...at, record, files: sameFiles }), says, name);
   }
 });
@@ -108,13 +110,13 @@ test('a swap that can\'t be finished is undone', async context => {
   install(at.root, NEW);
   const before = contents(at.root);
   // Nothing can take the place of a folder that isn't empty.
-  put(join(at.root, 'previous/replaced/uninstall.exe/in-the-way'), 'x');
+  put(join(at.root, `${previous.FOLDER}/replaced/uninstall.exe/in-the-way`), 'x');
   const record = previous.kept({ ...at, version: OLD })!;
   const error = await previous.putBack({ ...at, record }).then(() => undefined, (error: Error & { torn?: boolean }) => error);
   assert.ok(error && error.torn === false);
   assert.equal(previous.kept({ ...at, version: OLD })?.swapping, undefined, 'the next run checks everything again');
-  fs.rmSync(join(at.root, 'previous/replaced'), { recursive: true });
-  delete before['previous/replaced/uninstall.exe/in-the-way'];
+  fs.rmSync(join(at.root, `${previous.FOLDER}/replaced`), { recursive: true });
+  delete before[`${previous.FOLDER}/replaced/uninstall.exe/in-the-way`];
   assert.deepEqual(contents(at.root), before);
   // Where that doesn't work either, the error says so.
   let renames = 0;
@@ -126,7 +128,7 @@ test('a swap that can\'t be finished is undone', async context => {
 function cutOff(move: (from: string, to: string) => Promise<void> | void, given: Place & { record: Kept }, files?: object) {
   const module = text('previous-version.mjs'), body = module.slice(module.indexOf('export async function putBack'), module.indexOf('/** The kept version is not needed'));
   return (runInNewContext(`${body.replace('export ', '')}
-putBack`, { PROGRAMS: ['a', 'b'], folder: (root: string) => join(root, 'previous'), join, dirname, Object, Error,
+putBack`, { PROGRAMS: ['a', 'b'], folder: (root: string) => join(root, previous.FOLDER), join, dirname, Object, Error,
     existsSync: () => true, mkdirSync: () => {}, rmSync: () => {}, copyFileSync: () => {}, digest: () => 'other', note: () => {}, move: async (from: string, to: string) => move(from, to), ...files }) as (given: object) => Promise<void>)(given);
 }
 
@@ -148,7 +150,7 @@ test('a swap that was cut off by a restart is finished by the next run, wherever
         note: (directory: string, record: Kept, more: object) => { if (!off) { Object.assign(record, more); fs.writeFileSync(join(directory, 'previous.json'), JSON.stringify(record)); } },
       }).then(() => resolve(true));
     });
-    for (const name of previous.PROGRAMS) assert.equal(fs.readFileSync(join(at.root, 'previous', name), 'utf8'), `${name} of ${OLD}`, 'the version before can still run');
+    for (const name of previous.PROGRAMS) assert.equal(fs.readFileSync(join(at.root, previous.FOLDER, name), 'utf8'), `${name} of ${OLD}`, 'the version before can still run');
     if (!done) {
       const found = previous.kept({ ...at, version: OLD });
       assert.equal(found?.swapping, true, `stopped at step ${stop + 1}`);
@@ -168,7 +170,8 @@ test('a file that the version before may not be able to read is noticed', contex
   assert.deepEqual(previous.changedRecords(record, at.records()), []);
   put(join(at.root, 'daemon/space.a/manager.json'), 'an older version reads this one all the same');
   assert.deepEqual(previous.changedRecords(record, at.records()), []);
-  for (const file of [join(at.root, 'daemon/space.a/service-identity.json'), join(at.root, 'daemon/space.b/manager-cleanup.json'), join(at.roaming, 'Cotal/seed/stamp.json')]) {
+  for (const file of [join(at.root, 'daemon/space.a/service-identity.json'), join(at.root, 'daemon/space.b/manager-cleanup.json'), join(at.root, 'daemon/accounts/a1/computer.json'),
+    join(at.root, 'daemon/space.a/manager/.cotal/auth/space.a/manager-authority-route.json'), join(at.root, 'daemon/space.a/manager/.cotal/manager-execution.a.1.json'), join(at.roaming, 'Cotal/seed/stamp.json')]) {
     const old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined;
     put(file, 'new');
     assert.deepEqual(previous.changedRecords(record, at.records()), [file]);
@@ -176,6 +179,17 @@ test('a file that the version before may not be able to read is noticed', contex
   }
   fs.rmSync(join(at.root, 'daemon/space.a/service-identity.json'));
   assert.deepEqual(previous.changedRecords(record, at.records()), [], 'one that is gone is nothing to read');
+});
+
+test('a folder of the person\'s own is still there after an update, a way back and an uninstall', async context => {
+  const works = await copied(context), theirs = (at: At) => fs.readFileSync(join(at.root, 'previous/mine.txt'), 'utf8');
+  const went = await helper(works, { answers: () => 'ready' });
+  assert.deepEqual([went.result?.code, went.version, went.dropped.length, theirs(works)], [0, NEW, 1, 'theirs']);
+  const fails = await copied(context), back = await helper(fails, { program: still, running: service(fails) });
+  assert.deepEqual([back.result?.code, back.version, back.dropped.length, theirs(fails)], [26, OLD, 1, 'theirs']);
+  // What is deleted with all that is in it, and where the app looks for it.
+  const removed = [...text('hooks.nsh').matchAll(/RMDir \/r "\$INSTDIR\\([^"]*)"/g)].map(match => match[1]);
+  assert.deepEqual([previous.FOLDER, removed, /const KEPT: &str = "([^"]*)";/.exec(text('../src/setup_finish.rs'))?.[1]], ['cotal-previous', ['cotal-previous'], 'cotal-previous']);
 });
 
 test('setup keeps every program that it installs', () => {
@@ -285,7 +299,7 @@ async function copied(context: TestContext, more: Record<string, unknown> = {}) 
 }
 const WINDOWS = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion';
 const listedAs = (version: string) => ['add', `${WINDOWS}\\Uninstall\\Cotal`, '/v', 'DisplayVersion', '/t', 'REG_SZ', '/d', version, '/f'];
-const runOnceOn = (at: At) => ['add', `${WINDOWS}\\RunOnce`, '/v', '!CotalSetup', '/t', 'REG_SZ', '/d', `"${join(at.root, 'previous', 'cotal-desktop.exe')}" --finish-setup`, '/f'];
+const runOnceOn = (at: At) => ['add', `${WINDOWS}\\RunOnce`, '/v', '!CotalSetup', '/t', 'REG_SZ', '/d', `"${join(at.root, previous.FOLDER, 'cotal-desktop.exe')}" --finish-setup`, '/f'];
 const RUN_ONCE_OFF = ['delete', `${WINDOWS}\\RunOnce`, '/v', '!CotalSetup', '/f'];
 const still = (): Look => ({ instances: 1, run: 'a', cpuMs: 500, bytes: 1_000_000 });
 
@@ -298,7 +312,7 @@ test('a new version that answers stays, and the one before is deleted without se
   assert.equal(run.started.length, 1);
   const [program, args, options] = run.dropped[0] as [string, string[], Record<string, unknown>];
   assert.equal(program, join('C:\\Windows', 'System32', 'cmd.exe'));
-  assert.deepEqual([...args], ['/d', '/s', '/c', `"rmdir /s /q "\\\\?\\${join(at.root, 'previous')}""`]);
+  assert.deepEqual([...args], ['/d', '/s', '/c', `"rmdir /s /q "\\\\?\\${join(at.root, previous.FOLDER)}""`]);
   assert.deepEqual([options.detached, options.windowsHide, options.windowsVerbatimArguments, options.stdio], [true, true, true, 'ignore']);
 });
 
@@ -348,8 +362,8 @@ test('a new version that is only slow stays', async context => {
 test('setup goes back only where nothing speaks against it', async context => {
   const cases: [string, Script & { damage?: (at: At) => void }, RegExp][] = [
     ['the new version saved something', { damage: at => put(join(at.root, 'daemon/space.a/manager-cleanup.json'), 'new') }, /1\.1\.0 saved something that Cotal 1\.0\.0 may not be able to read\.$/],
-    ['the kept version changed', { damage: at => put(join(at.root, 'previous/runtime/dist/cotal.js'), 'changed') }, /incomplete at dist\/cotal\.js\.$/],
-    ['a kept program changed', { damage: at => put(join(at.root, 'previous/node.exe'), 'changed') }, /node\.exe of Cotal 1\.0\.0 changed\.$/],
+    ['the kept version changed', { damage: at => put(join(at.root, `${previous.FOLDER}/runtime/dist/cotal.js`), 'changed') }, /incomplete at dist\/cotal\.js\.$/],
+    ['a kept program changed', { damage: at => put(join(at.root, `${previous.FOLDER}/node.exe`), 'changed') }, /node\.exe of Cotal 1\.0\.0 changed\.$/],
     ['another program runs from the installation', { running: [{ pid: 90, parentPid: 1, name: 'node.exe', path: 'node.exe', birth: 'b90' }] }, /still run from the installation: node\.exe \(90\)\.$/],
   ];
   for (const [name, { damage, running = [], ...script }, why] of cases) {
@@ -403,7 +417,7 @@ test('without a kept version the last step waits a minute, as it did before', as
     const run = await helper(at, { program: still, byApp });
     assert.deepEqual([run.result?.code, run.watched, run.version, run.open], [23, 0, NEW, undefined], name);
     assert.ok(run.seconds >= 60 && run.seconds < 62, `${name}: ${run.seconds} s`);
-    assert.deepEqual([fs.existsSync(join(at.root, 'previous')), run.started], [false, []], 'the app deletes it itself, because what it starts ends with it');
+    assert.deepEqual([fs.existsSync(join(at.root, previous.FOLDER)), run.started], [false, []], 'the app deletes it itself, because what it starts ends with it');
   }
 });
 
@@ -427,7 +441,7 @@ test('setup keeps a version only where it can say what it was', async context =>
     handover(at, more);
     change?.(at);
     const run = await helper(at, { mode: 'drain' });
-    assert.deepEqual([run.exitCode, run.version, fs.existsSync(join(at.root, 'previous'))], [undefined, OLD, false], name);
+    assert.deepEqual([run.exitCode, run.version, fs.existsSync(join(at.root, previous.FOLDER))], [undefined, OLD, false], name);
   }
 });
 
@@ -469,7 +483,7 @@ test('the last step says which version Windows lists, and the installer gives th
   const watch = task.slice(task.indexOf("if ($Action -eq 'watch')"), task.indexOf("Write-SetupStep 'task-action'"));
   assert.doesNotMatch(watch, /Enabled|\.Run\(|Terminate/, 'it only looks');
   const removed = hooks.slice(hooks.indexOf('!macro NSIS_HOOK_PREUNINSTALL'));
-  for (const left of ['RMDir /r "$INSTDIR\\previous"', 'Delete "$LOCALAPPDATA\\CotalSetup\\previous.json"', 'Delete "$LOCALAPPDATA\\CotalSetup\\left-out.json"', 'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce" "!CotalSetup"']) assert.ok(removed.includes(left), left);
+  for (const left of ['RMDir /r "$INSTDIR\\cotal-previous"', 'Delete "$LOCALAPPDATA\\CotalSetup\\previous.json"', 'Delete "$LOCALAPPDATA\\CotalSetup\\left-out.json"', 'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce" "!CotalSetup"']) assert.ok(removed.includes(left), left);
 });
 
 // After a restart of the computer in the middle -------------------------------------------------------------------------------------
@@ -477,10 +491,10 @@ test('the last step says which version Windows lists, and the installer gives th
 test('Windows starts the version before at the next sign-in only where that line is short enough', () => {
   const source = text('service-update.mjs'), from = source.indexOf('const WINDOWS ='), body = source.slice(from, source.indexOf('\n}\n', source.indexOf('function runAfterRestart(')) + 2);
   assert.ok(from > 0);
-  const room = 260 - `"${join('', 'previous', 'cotal-desktop.exe')}" --finish-setup`.length - 1;
+  const room = 260 - `"${join('', previous.FOLDER, 'cotal-desktop.exe')}" --finish-setup`.length - 1;
   for (const [length, added] of [[room, 1], [room + 1, 0]] as const) {
     const entries: string[][] = [];
-    runInNewContext(`${body}\nrunAfterRestart(true);`, { system: 'S', root: 'C'.repeat(length), join, execFileSync: (_: string, args: string[]) => entries.push([...args]) });
+    runInNewContext(`${body}\nrunAfterRestart(true);`, { system: 'S', root: 'C'.repeat(length), join, previous, execFileSync: (_: string, args: string[]) => entries.push([...args]) });
     assert.equal(entries.length, added, `${length} characters`);
     if (added) assert.equal(entries[0][7].length, 260);
   }
@@ -492,7 +506,7 @@ test('after a restart the version before finishes the update or takes it back', 
   handover(works, ready);
   const went = await helper(works, { mode: 'resume', answers: () => 'ready' });
   assert.deepEqual([went.result?.code, went.result?.outcome, went.version, went.open], [0, 'updated', NEW, undefined]);
-  assert.deepEqual([fs.existsSync(join(works.root, 'previous')), previous.leftOut(works.directory), went.started, went.registry], [false, undefined, [], [runOnceOn(works), runOnceOn(works), RUN_ONCE_OFF]], 'Windows took its entry away at the start, so the step writes it again until it is over');
+  assert.deepEqual([fs.existsSync(join(works.root, previous.FOLDER)), previous.leftOut(works.directory), went.started, went.registry], [false, undefined, [], [runOnceOn(works), runOnceOn(works), RUN_ONCE_OFF]], 'Windows took its entry away at the start, so the step writes it again until it is over');
 
   const fails = await copied(context);
   handover(fails, ready);
@@ -520,7 +534,7 @@ test('an update that was cut off while its files were copied is taken back, and 
   assert.equal(fs.existsSync(join(at.root, 'runtime/dist/only-1.1.0.js')), false);
   // The kept version changed: it does nothing, and the installer has to run.
   const damaged = await copied(context);
-  put(join(damaged.root, 'previous/node.exe'), 'changed');
+  put(join(damaged.root, `${previous.FOLDER}/node.exe`), 'changed');
   const no = await helper(damaged, { mode: 'resume' });
   assert.deepEqual([no.result?.code, no.version, no.open, no.tasks.includes('start')], [21, NEW, 'copying', false]);
   assert.deepEqual([no.result!.message, no.registry], ['node.exe of Cotal 1.0.0 changed. Run the installer again.', [RUN_ONCE_OFF]]);
@@ -533,11 +547,11 @@ test('an update that was cut off before the first file was replaced only starts 
   // Everything is recorded, and the runtime still lies in its place.
   await assert.rejects(previous.keep({ ...at, version: OLD, records: {}, ready: () => {
     fs.cpSync(at.directory, join(at.home, 'setup'), { recursive: true });
-    fs.cpSync(join(at.root, 'previous'), join(at.home, 'previous'), { recursive: true });
+    fs.cpSync(join(at.root, previous.FOLDER), join(at.home, 'aside'), { recursive: true });
     throw new Error('the computer goes off');
   } }));
   fs.cpSync(join(at.home, 'setup'), at.directory, { recursive: true });
-  fs.cpSync(join(at.home, 'previous'), join(at.root, 'previous'), { recursive: true });
+  fs.cpSync(join(at.home, 'aside'), join(at.root, previous.FOLDER), { recursive: true });
   const run = await helper(at, { mode: 'resume', answers: () => 'ready' });
   assert.deepEqual([run.result?.code, run.result?.outcome, run.version, run.open, run.registry], [0, 'cancelled', OLD, undefined, [runOnceOn(at), runOnceOn(at), RUN_ONCE_OFF]], run.result?.message);
   assert.deepEqual(contents(at.root), before);
@@ -549,11 +563,11 @@ test('a swap that was cut off is finished without another check', async context 
   const record = previous.kept({ ...at, version: OLD })!;
   fs.writeFileSync(join(at.directory, 'previous.json'), JSON.stringify({ ...record, swapping: true }));
   // Its runtime had come back already.
-  fs.mkdirSync(join(at.root, 'previous/replaced'));
-  fs.renameSync(join(at.root, 'runtime'), join(at.root, 'previous/replaced/runtime'));
-  fs.renameSync(join(at.root, 'previous/runtime'), join(at.root, 'runtime'));
+  fs.mkdirSync(join(at.root, `${previous.FOLDER}/replaced`));
+  fs.renameSync(join(at.root, 'runtime'), join(at.root, `${previous.FOLDER}/replaced/runtime`));
+  fs.renameSync(join(at.root, `${previous.FOLDER}/runtime`), join(at.root, 'runtime'));
   const run = await helper(at, { mode: 'resume' });
-  assert.deepEqual([run.result?.code, run.version, previous.leftOut(at.directory)?.version, fs.existsSync(join(at.root, 'previous'))], [26, OLD, NEW, false], run.result?.message);
+  assert.deepEqual([run.result?.code, run.version, previous.leftOut(at.directory)?.version, fs.existsSync(join(at.root, previous.FOLDER))], [26, OLD, NEW, false], run.result?.message);
   for (const name of previous.PROGRAMS) assert.equal(fs.readFileSync(join(at.root, name), 'utf8'), `${name} of ${OLD}`);
 });
 
@@ -564,7 +578,7 @@ test('a second setup after one that was cut off copies all files again, and can 
     if (swap !== 'none') fs.writeFileSync(join(at.directory, 'previous.json'), JSON.stringify({ ...previous.kept({ ...at, version: OLD }), swapping: true }));
     if (swap === 'runtime back') {
       fs.rmSync(join(at.root, 'runtime'), { recursive: true });
-      fs.renameSync(join(at.root, 'previous/runtime'), join(at.root, 'runtime'));
+      fs.renameSync(join(at.root, `${previous.FOLDER}/runtime`), join(at.root, 'runtime'));
     }
     const run = await helper(at, { mode: 'drain' });
     return { at, run, state: JSON.parse(fs.readFileSync(join(at.directory, 'service-update.json'), 'utf8')) as { copied: boolean }, record: previous.kept({ ...at, version: OLD }) };
@@ -589,7 +603,7 @@ test('a restart that finds no open update changes nothing', async context => {
 test('what runs from the kept version is never ended as a leftover, and holds nothing up', async context => {
   const at = await copied(context);
   handover(at, { copied: true, phase: 'ready' });
-  const own = [7, 6, 5].map(pid => ({ pid, parentPid: 6, name: 'cotal-desktop.exe', path: join(at.root, 'previous', pid === 7 ? 'node.exe' : 'cotal-desktop.exe'), birth: `b${pid}` }));
+  const own = [7, 6, 5].map(pid => ({ pid, parentPid: 6, name: 'cotal-desktop.exe', path: join(at.root, previous.FOLDER, pid === 7 ? 'node.exe' : 'cotal-desktop.exe'), birth: `b${pid}` }));
   const run = await helper(at, { mode: 'resume', program: still, running: [...service(at), ...own] });
   assert.equal(run.result?.code, 26, run.result?.message);
   assert.deepEqual([...run.ended].sort(), [20, 21, 22]);

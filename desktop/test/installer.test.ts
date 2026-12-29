@@ -130,7 +130,7 @@ test('the installed app carries the last step of setup, and gives it the time th
   assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\[mode, folder, version\]\)/);
   assert.ok(finish.includes('step(directory, "finish", folder, version, LIMIT)') && finish.includes('step(&before, "resume", &handover.folder, target, RESUME_LIMIT)'));
   // Windows runs this line after a restart, and the program knows it.
-  assert.ok(readText('service-update.mjs').includes("join(root, 'previous', 'cotal-desktop.exe')}\" --finish-setup") && readText('../src/main.rs').includes('Some("--finish-setup")'));
+  assert.ok(readText('service-update.mjs').includes("join(root, previous.FOLDER, 'cotal-desktop.exe')}\" --finish-setup") && readText('../src/main.rs').includes('Some("--finish-setup")'));
   const limit = /const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish);
   const setups = /TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'));
   assert.ok(limit && setups, 'both limits are found');

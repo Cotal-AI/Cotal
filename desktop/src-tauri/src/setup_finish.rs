@@ -21,6 +21,8 @@ const LIMIT: Duration = Duration::from_secs(360);
 /// As long as setup gives it, because this one can go back.
 const RESUME_LIMIT: Duration = Duration::from_secs(960);
 const APP: &str = "cotal-desktop.exe";
+/// `FOLDER` in previous-version.mjs.
+const KEPT: &str = "cotal-previous";
 const OPENED: &str = "--setup-finished";
 
 /// The mutex a running setup holds. While the app holds it, an installer says that a setup is running, and so does the window.
@@ -48,7 +50,7 @@ fn setup_result() -> Option<serde_json::Value> { serde_json::from_slice(&std::fs
 pub fn hand_over() -> bool {
     if !std::env::args().skip(1).all(|arg| arg == "--background") { return false }
     let Some(install) = directory() else { return false };
-    let before = install.join("previous").join(APP);
+    let before = install.join(KEPT).join(APP);
     let cut_off = before.is_file() && setup_file("previous.json").is_some_and(|file| file.is_file())
         && !setup_file("result.json").is_some_and(|file| file.is_file())
         && !crate::setup_state::running() && matches!(crate::setup_state::handover(&install), Ok(Some(_)));
@@ -58,7 +60,7 @@ pub fn hand_over() -> bool {
 /// Runs in the version before, from the folder where setup set it aside. `--open` opens the app afterwards, whatever became of the setup.
 pub fn resume() {
     let Some(before) = directory() else { return };
-    let Some(install) = before.parent().filter(|_| before.ends_with("previous")) else { return };
+    let Some(install) = before.parent().filter(|_| before.ends_with(KEPT)) else { return };
     if let Some(mutex) = SetupMutex::take() {
         if let Ok(Some(handover)) = crate::setup_state::handover(install) {
             if let Some(target) = &handover.target {

@@ -8,7 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 export const PROGRAMS = ['cotal-desktop.exe', 'node.exe', 'uninstall.exe', 'bin/cotal.cmd', 'setup/service-update.mjs', 'setup/service-task.ps1', 'setup/previous-version.mjs'];
 const MANIFEST = 'runtime/desktop-runtime.json';
 const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
-const folder = root => join(root, 'previous');
+/** The person can choose the installation folder, and setup deletes this one with all that is in it: so nobody else may use its name. */
+export const FOLDER = 'cotal-previous';
+const folder = root => join(root, FOLDER);
 const recordFile = directory => join(directory, 'previous.json');
 const leftOutFile = directory => join(directory, 'left-out.json');
 const write = (file, value) => { const temp = `${file}.${process.pid}.tmp`; writeFileSync(temp, `${JSON.stringify(value)}\n`); renameSync(temp, file); };
@@ -22,13 +24,19 @@ async function move(from, to) {
   }
 }
 
-/** Files that a version of Cotal refuses when they hold a field it doesn't know, each with its digest. After the new version changed one of
- *  them, the version before may not be able to read it. */
+/** Files that a version of Cotal refuses for good when they hold a field it doesn't know, so that the account or the space stops working, each
+ *  with its digest. After the new version changed one of them, the version before may not be able to read it. */
 export function strictRecords(local, roaming) {
   const daemon = join(local, 'Cotal', 'daemon'), records = {};
   const add = file => { if (existsSync(file)) records[file] = digest(file); };
-  for (const entry of existsSync(daemon) ? readdirSync(daemon) : [])
-    if (entry.startsWith('space.')) for (const name of ['service-identity.json', 'manager-cleanup.json']) add(join(daemon, entry, name));
+  const names = directory => existsSync(directory) ? readdirSync(directory) : [];
+  for (const entry of names(daemon).filter(name => name.startsWith('space.'))) {
+    for (const name of ['service-identity.json', 'manager-cleanup.json']) add(join(daemon, entry, name));
+    const manager = join(daemon, entry, 'manager', '.cotal');
+    add(join(manager, 'auth', entry, 'manager-authority-route.json'));
+    for (const name of names(manager).filter(name => name.startsWith('manager-execution.'))) add(join(manager, name));
+  }
+  for (const account of names(join(daemon, 'accounts'))) add(join(daemon, 'accounts', account, 'computer.json'));
   add(join(roaming, 'Cotal', 'seed', 'stamp.json'));
   return records;
 }

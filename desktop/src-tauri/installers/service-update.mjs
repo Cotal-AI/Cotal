@@ -50,7 +50,7 @@ const registry = (...args) => { try { execFileSync(join(system, 'reg.exe'), [...
  *  the app of the version before, which finishes the update or takes it back. Windows takes the entry away as soon as it has started that
  *  program, also with the "!". So the program writes it again while it works, and only its end leaves none. */
 function runAfterRestart(on) {
-  const entry = [`${WINDOWS}\\RunOnce`, '/v', '!CotalSetup'], command = `"${join(root, 'previous', 'cotal-desktop.exe')}" --finish-setup`;
+  const entry = [`${WINDOWS}\\RunOnce`, '/v', '!CotalSetup'], command = `"${join(root, previous.FOLDER, 'cotal-desktop.exe')}" --finish-setup`;
   if (!on) registry('delete', ...entry);
   // Windows ignores a longer one.
   else if (command.length <= 260) registry('add', ...entry, '/t', 'REG_SZ', '/d', command);
@@ -484,7 +484,7 @@ async function endService() {
     const scan = task('census');
     if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
     // After a restart this step and the program that waits for it run from the kept version.
-    const kept = join(root, 'previous', '-').slice(0, -1).toLowerCase(), rows = scan.processes.filter(row => !row.path.toLowerCase().startsWith(kept));
+    const kept = join(root, previous.FOLDER, '-').slice(0, -1).toLowerCase(), rows = scan.processes.filter(row => !row.path.toLowerCase().startsWith(kept));
     if (rows.length === 0 && task('inspect').instances === 0) return;
     // A program is still its child after the one that started it has ended.
     for (let grew = true; grew;) {

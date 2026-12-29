@@ -428,7 +428,7 @@ FunctionEnd
     ${EndIf}
     Delete "$LOCALAPPDATA\CotalSetup\uninstall-message.txt"
     ; What an update that was cut off left of the version before.
-    RMDir /r "$INSTDIR\previous"
+    RMDir /r "$INSTDIR\cotal-previous"
     Delete "$LOCALAPPDATA\CotalSetup\previous.json"
     Delete "$LOCALAPPDATA\CotalSetup\left-out.json"
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "!CotalSetup"

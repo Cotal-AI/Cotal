@@ -65,7 +65,7 @@ async function prepare(script: Script, opts: { foreign?: boolean | number; enabl
     ...fakeTimers,
     execFileSync: () => { throw new Error('no PowerShell in the test'); },
     // No version was left out or kept here. installer-previous.test.ts runs the same helper with the real module.
-    previous: { leftOut: () => undefined, kept: () => { throw new Error('a cancelled setup looks for no kept version'); }, forget: () => { throw new Error('a cancelled setup deletes nothing'); } },
+    previous: { FOLDER: 'cotal-previous', leftOut: () => undefined, kept: () => { throw new Error('a cancelled setup looks for no kept version'); }, forget: () => { throw new Error('a cancelled setup deletes nothing'); } },
     dirname: (path: string) => path.slice(0, path.lastIndexOf('\\')),
     createHash: () => ({ update: () => ({ digest: () => '0'.repeat(64) }) }),
     randomUUID: (() => { let n = 0; return () => `00000000-0000-0000-0000-${String(++n).padStart(12, '0')}`; })(),
