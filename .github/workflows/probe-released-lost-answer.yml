@@ -1,5 +1,5 @@
 name: A press that the updater didn't confirm (trial)
-on: { push: { branches: [lane/probe-released-lost-answer] } }
+on: { push: { branches: [lane/probe-released-lost-switch] } }
 permissions: { contents: read }
 jobs:
   window:
@@ -10,9 +10,9 @@ jobs:
       matrix:
         include:
           - { version: 0.246.0, sum: df5233ed5c9468644973f4f82c70ec41f5a580812e1b966474de62b45ebba0dc }
-          - { version: 0.247.0, sum: 01eaa21e3032a2c2ec916be926c3ad158950b2aaefa280d2422ad129f5b3b1b8 }
+          - { version: 0.248.0, sum: 2668134d5b4d31fc4d9384d71c77153fd71551061a3a427b45c360f07ad81db4 }
     name: 'from ${{ matrix.version }}'
-    env: { VERSION: '${{ matrix.version }}', DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' }
+    env: { ONLY: switch, VERSION: '${{ matrix.version }}', DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - run: |
