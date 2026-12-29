@@ -1466,6 +1466,38 @@ async function checkFailedWakeReplies(manager: Manager, peer: CotalEndpoint, wor
   }
 }
 
+/** Fail a wake after the woken agent has answered a waiting message: at the proof of its conversation, and at its live record. */
+async function checkWakeFaultAfterTurn(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "wake-fault-after-turn", text = `a message that waited for ${name}`;
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+  const joined = "it had joined the mesh, so it may have read waiting messages and acted on them; its process has exited and it stays asleep";
+  const sleep = manager["sleepComponent"], arm = manager["armSessionRecovery"], restore = sleep["restoreLiveRecordAfterAbortedSleep"];
+  const answered = () => until(() => provider.inFlightRequests === 0 && provider.turns.some((turn) => turn.allText.includes(text)));
+  const asleep = () => sleep.asleep.get(name)?.record.state === "asleep" && !manager["agents"].has(name);
+  try {
+    await sendPeerDm(peer, name, text);
+    let ran: unknown;
+    manager["armSessionRecovery"] = async () => {
+      ran = await answered();
+      throw new Error("smoke: the conversation can't be proved");
+    };
+    const unproved = await manager.wake(name);
+    check("a wake that fails after the agent took a turn says that it may have read messages",
+      ran === true && !unproved.ok && unproved.code === "OPERATION_FAILED" && asleep() &&
+      unproved.error === `${name} could not verify the conversation after wake; ${joined}`, { ran, unproved });
+    manager["armSessionRecovery"] = arm;
+    sleep["restoreLiveRecordAfterAbortedSleep"] = () => { throw new Error("smoke: no live record"); };
+    const unrecorded = await manager.wake(name);
+    check("so does a wake whose agent could not be recorded as live",
+      !unrecorded.ok && unrecorded.code === "OPERATION_FAILED" && asleep() &&
+      unrecorded.error === `could not record ${name} as live: smoke: no live record; ${joined}`, unrecorded);
+  } finally {
+    manager["armSessionRecovery"] = arm;
+    sleep["restoreLiveRecordAfterAbortedSleep"] = restore;
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 async function checkWakeSessionScanFault(manager: Manager, home: string): Promise<void> {
   const name = "wake-session-scan";
   const path = join(home, ".pi", "agent", "sessions");
@@ -3000,6 +3032,7 @@ try {
     await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
     await checkRefusedFreshWakeRetry(mgr, peerA, staticWs, staticSpace, sandboxHome);
     await checkFailedWakeReplies(mgr, peerA, staticWs);
+    await checkWakeFaultAfterTurn(mgr, peerA, staticWs);
     await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
     const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
     assert.ok(findPiSessionFile(sandboxHome, scanSession));
@@ -3663,7 +3696,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 180;
+const EXPECTED_CHECKS = 182;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

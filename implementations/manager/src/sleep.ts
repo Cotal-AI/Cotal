@@ -19,6 +19,7 @@ import {
   readReleasedSeatReference, removeReleasedSeatReference, reportHeldSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord, type SeatRecord, type StoppedExecution, type StoppedSeat,
 } from "./resume.js";
 import {
+  HAD_JOINED,
   authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
@@ -1001,7 +1002,7 @@ export class ManagerSleep {
         await this.m["awaitHandleExit"](managed.handle);
         this.m["agents"].delete(name);
         await this.restartKeeperAfterFailedWake(entry, true);
-        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${privateSessionError(error, relaunched.sessionId)}` };
+        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${privateSessionError(error, relaunched.sessionId)}; ${HAD_JOINED}; its process has exited and it stays asleep` };
       } catch (stopError) {
         return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}` };
       }

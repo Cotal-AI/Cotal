@@ -69,6 +69,9 @@ type WakeRelaunchFailure = { ok: false; error: string } & (
 // Keep the underlying failure detail off the wire, including when a fresh retry is refused.
 const wakeFailureDetails = new WeakMap<WakeRelaunchFailure, string>();
 
+/** Said of a failed wake whose agent had joined. The Manager does not see which messages the agent read before it was stopped. */
+export const HAD_JOINED = "it had joined the mesh, so it may have read waiting messages and acted on them";
+
 function wakeFailureCause(cause: unknown): string {
   const text = stripVTControlCharacters(rejectionText(cause))
     .replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
@@ -716,7 +719,9 @@ async function spawnWokenProcess(
   };
   deps.m["agents"].set(wakeEntry.name, managed);
   deps.parts.namesCapacity.placed(wakeEntry.name);
-  if (controlFailure !== undefined) return stopFailedWake(deps, managed, controlFailure, ownedFailureText, record.sleep.sessionFile);
+  let joined = false;
+  const failed = (cause: unknown, sessionFile?: string | null) => stopFailedWake(deps, managed, cause, { ownedText: ownedFailureText, joined, sessionFile });
+  if (controlFailure !== undefined) return failed(controlFailure, record.sleep.sessionFile);
   // Readiness keeps its original budget, from the moment this launch runs. The session proof may
   // arrive until the end of that budget or 15 s after readiness ended, whichever is later.
   const readyBy = performance.now() + readinessTimeoutMs;
@@ -725,6 +730,7 @@ async function spawnWokenProcess(
     const readiness = await deps.m["awaitReadiness"](managed, Math.max(0, readyBy - performance.now()), { joinedAfter, reapOnExit: false });
     // The uncertain detail tells the reader the process runs and to leave it alone, and this wake stops it.
     if (!readiness.ok) throw new Error(readiness.uncertain ? `${managed.name} did not join the mesh within ${readinessTimeoutMs}ms` : readiness.detail);
+    joined = true;
     const proveBy = Math.max(readyBy, performance.now() + SESSION_PROOF_MS);
     let expected: string;
     let actual: string;
@@ -734,14 +740,14 @@ async function spawnWokenProcess(
       if (!managed.control) throw new Error("no authenticated session proof");
       actual = await controlSessionBy(managed.control, proveBy);
     } catch {
-      return stopFailedWake(deps, managed, `${managed.name} could not verify the conversation after wake`, ownedFailureText);
+      return failed(`${managed.name} could not verify the conversation after wake`);
     }
     if (actual !== expected) {
-      return stopFailedWake(deps, managed, `${managed.name} did not reopen its recorded conversation`, ownedFailureText);
+      return failed(`${managed.name} did not reopen its recorded conversation`);
     }
     managed.launch.sessionId = actual;
   } catch (error) {
-    return stopFailedWake(deps, managed, error, ownedFailureText, record.sleep.sessionFile);
+    return failed(error, record.sleep.sessionFile);
   }
   return { ok: true };
 }
@@ -755,11 +761,12 @@ function journalWakeWorkScope(deps: WokenLaunchDeps, spec: ScopedLaunchSpec): vo
 
 /** `ownedText`: the reply carries only the Manager's own text, and the cause, which can hold the
  *  seat's output, is written nowhere: not to the reply, a log or the failure details. */
-async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, cause: unknown, ownedText: boolean, sessionFile?: string | null): Promise<WakeRelaunchFailure> {
+async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, cause: unknown, { ownedText, joined, sessionFile }: { ownedText: boolean; joined: boolean; sessionFile?: string | null }): Promise<WakeRelaunchFailure> {
   managed.terminalizing = true;
   const detail = hideWakeFile(cause, sessionFile);
-  const shown = ownedText ? `${managed.name}'s wake did not finish (the recorded conversation could not be reopened)`
+  const reason = ownedText ? `${managed.name}'s wake did not finish (the recorded conversation could not be reopened)`
     : wakeFailureCause(managed.launch.sessionId ? detail.replaceAll(managed.launch.sessionId, "the recorded conversation") : detail);
+  const shown = joined ? `${reason}; ${HAD_JOINED}` : reason;
   try {
     managed.handle.stop({ graceful: false });
     await deps.m["awaitHandleExit"](managed.handle);
