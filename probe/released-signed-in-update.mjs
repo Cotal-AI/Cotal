@@ -113,6 +113,15 @@ export async function packageUpdate(options) {
       await page.locator('#view-settings').click({ timeout: 10_000 });
       await until(async () => (await page.locator(settings).innerText({ timeout: 2_000 }).catch(() => '')).includes(`Cotal ${target} is installed.`), 90_000,
         'The open window did not say Cotal 0.249.1 is installed.');
+      // What does the window of the old version say about itself, and what does it answer to a press?
+      const words = async view => { await page.locator(view).click({ timeout: 10_000 }).catch(() => {}); await new Promise(done => setTimeout(done, 4_000)); return (await page.locator('main').innerText({ timeout: 5_000 }).catch(error => String(error))).replace(/\s+/g, ' ').slice(0, 1_500); };
+      console.log('old window, Settings:', await words('#view-settings'));
+      console.log('old window, Home:', await words('#view-connection'));
+      await page.getByRole('switch', { name: 'Use Rocket on this computer' }).click({ timeout: 10_000 }).catch(error => console.log('old window, no switch:', String(error).slice(0, 200)));
+      console.log('old window, Home after a press on the switch of Rocket:', await words('#view-connection'));
+      const rocket = page.getByRole('switch', { name: 'Use Rocket on this computer' });
+      if (await rocket.isChecked({ timeout: 5_000 }).catch(() => undefined) === false) { console.log('old window: the press turned Rocket off; pressing again'); await rocket.click({ timeout: 10_000 }).catch(() => {}); console.log('old window, Home after the second press:', await words('#view-connection')); }
+      console.log('old window, Apps:', await words('#view-apps'));
       return 'the scheduled unit committed Cotal 0.249.1; the open window confirmed it';
     }
     return 'the scheduled unit committed Cotal 0.249.1';
