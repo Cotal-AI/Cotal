@@ -27,7 +27,7 @@ export interface UpdateView {
   /** What Home says once about a new version. */
   readonly offer?: { readonly version: string; readonly text: string; readonly action?: UpdateButton; readonly fallback?: UpdateButton };
   /** How the last update ended, for Home. */
-  readonly ended?: { readonly text: string; readonly problem: boolean; readonly action?: UpdateButton };
+  readonly ended?: { readonly text: string; readonly problem: boolean; /** It isn't over yet. */ readonly waits?: true; readonly action?: UpdateButton };
   /** An update that is being put in place now, or one that can't go on without `action`. */
   readonly progress?: { readonly text: string; readonly failed?: true; readonly action?: UpdateButton };
   /** Setup stopped partway: the card that finishes it. */
@@ -182,7 +182,7 @@ export function updateView(input: UpdateInput): UpdateView {
   const again = Boolean(app?.version) && ["available", "ready", "failed"].includes(app!.phase);
   // A service of another version has a row of its own, which says when it changes over.
   const activation = status && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
-  const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, problem: false }
+  const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, ...((status?.generation as { state?: unknown } | undefined)?.state === "attempt-failed" ? { problem: true } : { problem: false, waits: true }) }
     : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
   const putting = progress ? !progress.failed && receipt?.phase === "installed" && app?.phase !== "installing" && app?.phase !== "downloading" ? progress.text : undefined : activation;
   const failedBefore = facts.platform === "win32" && !progress && !updates.retrying && receipt?.phase === "failed" ? said : undefined, detail = facts.platform === "win32" && !finished ? receipt?.reason : undefined;

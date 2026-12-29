@@ -34,8 +34,11 @@ export function saveSignedOutIdp(home: string, idpUrl: string): string {
   writeSecretFileAtomic(file, JSON.stringify({ v: 1, idpUrl: normalized }));
   return normalized;
 }
-/** Also where a server didn't answer the sign-out: it isn't offered for the next sign-in then. */
-export function clearSignedOutIdp(home: string): undefined {
+/** Also where a server didn't answer the sign-out: it isn't offered for the next sign-in then. With an address, only that one is forgotten,
+ *  and another one that is kept here is the answer. */
+export function clearSignedOutIdp(home: string, idpUrl?: string): string | undefined {
+  const kept = idpUrl === undefined ? undefined : readSignedOutIdp(home);
+  if (kept !== undefined && kept !== normalizeIdpUrl(idpUrl!)) return kept;
   rmSync(join(home, "daemon", "signed-out-account.json"), { force: true });
   return undefined;
 }
@@ -451,7 +454,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     },
     signedIn(idpUrl?: string, forget = false) {
       if (idpUrl) {
-        signedOutIdp = forget ? clearSignedOutIdp(home) : saveSignedOutIdp(home, idpUrl);
+        signedOutIdp = forget ? clearSignedOutIdp(home, idpUrl) : saveSignedOutIdp(home, idpUrl);
         for (const [key, context] of contexts) {
           if (context.state.idpUrl !== normalizeIdpUrl(idpUrl)) continue;
           context.abort.abort(); contexts.delete(key);
