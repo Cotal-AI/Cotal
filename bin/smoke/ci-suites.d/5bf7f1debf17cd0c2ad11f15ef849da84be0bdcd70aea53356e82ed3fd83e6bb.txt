@@ -1,0 +1,2 @@
+# A team that a signed-in person booted is started again by them, with fewer permissions, and refused to another person.
+smoke:team-boot-again-login:live

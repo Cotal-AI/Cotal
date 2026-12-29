@@ -619,7 +619,7 @@ export class Manager {
       managerInstanceId: () => this.managerInstanceId,
       execution: this.execution,
       executionRefusal: this.executionRefusal(),
-      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone,
+      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone, stopping: () => this.leaseStopping,
       readinessTimeoutMs: () => this.config.readinessTimeoutMs,
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),

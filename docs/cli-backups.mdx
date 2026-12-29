@@ -555,6 +555,7 @@ nothing. Three gates run in order, each naming what it saw.
    run the seat under the recorded revision, and the manager re-digests the same file and refuses
    drift on its own. The shipped default persona is an exception at both places: an update replaces
    an untouched older copy, and an agent that started from it resumes with the permissions it had.
+   A launch config that is now a link, or anything else that is not a regular file, is refused too.
    This gate has no blanket override, which is the only reason the next one may have one.
 3. *Recency.* `capturedAt` is compared to this host's clock against the horizon the record carries.
    Inside it, the seat resumes. Outside it, `up` refuses and prints the capture instant, the clock

@@ -1,5 +1,13 @@
 # @cotal-ai/runtime
 
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/lang@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
 ## 0.249.1
 
 ### Patch Changes

@@ -11,6 +11,16 @@ import type { ManagerStartState } from "./manager-start-state.js";
 /** A `once` spawn's task deadline when the caller names none: one hour from the spawn's accept. */
 const ONCE_DEFAULT_DEADLINE_MS = 60 * 60_000;
 
+/** Why this caller gets no agent with an event plane here: it would belong to the Manager's person, who is not the caller. */
+function notTheirs(callerOwner: string | undefined): { reason: string; remedy: string } {
+  return callerOwner?.startsWith("u_")
+    ? {
+      reason: "this Manager belongs to another person, and an agent started on it would belong to that person",
+      remedy: "Start the agent on a Manager of your own and choose it by its instance ID, which `cotal ps` shows. In a workflow, name the Manager that hosts the run as `placement`",
+    }
+    : { reason: "no signed-in person asked for it, and every agent on this Manager belongs to one", remedy: "Sign in with `cotal login` and start it again" };
+}
+
 /** What {@link StartDoors} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StartDoorsDeps {
@@ -79,21 +89,14 @@ export class StartDoors {
     const childOwner = this.remoteAuthority?.owner ?? (callerOwner?.startsWith("u_") ? callerOwner : undefined);
     const ownsChild = this.userMode && callerOwner !== undefined && callerOwner === childOwner;
     if (!admin && !ownsChild) {
-      if (requestedEvents === true)
-        return Promise.resolve({
-          ok: false,
-          error: `spawn is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2): events: arming the event plane needs the admin tier`,
-        });
-      if (this.config.eventsRequired)
-        return Promise.resolve({
-          ok: false,
-          error: `spawn is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2): space "${this.config.space}" requires the event plane by registration policy, which cannot be met without the admin tier`,
-        });
+      const { reason, remedy } = notTheirs(callerOwner);
+      if (requestedEvents === true || this.config.eventsRequired)
+        return Promise.resolve({ ok: false, error: `the agent was not started: ${reason} (SPEC 13.2). ${remedy}` });
       // Omission arms by default in startAgent; serve it DISARMED and say so (never a silent
       // downgrade). An explicit `false` is already the opt-out — served as-is, no notice.
       if (requestedEvents === undefined) {
         events = false;
-        eventsNotice = `event plane not armed: arming it on spawn needs the admin tier; the spawn was served with events: false`;
+        eventsNotice = `event plane not armed: ${reason}; the spawn was served with events: false`;
       }
     }
     return this.startAgent(

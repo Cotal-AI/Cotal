@@ -1,5 +1,23 @@
 # cotal-ai
 
+## 0.249.2
+
+### Patch Changes
+
+- 856ebee: On a computer where Cotal came with the desktop app, agents can now use Cotal's skills and Operating Models. The app was missing their texts.
+- 822eed5: An agent app you install in the app can be used in your spaces right away, also while other agents run. Cotal no longer restarts the background service for it, and no longer says to wait until the running agents finish.
+- @cotal-ai/manager@0.249.2
+  - @cotal-ai/connector-core@0.249.2
+  - @cotal-ai/auth@0.249.2
+  - @cotal-ai/cli@0.249.2
+  - @cotal-ai/delivery@0.249.2
+  - @cotal-ai/registry@0.249.2
+  - @cotal-ai/runtime@0.249.2
+  - @cotal-ai/core@0.249.2
+  - @cotal-ai/owner-session@0.249.2
+  - @cotal-ai/seat@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
 ## 0.249.1
 
 ### Patch Changes

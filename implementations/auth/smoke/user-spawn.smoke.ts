@@ -2297,7 +2297,7 @@ try {
   const foreignCaller = await participantCaller("eventforeign", foreignOwner, ["spawn"]);
   const foreignRequired = await participantAccept(foreignCaller, { name: "foreign", agent: "e2e" });
   check("cell 3: non-admin foreign-owner required plane is refused before provisioning",
-    foreignRequired.ok === false && /cannot be met without the admin tier/.test(foreignRequired.error ?? "")
+    foreignRequired.ok === false && /this Manager belongs to another person, and an agent started on it would belong to that person/.test(foreignRequired.error ?? "")
     && !existsSync(rowFile("managed", OWNER, "foreign")), { ok: foreignRequired.ok, error: foreignRequired.error });
   const adminCaller = await participantCaller("eventadmin", OWNER, ["spawn", "admin"]);
   const adminResult = await adminCaller.invokeService("manager", "spawn", { name: "adminprobe", agent: "e2e", events: true },

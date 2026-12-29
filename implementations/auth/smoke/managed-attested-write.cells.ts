@@ -36,7 +36,7 @@ import {
 } from "../src/lifecycle-registry.js";
 import { assertManagedParentContinuity, captureManagedParent } from "../src/managed-parent-edge.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type ObserveManagerGate } from "../src/managed-agent-enrollment.js";
-import { captureGrantOccurrence, readParentAdmission, recordParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, generationKey, readParentAdmission, recordParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 import { dispatchManagerAuthorityRequest, handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
@@ -63,6 +63,7 @@ export interface AttestedWriteDeps {
   proofSecret: string;
   observeManagerGate: ObserveManagerGate;
   takeObservedSpawnRequest(subject: string, who: { actor: string; tokenHash: string }): Promise<boolean>;
+  liveAdmission?: ManagedAgentDeps["liveAdmission"];
   readRunStarterAdmission(runId: string): Promise<RunAdmission | undefined>;
   parentHandoffKv: KV;
   admitAndConsume: HostedFn;
@@ -132,7 +133,7 @@ export interface Rig {
   name(): string;
   take: AttestedWriteDeps["takeObservedSpawnRequest"];
   parent(over?: Partial<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
-  start(parent: ActorRow, o?: { actor?: string; served?: boolean; association?: boolean; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
+  start(parent: ActorRow, o?: { actor?: string; served?: boolean; association?: boolean; command?: "live-spawn"; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
   admitRun(parent: ActorRow, opts?: { association?: boolean; delegation?: RunAdmission["delegation"] }): RunAdmission;
   startRun(admission: RunAdmission, opts?: RunStartOptions): Started;
   observeManagerGate: ObserveManagerGate;
@@ -391,7 +392,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
   const authority = () => managedAgentAuthority({
     server: issuer.servers, space, dataAccount: { pub: "rig", signingSeed: SECRET }, observeLegacyManagerGate: active.over.observeManagerGate ?? deps.observeManagerGate, refuseIfFenced: () => {},
     issuerAuth: deps.issuerAuth, composedSourceIsLive: deps.composedSourceIsLive, takeObservedSpawnRequest: deps.takeObservedSpawnRequest,
-    readRunStarterAdmission: active.over.readRunStarterAdmission ?? deps.readRunStarterAdmission, serializedForAlias: deps.serializedForAlias, resolvePluginChannelState: deps.resolvePluginChannelState, deprovisionManagedFootprint: async () => {},
+    liveAdmission: active.over.liveAdmission, readRunStarterAdmission: active.over.readRunStarterAdmission ?? deps.readRunStarterAdmission, serializedForAlias: deps.serializedForAlias, resolvePluginChannelState: deps.resolvePluginChannelState, deprovisionManagedFootprint: async () => {},
     claimUid: (uid: string, audit: { owner: string; actor: string; mintedBy: string }) => (active.over.claimUid ?? deps.claimUid)(uid, audit), managedRetirement: {}, opts: { dir, log: () => {}, get eventPayloadsWithheld() { return active.over.eventPayloadsWithheld; } },
     get parentHandoffKv() { return active.noKv ? undefined : active.over.parentHandoffKv ?? handoffs; },
   } as unknown as ManagedAgentDeps);
@@ -441,12 +442,14 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     parent: over => grantActor(dir, { owner, actor: name(), scope: PARENT_SCOPE, allowSubscribe: PARENT_ACL, allowPublish: PARENT_ACL, ...over }),
     start: async (parent, o = {}) => {
       const caller: IssuedCaller = { owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
-      const subject = epRequestSubject(space, { route: { mode: "inst", instanceId: INSTANCE }, endpoint: "manager", command: "spawn", caller, nonce: mintLifecycleUid() });
+      const subject = epRequestSubject(space, { route: { mode: "inst", instanceId: INSTANCE }, endpoint: "manager", command: o.command ?? "spawn", caller, nonce: mintLifecycleUid() });
       const staged = await issued.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, caller.actor, caller.uid)],
         permissions: { publish: { allow: { mode: "patterns", patterns: [subject, `cotal.${space}.>`] }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } } });
       await issued.release(staged, async () => {});
       const occurrence = captureGrantOccurrence(dir, caller);
-      if (o.association !== false && occurrence) recordParentAdmission(dir, space, "spawn", subject, { ...occurrence, ceiling: ceilingOf(parent) });
+      // A chat's start is tied to what its sign-in recorded, so the door makes that start's own record.
+      const [kind, key] = o.command === "live-spawn" ? ["generation", generationKey(caller)] as const : ["spawn", subject] as const;
+      if (o.association !== false && occurrence) recordParentAdmission(dir, space, kind, key, { ...occurrence, ceiling: ceilingOf(parent) });
       taken.set(subject, undefined);
       const secret = newActorToken(), actor = o.actor ?? name(), tokenHash = secret.tokenHash;
       return { actor, tokenHash, actorToken: secret.actorToken, subject, request: requestFor(actor, tokenHash, o.served === false ? undefined : subject, o.target) };

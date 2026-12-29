@@ -48,7 +48,7 @@ import {
   EpEnvelopeError,
 } from "@cotal-ai/core";
 import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, outline, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
-import { outlastOutages } from "./broker-away.js";
+import { outlastOutages } from "@cotal-ai/core";
 import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
