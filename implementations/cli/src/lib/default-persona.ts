@@ -8,8 +8,9 @@ export { DEFAULT_AGENT, DEFAULT_AGENT_NAME, LEGACY_DEFAULT_AGENT } from "@cotal-
 
 export function reconcileDefaultAgent(path: string, { existingOnly = false } = {}): "seeded" | "migrated" | "unchanged" {
   if (existingOnly) return migrateDefaultPersonaFile(path, { keepExistingOnWriteFailure: true }) ? "migrated" : "unchanged";
+  // Before the first look at the file: when something else stands in the folder's place, the error names the folder.
+  mkdirPrivate(dirname(path));
   if (lstatSync(path, { throwIfNoEntry: false }) === undefined) {
-    mkdirPrivate(dirname(path));
     writePrivateRecord(path, DEFAULT_AGENT);
     return "seeded";
   }
