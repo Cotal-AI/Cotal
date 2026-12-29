@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
-import { decide, fixture, policyModule, person, pin, reply, revision } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, policyModule, person, pin, previousRevision, reply, revision } from "./_channel-tag-decision-fixture.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-
-const previousRevision = "9007199254740992";
 
 // A valid other append becomes the immediate successor of the acknowledged marker, so the native terminal CAS loses.
 async function terminalLosesToControl(broker: HostedAuthFixture, account: HostedAuthAccount) {
