@@ -15,10 +15,12 @@ export function isLinuxServiceNode(state: string, path: string): boolean {
   return dirname(path) === store(state) && /^[a-f0-9]{64}-node$/.test(basename(path));
 }
 
+/** Whether the service starts with a copy that Cotal made here. Its folder, name, owner, mode and content say so. The Node that runs this
+ *  command doesn't: the person may have installed a newer one since. */
 export function matchingLinuxServiceNode(state: string, path: string, checkHome = checkDir): boolean {
   if (!isLinuxServiceNode(state, path)) return false;
   verifyLinuxServiceNode(state, path, checkHome);
-  return path === linuxServiceNodePath(state);
+  return true;
 }
 
 export function verifyLinuxServiceNode(state: string, path: string, checkHome = checkDir): void {
