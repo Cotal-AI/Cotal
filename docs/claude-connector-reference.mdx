@@ -689,9 +689,9 @@ replayed for a join and those the broker had stored for more than five minutes w
 measured against this computer's clock. The sender's own time can't make a post old. A stored post
 with a newer sender time counts as new and stays. On a computer whose clock runs more than five
 minutes ahead, a post that has just arrived can count as old. Direct messages, role requests, newer
-posts and anything that arrives after the call stay. The answer counts the posts that mentioned the agent separately. The
-posts stay in the channel's history as long as the channel keeps them. The start card counts them
-apart: its unread line then reads `<count> new, <count> history`.
+posts and anything that arrives after the call stay. The answer counts the posts that mentioned the
+agent separately. The posts stay in the channel's history as long as the channel keeps them. The
+start card counts them apart: its unread line then reads `<count> new, <count> history`.
 
 The local inbox is bounded. On pathological overflow it evicts pull-only items first, then other
 channel traffic, and a direct message or role request only when the whole buffer is directed mail.

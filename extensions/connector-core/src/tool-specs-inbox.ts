@@ -615,7 +615,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         "If your stored copies reached their limit, 1000 unless an operator set another, the reply says earlier channel posts may have been dropped and that channel history may still hold them. If the local inbox fills and drops unread channel posts, the reply tells you how many it omitted and that channel history may still hold them. A peek keeps these notices for the next read.",
       schema: {
         peek: z.boolean().optional().describe("If true, show messages without clearing them."),
-        discard: z.enum(["history"]).optional().describe("\"history\" clears the old channel posts from your inbox without showing them, and returns only counts. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived. They stay in the channel's history as long as the channel keeps them, but no cotal_* tool reads it. Direct messages, role requests and new posts stay in your inbox."),
+        discard: z.enum(["history"]).optional().describe("\"history\" clears the old channel posts from your inbox without showing them, and returns only counts. Old posts are those replayed when you joined and those stored for you more than five minutes before they arrived, except a stored post whose sender time is newer than that. They stay in the channel's history as long as the channel keeps them, but no cotal_* tool reads it. Direct messages, role requests and new posts stay in your inbox."),
         channel: z.string().min(1).optional().describe("With discard: only the old posts of this channel."),
       },
       run: withDiscard(oneReadAtATime(async (agent, _config, { peek, scope }: InboxArgs, call) => {
