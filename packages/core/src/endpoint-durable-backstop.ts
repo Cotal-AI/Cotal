@@ -6,7 +6,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamPublishOptions } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, restoreGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
+import { aclRetired, openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, restoreGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
 import { effectiveDeliveryClass, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -83,6 +83,12 @@ export class EndpointDurableBackstop {
    *  no-read) returns `[]` (the reader DROPS). */
   async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
     return (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record.allowSubscribe;
+  }
+
+  /** Whether retirement removed the row of this lifecycle, so that it has ended for good (`aclRetired`). A row that
+   *  is missing, that can't be read or that stands says no. */
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return aclRetired(await this.aclRegistry(), owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's

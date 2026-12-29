@@ -10,6 +10,7 @@ import * as auth from "../../auth/dist/index.js";
 //  - the names: what the host gives them, what it tells a host platform about them, that nobody else gets one, and
 //    that they are gone at the end, also when their Manager is;
 //  - an end, a stopped Manager and a wrong file leave no chat that can start, no copy and no name;
+//  - whichever way a transfer ends, the file service holds none of its bytes after its next clean-up;
 //  - no log carries a line, a title or a folder of the session.
 //
 // Run: pnpm smoke:manager-session-transfer   (needs nats-server on PATH; TRANSFER_BYTES sets the large session's size)
@@ -146,8 +147,17 @@ try {
   await a.store.put(membershipRwCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "membership-rw"));
   await a.store.put(membershipObserverCredsKey(a.space, composition), await mintMembershipObserverCreds(a.auth, newIdentity()));
   await a.store.put(connectionEvictorCredsKey(a.space, composition), await mintConnectionEvictorCreds(a.auth, newIdentity()));
-  delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, endpoints: [ARTIFACTS_ENDPOINT] });
-  await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store: a.store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  // The file service cleans up on a timer of five minutes. A cell runs that same pass when it needs one.
+  let cleanUp = (): void => {};
+  const every = globalThis.setInterval;
+  const startFiles = async () => {
+    globalThis.setInterval = ((run: () => void, ms?: number, ...rest: unknown[]) => { if (ms === 5 * 60_000) cleanUp = run; return every(run, ms, ...rest); }) as typeof setInterval;
+    try {
+      delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, endpoints: [ARTIFACTS_ENDPOINT] });
+    } finally { globalThis.setInterval = every; }
+    await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store: a.store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  };
+  await startFiles();
 
   // Set: the next enrollment goes to the door that a host platform asks before it writes the grant itself, and no further.
   let platform: ((answer: { status: number; body: any }) => void) | undefined;
@@ -425,6 +435,44 @@ try {
     cell("cut while the bytes come down: the restarted target offers nothing, keeps no copy, and both names go", part.state === "receiving" && part.received < again.size && refused(lost, "not-found") && stage().length === 0 && launches.length === 1 && await quiet() && shaOf(again.path) === again.sha256, { part, lost });
     rmSync(again.path);
   }
+
+  // ---- what stays in the file store ----
+  const emptied = () => until(async () => { cleanUp(); return await stored() === empty; });
+  await quiet();
+  cell("the store: after every way to end above, the next clean-up leaves no byte of a transfer that is over", await emptied(), { empty, stored: await stored() });
+
+  const late = stopAt("copy"), unheard = await begin(small.size);
+  assert.ok((await unheard.start()).ok);
+  await late.reached;
+  await call(atTarget, "chat-receive", { transfer: unheard.id, end: true });
+  const receiverGone = await until(() => !names().some((n) => n.actor === sessionTransferActor(unheard.id, "in")), 600);
+  late.go();
+  let refusedSend: any;
+  await until(async () => (refusedSend = await state(atSource, "chat-send", unheard.id)).state !== "sending");
+  const namesGone = await quiet(), unshared = await stored();
+  cell("the store: a chat that was stored after its receiver had ended is shared with nobody, and goes with the next clean-up", receiverGone && refusedSend.state === "ended" && refusedSend.file === undefined && namesGone && unshared > empty && await emptied(),
+    { receiverGone, refusedSend, namesGone, unshared, empty, stored: await stored() });
+
+  // Both computers go away with the file shared, so neither side gives the share up. The file service starts again meanwhile.
+  const dropped = await begin(small.size);
+  assert.ok((await dropped.start()).ok);
+  await until(async () => (await state(atSource, "chat-send", dropped.id)).state !== "sending");
+  const parted = await state(atSource, "chat-send", dropped.id);
+  for (const [run, side] of [[source, "sends"], [target, "receives"]] as const) (run.manager as any).seatLaunch.sessionTransfers[side].get(dropped.id).givenUp = true;
+  await source.manager.stop();
+  await target.manager.stop();
+  const standing = await stored();
+  await delivery!.close();
+  await startFiles();
+  for (const name of names()) {
+    const file = join(managedActorLedgerDir(a.stateDir), ledgerRowFilename(owner, name.actor));
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), grantedAt: new Date(Date.now() - core.SESSION_TRANSFER_MAX_MS).toISOString() }), { mode: 0o600 });
+  }
+  const byHost = await until(() => names().length === 0, 1500);
+  cell("the store: a file that was shared when both Managers went away goes with the first clean-up after the host has ended the two names, also when the file service was started again meanwhile",
+    parted.state === "sent" && standing > empty && byHost && await emptied(), { parted, standing, empty, byHost, stored: await stored() });
+  target = await start(roots.target);
+  atTarget = await open("launcher", targetId);
 
   // ---- the person leaves while a transfer runs ----
   const last = await call(atTarget, "chat-receive", { ...ask, size: small.size });

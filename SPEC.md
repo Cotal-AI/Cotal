@@ -9657,10 +9657,13 @@ own state as soon as the host has answered, and never the secret. So after a res
 finds there and starts nothing again. The host retires a name whose answer never reached its Manager at
 its own end, 2 hours after it opened the name, at the latest.
 
-**What stays in the store.** The bytes have no other holder than the share, so the service removes them
-after the share ended (§13.23, Lifetime). A source that stops after `put-commit` and before `share`
-leaves them until their reservation lapses, 24 hours later. Backups and older versions that the store's
-operator keeps are outside this rule.
+**What stays in the store.** Only the two names hold the bytes: the source's until the file is shared,
+also when the share is refused, and from then on the share made for the target's. The service removes
+them at its next cleanup after that share was given up, or after the name that holds them was retired
+(§13.23, Lifetime). That needs no running Manager. A host that is down retires the names when it is back.
+An upload that never became a file opens for nobody. The service ends it at that cleanup too and removes
+its chunks as those of every ended upload, in the reference within about an hour. Backups and older
+versions that the store's operator keeps are outside this rule.
 
 **What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
 folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the
@@ -9973,7 +9976,15 @@ lifecycle that confirmed the attachment.
 **Lifetime.** A commit's reservation protects its bytes for 24 hours. A share protects them as an
 attachment does, and it consumes the reservation as a confirm does. A digest with no live
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
-commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
+commit, and an old possession row never authorizes it.
+
+What a name of a saved session's transfer (§13.22) holds ends with that name. Once its lifecycle was
+retired, the server's next cleanup ends the lifecycle's unfinished uploads, its reservations and every
+share made for it, as if their time were over. The server learns that from the record which retirement
+leaves for that exact lifecycle, never from the form of a name. While that record is absent or cannot be
+read, each keeps its own time.
+
+When a reservation lapses for a commit that
 finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. When no record names that commit and a value
 the server cannot verify stands in the place of one that may, or of the possession row, it does not emit that
@@ -13499,7 +13510,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
+| 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22, §13.23), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. What a name holds in the file service ends with it. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
 | 2026-12-28 | **Expired credential rows of the `artifacts` endpoint are removed (§13.1, §13.12).** Every renewal of that endpoint's serving credential left one ledger row and one key record for the life of the space, and each registration walked them all. A mint now purges the rows whose credential expired more than 24 hours ago, with the record of the row's key, unless that record is still needed to prune the key from the saved account claim; a barrier leaves rows more than 23 hours past out. No wire shape changes. A reader of an earlier release that treats every deletion in the family as corruption reports the purge marker as such for an hour after each purge, which is all the time beside a newer host that keeps renewing; its answer is then "unknown". |
 | 2026-12-28 | **A retiring lifecycle's read row carries `retiring: true` in every space (Appendix B), additive.** The fence sets the marker with its own update, also on a row that is already empty. A write that gives a channel back refuses a marked row. Readers in a space without access rules decide as before. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |

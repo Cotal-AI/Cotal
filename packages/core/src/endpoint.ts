@@ -1311,6 +1311,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.durableBackstop.aclForOwner(owner, lifecycleUid);
   }
 
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return this.durableBackstop.lifecycleRetired(owner, lifecycleUid);
+  }
+
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's
    *  authz seam for callers that arrive with alias identity only (a `ctl.delivery` durable-join).
    *  THROWS {@link AmbiguousAclAlias} on two live rows — first-match would let a stale lifecycle

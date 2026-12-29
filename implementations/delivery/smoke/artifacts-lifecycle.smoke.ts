@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 55;
+const EXPECTED_CELLS = 57;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -588,6 +588,37 @@ try {
     large.staging.drop(third);
     check("uploads of two agents that do not fit in memory together: the second goes to the store as it arrives, both open, and the next one is held again",
       inMemory.streamed === undefined && spilled.streamed !== undefined && together === 60_000 && opened.every(Boolean) && again && large.staging.heldBytes() === 0, { together, opened, again });
+
+    // An upload that is cut while its bytes go up, by the name of a saved session's transfer that then ends (SPEC 13.22).
+    const mover = who(`transfer_${"ab".repeat(16)}_out`, "e"), torn = [mover, dave].map((c, i) => ({ c, d: sha(bytesOf(200_000, 90 + i)), id: "" }));
+    for (const t of torn) { t.id = await beginLarge(t.c, 200_000, t.d); await send(t.c, t.id, bytesOf(200_000, 95).subarray(0, 180_000)); }
+    let moverRuns = true;
+    const cutAges = new Map<string, number>();
+    const sweepAt = (minutes: number) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now() + minutes * 60_000, holdsUpload: (id) => large.staging.holds(id),
+      dropUploads: (over) => large.staging.dropOver(over), over: async (c) => c.actor === mover.actor && !moverRuns }, cutAges);
+    const blocks = () => Promise.all(torn.map((t) => stored(t.d, t.id)));
+    await sweepAt(0);
+    const underWay = await blocks();
+    moverRuns = false;
+    await sweepAt(5);
+    const goesOn = torn.map((t) => large.staging.holds(t.id));
+    await sweepAt(66);
+    const moverEnded = await blocks();
+    large.staging.drop(torn[1].id);
+    await sweepLarge();
+    check("an upload that was cut ends with the first sweep after its transfer's name has ended, and its blocks go an hour later; another agent's goes on",
+      underWay.every((n) => n > 0) && moverEnded[0] === 0 && moverEnded[1] === underWay[1] && goesOn.join() === "false,true", { underWay, moverEnded, goesOn });
+    // The same once such a name has stored a whole file, for a daemon that started since and never held the upload.
+    const chatFile = bytesOf(200_000, 97), chatDigest = sha(chatFile), finished = await beginLarge(mover, chatFile.byteLength, chatDigest);
+    await send(mover, finished, chatFile);
+    await commitLarge(mover, finished);
+    const inStore = await stored(chatDigest, finished);
+    const restarted = (runs: boolean) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, holdsUpload: () => false, over: async (c) => c.actor === mover.actor && !runs }, new Map());
+    await restarted(true);
+    const whileItRuns = await stored(chatDigest, finished);
+    await restarted(false);
+    check("a large file that a transfer's name stored goes with the first sweep after that name has ended, record and blocks, also for a daemon that started since",
+      inStore === storedChunkCount(chatFile.byteLength) && whileItRuns === inStore && (await stored(chatDigest, finished)) === 0 && !(await metaPresent(chatDigest)), { inStore, whileItRuns, left: await stored(chatDigest, finished) });
 
     // The age of an upload that this daemon never held counts under one hold of the lease only.
     const awayBytes = bytesOf(150_000, 80), awayDigest = sha(awayBytes), minutes = (n: number) => n * 60_000, ages = new UnheldUploads();

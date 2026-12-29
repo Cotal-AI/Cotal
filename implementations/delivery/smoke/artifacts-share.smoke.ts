@@ -14,6 +14,8 @@
  *  - The handlers themselves, held where a running daemon cannot be: a share that waited is judged when its turn
  *    comes, and an attachment or share whose daemon stopped before its last step is no unconfirmed upload to the
  *    sweep, however late that one runs.
+ *  - The two names of a saved session's transfer (SPEC 13.22) hold a file only while their lifecycles run. What they
+ *    held goes with the next sweep, and nothing that anybody else holds does.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -23,8 +25,8 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  aclBucket, confirmAttach, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
-  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
+  aclBucket, aclRetired, confirmAttach, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
+  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, fenceAcl, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
   setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
   giveArtifact,
@@ -41,9 +43,9 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestPrincipalFilter, digestSharesFilter, directPointerKey, isShareHold, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestPrincipalFilter, digestSharesFilter, directPointerKey, directUploadKey, isShareHold, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { ownerUsage } from "../src/artifact-usage.js";
-import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
+import { sweepOnce, transferOver, type SweepDeps, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
@@ -54,7 +56,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 119;
+const EXPECTED_CELLS = 130;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -318,17 +320,20 @@ async function run(kind: Kind): Promise<void> {
   // ---- the stores, opened here as the daemon has them ----
   const direct = kind === "a direct store";
   const sweepKv = await servedIndex(sweeper, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE);
-  let objects: ArtifactStoreSpace, directPass: ((now: number, locks: Pick<DigestLocks, "ifFree">) => ReturnType<typeof directSweep>) | undefined;
+  let objects: ArtifactStoreSpace, directPass: SweepDeps["direct"];
   if (direct) {
     const index = new DirectIndex(await servedIndex(data, space, store, referenceConfigId(settings)));
     const o = new DirectObjects(referenceDirectStore.open(space, { material: snapshotMaterialReader(await readDirectMaterialSnapshot(store, space, referenceDirectStore)) }), referenceDirectStore);
     await o.prove();
     o.bindIndex(index);
     objects = o;
-    directPass = (now, locks) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks, fence: () => {}, now, log: () => {} });
+    directPass = (now, locks, over) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks, fence: () => {}, now, log: () => {}, over });
   } else objects = new ArtifactObjects(data, space, sweeper);
-  const unconfirmed: string[] = [], events: string[] = [];
-  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks(), hold?: (point: string, digest: string) => Promise<void>) => sweepOnce({ ...(hold ? { hold } : {}), space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const unconfirmed: string[] = [], events: string[] = [], unread: string[] = [];
+  // Whether a lifecycle was retired, read as the daemon reads it, unless a cell lets the read fail.
+  let answers = true;
+  const holderOver = transferOver({ lifecycleRetired: (p, uid) => answers ? aclRetired(acls, p, uid) : Promise.reject(new Error("no answer")) }, (line) => unread.push(line));
+  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks(), hold?: (point: string, digest: string) => Promise<void>) => sweepOnce({ ...(hold ? { hold } : {}), over: holderOver, space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const dataKv = await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE), index = new ArtifactIndex(dataKv);
@@ -826,6 +831,82 @@ async function run(kind: Kind): Promise<void> {
     const after = [await stateNow(), (await sweepKv.attach.one(indexKey))?.operation, await objects.stat(d) !== undefined];
     cell("a file that is attached again while the sweep removes the old record of it in that channel keeps its index row, and the file stays",
       first === "ok" && old === "expired" && removed && again === "ok" && after.join() === "attached,PUT,true", { first, old, removed, again, after });
+  }
+
+  // ---- the two names of a saved session's transfer, which hold nothing once they have ended ----
+  {
+    const end = (a: Agent) => deleteAcl(acls, principalKey(a.who.owner, a.who.actor).key, a.who.lifecycleUid);
+    const names = async () => {
+      const id = randomBytes(16).toString("hex");
+      return { out: await agentOf(ANN, `transfer_${id}_out`), in: await agentOf(ANN, `transfer_${id}_in`, undefined, ARTIFACTS_READ_CAPABILITY) };
+    };
+    const there = async (...digests: string[]) => (await Promise.all(digests.map(async (d) => await objects.stat(d) !== undefined))).join();
+    const holds = async (d: string, a: Agent) => await index.readReservation(d, as(a)) !== undefined;
+
+    // Stored and never shared, beside the same bytes of another agent and the file of an agent that has ended too.
+    const one = await names(), twin = randomBytes(82), leaver = await agentOf(ANN, "leaver");
+    const alone = await put(one.out, randomBytes(81)), both = await put(one.out, twin), left = await put(leaver, randomBytes(83));
+    await put(eve, twin);
+    await end(leaver);
+    await sweep(0);
+    const running = await there(alone, both, left);
+    answers = false;
+    await end(one.out);
+    await sweep(0);
+    const unanswered = [await there(alone, both, left), await holds(alone, one.out), unread.length > 0];
+    answers = true;
+    await sweep(0);
+    const ended = await there(alone, both, left);
+    cell("what a transfer's name stored and never shared goes with the first sweep after that name has ended, and says once that nothing used it; the same bytes that another agent stored stay, and so does the file of an ordinary agent that has ended",
+      running === "true,true,true" && ended === "false,true,true" && !(await holds(alone, one.out)) && !(await holds(both, one.out)) && await holds(both, eve) && await holds(left, leaver)
+        && events.filter((e) => e.includes(alone)).length === 1 && events.find((e) => e.includes(alone))!.includes(UNCONFIRMED_COMMIT_EVENT), { running, ended, events: events.filter((e) => e.includes(alone)) });
+    cell("while it can't be read whether the name has ended, everything stays, and the log says so", JSON.stringify(unanswered) === '["true,true,true",true,true]', { unanswered, unread });
+
+    // A row that says something else, and one that is only fenced: neither lifecycle was retired.
+    const odd = await names(), fenced = await names(), oddFile = await put(odd.out, randomBytes(84)), fencedFile = await put(fenced.out, randomBytes(85));
+    await acls.put(`${principalKey(odd.out.who.owner, odd.out.who.actor).key}.${odd.out.who.lifecycleUid}`, "not a row");
+    await fenceAcl(acls, principalKey(fenced.out.who.owner, fenced.out.who.actor).key, fenced.out.who.lifecycleUid);
+    await sweep(0);
+    const undecided = await there(oddFile, fencedFile);
+    await end(fenced.out);
+    await sweep(0);
+    cell("a name whose row can't be read, or that is only being retired, keeps what it stored; once it is retired that goes", undecided === "true,true" && await there(oddFile, fencedFile) === "true,false", { undecided, then: await there(oddFile, fencedFile) });
+
+    // The receiver ends first, so the share is refused.
+    const two = await names(), late = randomBytes(86);
+    await end(two.in);
+    const refusedShare = await refusal(giveArtifact(two.out.ep, late, { name: "chat", mediaType: "x/chat" }, two.in.who));
+    await sweep(0);
+    const stillThere = await there(sha(late));
+    await end(two.out);
+    await sweep(0);
+    cell("the same when the share was refused because the receiver had ended", refusedShare.startsWith("failed-precondition executed") && stillThere === "true" && await there(sha(late)) === "false", { refusedShare, stillThere });
+
+    // Shared, and then nobody is left who could end the share. The daemon starts again in between.
+    const three = await names(), given = await put(three.out, randomBytes(87)), gift = await share(three.out, op(given, three.in));
+    const goner = await agentOf(BEN, "goner"), ordinary = await put(ann, randomBytes(88)), ordinaryShare = await share(ann, op(ordinary, goner));
+    await end(three.out);
+    await end(goner);
+    await sweep(0);
+    const outEnded = [await there(given, ordinary), await opens(three.in, given, gift.ref)];
+    await start();
+    await end(three.in);
+    await sweep(0);
+    const row = await index.readShare(sharePlace(gift.ref), given);
+    cell("a share made for a transfer's name stands when the sharer has ended and goes, with the bytes, once the receiver has; an ordinary share stays when its recipient has ended",
+      JSON.stringify(outEnded) === '["true,true",true]' && await there(given, ordinary) === "false,true" && typeof row === "object" && row.state === "expired" && await opens(ann, ordinary, ordinaryShare.ref)
+        && (await refusal(fetchArtifact(three.in.ep, given, { ref: gift.ref }))).startsWith("permission-denied"), { outEnded, row });
+
+    if (direct) {
+      // An upload that is never finished.
+      const cut = await names(), begin = async (a: Agent) => (await raw<{ uploadId: string }>(a.ep, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "chat", mediaType: "x/chat", size: 90, digest: sha(randomBytes(90)), accept: ["link"] })).uploadId;
+      const mine = await begin(cut.out), hers = await begin(eve), state = async (id: string) => (await sweepKv.reserve.one(directUploadKey(id)))?.json<{ state: string }>().state;
+      await sweep(0);
+      const open = [await state(mine), await state(hers)];
+      await end(cut.out);
+      await sweep(0);
+      cell("an upload that a transfer's name never finished ends with the name, and nobody else's does", open.join() === "open,open" && [await state(mine), await state(hers)].join() === "failed,open", { open, then: [await state(mine), await state(hers)] });
+    }
   }
 
   // ---- what shares leave behind once they are over; last, since it sweeps every row of the space ----
