@@ -120,6 +120,8 @@ export const scenes = [
   { name: "opened-link", native: { ...fresh, status: { agents: [] }, refusals: {}, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` } },
   // Using it
   { name: "connected", native: working, expect: waitForText("This computer is") },
+  { name: "account-away", native: { ...working, status: { ...working.status, account: account([connected], { cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself." } }) } }, expect: waitForText("Can't reach Cotal Cloud. Running agents keep running.") },
+  { name: "account-away-no-space", native: { ...working, status: { ...working.status, agents: [], managers: [], account: account([], { cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Cotal asks again by itself." } }) } }, expect: waitForText("Can't reach Cotal Cloud. Cotal asks again by itself.") },
   { name: "connected-two-hosts", native: { ...working, spaces: [...catalog, listed("lab", "The lab with a name that is a good deal longer than a row is wide", "team", SELF)], status: { ...working.status, account: { ...account([connected]), accounts: [account([connected]), account([{ space: "lab", desired: true, observed: "unreachable" }], { idpUrl: SELF, label: "ada" })] }, managers: [host("acme"), starting("lab", { connection: { state: "unreachable" } })] } }, expect: waitForText("Can't reach one of your spaces") },
   { name: "space-hidden", native: working, act: press("button", "Hide: Launch week"), expect: async page => {
     await waitForText("1 hidden space")(page);
