@@ -609,6 +609,26 @@ test("Linux: a background snapshot does not clear a failed Check now", async con
   assert.equal(row(it).summary, "You are up to date.", "a successful manual check clears its failure");
 });
 
+test("Linux: a check that the system refuses says so in plain words, also when it was pressed before the updater had answered once", async context => {
+  let first = (_: object): void => {};
+  const it = await offered(context, it => {
+    it.commands.app_update_check = ({ manual }) => manual ? new Error("request-unconfirmed") : new Promise(resolve => { first = resolve; });
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+  }, "linux");
+  assert.equal(it.app.updates.get().app, undefined, "control: nothing has answered yet");
+  const checked = it.app.updates.check();
+  await settle();
+  assert.deepEqual(it.called("app_update_check"), [{ manual: false }], "the first answer comes first");
+  first({ phase: "current", checkedAt: 1_000 });
+  await settle();
+  await checked;
+  assert.deepEqual([row(it).summary, it.state("update")], ["Cotal couldn\u2019t check for updates.", undefined]);
+  await it.pass(5 * 60_000);
+  first({ phase: "current", checkedAt: 2_000 });
+  await settle();
+  assert.equal(row(it).summary, "You are up to date.");
+});
+
 test("Linux: a failed Check now is over once a newer check is there", async context => {
   for (const [checkedAt, says] of [[1_000, "Cotal couldn\u2019t check for updates."], [2_000, "You are up to date."]] as const) {
     context.mock.timers.reset();
