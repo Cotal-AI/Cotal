@@ -1,5 +1,11 @@
 # @cotal-ai/connector-jcode
 
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
 ## 0.249.0
 
 ### Patch Changes

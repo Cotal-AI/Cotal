@@ -1,9 +1,10 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { epRequestSubject, mintLifecycleUid, refusesFilePermission, SPAWN_VIEW_READS } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
 import { grantActor, grantManagedActor, ledgerAuthorizeAgentExchange, ledgerRowFilename, managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
 import { captureGrantOccurrence, recordGrantOccurrence } from "../src/managed-parent-admission.js";
@@ -13,6 +14,8 @@ import type { LiveRightsAuthority, LiveRightsPerson } from "../src/live-rights-p
 import type { LiveRight } from "../src/live-rights-records.js";
 import { askLiveRights, editLiveRights, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights, type LiveRightsEdit } from "../src/live-rights.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const space = "live_rights_fixture";
 const owner = `u_${"a".repeat(26)}`;
 const other = `u_${"b".repeat(26)}`;
@@ -432,3 +435,4 @@ for (const exercise of [exerciseDecisions, exerciseExpiryAndFences, exercisePend
   finally { rmSync(dir, { recursive: true, force: true }); }
 }
 console.log("PASS: live rights decisions, replay, policy, expiry and lifecycle fences on real ledger files");
+emitSentinel({ passed: counted.cells(), failed: 0 });
