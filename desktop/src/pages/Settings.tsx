@@ -94,6 +94,8 @@ function Accounts() {
   const issue = signInFile(service.status?.signInFile);
   // How something ended is said also where the account is gone by then.
   const others = [...new Set([...Object.keys(all).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length)), ...Object.keys(questions), ...Object.keys(outcomes)])].filter(provider => !known.has(provider));
+  // The form went away with the list, so it doesn't come back by itself.
+  useEffect(() => { if (unread) setAdding(undefined); }, [unread]);
   const close = () => setAdding(undefined), cloudListed = [...known, ...others].some(isCotalCloudIdp);
   return (
     <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(cloudListed ? "server" : "cloud")}>Add account</Button>}>
