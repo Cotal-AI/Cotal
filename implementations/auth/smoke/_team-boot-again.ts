@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentDef } from "@cotal-ai/core";
 
@@ -67,9 +67,11 @@ export async function checkTeamBootAgain({ cotal, check, home, root, space, serv
   const one = await boot(), oneHolds = await holds();
   check("control: a signed-in person boots a team, and its agent holds their file permission", started(one, "service-controller-resume") && oneHolds === "artifacts", { one, oneHolds });
   await stop();
+  // The names of what a plain stop left in the space's seat records: nothing, or the next boot refuses.
+  const seats = join(root, ".cotal", "seat-records", space), left = existsSync(seats) ? readdirSync(seats) : [];
   const same = await boot(), sameHolds = await holds();
   check("after a plain cotal down, which ends the agent, the same person starts it again without a question, and its agent holds the same",
-    started(same, "service-controller-resume") && same.envelope?.result?.deploymentId !== one.envelope?.result?.deploymentId && sameHolds === "artifacts", { same, sameHolds });
+    started(same, "service-controller-resume") && same.envelope?.result?.deploymentId !== one.envelope?.result?.deploymentId && sameHolds === "artifacts", { seatRecords: left, same, sameHolds });
 
   await grant(first, "spawn,run");
   await stop("--with-agents");

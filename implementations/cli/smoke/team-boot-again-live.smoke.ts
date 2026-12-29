@@ -63,6 +63,8 @@ const running = async (...wanted: string[]): Promise<Map<string, string> | undef
   for (const until = Date.now() + 60_000; !wanted.every((name) => seen?.has(name)) && Date.now() < until; seen = agents()) await sleep(2_000);
   return seen;
 };
+/** The names of what is left in the space's seat records. After a plain stop of awake agents that is nothing. */
+const seatRecords = (): string[] => { try { return readdirSync(join(project, ".cotal", "seat-records", SPACE)); } catch { return []; } };
 /** Stop the stack. While an agent is still being started or ended the Manager refuses, so it is asked again for a while. */
 const stop = async (...more: string[]): Promise<Run> => {
   let run = cotal("down", "--yes", ...more, "--json");
@@ -98,7 +100,7 @@ try {
 
   console.log("\nB. after a stop that doesn't show that the agents ended");
   // An earlier version leaves no such record, and neither does a stop that left an agent running.
-  const bare = await stop(), shown = join(project, ".cotal", "team-boot-stopped.json"), wasShown = existsSync(shown);
+  const bare = await stop(), shown = join(project, ".cotal", "team-boot-stopped.json"), wasShown = existsSync(shown), left = seatRecords();
   rmSync(shown, { force: true });
   const kept = boot();
   check("a boot refuses and names cotal up and the stop that ends the agents",
@@ -114,21 +116,21 @@ try {
   check("of two boots of the same file at the same moment one starts the stopped stack, its Manager included, and a new run of the agent; the other is refused",
     again !== undefined && resumed(again) === "broker,delivery,manager" && refused?.status === 2 && !booted(refused) && list(fresh) === "observer" && fresh?.get("observer") !== one?.get("observer"),
     { pair: pair.map((run) => run.out.slice(-900)), one: [...one ?? []], fresh: [...fresh ?? []] });
-  const plain = await stop(), same = boot(), anew = await running("observer");
+  const plain = await stop(), kin = seatRecords(), same = boot(), anew = await running("observer");
   check("after a plain cotal down, which ends these agents too, the same file starts the team again without a question, with a new run of the agent",
     wasShown && plain.status === 0 && booted(same) && resumed(same) === "broker,delivery,manager" && list(anew) === "observer" && anew?.get("observer") !== fresh?.get("observer"),
-    { wasShown, plain: plain.out.slice(-600), same: same.out.slice(-900), fresh: [...fresh ?? []], anew: [...anew ?? []] });
+    { wasShown, seatRecords: [left, kin], plain: plain.out.slice(-600), same: same.out.slice(-900), fresh: [...fresh ?? []], anew: [...anew ?? []] });
 
   console.log("\nD. after a stop that left the agent asleep");
   // The agent can sleep once it is ready. A sleeping one is still listed.
   let slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json");
   for (const until = Date.now() + 90_000; slept.status !== 0 && slept.out.includes("LIFECYCLE_BLOCKED") && Date.now() < until; slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json")) await sleep(3_000);
-  const seat = join(project, ".cotal", "seat-records", SPACE, "observer.json"), left = await stop(), state = existsSync(seat) && (JSON.parse(readFileSync(seat, "utf8")) as { state?: string }).state;
+  const seat = join(project, ".cotal", "seat-records", SPACE, "observer.json"), halt = await stop(), state = existsSync(seat) && (JSON.parse(readFileSync(seat, "utf8")) as { state?: string }).state;
   const early = boot();
   check("after a plain cotal down with the agent asleep a boot refuses and names the same two steps",
-    slept.status === 0 && left.status === 0 && state === "asleep" && early.status === 2 && envelope(early)?.error?.code === "LIFECYCLE_BLOCKED" &&
+    slept.status === 0 && halt.status === 0 && state === "asleep" && early.status === 2 && envelope(early)?.error?.code === "LIFECYCLE_BLOCKED" &&
       ["`cotal up`", "`cotal down --with-agents`"].every((step) => envelope(early)?.error?.remedy?.includes(step)),
-    { slept: slept.out.slice(-600), left: left.out.slice(-600), state, early: early.out.slice(-900) });
+    { slept: slept.out.slice(-600), halt: halt.out.slice(-600), state, early: early.out.slice(-900) });
   const roused = cotal("up", "--detach", "--json"), sleeper = await running("observer"), over = await stop("--with-agents"), next = boot(), single = await running("observer");
   check("after those two steps the team starts with one run of that agent, a new one",
     roused.status === 0 && sleeper?.get("observer") === anew?.get("observer") && over.status === 0 && booted(next) && list(single) === "observer" && single?.get("observer") !== anew?.get("observer"),
