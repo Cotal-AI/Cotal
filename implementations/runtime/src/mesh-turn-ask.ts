@@ -3,7 +3,7 @@
  *  mesh handler composes it; the run-memory maps it writes are the handler's, mutated in place, and
  *  every input, the handler's own members included, is read through the handler at its use. */
 import {
-  EpEnvelopeError, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus,
+  AGENT_ASLEEP_CODE, EpEnvelopeError, listRunNotices, markRunNoticeConsumed, principalKey, readCheckpointAnswer, readGoalResult, readGoalStatus,
   type ActionContext, type CheckpointRef, type CheckpointSettleFact, type EpAttributedReply, type EpVerbTarget, type GoalRef,
   type GoalResultFact, type ResolvedService,
 } from "@cotal-ai/core";
@@ -18,7 +18,7 @@ import { delay } from "./delay.js";
 import { whenServed, type ServedStep } from "./when-served.js";
 import { servedDespiteStarvation, type LoopLagObserver } from "./host-starvation.js";
 import {
-  CheckpointAnswerMissing, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, parseAgentHandle, seatDownReading,
+  CheckpointAnswerMissing, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, isAsleepRefusal, parseAgentHandle, seatDownReading,
 } from "./mesh-handler-shared.js";
 import type { MeshHandlerBinding, RunMeshServices, SeatAddress } from "./mesh-handler.js";
 import type { DeathWatch } from "./mesh-seat-watch.js";
@@ -255,6 +255,8 @@ export class TurnAsk {
         // the members this call reached, so the message does not claim more than that.
         if (err?.code === "expired")
           return new EffectError("L4002", "turn", `turn(${name}#${uid}) ${seatDownReading(err, host)} before the relay began: ${err.message}`);
+        // The agent went to sleep after its presence was read. It is not down, and the turn was not submitted.
+        if (err !== undefined && isAsleepRefusal(err)) return new EffectError(AGENT_ASLEEP_CODE, "turn", err.message);
         return new Error(resubmitted
           ? `turn(${name}#${uid}) landed but its acceptance could not be re-read: ${err?.message ?? "refused with no message"}`
           : `turn(${name}#${uid}) was refused by the ${this.binding.endpoint} endpoint: ${err?.message ?? "refused with no message"}`);

@@ -1,7 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { DEV_OWNER, EpEnvelopeError, parsePrincipalKey, principalKey, rejectionText, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, rejectionText, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
 import { readRetainedSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -60,6 +60,8 @@ export class ManagerSleep {
   readonly asleep = new Map<string, AsleepSeatEntry>();
   private readonly seatLocks = new Map<string, Promise<void>>();
   private readonly stopping = new Set<ManagedAgent>();
+  /** Agents whose stop for an ordered sleep has begun. `stopping` also holds one that exited by itself and is being kept. */
+  private readonly fallingAsleep = new Set<ManagedAgent>();
   private readonly unconfirmedSleepStops = new WeakMap<ManagedAgent, ManagedAgent["handle"]>();
   private readonly headlessStopHandles = new WeakMap<AsleepSeatEntry, ManagedAgent["handle"]>();
   private readonly bootObservedAt = Date.now();
@@ -327,6 +329,16 @@ export class ManagerSleep {
     return this.asleep.get(name);
   }
 
+  /** Why a seat takes no new turn now: it is asleep, or its stop for a sleep has begun. */
+  turnRefusal(seat: { name: string; uid: string }): string | undefined {
+    const asleep = this.asleep.get(seat.name)?.record;
+    if (asleep?.agent.identity.lifecycleUid === seat.uid)
+      return freshRelaySleepRefusal({ status: "asleep", sleep: { at: asleep.sleep.at } }, seat.name)!.message;
+    const live = this.m["agents"].get(seat.name);
+    if (live?.lifecycleUid !== seat.uid || !this.fallingAsleep.has(live)) return undefined;
+    return `${presenceText(seat.name)} is being put to sleep. Ask the Manager that holds it to wake it.`;
+  }
+
   lastStoppedAt(seat: { name: string; uid: string }): number | undefined {
     const live = this.m["agents"].get(seat.name);
     if (live?.lifecycleUid === seat.uid && live.lastStoppedAt !== undefined) return live.lastStoppedAt;
@@ -585,7 +597,7 @@ export class ManagerSleep {
     if (this.m["agents"].get(name) !== a || a.terminalizing || a.handle.status() !== "running") {
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
     }
-    if (now && this.m["turnRelay"].pendingForSeat(this.turnCoordinate(a))) return this.stopAndKeep(a, wakeBy);
+    if (now && this.m["turnRelay"].turnForSeat(this.turnCoordinate(a))) return this.stopAndKeep(a, wakeBy);
     if (!a.control) {
       if (now) return this.stopAndKeep(a, wakeBy);
       return { ok: false, code: "UNSUPPORTED", error: `${name} has no authenticated control socket for cooperative sleep`, outcome: "not-executed" };
@@ -660,15 +672,8 @@ export class ManagerSleep {
         outcome: "not-executed",
       };
     }
-    const heldTurn = this.m["turnRelay"].pendingForSeat(this.turnCoordinate(a));
-    if (!exited && !now && heldTurn) {
-      return {
-        ok: false,
-        code: "LIFECYCLE_BLOCKED",
-        error: `${name} holds workflow turn ${heldTurn.goalId}; it can sleep after it yields the turn`,
-        outcome: "not-executed",
-      };
-    }
+    const heldTurn = exited || now ? undefined : this.heldTurnRefusal(a);
+    if (heldTurn) return heldTurn;
     if (this.m["agentGoals"].has(name)) {
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is still starting; it can sleep once it is ready`, outcome: "not-executed" };
     }
@@ -683,6 +688,12 @@ export class ManagerSleep {
     return undefined;
   }
 
+  private heldTurnRefusal(a: ManagedAgent): ControlReply | undefined {
+    const goalId = this.m["turnRelay"].turnForSeat(this.turnCoordinate(a));
+    return goalId === undefined ? undefined
+      : { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} holds workflow turn ${goalId}; it can sleep after it yields the turn`, outcome: "not-executed" };
+  }
+
   private turnCoordinate(a: ManagedAgent): { owner: string; actor: string; uid: string } {
     const principal = a.userOwner ? parsePrincipalKey(a.id)! : { owner: DEV_OWNER, actor: a.id };
     return { owner: principal.owner, actor: principal.actor, uid: a.lifecycleUid };
@@ -692,6 +703,7 @@ export class ManagerSleep {
     if (this.m["agents"].get(a.name) !== a || a.terminalizing || this.ownsSleepExit(a) || a.handle.status() !== "running")
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} is no longer running` };
     this.stopping.add(a);
+    this.fallingAsleep.add(a);
     let sessionId: string | undefined;
     try {
       const record = await this.prepareStoppedRecord(a, { at: Date.now(), reason: "requested" }, undefined, undefined, wakeBy);
@@ -721,6 +733,7 @@ export class ManagerSleep {
       return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `could not stop and keep ${a.name}: ${detail}` });
     } finally {
       this.stopping.delete(a);
+      this.fallingAsleep.delete(a);
       if (!a.terminalizing && this.m["agents"].get(a.name) === a && a.handle.status() === "exited") this.m["watchExit"](a);
     }
   }
@@ -794,6 +807,12 @@ export class ManagerSleep {
       await keeper.closeAndFence();
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} began stopping before sleep could complete` };
     }
+    // A turn can arrive until here. From `fallingAsleep` on it is refused, and nothing waits in between.
+    const heldTurn = this.heldTurnRefusal(a);
+    if (heldTurn) {
+      await this.rollbackSleep(a, keeper);
+      return this.refusedSleep(a, heldTurn);
+    }
 
     const prevTerminalizing = a.terminalizing;
     const prevSuppressCleanup = a.suppressCleanup;
@@ -801,6 +820,7 @@ export class ManagerSleep {
     a.terminalizing = true;
     a.suppressCleanup = true;
     this.stopping.add(a);
+    this.fallingAsleep.add(a);
     if (a.restart) a.restart.armed = false;
 
     const stopTimeoutMs = this.config.sleepStopTimeoutMs ?? this.config.preserveStopTimeoutMs;
@@ -828,6 +848,7 @@ export class ManagerSleep {
       };
     } finally {
       this.stopping.delete(a);
+      this.fallingAsleep.delete(a);
       // The original watcher is still armed unless it observed an exit during rollback.
       if (this.needsStopProof(a) && !a.terminalizing && a.handle.status() === "exited") this.m["watchExit"](a);
     }
@@ -889,6 +910,7 @@ export class ManagerSleep {
 
     const sleepInfo = entry.record.sleep;
     const now = Date.now();
+    // Read once: the deadline is at least an hour before the retained credential ends, and the start checks the credential again.
     if (sleepInfo.wakeBy !== undefined && now >= sleepInfo.wakeBy) {
       const wakeByIso = new Date(sleepInfo.wakeBy).toISOString();
       return {

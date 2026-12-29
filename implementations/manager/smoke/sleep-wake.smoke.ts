@@ -1029,6 +1029,68 @@ async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspac
   }
 }
 
+/** Send workflow turns to an agent while it falls asleep, once its stop has begun, and while it is asleep. */
+async function checkTurnDuringSleep(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, servers: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>): Promise<void> {
+  const first = "turn-before-sleep", second = "turn-after-sleep", payload = "a workflow turn that arrives during the sleep";
+  const instanceId = manager["managerInstanceId"], executor = manager["withEndpointServeExecutor"];
+  const start = async (name: string) => {
+    writePersona(workspace, name);
+    const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(started.ok, JSON.stringify(started));
+    assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+    return manager["agents"].get(name)!;
+  };
+  const awake = await start(first), stopped = await start(second), { handle } = stopped, stop = handle.stop;
+  const instrument = await mintControlInstrument({ server: servers, space, auth, tlsRequired: false }, "admin", instanceId);
+  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
+  try {
+    const service = await resolveService(nc, space, MANAGER_ENDPOINT, instrument.epCaller, { instanceId, commands: ["turn"] });
+    const turn = async (agent: { id: string; lifecycleUid: string }) => (await invokeCommand(nc, space, service, "turn", { payload, deadlineMs: 120_000 }, {
+      target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 10_000,
+    })).reply;
+    const refused = (reply: Awaited<ReturnType<typeof turn>>, words: RegExp) => !reply.ok && reply.error?.code === "failed-precondition" &&
+      reply.error.outcome === "not-executed" && words.test(reply.error.message) &&
+      reply.error.details?.some((detail) => detail.kind === "ai.cotal.manager.agent-asleep" && detail.code === "L4030") === true;
+
+    let release!: () => void, reached = false;
+    let released = new Promise<void>((done) => { release = done; });
+    manager["withEndpointServeExecutor"] = async <T>(work: (stores: ServeStores) => Promise<T>) => {
+      manager["withEndpointServeExecutor"] = executor;
+      reached = true;
+      await released;
+      return executor.call(manager, work) as Promise<T>;
+    };
+    const falling = manager.sleep(first);
+    assert.ok(await until(() => reached));
+    const accepted = await turn(awake);
+    release();
+    const slept = await falling;
+    check("a workflow turn that arrives while the agent falls asleep keeps it awake", accepted.ok && !slept.ok && slept.code === "LIFECYCLE_BLOCKED" &&
+      slept.outcome === "not-executed" && /^turn-before-sleep holds workflow turn .+; it can sleep after it yields the turn$/.test(slept.error ?? "") &&
+      manager["agents"].get(first) === awake && awake.handle.status() === "running", { accepted, slept });
+    check("and the agent takes that turn", await until(() => provider.turns.some((seen) => seen.allText.includes(payload))));
+
+    released = new Promise<void>((done) => { release = done; });
+    reached = false;
+    handle.stop = (options) => { reached = true; void released.then(() => stop.call(handle, options)); };
+    const stopping = manager.sleep(second);
+    assert.ok(await until(() => reached));
+    const during = await turn(stopped);
+    release();
+    const done = await stopping;
+    check("a turn is refused once the agent's stop for the sleep has begun", done.ok &&
+      refused(during, /^turn-after-sleep is being put to sleep\. Ask the Manager that holds it to wake it\.$/), { during, done });
+    const asleep = await turn(stopped);
+    check("a turn sent to a sleeping agent is refused by the Manager",
+      refused(asleep, /^turn-after-sleep is asleep since \d{4}-\S+Z\. Ask the Manager that holds it to wake it\.$/), asleep);
+  } finally {
+    manager["withEndpointServeExecutor"] = executor;
+    handle.stop = stop;
+    await nc.close();
+    for (const name of [first, second]) await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 function obstructSeatRecordWrite(path: string): () => void {
   const saved = `${path}.smoke-saved`;
   renameSync(path, saved);
@@ -2220,6 +2282,7 @@ try {
 
     await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
     await checkRefusedSleep(mgr, peerA, staticWs);
+    await checkTurnDuringSleep(mgr, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth);
     await checkKeeperFenceWords(mgr, peerA, staticWs,
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
 
@@ -3373,7 +3436,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 167;
+const EXPECTED_CHECKS = 171;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

@@ -13,7 +13,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { delay } from "./delay.js";
 import { StepDue, whenServed } from "./when-served.js";
 import {
-  MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, seatDownReading,
+  MANAGER_ROUTE_ATTEMPTS, TURN_ACCEPT_DEADLINE_MS, WAIT_POLL_MS, isAsleepRefusal, seatDownReading,
 } from "./mesh-handler-shared.js";
 import type { MeshHandlerBinding, SeatAddress } from "./mesh-handler.js";
 import { renderRunContext } from "./run-context.js";
@@ -131,7 +131,8 @@ export class SeatWatch {
    * IDEMPOTENT BY THE GOAL RECORD, which is also the arbiter when the invoke does not come back:
    * a relay that landed and lost its reply is a relay that landed, and re-submitting it would put
    * a second turn on the seat for one request. A seat the serve boundary reports gone is the
-   * agent-down failure (L4002); every other refusal is this endpoint's and is uncatchable.
+   * agent-down failure (L4002), and one that fell asleep since its presence was read is L4030;
+   * every other refusal is this endpoint's and is uncatchable.
    *
    * The relay carries the pause's own `deadlineAt` and the manager holds it to that instant: a
    * duration counted from the manager's acceptance would outlive the pause by the submit's trip
@@ -174,6 +175,7 @@ export class SeatWatch {
       const err = reply.reply.error;
       if (err.code === "expired")
         throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(err, seat.host)} before its relay began: ${err.message}`);
+      if (isAsleepRefusal(err)) throw new EffectError(AGENT_ASLEEP_CODE, kind, err.message);
       if (err.code === "deadline-exceeded" && this.now() >= deadlineAt) return;
       throw new Error(`${kind}(${step}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`);
     }
