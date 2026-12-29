@@ -101,6 +101,10 @@ function shouldPruneFile(rel, abs) {
   if (/\/(test|tests|__tests__|spec)\//.test(rel) || /\.(test|spec)\.[cm]?[jt]s$/.test(base)) return true;
   if (rel.endsWith('.ts') || rel.endsWith('.tsx') || rel.endsWith('.mts') || rel.endsWith('.cts') || rel.endsWith('.c') || rel.endsWith('.cc') || rel.endsWith('.cpp') || rel.endsWith('.h') || rel.endsWith('.hpp')) return true;
   if (rel.startsWith('node_modules/@cotal-ai/workspace/scripts/')) return true;
+  // Node opens the other form of these. This one is for `require` or for a browser, and nothing here asks for it.
+  if (/^node_modules\/(hono\/dist\/cjs|zod-to-json-schema\/dist\/cjs|yaml\/browser)\//.test(rel) || /^node_modules\/(zod|@hono\/node-server)\/.*\.cjs$/.test(rel)) return true;
+  // Settings that the makers of these packages use for their own work.
+  if (/\/\.(github\/|eslintrc|nycrc|editorconfig|travis\.yml|gitattributes|npmignore|jshintrc|prettierrc)/.test(rel)) return true;
   if (rel.startsWith('node_modules/ses/dist/') || rel.startsWith('node_modules/ses/src-xs/')) return true;
   if (rel.startsWith('node_modules/@modelcontextprotocol/sdk/dist/cjs/')) return true;
   if (rel.startsWith('node_modules/es-toolkit/') && rel !== 'node_modules/es-toolkit/package.json' && rel !== 'node_modules/es-toolkit/LICENSE' && !esToolkitKeep.has(abs)) return true;

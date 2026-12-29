@@ -6,7 +6,8 @@
  * that is loaded later with `import()`, and one that nothing here imports. So a program that is still running while an update replaces
  * these files finds what it loads later. A module that others only import goes into those files and is removed. One that imports no other
  * and that no other imports has nothing to gain, so it stays as it is. What several files share stands beside them in
- * `packed-*.js`. Packages stay apart, so each one is still loaded once. The packages of others keep all their modules.
+ * `packed-*.js`. Packages stay apart, so each one is still loaded once. The packages of others keep all their modules, but for the one below
+ * of which a single entry is opened.
  *
  * This is a build step for the packages we publish. It knows the plain forms they use, refuses the ones named below, and nothing else is
  * promised. `check:runtime` and the run of the built app are the proof for each version.
@@ -24,7 +25,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build, transform } from 'esbuild';
 import ts from 'typescript';
@@ -44,6 +45,8 @@ const OTHERS = {
   '@nats-io/nats-core': ['.', './internal'],
   '@nats-io/jetstream': ['.', './internal'],
   '@nats-io/nkeys': ['.'],
+  // ink opens this entry and nothing else, so the modules that go into it are removed.
+  'es-toolkit': { only: './compat' },
 };
 
 const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
@@ -94,7 +97,7 @@ async function pack(name, root, folder, entries, exported, { own = false, common
   // Node finds the names that a CommonJS file exports by reading it, and a packed one names none.
   const named = [...new Set(before.flat())].filter((item) => /^[A-Za-z_$][\w$]*$/.test(item) && item !== 'default');
   const { metafile, outputFiles } = await build({
-    ...SETTINGS, absWorkingDir: root, entryPoints: entries, outdir: folder, outbase: folder, write: false,
+    ...SETTINGS, absWorkingDir: root, entryPoints: entries, outdir: folder, outbase: folder, write: false, outExtension: { '.js': extname(entries[0]) },
     ...(commonjs
       ? { format: 'cjs', footer: { js: `0 && (module.exports = { ${named.join(', ')} });` } }
       : { format: 'esm', splitting: true, chunkNames: 'packed-[hash]' }),
@@ -250,13 +253,14 @@ export async function packRuntime(staged, others = OTHERS) {
   }
   for (const [name, wanted] of Object.entries(others)) {
     const root = join(modules, name), { exports, type } = readJson(join(root, 'package.json'));
-    const entries = wanted.map((entry) => join(root, exports ? target(exports[entry]) : entry));
+    const entries = (wanted.only ? [wanted.only] : wanted).map((entry) => join(root, exports ? target(exports[entry]) : entry));
     const folder = entries.length > 1 && entries.some((file) => dirname(file) !== dirname(entries[0])) ? root : dirname(entries[0]);
     const nearest = join(folder, 'package.json');
     const kind = folder !== root && existsSync(nearest) ? readJson(nearest).type ?? type : type;
-    const packed = await pack(name, root, folder, entries, entries, { commonjs: kind !== 'module' });
+    const packed = await pack(name, root, folder, entries, entries, { commonjs: kind !== 'module' && extname(entries[0]) !== '.mjs' });
     all.modules += packed.modules.length;
     all.files += packed.files.length;
+    if (wanted.only) for (const file of packed.modules) if (!packed.files.includes(file)) { rmSync(join(root, file)); all.removed += 1; }
   }
   return all;
 }

@@ -146,6 +146,27 @@ function checkWrittenLauncher() {
   console.log('PASS the launcher script that Cotal writes starts its program and removes its folder');
 }
 
+// Of these packages the runtime has one form only. Whoever asks for one of them finds the file.
+function checkAskedForms() {
+  const script = String.raw`import { existsSync, readFileSync, readdirSync } from 'node:fs'; import { createRequire } from 'node:module'; import { join } from 'node:path'; import { fileURLToPath, pathToFileURL } from 'node:url';
+    const asks = /(?:\brequire\(|\bfrom|\bimport\(?)\s*["']((?:zod|hono|@hono\/node-server|yaml|zod-to-json-schema|es-toolkit)(?:\/[^"']+)?)["']/g, missing = []; let found = 0;
+    for (const entry of readdirSync(process.argv[1], { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.[cm]?js$/.test(entry.name)) continue;
+      const path = join(entry.parentPath, entry.name);
+      for (const [text, name] of readFileSync(path, 'utf8').replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, '').matchAll(asks)) {
+        let file; try { file = text.startsWith('require') ? createRequire(path).resolve(name) : fileURLToPath(import.meta.resolve(name, pathToFileURL(path).href)); } catch { /* It is named below. */ }
+        if (file && existsSync(file)) found++; else missing.push(path + ' asks for ' + name);
+      }
+    }
+    console.log(JSON.stringify({ found, missing }));`;
+  const looked = spawnSync(node, ['--experimental-import-meta-resolve', '--input-type=module', '--eval', script, relocated], { cwd: scratch, env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(looked.status, 0, looked.stderr);
+  const { found, missing } = JSON.parse(looked.stdout);
+  assert.deepEqual(missing, []);
+  assert.ok(found > 20, `only ${found} places ask for one of them`);
+  console.log(`PASS all ${found} places that ask for a package with one form find its file`);
+}
+
 // While Cotal updates itself, a helper ends a program that hangs. It gets the function for that as text.
 function checkEndedByHelper() {
   if (process.platform !== 'win32') return;
@@ -212,6 +233,7 @@ try {
   console.log('PASS relocated desktop bridge runs with bundled Node');
   checkLoadedFiles(cli);
   checkCrashNames();
+  checkAskedForms();
   checkSetupModules();
   checkWrittenLauncher();
   checkEndedByHelper();
