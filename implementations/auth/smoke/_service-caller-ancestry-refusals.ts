@@ -86,14 +86,20 @@ async function inactiveParents(f: AncestryFixture) {
       await f.allow(cli);
       await f.allow(parent);
     }
-    await f.deny(stale ? "revoking parent row with stale and healthy parallel rows stays denied" : "revoking parent grant cannot cover a leaf", leaf);
+    if (stale) {
+      const current = await f.grant(leaf);
+      f.check("revoking and stale parent rows do not block healthy coverage for a new leaf grant", current.state === "granted", current);
+    } else await f.deny("revoking parent grant cannot cover a leaf", leaf);
     // This host stops at deny-new. Fixture the terminal row shape without claiming a live cutoff proof.
     await f.editPolicy(parent, grants => {
       const inactive = grants.find(g => g.grantId === parentGrant.grantId)!;
       assert.equal(inactive.status.state, "revoking");
       inactive.status = { state: "revoked", operationId, verifiedAt: Math.floor(Date.now() / 1000) };
     });
-    await f.deny(stale ? "revoked parent row with stale and healthy parallel rows stays denied" : "revoked parent grant cannot cover a leaf", leaf);
+    if (stale) {
+      const current = await f.grant(leaf);
+      f.check("revoked and stale parent rows do not block healthy coverage for a new leaf grant", current.state === "granted", current);
+    } else await f.deny("revoked parent grant cannot cover a leaf", leaf);
   }
 }
 
@@ -116,8 +122,9 @@ async function lifecycleRestarts(f: AncestryFixture) {
   await f.allow(newRoot);
   await f.allow(interactive.parent);
   await f.deny("old interactive lifecycle cannot be granted after same-alias restart", interactive.cli, undefined, "not-found");
-  await f.deny("parent grant naming the old interactive lifecycle still blocks planning", interactive.leaf);
   f.check("already-granted leaf cannot invoke after root restart", !(await f.reaches(interactive.leaf, "x")));
+  const renewed = await f.grant(interactive.leaf);
+  f.check("a new leaf grant can use the current interactive lifecycle", renewed.state === "granted", renewed);
 }
 
 async function missingDependency(f: AncestryFixture) {
@@ -127,6 +134,15 @@ async function missingDependency(f: AncestryFixture) {
     if (replacement.length) await f.allow(cli, [...replacement]);
     await f.deny(`revoked named ancestor with ${label} replacement cannot cover a leaf`, leaf);
   }
+}
+
+/** The parent's ledger row is gone and nothing took its name. A connection can no longer bring this case to the ancestry read, so a grant does. */
+async function missingParentRow(f: AncestryFixture) {
+  const { parent, leaf } = await f.chain("parent_row_gone");
+  await f.allow(leaf);
+  const grandchild = f.managed("parent_row_gone_grandchild", leaf);
+  assert.equal(revokeManagedActor(f.stateDir, f.owner, parent.actor), true);
+  await f.deny("a leaf grant whose parent has no ledger row cannot cover a grandchild", grandchild);
 }
 
 async function revokeBeforeAppend(f: AncestryFixture, level: "root" | "parent") {
@@ -162,7 +178,8 @@ async function middleAncestor(f: AncestryFixture) {
   const siblingRootGrant = await f.allow(cli, ["y"]);
   await f.allow(middle, ["y"]);
   await f.revoke(cli, siblingRootGrant);
-  await f.deny("stale active middle grant blocks a healthy immediate parent's coverage", leaf);
+  const result = await f.grant(leaf);
+  f.check("an unrelated stale middle grant does not block current coverage", result.state === "granted", result);
 }
 
 async function namedRevocations(f: AncestryFixture) {
@@ -263,6 +280,7 @@ export async function checkCallerAncestryRefusals(fixture: RefusalFixture): Prom
   await inactiveParents(f);
   await lifecycleRestarts(f);
   await missingDependency(f);
+  await missingParentRow(f);
   await revokeBeforeAppend(f, "root");
   await revokeBeforeAppend(f, "parent");
   await middleAncestor(f);

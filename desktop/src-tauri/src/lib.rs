@@ -206,10 +206,7 @@ pub enum DesktopRequest {
     #[serde(rename = "manager-start")]
     ManagerStart { space: String },
     #[serde(rename = "agent-apps")]
-    AgentApps {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        refresh: Option<bool>,
-    },
+    AgentApps {},
     #[serde(rename = "agent-app-install")]
     AgentAppInstall {
         name: String,
@@ -677,18 +674,18 @@ impl DesktopRequest {
         match self {
             Self::UpdatePolicy { auto, notify } | Self::UpdateSettings { auto, notify } => auto.is_none() && notify.is_none(),
             Self::Name { name } => name.is_none(),
-            Self::AgentApps { refresh } | Self::Spaces { refresh } => *refresh != Some(true),
+            Self::Spaces { refresh } => *refresh != Some(true),
             Self::CommandLine {} => false,
             _ => self.is_read(),
         }
     }
 
-    /// The bridge ends these itself when the person stops them: an installer or a sign-in page is still running elsewhere, or a
-    /// fresh check of the agent apps may be restarting the service. Stopping any other request ends the bridge.
+    /// The bridge ends these itself when the person stops them: an installer or a sign-in page is still running elsewhere. Stopping any
+    /// other request ends the bridge.
     #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn stops_itself(&self) -> bool {
         matches!(self, Self::Install { .. } | Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppUpdate { .. }
-            | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSignOut { stop: Some(_), .. } | Self::AgentAppSetup { .. } | Self::AgentApps { refresh: Some(true) })
+            | Self::AgentAppRemove { .. } | Self::AgentAppSignIn { .. } | Self::AgentAppSignOut { stop: Some(_), .. } | Self::AgentAppSetup { .. })
     }
 
     pub fn timeout_seconds(&self) -> u64 {
@@ -958,7 +955,7 @@ mod tests {
         }
         assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None, handover: None }.validate().is_err());
         assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None, handover: None }.validate().is_err());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).is_err());
         let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
         let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();
         assert!(request.validate().is_ok());
@@ -1062,9 +1059,6 @@ mod tests {
             r#"{"op":"command-line"}"#, r#"{"op":"stop"}"#, r#"{"op":"start"}"#, r#"{"op":"restart"}"#, r#"{"op":"manager-start","space":"team"}"#] {
             assert!(!request(body).changes_nothing() && !request(body).stops_itself(), "{body}");
         }
-        // A fresh check of the agent apps may restart the service, so its bridge ends it and not the app.
-        let fresh = request(r#"{"op":"agent-apps","refresh":true}"#);
-        assert!(!fresh.changes_nothing() && fresh.stops_itself());
     }
 
     #[test]

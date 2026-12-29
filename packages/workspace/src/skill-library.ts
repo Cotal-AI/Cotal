@@ -3,9 +3,9 @@
  * agent uses is always a copy in the store, in a folder named by its version and checksum, so neither
  * an edit of the source folder nor an update of Cotal changes text under a running agent.
  */
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync, type Dirent } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireLock, acquireLockAsync, ensureDirNoSymlink, realDirNoSymlink, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
 import { MAX_PACKAGE_BYTES, MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_FILES, readSkillPackage, type PackageProblem, type SkillPackage } from "@cotal-ai/core/skill-package";
@@ -32,6 +32,16 @@ export interface LocalPackage {
   source: "shipped" | "added";
 }
 
+/** A package of this library that cannot be used, and why. */
+export interface RefusedPackage {
+  name: string;
+  /** Known for an added package only. */
+  version?: string;
+  root: string;
+  source: "shipped" | "added";
+  problems: PackageProblem[];
+}
+
 /** A package that cannot be used, with every problem found in it. */
 export class SkillPackageError extends Error {
   constructor(readonly root: string, readonly problems: PackageProblem[]) {
@@ -46,7 +56,10 @@ function scanPackageFolder(root: string): { files: Map<string, Uint8Array>; prob
   let bytes = 0;
   let count = 0;
   const walk = (folder: string, prefix: string) => {
-    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    let entries: Dirent[];
+    try { entries = readdirSync(folder, { withFileTypes: true }); }
+    catch (error) { problems.push({ ...(prefix ? { path: prefix } : {}), problem: `cannot read the folder: ${rejectionText(error)}` }); return; }
+    for (const entry of entries) {
       const path = prefix + entry.name;
       if (entry.isDirectory()) { walk(join(folder, entry.name), `${path}/`); continue; }
       if (!entry.isFile()) { problems.push({ path, problem: "links and special files are not accepted" }); continue; }
@@ -101,14 +114,20 @@ export function storedPackageDir({ package: name, version, checksum }: PackagePi
   return join(skillStoreDir(), name, `${version}-${checksum.slice("sha256:".length)}`);
 }
 
-/** The stored package a pin names, or undefined when this computer has no copy or the copy was changed. */
-export function storedPackage(pin: PackagePin): SkillPackage | undefined {
+/** The stored package a pin names, or why it cannot be used. */
+function readStored(pin: PackagePin): SkillPackage | PackageProblem[] {
   const root = storedPackageDir(pin);
-  if (!realDirNoSymlink(homeCotalDir(), "skill-packages", pin.package) || !lstatSync(root, { throwIfNoEntry: false })) return undefined;
+  if (!realDirNoSymlink(homeCotalDir(), "skill-packages", pin.package) || !lstatSync(root, { throwIfNoEntry: false })) return [{ problem: "its stored copy is missing" }];
   let found: SkillPackage;
   try { found = readLocalPackage(root).package; }
-  catch (error) { if (error instanceof SkillPackageError) return undefined; throw error; }
-  return found.name === pin.package && found.version === pin.version && found.checksum === pin.checksum ? found : undefined;
+  catch (error) { if (error instanceof SkillPackageError) return error.problems; throw error; }
+  return found.name === pin.package && found.version === pin.version && found.checksum === pin.checksum ? found : [{ problem: "its stored copy was changed" }];
+}
+
+/** The stored package a pin names, or undefined when this computer has no copy or the copy was changed. */
+export function storedPackage(pin: PackagePin): SkillPackage | undefined {
+  const stored = readStored(pin);
+  return Array.isArray(stored) ? undefined : stored;
 }
 
 /** Put a copy of a package in the store. A copy that is already there is left alone. */
@@ -155,11 +174,10 @@ function readAdded(): PackagePin[] {
 export function libraryPackagePin(name: string, version: string): PackagePin | undefined {
   const added = readAdded().find((pin) => pin.package === name && pin.version === version);
   if (added) return added;
-  for (const root of shippedRoots()) {
-    const { package: pkg } = readLocalPackage(root);
-    if (pkg.name === name && pkg.version === version) return { package: name, version, checksum: pkg.checksum };
-  }
-  return undefined;
+  const { packages, refused } = shippedPackages();
+  const pkg = packages.find((item) => item.package.name === name && item.package.version === version)?.package;
+  if (!pkg) refuseNamed(refused, name);
+  return pkg && { package: name, version, checksum: pkg.checksum };
 }
 
 function changeAdded<T>(change: (pins: PackagePin[]) => { pins: PackagePin[]; result: T }): T {
@@ -180,12 +198,31 @@ function shippedRoots(): string[] {
     readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => join(folder, entry.name)));
 }
 
+/** Read the shipped packages. One that cannot be used is set aside with its problems, so it does not take the others along. */
+function shippedPackages(): { packages: (LocalPackage & { files: Map<string, Uint8Array> })[]; refused: RefusedPackage[] } {
+  const packages: (LocalPackage & { files: Map<string, Uint8Array> })[] = [], refused: RefusedPackage[] = [];
+  for (const root of shippedRoots()) {
+    try { packages.push({ ...readLocalPackage(root), root, source: "shipped" }); }
+    catch (error) {
+      if (!(error instanceof SkillPackageError)) throw error;
+      refused.push({ name: basename(root), root, source: "shipped", problems: error.problems });
+    }
+  }
+  return { packages, refused };
+}
+
+/** Say why a package cannot be used when it is the one that was asked for. */
+function refuseNamed(refused: readonly RefusedPackage[], name: string): void {
+  const found = refused.find((item) => item.name === name);
+  if (found) throw new SkillPackageError(found.root, found.problems);
+}
+
 /** Read the shipped catalog entries a change asks for and hold their checked files until it can write. */
 export function prepareShippedCopies(pins: readonly PackagePin[]) {
   const wanted = new Set(pins.map(storedPackageDir));
   const copies = new Map<string, { package: SkillPackage; text(path: string): string; store(): void }>();
-  for (const root of shippedRoots()) {
-    const { package: pkg, files } = readLocalPackage(root);
+  const { packages, refused } = shippedPackages();
+  for (const { package: pkg, files } of packages) {
     const key = storedPackageDir({ package: pkg.name, version: pkg.version, checksum: pkg.checksum });
     if (wanted.has(key)) copies.set(key, {
       package: pkg,
@@ -193,25 +230,33 @@ export function prepareShippedCopies(pins: readonly PackagePin[]) {
       store: () => { storePackage(files, pkg); },
     });
   }
+  for (const pin of pins) if (!copies.has(storedPackageDir(pin)) && !storedPackage(pin)) refuseNamed(refused, pin.package);
   return copies;
 }
 
-/** Every package a person can choose here: shipped ones first, then added ones. */
-export function libraryPackages(): LocalPackage[] {
-  return [
-    ...shippedRoots().map((root): LocalPackage => ({ package: readLocalPackage(root).package, root, source: "shipped" })),
-    ...readAdded().flatMap((pin): LocalPackage[] => {
-      const found = storedPackage(pin);
-      return found ? [{ package: found, root: storedPackageDir(pin), source: "added" }] : [];
-    }),
-  ];
+/** Every package a person can choose here, shipped ones first, then added ones, and those that cannot be used. */
+export function readLibrary(): { packages: LocalPackage[]; refused: RefusedPackage[] } {
+  const shipped = shippedPackages();
+  const packages = shipped.packages.map(({ files: _, ...item }): LocalPackage => item), refused = [...shipped.refused];
+  for (const pin of readAdded()) {
+    const stored = readStored(pin), root = storedPackageDir(pin);
+    if (Array.isArray(stored)) refused.push({ name: pin.package, version: pin.version, root, source: "added", problems: stored });
+    else packages.push({ package: stored, root, source: "added" });
+  }
+  return { packages, refused };
 }
+
+/** Every package a person can choose here: shipped ones first, then added ones. */
+export const libraryPackages = (): LocalPackage[] => readLibrary().packages;
 
 /** Add the package in a folder to this computer's library. */
 export function addPackage(root: string): SkillPackage {
   const { package: found, files } = readLocalPackage(resolve(root));
   return changeAdded((pins) => {
-    const same = libraryPackages().find((other) => other.package.name === found.name && other.package.version === found.version);
+    const { packages, refused } = readLibrary();
+    // The version and text of an unreadable shipped package are unknown, so another one of its name is not added beside it.
+    refuseNamed(refused.filter(({ source }) => source === "shipped"), found.name);
+    const same = packages.find((other) => other.package.name === found.name && other.package.version === found.version);
     // A damaged stored copy is not in the list above, and its entry still holds the version.
     const held = same?.package ?? pins.find((other) => other.package === found.name && other.version === found.version);
     if (held && held.checksum !== found.checksum)
@@ -285,7 +330,9 @@ export function pinPackage(reference: PackageReference): { pin: PackagePin; pack
 
 /** Resolve a reference without copying a package into the store. */
 export function resolvePackage({ package: name, version, neededBy }: PackageReference): LocalPackage {
-  const named = libraryPackages().filter((item) => item.package.name === name);
+  const { packages, refused } = readLibrary();
+  const named = packages.filter((item) => item.package.name === name);
+  if (!named.length) refuseNamed(refused, name);
   if (!named.length) throw new Error(`no package called ${name} is in the library; \`cotal library\` lists the ones that are`);
   const best = semver.maxSatisfying(named.map((item) => item.package.version), version ?? "*", { includePrerelease: version === undefined });
   if (best === null) {

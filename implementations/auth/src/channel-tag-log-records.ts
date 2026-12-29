@@ -13,13 +13,17 @@ export const promisedSlots = 4;
 export const commonControlSlots = 1;
 // The next checkpoint and one more after a checkpoint whose removal did not happen. Two failures can fill the log until an operator clears it.
 export const checkpointSlots = 2;
+// One step of a membership end, including directly behind an open marker.
+export const membershipEndSlots = 1;
+// Starting at 15 digits leaves room for more revisions than the log can record.
+const MAX_FIRST_REVISION_DIGITS = 15;
 export const logDigest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 export const rawTagPolicy = (head: RegistrationHead): unknown => (head as RegistrationHead & { policy?: unknown }).policy;
 export const sameLogBytes = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
 type Marker = { kind: "prepare" | "prepare-save" | "recovery"; ref: string; epoch: number; terminalId: string; digest: string };
 export type RequestLogEvent = Marker | { kind: "registration" | "terminal" | "save" | "cleanup"; epoch: number; ref: string }
-  | { kind: "genesis" | "control" | "checkpoint" | "policy"; epoch: number } | { kind: "external"; epoch: number };
+  | { kind: "genesis" | "control" | "checkpoint" | "policy" | "end"; epoch: number } | { kind: "external"; epoch: number };
 
 export function encodeLogEvent(event: RequestLogEvent): string {
   const { kind, epoch } = event;
@@ -32,7 +36,7 @@ export function decodeLogEvent(text: string): RequestLogEvent | undefined {
   const [kind, epochText, ref, terminalId, digest, extra] = text.split(":");
   const epoch = Number(epochText);
   if (!Number.isSafeInteger(epoch) || epoch < 1 || String(epoch) !== epochText || extra !== undefined) return undefined;
-  if (kind === "genesis" || kind === "control" || kind === "checkpoint" || kind === "policy" || kind === "external") return ref === undefined ? { kind, epoch } : undefined;
+  if (kind === "genesis" || kind === "control" || kind === "checkpoint" || kind === "policy" || kind === "end" || kind === "external") return ref === undefined ? { kind, epoch } : undefined;
   if (!isTagAttemptId(ref)) return undefined;
   if (kind === "registration" || kind === "terminal" || kind === "save" || kind === "cleanup") return terminalId === undefined ? { kind, epoch, ref } : undefined;
   if ((kind === "prepare" || kind === "prepare-save" || kind === "recovery") && isTagAttemptId(terminalId) && digest && /^[a-f0-9]{64}$/.test(digest)) {
@@ -238,7 +242,7 @@ function validateMarker(rows: Map<string, RequestAllocation>, previous: Registra
 }
 
 function applyRowEvent(rows: Map<string, RequestAllocation>, previous: RegistrationHead, next: RegistrationHead,
-  event: Exclude<RequestLogEvent, { kind: "genesis" | "control" | "checkpoint" | "policy" | "external" }>, position: number, id: string, previousId: string, digest: string) {
+  event: Extract<RequestLogEvent, { ref: string }>, position: number, id: string, previousId: string, digest: string) {
   const existing = rows.get(event.ref);
   if (event.kind === "registration") {
     const changed = logChanges(previous, next);
@@ -273,11 +277,12 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   event: RequestLogEvent, position: number, id: string, previousId: string | undefined, digest: string) {
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
     && validHeadShape(next)
+    && (tagPolicyRevision(rawTagPolicy(next))?.length ?? 0) <= MAX_FIRST_REVISION_DIGITS
     && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
     && next.fence === 0 && next.auditSeq === undefined && registrationAudit(next.audit) && next.audit.last === 0;
   if (!previous || !previousId || event.kind === "checkpoint") return false;
   if (event.kind === "control") return validateControl(previous, next);
-  if (event.kind === "policy") return policyTransition(previous, next);
+  if (event.kind === "policy" || event.kind === "end") return policyTransition(previous, next) === event.kind;
   if (event.kind === "external") {
     const changes = logChanges(previous, next);
     if (!changes || changes.length > 0 || next.floor < previous.floor || next.fence < previous.fence || next.capacity !== previous.capacity) return false;

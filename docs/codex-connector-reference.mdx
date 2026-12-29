@@ -93,7 +93,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   cannot share a retry budget across broker copies. An unknown terminal
   outcome (a missing or unrecognized status) leaves the batch un-acked with no retry of its own. If
   the app-server dies during a turn, the host keeps its mesh identity, credential and durable
-  consumer. It retries the unacknowledged batch on the resumed thread. More than three crashes in
+  consumer. It retries the unacknowledged batch on the resumed thread. A run turn that the dead turn
+  carried yields `blocked`, with "The turn failed." as the note. More than three crashes in
   two minutes stop the seat. A retirement (the host shutting itself down)
   interrupts any live turn too, but that batch stays un-acked and redelivery to it is not promised:
   a later same-name spawn is a successor with its own delivery frontier.

@@ -75,6 +75,8 @@ const started = (...args: string[]): Started => {
   running.push(run);
   return run;
 };
+/** A join has printed that it is up. The member list can show it first: while a blocking `cotal()` runs, nothing reads its text. */
+const holding = (join: Started) => until(() => join.out.includes("holding presence"), 30_000);
 const records = (out: string) => out.split("\n").filter((line) => line.startsWith('{"schemaVersion"')).map((line) => JSON.parse(line) as StreamRecord);
 /** What a change is: whether the feed has a census, and who it observed how. */
 const shape = (data: Census) => JSON.stringify([data.asOf !== null, data.members.map(({ id, name, live, durable }) => [id, name, live, durable])]);
@@ -140,7 +142,7 @@ try {
   check("the feed observes anna on #general and bert on #lounge", seen);
   check("a bare join establishes durable membership without replay", joinedMember("general", "anna")?.durable === true, anna.out);
   check("a bare join establishes the default durable policy on an unregistered channel", joinedMember("lounge", "bert")?.durable === true, bert.out);
-  check("bare durable joins do not retry a missing read ACL", !/no read ACL|boot durable self-join not yet established/.test(anna.out + bert.out), anna.out + bert.out);
+  check("bare durable joins do not retry a missing read ACL", await holding(anna) && await holding(bert) && !/no read ACL|boot durable self-join not yet established/.test(anna.out + bert.out), anna.out + bert.out);
 
   console.log("\nA. a name the space does not have");
   const unknown = cotal("channel", "members", "nosuch", "--json");
@@ -284,7 +286,7 @@ try {
   const dana = started("join", "--name", "dana", "--channel", "team.chat");
   const liveJoin = await until(() => joinedMember("team.chat", "dana")?.live === true, 90_000);
   check("a bare join on a live channel has no durable membership", liveJoin && joinedMember("team.chat", "dana")?.durable === false, dana.out);
-  check("a bare live join has no durable self-join warning", !/no read ACL|boot durable self-join not yet established/.test(dana.out), dana.out);
+  check("a bare live join has no durable self-join warning", await holding(dana) && !/no read ACL|boot durable self-join not yet established/.test(dana.out), dana.out);
   const fernCreds = join(base, "fern.creds");
   const minted = envelope(cotal("auth", "mint", "fern", "--provision", "--allow-subscribe", "team.>", "--allow-publish", "team.build", "--out", fernCreds, "--json").stdout) as
     { result?: { lifecycleUid?: string } } | undefined;
@@ -293,7 +295,7 @@ try {
   const fern = started("join", "--creds", fernCreds, "--lifecycle-uid", fernUid, "--space", SPACE, "--name", "fern", "--channel", "team.>");
   const member = (channel: string) => census(channel)?.members.find((m) => m.name === "fern");
   const online = await until(() => member("team.build")?.durable === true && member("team.chat")?.live === true, 90_000);
-  check("provisioned fern starts a headless join on the channel family", fern.out.includes("holding presence"), fern.out);
+  check("provisioned fern starts a headless join on the channel family", await holding(fern), fern.out);
   const build = member("team.build"), chat = member("team.chat");
   check("while connected, fern is a live and durable member of #team.build", online && build?.live === true && build.durable === true, { build, out: fern.out });
   check("while connected, fern is a live member of #team.chat with no stored copies", chat?.live === true && chat.durable === false, { chat, out: fern.out });

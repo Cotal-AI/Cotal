@@ -4,7 +4,7 @@ import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessR
 import { addressToType, canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, isCotalCloudIdp, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
 import { SIGN_IN_FILE_RESTART, signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
-import type { SpaceRow } from "../space-rows";
+import { accountsHere, type SpaceRow } from "../space-rows";
 import { ACCOUNT_SPACES_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
@@ -157,6 +157,19 @@ export class Accounts extends Store<AccountsState> {
         if (signal.aborted) throw error;
         this.refused(provider, error, file, true, opened ? accessMore : undefined);
       }
+    });
+  }
+
+  /** Take an account off the list that nobody is signed in to any more. One that somebody signed in to meanwhile is signed out like any other. */
+  remove(provider: string): Promise<void> {
+    this.clear(provider);
+    const host = hostOf(provider), target = { provider };
+    return this.app.operations.run(accountKey(provider), { label: `Removing ${host}…`, failure: `Cotal couldn't remove ${host}`, way: "leave" }, async ({ signal }) => {
+      const review = reviewFor(await this.app.bridge.request(logoutReviewRequest(target), { signal }), target);
+      if (review.account.kind !== "absent" || review.spaces.length) return this.ask(provider, review);
+      await this.app.bridge.request(logoutRequest(target, reviewedLogout(review)));
+      await this.settle();
+      if (accountsHere(this.service.get()).some(account => account.mode === "signed-out" && sameProvider(account.idpUrl, provider))) throw new DaemonRefusal("OPERATION_FAILED", "It's still on the list. Restart the background service, then try again.");
     });
   }
 

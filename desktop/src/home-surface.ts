@@ -73,6 +73,11 @@ function readySurface({ service, connects, rows, accounts, appRetries }: HomeInp
   // One space that works doesn't make up for one that doesn't, so that one is named first.
   for (const [cause, rest] of [["unreachable", using.filter(row => row.network === "unreachable")], ["starting", using.filter(row => row.word === "Reconnecting")]] as const) if (rest.length)
     return works ? { ...surfaceOf(cause), title: WAITING_TITLE[cause](rest.length), description: "Cotal keeps trying by itself. Each space below shows how it stands.", action: DASHBOARD } : { ...surfaceOf(cause), ...page };
+  const noticeOf = ({ cloud }: Pick<ComputerAccount, "cloud">): string | undefined => cloud?.state === "retrying" && typeof cloud.notice === "string" && cloud.notice.trim() ? cloud.notice : undefined;
+  const rawSessions = (service.status?.account as { sessions?: unknown } | undefined)?.sessions;
+  const sessions = Array.isArray(rawSessions) ? rawSessions.filter((item): item is Pick<ComputerAccount, "cloud"> => item !== null && typeof item === "object") : [];
+  const cloudNotice = unread || connects && !works ? undefined : [...accounts, ...sessions].map(noticeOf).find(notice => notice !== undefined);
+  if (cloudNotice) return { ...surfaceOf("account-retrying"), description: cloudNotice, ...(works ? { action: DASHBOARD } : page) };
   if (works) return { ...surfaceOf("connected"), action: DASHBOARD };
   const signedOut = accounts.find(isSignedOutComputerAccount);
   if (signedOut && accounts.every(isSignedOutComputerAccount)) return { ...surfaceOf("signed-out"), action: signIn(signedOut.idpUrl) };

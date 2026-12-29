@@ -44,7 +44,7 @@ export const CONNECTION_COPY = {
 } as const;
 
 export type SurfaceCause = "checking" | "connected" | "no-app" | "apps-failed" | "no-space" | "account-only" | "starting" | "offline" | "unreachable" | "service-unreachable" | "service-removed" | "service-starting" | "service-stopping" | "updating" | "update-failed"
-  | "service-silent" | "service-not-running" | "disk-full" | "accounts-unread" | "sign-in" | "computer-removed" | "stopped" | "not-set-up" | "signed-out" | "spaces-need-you" | "needs-fix";
+  | "service-silent" | "service-not-running" | "disk-full" | "accounts-unread" | "account-retrying" | "sign-in" | "computer-removed" | "stopped" | "not-set-up" | "signed-out" | "spaces-need-you" | "needs-fix";
 
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
 
@@ -69,6 +69,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   "update-failed": { word: "Needs you", title: "Cotal couldn't finish updating", description: "Restart the background service to finish it." },
   "disk-full": { word: "Needs you", title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", mark: "disk is full" },
   "accounts-unread": { word: "Needs you", title: "Cotal can't read your saved accounts", description: "Cotal couldn't read the accounts saved on this computer.", mark: "can't read" },
+  "account-retrying": { word: "Reconnecting", title: "Reconnecting your account", description: "Cotal asks again by itself.", mark: "Reconnecting" },
   "sign-in": { word: "Needs you", title: "Sign in to keep this computer connected", description: "Approve this computer in your browser to keep managing its spaces.", mark: "Sign in" },
   "computer-removed": { word: "Needs you", title: "Sign in to keep this computer connected", description: "This computer was removed from your account. Sign in to add it back.", mark: "Sign in" },
   stopped: { word: "Needs you", title: "The background service is stopped", description: "Start it to manage agents on this computer.", mark: "stopped" },
@@ -84,8 +85,9 @@ export function surfaceOf(cause: SurfaceCause): SurfaceState {
 }
 
 /** The word beside the computer in the sidebar, where a plainer one than Working, Reconnecting or Needs you says how it is. */
-const SIDEBAR_WORD: Partial<Record<SurfaceCause, string>> = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not connected", "signed-out": "Signed out" };
-export const sidebarWord = ({ cause, word }: SurfaceState): string => SIDEBAR_WORD[cause] ?? word;
+const SIDEBAR_WORD: Partial<Record<SurfaceCause, string>> = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not set up", "signed-out": "Signed out" };
+/** Before the first sign-in the background service can run already, so the word names what is missing. */
+export const sidebarWord = ({ cause, word, action }: SurfaceState & { action?: { step: string } }): string => cause === "not-set-up" && action?.step === "sign-in" ? "Not signed in" : SIDEBAR_WORD[cause] ?? word;
 
 /** The title when spaces need the person: `working` says a space beside them is connected. */
 export function spacesNeedYouTitle(count: number, working: boolean): string {

@@ -1018,7 +1018,7 @@ async function finalizeDaemonIdpSignOut(opts: {
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
     if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
       throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, native: { detail: result }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
-    if ("localLogin" in result) account.signedIn();
+    if ("localLogin" in result) account.signedIn(opts.finishHere && normalized, Boolean(opts.finishHere));
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
       account.signedIn(normalized, !local && !result.serverRevoked);
@@ -1375,7 +1375,7 @@ export async function runStoppedDaemonLogout(opts: {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
         beginLogout: async () => () => {},
-        signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
+        signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home, signedOutIdp); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
       return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {

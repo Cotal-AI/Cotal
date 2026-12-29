@@ -1,8 +1,11 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { CREDENTIAL_LIFETIMES, DEV_OWNER, RUN_DRIVER_CURRENT_GRANT_COMMANDS, createSpaceAuth, credsClaims, environmentBootstrapActor,
   mintAccountCensusCreds, mintConnectionEvictorCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, permissionsFor,
   remoteManagerActors, runMediatorGrants, sessionTransferActor, type MintOpts, type Profile } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const space = "census", owner = `u_${"a".repeat(26)}`;
 const instanceId = mintLifecycleUid(), lifecycleUid = mintLifecycleUid();
 const actors = remoteManagerActors(instanceId);
@@ -78,3 +81,4 @@ for (const placement of [undefined, { instanceId }]) {
   const expected = [...checkedCommands.filter(command => placement || command !== "resolve-cwd"), ...Object.keys(independentMediatorCommands)];
   assert.deepEqual([...commands].sort(), expected.sort(), placement ? "placed mediator" : "unplaced mediator");
 }
+emitSentinel({ passed: counted.cells(), failed: 0 });

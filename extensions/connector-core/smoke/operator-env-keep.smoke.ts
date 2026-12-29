@@ -93,6 +93,18 @@ for (const witness of [
     `the census did not see ${witness} being assigned, so its "no conflicts" result is not evidence of anything`,
   );
 
+// Connectors name their constants alike, so each file's own declaration has to win. Where a file uses a constant that it
+// does not declare and that has two names, the census must refuse rather than take one of them.
+const alike = [
+  { file: "one/src/session.ts", body: `const CONTINUE = "COTAL_ONE_CONTINUE";\nenv[CONTINUE] = id;` },
+  { file: "two/src/session.ts", body: `const CONTINUE = "COTAL_TWO_CONTINUE";\nreturn { [CONTINUE]: id };` },
+];
+assert.deepEqual([...perSpawnAssignments(alike, alike)], [["COTAL_ONE_CONTINUE", "one/src/session.ts"], ["COTAL_TWO_CONTINUE", "two/src/session.ts"]]);
+assert.throws(
+  () => perSpawnAssignments(alike, [{ file: "three/src/launch.ts", body: `import { CONTINUE } from "../../one/src/session.js";\nenv[CONTINUE] = id;` }]),
+  /bound to the constant CONTINUE .*three\/src\/launch\.ts does not settle/,
+);
+
 console.log(
   `operator-env-keep smoke: ${assigned.size} per-spawn COTAL_ names found across the connectors, ` +
     `${OPERATOR_ENV_KEEP.length} keep-list names, 0 conflicts, ` +

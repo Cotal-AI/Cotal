@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ModelCatalog, ModelInfo } from "@cotal-ai/core";
+import { NO_FILE_WATCHER } from "./file-watchers.js";
 
 /**
  * The 2.x catalog read runs a private `opencode serve --stdio`, OpenCode's parent-managed server:
@@ -58,7 +59,7 @@ export function projectModels2(reply: unknown): ModelInfo[] {
 export function listOpenCode2Models(bin: string, env: NodeJS.ProcessEnv): Promise<ModelCatalog> {
   const password = randomBytes(32).toString("base64url");
   // The password rides the environment only, never argv, where any local user could read it.
-  const child = spawn(bin, SERVE_ARGS, { env: { ...env, OPENCODE_SERVER_PASSWORD: password }, detached: process.platform !== "win32", windowsHide: true });
+  const child = spawn(bin, SERVE_ARGS, { env: { ...env, ...NO_FILE_WATCHER, OPENCODE_SERVER_PASSWORD: password }, detached: process.platform !== "win32", windowsHide: true });
   const stage = { waitingFor: "the server to start" };
   const deadline = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
   return readCatalog(child, password, deadline, stage).then(

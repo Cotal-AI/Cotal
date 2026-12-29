@@ -9,14 +9,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
-import { decide, openConnection, operationId, person, pin, policyModule, reply, revision, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
+import { decide, openConnection, operationId, person, pin, policyModule, reply, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { assignment, child, effectFixture, fact, worker } from "./channel-tag-decision-effects.js";
 import { native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { neutralSave, processSaveScenario, type SaveProcessInput } from "./_channel-tag-save-process.js";
 import { savedEffectCells } from "./_channel-tag-saved-effects.js";
 
-const nextRevision = "9007199254740994";
 export const eventHeader = "Cotal-Tag-Transition";
 
 export async function retained(f: Fixture, from: number) {
@@ -46,6 +45,7 @@ export async function retained(f: Fixture, from: number) {
 async function atomicSave(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { f } = await effectFixture(broker, account, neutralSave);
   try {
+    const revision = "9007199254740993", nextRevision = "9007199254740994";
     await f.editPolicy({ revision });
     const original = await f.register(person, revision);
     const before = await f.read();

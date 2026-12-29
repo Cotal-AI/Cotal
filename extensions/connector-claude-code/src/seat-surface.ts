@@ -35,6 +35,7 @@ export interface ClaudeWorkerHandle {
   handleHook(ev: HookEvent, ctx: { signal: AbortSignal }): Promise<Record<string, unknown>>;
   onHookReply(ev: HookEvent, delivered: boolean, handoff: boolean): void;
   session(): string | undefined;
+  savedChat?(directory: unknown): { sessionId: string; store: string } | undefined;
   quiesce(): QuiesceReply;
   /** Validate and refuse a fork request without starting a transcript read. */
   onQuiescedForkSource?(frame: Record<string, unknown>): Record<string, unknown>;

@@ -210,6 +210,9 @@ the CLI reads which manager the exchange picked, keeps none of that view, and pi
 that manager. If it has stopped by the time you answer, the launch is refused and goes to no other
 manager. A command that cannot ask, or one with `--json`, does not ask.
 
+After `cotal down --preserve-state`, a folder-only checkpoint can resume in the Manager's default
+workspace folder. Git checkpoints follow the [working tree restore rules](cli-backups.mdx#seat-checkpoint-restoration).
+
 On a user-auth mesh that runs elsewhere, a spawn in this terminal provisions its agent with your
 login, through the agent-provisioning endpoint the mesh advertises. A mesh that advertises none is
 refused in one line. The line names the remedies: ask the mesh operator to advertise one, run the

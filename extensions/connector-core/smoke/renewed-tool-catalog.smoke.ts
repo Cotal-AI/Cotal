@@ -9,6 +9,7 @@ import { CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, provisionAgent
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { currentToolConfig, cotalToolSpecs, MeshAgent, registerCotalTools } from "../src/index.js";
 import { askOwnLiveRight } from "../src/live-rights-client.js";
+import { sessionLiveRights } from "../src/session-capabilities.js";
 import { deriveOwnerToken, grantManagedActor, newActorToken, startAuthService } from "../../../implementations/auth/dist/index.js";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { bootDeliveryDaemon } from "../../../implementations/manager/smoke/_boot-delivery.js";
@@ -169,6 +170,30 @@ try {
   check("A tool on a fixed catalog reports the capability removed from its session", refused.isError === true &&
     refused.text === "This session's current grant does not include artifacts.", refused);
   await checkScope([], []);
+  if (useWatch && !useAsk) {
+    const starts = ["cotal_persona", "cotal_personas", "cotal_spawn"];
+    const tagTool = async () => (await client!.listTools()).tools.some(tool => tool.name === "cotal_tags");
+    const until = async (reached: () => boolean | Promise<boolean>) => {
+      const deadline = Date.now() + 4_000;
+      while (!await reached() && Date.now() < deadline) await delay(20);
+      return reached();
+    };
+    const same = async (expected: string[]) => JSON.stringify(await visible()) === JSON.stringify(expected);
+    await checkScope(["spawn", "tags"], starts);
+    check("A sign-in with tags is offered the tags tool", await until(tagTool), latest);
+    unavailable = true;
+    releaseWatch?.();
+    check("The session's current rights cannot be read", await until(() => sessionLiveRights(agent!) === "unavailable"));
+    check("While current rights cannot be read, the sign-in keeps its start tools and its tags tool", await same(starts) && await tagTool(),
+      { gated: await visible(), tags: await tagTool() });
+    unavailable = false;
+    scope = ["spawn"];
+    revision++;
+    releaseWatch?.();
+    check("An answer without tags removes the tags tool and keeps the start tools",
+      await until(async () => sessionLiveRights(agent!) !== "unavailable" && !await tagTool()) && await same(starts) && latest?.scope.includes("tags") === true,
+      { gated: await visible(), tags: await tagTool(), bearer: latest?.scope });
+  }
   if (useWatch) {
     unavailable = true;
     releaseWatch?.();

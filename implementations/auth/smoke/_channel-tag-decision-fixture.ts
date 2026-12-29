@@ -20,7 +20,9 @@ export const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
 export const memberKey = JSON.stringify(person.id);
 export const agentLink = { member: person.id, id: `ag_${"a".repeat(26)}`, link: "link-1" };
 export const operationId = "00000000-03e8-7000-8000-000000000001";
-export const revision = "9007199254740993";
+export const revision = "900719925474093";
+export const previousRevision = String(BigInt(revision) - 1n);
+export const nextRevision = String(BigInt(revision) + 1n);
 const existing = { v: 1, object: { kind: "channel", id: "build" }, tag: "team:ops", writerOwner: person.id, addedBy: person, addedAt: 850 };
 export const policy = {
   v: 1, revision,
@@ -146,6 +148,10 @@ export async function fixtureAudit(manager: JetStreamManager, account: string, s
 export function limitsFor(seed?: Seed) {
   return { maxMessages: seed?.maxRetainedMessages ?? 64, maxBytes: seed?.maxRetainedBytes ?? 48 * 1024 * 1024,
     maxMessageSize: seed?.maxHeadBytes ?? 512 * 1024, duplicateWindow: seed?.duplicateWindow };
+}
+
+export function oneEndRetainedBytes(space: string, previous: number, maxHeadBytes: number): number {
+  return previous + maxHeadBytes + Buffer.byteLength(`$KV.cotal_tag_operations_${space}.entry.v1`) + 34;
 }
 
 export async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount, seed?: Seed) {

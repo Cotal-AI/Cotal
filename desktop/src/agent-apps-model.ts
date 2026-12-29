@@ -105,7 +105,7 @@ export interface AppStatus {
  *  makes that question needless, unless the person had already said yes to it (`agreed`) and it didn't work. */
 export function appStatus(app: AgentApp, platform: string, replace?: string, agreed = false): AppStatus {
   // Installing it here would lead nowhere, so nothing is offered, also where it is installed.
-  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, Cotal can't start ${app.title} agents. Start them yourself in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}. The other apps in this list don't need it.` };
+  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, Cotal can't start ${app.title} agents. Start them yourself in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}. Use another app in this list instead.` };
   const version = app.version ? `, version ${app.version}` : "";
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
@@ -166,15 +166,6 @@ export const appManagementRefusals: Partial<Record<string, AppManagement>> = {
   APP_OTHER_COPY: "other-copy", APP_VERSION_CONFLICT: "version-conflict", APP_OLDER_SERVICE: "older-service",
   APP_FOREGROUND: "foreground", APP_UNRECORDED_SERVICE: "unrecorded-service", APP_NO_USER_SERVICES: "no-user-services", APP_OWNER_CHECKING: "checking",
 };
-/** Why the background service can't use every app that is installed yet. */
-export type PickupWait = "agents-running" | "unconfirmed" | "apps-changing";
-/** What the service said about finding the apps. Nothing where it didn't say. */
-export function pickupOf(value: unknown): { readonly wait?: PickupWait } | undefined {
-  const { state, reason } = (value ?? {}) as { state?: unknown; reason?: unknown };
-  if (state === "refreshed") return {};
-  return state === "pending" ? { wait: reason === "agents-running" || reason === "apps-changing" ? reason : "unconfirmed" } : undefined;
-}
-
 /** What a change to an app ended with. What the row says about it is worked out anew from what is known now. */
 export interface Done {
   readonly did: "installed" | "updated" | "signed in" | "chats" | "maintenance-update" | "removed";
@@ -183,12 +174,10 @@ export interface Done {
   readonly pathAdded?: string;
   /** The space that the person's chats were set up for. */
   readonly space?: string;
-  /** The service said that it can use the app, after the install or later. */
-  readonly found?: boolean;
 }
 
 /** What a row says for as long as the app stays what it was when the change ended. */
-export function finishedMessage(app: AgentApp, { did, pathAdded, space, found, version }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
+export function finishedMessage(app: AgentApp, { did, pathAdded, space, version }: Done, { management, owner, usable }: { management?: AppManagement; owner?: ServiceOwner; usable?: boolean } = {}): string {
   const { title } = app, uv = usesUv(app);
   if (did === "maintenance-update") return `${title} is now at version ${version}.`;
   if (did === "removed") return `${title} was removed from this computer.`;
@@ -198,12 +187,8 @@ export function finishedMessage(app: AgentApp, { did, pathAdded, space, found, v
   const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to ${pathAdded === "your user PATH" ? pathAdded : `PATH in ${pathAdded}`}.` : "";
   // Its row says what is in the way of its agents, so nothing is promised here.
   if (app.obstacle) return `${said}${path}`;
-  const waits = management === "service" ? wait : undefined;
-  if (waits === "agents-running") return `${said} ${uv ? "The background service can’t pick it up while agents are running." : "Your spaces can use it once the running agents finish."}${path}`;
-  if (waits === "apps-changing") return `${said} Your spaces can use it once Cotal is done with the other agent apps.${path}`;
-  if (waits) return `${said} Cotal couldn't confirm that the background service can use it. Choose Check again.${path}`;
-  // A sign-in shows the account and not the service, so only what this app's own service said of the app can add that it is ready.
-  return `${did === "signed in" && (management === "local" || management === "service" && found) ? `${title} is ready.` : said}${path}`;
+  // A sign-in shows the account and not the spaces, so only what the agent hosts here say of the app can add that it is ready.
+  return `${did === "signed in" && (management === "local" || management === "service" && usable) ? `${title} is ready.` : said}${path}`;
 }
 
 /** Where Install downloads from, said before the click: the executables when they are not the app's

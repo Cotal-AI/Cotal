@@ -75,6 +75,7 @@ export * from "./endpoint-invoke.js";
 export * from "./endpoint-work.js";
 export * from "./run-journal.js";
 export * from "./endpoint-action.js";
+export * from "./broker-away.js";
 export * from "./endpoint-goaleff.js";
 export * from "./endpoint-epname.js";
 export * from "./endpoint-effects.js";

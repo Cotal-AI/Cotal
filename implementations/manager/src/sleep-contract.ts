@@ -12,6 +12,14 @@ const identity = {
 } as const;
 const milliseconds = () => ({ type: "integer", minimum: 0 }) as const;
 
+export const STOP_KEEP_CHAT_OUTPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["name", "lifecycleUid", "stopped"],
+  properties: { ...identity, stopped: { const: true }, savedChat: {
+    type: "object", additionalProperties: false, required: ["title", "handle"],
+    properties: { title: { const: "Saved conversation" }, handle: { type: "string", pattern: "^ncs1_[A-Za-z0-9_-]{24,96}$" } },
+  } },
+} as const;
+
 export const SLEEP_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,

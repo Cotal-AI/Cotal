@@ -262,6 +262,8 @@ export class Updates extends Store<UpdatesState> {
     this.set({ opened: undefined, asking: undefined });
     const looked = await this.app.operations.run(KEY, { label: "Checking for updates…", failure: "Cotal couldn't check for updates", way: "leave" }, async () => {
       let accepted = false;
+      // Linux: only the first answer says whether the system updates this copy, and a refused request is told by that.
+      if (this.linux && !this.get().app) await this.look(false).catch(() => undefined);
       if (this.system) await this.ofSystem("check", async () => { accepted = await this.look(true); });
       else accepted = await this.look(true);
       if (accepted) { this.app.operations.dismiss("move"); this.set({ tried: false }); }

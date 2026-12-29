@@ -18,6 +18,8 @@ A package is an [Agent Plugins](https://agent-plugins.org) folder with a `plugin
 | `cotal library remove <name[@version]>` | Remove an added package from the library. Agents using it keep their copy. |
 | `cotal library export <name[@version]> <folder>` | Write a copy under the destination folder. |
 
+`cotal library` also names a package that cannot be used, with its problems. `--json` lists those under `refused`. The other packages stay usable. An agent that asks for a package that cannot be used is refused at its start, and the refusal gives the reason.
+
 ## One agent's selection
 
 Run `cotal agent selection <agent>` on the computer that runs the agent. It shows the requested revision and the application's report, including any personal copy it still offers.
@@ -34,6 +36,10 @@ Use `--json` for either command. Use [persona fields](agent-files.mdx#skill-stac
 Your signed-in client can read the library and choose skills for your own agents on a computer you
 registered. The client needs the explicit `agent-skills` scope for that computer's Manager. An
 existing sign-in does not gain this scope. On an older Manager, use the commands on the computer.
+
+The computer checks your right with the sign-in service at every request. If that service does not
+answer within five seconds, the request is refused as `unavailable`. Read the selection before you
+send a change again.
 
 Run [`cotal host skills deny`](cli-agents-reference.mdx#host-skills) there to block adding and
 changing. Reading and switching off stay possible. A remote change to a sleeping agent takes

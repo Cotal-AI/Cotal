@@ -1,6 +1,5 @@
-import { runningAgentNamesInSpaces } from "../agents";
 import { failureOf } from "../failures";
-import { Bridge, uncertain } from "../lib/bridge";
+import { Bridge, codeOf, uncertain } from "../lib/bridge";
 import type { Native } from "../lib/native";
 import { Operations, type Page } from "../lib/operations";
 import { Store } from "../lib/store";
@@ -74,6 +73,7 @@ export class App implements Context {
   /** What the service had said when the open question was asked, or "none" where none answered. Unset while that isn't known. */
   private askedAbout: Status | "none" | undefined;
   private failedService: unknown;
+  private denied: unknown;
   private lookedOnce = false;
   /** What the service last said runs here. */
   private listed: string | undefined;
@@ -111,7 +111,7 @@ export class App implements Context {
       this.accounts.readSignInFile();
       this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble();
       if (programRemoved(this.service.get().error)) void this.fixes.takeOverRemoved();
-      this.askForSpaces(); this.readPresence(); this.countAgents();
+      this.askForSpaces(); this.readPresence();
     });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts, stops or
@@ -146,9 +146,10 @@ export class App implements Context {
     return row !== undefined && sameProvider(row.provider ?? COTAL_CLOUD_IDP, link!.provider) && (row.catalogId ?? row.space) === link!.space;
   }
 
-  tell(text: string, problem = false, command?: string): void {
+  tell(text: string, problem = false, command?: string): number {
     const others = this.window.get().notices.filter(notice => notice.text !== text).slice(-2);
     this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
+    return this.notices;
   }
   untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
 
@@ -288,12 +289,6 @@ export class App implements Context {
     if (phase !== "ready") return;
     this.listed = listing(status);
     if (before !== undefined && before !== this.listed && this.window.get().page === "settings") void this.service.look();
-  }
-
-  /** The service finds new agent apps only once no agent runs that would lose it. */
-  private countAgents(): void {
-    const { phase, status } = this.service.get();
-    this.apps.observe(phase === "ready" && status ? runningAgentNamesInSpaces(status)?.length : undefined);
   }
 
   /** The person came back to the window. */
@@ -468,7 +463,7 @@ export class App implements Context {
   /** Connection links the person opened. A link fills in what to do and never does it by itself. */
   private receive(urls: string[]): void {
     if (!urls.length) return;
-    if (urls.length > 1) return this.tell("Open one connection link at a time.", true);
+    if (urls.length > 1) { this.tell("Open one connection link at a time.", true); return; }
     try {
       const { idp, space } = onboardingLink(urls[0]!), provider = canonicalProvider(idp);
       this.window.set({ link: { provider, ...(space ? { space } : {}) } });
@@ -488,12 +483,15 @@ export class App implements Context {
     if (this.operations.running().some(operation => operation.key === "fix")) return;
     const { phase, error, overdue, status } = this.service.get(), operation = this.operations.of("service");
     const failed = operation?.state === "failed" ? operation.error : undefined;
+    // A folder on this computer kept something from being done. What the row can't say, the look names.
+    const denied = Object.values(this.operations.get().all).find(({ state, error }) => state === "failed" && codeOf(error) === "PERMISSION_DENIED")?.error;
     const connectors = refusedConnectors(status).join();
     const now = phase === "problem" ? error instanceof Error ? error.message : String(error) : overdue && !notRunning(error) ? "overdue" : phase !== "ready" ? undefined
       : status?.recovery != null ? "recovery" : connectors ? `connectors: ${connectors}` : this.apps.get().management === "other-copy" ? "other-copy" : "";
-    const fresh = now !== undefined && now !== this.trouble && (now !== "" || !this.lookedOnce || this.trouble !== undefined || this.fixes.of() !== undefined) || failed !== undefined && failed !== this.failedService;
+    const fresh = now !== undefined && now !== this.trouble && (now !== "" || !this.lookedOnce || this.trouble !== undefined || this.fixes.of() !== undefined) || failed !== undefined && failed !== this.failedService || denied !== undefined && denied !== this.denied;
     this.trouble = now;
     this.failedService = failed;
+    this.denied = denied;
     if (phase === "ready") this.lookedOnce = true;
     if (fresh) void this.fixes.watch();
   }

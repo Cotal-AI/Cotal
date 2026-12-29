@@ -105,14 +105,19 @@ def on_session_start(*args: Any, **kwargs: Any) -> None:
 
 
 def pre_llm_call(*args: Any, **kwargs: Any) -> None:
-    journal.model_called(str(kwargs.get("platform") or ""), str(kwargs.get("sender_id") or ""), str(kwargs.get("session_id") or ""))
-    relay("pre_llm_call")
+    session = str(kwargs.get("session_id") or "")
+    journal.model_called(str(kwargs.get("platform") or ""), str(kwargs.get("sender_id") or ""), session)
+    if _own_review():
+        return
+    _failed_sessions.discard(session)
+    relay("pre_llm_call", session=session)
 
 
 def pre_tool_call(*args: Any, **kwargs: Any) -> None:
     name, inp = _extract_tool(args, kwargs)
     approvals.tool_started(name, str(kwargs.get("tool_call_id") or ""))
-    relay("pre_tool_call", tool_name=name, tool_input=inp)
+    if not _own_review():
+        relay("pre_tool_call", tool_name=name, tool_input=inp)
 
 
 def pre_approval_request(*args: Any, **kwargs: Any) -> None:
@@ -126,12 +131,49 @@ def post_approval_response(*args: Any, **kwargs: Any) -> None:
 
 
 def post_llm_call(*args: Any, **kwargs: Any) -> None:
-    journal.model_answered(str(kwargs.get("platform") or ""), str(kwargs.get("session_id") or ""), kwargs.get("assistant_response"))
-    relay("post_llm_call")
+    session = str(kwargs.get("session_id") or "")
+    journal.model_answered(str(kwargs.get("platform") or ""), session, kwargs.get("assistant_response"))
+    if not _own_review():
+        relay("post_llm_call", session=session)
 
 
 def on_session_end(*args: Any, **kwargs: Any) -> None:
-    relay("on_session_end")
+    if not _own_review():
+        relay("on_session_end", session=str(kwargs.get("session_id") or ""))
+
+
+def _own_review() -> bool:
+    """Hermes reviews a chat by itself now and then, in a turn of its own under that chat's session id. It can run
+    beside the chat's next turn, so nothing of it is relayed as that turn's. Seen with Hermes 0.19.0: the review fires
+    every hook here, answered or refused, while its requests for a title or a summary fire none."""
+    try:
+        from tools.skill_provenance import is_background_review
+    except ImportError:
+        return False
+    return bool(is_background_review())
+
+
+# The chats whose last model request failed, by Hermes's session id.
+_failed_sessions: set[str] = set()
+
+
+def api_request_error(*args: Any, **kwargs: Any) -> None:
+    """A model request failed, once per attempt. Relays why, and whether Hermes sends it again."""
+    if _own_review():
+        return
+    session = str(kwargs.get("session_id") or "")
+    _failed_sessions.add(session)
+    status, tried, limit = (kwargs.get(k) for k in ("status_code", "retry_count", "max_retries"))
+    retry = bool(kwargs.get("retryable")) and isinstance(tried, int) and isinstance(limit, int) and tried + 1 < limit
+    relay("api_request_error", session=session, reason=str(kwargs.get("reason") or ""), status=status if isinstance(status, int) else None, retry=retry)
+
+
+def api_request_answered(*args: Any, **kwargs: Any) -> None:
+    """The model answered a request. Relayed only for a chat's first answer after a failed one."""
+    session = str(kwargs.get("session_id") or "")
+    if session in _failed_sessions and not _own_review():
+        _failed_sessions.discard(session)
+        relay("api_request_answered", session=session)
 
 
 # ---- event journal (see journal.py); each record wakes the sidecar's reader -----------------

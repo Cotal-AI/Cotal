@@ -82,7 +82,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.reconnecting = true;
     hostState.turnActive = false;
     hostState.driving = false;
-    hostState.nativeTreePreserved = preserveInstance;
+    hostState.hostRun = false;
     noteGiven(hostState);
     releaseUnansweredSteers();
     if (!preserveInstance) {
