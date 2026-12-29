@@ -595,13 +595,15 @@ single generation is claimed, `up` puts each admitted seat's captured bytes back
 costs nothing for the same reason a gate failure does: no claim has been made and nothing has
 started.
 
-A restore never moves or replaces the destination's own control directory. Promotion replaces the
-entire seat working directory, so restore refuses a seat whose `cwd` holds a `.cotal/` directory
-directly or contains the workspace being resumed. The check runs before that seat is staged and
-before any working tree moves. The refusal names the control directory and asks you to give the
-seat a working tree that is not a workspace root and does not contain the workspace being resumed.
+A folder-only checkpoint leaves the working folder in place. The folder must already exist and can
+be the Manager's workspace root with its `.cotal/` directory. Resume places any captured session
+files and claims custody as usual.
 
-Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
+A Git checkpoint replaces the entire working directory. Before staging it, restore refuses if the
+working directory holds its own `.cotal/` or would move the active workspace's `.cotal/` aside. The
+refusal names the control directory.
+
+Each Git working tree is staged beside its own `cwd`, in `<cwd>.incoming`:
 
 1. every recorded digest is verified again over the files as they are now;
 2. the bundle is cloned into `<cwd>.incoming`, which is refused when that path already exists;
@@ -612,7 +614,7 @@ Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
    worktree, and `--allow-empty` is why a seat with a clean tree is still restorable;
 5. the untracked archive is extracted.
 
-Every seat stages before any seat is promoted. Promotion moves an existing `cwd` aside to
+Every Git working tree is staged before any is promoted. Promotion moves an existing `cwd` aside to
 `<cwd>.superseded.<timestamp>` and renames the staging directory into place, then puts the session
 pointer and store files where the destination's connector reads them, then re-reads
 `git status --porcelain` in the promoted tree and compares it to the status the checkpoint recorded.
