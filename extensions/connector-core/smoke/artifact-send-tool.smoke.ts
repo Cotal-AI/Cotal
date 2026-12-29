@@ -309,8 +309,8 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   check("the peer reads the text, the digest and the ref in the direct message, and fetches the same bytes with them",
     mail.includes("For you.") && mail.includes(`${digest} ref ${ref}`) && !got.isError && readFileSync((got.structured as { path: string }).path).equals(bytes), { mail, got });
   const elsewhere = await toolFor(stranger, readerEnv, "cotal_artifact_fetch")({ digest, ref }), unclear = await fetch({ digest, ref, channel });
-  check("another agent that holds the digest and the ref cannot fetch it, and a fetch names a channel or a ref",
-    elsewhere.isError === true && /nothing is shared with you under that ref/.test(elsewhere.text) && unclear.isError === true && /exactly one of channel and ref/.test(unclear.text), { elsewhere, unclear });
+  check("another agent that holds the digest and the ref cannot fetch it, and a fetch that names a channel and a ref is refused",
+    elsewhere.isError === true && /nothing is shared with you under that ref/.test(elsewhere.text) && unclear.isError === true && /give a channel or a ref, not both/.test(unclear.text), { elsewhere, unclear });
 
   const seat = join(dir, "started-in");
   mkdirSync(seat, { recursive: true });
