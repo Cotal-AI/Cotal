@@ -230,7 +230,7 @@ export function prepareShippedCopies(pins: readonly PackagePin[]) {
       store: () => { storePackage(files, pkg); },
     });
   }
-  for (const pin of pins) if (!copies.has(storedPackageDir(pin))) refuseNamed(refused, pin.package);
+  for (const pin of pins) if (!copies.has(storedPackageDir(pin)) && !storedPackage(pin)) refuseNamed(refused, pin.package);
   return copies;
 }
 

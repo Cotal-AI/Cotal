@@ -60,6 +60,20 @@ async function checkDamagedShippedPackage(): Promise<void> {
     cpSync(join(home, "skill-packages", name), folder, { recursive: true });
   }
   assert.deepEqual(failures, []);
+
+  // A package with an intact stored copy stays usable beside one that still needs its shipped copy.
+  const pins = ["coding-skills", "general-skills"].map((wanted) => {
+    const { version, checksum } = library.libraryPackages().find(({ package: pkg }) => pkg.name === wanted)!.package;
+    return { package: wanted, version, checksum };
+  });
+  assert.deepEqual(pins.map((pin) => library.storedPackage(pin)?.name), ["coding-skills", undefined]);
+  rmSync(join(installed, "skill-packages", "coding-skills", "plugin.json"));
+  assert.deepEqual(library.readLibrary().refused.map(({ name: refused }) => refused), ["coding-skills"]);
+  const { dir, view } = start({ skills: [] }), allowed = async () => () => {};
+  const changed = await seats.changeSeatSkillsGuarded(dir!, view.revision, { add: pins }, { beforeRead: allowed, beforeWrite: allowed, writing: () => {} });
+  assert(changed.ok);
+  assert.deepEqual(changed.stored.selection.skills, pins);
+  assert.equal(library.storedPackage(pins[1]!)?.name, "general-skills");
   assert(start(alone).guided);
 }
 
