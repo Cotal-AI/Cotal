@@ -1,5 +1,79 @@
 # cotal-ai
 
+## 0.249.2
+
+### Patch Changes
+
+- 856ebee: On a computer where Cotal came with the desktop app, agents can now use Cotal's skills and Operating Models. The app was missing their texts.
+- 822eed5: An agent app you install in the app can be used in your spaces right away, also while other agents run. Cotal no longer restarts the background service for it, and no longer says to wait until the running agents finish.
+- @cotal-ai/manager@0.249.2
+  - @cotal-ai/connector-core@0.249.2
+  - @cotal-ai/auth@0.249.2
+  - @cotal-ai/cli@0.249.2
+  - @cotal-ai/delivery@0.249.2
+  - @cotal-ai/registry@0.249.2
+  - @cotal-ai/runtime@0.249.2
+  - @cotal-ai/core@0.249.2
+  - @cotal-ai/owner-session@0.249.2
+  - @cotal-ai/seat@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- Updated dependencies [b1acd26]
+  - @cotal-ai/connector-core@0.249.1
+  - @cotal-ai/manager@0.249.1
+  - @cotal-ai/auth@0.249.1
+  - @cotal-ai/cli@0.249.1
+  - @cotal-ai/delivery@0.249.1
+  - @cotal-ai/registry@0.249.1
+  - @cotal-ai/runtime@0.249.1
+  - @cotal-ai/core@0.249.1
+  - @cotal-ai/owner-session@0.249.1
+  - @cotal-ai/seat@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f012785: If several people share your mesh, update to 0.243.0 or later. Older versions can show one person's agent the tool inputs and results of another person's agent.
+
+### Patch Changes
+
+- 503adb9: A computer's report to its account now carries two codes, so that the account can show the Cotal installations of one machine together. They are made from the system's machine ID and the account. They don't reveal the ID, differ for every account and grant nothing.
+- c83b9ec: On Windows, a failed start of the background service no longer turns its automatic start off when it was on and nobody had stopped the service. The next update then brings the service back by itself.
+- 25f995b: On Linux with the Cotal app, `cotal` in a terminal runs the app's command also when npm 12 installed a second copy of Cotal beside it. npm 12 skips Cotal's install scripts, and until now the npm copy then ran instead of the app. A copy from the shell installer still runs itself.
+- 4b348bc: An update of the Cotal app on Windows now waits up to 10 seconds for a `cotal` command that is running at that moment, instead of refusing at once. A program that still runs from the installation after that is named, as before, and nothing is changed.
+- Updated dependencies [503adb9]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [e71b0bf]
+  - @cotal-ai/auth@0.249.0
+  - @cotal-ai/manager@0.249.0
+  - @cotal-ai/connector-core@0.249.0
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/delivery@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/cli@0.249.0
+  - @cotal-ai/registry@0.249.0
+  - @cotal-ai/runtime@0.249.0
+  - @cotal-ai/owner-session@0.249.0
+  - @cotal-ai/seat@0.249.0
+
 ## 0.248.0
 
 ### Minor Changes

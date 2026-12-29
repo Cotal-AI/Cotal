@@ -43,13 +43,6 @@ case "$1" in
     if [ -n "$STUB_REFUSE" ]; then echo "[cotal-connector] plugin loaded" >&2; echo "[cotal-connector] $STUB_REFUSE" >&2; exit 1; fi
     if [ "$STUB_MODEL_MISSING" = 1 ]; then echo '${OPENCODE_MODEL_MISSING}' >&2; exit 1; fi
     if [ "$STUB_SIGNED_OUT" = 1 ]; then echo '${OPENCODE_SIGNED_OUT}' >&2; exit 1; fi
-    if [ "$STUB_HEALTHY" = 1 ]; then
-      shift
-      exec '${process.execPath}' -e 'const args = process.argv.slice(1); require("node:http").createServer((req, res) => {
-        res.writeHead(req.url === "/global/health" && req.headers.authorization ? 200 : 503).end();
-      }).listen(Number(args[args.indexOf("--port") + 1]), "127.0.0.1");
-      setTimeout(() => console.log("[cotal-session] stub-session"), 125000);' -- "$@"
-    fi
     if [ -n "$STUB_DELAY" ]; then trap 'kill $! 2>/dev/null; exit 0' TERM; sleep "$STUB_DELAY" & wait; fi
     if [ -n "$STUB_ENDS" ]; then
       echo "[cotal-session] stub-session"; sleep 1
@@ -183,9 +176,9 @@ try {
     expect(up && existsSync(saidFile) && !l.out().includes("OpenCode ended after") && !l.out().includes("OpenCode exited before") && !l.out().includes(OPENCODE_UNLOADED), l.out());
   });
 
-  await check("OpenCode 1 starts past two minutes and reports the wait", async () => {
+  await check("OpenCode 1 starts past two minutes, though its server answers nothing until then, and reports the wait", async () => {
     expect(opencodeBootTimeoutMs(1) === 400_000 && opencodeBootTimeoutMs(2) === 120_000 && OPENCODE_READINESS_TIMEOUT_MS === 405_000, { readiness: OPENCODE_READINESS_TIMEOUT_MS });
-    const slow = launch({ STUB_HEALTHY: "1" });
+    const slow = launch({ STUB_DELAY: "125" });
     const up = await until(() => /\[cotal-serve\]/.test(slow.out()) || slow.child.exitCode !== null, 140_000);
     const ready = /\[cotal-serve\]/.test(slow.out());
     await stop(slow);
@@ -208,7 +201,7 @@ try {
 
   await check("boot timeout is a complete bounded diagnostic and retains output across retries", async () => {
     const before = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
-    const hung = launch({ STUB_DELAY: "300" });
+    const hung = launch({ STUB_VERSION: "2.6.7", STUB_DELAY: "300" });
     const exited = await until(() => hung.child.exitCode !== null, 130_000);
     const diagnostic = hung.out().split("\n").find((line) => line.startsWith("[cotal-connector]"));
     const after = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
