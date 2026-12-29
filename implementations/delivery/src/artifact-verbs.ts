@@ -222,7 +222,7 @@ export class ArtifactVerbs {
       if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
       scope.fence.check(scope.generation, "staging the upload");
       const uploadId = randomBytes(16).toString("hex");
-      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes }, streamed);
+      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes }, streamed ? scope.incarnation : undefined);
       return { uploadId };
     };
     return this.deps.admit === undefined ? begin() : this.deps.admit(caller, args.digest, args.size, begin);
@@ -264,6 +264,7 @@ export class ArtifactVerbs {
       };
       throw notExecuted("failed-precondition", `put-chunk: ${why[refused]}; the upload is dead, begin a new one`);
     }
+    this.staging.under(s, scope.incarnation);
     const full = this.staging.append(s, bytes), received = s.received;
     if (s.streamed !== undefined && full.length > 0) {
       try { await this.staging.write(s, full, (block) => this.writeBlock(s, block, fence.guard)); }
@@ -314,6 +315,7 @@ export class ArtifactVerbs {
     scope.fence.check(scope.generation, "taking the upload for commit");
     // The upload stays charged until this settles (E20).
     const committed = await this.staging.commit(args.uploadId, async (s) => {
+      this.staging.under(s, scope.incarnation);
       if (s.received !== s.size)
         throw notExecuted("failed-precondition", `put-commit: ${s.received} of the declared ${s.size} bytes arrived; nothing was committed`);
       // Hash before the commit record is written (S2): it is only ever written for bytes this service hashed
@@ -332,6 +334,9 @@ export class ArtifactVerbs {
         if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-commit: ${tooSmall}; nothing was committed`);
         if (s.streamed !== undefined && objects.uploads === undefined)
           throw notExecuted("failed-precondition", "put-commit: the space's store changed during the upload; nothing was committed");
+        for (const last of s.streamed?.before ?? [])
+          if (!await objects.uploads!.holdsBlock(s.digest, s.id, last))
+            throw notExecuted("failed-precondition", "put-commit: blocks sent earlier were removed while another files service held the space; nothing was committed, begin a new upload");
         // Commit order (plan section 6): reservation, chunks, meta, possession. A blob is never visible
         // to the sweep without a live reservation in front of it.
         const reservationId = randomUUID();

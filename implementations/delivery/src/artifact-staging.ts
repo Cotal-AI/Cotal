@@ -51,6 +51,11 @@ export interface StreamedState {
   hash: Hash;
   /** How many full blocks were handed out to be written. */
   written: number;
+  /** The hold of the lease that its last request came under. */
+  incarnation: number;
+  /** The last block handed out before each change of that hold. Another daemon may have served in between, and its
+   *  sweep removes the blocks of an upload it does not know. */
+  before: Set<number>;
   /** The write of block 0, while it is on its way. */
   first?: Promise<void>;
   /** The bytes of the writes that have not settled. */
@@ -124,11 +129,20 @@ export class StagingLedger {
     return undefined;
   }
 
-  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">, streamed: boolean): void {
+  /** Begin an upload. `streamedUnder` is the hold of the lease a streamed one begins under. */
+  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">, streamedUnder?: number): void {
     this.open.set(uploadId, {
-      ...upload, id: uploadId, ...(streamed ? { streamed: { hash: createHash("sha256"), written: 0, unsettled: 0, waiting: 0 } } : {}),
-      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer: this.lapse(uploadId, streamed ? upload.size : 0),
+      ...upload, id: uploadId, ...(streamedUnder === undefined ? {} : { streamed: { hash: createHash("sha256"), written: 0, incarnation: streamedUnder, before: new Set<number>(), unsettled: 0, waiting: 0 } }),
+      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer: this.lapse(uploadId, streamedUnder === undefined ? 0 : upload.size),
     });
+  }
+
+  /** Note that a request for `s` came under the hold of the lease `incarnation`. */
+  under(s: StagedUpload, incarnation: number): void {
+    const { streamed } = s;
+    if (streamed === undefined || streamed.incarnation === incarnation) return;
+    if (streamed.written > 0) streamed.before.add(streamed.written - 1);
+    streamed.incarnation = incarnation;
   }
 
   /** Drop `uploadId` when its time is over. A streamed upload also has the time that sending its bytes may take. */

@@ -91,6 +91,9 @@ export interface ArtifactStoreUploads {
    *  runs before the call first waits for anything. The daemon sends no other block of an upload before its
    *  block 0 landed, so {@link list} may look for that one alone. */
   putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard): Promise<void>;
+  /** Whether block `index` of `uploadId` is stored now. The answer comes from where writes go, never from a copy
+   *  that may be behind. */
+  holdsBlock(digest: string, uploadId: string, index: number): Promise<boolean>;
   /** Write the commit record that makes the blocks of `uploadId` the bytes of `record.digest`. The caller has
    *  hashed them to it. A record already there is kept, and then the blocks of `uploadId` stay unread. */
   keep(record: ArtifactStoreRecord, uploadId: string, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord>;
@@ -100,7 +103,8 @@ export interface ArtifactStoreUploads {
   record(digest: string): Promise<{ uploadId?: string } | "absent" | "unknown">;
   /** Every upload the store holds blocks for, kept or not. Names only, no bytes. */
   list(): Promise<{ digest: string; uploadId: string }[]>;
-  /** Remove the blocks of `uploadId`. Idempotent. */
+  /** Remove the blocks of `uploadId`. Idempotent. The last block goes first, so an upload that still has the last
+   *  block it had at some time has lost none of the others by then. */
   remove(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
 }
 

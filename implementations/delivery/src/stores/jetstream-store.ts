@@ -270,6 +270,10 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       guard(`chunk ${index}`);
       await this.writeChunk(digest, index, bytes, uploadId);
     },
+    holdsBlock: async (digest, uploadId, index) => {
+      const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: uploadChunkSubject(this.space, digest, uploadId, index) });
+      return Object.keys(info.state.subjects ?? {}).length > 0;
+    },
     keep: (record, uploadId, guard) => {
       const { digest, name, mediaType, size, blocks } = record;
       return this.writeRecord(record, { digest, name, mediaType, size, chunks: blocks, upload: uploadId }, guard);
