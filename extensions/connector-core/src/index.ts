@@ -36,6 +36,7 @@ export { aheadNote, connectionNotReadyWarning, INBOX_WINDOW_CHARS, READ_TAKE_ROU
 export { shownSpawnName, spawnResult } from "./tool-specs-manager.js";
 export type { AttachmentFolders } from "./tool-specs-artifacts.js";
 export * from "./orientation.js";
+export type { LiveRightAskTransport } from "./live-rights-client.js";
 export * from "./briefing.js";
 export * from "./docs.js";
 export * from "./connector-version.js";

@@ -38,6 +38,8 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readd
 import { join, resolve } from "node:path";
 import {
   acquireLock,
+  withSynchronousLockAsync,
+  type CurrentGrantReadOptions,
   assertDerivedOwnerToken,
   assertLifecycleToken,
   assertManagedGrantCustody,
@@ -67,6 +69,9 @@ import {
   type SessionTransferSide,
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
+import { ledgerRowFilename } from "./actor-row-filename.js";
+import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
+import { grantCovers } from "./live-rights-records.js";
 import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertAttestedRestriction, attestedGrantWithin, grantCutWithin, grantWithin, interactiveGrantWidens, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
@@ -634,6 +639,9 @@ export function assertWithinSpawnerGrant(
           : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
       );
     observeParent?.(parent);
+    if (boundary === "spawn") {
+      assertWithinLiveStarterGrant(dir, row, parent, parentKey, deep, pluginChannelsEnabled);
+    }
     const admin = parent.scope.includes("admin");
     if (admin && !pluginChannelsEnabled) return;
     if (!admin && child.owner !== pOwner)
@@ -663,6 +671,22 @@ export function assertWithinSpawnerGrant(
     if (admin) return;
     child = parent;
   }
+}
+
+function assertWithinLiveStarterGrant(dir: string, row: Parameters<typeof assertWithinSpawnerGrant>[1], parent: ActorRow & { kind: ActorKind },
+  parentKey: string, deep: boolean, enabled: boolean): void {
+  const rights = inheritedRestrictions(dir, undefined, parent, (owner, actor) => findActorUnified(dir, owner, actor));
+  if (!deep && grantCovers({ rights }, { kind: "capability", capability: "spawn" }))
+    throw new SpawnerGrantRefusal(`agent "${row.actor}" cannot start because its starter "${parentKey}" has a spawn restriction`);
+  const bounded = narrowedStandingGrant(row, rights, enabled);
+  if (bounded.scope.length === row.scope.length && bounded.allowSubscribe.length === row.allowSubscribe.length && bounded.allowPublish.length === row.allowPublish.length) return;
+  const remaining = narrowedStandingGrant(parent, rights, enabled);
+  const withheld = describeOverreach({
+    overScope: [...new Set(row.scope.filter(token => !bounded.scope.includes(token)))],
+    overSub: row.allowSubscribe.filter(channel => !bounded.allowSubscribe.includes(channel)),
+    overPub: row.allowPublish.filter(channel => !bounded.allowPublish.includes(channel)),
+  }, remaining, row.role);
+  throw new SpawnerGrantRefusal(`agent "${row.actor}" would receive a right withheld from its starter "${parentKey}": ${withheld.join("; ")}`);
 }
 
 /** What a child's grant asks for beyond its spawner's, part by part: the per-link envelope rule. */
@@ -1042,6 +1066,32 @@ function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, wr
  *  ones the provider used before this lock moved into the ledger. */
 const MANAGED_GRANT_LOCK = "managed-grant.lock";
 
+/** Hold the same lock as grant mutations for a synchronous read-only snapshot. */
+export async function withCurrentGrantRead<T>(dir: string, body: (read: ManagedGrantTransaction["read"]) => T,
+  options?: CurrentGrantReadOptions): Promise<T> {
+  return withCurrentGrantLock(dir, () => body((owner, actor) => findActorUnified(dir, owner, actor)), options);
+}
+
+/** Use the grant lock for private records in the same directory. */
+export async function withCurrentGrantLock<T>(dir: string, body: () => T,
+  { deadline = Infinity, signal }: CurrentGrantReadOptions = {}): Promise<T> {
+  const until = Math.min(deadline, performance.now() + 2_000);
+  const checkBudget = () => {
+    signal?.throwIfAborted();
+    if (performance.now() >= until) throw new Error("current grant read exceeded its deadline");
+  };
+  checkBudget();
+  if (!lstatSync(dir).isDirectory()) throw new Error("the grant state directory is unavailable");
+  return withSynchronousLockAsync(join(dir, MANAGED_GRANT_LOCK), {
+    label: "current grant read", waitMs: Math.max(0, Math.floor(until - performance.now())), pollMs: 20,
+  }, () => {
+    checkBudget();
+    const result = body();
+    checkBudget();
+    return result;
+  });
+}
+
 /** The ledger operations a transaction body may perform. Every one runs under the lock the
  *  transaction holds. The object is valid only while its body runs: once the body returns or
  *  throws, every method refuses. It cannot be constructed outside {@link withManagedGrantTransaction}. */
@@ -1080,14 +1130,14 @@ const HELD_GRANT_LOCKS = new Set<string>();
  *  - A second transaction on the same `dir` from inside a body, in this process, throws instead of
  *    waiting on its own lock. There is no reentry and no "already locked" option.
  */
-export function withManagedGrantTransaction<T>(dir: string, body: (tx: ManagedGrantTransaction) => T): T {
+export function withManagedGrantTransaction<T>(dir: string, body: (tx: ManagedGrantTransaction) => T, waitMs?: number): T {
   const key = resolve(dir);
   if (HELD_GRANT_LOCKS.has(key))
     throw new Error(`managed-grant transaction: this process already holds the grant lock for ${key}; a transaction is never nested and the public grant/revoke wrappers are never called from inside one`);
   // The lock file lives in the ledger directory. Create that directory private first, so a
   // revoke-only transaction never leaves it at the process umask (`acquireLock` would mkdir it).
   mkSecretDir(dir);
-  const claim = acquireLock(join(dir, MANAGED_GRANT_LOCK), { label: "managed grant mutation" });
+  const claim = acquireLock(join(dir, MANAGED_GRANT_LOCK), { label: "managed grant mutation", waitMs });
   HELD_GRANT_LOCKS.add(key);
   let open = true;
   const live = <A extends unknown[], R>(fn: (...args: A) => R) => (...args: A): R => {
@@ -1182,7 +1232,7 @@ export function ledgerAuthorizeConnect(dir: string, links: LinkReader, readRouti
   return async (t) => {
     const row = findActorUnified(dir, t.owner, t.act.actor);
     if (!row) throw new Error(`actor "${t.act.actor}" is not (or no longer) granted for this owner`);
-    const granted = new Set(row.originalDelegation === undefined ? row.scope : exchangeScope(dir, row, (await readRouting()).enabled));
+    const granted = new Set(exchangeScope(dir, row, row.originalDelegation !== undefined && (await readRouting()).enabled));
     for (const s of t.act.scope ?? [])
       if (!granted.has(s))
         throw new Error(`bearer scope "${s}" exceeds the actor's current grant - re-login to mint a fresh bearer`);
@@ -1222,15 +1272,13 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
   return async (t, pluginChannelsEnabled = false) => {
     const occurrence = t.act.lifecycleUid && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: t.act.lifecycleUid });
     const row = await readCurrentActorGrant(dir, links, t.act, t.owner, pluginChannelsEnabled);
-    const scope = exchangeScope(dir, row, pluginChannelsEnabled);
+    const { scope, allowSubscribe, allowPublish } = standingGrant(dir, row, pluginChannelsEnabled);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.
-    const parent = row.kind === "managed-agent" && typeof row.parent === "string" ? parsePrincipalKey(row.parent) : null;
-    const parentHasRun = parent !== null && parent.owner === row.owner && parent.actor !== row.actor
-      && findActorUnified(dir, parent.owner, parent.actor)?.scope.includes("run") === true;
+    const parentHasRun = directParentHasRun(row, (owner, actor) => findActorUnified(dir, owner, actor));
     return {
-      ...(row.kind === "managed-agent" ? eventReadAcl((owner, actor) => findActorUnified(dir, owner, actor), row) : { allowSubscribe: row.allowSubscribe }),
-      allowPublish: row.allowPublish,
+      ...(row.kind === "managed-agent" ? eventReadAcl((owner, actor) => findActorUnified(dir, owner, actor), { ...row, allowSubscribe }) : { allowSubscribe }),
+      allowPublish,
       ...(row.eventPayloads === false ? { eventPayloads: false as const } : {}),
       ...(row.role ? { role: row.role } : {}),
       lifecycleUid: row.lifecycleUid,
@@ -1240,13 +1288,19 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
       ...(occurrence && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: row.lifecycleUid })?.grantOccurrence === occurrence.grantOccurrence
         ? { grantOccurrence: { ...occurrence, ceiling: {
           scope: scope.filter(token => t.act.scope?.includes(token)),
-          allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish],
+           allowSubscribe: [...allowSubscribe], allowPublish: [...allowPublish],
         } } } : {}),
       kind: row.kind,
       ...(row.sessionTransfer !== undefined ? { sessionTransfer: row.sessionTransfer } : {}),
       ...(row.kind === "managed-agent" ? { parentHasRun } : {}),
     };
   };
+}
+
+export function directParentHasRun(row: ActorRow & { kind: ActorKind }, read: ManagedGrantTransaction["read"]): boolean {
+  const parent = row.kind === "managed-agent" && typeof row.parent === "string" ? parsePrincipalKey(row.parent) : null;
+  return parent !== null && parent.owner === row.owner && parent.actor !== row.actor &&
+    read(parent.owner, parent.actor)?.scope.includes("run") === true;
 }
 
 /** Read the same current grant and permanent link the callout uses to mint channel rights. */
@@ -1279,11 +1333,7 @@ export function ledgerActorSourceIsLive(dir: string): (source: IssuedSourceRef) 
 
 /** Ensure a filename-hostile owner/actor can never traverse (defense-in-depth behind the grammar
  *  asserts in {@link rowPath}) — exported for the smoke that pins the property. */
-export function ledgerRowFilename(owner: string, actor: string): string {
-  assertDerivedOwnerToken(owner);
-  assertValidOwnerToken(actor);
-  return `${owner}.${actor}.json`;
-}
+export { ledgerRowFilename } from "./actor-row-filename.js";
 
 /** Where the per-row files live under a provider state dir (for tooling/tests). */
 export function actorLedgerDir(dir: string): string {
@@ -1365,7 +1415,14 @@ function edgeVerifies(read: Parameters<typeof assertManagedParentContinuity>[0],
 /** The scope tokens an exchange issues. Agent label edits and lists need a verified edge and ride `tags`: a row whose edge does not verify
  *  gets its scope without it, which is what a row with no edge and the same other fields gets. */
 export function exchangeScope(dir: string, row: ActorRow, pluginChannelsEnabled: boolean): string[] {
-  return recordedEdgeHolds(dir, row, pluginChannelsEnabled) ? row.scope : row.scope.filter(token => token !== TAGS_CAPABILITY);
+  return standingGrant(dir, row, pluginChannelsEnabled).scope;
+}
+
+function standingGrant(dir: string, row: ActorRow, enabled: boolean) {
+  const scope = recordedEdgeHolds(dir, row, enabled) ? row.scope : row.scope.filter(token => token !== TAGS_CAPABILITY);
+  assertWithinSpawnerGrant(dir, row, "exchange", enabled);
+  const restrictions = inheritedRestrictions(dir, undefined, row, (owner, actor) => findActorUnified(dir, owner, actor));
+  return narrowedStandingGrant({ ...row, scope }, restrictions, enabled);
 }
 
 export function ledgerAuthorizeAgentExchange(dir: string, owner: string, actor: string, actorToken: string, pluginChannelsEnabled?: boolean): AuthorizedAgentExchange;
@@ -1391,13 +1448,10 @@ export function ledgerAuthorizeAgentExchange(
     return routing().then(({ enabled }) => ledgerAuthorizeAgentExchange(dir, owner, actor, actorToken, enabled));
   }
   if (!sessionTransferStands(row)) throw new Error("the session transfer this name was given out for has ended");
-  assertWithinSpawnerGrant(dir, row, "exchange", routing);
   return {
     owner: row.owner,
     actor: row.actor,
-    scope: exchangeScope(dir, row, routing),
-    allowSubscribe: row.allowSubscribe,
-    allowPublish: row.allowPublish,
+    ...standingGrant(dir, row, routing),
     ...(row.role ? { role: row.role } : {}),
     ...(row.parent ? { parent: row.parent } : {}),
     ...(row.lifecycleUid ? { lifecycleUid: row.lifecycleUid } : {}),

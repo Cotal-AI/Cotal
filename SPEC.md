@@ -1452,7 +1452,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 74. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 75. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -6776,6 +6776,22 @@ refuses the publish. With signed `run` but no eligible parent, the manager retur
 issuance never retries on the legacy rail. The `agent` profile and every other view keep that rail,
 apart from a listing generation's rows (below).
 
+In a user-auth space the Manager MUST check current `spawn` or `run` authority before accepting
+a request that relies on it. Reply `permission-denied` if that right no longer holds or `unavailable`
+if authority cannot be verified, both with `not-executed`. A scope cut does not cancel accepted
+work. An admitted workflow's own `turn`, `inspect` and `despawn` do not require the starter to keep
+`run` and may reach seats of the same owner on another Manager when the workflow's credential covers
+the request. An admitted workflow starts a further helper only while its starter may start an
+agent itself (§14.8), and a live restriction that withholds `spawn` or `run` from the starter
+refuses that helper too.
+A helper's rights MUST stay within both the admission's delegation and the starter's current grant (§14.8).
+Refuse further helper starts with `permission-denied` and `not-executed` if the run has been
+cancelled or the starter's admitted lifecycle has been retired or its grant revoked.
+A person's self-form `run-answer` keeps its existing authority without current `run`.
+A person who keeps explicit `spawn` and holds a `deployer` connection keeps `launch`,
+`harness-commands`, `list-dir`, `models`, `ps` (class and scatter), `resolve-cwd`, `run-ps`,
+`run-status` and `status` until that sign-in ends, up to 900 seconds from issuance.
+
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
 the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
 adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
@@ -9806,7 +9822,7 @@ authenticated space that `cotal up` starts. `cotal up --serve none` starts the s
 space's request account when the space first serves this endpoint, and ends a bind that no request of the
 space has reached within 60 seconds.
 
-**Callers.** An agent holds request rows for these commands only when minted with a capability token
+**Callers.** An agent holds native request rows for these commands only when minted with a capability token
 for them. `artifacts` adds the rows of all ten commands. `artifacts-read` adds the rows of
 `fetch-begin` and `fetch-chunk`, and no other row of this endpoint. No agent's baseline credential
 carries any of them. A persona takes its starter's file permission when it omits `capabilities`, or when it
@@ -9851,6 +9867,62 @@ credential's access: the caller fence below refuses every command that starts af
 passed the fence before may still complete. The authority MUST be able to end a lifecycle that was never
 opened, so that it cannot be opened later. A share that the service made stays with its recipient. Every
 caller check in this section still applies.
+
+In a user-auth space, an agent's native `list`, `confirm-attach`, `pin`, `put-begin`, `put-commit` and `share`
+MUST check current `artifacts` authority. Native `put-chunk` stages no more than the declared size.
+Native fetch commands MUST check current `artifacts` or `artifacts-read` authority. A scope refusal is
+`permission-denied`; an unavailable check is `unavailable`. When a call is refused before its first
+effect, the outcome is `not-executed`.
+
+For a `local` file sharer's five native file operations in a user-auth space, the server MUST verify
+the marked read-ACL row for the caller's current lifecycle. The actor grant lookup does not apply to
+this service profile. An absent, unmarked or different lifecycle is refused as `permission-denied`;
+an unreadable row is `unavailable`. `describe` remains a contract read.
+
+**Dedicated file ingress for live rights.** The ten file commands each have a class request at
+`cotal.<space>.ep.one.artifacts.live-<command>.<owner>.<actor>.<lifecycleUid>.<nonce>`. A versioned
+caller uses `ep.v1.one` and places the issued generation before the nonce. The envelope names the
+dedicated command and pins the native contracts. Only a service configured for live file rights
+subscribes to these subjects; the caller MUST NOT fall back to a native write or read.
+
+A live channel restriction MUST be refused if a native login of the lifecycle or an affected helper could retain
+the restricted channel. A new login MUST honor recorded restrictions, including restrictions of the caller's starters.
+An existing mediated lifecycle MUST keep that profile. A host that cannot serve it MUST refuse activation.
+A retained launch uses the current standing grant with those restrictions applied. A temporary live addition
+remains available only through the mediated checks and does not become a standing launch permission.
+Scoped Manager, session and DM-reader views carry no native channel rows and do not select a channel profile.
+After removal or expiry of a channel read grant, a fresh grant does not restore the old follow cursor.
+The `ask-right` command of the `delivery` endpoint is off unless the host turns it on. A host that
+serves requests for more rights itself MUST leave it off in that space, so that one service decides them.
+When live restrictions are enabled, a Manager that cannot read the current grant MUST refuse covered native commands
+as `unavailable`, `not-executed`. The caller may still read its own goal outcome with `goal-result`.
+The caller of `run-cancel` needs current `run` authority, or current `admin` for a person.
+The starter's own loss of `run` does not stop another caller that §14.8 admits.
+A running workflow cannot enroll helpers with rights withheld from its starter.
+An agent whose `spawn` right ended may still despawn a helper started by that exact lifecycle,
+subject to the Manager's current target check. A self-targeted `run-answer` without current `run`
+is limited to an open addressed pause on the Manager hosting the seat.
+
+On Delivery revision 5, `delivery.post` also accepts `{channel, check: true}`. It applies the same
+broker attribution and current post-right check as a post, returning `{decision: "allowed"}` only
+on success. It writes no message. A file sender whose standing ACL does not allow posting can use
+this check before uploading. The service still checks the post and the attachment separately.
+
+The service MUST verify the broker-attributed connection, lifecycle and generation. It MUST check
+current `artifacts` for each call. The two fetch commands also accept `artifacts-read`. `unshare`
+requires an exact active share participant and no current file or channel right. Channel fetch and
+list require current read access; channel attachment and pin require current post access. The file
+and channel authority come from the same rights snapshot, subject to owner and delegation bounds.
+The service MUST check again at the first write or before releasing file bytes, metadata or a link.
+Live `confirm-attach` requires the post's delivery service to have written `Cotal-Post-Lifecycle`
+for the caller's current lifecycle on the reserved mediated post subject.
+
+A broker-store commit refused for lack of the file right discards the staged upload and releases its
+charge. A live direct-store commit MUST check again immediately before writing its publishing intent.
+Once the intent is written, the service can finish the commit without the caller, including through
+recovery. A retry after removal is refused even if the earlier commit stored the file. An issued
+direct link keeps its expiry, up to 300 seconds. A download link covers at most 8 MiB. Bytes sent
+using an upload link stay in staging until committed or cleaned up.
 
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.

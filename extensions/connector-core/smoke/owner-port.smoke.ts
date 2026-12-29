@@ -46,6 +46,7 @@ const uses: [string, (port: LogicPort, owner: Owner) => unknown][] = [
   ["read.channelFrontier", (p) => p.read.channelFrontier("ext.sample.thread")],
   ["call.readPluginMentionHistory", (p) => p.call.readPluginMentionHistory({ channel: "ext.sample.thread", message: "m", seq: 1 })],
   ["call.invokeService", (p) => p.call.invokeService("manager", "ps")],
+  ["call.invokeLiveArtifact", (p) => p.call.invokeLiveArtifact("list", { channel: "general" })],
   ["call.displayLabels", (p) => p.call.displayLabels("label-add", { channel: "general", tag: "triage" })],
   ["call.tap", (p) => p.call.tap(() => {}, "x")],
   ["receipt", (p, o) => p.receipt(o.refer(delivery), "surfaced")],
@@ -68,6 +69,9 @@ try {
     const port = owner.port();
     const result = await outcome(() => port.publish.multicast("hello", { channel: "general" }));
     check("1a a publish on the current port is admitted", result === "ok" && touched.includes("multicast"), { result: String(result), touched });
+    touched.length = 0;
+    const artifact = await outcome(() => port.call.invokeLiveArtifact("list", { channel: "general" }));
+    check("1b a live file call uses only dedicated ingress", artifact === "ok" && touched.join() === "invokeLiveArtifact", { result: String(artifact), touched });
   }
 
   console.log("[2] a retired port reaches nothing, and each refusal is logged");
@@ -80,7 +84,7 @@ try {
     const before = touched.length;
     let answer: unknown;
     const result = await outcome(() => (answer = use(retired, owner)));
-    if (name === "read.channelFrontier" || name === "call.readPluginMentionHistory" || name === "call.displayLabels")
+    if (name === "read.channelFrontier" || name === "call.readPluginMentionHistory" || name === "call.displayLabels" || name === "call.invokeLiveArtifact")
       check(`2 ${name} returns a rejected promise rather than throwing`, answer instanceof Promise);
     check(`2 ${name} on a retired port is refused`, result instanceof Error && /retired/.test(result.message), { result: String(result) });
     check(`2 ${name} on a retired port touches no endpoint member`, touched.length === before, { touched: touched.slice(before) });

@@ -33,6 +33,7 @@ interface AuthOpts {
   /** Observe only the credential actually presented, including native reconnect authentication. */
   onCreds?: (creds: string) => void;
   bearer?: string | (() => string);
+  onBearer?: (bearer: string) => void;
   sentinelCreds?: string;
   tls?: boolean;
 }
@@ -48,7 +49,11 @@ export function authOpts(a: AuthOpts) {
     if (!a.sentinelCreds)
       throw new Error("user-mode bearer requires sentinelCreds");
     return {
-      authenticator: [nativeCredsAuthenticator(a.sentinelCreds), tokenAuthenticator(a.bearer)],
+      authenticator: [nativeCredsAuthenticator(a.sentinelCreds), tokenAuthenticator(() => {
+        const bearer = typeof a.bearer === "function" ? a.bearer() : a.bearer!;
+        a.onBearer?.(bearer);
+        return bearer;
+      })],
       tls,
     };
   }
@@ -69,6 +74,13 @@ export function authOpts(a: AuthOpts) {
     return { authenticator, tls };
   }
   return { token: a.token, user: a.user, pass: a.pass, tls };
+}
+
+/** An advisory projection of a bearer presented at CONNECT; the broker decides acceptance. */
+export function decodeBearerScope(bearer: string): readonly string[] {
+  const { act } = JSON.parse(Buffer.from(bearer.split(".")[1]!, "base64url").toString("utf8")) as { act?: { scope?: unknown } };
+  const scope = act?.scope;
+  return Object.freeze(Array.isArray(scope) && scope.every((item) => typeof item === "string") ? [...new Set<string>(scope)].sort() : []);
 }
 
 /** The bearer's `exp` as epoch ms — what the refresh schedule keys on. A bearer without a numeric

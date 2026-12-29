@@ -65,7 +65,7 @@ async function run(dir: string): Promise<void> {
     server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
     authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
     registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => { signings++; return auth; },
-    composedSourceIsLive: unreachable, onConnection: undefined,
+    composedSourceIsLive: unreachable, readRunCredentialAdmission: unreachable, recordRunCaller: unreachable, onConnection: undefined,
   });
   const dispatchCtx = {
     space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,

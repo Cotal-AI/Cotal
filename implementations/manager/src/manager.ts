@@ -44,6 +44,7 @@ import { ManagerBoot, bootDeps } from "./boot.js";
 import { withTimeout } from "./manager-timeout.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { authorizeNamedControl } from "./authorize.js";
+import { assertRunAmendGrant, requiresAddressedRunAnswer } from "./current-grant.js";
 import { RunHosting } from "./run-hosting.js";
 import { IdleExit, type IdleExitOptions } from "./idle-exit.js";
 import { rejectionText, attemptCleanup, type CleanupFailure } from "@cotal-ai/core";
@@ -116,6 +117,7 @@ export interface ManagerOptions {
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
   onServiceIdentity?: (identity: ManagerServiceIdentity) => void | Promise<void>;
+  liveManagerAuthority?: import("./live-ingress-authority.js").LiveManagerAuthority;
   /** The selected registration requires every launched connector session to publish events. */
   eventsRequired?: boolean;
   /** Trusted registration policy withholds tool payloads for every seat. */
@@ -283,6 +285,7 @@ export interface ManagerOptions {
     scanGoalIndex: () => Promise<import("@cotal-ai/core").GoalIndexEntry[]>;
     /** Fresh host-owned serve-time admin decision for a broker-authenticated caller tuple. */
     authorizeAdmin: (caller: { owner: string; actor: string; lifecycleUid: string }) => Promise<boolean>;
+    readCurrentGrant?: import("./current-grant.js").ManagerGrantReader; // Bound once by matching v1 capability-authorization activation.
     authorizeSkills?: (subject: string) => Promise<boolean>;
     /** Fresh host-owned participation decision for one exact personal caller lifecycle. The host
      * verifies the current foreground grant and `run` scope. The manager still proves live exact
@@ -436,6 +439,7 @@ export interface ManagerResumeAgent {
   /** Host-local files that must survive the maintenance cut, including `.cotal/run` artifacts. */
   dependencies: string[];
   spawner: string;
+  spawnerLifecycleUid?: string;
   /** User-auth ledger delegation parent; distinct from manager process-ownership spawner. */
   authorityParent?: string;
   startedAt: string;
@@ -832,7 +836,7 @@ export class Manager {
     config.servers = opts.servers;
     config.name = opts.name ?? "manager";
     config.workspaceRoot = opts.workspaceRoot ?? findCotalRoot();
-    config.onServiceIdentity = opts.onServiceIdentity;
+    config.onServiceIdentity = opts.onServiceIdentity; config.liveManagerAuthority = opts.liveManagerAuthority;
     config.eventsRequired = opts.eventsRequired === true;
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
     config.maxSessions = opts.maxSessions;
@@ -1506,15 +1510,14 @@ export class Manager {
   /** {@link TurnRelay.afterRunAnswer}. */
   protected afterRunAnswer(input: { runId: string; stepKey: string }, result: unknown): Promise<unknown> { return this.turnRelay.afterRunAnswer(input, result); }
 
-  /** A baseline seat may answer only the pause whose relay is pending on that exact incarnation.
-   *  Explicit `run` holders and unmanaged operator instruments keep the run capability's existing
-   *  answer reach. The relay payload is manager-held state written by the runtime, never request
-   *  input, and its token is checked against the open checkpoint before any answer is filed. */
+  /** A baseline seat may answer only the pending relay on its exact incarnation. The runtime's
+   *  stored relay token must match the open pause. Current `run` holders keep their ordinary reach. */
   protected authorizeRunAnswer(ctx: EpServeContext, args: { runId: string; stepKey: string }, open: { token: string }): void {
     const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
     const agent = [...this.agents.values()].find((a) =>
       this.managedPrincipal(a) === caller && a.lifecycleUid === ctx.subject.caller.uid);
-    if (agent === undefined || agent.launch.capabilities?.includes("run")) return;
+    if (!requiresAddressedRunAnswer(ctx) && (agent === undefined || agent.launch.capabilities?.includes("run"))) return;
+    if (!agent) throw new EpEnvelopeError("permission-denied", "run-answer has no local addressed seat", undefined, "not-executed");
     const pending = this.turnRelay.pendingForSeat(ctx.subject.caller);
     if (pending === undefined)
       throw new EpEnvelopeError("permission-denied", `run-answer is allowed to this baseline seat only for a pending ask or escalation addressed to its own incarnation; none is pending for ${agent.name}`);
@@ -1601,10 +1604,9 @@ export class Manager {
     return this.currentParticipant(owner, actor, uid)?.name === name ? 0 : null;
   }
 
-  /** A baseline seat may amend only an answer recorded under its own name: it changes its own
-   *  position, never another answerer's. Explicit `run` holders and unmanaged operator instruments
-   *  keep the reach they have to answer, as {@link authorizeRunAnswer} does. */
+  /** Baseline seats can amend their own answers; current `run` holders keep their full reach. */
   protected authorizeRunAmend(ctx: EpServeContext, accepted: { by: string }): void {
+    assertRunAmendGrant(ctx);
     const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
     const agent = [...this.agents.values()].find((a) =>
       this.managedPrincipal(a) === caller && a.lifecycleUid === ctx.subject.caller.uid);
@@ -2260,8 +2262,6 @@ export class Manager {
 
   /** {@link PersonaCatalog.canReadPersona}. */
   protected canReadPersona(...args: Parameters<PersonaCatalog["canReadPersona"]>): ReturnType<PersonaCatalog["canReadPersona"]> { return this.personaCatalogComponent.canReadPersona(...args); }
-
-
 
   /** {@link TerminalInput.inputAuthorized}. */
   protected inputAuthorized(...args: Parameters<TerminalInput["inputAuthorized"]>): ReturnType<TerminalInput["inputAuthorized"]> { return this.terminalInputComponent.inputAuthorized(...args); }

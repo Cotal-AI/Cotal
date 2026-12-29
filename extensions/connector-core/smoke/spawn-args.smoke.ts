@@ -441,6 +441,19 @@ check(
 );
 check("an agent without a file permission does not report its capabilities", !("callerCapabilities" in (spawnCall(callsJoin)?.args ?? {})), spawnCall(callsJoin)?.args);
 {
+  const agent = new MeshAgent({ ...reader, allowPublish: ["general", "review"] });
+  const calls = record(agent);
+  const rights = { revision: 1, scope: ["spawn"], allowSubscribe: ["general", "temporary"], allowPublish: ["general"], ownAsks: [] };
+  Object.assign(agent, { [Symbol.for("cotal.session-capabilities")]: { rights } });
+  await agent.spawn("narrowed");
+  check("hosted spawn leaves out cut channels and never hands on temporary additions",
+    JSON.stringify(spawnCall(calls)?.args?.callerAcl) === JSON.stringify({ allowSubscribe: ["general"], allowPublish: ["general"] }), calls);
+  Object.assign(agent, { [Symbol.for("cotal.session-capabilities")]: { rights: "unavailable" } });
+  await agent.spawn("unavailable");
+  check("an unavailable live view leaves the launch report for the host to check",
+    JSON.stringify(calls.at(-1)?.args?.callerAcl) === JSON.stringify({ allowSubscribe: ["general", "review"], allowPublish: ["general", "review"] }), calls);
+}
+{
   const opener: AgentConfig = { ...reader, capabilities: ["spawn", "artifacts-read"] };
   const agent = new MeshAgent(opener), calls = record(agent);
   await agent.spawn("helper");
@@ -704,7 +717,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 108;
+const EXPECTED_CHECKS = 110;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);

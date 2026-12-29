@@ -237,7 +237,9 @@ export class UserProvision {
       await attemptCleanup(failed, "deprovision", () =>
         this.deps.deprovision({ id: principalKey(owner, name).key, name, lifecycleUid: opts.lifecycleUid, userOwner: owner, secretPaths: files }));
       const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
-      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}` };
+      const refusal = caughtEnvelope(e);
+      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`,
+        ...(failed.length === 0 && refusal?.code === "permission-denied" && refusal.outcome === "not-executed" ? { refused: refusal.code } : {}) };
     }
   }
 
