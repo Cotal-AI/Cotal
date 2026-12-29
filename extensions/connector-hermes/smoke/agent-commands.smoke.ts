@@ -2,7 +2,8 @@
  * The Hermes seat's agent endpoint over the bridge (src/commands.ts, src/bridge.ts): the owner's
  * turns with their images, the gateway's commands and skills, interrupt and usage, each answered by
  * the adapter, and the busy gate that starts a queued turn only while the gateway has no Cotal
- * message or turn in progress, and the end of a turn the gateway gave up on once it is idle. The
+ * message or turn in progress, and the end of a turn the gateway gave up on once it is idle. Behind
+ * the owner's turns, a workflow's steps: each handed over once, and ended with its own turn. The
  * adapter here is a socket speaking the bridge frames; the dispatcher, the bridge, the drain and the
  * presence end are the shipped ones.
  */
@@ -15,7 +16,7 @@ import { CommandRefused, type AgentConfig, type AgentTurn, type MeshAgent } from
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { startBridgeServer, type BridgeServer } from "../src/bridge.js";
 import { drainWhileIdle, hermesCommands } from "../src/commands.js";
-import { gatewayIdle } from "../src/hermes-hooks.js";
+import { gatewayIdle, hermesHookHandle } from "../src/hermes-hooks.js";
 import { bridgeKey, openBridge, subscribeFrame } from "./bridge-open.js";
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
@@ -54,6 +55,30 @@ class QueueAgent extends EventEmitter {
   inboxPreview() {
     return [];
   }
+  async setCondition(): Promise<void> {}
+  /** The workflow steps this seat holds, by goal: whether each was shown, and to one chat alone. */
+  readonly steps = new Map<string, { shown: boolean; endsApart?: true }>();
+  readonly ended: string[] = [];
+  peekPendingTurns(): { text: string; goalIds: string[] } | undefined {
+    const goalIds = [...this.steps].filter(([, s]) => !s.shown).map(([id]) => id);
+    return goalIds.length ? { text: `do ${goalIds.join()}`, goalIds } : undefined;
+  }
+  commitSurfacedTurns(goalIds: readonly string[], opts: { endsApart?: true } = {}): void {
+    for (const id of goalIds) this.steps.set(id, { shown: true, ...opts });
+  }
+  unsurfaceTurns(goalIds: readonly string[]): void {
+    for (const id of goalIds) this.steps.set(id, { shown: false });
+  }
+  endRunTurns(goalIds: readonly string[], failure?: string): void {
+    for (const id of goalIds) {
+      this.ended.push(`${id}:${failure ?? "done"}`);
+      this.steps.delete(id);
+    }
+  }
+  step(goalId: string): void {
+    this.steps.set(goalId, { shown: false });
+    this.emit("wake");
+  }
   async dispatchNextCommand(): Promise<"empty" | "dispatched" | "failed"> {
     const t = this.queue.shift();
     if (!t) return "empty";
@@ -85,8 +110,11 @@ const commands = hermesCommands(() => bridge, { managedProfile: true });
 const ownProfile = hermesCommands(() => bridge);
 const adoptedProfile = hermesCommands(() => bridge, { adoptedProfile: true });
 agent.turn = commands.turn;
-const drain = drainWhileIdle(agent as unknown as MeshAgent, () => bridge);
+/** How long this suite's drain keeps back a step the gateway refused. */
+const STEP_RETRY_MS = 200;
+const drain = drainWhileIdle(agent as unknown as MeshAgent, () => bridge, STEP_RETRY_MS);
 agent.on("command", drain);
+agent.on("wake", drain);
 let subscribed = 0;
 let idled = 0;
 bridge = startBridgeServer(agent as unknown as MeshAgent, config as AgentConfig, socketPath, bridgeKey(socketPath, key), {
@@ -372,6 +400,107 @@ async function gaveUp(a: Adapter): Promise<void> {
   agent.held = 0;
 }
 
+/** A workflow's step at a seat whose chats come and go. */
+async function steps(a: Adapter): Promise<void> {
+  const take = async (busy: number): Promise<Record<string, unknown>> => {
+    const frame = await a.next();
+    send(a.sock, { t: "busy", count: busy });
+    send(a.sock, { t: "turn_taken", id: frame.id });
+    await tick();
+    return frame;
+  };
+  const done = (frame: Record<string, unknown>, busy: number, session: string | undefined, outcome = "success"): Promise<unknown> => {
+    send(a.sock, { t: "turn_done", id: frame.id, outcome, ...(session !== undefined ? { session } : {}) });
+    send(a.sock, { t: "busy", count: busy });
+    return tick();
+  };
+  const last = (): string | undefined => agent.ended.at(-1);
+
+  agent.step("one");
+  const one = await take(1);
+  check("a step that arrives at an idle gateway goes to the operator chat as a turn", one.t === "turn" && one.text === "do one", one);
+  check("it is shown to that chat alone", agent.steps.get("one")?.endsApart === true, agent.steps.get("one"));
+  send(a.sock, { t: "busy", count: 2 });
+  send(a.sock, { t: "busy", count: 1 });
+  await hermesHookHandle(agent as unknown as MeshAgent, { hook_event_name: "post_llm_call", session: "peer" }, bridge);
+  await tick();
+  check("the end of another chat's turn leaves it running", agent.ended.length === 0, agent.ended);
+  await done(one, 1, "op");
+  check("its own turn ends it, while another chat still works", last() === "one:done" && agent.ended.length === 1, agent.ended);
+  send(a.sock, { t: "turn_done", id: one.id, outcome: "cancelled" });
+  send(a.sock, { t: "busy", count: 0 });
+  await tick();
+  check("its end counts once", agent.ended.length === 1, agent.ended);
+
+  send(a.sock, { t: "busy", count: 1 });
+  await tick();
+  agent.step("two");
+  await tick();
+  check("a step that arrives during a turn waits", a.pending() === 0 && agent.steps.get("two")?.shown === false, agent.steps.get("two"));
+  agent.enqueue("the owner's");
+  send(a.sock, { t: "busy", count: 0 });
+  const owner = await take(1);
+  check("the owner's queued turn goes first", owner.text === "the owner's", owner);
+  await done(owner, 0, "op");
+  const two = await take(1);
+  agent.emit("wake");
+  drain();
+  await tick();
+  check("the step follows, once", two.text === "do two" && a.pending() === 0 && agent.ended.length === 1, { two, ended: agent.ended });
+  await hermesHookHandle(agent as unknown as MeshAgent, { hook_event_name: "api_request_error", session: "op", reason: "auth", status: 401, retry: false }, bridge);
+  await done(two, 0, "op");
+  check("a step whose model request was refused ends with that cause", last() === "two:The model provider refused the sign-in (401).", agent.ended);
+  check("and is not handed over again", a.pending() === 0, a.pending());
+
+  agent.step("three");
+  const refused = await a.next();
+  send(a.sock, { t: "turn_refused", id: refused.id, error: "wait for the Hermes session control to finish" });
+  await tick();
+  check("a step the gateway refused still waits, and nothing is reported for it", agent.steps.get("three")?.shown === false && agent.ended.length === 2 && a.pending() === 0, { steps: [...agent.steps], ended: agent.ended });
+  const three = await take(1);
+  check("it is offered again later", three.text === "do three", three);
+  await done(three, 0, "op");
+  check("and then ends as done", last() === "three:done", agent.ended);
+}
+
+/** The gateway of a step goes away. */
+async function stepsLost(a: Adapter): Promise<void> {
+  send(a.sock, { t: "busy", count: 0 });
+  await tick();
+  agent.step("lost");
+  await a.next();
+  a.sock.destroy();
+  await tick();
+  check("a step whose gateway went away before it answered is not ended yet: the gateway may run it", agent.ended.length === 3, agent.ended);
+  const back = await adapter();
+  await tick();
+  check("nor is it handed to the next adapter", back.pending() === 0 && agent.ended.length === 3, agent.ended);
+  send(back.sock, { t: "busy", count: 0 });
+  await tick();
+  check("a gateway with nothing in progress no longer runs it, so it is reported as lost, never as done",
+    agent.ended.at(-1) === "lost:The Hermes gateway went away before it finished this turn, so how it ended is not known.", agent.ended);
+
+  agent.step("kept");
+  const kept = await back.next();
+  send(back.sock, { t: "busy", count: 1 });
+  send(back.sock, { t: "turn_taken", id: kept.id });
+  await tick();
+  back.sock.destroy();
+  await tick();
+  const again = await adapter();
+  try {
+    send(again.sock, { t: "busy", count: 1 });
+    await tick();
+    check("a gateway that reconnects still working keeps the step", agent.ended.length === 4 && again.pending() === 0, agent.ended);
+    send(again.sock, { t: "turn_done", id: kept.id, outcome: "success", session: "op" });
+    send(again.sock, { t: "busy", count: 0 });
+    await tick();
+    check("and its end is the step's", agent.ended.at(-1) === "kept:done", agent.ended);
+  } finally {
+    again.sock.destroy();
+  }
+}
+
 async function disconnect(a: Adapter): Promise<void> {
   const turn = settled(commands.turn!({ text: "unanswered", images: [] }));
   await a.next();
@@ -438,7 +567,9 @@ try {
   await section("command dispatch", () => commandDispatch(a));
   await section("the busy gate", () => busyGate(a));
   await section("a turn the gateway gave up on", () => gaveUp(a));
+  await section("a workflow's steps", () => steps(a));
   await section("scoped checkpoint hints and disconnect", () => checkpointHints(a));
+  await section("a step whose gateway goes away", async () => stepsLost(await adapter()));
 } finally {
   await bridge.close();
   rmSync(dir, { recursive: true, force: true });

@@ -222,9 +222,8 @@ See [Session forks](hermes-connector-reference.mdx#session-forks) for per-chat b
 
 ## Presence [#how-presence-follows-the-turn]
 
-Hermes reports `working` for model and tool calls, `waiting` for approvals, and `idle` at turn completion,
+Hermes reports `working` for model and tool calls, `waiting` for approvals, and `idle` once no chat has a turn in progress,
 including a turn that ends because the provider failed.
-Gateway reconnects and session starts do not finish a run turn.
 See the [presence mapping](hermes-connector-reference.mdx#presence-mapping) for hook details.
 
 ## Event plane [#event-plane]
@@ -254,6 +253,13 @@ See [Clarify questions](hermes-connector-reference.mdx#clarify-questions).
 On a per-user mesh, the seat's owner can give it turns in their own words, images included, run the gateway's slash commands and skill commands, stop its work in progress, and read how full its context window is, through its [agent endpoint](connector-runtime-reference.mdx#agent-commands).
 Each turn and command runs in the gateway's operator chat, apart from the sessions that peer messages start.
 See [Agent commands](hermes-connector-reference.mdx#agent-commands) for which commands it lists, when a turn starts and what a stop does.
+
+## Workflow steps [#workflow-steps]
+
+A [workflow](workflows.mdx) step for this agent runs in the same conversation as your own turns, after the ones that wait.
+Peers still get answers in their own conversations meanwhile.
+The step ends with its turn. It is `blocked`, with the reason, when the model provider refused it, the turn was stopped or the gateway went away.
+See [Workflow steps](hermes-connector-reference.mdx#workflow-steps) for the details.
 
 ## Route answers to the right session [#how-an-answer-finds-its-session]
 

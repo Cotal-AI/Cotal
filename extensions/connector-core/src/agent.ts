@@ -1454,7 +1454,7 @@ export class MeshAgent extends EventEmitter {
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
-  commitSurfacedTurns(goalIds: readonly string[]): void { return this.turns.commitSurfacedTurns(goalIds); }
+  commitSurfacedTurns(goalIds: readonly string[], opts?: { endsApart?: true }): void { return this.turns.commitSurfacedTurns(goalIds, opts); }
   unsurfaceTurns(goalIds: readonly string[]): void { return this.turns.unsurfaceTurns(goalIds); }
   releaseTurns(goalIds: readonly string[]): void { return this.turns.releaseTurns(goalIds); }
   noteTurnsDispatched(goalIds: readonly string[]): void { return this.turns.noteTurnsDispatched(goalIds); }
@@ -1479,6 +1479,7 @@ export class MeshAgent extends EventEmitter {
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
   async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
+  endRunTurns(goalIds: readonly string[], failure?: string): void { return this.presence.endRunTurns(goalIds, failure); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
   async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }

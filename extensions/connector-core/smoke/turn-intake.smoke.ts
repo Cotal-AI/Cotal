@@ -377,6 +377,43 @@ for (const status of ["blocked", "handoff"] as const) {
     state.yields.length === 1 && state.yields[0]?.status === status, state.yields);
 }
 
+// ── 3b) a turn shown to one conversation of several ends with that conversation's turn ────────
+{
+  console.log("3b — a turn shown to one of a seat's conversations ends with that conversation's turn alone");
+  const { a, state, poll } = rig();
+  const apart = async (goalId: string, more: Record<string, unknown> = {}): Promise<void> => {
+    const turn = row(goalId, "work");
+    state.pending = [{ ...turn, payload: JSON.stringify({ ...JSON.parse(turn.payload) as object, ...more }) }];
+    await poll();
+    a.commitSurfacedTurns([goalId], { endsApart: true });
+  };
+  const yielded = (goalId: string) => state.yields.filter((y) => y.goalId === goalId).map((y) => `${String(y.status)}:${String(y.note ?? "")}`).join();
+  await apart("apart-1");
+  await a.setStatus("working");
+  await a.setStatus("idle");
+  await tick();
+  check("the seat going idle leaves it running", yielded("apart-1") === "", state.yields);
+  a.endRunTurns(["apart-1"]);
+  await tick();
+  check("the end of its own turn yields done", yielded("apart-1") === "done:", state.yields);
+  await apart("apart-2");
+  a.endRunTurns(["another"]);
+  await tick();
+  check("the end of another turn does not end it", yielded("apart-2") === "", state.yields);
+  a.endRunTurns(["apart-2"], "The model provider refused the sign-in (401).");
+  await tick();
+  check("an end that failed yields blocked with the reason", yielded("apart-2") === "blocked:The model provider refused the sign-in (401).", state.yields);
+  await apart("apart-3", { ask: { token: "t", schema: {}, attempt: 1, attempts: 2 } });
+  a.endRunTurns(["apart-3"]);
+  await tick();
+  check("an open ask is not ended as done", yielded("apart-3") === "", state.yields);
+  state.pending = [row("apart-4", "work")];
+  await poll();
+  a.endRunTurns(["apart-4"]);
+  await tick();
+  check("a turn that was never shown is not ended", yielded("apart-4") === "" && a.peekPendingTurns()?.goalIds.join() === "apart-4", state.yields);
+}
+
 // ── 4) an unseen payload is never "done" ──────────────────────────────────────────────────────
 {
   console.log("4 — an UNSURFACED turn never auto-yields");
@@ -1737,7 +1774,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 85;
+const EXPECTED_CELLS = 91;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

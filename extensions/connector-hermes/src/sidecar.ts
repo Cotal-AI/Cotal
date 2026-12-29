@@ -105,6 +105,7 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
   }, { fatalBind: true, onShutdown: windows?.onShutdown ?? opts.onShutdown, ...profile, ...(onForkSource && { onForkSource }) });
   const drain = drainWhileIdle(agent, () => bridge);
   agent.on("command", drain);
+  agent.on("wake", drain); // a workflow's step arrived
   const onIdle = (): void => {
     void gatewayIdle(agent, bridge);
     drain();

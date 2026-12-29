@@ -13,7 +13,7 @@
  */
 import type { HookEvent, MeshAgent } from "@cotal-ai/connector-core";
 import { reportedCondition, type PresenceConditionCode } from "@cotal-ai/core";
-import type { BridgeServer } from "./bridge.js";
+import type { BridgeServer, TurnEnd } from "./bridge.js";
 
 /** Last tool the turn started — so `waiting` (approval) and `working` can name what it's doing. */
 let pendingTool: string | undefined;
@@ -44,24 +44,35 @@ async function clearFailure(agent: MeshAgent, session: unknown): Promise<void> {
   if (failedRequests.delete(session)) await agent.setCondition(lastFailure() ?? null);
 }
 
-/** A turn whose last model request failed ended without an answer, so its run turns yield `blocked`. */
-async function endTurn(agent: MeshAgent, failure: ReturnType<typeof lastFailure>): Promise<void> {
+/** Why a turn the gateway took did not do its work, or undefined when it ended with the model's answer. */
+export function turnFailure(end: TurnEnd | undefined): string | undefined {
+  if (!end) return "The Hermes gateway went away before it finished this turn, so how it ended is not known.";
+  const refused = end.session === undefined ? undefined : failedRequests.get(end.session);
+  if (refused) return refused.message;
+  if (end.outcome === "cancelled") return "The turn was stopped before it ended.";
+  if (end.outcome !== "success") return "Hermes reported that the turn failed.";
+  return end.session === undefined ? "Hermes ended the turn without asking its model." : undefined;
+}
+
+/** The seat's work is over. The failure that ended it stays shown until the next turn. */
+async function endWork(agent: MeshAgent, failure: ReturnType<typeof lastFailure>): Promise<void> {
   pendingTool = undefined;
   if (failure) await agent.setCondition(failure).catch(() => {});
-  await agent.setStatus("idle", undefined, failure?.message);
+  await agent.setStatus("idle");
   // Now idle: if ambient messages were held while busy, ask the bridge to flush them.
   if (agent.pendingWake() > 0) agent.requestWake();
 }
 
 /**
- * Run when the bridge may have gone idle. With no Cotal message or turn in progress, a turn still
- * working has ended without `post_llm_call` or `on_session_end`: a run Hermes gave up on, as when its
- * provider refused the request, returns before both. One that ended through them is idle already.
+ * Run when the bridge may have gone idle. Hermes runs several chats at once and the seat has one
+ * status, so the seat is idle once no chat has a Cotal message or turn in progress. This also ends a
+ * run Hermes gave up on, as when its provider refused the request: that one returns before both
+ * `post_llm_call` and `on_session_end`, also from under an approval nobody answered.
  */
 export async function gatewayIdle(agent: MeshAgent, bridge: Pick<BridgeServer, "idle"> | undefined): Promise<void> {
   if (!bridge?.idle()) return;
   try {
-    if (agent.status === "working") await endTurn(agent, lastFailure());
+    if (agent.status === "working" || agent.status === "waiting") await endWork(agent, lastFailure());
   } catch {
     // presence is best effort, as in every hook
   }
@@ -76,10 +87,7 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent, bridge?:
     switch (event) {
       case "gateway_startup": // gateway up / adapter connected — present and free
       case "on_session_start":
-        // NOT a turn ending. `setStatus` reads working→idle as the seat finishing its turn and
-        // auto-yields `done` for every surfaced run turn; a gateway reconnect or a session start
-        // that lands mid-turn is a lifecycle event, and routing it through the boundary yielded
-        // work the model had not finished (the same defect Claude Code's SessionStart had).
+        // NOT the end of a turn: a gateway reconnect or a session start can land in the middle of one.
         await agent.resetStatus("idle");
         return {};
       case "pre_llm_call": // a turn is running the model
@@ -106,14 +114,13 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent, bridge?:
       case "approval_done": // the approval stopped waiting, and the tool goes on or is refused
         await agent.setStatus("working", pendingTool);
         return {};
-      case "post_llm_call": // turn done
+      case "post_llm_call": // one chat's run is done
       case "on_session_end": {
+        // The gateway still has this chat's message in progress, or another chat's: `gatewayIdle` ends the work.
+        if (bridge && !bridge.idle()) return {};
         const own = failedRequests.get(ev.session);
-        // Hermes tells no end of a turn it gave up on. While another chat's request stands failed, the gateway going
-        // idle ends this turn, so that the other chat's run turn does not yield `done`.
-        if (failedRequests.size > (own ? 1 : 0) && bridge && !bridge.idle()) return {};
         failedRequests.delete(ev.session);
-        await endTurn(agent, own);
+        await endWork(agent, own);
         return {};
       }
       case "gateway_shutdown":
