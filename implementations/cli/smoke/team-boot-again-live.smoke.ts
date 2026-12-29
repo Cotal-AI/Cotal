@@ -328,28 +328,32 @@ sections: try {
 
   console.log("\nG. an agent in another program's tab");
   if (!realHerdr) console.log("  • Herdr is not on PATH, so its three checks did not run");
+  // Each program has an agent name and, for the stand-ins, a tmux server of its own. So an agent that one of them leaves behind does not
+  // turn the checks of the next one red.
   for (const runtime of ["cmux", "orca", ...(realHerdr ? ["herdr"] : [])]) {
+    const name = `in_${runtime}`, earlier = seatRecords();
     const added = cotal("ext", "add", join(WT, "extensions", runtime));
     if (added.status !== 0) throw new Error(`the ${runtime} runtime was not installed:\n${added.out}`);
     const open = runtime === "herdr" ? herdrPanes : programs;
-    manifest(["observer"], runtime);
+    manifest([name], runtime);
     rmSync(join(appDir, "restarted"), { force: true });
-    const start = boot("--yes"), run = (await running("observer"))?.get("observer"), joined = await ready("observer"), tab = open();
+    const start = boot("--yes"), run = (await running(name))?.get(name), joined = await ready(name), tab = open();
     check(`control: in ${runtime} the agent is on the mesh, in one tab`, booted(start) && onMesh(joined) && tab !== "" && !tab.includes(","), { start: start.out.slice(-900), joined, tab });
     rmSync(shown, { force: true });
-    const halted = await stop(), records = seatRecords(), refused = boot(), still = open();
+    const halted = await stop(), records = seatRecords().filter((record) => !earlier.includes(record)), refused = boot(), still = open();
     check(`in ${runtime} the agent goes on after a plain cotal down and leaves its seat record; a boot refuses, names the two commands and no tab, and starts nothing beside it`,
       halted.status === 0 && !existsSync(shown) && records.length > 0 && refusedFor(refused, "`cotal up`", "`cotal down --with-agents`") && !envelope(refused)?.error?.remedy?.includes("tabs") && still === tab,
       { halted: halted.out.slice(-600), recorded: existsSync(shown), records, refused: refused.out.slice(-900), tab, still });
     writeFileSync(join(appDir, "restarted"), "");
-    const back = cotal("up", "--detach", "--json"), same = (await running("observer"))?.get("observer"), through = open(), ended = await stop("--with-agents");
+    const back = cotal("up", "--detach", "--json"), same = (await running(name))?.get(name), through = open(), ended = await stop("--with-agents");
     let left = open();
     for (const until = Date.now() + 10_000; left && Date.now() < until; left = open()) await sleep(200);
-    const next = boot(), fresh = (await running("observer"))?.get("observer");
+    const next = boot(), fresh = (await running(name))?.get(name);
     check(`those two steps take the agent back from ${runtime} and end it, through a Manager of the built-in runtime and after the app was started again; the team then starts without a question, with a new run`,
       back.status === 0 && run !== undefined && same === run && through === tab && ended.status === 0 && left === "" && booted(next) && fresh !== undefined && fresh !== run,
       { back: back.out.slice(-600), run, same, tab, through, ended: ended.out.slice(-600), left, next: next.out.slice(-900), fresh });
     await stop("--with-agents");
+    tmux("kill-server");
   }
 } finally {
   if (up) {
