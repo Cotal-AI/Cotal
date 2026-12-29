@@ -1,5 +1,5 @@
 use crate::{update_receipt::Receipt, updater::UpdateView};
-use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
+use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, start_end, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
 pub use crate::linux_update_decide::{apply_request, check_result, check_skips, resolve_starts};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
@@ -89,8 +89,7 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
         let unit = format!("cotal-package-update@{mode}.service");
         let args: &[&str] = if prompts(mode) { &["--system", "start", unit.as_str()] } else { &["--system", "--no-ask-password", "start", unit.as_str()] };
         match Command::new("/usr/bin/systemctl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
-            Ok(status) if status.success() => Ok(()),
-            Ok(_) => Err(RequestError::Exit),
+            Ok(status) => start_end(status.code()),
             Err(_) => Err(RequestError::Spawn),
         }
     }).await.unwrap_or(Err(RequestError::Lost));

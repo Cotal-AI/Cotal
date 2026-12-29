@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { failureOf } from "../src/failures.ts";
-import { host, nothingSetUp, refused, settle, silent, started, VERSION, working, type Stage } from "./stage.ts";
+import { host, Lost, nothingSetUp, refused, settle, silent, started, VERSION, working, type Stage } from "./stage.ts";
 
 const NEXT = "0.231.0", MB = 1024 ** 2;
 const available = { phase: "available", version: NEXT };
@@ -882,6 +882,33 @@ test("an install that failed by itself says so once, and another failure than th
     await settle();
     assert.deepEqual([row(it).summary.match(/The file didn't match/g)?.length ?? 0, it.app.updates.get().failed], says, `${name}: ${row(it).summary}`);
   }
+});
+
+test("Linux: Cancel in the password question says that nothing was changed, and the next press takes that back", async context => {
+  let ends: Array<(error?: Error) => void> = [];
+  const asks = () => new Promise((done, lose) => ends.push(error => error ? lose(error) : done({ ...available, phase: "installing", policy: "off" })));
+  const it = await offered(context, it => {
+    it.commands.app_update_check = () => ({ ...available, policy: "off" });
+    it.commands.app_update_apply = asks;
+    it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
+  }, "linux");
+  const refused = "The update didn’t start, because an administrator has to approve it. Nothing was changed.", offer = row(it).summary;
+  const press = async () => { it.app.updateStep("update"); await settle(); };
+  const end = async (error?: Error) => { const [last] = ends; ends = []; last!(error); await settle(); };
+  await press();
+  await end(new Error("request-refused"));
+  assert.deepEqual([row(it).summary, row(it).button, it.app.update().offer?.text], [refused, "Update", refused]);
+  await press();
+  assert.deepEqual([it.state("update"), row(it).summary], ["running", offer], "the old sentence is gone while the system asks again");
+  await end(new Error("request-refused"));
+  assert.equal(row(it).summary, refused);
+  await press();
+  await end();
+  assert.equal(it.app.updates.get().unconfirmed, undefined);
+
+  it.replies["update-policy"] = new Lost("request-refused");
+  await it.app.updates.setPolicy(true);
+  assert.deepEqual([it.app.updates.get().unconfirmed, it.app.update().policy.on], ["Automatic updates weren’t changed, because an administrator has to approve that.", false]);
 });
 
 test("Linux: the system updater's own words and choices are used", async context => {

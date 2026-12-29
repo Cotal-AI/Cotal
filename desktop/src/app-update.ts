@@ -132,6 +132,12 @@ const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> 
   switch: "Cotal couldn’t confirm whether automatic updates are on.",
   check: "Cotal couldn’t check for updates.",
 };
+/** The system didn't allow the start, so nothing ran: the password question was cancelled or answered wrongly. */
+const LINUX_REQUEST_REFUSED: Record<"install" | "switch" | "check", string> = {
+  install: "The update didn’t start, because an administrator has to approve it. Nothing was changed.",
+  switch: "Automatic updates weren’t changed, because an administrator has to approve that.",
+  check: LINUX_REQUEST_UNCONFIRMED.check,
+};
 const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
   scheduled: "Cotal checks for updates automatically.",
   "not-scheduled": "Automatic update checks aren’t scheduled.",
@@ -205,7 +211,7 @@ export function linuxRequestMessage(word: unknown, action: "install" | "switch" 
   if (value === "unsupported:unpackaged") return LINUX_UNPACKAGED_SENTENCE;
   const unsupported = value.startsWith("unsupported:") ? value.slice("unsupported:".length) : "";
   if (LINUX_UNSUPPORTED_REASONS.has(unsupported)) return LINUX_UNSUPPORTED_SENTENCES[unsupported]!;
-  return LINUX_REQUEST_UNCONFIRMED[action];
+  return (value === "request-refused" ? LINUX_REQUEST_REFUSED : LINUX_REQUEST_UNCONFIRMED)[action];
 }
 
 /** An administrator can ask the worker to recover a pause, an unreadable run result, or an unconfirmed run with an unknown pause answer. */

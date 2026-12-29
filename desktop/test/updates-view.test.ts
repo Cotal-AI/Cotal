@@ -162,6 +162,11 @@ test("a verified Linux install already running in the service only needs the app
     assert.equal(shown.lastCheck, undefined);
     assert.equal(shown.older, undefined);
   }
+  for (const service of [phase("not-set-up"), phase("stopped")]) {
+    const alone = view({ app, receipt }, linux, service);
+    assert.deepEqual([alone.state, alone.summary, alone.ended], ["reopen-app", expected, { text: expected, problem: false }], `${service.phase}: no service can say it`);
+  }
+  assert.notEqual(view({ app, receipt }, linux, phase("silent")).state, "reopen-app", "a service that doesn't answer may still run the old version");
   const noReceipt = view({ app }, linux, ready({ version: NEXT }));
   assert.equal(noReceipt.older?.text, `The background service runs Cotal ${NEXT}, which is newer than this app.`);
   assert.equal(noReceipt.older?.action?.step, "check");
