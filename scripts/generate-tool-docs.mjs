@@ -99,7 +99,7 @@ const ANNOTATIONS = {
   cotal_tags: {
     effect: "reads or changes channel tags",
     availability: "requires the `tags` capability and a user-auth mesh that serves channel tags",
-    notes: "A Manager-started agent can list and edit tags when its chain of issued spawns ends at a signed-in session of the same owner and the agent and each link hold `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats and agents started by a workflow run cannot use it. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
+    notes: "A Manager-started agent can list and edit tags. Every start in its chain must be an issued spawn or a start by a workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats cannot use these commands. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
   },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
