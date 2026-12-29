@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 63;
+const EXPECTED_CELLS = 64;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -256,6 +256,21 @@ try {
     check("a committing upload stays charged until its commit settles: the bound refuses while it is held, and admits after",
       others.every((o) => o === "ok") && /uploads staged or committing/.test(over) && chargedWhileHeld.uploads === ARTIFACT_MAX_STAGED_UPLOADS && chargedWhileHeld.bytes === 1030 && afterSettle === "ok",
       { others, over, chargedWhileHeld, afterSettle });
+  }
+
+  // The commit's first step reads where the index stream ends. Without an answer nothing was written yet.
+  {
+    const st = await stage(dave, bytesOf(5_000, 88), [5_000]);
+    const { o } = kv.reserve as unknown as { o: { jsm: typeof jsm; tail: { last?: number } } };
+    const real = o.jsm;
+    o.jsm = { streams: { info: async () => { throw new Error("no answer from the broker"); } } } as unknown as typeof jsm;
+    o.tail.last = undefined;
+    const unanswered = await refusal(st.commit());
+    o.jsm = real;
+    const nothing = (await kv.reserve.get(principalDigestKey(st.digest, dave))) === null, charged = verbs.staging.chargeOf(dave).uploads;
+    const again = await refusal(st.commit());
+    check("a commit that fails before its first write is refused unavailable, not-executed, and keeps the upload: the same commit goes through later",
+      /"code":"unavailable"/.test(unanswered) && /not-executed/.test(unanswered) && nothing && charged === 1 && again === "ok" && (await metaPresent(st.digest)), { unanswered, nothing, charged, again });
   }
 
   // ---- E18: the serve fence at each write and reply, across a real quiesce ----
