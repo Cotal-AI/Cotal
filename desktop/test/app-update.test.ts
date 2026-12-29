@@ -44,6 +44,23 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
 });
 
+test("an update is over on a computer where no agent app is ready, because no update brings one back", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const frame = (manager: Record<string, unknown>) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [{ space: "team", hostingIntent: true, instanceId: "team-1", state: "answering", ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "connected" }] },
+  });
+  const none: [string, unknown[]][] = [["none is installed", []], ["the one that is known isn't installed", [{ agent: "claude", state: "unavailable" }]], ["the one that is installed couldn't be made ready", [{ agent: "claude", state: "unavailable", reason: "setup failed: no answer" }]]];
+  for (const [name, connectors] of none) {
+    assert.equal(appliedUpdateProgress(receipt, frame({ connectors })), undefined, name);
+    assert.equal(appliedUpdateSummary(receipt, "0.164.9", frame({ connectors })), "Updated to Cotal 0.164.9.", name);
+  }
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...frame({ connectors: [] }), managers: [{ state: "answering", connectors: [] }], account: undefined }), "Updated to Cotal 0.164.9.", "where no account lists the space");
+  for (const [name, manager] of [["the agent host still starts", { state: "starting" }], ["it hasn't said which apps it found", {}]] as const)
+    assert.equal(appliedUpdateProgress(receipt, frame(manager))?.text, "Starting team…", name);
+});
+
 test("a space whose broker cannot be reached is offline after an update, not a step the update waits on", () => {
   const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
   const answering = (space: string, connection?: { state: string; reason: string }) => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ state: "available" }], ...(connection ? { connection } : {}) });

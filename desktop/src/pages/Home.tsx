@@ -149,7 +149,7 @@ function UpdateRows() {
   if (!offer && !ended && !own && !late) return null;
   return (
     <Group label="Updates">
-      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
+      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : ended.waits ? "waiting" : "ok"} />} operation={offer ? undefined : operation}
         actions={!(asking && !offer) && <>
           {ended.action && <Button key={ended.action.intent ?? ended.action.step} id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>}
           <Button size="sm" variant="ghost" onClick={() => app.updates.putAway(ended.text)}>Dismiss</Button>
