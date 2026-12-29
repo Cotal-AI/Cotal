@@ -1075,7 +1075,7 @@ try {
       await endTurn(seat);
     };
 
-    // CELL 10: OpenCode's free-tier refusal is reported as the closed code `failed` with its own kind kept, today.
+    // CELL 10: OpenCode's free-tier refusal names no category of its own, so its status gives the code, and its own kind is kept.
     const FREE_SENTENCE = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
     const free = await launchSeat("Free2");
     dispose2 = free.dispose;
@@ -1086,8 +1086,8 @@ try {
     free.ctx.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: ++pinSeq }, data: { sessionID: SID2, error: { type: "provider.free-limit", message: FREE_SENTENCE, status: 429 } } });
     const freeCondition = await awaitCondition("Free2");
     const { since: freeSince, ...freeRead } = freeCondition ?? { since: undefined };
-    check("condition:a turn that hit OpenCode's free limit reads as `failed` with its own kind and the fixed sentence",
-      JSON.stringify(freeRead) === JSON.stringify({ code: "failed", source: "provider.free-limit", message: "The turn failed (429)." }) && typeof freeSince === "number",
+    check("condition:a turn that hit OpenCode's free limit reads as `rate_limit` with its own kind and the fixed sentence",
+      JSON.stringify(freeRead) === JSON.stringify({ code: "rate_limit", source: "provider.free-limit", message: "The model provider limits the number of requests (429)." }) && typeof freeSince === "number",
       { condition: freeCondition ?? null });
     await dispose2?.();
     dispose2 = undefined;
