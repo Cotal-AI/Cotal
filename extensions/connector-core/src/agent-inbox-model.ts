@@ -54,6 +54,8 @@ export interface InboxItem {
   mentionsMe: boolean;
   /** True iff this is backfilled history (a "catching up" block on join), not a live message. */
   historical: boolean;
+  /** True iff the broker says this channel post is old ({@link MessageMeta.backlog}). `historical` can also rest on the sender's own time. */
+  backlog?: true;
   text: string;
   /** Text parts only when the full rendering also contains structured parts or artifact handles. */
   previewText?: string;

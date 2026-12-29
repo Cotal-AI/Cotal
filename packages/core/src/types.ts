@@ -606,6 +606,9 @@ export type PresenceEvent =
  *  so a joiner doesn't act on a resolved 2-hour-old thread as if it were live. */
 export interface MessageMeta {
   historical: boolean;
+  /** Set on a channel post the endpoint knows to be old from the broker alone: it was replayed for a join, or the broker had held it for
+   *  over five minutes when it arrived. The sender's own time plays no part. */
+  backlog?: true;
   /** Authenticated message class, derived from the **delivering NATS subject** (NOT the
    *  forgeable payload routing fields `to`/`toService`). `channel` = multicast (chat.*),
    *  `dm` = unicast (inst.*), `anycast` = a role's work-queue (svc.*). This is the only
