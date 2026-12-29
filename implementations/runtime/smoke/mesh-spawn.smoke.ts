@@ -264,6 +264,7 @@ const grant = await authorizeServeGrant(kv, {
 const goalCtx = await actionContext(nc, SPACE);
 const acceptances = new Map<string, Record<string, unknown>>();
 const spawnInvokes: string[] = [];                       // every spawn submission's goalId, in order
+const spawnArgsSeen = new Map<string, Record<string, unknown>>(); // goalId -> every arg the submission carried
 const spawnPersonas = new Map<string, unknown>();         // goalId -> the `persona` record the submission carried
 /** The run whose spawn journal is read as each inline submission arrives, and what that read saw. */
 let receiptRun: string | undefined;
@@ -304,6 +305,7 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const persona = String(args.name);
   const goalId = ctx.request.id;
   spawnInvokes.push(goalId);
+  spawnArgsSeen.set(goalId, args);
   if (args.persona !== undefined) spawnPersonas.set(goalId, args.persona);
   if (args.persona !== undefined && receiptRun !== undefined) journalAtReceipt.set(goalId, await journalEntries(receiptRun, "spawn"));
   const { fingerprint } = submissionFingerprint(ctx.request as unknown, ctx.subject);
@@ -320,6 +322,9 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
     throw new EpEnvelopeError("failed-precondition", `no persona "${persona}" in the catalog`);
   if (OUTCOME[persona] === undefined && persona.startsWith("crowded"))
     throw new EpEnvelopeError("resource-exhausted", `the endpoint's seat capacity is full`);
+  // The manager's own refusal of a program it does not know is proven in run-host-live; this endpoint mirrors its place.
+  if (args.agent === "no-such-program")
+    throw new EpEnvelopeError("failed-precondition", `unknown agent program "${args.agent}"`, undefined, "not-executed");
   if (args.cwd !== undefined &&
       (typeof args.cwd !== "string" || !existsSync(args.cwd) || !statSync(args.cwd).isDirectory()))
     throw new EpEnvelopeError("failed-precondition", `cwd is not an existing directory: ${JSON.stringify(args.cwd)}`);
@@ -1714,10 +1719,41 @@ log("winner", out.index);
   rmSync(aliasLink, { force: true });
 }
 
+// ── a spawn's `agent` is the manager's own spawn argument, and its refusal comes back as L4000 ──
+{
+  console.log("• a spawn names its agent program");
+  type Refusal = { code?: string; kind?: string; message?: string } | undefined;
+  const refusal = (p: Promise<unknown>): Promise<Refusal> =>
+    withDeadline(p.then(() => undefined, (x: unknown) => x as Refusal), 20_000, "the spawn");
+  const spawnWith = (runId: string, tag: string, req: Record<string, unknown>) =>
+    mk(runId).spawn({ persona: "builder", ...req } as never, stepCtx(token(tag)).ctx);
+
+  await withDeadline(spawnWith("sp-ag1", "ag1", { agent: "codex" }), 20_000, "the spawn that names a program");
+  const named = spawnArgsSeen.get(token("ag1"));
+  c("a spawn that names an agent program hands the manager that name", named?.agent === "codex", named);
+  await withDeadline(spawnWith("sp-ag2", "ag2", {}), 20_000, "the spawn that names none");
+  const plain = spawnArgsSeen.get(token("ag2"));
+  c("a spawn that names none sends no agent key", plain !== undefined && !("agent" in plain), plain);
+
+  const invokes = spawnInvokes.length;
+  const seats = allocations.length;
+  const unknown = await refusal(spawnWith("sp-ag3", "ag3", { agent: "no-such-program" }));
+  c("a program the manager does not know is refused at the accept: L4000, naming it, and no seat is allocated",
+    unknown?.code === "L4000" && unknown.kind === "spawn" && String(unknown.message).includes("no-such-program")
+      && spawnInvokes.length === invokes + 1 && allocations.length === seats,
+    { unknown, invokes: spawnInvokes.length - invokes, seats: allocations.length - seats });
+  const blank = await refusal(spawnWith("sp-ag4", "ag4", { agent: " " }));
+  const number = await refusal(spawnWith("sp-ag5", "ag5", { agent: 7 }));
+  c("a blank name and a value that is no text are refused as L4000 before anything is submitted",
+    [blank, number].every((r) => r?.code === "L4000" && String(r.message).includes("agent must be a non-empty agent program name"))
+      && spawnInvokes.length === invokes + 1 && allocations.length === seats,
+    { blank, number, invokes: spawnInvokes.length - invokes, seats: allocations.length - seats });
+}
+
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 123;
+const EXPECTED_CELLS = 127;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

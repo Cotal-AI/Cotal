@@ -22,6 +22,7 @@ const FILES = [
   "outline",
   "examples",
   "options",
+  "spawn-agent",
   "notify-fact",
   "migrate",
   "semantics",

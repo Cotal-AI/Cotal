@@ -408,7 +408,7 @@ journal recorded. `channel()` and `run()` are pure primitives: they build a valu
 | Primitive | Signature | Journal kind | Name |
 | --- | --- | --- | --- |
 | `participant` | `participant({ name? }) -> AgentHandle` | `participant` | optional |
-| `spawn` | `spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, permits?, supervise?, onFork?, events?, runtime? }) -> AgentHandle` | `spawn` | `name`, else the persona |
+| `spawn` | `spawn(persona, { name?, cwd?, placement?, worktree?, join?, role?, agent?, permits?, supervise?, onFork?, events?, runtime? }) -> AgentHandle` | `spawn` | `name`, else the persona |
 | `turn` | `turn(agent, { name, deadline? }) -> { status, to?, note?, at }` | `turn` | required |
 | `ask` | `ask(agent, { name, schema, deadline?, attempts? }) -> record` | `ask` | required |
 | `checkpoint` | `checkpoint(name, prompt, { schema?, timeout?, onExpiry?, to? }) -> { status, value?, by?, at, artifact? }` | `checkpoint` | required, positional |
@@ -456,14 +456,14 @@ Each effect's **input hash** is `sha256:<hex>` over the canonical form of the pr
 which is exactly the set of inputs that decide whether a recorded result is still an answer to the
 question the program is asking. Everything else steers live execution and is reapplied from current
 source on a resume. An implementation MUST hash exactly these fields (an absent option is `null`; an
-absent `join` is `[]`; an absent `cwd` or `placement` on `spawn` contributes no key); the reference
-implementation's option suite edits each one on a resumed run and requires exactly these to diverge
-(§11.1).
+absent `join` is `[]`; an absent `cwd`, `placement` or `agent` on `spawn` contributes no key); the
+reference implementation's option suite edits each one on a resumed run and requires exactly these to
+diverge (§11.1).
 
 | Effect | Projection |
 | --- | --- |
 | `participant` | `{}` |
-| `spawn` | `{ persona, model, variant, worktree, role, join: [channel names] }`, plus `cwd` when the option bag carries it, `placement: { endpoint, instanceId }` when the option bag carries it, and `inline`, the whole definition as written, for an inline persona |
+| `spawn` | `{ persona, model, variant, worktree, role, join: [channel names] }`, plus `cwd` when the option bag carries it, `placement: { endpoint, instanceId }` when the option bag carries it, `agent` when the option bag carries it, and `inline`, the whole definition as written, for an inline persona |
 | `turn` | `{ agent, deadline }` |
 | `ask` | `{ agent, schema, deadline, attempts }` |
 | `checkpoint` | `{ prompt, schema, timeout }`, plus `{ onExpiry: "escalate", to }` when and only when `onExpiry` is `"escalate"` |
@@ -488,10 +488,11 @@ For an inline persona, `persona` is its `name` and `model` and `variant` are its
 holds only the keys the program wrote, so an omitted list and an empty one hash differently, and a
 catalog spawn adds no `inline` key, so its hash is unchanged.
 
-`cwd` and `placement` were added after runs were recorded without them, so a spawn that omits both
-hashes the six-key object it hashed before. Adding or removing `cwd` or `placement`, or changing the
-canonical value of `cwd`, `placement.endpoint` or `placement.instanceId`, diverges (L5001). Other
-keys in a placement record are not projected, and key order never matters (§4.4).
+`cwd`, `placement` and `agent` were added after runs were recorded without them, so a spawn that
+omits all three hashes the six-key object it hashed before. Adding or removing `cwd`, `placement` or
+`agent`, or changing the value of `agent` or the canonical value of `cwd`, `placement.endpoint` or
+`placement.instanceId`, diverges (L5001). Other keys in a placement record are not projected, and key
+order never matters (§4.4).
 
 ### 6.5 Semantics of each primitive
 
@@ -508,6 +509,11 @@ keys in a placement record are not projected, and key order never matters (§4.4
   agent without an event plane, for a connector that publishes none, and omitted leaves the host's
   default; `runtime` names the terminal runtime of this one seat, and omitted leaves the serving
   manager's own. A runtime the serving manager cannot resolve refuses the spawn and starts nothing.
+  `agent` names the agent program this one seat runs, such as `opencode`. It takes precedence over
+  the program a saved persona names, and omitted leaves the choice to the persona and then to the
+  serving manager. It gives the seat no right: the serving manager checks the start as it checks one
+  without `agent`. A program the serving manager cannot resolve refuses the spawn and starts nothing.
+  A program MUST NOT put a secret in `agent`.
   Two agents MUST NOT share a worktree concurrently (L3022, L4008). An inline persona is bound into
   the entry's `external` as `inline: { definition, digest }` before anything is submitted, and every
   later bind of the step restates it, so a resume submits the definition it recorded.
@@ -1430,3 +1436,4 @@ answer; simulation is a tool, not part of this language, and this document does 
 | 2026-11-04 | An inline persona takes `endpoints`, a list of `{ endpoint, commands, instanceId? }` records naming the endpoint commands handed to the helper (§6.1). A malformed entry is refused with L3049 before the step key is minted, and the list is hashed with the rest of the definition (§6.4). |
 | 2026-11-17 | The free `map`, `filter`, `find`, `some` and `every` read the array's length once, before the first call, as their methods do (§5.2). Measured before it: a callback that pushed onto the array it walked was called for the appended element, so `map([1, 2], f)` with a push in the first call answered `[10, 20, 30]` where `xs.map(f)` answered `[10, 20]`, and a callback that pushed on every call ran until the run failed with L4013. |
 | 2026-11-29 | A fresh relay to an asleep agent is refused with L4030 when no wake trigger applies (§6.5). L4002 still means the agent is down. |
+| 2026-12-29 | `spawn` takes `agent`, the agent program of this one seat (§6.1, §6.5). Additive: the key is hashed only when present (§6.4), so runs recorded without it keep their hashes. |

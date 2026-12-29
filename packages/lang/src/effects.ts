@@ -147,6 +147,8 @@ export interface SpawnRequest {
   readonly worktree?: string;
   readonly join?: readonly ChannelHandleValue[];
   readonly role?: string;
+  /** The agent program this one seat runs. Omitted, a saved persona's own program applies, then the serving manager's default. */
+  readonly agent?: string;
   readonly permits?: Readonly<Record<string, unknown>>;
   readonly supervise?: Readonly<Record<string, unknown>>;
   /** What a fork does with this agent: spawn a fresh one, or reuse the original. Default respawn. */

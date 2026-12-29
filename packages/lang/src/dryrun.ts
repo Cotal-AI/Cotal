@@ -57,6 +57,8 @@ export interface PlannedEffect {
 /** An agent the program would spawn, with the permits it would hold. */
 export interface PlannedAgent {
   readonly persona: string;
+  /** The agent program the spawn names. Without it the persona or the manager decides. */
+  readonly agent?: string;
   readonly worktree?: string;
   readonly role?: string;
   readonly permits?: Readonly<Record<string, unknown>>;
@@ -273,6 +275,7 @@ export async function dryRunOutcome(
 
   const agents: PlannedAgent[] = recorder.spawns.map((s) => ({
     persona: s.persona,
+    ...(s.agent !== undefined ? { agent: s.agent } : {}),
     ...(s.worktree !== undefined ? { worktree: s.worktree } : {}),
     ...(s.role !== undefined ? { role: s.role } : {}),
     ...(s.permits !== undefined ? { permits: s.permits } : {}),
@@ -340,6 +343,7 @@ export function renderReport(report: DryRunReport): string {
     out.push("", "Agents:");
     for (const a of report.agents) {
       const bits = [
+        a.agent === undefined ? null : `agent ${a.agent}`,
         a.worktree === undefined ? null : `worktree ${a.worktree}`,
         a.role === undefined ? null : `role ${a.role}`,
         a.permits === undefined ? null : `permits ${JSON.stringify(a.permits)}`,

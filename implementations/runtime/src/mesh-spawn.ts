@@ -91,6 +91,7 @@ export function spawnArgs(req: SpawnRequest): Record<string, unknown> {
     // answers about the DRIVER's filesystem, which is a different host's answer to the question.
     ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
     ...(req.role !== undefined ? { role: req.role } : {}),
+    ...(req.agent !== undefined ? { agent: req.agent } : {}),
     ...(req.join !== undefined && req.join.length > 0 ? { subscribe: req.join.map((c) => c.channel) } : {}),
     ...(req.supervise !== undefined ? { supervise: readSupervise(req.supervise, req.persona) } : {}),
     ...(req.events !== undefined ? { events: req.events } : {}),
@@ -347,6 +348,9 @@ export class MeshSpawn {
     if (req.runtime !== undefined && (typeof req.runtime !== "string" || req.runtime.trim() === ""))
       throw new EffectError("L4000", "spawn",
         `spawn(${req.persona}) runtime must be a non-empty runtime name; refusing ${JSON.stringify(req.runtime)} rather than launching on the manager's own runtime`);
+    if (req.agent !== undefined && (typeof req.agent !== "string" || req.agent.trim() === ""))
+      throw new EffectError("L4000", "spawn",
+        `spawn(${req.persona}) agent must be a non-empty agent program name; refusing ${JSON.stringify(req.agent)} rather than launching another program`);
 
     // A recorded goalId is a previous attempt's ACCEPTANCE: the submission landed and its
     // identity was bound before the crash. Go straight back to the terminal. An entry that says
