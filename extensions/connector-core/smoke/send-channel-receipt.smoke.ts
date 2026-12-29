@@ -16,6 +16,8 @@
 import { declaredChannelAccess, MAX_CHANNEL_LENGTH, type ChannelAccess } from "@cotal-ai/core";
 import { MeshAgent, type MeshAgent as MeshAgentType } from "../src/agent.js";
 import { AgentMessaging, closeChannelNames, type AgentMessagingDeps } from "../src/agent-messaging.js";
+import type { LogicPort } from "../src/agent-port.js";
+import { holdLogicPort } from "../src/agent-port-held.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
 
@@ -41,6 +43,8 @@ function stubAgent(opts: {
   access?: ChannelAccess;
   listThrows?: boolean;
   registered?: string[];
+  mediatedChannels?: boolean;
+  channelRoutingMode?: "legacy" | "isolated";
 }): MeshAgentType {
   const registered = new Set(opts.registered ?? []);
   const ep = {
@@ -51,17 +55,19 @@ function stubAgent(opts: {
     },
     getChannelConfig: (channel: string) => (registered.has(channel) ? { description: "from registry" } : undefined),
   };
-  // MeshAgent.describeSendChannel delegates to its messaging member, which reads the mesh through its
-  // port. The port answers from the endpoint stand-in at each call, so a cell that swaps one of the
-  // stand-in's members is read through.
+  // MeshAgent.describeSendChannel delegates to its messaging member, and cotal_send / cotal_channel_info
+  // read channel mediation and routing through the held logic port. The port answers from the endpoint
+  // stand-in at each call, so a cell that swaps one of the stand-in's members is read through.
   const port = {
     read: {
       channelConfig: (channel: string) => ep.getChannelConfig(channel),
       joinedChannels: () => ep.joinedChannels(),
       listChannels: () => ep.listChannels(),
+      mediatedChannels: () => opts.mediatedChannels === true,
+      channelRoutingMode: (): "legacy" | "isolated" | undefined => opts.channelRoutingMode ?? "legacy",
     },
   };
-  return {
+  const agent = {
     ep,
     messaging: new AgentMessaging({ port: () => port } as unknown as AgentMessagingDeps),
     joinedChannels: () => opts.joined,
@@ -70,6 +76,8 @@ function stubAgent(opts: {
     connected: true,
     channelInfo: (channel: string) => ({ replay: true, registered: registered.has(channel) }),
   } as unknown as MeshAgentType;
+  holdLogicPort(agent, port as unknown as LogicPort);
+  return agent;
 }
 
 type Receipt = { known: boolean; hints: string[]; unchecked?: string };
