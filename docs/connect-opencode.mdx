@@ -130,6 +130,7 @@ On OpenCode 2.x, finish or pause your chats and close OpenCode and its servers b
 Reopen your chat and ask it to connect to Cotal. On a signed-in space, open the link, check the space and permissions, then approve or deny the request. A local space without user sign-in doesn't use the approval page.
 
 Each OpenCode session is its own connection, with its own name and approval. The plugin takes the session from OpenCode itself, never from a tool argument. A message for a connected chat adds a labelled Cotal notice to that session, which joins a running turn or starts one. The chat reads the message with `cotal_inbox`. Activity is shared on the chat's event channel from the moment you approve, never earlier.
+With it, the roster shows the chat as `working` during a turn and `idle` afterwards. A turn that OpenCode reports as failed adds the kind of failure, such as `auth` for a refused key, until the next turn starts.
 A managed launch uses its own connector. Updating Cotal never enables personal chats on its own.
 
 On a signed-in space, only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. On an open mesh no caller is authenticated. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.

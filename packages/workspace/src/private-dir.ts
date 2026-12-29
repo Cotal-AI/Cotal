@@ -52,7 +52,7 @@ export function assertWindowsHomeWriters(path: string, look = readHomeSecurity):
   const instruction = elevated
     ? "An administrator must run the command in elevated PowerShell." : "Run the command in PowerShell.";
   throw new CommandFailure("refused", "PERMISSION_DENIED",
-    `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access to the folder and items that inherit its permissions. Files already inside keep their own access entries.`,
+    `the Cotal home ${path} ${reason}; nothing was written. ${instruction} Afterwards only this account, Windows itself and administrators have access to the folder and items that inherit its permissions. Files and folders already inside keep their own access entries.`,
     { remedy, remedyIsCommand: true, target: { path }, native: { code: "HOME_WRITE_PROTECTION" } });
 }
 
@@ -99,8 +99,9 @@ export function windowsHomeWriteProblem(path: string): OutputWarning | undefined
   try { assertWindowsHomeWriters(path); }
   catch (error) {
     if (error instanceof CommandFailure && error.code === "PERMISSION_DENIED") {
-      const { remedy, message } = error;
-      return { code: "HOME_WRITE_PROTECTION", target: { path }, message: `Cotal's folder needs repair: ${message}${remedy ? `\n${remedy}` : ""}` };
+      const { remedy, remedyIsCommand, message } = error;
+      // Whoever shows this offers its second line to be copied, so only a command stands there.
+      return { code: "HOME_WRITE_PROTECTION", target: { path }, message: `Cotal's folder needs repair: ${message}${remedy ? `${remedyIsCommand ? "\n" : ". "}${remedy}` : ""}` };
     }
     throw error;
   }

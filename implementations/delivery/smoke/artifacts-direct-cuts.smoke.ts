@@ -151,9 +151,9 @@ try {
   });
   const binder = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false,
     endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster: artifactsClusterArtifacts(), defs: () => [] }, log: () => {} });
-  const live = (binder as unknown as { live: Set<number> }).live;
+  const live = (binder as unknown as { live: Map<number, number> }).live;
   let generation = 0;
-  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, fence: binder.fence }; };
+  const scope = (): ServeScope => { binder.leaseRegained(); live.set(++generation, Number.MAX_SAFE_INTEGER / 1000); return { generation, incarnation: (binder as unknown as { incarnation: number }).incarnation, fence: binder.fence }; };
   const s = scope();
   const ctx = (c: Caller, args: Record<string, unknown>) => ({
     identity: {}, subject: { caller: c }, request: { args },
@@ -1117,13 +1117,13 @@ try {
     const origProve = ref.prove.bind(ref);
     (ref as unknown as { prove: typeof origProve }).prove = async () => { throw new Error("the store refused"); };
     const hook = directSweepFor(setLike, state, () => {}, () => {});
-    await hook.direct!(clock, new DigestLocks());
-    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks());
+    await hook.direct!(clock, new DigestLocks(), undefined);
+    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks(), undefined);
     const failedNow = state.proofFailedFor === ref.configId;
     // What serveState reports for this bound set, through the function it uses.
     const reportedFailed = proofFailedOf(referenceDirectStore, objects, state);
     (ref as unknown as { prove: typeof origProve }).prove = origProve;
-    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks());
+    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks(), undefined);
     const reportedCleared = proofFailedOf(referenceDirectStore, objects, state);
     check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
       failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,

@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildManagedLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,13 +16,13 @@ import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { withTimeout } from "./manager-timeout.js";
 import { enrolledAcl } from "./remote-authority.js";
 import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
 import { saysExited, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
 import { reopensStoppedRun, watchConnectorHolder } from "./seat-custody.js";
+import { startupFailureDetail } from "./start-failure.js";
 import { goneAppCopy, launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readChannelMode } from "./plugin-channel-mode.js";
 import { resolveSeatChannels } from "./starter-channel-access.js";
@@ -36,20 +36,6 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 class LegacyEventCountPermissionError extends Error {}
-
-async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited"): Promise<string> {
-  const failure = outcome === "failed" ? "startup confirmation failed" : "the seat exited before startup confirmation completed";
-  try {
-    // The startup watch can report failure before the runtime records the diagnostic on exit.
-    if (a.handle.waitForExit)
-      await withTimeout(a.handle.waitForExit(), 10_000, "seat exit was not confirmed within 10000ms");
-    const diagnostic = a.handle.exitInfo?.()?.diagnostic?.replace(/\p{Cs}/gu, "\uFFFD");
-    if (diagnostic) return outcome === "failed" ? `${a.name}: ${diagnostic}` : `${a.name}: ${failure}. Its last output: ${diagnostic}`;
-  } catch (error) {
-    return `${a.name}: ${failure}; ${rejectionText(error).replace(/\p{Cs}/gu, "\uFFFD")}. See the manager log.`;
-  }
-  return `${a.name}: ${failure}. See the manager log.`;
-}
 
 function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
   if (launchOpts.resumeSource?.snapshot !== undefined || launchOpts.resumeSource?.snapshotFile !== undefined) {
@@ -384,10 +370,13 @@ export class SeatStart {
       launch.fullAccess = await this.deps.fullAccess(connector,
         { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
-    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
-      await connector.buildLaunch({ ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
-        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
-    }
+    const checked = { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
+      prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined };
+    const validates = (resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation;
+    if (validates) await buildManagedLaunch(connector, { ...checked, validateOnly: true });
+    if (connector.preflightLaunch && !start.runtime.spawnDelegated) await connector.preflightLaunch(checked, launch.cwd);
+    // Both looks take a moment, in which the placement can have changed.
+    if (validates || connector.preflightLaunch) this.seatCustody.assertPlacementAllowed();
     return reopenSession;
   }
 
@@ -750,7 +739,7 @@ export class SeatStart {
       const err = lifecycleBlocked("failed-precondition",
         `the name "${identityName}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
         { blockedOp: "retirement", opId: held.opId, remedy: "retry" });
-      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details };
+      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details, data: { heldName: identityName } };
     }
     // A manifest `continuity: exact` agent reopens the session this manager last bound to its
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
@@ -771,7 +760,7 @@ export class SeatStart {
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
       }, exact, resumeFromHandle, { caller: authenticatedCaller, runtime, carried });
-    } catch (error) { return { ok: false, error: rejectionText(error) }; }
+    } catch (error) { return error instanceof EpEnvelopeError ? controlReplyFromThrown(error, rejectionText(error)) : { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
@@ -1227,9 +1216,9 @@ export class SeatStart {
         }
         launchOpts.fullAccess = await this.deps.fullAccess(connector, launchOpts, { caller: authenticatedCaller });
         buildingLaunch = true;
-        spec = await connector.buildLaunch(launchOpts);
+        spec = await buildManagedLaunch(connector, launchOpts);
         buildingLaunch = false;
-        clearStagedForkSource(launchOpts, hostFields, opts);
+        this.finishBuiltLaunch(name, spec, launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
       }
@@ -1460,6 +1449,11 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private finishBuiltLaunch(name: string, spec: LaunchSpec, launch: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
+    this.seatCustody.assertPlacementAllowed({ name, spec });
+    clearStagedForkSource(launch, hostFields, opts);
   }
 
   private retainControlRecord(name: string, lifecycleUid: string, control: LaunchSpec["control"], provisioned?: TeardownTarget): string | undefined {

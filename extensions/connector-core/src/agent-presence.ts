@@ -94,8 +94,9 @@ export class AgentPresence {
     this.presenceChain = Promise.resolve();
   }
 
-  /** `failure` says the turn ending here failed, in the harness's words, so its run turns yield
-   *  `blocked` with it rather than `done`. */
+  /** `failure` says the turn ending here failed, and why, so its run turns yield `blocked` with it
+   *  rather than `done`. Such an end may read `waiting`, for a seat that holds its messages for
+   *  another try. */
   async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> {
     if (this.quiesced) return;
     await this.inOrder(async () => {
@@ -116,7 +117,7 @@ export class AgentPresence {
       // hooks set idle), so the automatic `done` yield and the immediate re-poll live here once
       // instead of per connector. `waiting` is not a boundary — a seat blocked on a permission has
       // not finished, and its deadline is what bounds a stuck one.
-      if (prev === "working" && status === "idle") this.onTurnBoundary(failure);
+      if (prev === "working" && (status === "idle" || failure !== undefined)) this.onTurnBoundary(failure);
     }
     });
   }

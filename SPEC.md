@@ -1406,6 +1406,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
 | `file-sharer` | the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` of the `artifacts` endpoint (§13.23) | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | static mint only, with a lifecycle UID; one-hour default; no message, presence, channel, delivery or serve row |
+| `session-transfer` | request rows of the `artifacts` endpoint for one side of one transfer (§13.22): `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` at the source; `describe`, `fetch-begin`, `fetch-chunk` and `unshare` at the target | own `_INBOX_<connId>.>`, its own reply read, and an endpoint contract by its digest | minted by the auth callout for a name that the host gave out, with its lifecycle UID; bound to the bearer's expiry; no message, presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
 | `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
 | scoped host profiles | least-privilege per function | least-privilege per function | The former allow-all `manager` is **deleted**; its host duties split into scoped, single-function creds (`supervisor`, `provisioner`, `delivery`, `membership-rw`, `operator`, `purger`, `teardown`, `channel-writer`, …). No allow-all credential exists. Appendix B summarizes them; the concrete grant lists are **generated from the §13.9 ownership matrix** into `provision.ts` (the matrix is the single oracle; `provision.ts` is its artifact, Appendix B its summary). |
@@ -1451,7 +1452,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 72. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 74. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1521,6 +1522,14 @@ file permission of a helper whose persona takes its starter's (§13.23). From a 
 run asks for, and it only narrows what the run's admission covers. It grants nothing by itself.
 Revision 72 adds the optional boolean `files` to the same closed input, and an earlier revision rejects
 it. `false` starts the agent without a file permission, also when its persona lists one.
+Revision 74 adds `chat-receive` and `chat-send`, defined with the agent's commands (§13.22, a saved
+session from another computer). It changes no other command or grant.
+
+Revision 73 changes the `vitals` output to report the computer's aggregate CPU utilisation as a
+percentage from 0 to 100 and the measurement interval in milliseconds. Each reading MUST either
+be present or have a corresponding reason in `unavailable`, never both. A reply with all readings
+present MUST omit `unavailable`. Windows MUST omit its load averages and report
+`loadAverage: "unsupported"`. The command's input and grant are unchanged.
 
 Revision 68 adds `sleep` and `wake`. Both are targeted ephemeral commands with capability
 `manager.lifecycle` in `owner` and `any` modes. They use the same authorization as `despawn`.
@@ -2481,6 +2490,19 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   entry, a raised entry for a recovered pre-upgrade key, and any key no mint recorded. Nothing is
   spent when the broker's clock cannot be read, or reads as anything but an RFC 3339 date-time.
   A record that does not read refuses the step, as does a key named twice.
+- Removal. A credential of the `artifacts` endpoint can live minutes, so its family is not kept
+  for good. Each mint for an instance MAY purge that instance's rows whose `exp` is more than 24
+  hours past, oldest written first and a bounded number per mint, and removes the record of a purged
+  row's key with it. It keeps a row while the saved account claim revokes the row's key and the key has
+  a record, because the record is what prunes that entry. A barrier leaves a row whose `exp` is
+  more than 23 hours past out of the family it revokes and evicts: the broker refuses that
+  credential and has closed its connections, and the hour between the two means no barrier holds a
+  row that a mint removes. Both ages are measured by the broker's clock at the last write of the
+  instance's gate, never by the host's, so a credential the broker still accepts is never left out
+  or removed. The purge marker of such a row is the one deletion in a `cred.` or `epcred.` family
+  that is not corruption. The marker does not carry the row, so a reader cannot tell from it whether
+  the row was due. For this family the audit rule above holds for 24 hours past a
+  credential's `exp`.
 - Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
   configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads
   the configuration last rendered and re-admits keys revoked since, until the next `up`.
@@ -3091,7 +3113,9 @@ into that subject. Each observed subject enrolls one helper: the first enrollmen
 the observation window takes it for that enrollment's helper (`target.actor`) and token digest, and a
 later request naming the same helper under the same digest is that enrollment retried and is answered
 again. A subject the host did not observe, or one taken for another helper or digest, MUST be refused
-with `permission-denied`, as MUST one whose caller belongs to another owner. Without `runId` the
+with `permission-denied`, as MUST one whose caller belongs to another owner. An observed
+`chat-receive` or `chat-send` request admits one name of a saved session's transfer by the same rules
+(§13.22). Without `runId` the
 observed caller is the parent. With it, the run MUST be admitted on the requesting instance and not
 revoked, and the caller MUST be that run's driver
 (§14.8); the parent is then the run's starter, and the admission's `delegation` bounds the helper as
@@ -6359,7 +6383,7 @@ Per-space resources, created at space setup (`STREAM.CREATE` remains denied to a
 | `WFJ_<space>` stream | `cotal.<space>.wfj.*` (the workflow STEP JOURNAL, §14.4: **one subject per RUN, `cotal.<space>.wfj.<runId>`, not one per entry**) | Limits, file storage, **no `max_age`** and no finite count/byte limit that evicts (an evicted prefix is not a shorter journal, it is a run that re-performs effects it already performed, and a run that sleeps for a month resumes by re-reading it; retirement is by subject purge, deliberately); **`allow_direct=false`** (a resume must read its own predecessor's last appends, and Direct Get is follower-servable, so a stale miss there reads as "this step never ran"). Deliberately outside the `ep*` plane letters: the journal is a runtime layer over the control surface, not part of the endpoint contract. Every append is fenced by `Nats-Expected-Last-Subject-Sequence` on the run's own subject (§14.4); a run's driver holds publish on exactly its own run's subject plus a per-takeover replay durable filtered to it, and there is no space-wide `wfj.>` publish grant |
 | (sessions: core-only, no stream) | `cotal.<space>.eps.>` | never captured; bounded in-memory window |
 | `cotal_records_<space>` KV | records: the §13.7 core-kind key grammars (`svc`, `signer`, `handle`, `contracts`, `goal`, `cp`, `lease`, `lifecycle`, `govern`, `uid`, `policy`, `oblig`, and the §14 kinds `run`, `answer`, `notice`, `migration`) | per-key CAS; `.spec`/`.status`-split keys EXCEPT the unsplit atomic keys `lifecycle.<owner>.<actor>`, `govern.<endpoint>`, `uid.<lifecycleUid>`, `policy.<endpoint>.<digest-hex>`, and `oblig.>` (§13.1/§13.7/§13.8/§13.9); `allow_direct=true`, but the heads and every fencing read are leader-served `STREAM.MSG.GET` (§13.9 read service). **No age retention on authority keys:** `lifecycle` heads, `govern`, `uid` reservations, `policy` versions, and `oblig` rows are NEVER-DELETED (no grant permits DEL/PURGE; an age-evicted reservation would reopen UID reuse, an evicted obligation would orphan accepted work); a deletion marker on any of them refuses loudly as corruption, never as absence. **Shape is proved at bind, not assumed:** the stream MUST be primary (never a mirror/sourced copy) and MUST carry no bucket-wide silent-eviction limit (no `max_age`, no finite `max_msgs`/`max_bytes`: under `DiscardOld` a finite global limit evicts a prior authority key's latest row the moment an unrelated key is written); every trusted consumer of this store (the minting authority, the mapping reader, the mediator) verifies exactly this via `STREAM.INFO` when it binds and refuses to serve otherwise |
-| `cotal_auth_<space>` KV | the credential ledger (`cred.<lifecycleUid>.<credentialId>` + issuance gates `gate.<lifecycleUid>` + the disjoint endpoint families `epgate.<endpoint>.<instanceId>` / `epcred.<endpoint>.<instanceId>.<credentialId>` + the staging family `stage.>` + source gates `srcgate.<issuerKeyId>.<id>` + lineage index `bysrc.…` + native-key issuance evidence `natkey.<userNkey>` + connection records `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` of user-mode admissions, §10, §13.1). The session ledger is NOT here: it has a store of its own, below | trusted auth path ONLY; no agent, endpoint, observer, admin, or host profile holds any grant (§13.9 matrix); **`allow_direct=false`** (every fence is a leader-served revision-pinned CAS write; Direct Get's follower/mirror reads would defeat read-your-writes, §13.1); CAS + monotonic states. **No bucket-wide age retention:** `gate.`, `epgate.` and `srcgate.` authority keys persist until their lifecycle or handle is explicitly terminal (an age-evicted `open` gate would silently reopen minting, or drop a `frozen`/`retired` fence); only `cred.`/`epcred.`/`bysrc.`/`conn.` rows carry a per-key TTL bounded by the credential TTL (NATS per-key message TTL, ≥ 2.12), never a bucket MaxAge; `stage.` rows follow their operation's retention, never a ledger row's. **Shape is proved at bind** (the records-store rule above, plus `allow_direct=false`): primary, un-mirrored, no bucket `max_age`, no finite `max_msgs`/`max_bytes`; the trusted auth path verifies this via `STREAM.INFO` when it binds and refuses to serve otherwise |
+| `cotal_auth_<space>` KV | the credential ledger (`cred.<lifecycleUid>.<credentialId>` + issuance gates `gate.<lifecycleUid>` + the disjoint endpoint families `epgate.<endpoint>.<instanceId>` / `epcred.<endpoint>.<instanceId>.<credentialId>` + the staging family `stage.>` + source gates `srcgate.<issuerKeyId>.<id>` + lineage index `bysrc.…` + native-key issuance evidence `natkey.<userNkey>` + connection records `conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` of user-mode admissions, §10, §13.1). The session ledger is NOT here: it has a store of its own, below | trusted auth path ONLY; no agent, endpoint, observer, admin, or host profile holds any grant (§13.9 matrix); **`allow_direct=false`** (every fence is a leader-served revision-pinned CAS write; Direct Get's follower/mirror reads would defeat read-your-writes, §13.1); CAS + monotonic states. **No bucket-wide age retention:** `gate.`, `epgate.` and `srcgate.` authority keys persist until their lifecycle or handle is explicitly terminal (an age-evicted `open` gate would silently reopen minting, or drop a `frozen`/`retired` fence); only `cred.`/`epcred.`/`bysrc.`/`conn.` rows carry a per-key TTL bounded by the credential TTL (NATS per-key message TTL, ≥ 2.12), never a bucket MaxAge, and an expired `epcred.artifacts.` row goes by the purge of §13.1; `stage.` rows follow their operation's retention, never a ledger row's. **Shape is proved at bind** (the records-store rule above, plus `allow_direct=false`): primary, un-mirrored, no bucket `max_age`, no finite `max_msgs`/`max_bytes`; the trusted auth path verifies this via `STREAM.INFO` when it binds and refuses to serve otherwise |
 | `cotal_sessions_<space>` KV | the session ledger (§13.6) and nothing else: `session.<instanceId>.<sessionId>` under the serving instance, which is the key a serving instance of this release writes, and `session.<sessionId>` as rows were written before that key existed | trusted auth path and the serving manager's session-ledger credential only, the latter pinned to its own instance's subtree for writes (§13.9); no agent, endpoint, observer, admin or host profile holds a grant (§13.9 matrix); **`allow_direct=false`** (a row read decides a release, a close and a connect, so it is leader-served and never follower-stale, §13.1); create-only CAS per `sessionId`, monotonic state. **No bucket-wide age retention:** a session row persists until its session is explicitly terminal, and is never deleted. The family has a store of ITS OWN because a KV read is subject-blind: a leader `STREAM.MSG.GET` on a bucket serves any key in it, so co-locating session rows with the credential ledger and the issuance gates would let the standing session-ledger credential read the whole control plane. A dedicated store makes that blind read structurally confined to session rows, which is also what bounds the expiry sweep's and the idle-work census's reads of it (§13.9). **Shape is proved at bind** by every profile that opens it: primary, un-mirrored, no bucket `max_age`, `allow_direct=false` |
 | `cotal_issued_<space>` KV | issued-authority evidence (§13.15): `v1.<owner>.<actor>.<uid>.<generation>` (immutable evidence), `attempt.v1.…` (the one-field attempt row), `bysource.v1.<sha256>.…` (the reverse index from a source gate to the issuances depending on it) | Limits, file storage, no stream-wide age eviction, **`allow_direct=false`** (every read is a fence); create-only evidence, revision-CAS attempt. **Bounded by per-message TTL:** `allow_msg_ttl=true` and no subject delete markers; each row carries its own TTL to its generation's horizon plus the retention margin (§13.15), and nothing else removes it, so no row goes while its generation can authorize anything (a run admitted under it keeps its ceiling in its admission, §14.8). A store without `allow_msg_ttl` predates bounded retention: every provisioner, issuer and resolver checks both stores' shape with `STREAM.INFO` when it binds and refuses it, before it reads or writes either, and it is recreated, never adopted. Immutability is BROKER-ENFORCED the way the EPC store's is: `allow_rollup_hdrs=false, deny_delete=true, deny_purge=true`, set once at creation and verified by every provisioner that binds, so a holder of the issuer's own key row cannot replace evidence or empty the bucket with a `Nats-Rollup` header, a message delete, or a purge |
 | `cotal_accepted_<space>` KV | accepted rows (§13.15): `accepted.v1.<acceptedToken>`, one per issuance, written by the issuer at release | Limits, file storage, `allow_direct=true`: the client's per-key `DIRECT.GET` is the discovery read; create-only, with the same three broker-enforced flags and the same per-message TTL retention as the evidence store: a row lives until the horizon of the generation it names plus the retention margin |
@@ -9539,6 +9563,133 @@ checks the same at preflight and again just before each seat launches, against t
 runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
 consumes the value and never passes it to the harness as an argument.
 
+**A saved session from another computer.** A person takes a saved session of one computer, the source,
+and starts a fork of it on another, the target. Both Managers are registered for that person, in one
+space. The session travels as a file of the `artifacts` endpoint (§13.23), shared with a receiver that
+exists only for this transfer.
+
+`chat-receive` and `chat-send` are untargeted ephemeral commands with capability
+`manager.sessions.transfer`. That capability MUST be minted only where `manager.sessions.read` may be,
+under the same conditions, and each Manager MUST answer the two commands only to a person, never to an
+agent, of the owner it is registered for. A Manager registered for no single owner, one whose space's
+file service does not answer it, and one whose host gives out no name for a transfer answer
+`unimplemented`, `not-executed`. A connector that cannot export a saved session, or cannot read a
+received one, is refused with `failed-precondition`, `not-executed`.
+
+`chat-receive` is asked of the target. Its closed input is one of:
+
+```ts
+{ agent: string; cwd: string; size: integer; source: { instanceId: string } }  // opens a transfer
+{ transfer: string; file: { digest: string; ref: string } }                     // names the file that arrived
+{ transfer: string }                                                             // asks how it stands
+{ transfer: string; end: true }                                                  // gives it up
+```
+
+`agent` and `cwd` are those of `harness-sessions`, and `size` is the size that the source answers for
+the session. Before it opens a transfer, the Manager checks that this caller may start an agent of that harness in that folder,
+that its own disk has room for `size` and that it runs no other transfer. Its closed output is:
+
+```ts
+{
+  transfer: string;                                       // 32 lowercase hexadecimal digits
+  state: "open" | "receiving" | "ready" | "ended";
+  expiresAt: string;
+  receiver?: { actor: string; lifecycleUid: string };     // while `open`
+  received?: integer;                                     // while `receiving`
+  handle?: string;                                        // when `ready`
+  reason?: string;                                        // when `ended`: a fixed sentence
+}
+```
+
+A target that runs a transfer already refuses to open another one. When that transfer is the caller's
+own, the refusal carries its id, so that the caller can end it.
+
+`chat-send` is asked of the source. Its closed input is `{ handle, measure: true }`,
+`{ handle, transfer, target: { instanceId }, receiver: { actor, lifecycleUid } }`, `{ transfer }` or
+`{ transfer, end: true }`. `handle` is an `ncs1_` handle that this Manager's `harness-sessions` issued to
+this caller. No command takes a path. `measure` answers `{ size }`, the session's size in bytes, and
+nothing else. It checks the caller, the handle and the session as a send does and refuses what a send
+would refuse for them. It opens no transfer, and the handle stays good for a send or a `spawn`. Every
+other form answers
+`{ transfer, state: "sending" | "sent" | "ended", size?, sent?, file?: { digest, ref }, reason? }`, with
+`file` once the state is `sent`. A Manager MAY bound how many sessions it sends at once.
+
+**What the source does.** It redeems the handle by the rules of a `spawn`, so a session that changed
+since the list is refused. It copies the session to a private file as a fork on the same computer does,
+computes the SHA-256, and puts the bytes, under a file name that is the transfer id, into the space's
+file store. Then it shares the file with the receiver, naming its `lifecycleUid`. The session itself is
+only read. Before it stores a byte, the source MUST compare the owner, the transfer id, the target's
+instance and the receiver's `lifecycleUid` of the request with the record of the receiver that the host
+sent with the source's own name. One difference refuses the request. It MUST NOT look the receiver up in
+the roster.
+
+**What the target does.** It fetches the file named in the request into a private file, MUST NOT write
+more than `size` bytes, and compares size and SHA-256 with the opened transfer and that request. Then
+it gives the share up. A difference ends the transfer. `ready` carries a handle of the kind `harness-sessions` issues, for the received copy, the
+same caller, harness and folder. A `spawn` with that handle forks the copy by the rules for a store
+handle. It checks again that the caller may start an agent there. A handle that lapsed is issued anew
+for as long as the transfer stands. One transfer gives one start: the first handle that a `spawn`
+redeems voids every other one, and a start whose outcome is unknown ends the transfer too.
+
+**The two names.** Each Manager gets one name for its side of one transfer from the space's host:
+`transfer_<transfer id>_in` at the target, `transfer_<transfer id>_out` at the source. The name holds one
+capability and nothing else: `artifacts` at the source, `artifacts-read` at the target. Its credential
+carries only the file requests its side makes. It has no channel, no role, no tag and no right to send
+messages or to start agents, and it runs no agent. It MUST NOT appear in the roster or count as an agent.
+The Manager keeps its secret and its credential in memory and MUST NOT write either to disk or hand it to
+a seat. The host issues the name only for a `chat-receive` or `chat-send` request that it observed from a
+person of that owner, and only while that person's own grant holds the capability, or `admin`, which covers it. For it the target of
+the enrollment MUST carry that one capability, no channel, no role and no other field. The host MUST
+refuse a name of either form for every other enrollment and for a person's own grant. For each transfer
+it keeps the transfer id, the owner, the side, the Manager's instance, the `lifecycleUid` and its own
+opening time. Its answer to the source carries that record of the receiver, and it issues the source's
+name only while the receiver's stands. Access and cleanup MUST follow that record and the lifecycle in
+it, never the form of a name alone.
+
+A credential of either name lives at most 10 minutes. The host MUST refuse to renew it when the person
+left the space or lost the capability, so that is the longest time it works afterwards.
+
+**The end.** A transfer ends when the caller ends it, when a check fails, when the caller starts the
+received copy, and at `expiresAt` in any case. `expiresAt` is set when it opens, from its size, at most
+2 hours later, and it never moves. The host ends both names 2 hours after its own opening time at the
+latest, and no renewal moves that. At the end the target removes its copy, each side gives up the share
+it knows of unless that is done already, and each Manager has its name retired. A Manager writes the name and its lifecycle to its
+own state as soon as the host has answered, and never the secret. So after a restart it retires what it
+finds there and starts nothing again. The host retires a name whose answer never reached its Manager at
+its own end, 2 hours after it opened the name, at the latest.
+
+**What stays in the store.** Only the two names hold the bytes: the source's until the file is shared,
+also when the share is refused, and from then on the share made for the target's. The service removes
+them at its next cleanup after that share was given up, or after the name that holds them was retired
+(§13.23, Lifetime). That needs no running Manager. A host that is down retires the names when it is back.
+An upload that never became a file opens for nobody. The service ends it at that cleanup too and removes
+its chunks as those of every ended upload, in the reference a little over an hour later. That hour
+starts again when the service does. Backups and older versions that the store's operator keeps are
+outside this rule.
+
+**What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
+folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the
+`spawn` names on the target. A line of the received session that names a permission mode, a folder, a
+tool or a setting is part of the conversation only and MUST NOT take effect there. A session that is not
+of the harness, or that the harness's connector cannot read whole, is refused, never shortened.
+
+**Records.** Both Managers record who asked, source, target, size and result. No log, reply or record
+carries a line, a title or a folder of the session.
+
+| Case | Result |
+| --- | --- |
+| The caller is another owner, or an agent | `permission-denied`, `not-executed` |
+| The person's grant holds neither the file permission nor `admin` | `permission-denied`, `not-executed`: no name is issued |
+| The handle is unknown, taken, lapsed, or its session changed | `failed-precondition`, `not-executed` |
+| The receiver is of another owner, or was not opened for this transfer | `permission-denied`, `not-executed` |
+| The target runs a transfer already, or has no room, or the source sends as many as it takes at once | `resource-exhausted`, `not-executed`, with the transfer id when it is the caller's own |
+| An earlier request for the same transfer is still being ended | `unavailable`, `not-executed` |
+| The space's file store has no room | the transfer ends, with the size and the store's own reason |
+| The file differs in size or SHA-256 | the transfer ends, and no handle is issued |
+| A command names no transfer of this caller | `not-found`, `not-executed` |
+
+A Manager at an earlier revision answers `unimplemented`, `not-executed`.
+
 **Reader rules.**
 
 - A reader MUST drop a value that does not match the closed schemas, and a prompt with two options
@@ -9635,8 +9786,8 @@ nor end a share.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 5, every input schema closed. Every command is
-ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
-(`cotal up --serve artifacts`); a daemon not asked serves nothing new.
+ephemeral and untargeted. The reference serves it from the delivery daemon, by default in an
+authenticated space that `cotal up` starts. `cotal up --serve none` starts the space without it.
 
 | command | input | output | repeat-safe |
 |---|---|---|---|
@@ -9704,7 +9855,7 @@ caller check in this section still applies.
 **Caller fence.** Every command first requires that the live read-ACL row for the caller's alias is
 the caller's own lifecycle. Possession and staging are keyed on the caller's lifecycle UID.
 
-**Put.** `put-begin` stages an upload in the server's memory and refuses before any byte past the
+**Put.** `put-begin` stages an upload at the server and refuses before any byte past the
 per-artifact limit or the per-lifecycle staging bounds (`resource-exhausted`, `not-executed`), and when
 the broker's payload limit cannot carry the artifact's largest stored chunk (the smaller of its size
 and 64 KiB, plus 1 KiB of headers in the reference); `put-commit` checks that limit again before its
@@ -9728,6 +9879,18 @@ or the retry of a commit that stopped part way, never changes bytes already stor
 visible to anyone until attached. A client MUST size each `put-chunk` inside the attempt that sends
 it, from that attempt's own serialized request and the connection's current limit, and MUST refuse
 before publishing when one raw byte cannot fit.
+
+A server MAY write the chunks of an upload to the store as they arrive, instead of holding the upload in
+memory until `put-commit`. It keeps them apart from the chunks of every other upload, and no command reads
+them before the commit. `put-commit` checks the whole upload against the declared digest as above, then
+writes, in this order, the reservation row, the meta record, which names the upload, and the caller's
+possession row. A meta record the digest already has stays as it is. The server removes the chunks of an
+ended upload that no meta record names, and MAY keep them until it removes the digest's bytes. The
+per-lifecycle bound on staged bytes does not count such an upload; the bound on the number of staged
+uploads does. The server MAY refuse a `put-chunk` while too many bytes of the same upload wait for the
+store (`failed-precondition`, `not-executed`), but never one sent after the answers to all chunks before
+it. That refusal ends the upload. A chunk the store does not take ends it too (`unavailable`), with
+`outcome: unknown` once the first write of that chunk was sent.
 
 **Attach.** A publisher posts an `artifact` part on a channel, learns the chat sequence the broker
 acknowledged for that post, and calls `confirm-attach` with it. The server reads that one chat entry
@@ -9815,7 +9978,15 @@ lifecycle that confirmed the attachment.
 **Lifetime.** A commit's reservation protects its bytes for 24 hours. A share protects them as an
 attachment does, and it consumes the reservation as a confirm does. A digest with no live
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
-commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
+commit, and an old possession row never authorizes it.
+
+What a name of a saved session's transfer (§13.22) holds ends with that name. Once its lifecycle was
+retired, the server's next cleanup ends the lifecycle's unfinished uploads, its reservations and every
+share made for it, as if their time were over. The server learns that from the record which retirement
+leaves for that exact lifecycle, never from the form of a name. While that record is absent or cannot be
+read, each keeps its own time.
+
+When a reservation lapses for a commit that
 finished, and no attachment or share is recorded as made from that commit, the server emits the audit event
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. When no record names that commit and a value
 the server cannot verify stands in the place of one that may, or of the possession row, it does not emit that
@@ -9864,6 +10035,10 @@ direct store:
   current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
   with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
   since it was read.
+
+**Host-set artifact serving deadline.** `epdeadline.artifacts` is a closed per-space record in the auth bucket. First registration creates it, before it registers anything, with the deadline that the host gives in that registration, else with explicit `none`; stock never deletes or purges it. An unmarked legacy registration with no deadline record is unbounded; a marked registration refuses a missing, deleted or unreadable record. A policy-changing issuance requires an explicit deadline or `none` and releases only after the existing instance-gate CAS and a CAS on the observed deadline revision. An ordinary mint rechecks that revision after its instance-gate CAS; it cannot change the deadline. The native `exp` cannot exceed the active deadline. The marker on a bounded instance carries no deadline; it makes a closed-schema old Manager refuse. Before setting an end in a space, every host MUST ensure that every process that registers its artifact service runs a version that understands the deadline compatibility marker. A trusted host that uses a hard UTC cutoff must qualify the participating clocks and subtract its safety margin. Both GET and PUT authorizations issued on a bounded generation end by that generation's native expiry. Renewing does not re-sign previously issued links; an HTTP request already accepted at the store can finish.
+
+Every credential with `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>` can read `epdeadline.artifacts`: NATS selects the key in the request body, so the existing read is stream-scoped. The row contains no secret. The host holding the space data-account signing key mints the policy-changing `artifacts` endpoint-serve executor with the exact write `$KV.cotal_auth_<space>.epdeadline.artifacts`; the ordinary registration and renewal executors cannot publish to it. Only the policy-changing executor can set the initial value, request a later deadline, or clear one with explicit `none`. The broker enforces the subject, not the value: the deadline limits ordinary issuers and bounded serving generations, not the host signer or a compromised policy-changing executor. Such a writer can delete or purge the row and stop issuance. Auth buckets have no bucket-wide age or message cap that evicts the latest value, but do allow per-message TTL and expire deletion markers after one hour. A live instance that observed the row and a persisted marked gate refuse its later absence. These checks do not protect a restarted instance without that evidence: after the marker expires, it can read absence as no end. That residual requires the space host's write authority.
 
 **Store ownership.** A space's artifact index belongs to one store. The direct path's generation
 marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
@@ -13103,9 +13278,11 @@ single-function profiles, each granting only the verbs its function needs and no
   bucket, provided that read began after each of them arrived. Before it asks for that inventory,
   the manager MUST fence the lifecycle: it narrows the lifecycle's read-ACL row to an empty
   `allowSubscribe` with a compare-and-set update of the existing row, keeping its ceiling and never
-  creating a row, under a deprovisioner credential pinned to that lifecycle. In a policy-enabled
-  space (§15) the same update also sets the explicit marker `retiring: true` on the row, and the
-  marker, not the empty `allowSubscribe`, is the fence: a row without it is not fenced (§7.1).
+  creating a row, under a deprovisioner credential pinned to that lifecycle. The same update also
+  sets the explicit marker `retiring: true` on the row, also when `allowSubscribe` is already empty.
+  A write that gives a running lifecycle a channel back MUST refuse a row that carries the marker.
+  In a policy-enabled space (§15) the marker, not the empty `allowSubscribe`, is the fence: a row
+  without it is not fenced (§7.1).
   The daemon MUST read the lifecycle's exact ACL row immediately before a `durableJoin` writes the row that creates or reopens
   its membership, and again after that write. It MUST refuse the join when the channel is not within
   that row, and after the write it MUST first remove the row by its exact key. In a policy-enabled
@@ -13259,6 +13436,12 @@ single-function profiles, each granting only the verbs its function needs and no
   `share` and `unshare` of the `artifacts` endpoint under its own caller triple, and the direct get of a
   contract by its digest. Its subscriptions are its own reply read and its own `_INBOX_<connId>.>`. The
   auth callout never mints it.
+- `session-transfer`: one of the two names of a saved session's transfer (§13.22), minted by the auth
+  callout and bound to the bearer's expiry, at most 10 minutes. Its publish rows are request rows of the
+  `artifacts` endpoint under its own caller triple, and the direct get of a contract by its digest. The
+  source holds `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare`. The target holds
+  `describe`, `fetch-begin`, `fetch-chunk` and `unshare`. Its subscriptions are its own reply read and its
+  own `_INBOX_<connId>.>`.
 - `presence-keeper`: one-shot, with a one-hour default lifetime. A holding Manager with local signing
   authority mints it locally, or a remote Manager obtains it through `keepPresence` (§13.6). Its
   only publish rows are `$KV.cotal_presence_<space>.<owner>.<actor>` for the target alias and
@@ -13335,6 +13518,9 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22, §13.23), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. What a name holds in the file service ends with it. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
+| 2026-12-28 | **Expired credential rows of the `artifacts` endpoint are removed (§13.1, §13.12).** Every renewal of that endpoint's serving credential left one ledger row and one key record for the life of the space, and each registration walked them all. A mint now purges the rows whose credential expired more than 24 hours ago, with the record of the row's key, unless that record is still needed to prune the key from the saved account claim; a barrier leaves rows more than 23 hours past out. No wire shape changes. A reader of an earlier release that treats every deletion in the family as corruption reports the purge marker as such for an hour after each purge, which is all the time beside a newer host that keeps renewing; its answer is then "unknown". |
+| 2026-12-28 | **A retiring lifecycle's read row carries `retiring: true` in every space (Appendix B), additive.** The fence sets the marker with its own update, also on a row that is already empty. A write that gives a channel back refuses a marked row. Readers in a space without access rules decide as before. |
 | 2026-12-28 | **A credential for a service that gives files to agents (§9, §13.23, Appendix B), additive, draft name.** The profile `file-sharer` holds the request rows of `describe`, `put-begin`, `put-chunk`, `put-commit`, `share` and `unshare` and no other. Its access ends when the read-ACL row of its lifecycle is removed, and that lifecycle is never opened again. No capability token gives it, no existing credential changes, and no command, schema or service revision changes. |
 | 2026-12-28 | **A run starts helpers only while its starter may start agents (§14.8), a narrowing.** On a user-auth mesh the issuing host refuses to enroll a further helper of a run once the starter's current row holds none of `spawn`, `run` and `admin`. The run's step fails with that refusal. The host does not end a helper enrolled before that; a run that fails on the refusal ends its own as §14.8 says. Before, only the rights handed to the helper were compared with that row. |
 | 2026-12-27 | **MCP servers from Cloud are on from the start for one's own agents (§13.22).** An agent that a Manager registered for one owner launches for that owner accepts `mcp-change` without `cotal host mcp allow`. `cotal host mcp deny` stays the way to switch it off. Where another person's account is signed in on the same computer account it is off, also after `allow` and also for an agent that already runs. No schema or digest changes. |
@@ -13345,6 +13531,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-12-27 | **A Manager-started agent can list channel display labels (§13.24), additive.** The same issued-spawn chain that authorizes edits authorizes `label-list` and `label-list-many`. A batch omits names outside any link's channel read grant and refuses the whole call if the chain fails or a link lacks `tags`. No subject, schema, digest or service revision changes. |
 | 2026-12-27 | **The owner reads and changes the skills of their own agents through a Manager (§13.22), additive.** Manager revision 69 adds `skill-packages`, `add-skill-package`, `agent-skills` and `change-agent-skills`, minted only from an explicit `agent-skills` scope on an interactive row's `manager-caller` view. A row that holds nothing else reaches nothing else. |
 | 2026-12-25 | **A managed agent can sleep and wake (§9, §13.21, Appendix B), additive.** Manager revision 68 adds `sleep` and `wake` with the same authority as `despawn`. Sleep keeps the lifecycle so its owner can start it again. Despawn ends it for good. A forced sleep fails the interrupted turn without replaying it or undoing its effects. The `ps` and `inspect` rows carry `stopped` when the Manager keeps the agent after a forced sleep or unexpected exit. Retained-agent validation can opt in to a checked root-expiry read. |
+| 2026-12-24 | **An upload's chunks may go to the store as they arrive (§13.23), additive.** `put-begin` stages an upload at the server, and no longer says in its memory. A server may write the chunks of an upload before `put-commit`, which then writes the reservation row, the meta record and the possession row. The per-lifecycle bound on staged bytes does not count such an upload. While too many bytes of an upload wait for the store, a server may refuse a chunk whose sender did not wait for the answers to the chunks before it. No command, subject, schema or digest changes. |
 | 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 5. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands and `artifacts-read` neither; a credential minted before needs a new mint to use them. |
 | 2026-12-23 | **A capability that only opens files (§13.23), additive, draft name.** The token `artifacts-read` adds the request rows of `fetch-begin` and `fetch-chunk` and no other row of the `artifacts` endpoint. An `artifacts` holder may hand it on (§13.15). The token `artifacts`, the commands and the server's check of each fetch are unchanged. |
 | 2026-12-23 | **An artifact as large as the store takes (§13.23), additive.** The `artifacts` cluster advances to revision 4, which bounds `size` and `offset` only as integers of at most 2^53 - 1. On a store that takes bytes directly, the per-artifact limit is the store's own, and the per-lifecycle bound on staged bytes does not apply. A server that holds an upload itself keeps both of its limits. |

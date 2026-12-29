@@ -1,10 +1,24 @@
 # Upgrading a running deployment
 
+## A store of your own for large files
+
+`uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.
+When another file service held the space in between, the file service asks it before it goes on with an upload and before it commits one.
+A store of your own that has `uploads` no longer compiles without it. In plain JavaScript the file service refuses to go on with such an upload. A store without `uploads` needs no change.
+
+## Files in a space that `cotal up` starts
+
+A new start of an authenticated space now also serves files, without `--serve artifacts`. A space that already runs does not change until you run `cotal down` and then `cotal up`.
+No agent gets a new permission from this: only an agent that holds `artifacts` or `artifacts-read` can use files.
+To keep a space without files, start it with `cotal up --serve none`. That choice also holds for later starts.
+A space that cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, starts as before. `cotal up` says why files are off.
+If you started a space with `--serve artifacts` in an earlier release and want such a start to fail instead, run `cotal down` and then `cotal up --serve artifacts` once.
+
 ## Write access to the Cotal folder on Windows
 
 If another account or a company group can write to `%LOCALAPPDATA%\Cotal`, Cotal leaves the folder as it is and shows the repair command when it refuses to save the space list or selection, skills or their settings, trusted projects, prepared spaces, remembered chats, or other protected records. Other writers still remove grants to Everyone, Authenticated Users and Users when they secure their files and folders, as before. Agents that already run go on.
 
-The PowerShell repair limits access to the folder and items that inherit its permissions. Files already inside keep their own access entries.
+The PowerShell repair limits access to the folder and items that inherit its permissions. Files and folders already inside keep their own access entries.
 
 A Cotal folder that is a link or a junction is refused as well, also one that worked before. No command repairs that. Stop your agents and Cotal's background service, remove the link, move the real folder to its place, and start Cotal again.
 

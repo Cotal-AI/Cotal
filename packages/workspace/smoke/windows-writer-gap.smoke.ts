@@ -4,7 +4,7 @@
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { mapGeneric, windowsWriterGap, type WindowsAce, type WindowsSecurity } from "../src/windows-writer-gap.js";
 import { writerGapThrough } from "../src/windows-writer-check.js";
@@ -184,14 +184,15 @@ check(windowsWriterGap([], SELF), "W11 nothing read is a gap");
 // W12: the walk reads the entry and then every folder above it, in order, up to the root.
 {
   const read: string[] = [];
-  const gap = writerGapThrough("/a/b/c", (path) => { read.push(path); return path === "/a/b/c" ? file(SELF, [allow(SELF, FULL)]) : inherited(); }, () => SELF);
-  check(gap === undefined && read.join(",") === "/a/b/c,/a/b,/a,/", "W12 the walk reads the entry, then each ancestor up to the root");
+  const walked = ["/a/b/c", "/a/b", "/a", "/"].map((path) => resolve(path));
+  const gap = writerGapThrough("/a/b/c", (path) => { read.push(path); return path === walked[0] ? file(SELF, [allow(SELF, FULL)]) : inherited(); }, () => SELF);
+  check(gap === undefined && read.join(",") === walked.join(","), "W12 the walk reads the entry, then each ancestor up to the root");
 }
 // W13: an entry or ancestor that cannot be read is a gap at that path, not a pass, and so is an
 // account that cannot be read.
 {
-  const gap = writerGapThrough("/a/b/c", (path) => { if (path === "/a") throw new Error("denied"); return inherited(); }, () => SELF);
-  check(gap?.path === "/a" && gap.reason === "could not be read", "W13 an unreadable ancestor is a gap at that ancestor");
+  const gap = writerGapThrough("/a/b/c", (path) => { if (path === resolve("/a")) throw new Error("denied"); return inherited(); }, () => SELF);
+  check(gap?.path === resolve("/a") && gap.reason === "could not be read", "W13 an unreadable ancestor is a gap at that ancestor");
   const noSelf = writerGapThrough("/a", () => inherited(), () => { throw new Error("no token"); });
   check(noSelf?.reason === "could not read this account", "W13 an unreadable account is a gap");
 }

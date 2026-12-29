@@ -29,6 +29,7 @@
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
+ *   manager.sessions.transfer chat-receive / chat-send       (as above)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
@@ -42,6 +43,7 @@ import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
 import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
 import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
 import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
@@ -159,20 +161,37 @@ const AGENT_APPS_OUTPUT_SCHEMA = {
   } } },
 } as const;
 
+// Every reading is either present or named unavailable. The CPU schema also requires complete tuples.
+const VITALS_READING_LOCATIONS = {
+  cpuCount: { properties: { cpu: { required: ["logicalCount"] } } },
+  cpuUtilisation: { properties: { cpu: { required: ["utilisationPercent"] } } },
+  loadAverage: { properties: { cpu: { required: ["load1"] } } },
+  memory: { required: ["memory"] },
+  filesystems: { required: ["filesystems"] },
+} as const;
+
 const VITALS_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["sampledAt", "cpu", "memory", "filesystems"],
+  required: ["sampledAt", "cpu"],
+  allOf: Object.entries(VITALS_READING_LOCATIONS).map(([field, reading]) => ({
+    oneOf: [reading, { required: ["unavailable"], properties: { unavailable: { required: [field] } } }],
+  })),
   properties: {
     sampledAt: { type: "string", format: "date-time" },
     cpu: {
       type: "object", additionalProperties: false,
-      required: ["logicalCount", "load1", "load5", "load15"],
       properties: {
         logicalCount: { type: "integer", minimum: 1 },
+        utilisationPercent: { type: "number", minimum: 0, maximum: 100 },
+        intervalMs: { type: "integer", minimum: 1 },
         load1: { type: "number", minimum: 0 },
         load5: { type: "number", minimum: 0 },
         load15: { type: "number", minimum: 0 },
+      },
+      dependentRequired: {
+        utilisationPercent: ["intervalMs", "logicalCount"], intervalMs: ["utilisationPercent"],
+        load1: ["load5", "load15"], load5: ["load1", "load15"], load15: ["load1", "load5"],
       },
     },
     memory: {
@@ -193,6 +212,16 @@ const VITALS_OUTPUT_SCHEMA = {
           totalBytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
           freeBytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
         },
+      },
+    },
+    unavailable: {
+      type: "object", additionalProperties: false, minProperties: 1,
+      properties: {
+        cpuCount: { enum: ["unmeasurable"] },
+        cpuUtilisation: { enum: ["unmeasurable"] },
+        loadAverage: { enum: ["unsupported"] },
+        memory: { enum: ["unmeasurable"] },
+        filesystems: { enum: ["unmeasurable"] },
       },
     },
   },
@@ -909,6 +938,8 @@ const ROWS: CommandRow[] = [
   { name: "resolve-agent", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
   { name: "harness-commands", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
   { name: "harness-sessions", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
+  { name: "chat-receive", capability: "manager.sessions.transfer", input: CHAT_RECEIVE_INPUT_SCHEMA, output: CHAT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "chatReceive" },
+  { name: "chat-send", capability: "manager.sessions.transfer", input: CHAT_SEND_INPUT_SCHEMA, output: CHAT_SEND_OUTPUT_SCHEMA, targeted: false, handler: "chatSend" },
   { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
@@ -1217,9 +1248,13 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  the field.
  *
  *  72 = `spawn` takes `files`, and `false` starts the agent without a file permission. An earlier contract
- *  rejects the field. */
+ *  rejects the field.
+ *
+ *  73 = `vitals` reports host CPU utilisation over a measured interval and supports partial Windows samples.
+ *  74 = `chat-receive` and `chat-send` move a saved session of the person this Manager runs for to another of their
+ *  computers. New served commands cannot fold into 73. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 72, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 74, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1284,6 +1319,8 @@ interface ManagerServiceHandlers {
   models(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessCommands(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessSessions(ctx: EpServeContext): unknown | Promise<unknown>;
+  chatReceive(ctx: EpServeContext): unknown | Promise<unknown>;
+  chatSend(ctx: EpServeContext): unknown | Promise<unknown>;
   listDir(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;

@@ -40,6 +40,7 @@
  *  L19 replacing an account names the previous subject in human and plain reports, and in JSON;
  *      first sign-ins and same-subject repeats report no replacement.
  *  L20 a second account in a daemon's own session dir says what changes for MCP servers from Cloud.
+ *  L21 an address that answers with a page or without a sign-in is told apart from a refusal, a request to wait and a server in trouble.
  *
  * Run: tsx bin/smoke/daemon-login.smoke.ts   (Linux only)
  */
@@ -588,7 +589,7 @@ try {
         const w = await wire(paths.socket);
         w.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
         const r = resultOf(await w.next(isResult, 10000));
-        check(`L14 ${name}: the attempt fails`, r.outcome === "failed", r);
+        check(`L14 ${name}: the attempt fails, and the address stays a Cotal server's`, r.outcome === "failed" && r.notCotal === undefined, r);
         check(`L14 ${name}: no frame carries the provider's text`, !JSON.stringify(w.frames).includes(needle), w.frames);
         w.end();
         await w.closed;
@@ -670,6 +671,39 @@ try {
           check("L18 fixed guidance without provider detail or persistence warning", output.includes("--idp") && output.includes("--client-id") && !output.includes(SENTINEL) && !/may have been saved/.test(output));
           check("L18 only one device-code request, no prompt, poll or session", totalHits() === 1 && hits["/api/auth/device/code"] === 1 && !/approve sign-in|approval code/i.test(output) && !existsSync(join(home, "idp-sessions.json")), hits);
         }
+      }
+    } finally { codeOverride = undefined; await d.close(); }
+  });
+
+  // ---- L21: whether something else than Cotal answers at the address ----
+  await cell("L21 an address that answers, but not as Cotal", async () => {
+    const { paths, home } = fresh();
+    const d = await serveDaemon({ paths, version: "x", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
+    const page = "<!doctype html><title>Sign in first</title>", named = JSON.stringify({ error: "invalid_client", error_description: "no such client" });
+    const noRoute = JSON.stringify({ statusCode: 404, error: "Not Found", message: "Route POST:/api/auth/device/code not found" });
+    try {
+      for (const [name, override, reason, notCotal] of [
+        ["another page", { status: 200, body: page }, "refused", true],
+        ["JSON that is no answer to a sign-in", { status: 200, body: "null" }, "refused", true],
+        ["no such page", { status: 404, body: page }, "authorization-refused", true],
+        ["a gate that refuses", { status: 403, body: page }, "authorization-refused", true],
+        ["no such route, in JSON", { status: 404, body: noRoute }, "authorization-refused", true],
+        ["a route that takes no sign-in, in JSON", { status: 405, body: JSON.stringify({ error: "Method Not Allowed" }) }, "authorization-refused", true],
+        ["a refusal that names nothing", { status: 400, body: JSON.stringify({ error: "" }) }, "authorization-refused", true],
+        ["the sign-in library's refusal", { status: 403, body: JSON.stringify({ code: "INVALID_ORIGIN", message: "Invalid origin" }) }, "authorization-refused", undefined],
+        ["Cotal's own refusal", { status: 400, body: named }, "authorization-refused", undefined],
+        ["a request to wait", { status: 429, body: page }, "authorization-refused", undefined],
+        ["a server in trouble", { status: 503, body: page }, "unreachable", undefined],
+      ] as const) {
+        resetScripted();
+        codeOverride = override;
+        const w = await wire(paths.socket);
+        w.send({ v: 1, id: rid(), op: "login-start", idp: sBase });
+        const r = resultOf(await w.next(isResult, 10000));
+        check(`L21 ${name}: ${reason}${notCotal ? ", and not Cotal's" : ""}`, r.outcome === "failed" && r.reason === reason && r.notCotal === notCotal, r);
+        check(`L21 ${name}: the answer isn't passed on, and nothing is asked again`, !/Sign in first|not found|Not Allowed|INVALID_ORIGIN|no such client/i.test(JSON.stringify(w.frames)) && totalHits() === 1, { frames: w.frames, hits });
+        w.end();
+        await w.closed;
       }
     } finally { codeOverride = undefined; await d.close(); }
   });

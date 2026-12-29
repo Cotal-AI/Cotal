@@ -17,9 +17,7 @@ function directoryIdentity(st: BigIntStats) {
 }
 const mount = (fd: number) => /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const stale = () => new CommandFailure("refused", "CONFLICT", process.platform === "win32"
-  ? "The folder or its permissions changed, the folder is in use, or this question is more than 10 minutes old. Check again. Nothing was changed."
-  : "The folder or its permissions changed, or this question is more than 10 minutes old. Check again. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
+const stale = () => new CommandFailure("refused", "CONFLICT", "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
 
 function supported(): boolean {
   if (process.platform !== "linux" || !process.geteuid?.() || process.geteuid() !== process.getuid?.()) return false;

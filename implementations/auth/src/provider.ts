@@ -1,5 +1,6 @@
 import { exchangeRateLimit, readAuthResponseJson, type ExchangeRateLimit } from "./response-json.js";
 import { conversationLogoutLogin, idpSessionDir } from "./session-context.js";
+import { agentExchangeUrl, exchangeAgentToken } from "./agent-exchange.js";
 import { readKeptSignIns, signInKeys } from "./kept-sign-ins.js";
 import { exchangeBody, isGatewayOutage, postRemoteExchange } from "./remote-exchange.js";
 import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
@@ -24,7 +25,7 @@ import { readLocalSpawnRouting, readRegisteredSpawnRouting, type SpawnBroker } f
 import { loginRecoveryCommand, assertUserAuthInfo, canonicalRoot, credentialFailure, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, loadMeshes, probeLiveness, readMesh, spaceSegment, userAuthStateDir, type UserAuthInfo } from "@cotal-ai/workspace";
 import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
-import { AGENT_LIFECYCLE_HELD, AgentGrantConflictError, EP_ERROR_CODES, EpEnvelopeError, agentLifecycleHeld, type AgentLifecycleRelease, type EpEffectOutcome, type EpErrorCode } from "@cotal-ai/core";
+import { AGENT_LIFECYCLE_HELD, AgentGrantConflictError, EP_ERROR_CODES, EpEnvelopeError, agentLifecycleHeld, lifecycleBlockedDetail, type AgentLifecycleRelease, type EpEffectOutcome, type EpErrorCode } from "@cotal-ai/core";
 import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@cotal-ai/core";
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
@@ -915,6 +916,7 @@ export const cotalAuthProvider: AuthProvider = {
   validateRetainedAgent: validateLocalRetainedAgent,
 
   agentBearerCommand: "agent-bearer",
+  exchangeAgentToken: ({ exchangeUrl, space, ...body }) => exchangeAgentToken({ exchangeUrl: agentExchangeUrl(exchangeUrl, "the exchange URL"), space, body }),
 };
 
 
@@ -1184,7 +1186,9 @@ class ManagerAuthorityRefusal extends Error {
  *  verbatim with the actor it answered about. */
 function heldConflict(message: string, body: unknown, actor: string): EpEnvelopeError {
   const held = agentLifecycleHeld(body);
-  return new EpEnvelopeError("conflict", message, held ? [{ kind: AGENT_LIFECYCLE_HELD, code: "AGENT_LIFECYCLE_HELD", actor, held }] : undefined, "not-executed");
+  if (held) return new EpEnvelopeError("conflict", message, [{ kind: AGENT_LIFECYCLE_HELD, code: "AGENT_LIFECYCLE_HELD", actor, held }], "not-executed");
+  const retiring = (body as { code?: unknown } | null)?.code === "AGENT_LIFECYCLE_RETIRING";
+  return new EpEnvelopeError("conflict", message, retiring ? [lifecycleBlockedDetail({ blockedOp: "retirement" })] : undefined, "not-executed");
 }
 
 /** A manager-authority refusal, with the host's reason verbatim. The protocol is closed, so a host

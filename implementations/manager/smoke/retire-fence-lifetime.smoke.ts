@@ -115,7 +115,7 @@ try {
   m.lifecycleMembershipInventory = async (a) => {
     const acl = await readAcl(aclKv, principalKey(DEV_OWNER, a.id).key, a.lifecycleUid);
     const r = await readInventory(a);
-    listings.set(a.lifecycleUid, { complete: r.complete, channels: r.channels, fenced: acl !== undefined && acl.record.allowSubscribe.length === 0 });
+    listings.set(a.lifecycleUid, { complete: r.complete, channels: r.channels, fenced: acl?.record.retiring === true && acl.record.allowSubscribe.length === 0 });
     const step = afterInventory;
     afterInventory = undefined;
     if (step) await step();

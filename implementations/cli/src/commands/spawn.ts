@@ -15,6 +15,8 @@ import {
   mintCreds,
   newIdentity,
   DEV_OWNER,
+  EP_LAUNCH_DEPENDENCY,
+  EpEnvelopeError,
   parseShareSelection,
   assertLifecycleToken,
   mintLifecycleUid,
@@ -961,7 +963,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     if (target.source === "registry" || target.source === "current")
       console.error(c.dim(`→ joining mesh ${space} (${server}) as ${name}`));
     try {
-      spec = connector.buildLaunch({
+      const launch: LaunchOpts = {
         ...launchOpts,
         name,
         id,
@@ -977,9 +979,13 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         // Only what the file does not say already: the session reads its own capabilities from the file.
         ...(capabilities !== def.capabilities ? { capabilities } : {}),
         events: launchEvents,
-      });
+      };
+      await connector.preflightLaunch?.(launch, launchCwd ?? process.cwd());
+      spec = connector.buildLaunch(launch);
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
+      if (error instanceof EpEnvelopeError && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target: { space, path } });
       throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } }));
     }
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);

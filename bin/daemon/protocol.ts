@@ -25,8 +25,9 @@ import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 import type { ManagerStartStep } from "./manager-start-progress.js";
 import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
+import { signOutTargets } from "./agent-app-sign-out.js";
 
-const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-disconnect-review", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-sign-out", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout-review", "logout-repair", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-disconnect-review", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -44,6 +45,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-app-update": { required: ["appVersion", "name"], optional: [] },
   "agent-app-remove": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: ["elsewhere"] },
+  "agent-app-sign-out": { required: ["appVersion", "name"], optional: ["check", "stop"] },
   "agent-app-sign-in-cancel": { required: ["appVersion", "attempt"], optional: [] },
   "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
@@ -70,7 +72,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
   "logout-review": { required: ["idp"], optional: ["local", "localOnly"] },
   "logout-repair": { required: ["idp", "targets"], optional: [] },
-  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress", "reviewed"] },
+  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "finishHere", "cleanupProgress", "reviewed", "deleteDamagedSession"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: ["hosting"] },
   register: { required: ["space"], optional: ["repair"] },
@@ -87,6 +89,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 const TAKES_ACK: Record<DaemonOp, boolean> = {
   "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-update": true, "agent-app-remove": true, "agent-app-sign-in": true, "agent-app-sign-in-cancel": false, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
   "daemon-stop": false, "daemon-retain-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
+  "agent-app-sign-out": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
   "managers-abort-restart": true, "connectors-repair": true, "login-start": true, "login-cancel": false, "logout-review": false, "logout-repair": false, logout: true,
@@ -106,13 +109,15 @@ export interface LogoutRunningAgent {
 }
 
 export type LogoutResult =
+  | { readonly kind: "logout"; readonly damagedSession: "deleted" | "readable"; readonly serverRevoked: false }
   | { readonly kind: "logout"; readonly localLogin: "absent"; readonly serverRevoked: null; readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] }
-  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
+  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
 
 export type AgentRowRequest = { readonly space: string; readonly lifecycleUid: string } & (
   { readonly op: "agent-stop" } | { readonly op: "agent-terminal" }
 );
 export const isAgentLifecycleUid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+export const validSignInDeletion = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 export type LogoutReview = NonNullable<Awaited<ReturnType<DaemonLogoutCoordinator["review"]>>>;
 export type ReviewedLogout = NonNullable<Parameters<DaemonLogoutCoordinator["logout"]>[0]["reviewed"]>;
@@ -184,7 +189,7 @@ export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-review"; readonly idp: string; readonly local?: boolean; readonly localOnly?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly finishHere?: true; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout; readonly deleteDamagedSession?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
@@ -233,6 +238,7 @@ export interface DaemonUpdateStatus {
   readonly lastCheck?: string;
   readonly lastResult: string;
   readonly checkFailed?: true;
+  readonly windowsPause?: { readonly version?: string };
   readonly installResult?: { readonly kind: "retry" | "stopped" | "setup-incomplete"; readonly version: string };
   readonly nextAttempt?: string;
   readonly automatic: boolean;
@@ -375,7 +381,9 @@ export type LoginResult =
       readonly mcpNotice?: string }
   | { readonly outcome: "cancelled" }
   | { readonly outcome: "failed"; readonly reason: "local-state-error"; readonly message: string; readonly remedy?: string }
-  | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string };
+  | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string;
+      /** The address answered, but not the way a Cotal server does: a redirect, another page or no such route. */
+      readonly notCotal?: true };
 
 /** The answer to `login-cancel` and to `agent-app-sign-in-cancel`: `cancelled`, `completed` or `not-found`, with the attempt it
  *  names. It is sent only after the named attempt has settled, and a cancel naming an attempt that isn't running stops nothing. */
@@ -510,8 +518,8 @@ export function parseRequest(line: string): ParsedRequest {
 function ackFieldRefusal(obj: Record<string, unknown>, op: DaemonOp): string | undefined {
   if (obj.ack === undefined) return undefined;
   if (obj.ack !== true) return "ack must be true when present";
-  // `name` without a name reads the status back, so it is a read.
-  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined)) return `${op} does not acknowledge its result`;
+  // `name` without a name reads the status back, and `check` only looks at a sign-out, so both are reads.
+  if (!TAKES_ACK[op] || (op === "name" && obj.name === undefined) || (op === "agent-app-sign-out" && obj.check !== undefined)) return `${op} does not acknowledge its result`;
   return undefined;
 }
 
@@ -521,6 +529,13 @@ const isAgentAppOp = (op: DaemonOp): op is AgentAppOp => op.startsWith("agent-ap
 function parseAgentAppOp(obj: Record<string, unknown>, op: AgentAppOp, id: string): ParsedRequest {
   const v = DAEMON_PROTOCOL_VERSION;
   const appVersion = typeof obj.appVersion === "string" && /^[A-Za-z0-9.+-]{1,80}$/.test(obj.appVersion) ? obj.appVersion : undefined;
+  if (op === "agent-app-sign-out") {
+    const { name, check, stop } = obj;
+    if (!appVersion || (name !== "claude" && name !== "codex")) return bad(id, "invalid application sign-out");
+    if (check === true && stop === undefined) return { ok: true, request: { v, id, op, appVersion, name, check } };
+    if (check === undefined && signOutTargets(stop)) return { ok: true, request: { v, id, op, appVersion, name, stop } };
+    return bad(id, "invalid sign-out confirmation");
+  }
   if (op === "agent-app-versions") {
     const { space, instanceId, pid } = obj;
     if (!isDaemonSpaceName(space) || typeof instanceId !== "string" || !ID_PATTERN.test(instanceId) || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0)
@@ -650,8 +665,12 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     return { ok: true, request: { v, id, op, idp, targets: obj.targets } };
   }
   if (op === "logout") {
+    if (obj.deleteDamagedSession !== undefined) {
+      if (!validSignInDeletion(obj.deleteDamagedSession) || [obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly, obj.cleanupProgress, obj.reviewed].some(value => value !== undefined)) return bad(id, "invalid damaged sign-in deletion request");
+      return { ok: true, request: { v, id, op, idp, deleteDamagedSession: obj.deleteDamagedSession } };
+    }
     if (obj.fixPermissions === true) return { ok: true, request: { v, id, op, idp, fixPermissions: true } };
-    if (obj.cleanupProgress !== undefined && obj.cleanupProgress !== true) return bad(id, "cleanupProgress must be true when supplied");
+    if ([obj.cleanupProgress, obj.finishHere].some(value => value !== undefined && value !== true)) return bad(id, "cleanupProgress and finishHere must be true when supplied");
     if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local, stopAgents, fixPermissions, and localOnly must be booleans");
     let reviewed: ReviewedLogout | undefined;
     if (obj.reviewed !== undefined) {
@@ -670,6 +689,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
         ...(obj.fixPermissions !== undefined ? { fixPermissions: obj.fixPermissions as boolean } : {}),
         ...(obj.localOnly !== undefined ? { localOnly: obj.localOnly as boolean } : {}),
         ...(reviewed ? { reviewed } : {}),
+        ...(obj.finishHere === true ? { finishHere: true as const } : {}),
         ...(obj.cleanupProgress === true ? { cleanupProgress: true as const } : {}),
       },
     };

@@ -1,9 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
-import { serviceRuns } from "../src/service-manage.ts";
+import { remainingComputers, serviceQuestion, serviceRuns } from "../src/service-manage.ts";
 import { serviceTitle, unsureOf } from "../src/state/service.ts";
-import { agent, CLOUD, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
+
+test("Windows Restart shows the refusal and Check again does not repeat it", async context => {
+  for (const message of ["Cotal couldn't read the background service's status, so nothing was restarted.",
+    "The background service could not be restarted. Automatic start is still on."]) await context.test(message, async each => {
+    const it = await started(each, working(), it => {
+      it.commands.app_platform = () => "windows";
+      it.replies.about = { platform: "win32", version: VERSION };
+    });
+    it.status = refused("DEPENDENCY_UNAVAILABLE", { message: "Saved service status could not be read." });
+    assert.equal(await it.app.service.read(), false);
+    it.replies.restart = refused("OPERATION_UNKNOWN", { message, native: { code: "RESTART_FAILED" } });
+    it.app.ask("restart");
+    await settle();
+    it.app.answer();
+    await settle();
+    const operation = it.app.operations.of("service")!;
+    const { text, label } = failureOf(operation.error, operation.failure);
+    assert.deepEqual([text, label], [message, "Check again"]);
+    it.status = working();
+    it.app.operations.again("service");
+    await settle();
+    assert.deepEqual([it.state("service"), it.app.window.get().ask, it.sent("restart").length, it.sent("stop"), it.sent("start")],
+      [undefined, undefined, 1, [], []]);
+  });
+});
 
 test("what the window knows about the service follows from how it answers", async context => {
   const cases: [string, Refused, string, boolean][] = [
@@ -411,6 +436,53 @@ test("only the answer that belongs to it ends a Stop, a Restart or a Remove", as
     await press(end);
     assert.deepEqual([it.state("service"), app.window.get().ask], [undefined, undefined], what);
   }
+});
+
+for (const mode of ["current", "self-hosted", "mixed", "cloud-with-empty-host", "duplicate-names", "foreign-cache", "none", "missing", "stale", "failed"] as const) test(`Remove describes the spaces that still list the computer: ${mode}`, async context => {
+  const cloud = account([connected("acme"), connected("team"), connected("off", { desired: false })], { desiredRevision: 4 });
+  const self = account([connected("lab")], { idpUrl: "https://self.example/api/auth", desiredRevision: 3 });
+  const none = account([connected("off", { desired: false })], { desiredRevision: 5 });
+  const known = working({ account: mode === "self-hosted" || mode === "foreign-cache" ? self : mode === "none" ? none
+    : mode === "mixed" ? { ...cloud, accounts: [cloud, self] }
+    : mode === "cloud-with-empty-host" ? { ...cloud, accounts: [cloud, { ...self, spaces: [] }] } : cloud });
+  const it = stage(context, mode === "missing" ? working({ account: undefined }) : known), { app } = it;
+  app.spaces.set({ names: mode === "duplicate-names" ? { acme: "Work", team: "Work" }
+    : mode === "foreign-cache" ? { lab: "Another person's space" } : { acme: "Acme Research", team: "Team space" } });
+  await app.service.read();
+  if (mode === "stale") { it.status = silent(); await app.service.read(); }
+  const expected = mode === "current" || mode === "failed" || mode === "cloud-with-empty-host" || mode === "duplicate-names" ? { names: ["acme", "team"], cloud: "only" as const }
+    : mode === "self-hosted" || mode === "foreign-cache" ? { names: ["lab"], cloud: undefined }
+    : mode === "none" ? { names: [], cloud: undefined }
+    : mode === "mixed" ? { names: ["acme", "lab", "team"], cloud: "some" as const } : undefined;
+  assert.deepEqual(app.spacesStillListingComputer(), expected);
+  const phrase = remainingComputers(expected);
+  if (mode === "self-hosted" || mode === "missing" || mode === "stale") assert(!phrase?.includes("Cotal Cloud"));
+  if (mode === "self-hosted") assert.equal(phrase, "lab still lists this computer.");
+  if (mode === "mixed") assert(phrase?.endsWith("For the spaces on Cotal Cloud, go to Computers there."));
+  const question = serviceQuestion("remove", undefined, true, expected);
+  assert.equal(phrase === undefined, mode === "none");
+  assert.equal(question.length, mode === "none" ? 2 : 3);
+  assert.equal(question.some(part => part.text === phrase), mode !== "none");
+  app.ask("remove");
+  await settle();
+  it.replies["remove-service"] = undefined;
+  app.answer();
+  await settle();
+  if (mode === "current") {
+    it.status = working({ account: none });
+    await app.service.read();
+    assert.deepEqual(app.spacesStillListingComputer(), { names: [], cloud: undefined }, "the list changed after the click");
+  }
+  if (mode === "failed") it.last("remove-service").answer(refused("DEPENDENCY_UNAVAILABLE"));
+  else {
+    it.status = nothingSetUp();
+    it.last("remove-service").answer({ state: "removed" });
+  }
+  await settle();
+  const notices = app.window.get().notices.map(notice => notice.text);
+  if (mode === "failed") assert(!notices.some(text => text.includes("Computers in Cotal Cloud")));
+  else assert(notices.includes(mode === "none" ? "The background service was removed." : `The background service was removed. ${remainingComputers(expected, true)}`));
+  if (mode === "current") assert(notices.some(text => text.includes("When you removed it, 2 spaces still listed this computer: acme and team.")));
 });
 
 test("Restart can't be taken back once it is asked for, so the way out only stops waiting", async context => {

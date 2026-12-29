@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { processRuntime, type PresenceCondition } from "@cotal-ai/core";
+import { processRuntime, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import {
   connectorVersion,
   eventPlaneArmed,
@@ -167,7 +167,7 @@ function bindDriverListeners(
     events.flushEvents();
     surface.feed(`— turn ${status}`);
     if (status === "failed" && condition) void presence.safeCondition(condition);
-    turnLoop.completeTurn(status, owned);
+    turnLoop.completeTurn(status, owned, status === "failed" ? condition?.message ?? reportedCondition("failed").message : undefined);
   };
   const onItemStarted = (item: ThreadItem) => {
     agent.noteActivity();
