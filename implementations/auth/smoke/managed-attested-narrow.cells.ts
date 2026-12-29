@@ -31,9 +31,9 @@ export const NOT_COVERED: readonly string[] = [
 /** Findings a cell observed in today's code, printed by the runner. They are reported, never asserted away. */
 export const OBSERVED: string[] = [];
 
-type Grant = Pick<ActorRow, "scope" | "allowSubscribe" | "allowPublish" | "role" | "eventPayloads">;
+export type Grant = Pick<ActorRow, "scope" | "allowSubscribe" | "allowPublish" | "role" | "eventPayloads">;
 
-const WIDE: Grant = {
+export const WIDE: Grant = {
   scope: ["spawn", "run", "tags", "role:worker"], allowSubscribe: ["general", "chan.a", "chan.b"], allowPublish: ["general", "chan.a", "chan.b"], role: "worker",
 };
 const NARROWED: Grant = { scope: ["spawn", "run", "role:worker"], allowSubscribe: ["general", "chan.a"], allowPublish: ["general"], role: "worker", eventPayloads: false };
@@ -57,7 +57,7 @@ export async function attempt<T>(fn: () => T | Promise<T>): Promise<Attempt<T>> 
 
 export interface Tree { dir: string; owner: string; space: string; parent: ActorRow; child: ActorRow; childToken: string; grand: ActorRow; grandToken: string; calm: ActorRow; calmToken: string }
 
-function attested(dir: string, space: string, parent: ActorRow, actor: string, grant: Grant): { row: ActorRow; actorToken: string } {
+export function attested(dir: string, space: string, parent: ActorRow, actor: string, grant: Grant): { row: ActorRow; actorToken: string } {
   const caller = { owner: parent.owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
   const occurrence = captureGrantOccurrence(dir, caller);
   if (!occurrence) throw new Error("fixture: the parent has no grant occurrence");

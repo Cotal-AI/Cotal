@@ -38,7 +38,7 @@ const exchange = (t: Tree, row: ActorRow, token: string, plugins: boolean) =>
   attempt(() => ledgerAuthorizeAgentExchange(t.dir, t.owner, row.actor, token, plugins));
 
 /** An ordinary managed grant under the same parent name, written the way stock writes one today. It has no original delegation. */
-function ordinaryChild(t: Tree, actor: string): { row: ActorRow; actorToken: string } {
+export function ordinaryChild(t: Tree, actor: string): { row: ActorRow; actorToken: string } {
   const secret = newActorToken();
   const row = grantManagedActor(t.dir, { owner: t.owner, actor, scope: ["run"], allowSubscribe: ["general"], allowPublish: ["general"], parent: `${t.owner}.${t.parent.actor}`,
     lifecycleUid: mintLifecycleUid(), tokenHash: secret.tokenHash, custody: { kind: "remote-manager", instanceId: INSTANCE } });
@@ -46,7 +46,7 @@ function ordinaryChild(t: Tree, actor: string): { row: ActorRow; actorToken: str
 }
 
 /** A child with a recorded edge, whatever wrote it: where it lives, how to ask for its exchange, and how to break and check its link. */
-interface Linked {
+export interface Linked {
   dir: string; space: string; owner: string; row: ActorRow; token: string;
   /** A channel in the row's read and post lists. */
   channel: string;
@@ -54,10 +54,10 @@ interface Linked {
   chainHolds(): Promise<boolean>;
 }
 
-const ask = (f: Linked, plugins: boolean): Promise<Issued> => exchangeFor(f, f.row.actor, f.token, plugins);
-type Credential = { pub: string[]; sub: string[]; labelWrites: string[]; role: string | undefined };
+export const ask = (f: Linked, plugins: boolean): Promise<Issued> => exchangeFor(f, f.row.actor, f.token, plugins);
+export type Credential = { pub: string[]; sub: string[]; labelWrites: string[]; role: string | undefined };
 
-const scopeOf = (got: Issued): string => got.ok ? `issued [${(got.token.act.scope ?? []).join(", ")}]` : `refused ${got.status}: ${got.error}`;
+export const scopeOf = (got: Issued): string => got.ok ? `issued [${(got.token.act.scope ?? []).join(", ")}]` : `refused ${got.status}: ${got.error}`;
 const issuedWithoutTags = (got: Issued): boolean => got.ok && !(got.token.act.scope ?? []).includes(TAGS_CAPABILITY);
 const sorted = (list: readonly string[]): string[] => [...list].sort();
 const withoutTags = (list: readonly string[]): string[] => list.filter(token => token !== TAGS_CAPABILITY);
@@ -83,7 +83,7 @@ async function credential(f: Linked, bearer: ValidatedUserToken): Promise<Creden
     labelWrites: LABEL_WRITES.flatMap(command => epRequestGrantRows(f.space, { endpoint: AUTH_ENDPOINT, command }, caller)) };
 }
 
-async function credentialOf(f: Linked, got: Issued): Promise<Credential | string> {
+export async function credentialOf(f: Linked, got: Issued): Promise<Credential | string> {
   if (!got.ok) return `no bearer was issued, so nothing is shown about it: refused ${got.status}: ${got.error}`;
   const made = await attempt(() => credential(f, got.token));
   return made.ok ? made.value : `the credential could not be minted: ${made.error.message}`;
@@ -95,7 +95,7 @@ function noLabelWrite(minted: Credential | string): void {
   must(held.length === 0, `the credential still holds ${held.length} label write request rows`);
 }
 
-function reaches(minted: Credential | string, f: Linked, how: "read" | "post"): void {
+export function reaches(minted: Credential | string, f: Linked, how: "read" | "post"): void {
   if (typeof minted === "string") throw new Error(minted);
   const subject = how === "read" ? channelRoute(f.space, "*", "*", f.channel, "legacy").subject : channelRoute(f.space, f.owner, f.row.actor, f.channel, "legacy").subject;
   must((how === "read" ? minted.sub : minted.pub).includes(subject), `the credential does not hold the ${how} subject of ${f.channel}`);
