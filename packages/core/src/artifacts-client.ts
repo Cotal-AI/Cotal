@@ -39,7 +39,7 @@ import {
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
 import { EP_ERROR_CODES, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
 import { ARTIFACTS_ACCEPT_LINK, type ArtifactsLink } from "./artifacts-contract.js";
-import { getFromLink, putToLink } from "./artifacts-direct-client.js";
+import { getFromLink, putToLink, StoreLinkExpired } from "./artifacts-direct-client.js";
 
 /** What these methods need from a connected endpoint. `CotalEndpoint` satisfies it. */
 export interface ArtifactsCaller {
@@ -250,7 +250,7 @@ async function beginByDigest(ep: ArtifactsCaller, digest: string, signal?: Abort
  *  undefined for a file shared with or by the caller whose ref it does not know. `open` gets what the file is
  *  and returns what takes each piece. The digest is verified after the last piece, so what was taken counts
  *  for nothing until this resolves, and the caller throws it away when this rejects. A piece that did not
- *  arrive is asked for again, twice at most. */
+ *  arrive is asked for again, twice at most, and one whose link was over when the store got it, once. */
 export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, from: string | { ref: string } | undefined,
   open: (head: ArtifactsFetchBeginOutput) => (piece: Uint8Array) => void | Promise<void>, opts: ArtifactsCallOptions = {}): Promise<ArtifactsFetchBeginOutput> {
   const { signal } = opts;
@@ -263,16 +263,19 @@ export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, from:
   };
   const take = open(head);
   const hash = createHash("sha256");
-  let offset = 0, failures = 0;
+  let offset = 0, failures = 0, renewed = false;
   for (;;) {
     let next: Awaited<ReturnType<typeof pieceAt>>;
     try { next = await pieceAt(offset); }
     catch (e) {
+      // The endpoint checks the right to the file again before it gives the next link.
+      if (e instanceof StoreLinkExpired && !renewed) { renewed = true; continue; }
       if (!maySucceedLater(e) || failures >= PIECE_RETRY_MS.length) throw e;
       await delay(PIECE_RETRY_MS[failures++], undefined, { signal }).catch(() => signal?.throwIfAborted());
       continue;
     }
     failures = 0;
+    renewed = false;
     const { piece, complete } = next;
     if (piece.byteLength === 0 && !complete)
       throw new EpEnvelopeError("internal", `fetch-chunk returned no bytes at offset ${offset} without completing; the transfer cannot make progress`);

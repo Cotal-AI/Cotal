@@ -16,7 +16,7 @@ import { encode, type DaemonStatus } from "./protocol.js";
 import { moveHost, type MoveHost } from "./retained-service-host.js";
 import { assertServiceRepairPair, repairReplies, repairReplyResult, sourceBytes, sourceDigest, sourceText } from "./service-repair.js";
 
-const UNKNOWN_WORDS = "The background service was switched to this app, but it hasn't answered yet. Cotal didn't stop your agents. Check again in a moment.";
+const UNKNOWN_WORDS = "The background service was switched to this installation, but it hasn't answered yet. Cotal didn't stop your agents. Check again in a moment.";
 const UNANSWERED_WORDS = "The background service didn't answer whether it can keep your agents running. Try again.";
 export type RetainedMoveReview = { readonly pid: number; readonly birth: string; readonly version: string; readonly managers: readonly RetainedManagerIdentity[]; readonly receiptKey: string };
 type MoveIntent = SourceEdit & { readonly retainedMove: NonNullable<SourceEdit["retainedMove"]> };
@@ -33,7 +33,7 @@ export function heldMoveSpaces(spaces: readonly string[]): string {
 }
 
 export function retainedMoveRestored(held: readonly string[]): CommandFailure {
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `This app's service didn't start. The previous installation runs the background service again. Cotal didn't stop your agents.${heldMoveSpaces(held)}`, { native: { code: "RETAINED_MOVE_RESTORED" } });
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `This installation's service didn't start. The previous one runs the background service again. Cotal didn't stop your agents.${heldMoveSpaces(held)}`, { native: { code: "RETAINED_MOVE_RESTORED" } });
 }
 
 function changed(): CommandFailure {

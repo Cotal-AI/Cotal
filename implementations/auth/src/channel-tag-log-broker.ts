@@ -8,11 +8,12 @@ import { tagAppendHeaders, isTagAttemptId } from "./tag-store-broker.js";
 import { tagRecordFits } from "./tag-store-head.js";
 import { channelTagHeadKey, decodeRegistrationHead, liveFloor, type ChannelTagAppendResult, type Registration, type RegistrationAudit, type RegistrationHead,
   type RegistrationSnapshot } from "./channel-tag-store.js";
-import { applyLogEvent, checkpointSlots, commonControlSlots, decodeCheckpoint, decodeLogEvent, encodeCheckpoint, encodeLogEvent, logDigest,
+import { applyLogEvent, checkpointSlots, commonControlSlots, decodeCheckpoint, decodeLogEvent, encodeCheckpoint, encodeLogEvent, logDigest, membershipEndSlots,
   promisedSlots, rawTagPolicy, transitionHeader, type RequestAllocation, type RequestCheckpoint, type RequestLogEvent } from "./channel-tag-log-records.js";
 import { channelTagTerminalGrowth, tagPolicyRevision } from "./channel-tag-terminal.js";
 import type { RequestLogCut, RequestLogLimits, RequestLogPlacement, RequestLogPoint, RequestLogProofs } from "./channel-tag-log-proof.js";
 import { auditCoordinates, measuredAuditCreated, provisionAuditArchive } from "./channel-tag-audit-archive.js";
+import { widestPolicyHead } from "./policy-head-room.js";
 
 export type RequestLogConnection = RequestLogPlacement & { nc: NatsConnection; user: string; proofs: RequestLogProofs };
 export class ChannelTagStoreUnavailable extends Error {
@@ -176,9 +177,9 @@ function pointFor(bound: LogBinding, head: RegistrationHead, id: string, body: U
 
 function reservedSlots(history: RequestLogHistory, event: RequestLogEvent) {
   const owed = [...history.rows.values()].reduce((sum, row) => sum + row.slots, 0);
-  if (event.kind === "checkpoint") return owed;
-  if (event.kind === "registration" || event.kind === "genesis" || event.kind === "policy") return owed + commonControlSlots + checkpointSlots;
-  if (event.kind === "control") return owed + checkpointSlots;
+  if (event.kind === "registration" || event.kind === "genesis" || event.kind === "policy") return owed + commonControlSlots + checkpointSlots + membershipEndSlots;
+  if (event.kind === "control" || "terminalId" in event) return owed + checkpointSlots + membershipEndSlots;
+  if (event.kind === "end") return owed + checkpointSlots;
   return owed;
 }
 
@@ -207,7 +208,7 @@ function decodeMessage(bound: LogBinding, history: RequestLogHistory, message: S
   const point = pointFor(bound, head, id, message.data, header.toString(), previous);
   if (event.kind === "external" && !bound.proofs.witness.external(point, message.data)) throw new Error("unproved external fixture transition");
   if (!applyLogEvent(history.rows, history.snapshot?.head, head, event, message.seq, id, previous?.id, logDigest(message.data))
-    || (event.kind === "genesis" || event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save" || event.kind === "policy") && !requestRegFits(bound, head)
+    || (event.kind === "genesis" || event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save" || event.kind === "policy" || event.kind === "end") && !requestRegFits(bound, head)
     || !fits(bound, history, message.data, header.toString(), event)) {
     throw new Error("invalid typed transition or reservation");
   }
@@ -253,7 +254,8 @@ function startCheckpoint(bound: LogBinding, message: Pick<StoredMsg, "subject" |
     throw new Error("invalid checkpoint record");
   }
   const snapshot = decodeRegistrationHead(Buffer.from(JSON.stringify(checkpoint.head)), bound.placement.space, message.seq);
-  if (!snapshot?.indexProved || (checkpoint.head as RegistrationHead & { incarnation?: unknown }).incarnation !== bound.placement.incarnation) {
+  if (!snapshot?.indexProved || (checkpoint.head as RegistrationHead & { incarnation?: unknown }).incarnation !== bound.placement.incarnation
+    || !requestRegFits(bound, checkpoint.head)) {
     throw new Error("invalid checkpoint head");
   }
   const before = pointBefore(bound, checkpoint);
@@ -324,14 +326,15 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   if (!applyLogEvent(rows, history.snapshot?.head, head, event, point.seq, id, previous?.id, logDigest(body))) {
     throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
   }
-  if ((event.kind === "registration" || event.kind === "control" || event.kind === "policy") && !requestRegFits(bound, head)) return "unavailable";
+  if ((event.kind === "registration" || event.kind === "control" || event.kind === "policy" || event.kind === "end") && !requestRegFits(bound, head)) return "unavailable";
   if (!fits(bound, { ...history, rows }, body, encodedHeader, event)) {
-    return checkpointTarget(event)
-      ? checkpointRequestLog(bound, history, head, event) : "unavailable";
+    if (!checkpointTarget(event)) return "unavailable";
+    const compacted = await checkpointRequestLog(bound, history, head, event);
+    return "terminalId" in event ? "unavailable" : compacted;
   }
-  logTime(bound);
+  const at = logTime(bound);
   const kind = event.kind === "terminal" && history.rows.get(event.ref)?.recovery ? "abort" : event.kind;
-  const result = await bound.proofs.authority.accept({ kind, epoch: bound.epoch, at: head.now,
+  const result = await bound.proofs.authority.accept({ kind, epoch: bound.epoch, at: kind === "policy" || kind === "end" ? at : head.now,
     floor: liveFloor(head) ?? head.floor, row, checked }, async (): Promise<ChannelTagAppendResult> => {
     if (admitted && !admitted()) return "unavailable";
     if (!bound.proofs.witness.begin(previous ?? null, point)) return "unknown";
@@ -352,9 +355,9 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
 }
 
 /** True when the head fits both retained forms and the policy entry fits directly or after one checkpoint. */
-export function policyLogFits(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead): boolean {
+export function policyLogFits(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, kind: "policy" | "end"): boolean {
   const previous = history.points.at(-1), id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
-  const event = { kind: "policy" as const, epoch: bound.epoch }, body = Buffer.from(JSON.stringify(head));
+  const event = { kind, epoch: bound.epoch }, body = Buffer.from(JSON.stringify(head));
   const header = headerFor(bound, id, event, previous).toString();
   return requestRegFits(bound, head) && (fits(bound, history, body, header, event) || checkpointFits(bound, history, head, event));
 }
@@ -385,7 +388,7 @@ function newestOpenMarker(history: RequestLogHistory) {
 }
 
 const checkpointTarget = (event: RequestLogEvent): boolean =>
-  event.kind === "registration" || event.kind === "control" || event.kind === "policy";
+  event.kind === "registration" || event.kind === "control" || event.kind === "policy" || event.kind === "end" || "terminalId" in event;
 
 function targetFitsCheckpoint(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
   event: RequestLogEvent, checkpoint: RequestCheckpoint, checkpointPoint: RequestLogPoint,
@@ -406,7 +409,7 @@ function checkpointPlan(bound: LogBinding, history: RequestLogHistory, head: Reg
 ) {
   if (!checkpointTarget(target) || leaving && target.kind !== "registration") return undefined;
   const previous = history.points.at(-1);
-  if (!previous || !history.snapshot || (target.kind === "registration" || target.kind === "policy") && !requestRegFits(bound, head)) return undefined;
+  if (!previous || !history.snapshot || (target.kind === "registration" || target.kind === "policy" || target.kind === "end") && !requestRegFits(bound, head)) return undefined;
   const checkpoint = checkpointFor(history, leaving), event = { kind: "checkpoint" as const, epoch: bound.epoch };
   const id = `${bound.placement.incarnation}:${nonce}`, body = Buffer.from(encodeCheckpoint(checkpoint));
   const header = headerFor(bound, id, event, previous, true), encodedHeader = header.toString();
@@ -435,8 +438,8 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
   const plan = checkpointPlan(bound, history, head, target, leaving, nonce);
   if (!previous || !plan) return "unavailable";
   const { checkpoint, body, header, point } = plan;
-  logTime(bound);
-  const result = await bound.proofs.authority.accept({ kind: "checkpoint", epoch: bound.epoch, at: checkpoint.head.now,
+  const at = logTime(bound);
+  const result = await bound.proofs.authority.accept({ kind: "checkpoint", epoch: bound.epoch, at: target.kind === "policy" || target.kind === "end" ? at : checkpoint.head.now,
     floor: liveFloor(checkpoint.head) ?? checkpoint.head.floor, ...(leaving ? { audit: leaving.audit } : {}) }, async (): Promise<ChannelTagAppendResult> => {
     // A newest open marker needs the next position, so a checkpoint takes it only when that result is proved not to come.
     if (newestOpenMarker(history) && !bound.proofs.witness.excludes(point.seq, bound.epoch)) return "unavailable";
@@ -517,11 +520,12 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
 function requestRegForms(bound: FitBinding, head: RegistrationHead) {
   if (head.now === null) return undefined;
   // Sizes only. A control may widen these integers, so a head that passes also passes every later control entry.
-  const widest = { ...head, fence: Number.MAX_SAFE_INTEGER, horizon: Number.MAX_SAFE_INTEGER, floor: head.now, lastTime: head.now,
+  const widest = { ...widestPolicyHead(head), fence: Number.MAX_SAFE_INTEGER, horizon: Number.MAX_SAFE_INTEGER, floor: head.now, lastTime: head.now,
     ...(head.audit ? { audit: { ...head.audit, last: Number.MAX_SAFE_INTEGER } } : {}) };
   const pending = Object.values(head.registrations).filter(row => row.terminal === undefined && row.stop === undefined).length;
   // The byte reservation covers retained messages; this bound covers growth of every full-head copy.
-  const growth = 128 + pending * (channelTagTerminalGrowth + (tagPolicyRevision(rawTagPolicy(head))?.length ?? 0));
+  const revision = tagPolicyRevision(rawTagPolicy(widest));
+  const growth = 128 + pending * (channelTagTerminalGrowth + (revision?.length ?? 0));
   const future = Buffer.byteLength(JSON.stringify(widest)) + growth;
   const marker = { kind: "prepare-save", epoch: Number.MAX_SAFE_INTEGER, ref: "x".repeat(36), terminalId: "x".repeat(36), digest: "x".repeat(64) } as const;
   const id = `${bound.placement.incarnation}:${"x".repeat(36)}`;
@@ -532,7 +536,7 @@ function requestRegForms(bound: FitBinding, head: RegistrationHead) {
     slots: row.terminal ? 0 : promisedSlots, marker: largestMarker,
     recovery: { ...largestMarker, kind: "recovery" as const }, cleanup: true as const }));
   const before = { position: Number.MAX_SAFE_INTEGER, id, digest: "x".repeat(64),
-    revision: tagPolicyRevision(rawTagPolicy(head)), floor: widest.floor };
+    revision, floor: widest.floor };
   const checkpoint = encodeCheckpoint({ v: 1, before, rows, head: widest });
   const checkpointHeader = headerFor(bound, id, { kind: "checkpoint", epoch: Number.MAX_SAFE_INTEGER }, {
     seq: Number.MAX_SAFE_INTEGER, id,
@@ -552,6 +556,7 @@ function firstUseFits(bound: FitBinding & Pick<LogBinding, "overhead" | "maxChar
   const forms = requestRegForms(bound, head);
   if (!forms) return false;
   const charge = (form: { body: number; header: number }) => form.body + form.header + bound.overhead;
-  return 2 + checkpointSlots <= bound.limits.maxMessages
-    && charge(forms.next) + charge(forms.checkpoint) + checkpointSlots * bound.maxCharge <= bound.limits.maxBytes;
+  const slots = checkpointSlots + membershipEndSlots;
+  return 2 + slots <= bound.limits.maxMessages
+    && charge(forms.next) + charge(forms.checkpoint) + slots * bound.maxCharge <= bound.limits.maxBytes;
 }

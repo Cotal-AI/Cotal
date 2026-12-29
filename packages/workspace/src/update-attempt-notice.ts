@@ -36,6 +36,7 @@ const knownChecks = {
   "release archive check timed out": "the release archive check timed out",
   "waiting for registry or extension closure availability": "the release or extension dependency check did not pass",
   "updater handoff": "the background service could not start the updater",
+  "the time limit": "it took too long",
 } as const;
 
 type AttemptReason = Omit<Exclude<AutomaticUpdateNotice, { state: "unreadable" | "paused" }>, "version" | "nextAttempt">;
@@ -46,6 +47,7 @@ function describe(result: string, failures: number): AttemptReason | undefined {
   if (Object.hasOwn(knownChecks, result)) return { state: "check", check: result as keyof typeof knownChecks };
   if (result.startsWith("waiting for idle Managers:")) return { state: "check", check: "the running Manager check" };
   if (/^(?:Windows|launchd|systemd) automatic update handoff refused:/.test(result)) return { state: "check", check: "updater handoff" };
+  if (/^Automatic update timed out(?:;|$)/.test(result)) return { state: "check", check: "the time limit" };
   const stopped = /^(.+?) stopped the update(?: \(([A-Z][A-Z0-9_]{0,63})\))?; see update-attempt\.log$/.exec(result);
   const step = stopped?.[1] ?? result.split(":", 1)[0]!.replace(/ refused$/u, "");
   if (Object.hasOwn(reasons, step)) return { state: "check", check: step as keyof typeof reasons, ...(stopped?.[2] ? { code: stopped[2] } : {}) };

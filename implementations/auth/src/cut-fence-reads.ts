@@ -213,8 +213,8 @@ export function issuanceFenceRead(snapshot: FenceSnapshot, documents: PolicyDocu
   const { chain } = read;
   const owner = subjectOwner(subject);
   const intents = plans.filter(([, intent, plan]) => plan.status === "read" && (reaches(plan.document.reach, who, chain)
-    || intent.change.kind === "end-membership" && (owner === intent.change.person
-      || who.kind === "person" && who.id === intent.change.person))).map(([key]) => key);
+    || intent.kind === "end-membership" && (owner === intent.person
+      || who.kind === "person" && who.id === intent.person))).map(([key]) => key);
   const allIntents = [...new Set([...intents, ...unresolvedIntents])];
   if (intents.length > 0 || records.length > 0) return { answer: "fenced", why: "reached", intents: allIntents, records, ends, reason: REACHED, position };
   if (unresolvedIntents.length > 0 || ends.length > 0) return { answer: "fenced", why: "unresolved", intents: unresolvedIntents, records, ends, reason: UNRESOLVED, position };

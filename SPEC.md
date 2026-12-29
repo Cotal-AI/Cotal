@@ -10116,7 +10116,12 @@ direct store:
   space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
   expiresAt}, length, complete}` for one closed range of at most 8 MiB. At `offset` equal to the size
   the reply is `{data: "", complete: true}`. Each range repeats the read and attachment checks.
-- A link starts no request after `expiresAt`, which is at most 5 minutes after it is issued. A link
+- A link starts no request after `expiresAt`. For an upload that is at most 5 minutes after the link is
+  issued. For a download it is at most 30 seconds, on the store's own clock, where the store can end a
+  link then and tells its time, and at most 5 minutes on any other store. Until then a link that was
+  handed out works also after its caller lost the right to the artifact, and a request that began in
+  time runs to its end. A client whose download link was over when the store got it MAY ask
+  `fetch-chunk` for that range again, which repeats the checks. A link
   MUST NOT be written into a message, a history row or a log. A client MUST refuse a redirect, MUST
   require `206` and the asked `Content-Range` on a range, and MUST verify the whole artifact against the
   digest.
@@ -13609,6 +13614,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-29 | **A download link of a direct store lasts 30 seconds (§13.23).** It was 5 minutes. This holds on a store that can end a link then and tells its time. A link handed out before its caller lost the right to the artifact still works until it is over. Upload links keep their 5 minutes. |
 | 2026-12-29 | **A shared file opens by its digest alone (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 6. `fetch-begin` takes a `digest` with neither `channel` nor `ref` and opens, for the recipient's lifecycle and the sharing one only, the share of that digest that lapses last. The answer names its `ref`, which `fetch-chunk` takes as before. A file that a client from before revision 5 showed without its `ref` can so be opened after an update. No command and no capability is added, and the two earlier forms are unchanged. |
 | 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |
 | 2026-12-28 | **Deleting an unknown channel in a space without Auth writes no label row (§13.24).** When the purge removed nothing and the name has no label row, no row is written. A space with Auth is unchanged. |

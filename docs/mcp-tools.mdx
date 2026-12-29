@@ -591,7 +591,7 @@ Send one file from your workspace, or from the folder you were started in, with 
 
 *take back a file sent to a peer*
 
-End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. The message stays, and so does a copy somebody already saved. A download link the server already handed out is not revoked: it may work until it expires, within 5 minutes.
+End the share of a file you sent to a peer in a direct message, or one a peer sent to you. Nobody can open the file with that `ref` afterwards. The message stays, and so does a copy somebody already saved. A download link the server already handed out is not revoked: it may work until it expires, after at most 30 seconds, or 5 minutes on a store that can't end it sooner.
 
 * **Side-effect:** ends one share of a file.
 * **Available:** on the dedicated live file route, either participant can end the share without a current file right. On the native route, the tool requires a credential with `artifacts`.

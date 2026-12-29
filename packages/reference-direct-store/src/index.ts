@@ -139,8 +139,9 @@ export class ReferenceDirect implements ArtifactStoreDirect {
   readonly supportsUploadLinkDeadline = true;
   readonly supportsRangeLinkDeadline = true;
 
-  private linkExpiry(ttlSeconds: number, notAfter?: number): number {
-    const now = Date.now();
+  now(): number { return this.server.now(); }
+
+  private linkExpiry(ttlSeconds: number, notAfter?: number, now = Date.now()): number {
     if (notAfter === undefined) return now + ttlSeconds * 1000;
     if (!Number.isSafeInteger(notAfter) || notAfter * 1000 - now < 1000)
       throw new Error("reference-direct-store: too little time left to sign a link");
@@ -161,7 +162,7 @@ export class ReferenceDirect implements ArtifactStoreDirect {
   rangeLink(key: string, offset: number, length: number, notAfter?: number): ArtifactStoreLink {
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > ARTIFACT_RANGE_MAX)
       throw new Error("reference-direct-store: the range is out of bounds");
-    const exp = this.linkExpiry(this.linkTtlSeconds, notAfter);
+    const exp = this.linkExpiry(this.linkTtlSeconds, notAfter, this.server.now());
     return { url: this.server.sign({ method: "GET", key, exp, offset, length }), headers: { range: `bytes=${offset}-${offset + length - 1}` }, expiresAt: new Date(exp).toISOString() };
   }
 

@@ -200,6 +200,39 @@ for (const [label, answer, want] of refusals) {
   check(`fetch refuses ${label}, by name, with no link in the error`, want.test(r) && !/SECRETSIG|signature=/.test(r), r);
 }
 
+// ---- a link whose time is over when the store gets it ----
+{
+  const over = "<Error><Code>AccessDenied</Code><Message>Request has expired</Message><X-Amz-Expires>30</X-Amz-Expires></Error>";
+  const refusing = (from: string, times: number, body = over): Handler => (req, b, res) => {
+    if (times > 0 && String(req.headers.range).startsWith(from)) { times--; res.statusCode = 403; res.end(body); return; }
+    ranged()(req, b, res);
+  };
+  const seen = new Set<string>();
+  let refused = 0;
+  const run = async (answer: Handler, right = () => true) => {
+    handler = answer;
+    const asked: unknown[] = [];
+    const ep = fakeEndpoint({ head: { size: content.length }, chunk: (a) => {
+      asked.push(a.offset);
+      if (!right()) throw { code: "permission-denied", message: "fetch-chunk: not authorized for that channel" };
+      return rangeOf(a.offset as number, Math.min(1000, content.length - (a.offset as number)));
+    } });
+    const r = await err(fetchArtifact(ep, cdigest, "c"));
+    return { r, asked: JSON.stringify(asked) };
+  };
+  const once = await run(refusing("bytes=1000-", 1));
+  check("a piece whose link was over is asked for again, and the file arrives whole", once.r === "ok" && once.asked === "[0,1000,1000,2000]", once);
+  const each = await run((req, b, res) => { seen.add(String(req.headers.range)); if (seen.size > refused) { refused = seen.size; res.statusCode = 403; res.end(over); return; } ranged()(req, b, res); });
+  check("each piece may be asked for again once", each.r === "ok" && each.asked === "[0,0,1000,1000,2000,2000]", each);
+  const always = await run(refusing("bytes=", 9));
+  check("a second link that is over ends the download, with no link in the error", always.asked === "[0,0]" && /its time was over/.test(always.r) && !/SECRETSIG|127\.0\.0\.1|Amz/.test(always.r), always);
+  const other = await run(refusing("bytes=", 1, "<Error><Code>SignatureDoesNotMatch</Code></Error>"));
+  check("a link refused for another reason is not asked for again", other.asked === "[0]" && /HTTP 403/.test(other.r) && !/Signature/.test(other.r), other);
+  let checks = 0;
+  const gone = await run(refusing("bytes=", 1), () => ++checks < 2);
+  check("the second link is given only while the right to the file is there", gone.asked === "[0,0]" && /permission-denied: .*not authorized for that channel/.test(gone.r), gone);
+}
+
 // ---- a file too large to hold ----
 /** A source over `whole` that records each read. From the second pass on it gives what `later` says. */
 function sourceOver(whole: Uint8Array, later = (offset: number, length: number) => whole.subarray(offset, offset + length)): ArtifactSource & { reads: { offset: number; length: number }[] } {

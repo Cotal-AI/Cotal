@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
+import { isDerivedOwner, isWellFormedUnicode, parseAgentUid } from "@cotal-ai/core";
 import type { AccessRule } from "./access-evaluator.js";
 import { parseRule } from "./access-records.js";
 import { isTagPolicyRevision } from "./channel-tag-input.js";
@@ -12,9 +12,11 @@ import {
   type PolicyEntity, type PolicyObligation, type PolicyPlanDocument,
 } from "./policy-change-document.js";
 
-export const POLICY_HEAD_CAPS = { rules: 8, receipts: 8, reservations: 8, intents: 8, changes: 80, cuts: 64, owners: 16 } as const;
-const KEPT_FINISHED_ENDS = 8;
-const MAX_REVISION_DIGITS = 20;
+export const POLICY_HEAD_CAPS = { rules: 8, receipts: 8, reservations: 8, intents: 8, cuts: 64, owners: 16 } as const;
+export const KEPT_FINISHED_ENDS = 8;
+export const MAX_REVISION_DIGITS = 20;
+// An abandoned attempt must not block a membership end indefinitely.
+const MAX_ATTEMPT_MS = 3_600_000;
 
 type CutAudit = { v: 1; seq: number; op: "write"; writer: PolicyEntity; at: number; before: null; after: AccessRule };
 type CutRule = { rule: AccessRule; audit: CutAudit };
@@ -22,11 +24,13 @@ type CutReceipt = {
   v: 1; caller: PolicyEntity; requestId: string; inputDigest: string; target: string; ruleId: string; revision: string;
   changed: boolean; affected: number; at: number;
 };
-type Reservation = {
-  v: 1; changeId: string; attempt: string; kind: "cut" | "end-membership"; receiptKey: string; base: string; deadline: number;
+type Attempt = {
+  v: 1; changeId: string; attempt: string; receiptKey: string; base: string; deadline: number;
 };
-export type IntentChange = { kind: "cut"; rule: AccessRule } | { kind: "end-membership"; person: string };
-type Intent = Reservation & { plan: PolicyDocumentLocator; change: IntentChange };
+type Reservation = Attempt & ({ kind: "cut" } | { kind: "end-membership"; person: string; interval: string });
+type IntentChange = { kind: "cut"; rule: AccessRule };
+type Intent = (Extract<Reservation, { kind: "cut" }> & { change: IntentChange }
+  | Extract<Reservation, { kind: "end-membership" }>) & { plan: PolicyDocumentLocator };
 export type PolicyChangeEntry = {
   kind: "cut" | "end-membership"; revision: string; document: PolicyDocumentLocator; open: boolean; person?: string; later?: true;
 };
@@ -39,11 +43,12 @@ export type PolicyHeadState = {
   changes: Record<string, PolicyChangeEntry>;
 };
 
-/** `full` stores nothing and removes nobody's access. A live membership-end writer needs a path that does not depend on available change-entry room. */
+/** `full` stores nothing and removes nobody's access. */
 export type Built =
   | { status: "next"; head: RegistrationHead; documents: Readonly<Record<string, Uint8Array>> }
   | { status: "restart" | "replay" | "no-commit" | "unchanged" | "replan" | "full" }
-  | { status: "unreadable"; changeId: string };
+  | { status: "unreadable"; changeId: string }
+  | { status: "attempted"; changeId: string };
 
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ID32 = /^[0-9a-f]{32}$/;
@@ -81,11 +86,11 @@ function locator(value: unknown): PolicyDocumentLocator {
   return { token: text(row.token, ID32, "token"), sha256: text(row.sha256, DIGEST, "sha256") };
 }
 
-function table<T>(value: unknown, maximum: number, parse: (key: string, row: unknown) => T): Record<string, T> {
+function table<T>(value: unknown, maximum: number, parse: (key: string, row: unknown) => T, counted: (row: T) => boolean = () => true): Record<string, T> {
   if (!object(value)) return fail("expected a table");
-  const entries = Object.entries(value);
-  if (entries.length > maximum) return fail(`a table holds at most ${maximum} records`);
-  return Object.fromEntries(entries.map(([key, row]) => [key, parse(key, row)]));
+  const parsed = Object.fromEntries(Object.entries(value).map(([key, row]) => [key, parse(key, row)]));
+  if (Object.values(parsed).filter(counted).length > maximum) return fail(`a table holds at most ${maximum} counted records`);
+  return parsed;
 }
 
 function targetOf(rule: AccessRule): string {
@@ -132,26 +137,37 @@ export const endKey = (changeId: string): string => `memberend.${text(changeId, 
 export const ownerKey = (person: string): string => JSON.stringify(typeof person === "string" && isDerivedOwner(person) ? person : fail("person is malformed"));
 
 function parseReservation(value: unknown): Reservation {
-  const row = exact(value, ["v", "changeId", "attempt", "kind", "receiptKey", "base", "deadline"]);
+  const fields = ["v", "changeId", "attempt", "kind", "receiptKey", "base", "deadline"];
+  const row = exact(value, object(value) && value.kind === "end-membership" ? [...fields, "person", "interval"] : fields);
   if (row.v !== 1 || (row.kind !== "cut" && row.kind !== "end-membership")) return fail("reservation is malformed");
   const changeId = text(row.changeId, ID32, "changeId");
   const receipt = typeof row.receiptKey === "string" ? row.receiptKey : fail("receiptKey is malformed");
-  if (row.kind === "cut") cutReceiptCaller(receipt);
-  else if (receipt !== endKey(changeId)) return fail("an end receipt key is malformed");
-  return { v: 1, changeId, attempt: text(row.attempt, REQUEST_ID, "attempt"), kind: row.kind, receiptKey: receipt,
+  const attempt = { v: 1 as const, changeId, attempt: text(row.attempt, REQUEST_ID, "attempt"), kind: row.kind, receiptKey: receipt,
     base: revision(row.base), deadline: positive(row.deadline, "deadline") };
+  if (row.kind === "cut") {
+    cutReceiptCaller(receipt);
+    return { ...attempt, kind: "cut" };
+  }
+  if (receipt !== endKey(changeId)) return fail("an end receipt key is malformed");
+  if (typeof row.person !== "string" || !isDerivedOwner(row.person)) return fail("end person is malformed");
+  if (typeof row.interval !== "string" || row.interval.length === 0 || !isWellFormedUnicode(row.interval)) return fail("end interval is malformed");
+  return { ...attempt, kind: "end-membership", person: row.person, interval: row.interval };
 }
 
 function parseIntent(value: unknown): Intent {
-  const row = exact(value, ["v", "changeId", "attempt", "kind", "receiptKey", "base", "deadline", "plan", "change"]);
-  const reservation = parseReservation({ v: row.v, changeId: row.changeId, attempt: row.attempt, kind: row.kind, receiptKey: row.receiptKey, base: row.base, deadline: row.deadline });
-  const change = exact(row.change, ["kind"], reservation.kind === "cut" ? ["rule"] : ["person"]);
-  if (change.kind !== reservation.kind) return fail("intent change kind differs");
-  const parsedChange: IntentChange = reservation.kind === "cut"
-    ? { kind: "cut", rule: cutRule(change.rule) }
-    : { kind: "end-membership", person: typeof change.person === "string" && isDerivedOwner(change.person) ? change.person : fail("person is malformed") };
-  if (parsedChange.kind === "cut" && parsedChange.rule.id !== reservation.changeId) return fail("intent rule names another change");
-  return { ...reservation, plan: locator(row.plan), change: parsedChange };
+  if (!object(value)) return fail("expected an intent object");
+  const { plan, ...row } = value;
+  if (row.kind === "end-membership") {
+    const reservation = parseReservation(row);
+    if (reservation.kind !== "end-membership") return fail("intent kind is malformed");
+    return { ...reservation, plan: locator(plan) };
+  }
+  const { change: rawChange, ...rawReservation } = row;
+  const reservation = parseReservation(rawReservation), change = exact(rawChange, ["kind", "rule"]);
+  if (reservation.kind !== "cut" || change.kind !== "cut") return fail("intent change kind differs");
+  const rule = cutRule(change.rule);
+  if (rule.id !== reservation.changeId) return fail("intent rule names another change");
+  return { ...reservation, plan: locator(plan), change: { kind: "cut", rule } };
 }
 
 function parseChangeEntry(value: unknown): PolicyChangeEntry {
@@ -166,9 +182,14 @@ function parseChangeEntry(value: unknown): PolicyChangeEntry {
     ...(row.later === true ? { later: true } : {}) };
 }
 
-function uniqueReceiptKeys(reservations: Record<string, Reservation>, intents: Record<string, Intent>): void {
+const isCut = (row: { kind: string }): boolean => row.kind === "cut";
+const cutCount = (rows: Record<string, { kind: string }>): number => Object.values(rows).filter(isCut).length;
+
+function uniqueAttempts(reservations: Record<string, Reservation>, intents: Record<string, Intent>): void {
   const rows = [...Object.values(reservations), ...Object.values(intents)];
   if (new Set(rows.map(row => row.receiptKey)).size !== rows.length) return fail("a receipt key names more than one open attempt");
+  const people = rows.flatMap(row => row.kind === "end-membership" ? [row.person] : []);
+  if (new Set(people).size !== people.length) return fail("a person has more than one open end attempt");
 }
 
 function parseState(value: unknown): PolicyHeadState {
@@ -178,11 +199,11 @@ function parseState(value: unknown): PolicyHeadState {
     ...(row.forbidWrite === true ? { forbidWrite: true as const } : {}), ...(row.started === true ? { started: true as const } : {}),
     rules: table(row.rules, POLICY_HEAD_CAPS.rules, (key, entry) => { const parsed = parseRuleEntry(entry); return parsed.rule.id === key ? parsed : fail("rule key mismatch"); }),
     receipts: table(row.receipts, POLICY_HEAD_CAPS.receipts, (key, entry) => { const parsed = parseReceipt(entry); return receiptKey(parsed.caller, parsed.requestId) === key ? parsed : fail("receipt key mismatch"); }),
-    reservations: table(row.reservations, POLICY_HEAD_CAPS.reservations, (key, entry) => { const parsed = parseReservation(entry); return reservationKey(parsed.changeId) === key ? parsed : fail("reservation key mismatch"); }),
-    intents: table(row.intents, POLICY_HEAD_CAPS.intents, (key, entry) => { const parsed = parseIntent(entry); return intentKey(parsed.changeId) === key ? parsed : fail("intent key mismatch"); }),
-    changes: table(row.changes, POLICY_HEAD_CAPS.changes, (key, entry) => { const id = key.startsWith("policychange.") ? key.slice("policychange.".length) : ""; text(id, ID32, "change key"); return parseChangeEntry(entry); }),
+    reservations: table(row.reservations, POLICY_HEAD_CAPS.reservations, (key, entry) => { const parsed = parseReservation(entry); return reservationKey(parsed.changeId) === key ? parsed : fail("reservation key mismatch"); }, isCut),
+    intents: table(row.intents, POLICY_HEAD_CAPS.intents, (key, entry) => { const parsed = parseIntent(entry); return intentKey(parsed.changeId) === key ? parsed : fail("intent key mismatch"); }, isCut),
+    changes: table(row.changes, POLICY_HEAD_CAPS.cuts, (key, entry) => { const id = key.startsWith("policychange.") ? key.slice("policychange.".length) : ""; text(id, ID32, "change key"); return parseChangeEntry(entry); }, isCut),
   };
-  uniqueReceiptKeys(state.reservations, state.intents);
+  uniqueAttempts(state.reservations, state.intents);
   return state;
 }
 
@@ -244,30 +265,34 @@ function policyUnchanged(previous: RegistrationHead, next: RegistrationHead): bo
   return isDeepStrictEqual(policyOf(previous), policyOf(next));
 }
 
-function reservationTransition(before: PolicyHeadState, after: PolicyHeadState): boolean {
+type PolicyTransition = "policy" | "end";
+const transitionKind = (row: Pick<Reservation, "kind">): PolicyTransition => row.kind === "cut" ? "policy" : "end";
+const currentMembership = (head: RegistrationHead, row: Reservation): boolean =>
+  row.kind === "cut" || head.members[ownerKey(row.person)] === row.interval;
+
+function reservationTransition(head: RegistrationHead, before: PolicyHeadState, after: PolicyHeadState): PolicyTransition | undefined {
   const key = oneChangedKey(before.reservations, after.reservations);
-  if (key === undefined || !equalExcept(before, after, ["reservations"])) return false;
+  if (key === undefined || !equalExcept(before, after, ["reservations"])) return undefined;
   const old = before.reservations[key], next = after.reservations[key];
-  if (next === undefined) return false;
-  if (old === undefined) return key === reservationKey(next.changeId);
-  return old.attempt === next.attempt && old.receiptKey === next.receiptKey && old.kind === next.kind
-    && isDeepStrictEqual({ ...old, base: next.base, deadline: next.deadline }, next);
+  if (next === undefined) return old === undefined ? undefined : transitionKind(old);
+  if (!currentMembership(head, next) || next.base !== policyOf(head).revision) return undefined;
+  if (old !== undefined && !isDeepStrictEqual({ ...old, base: next.base, deadline: next.deadline }, next)) return undefined;
+  return transitionKind(next);
 }
 
-function intentTransition(before: PolicyHeadState, after: PolicyHeadState): boolean {
+function intentTransition(head: RegistrationHead, before: PolicyHeadState, after: PolicyHeadState): PolicyTransition | undefined {
   const key = oneChangedKey(before.intents, after.intents);
-  if (key === undefined) return false;
+  if (key === undefined) return undefined;
   const old = before.intents[key], next = after.intents[key];
-  if (next === undefined) return false;
+  if (next === undefined) return old !== undefined && equalExcept(before, after, ["intents"]) ? transitionKind(old) : undefined;
+  if (!currentMembership(head, next) || next.base !== policyOf(head).revision) return undefined;
   const reservation = reservationKey(next.changeId), hadReservation = before.reservations[reservation];
-  const expectedReservations = hadReservation === undefined ? before.reservations : without(before.reservations, reservation);
-  if (!isDeepStrictEqual(expectedReservations, after.reservations)
-    || !equalExcept(before, after, ["reservations", "intents"])) return false;
-  if (old === undefined) return hadReservation !== undefined && next.changeId === hadReservation.changeId
-    && key === intentKey(next.changeId) && next.attempt === hadReservation.attempt
-    && next.receiptKey === hadReservation.receiptKey && next.kind === hadReservation.kind;
-  return old.attempt === next.attempt && isDeepStrictEqual(old.change, next.change) && old.receiptKey === next.receiptKey && old.kind === next.kind
-    && isDeepStrictEqual({ ...old, base: next.base, deadline: next.deadline, plan: next.plan }, next);
+  if (old !== undefined) return equalExcept(before, after, ["intents"])
+    && isDeepStrictEqual({ ...old, base: next.base, plan: next.plan }, next) ? transitionKind(next) : undefined;
+  if (hadReservation === undefined || !isDeepStrictEqual(without(before.reservations, reservation), after.reservations)
+    || !equalExcept(before, after, ["reservations", "intents"])) return undefined;
+  const expected = { ...hadReservation, base: next.base, plan: next.plan, ...(next.kind === "cut" ? { change: next.change } : {}) };
+  return isDeepStrictEqual(expected, next) ? transitionKind(next) : undefined;
 }
 
 function cutCommitTransition(previous: RegistrationHead, next: RegistrationHead, before: PolicyHeadState, after: PolicyHeadState): boolean {
@@ -279,7 +304,7 @@ function cutCommitTransition(previous: RegistrationHead, next: RegistrationHead,
   const entry = after.changes[change], addedRule = after.rules[rule], addedReceipt = after.receipts[receipt];
   if (entry?.kind !== "cut" || addedRule === undefined || addedReceipt === undefined
     || before.intents[intent].kind !== "cut" || before.intents[intent].base !== policyOf(previous).revision
-    || before.intents[intent].change.kind !== "cut" || !isDeepStrictEqual(before.intents[intent].change.rule, addedRule.rule)
+    || !isDeepStrictEqual(before.intents[intent].change.rule, addedRule.rule)
     || receipt !== before.intents[intent].receiptKey || addedReceipt.ruleId !== rule
     || entry.revision !== addedReceipt.revision || entry.revision !== policyOf(next).revision || addedRule.audit.seq !== (previous.auditSeq ?? 0) + 1
     || next.auditSeq !== addedRule.audit.seq) return false;
@@ -288,24 +313,19 @@ function cutCommitTransition(previous: RegistrationHead, next: RegistrationHead,
 }
 
 function endCommitTransition(previous: RegistrationHead, next: RegistrationHead, before: PolicyHeadState, after: PolicyHeadState): boolean {
-  const change = addedKey(before.changes, after.changes), intent = oneChangedKey(before.intents, after.intents);
-  if (change === undefined || intent === undefined || before.changes[change] !== undefined || after.intents[intent] !== undefined
-    || before.intents[intent] === undefined || !isDeepStrictEqual(before.rules, after.rules) || !isDeepStrictEqual(before.receipts, after.receipts)) return false;
+  const change = addedKey(before.changes, after.changes), intentKeyChanged = oneChangedKey(before.intents, after.intents);
+  if (change === undefined || intentKeyChanged === undefined || after.intents[intentKeyChanged] !== undefined) return false;
+  const intent = before.intents[intentKeyChanged];
   const entry = after.changes[change];
-  if (entry?.kind !== "end-membership" || intent !== intentKey(before.intents[intent].changeId)
-    || change !== changeKey(before.intents[intent].changeId) || entry.person === undefined
-    || entry.revision !== policyOf(next).revision || before.intents[intent].base !== policyOf(previous).revision
-    || before.intents[intent].change.kind !== "end-membership"
-    || before.intents[intent].change.person !== entry.person) return false;
-  const member = ownerKey(entry.person);
-  if (Object.hasOwn(next.members, member) && next.members[member] !== null) return false;
+  if (intent?.kind !== "end-membership" || !currentMembership(previous, intent)
+    || entry?.kind !== "end-membership" || change !== changeKey(intent.changeId) || entry.person !== intent.person
+    || entry.revision !== policyOf(next).revision || intent.base !== policyOf(previous).revision) return false;
   const expectedChanges = Object.fromEntries(Object.entries(before.changes).map(([key, row]) => [key,
     row.kind === "end-membership" && row.person === entry.person && row.open ? { ...row, later: true as const } : row]));
   expectedChanges[change] = entry;
-  const expectedMembers = Object.hasOwn(previous.members, member) ? { ...previous.members, [member]: null } : previous.members;
   return isDeepStrictEqual(expectedChanges, after.changes)
     && equalExcept(before, after, ["intents", "changes"])
-    && isDeepStrictEqual(expectedMembers, next.members) && (Object.hasOwn(previous.members, member) || !Object.hasOwn(next.members, member))
+    && isDeepStrictEqual({ ...previous.members, [ownerKey(intent.person)]: null }, next.members)
     && policyRevisionOnly(previous, next);
 }
 
@@ -327,34 +347,33 @@ function workTransition(before: PolicyHeadState, after: PolicyHeadState): boolea
 }
 
 /** Checks every stored policy successor before append and again while reading retained history. */
-export function policyTransition(previous: RegistrationHead, next: RegistrationHead): boolean {
+export function policyTransition(previous: RegistrationHead, next: RegistrationHead): PolicyTransition | undefined {
   try {
-    if (!isDeepStrictEqual(withoutHeadPolicyFields(previous), withoutHeadPolicyFields(next))) return false;
+    if (!isDeepStrictEqual(withoutHeadPolicyFields(previous), withoutHeadPolicyFields(next))) return undefined;
     const before = stateOf(previous), after = stateOf(next);
     if (next.owners !== undefined) parseOwners(next.owners);
     if (Object.keys(before.rules).some(key => after.rules[key] === undefined)
-      || Object.keys(before.receipts).some(key => after.receipts[key] === undefined)) return false;
+      || Object.keys(before.receipts).some(key => after.receipts[key] === undefined)) return undefined;
     const ownersChanged = !isDeepStrictEqual(previous.owners, next.owners), membersChanged = !isDeepStrictEqual(previous.members, next.members);
     const auditChanged = previous.auditSeq !== next.auditSeq, raised = policyRaised(previous, next), unchanged = policyUnchanged(previous, next);
     if (ownersChanged) {
       const owner = oneChangedKey(previous.owners ?? {}, next.owners ?? {});
-      return owner !== undefined && !membersChanged && !auditChanged && raised && isDeepStrictEqual(before, after) && policyRevisionOnly(previous, next);
+      return owner !== undefined && !membersChanged && !auditChanged && raised && isDeepStrictEqual(before, after) && policyRevisionOnly(previous, next) ? "policy" : undefined;
     }
-    if (reservationTransition(before, after) || intentTransition(before, after) || workTransition(before, after)) {
-      const reservation = oneChangedKey(before.reservations, after.reservations), intent = oneChangedKey(before.intents, after.intents);
-      const base = reservation === undefined ? undefined : after.reservations[reservation]?.base;
-      const intentBase = intent === undefined ? undefined : after.intents[intent]?.base;
-      return !membersChanged && !auditChanged && unchanged && (base === undefined || base === policyOf(previous).revision)
-        && (intentBase === undefined || intentBase === policyOf(previous).revision);
+    if (!membersChanged && !auditChanged && unchanged) {
+      const attempt = reservationTransition(previous, before, after) ?? intentTransition(previous, before, after);
+      if (attempt !== undefined) return attempt;
+      if (workTransition(before, after)) return Object.entries(before.changes)
+        .some(([key, row]) => row.kind === "end-membership" && !isDeepStrictEqual(row, after.changes[key])) ? "end" : "policy";
     }
     const marks = equalExcept(before, after, ["started", "forbidWrite"])
       && (!before.started && after.started === true && before.forbidWrite === after.forbidWrite && unchanged
         || !before.forbidWrite && after.forbidWrite === true && before.started === after.started && raised && policyRevisionOnly(previous, next));
-    if (marks) return !membersChanged && !auditChanged;
-    if (!raised) return false;
-    if (cutCommitTransition(previous, next, before, after)) return !membersChanged;
-    return !auditChanged && endCommitTransition(previous, next, before, after);
-  } catch { return false; }
+    if (marks) return !membersChanged && !auditChanged ? "policy" : undefined;
+    if (!raised) return undefined;
+    if (!membersChanged && cutCommitTransition(previous, next, before, after)) return "policy";
+    return !auditChanged && endCommitTransition(previous, next, before, after) ? "end" : undefined;
+  } catch { return undefined; }
 }
 
 const emptyState = (): PolicyHeadState => ({ rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
@@ -374,12 +393,20 @@ function withState(head: RegistrationHead, state: PolicyHeadState, raise: boolea
 }
 
 /** Reserves one attempt. A reservation authorizes its writer but fences and commits nothing. */
-export function reserveChange(head: RegistrationHead, value: unknown): Built {
+export function reserveChange(head: RegistrationHead, value: unknown, now: number): Built {
   const state = stateOf(head), reservation = parseReservation(value), key = reservationKey(reservation.changeId);
+  if (!currentMembership(head, reservation) || reservation.deadline - positive(now, "time") > MAX_ATTEMPT_MS) return { status: "no-commit" };
   if (reservation.base !== policyOf(head).revision) return { status: "restart" };
   if (held(state.receipts, reservation.receiptKey) !== undefined) return { status: "replay" };
   const stored = held(state.reservations, key);
-  const atReceipt = [...Object.values(state.reservations), ...Object.values(state.intents)].find(row => row.receiptKey === reservation.receiptKey);
+  const attempts = [...Object.values(state.reservations), ...Object.values(state.intents)];
+  if (reservation.kind === "end-membership") {
+    const active = attempts.find(row => row.kind === "end-membership" && row.person === reservation.person);
+    if (active !== undefined && (active.changeId !== reservation.changeId || active.attempt !== reservation.attempt)) {
+      return { status: "attempted", changeId: active.changeId };
+    }
+  }
+  const atReceipt = attempts.find(row => row.receiptKey === reservation.receiptKey);
   if (atReceipt !== undefined && atReceipt.changeId !== reservation.changeId && atReceipt.attempt === reservation.attempt) return { status: "no-commit" };
   if (atReceipt !== undefined && (atReceipt.changeId !== reservation.changeId || atReceipt.attempt !== reservation.attempt)) return { status: "replay" };
   const oldIntent = held(state.intents, intentKey(reservation.changeId));
@@ -390,26 +417,41 @@ export function reserveChange(head: RegistrationHead, value: unknown): Built {
   if (stored !== undefined) {
     if (isDeepStrictEqual(stored, reservation)) return { status: "unchanged" };
     if (stored.receiptKey !== reservation.receiptKey || stored.kind !== reservation.kind) return { status: "replay" };
-    return withState(head, { ...state, reservations: { ...state.reservations, [key]: reservation } }, false);
+    if (!isDeepStrictEqual({ ...stored, base: reservation.base, deadline: reservation.deadline }, reservation)) return { status: "no-commit" };
   }
-  if (Object.keys(state.reservations).length >= POLICY_HEAD_CAPS.reservations) return { status: "full" };
+  if (stored === undefined && reservation.kind === "cut" && cutCount(state.reservations) >= POLICY_HEAD_CAPS.reservations) return { status: "full" };
   return withState(head, { ...state, reservations: { ...state.reservations, [key]: reservation } }, false);
 }
 
 /** Installs a stored plan and removes the same attempt's reservation in one head. */
-export function installIntent(head: RegistrationHead, documents: PolicyDocumentBytes, input: { changeId: string; attempt: string; plan: PolicyDocumentLocator; change: IntentChange }): Built {
+export function installIntent(head: RegistrationHead, documents: PolicyDocumentBytes, input: { changeId: string; attempt: string; plan: PolicyDocumentLocator;
+  change: IntentChange | { kind: "end-membership"; person: string } }): Built {
   const state = stateOf(head), id = text(input.changeId, ID32, "changeId"), key = reservationKey(id), own = held(state.reservations, key), old = held(state.intents, intentKey(id));
   const authority = own ?? old;
-  if (authority === undefined || authority.attempt !== input.attempt) return { status: "no-commit" };
+  if (authority === undefined || authority.attempt !== input.attempt || !currentMembership(head, authority)
+    || authority.kind !== input.change.kind
+    || (authority.kind === "end-membership" && (input.change.kind !== "end-membership" || authority.person !== input.change.person))) return { status: "no-commit" };
   const base = policyOf(head).revision;
   const read = readPolicyPlanDocument(documents, locator(input.plan), { space: head.space, incarnation: incarnationOf(head), changeId: id, kind: authority.kind, revision: base });
   if (read.status === "unreadable") return read;
-  if (old !== undefined && !isDeepStrictEqual(old.change, input.change)) return { status: "no-commit" };
-  const intent = parseIntent({ ...authority, base, plan: locator(input.plan), change: input.change });
+  if (old?.kind === "cut" && !isDeepStrictEqual(old.change, input.change)) return { status: "no-commit" };
+  const intent = parseIntent({ ...authority, base, plan: input.plan, ...(input.change.kind === "cut" ? { change: input.change } : {}) });
   if (old !== undefined && isDeepStrictEqual(old, intent)) return { status: "unchanged" };
-  if (old === undefined && Object.keys(state.intents).length >= POLICY_HEAD_CAPS.intents) return { status: "full" };
+  if (old === undefined && intent.kind === "cut" && cutCount(state.intents) >= POLICY_HEAD_CAPS.intents) return { status: "full" };
   const { [key]: _removed, ...reservations } = state.reservations;
   return withState(head, { ...state, reservations, intents: { ...state.intents, [intentKey(id)]: intent } }, false);
+}
+
+/** Whoever holds the attempt ID can drop it at any time; recovery must wait until after the stored deadline. */
+export function dropAttempt(head: RegistrationHead, input: { changeId: string } & ({ attempt: string } | { now: number })): Built {
+  const state = stateOf(head), reservation = reservationKey(input.changeId), intent = intentKey(input.changeId);
+  const row = held(state.reservations, reservation) ?? held(state.intents, intent);
+  if (row === undefined || !("attempt" in input ? input.attempt === row.attempt : positive(input.now, "time") > row.deadline)) {
+    return { status: "no-commit" };
+  }
+  return withState(head, state.reservations[reservation] !== undefined
+    ? { ...state, reservations: without(state.reservations, reservation) }
+    : { ...state, intents: without(state.intents, intent) }, false);
 }
 
 export function installIntentDocuments(input: { changeId: string; plan: PolicyDocumentLocator }): string[] {
@@ -491,7 +533,7 @@ export function commitCutDocuments(head: RegistrationHead, changeId: string): st
 
 function admitted(head: RegistrationHead, state: PolicyHeadState, changeId: string, attempt: string): Intent | "restart" | "no-commit" {
   const intent = held(state.intents, intentKey(changeId));
-  if (intent === undefined || intent.attempt !== attempt) return "no-commit";
+  if (intent === undefined || intent.attempt !== attempt || !currentMembership(head, intent)) return "no-commit";
   return intent.base === policyOf(head).revision ? intent : "restart";
 }
 
@@ -513,11 +555,11 @@ export function commitCut(head: RegistrationHead, documents: PolicyDocumentBytes
   if (![receipt.caller, authorOf(entry.rule), entry.audit.writer].every(who => sameEntity(who, caller))) return fail("one identity must be the caller, receipt caller, rule author and audit writer");
   const key = receiptKey(receipt.caller, receipt.requestId), next = nextPolicyRevision(intent.base), auditSeq = (head.auditSeq ?? 0) + 1;
   if (held(state.receipts, key) !== undefined || intent.receiptKey !== key) return { status: "no-commit" };
-  if (intent.change.kind !== "cut" || !isDeepStrictEqual(entry.rule, intent.change.rule)
+  if (!isDeepStrictEqual(entry.rule, intent.change.rule)
     || entry.rule.id !== id || receipt.ruleId !== id || receipt.target !== targetOf(entry.rule) || receipt.revision !== next || entry.audit.seq !== auditSeq) return fail("cut commit is inconsistent");
   const plan = intentPlan(head, documents, intent); if ("status" in plan) return plan;
   if (!sameEntities(plan.altered, input.altered.map(entity))) return { status: "replan" };
-  if (Object.keys(state.changes).length >= POLICY_HEAD_CAPS.cuts || Object.keys(state.rules).length >= POLICY_HEAD_CAPS.rules
+  if (cutCount(state.changes) >= POLICY_HEAD_CAPS.cuts || Object.keys(state.rules).length >= POLICY_HEAD_CAPS.rules
     || Object.keys(state.receipts).length >= POLICY_HEAD_CAPS.receipts) return { status: "full" };
   const open = readChanges(head, state, documents, openChange); if (!Array.isArray(open)) return open;
   const obligations = nextObligations(id, input.token, input.obligations, "commit"), decisions = input.decisions.map(principal => ({ principal: entity(principal), from: "commit" as const })), altered = plan.altered;
@@ -543,11 +585,9 @@ export function commitMembershipEnd(head: RegistrationHead, documents: PolicyDoc
   const state = stateOf(head), id = text(input.changeId, ID32, "changeId"), intent = admitted(head, state, id, input.attempt);
   if (typeof intent === "string") return { status: intent };
   if (intent.kind !== "end-membership") return { status: "no-commit" };
-  if (intent.change.kind !== "end-membership") return { status: "no-commit" };
-  if (Object.keys(state.changes).length >= POLICY_HEAD_CAPS.changes) return { status: "full" };
   const plan = intentPlan(head, documents, intent); if ("status" in plan) return plan;
   if (!sameEntities(plan.altered, input.altered.map(entity)) || !sameEntities(plan.unresolved, input.unresolved.map(entity))) return { status: "replan" };
-  const person = intent.change.person, next = nextPolicyRevision(intent.base);
+  const { person } = intent, next = nextPolicyRevision(intent.base);
   const obligations = nextObligations(id, input.token, input.obligations, "commit"), decisions = input.decisions.map(principal => ({ principal: entity(principal), from: "commit" as const }));
   if ([...obligations.map(row => row.principal), ...decisions.map(row => row.principal)].some(principal => !plan.altered.some(item => sameEntity(item, principal)))) {
     return fail("an end result is not altered");
@@ -559,9 +599,8 @@ export function commitMembershipEnd(head: RegistrationHead, documents: PolicyDoc
     unresolved: input.unresolved, ...(input.unresolved.length > 0 ? { inputs: input.inputs ?? fail("unresolved end needs inputs") } : {}), person, swept: false }, input.token);
   const changes = Object.fromEntries(Object.entries(state.changes).map(([key, row]) => [key, row.kind === "end-membership" && row.person === person && row.open ? { ...row, later: true as const } : row]));
   const { [intentKey(id)]: _removed, ...intents } = state.intents;
-  const memberKey = ownerKey(person), recorded = Object.hasOwn(head.members, memberKey) && head.members[memberKey] !== null;
   return withState(head, { ...state, intents, changes: { ...changes, [changeKey(id)]: { kind: "end-membership", revision: next, document: encoded.locator, open: !finished(encoded.document), person } } },
-    true, recorded ? { members: { ...head.members, [memberKey]: null } } : {}, { [encoded.name]: encoded.bytes });
+    true, { members: { ...head.members, [ownerKey(person)]: null } }, { [encoded.name]: encoded.bytes });
 }
 
 export function commitMembershipEndDocuments(head: RegistrationHead, changeId: string): string[] {
