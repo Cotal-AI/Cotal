@@ -483,10 +483,10 @@ test("a space that stops with the service asks for nothing while the person rest
 });
 
 test("the sidebar says how the computer is where a plain word for it exists", async context => {
-  const plain = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not connected", "signed-out": "Signed out" } as const;
+  const plain = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not set up", "signed-out": "Signed out" } as const;
   for (const [cause, word] of Object.entries(plain)) assert.equal(sidebarWord(surfaceOf(cause as keyof typeof plain)), word);
   assert.deepEqual((["connected", "unreachable", "sign-in", "needs-fix"] as const).map(cause => sidebarWord(surfaceOf(cause))), ["Working", "Reconnecting", "Needs you", "Needs you"]);
   const it = await started(context, nothingSetUp());
-  assert.equal(sidebarWord(it.app.home.get().surface), "Not connected", "a computer that nobody has connected yet");
+  assert.equal(sidebarWord(it.app.home.get().surface), "Not signed in", "a computer that nobody has connected yet");
   assert.deepEqual(it.called("set_connection_state").at(-1), { connected: false, label: "Needs you" }, "the tray knows only its three words");
 });
