@@ -64,6 +64,7 @@ import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
 import { ManagerSessionSigner } from "./session-signer.js";
 import { stampConsole } from "./stamp-console.js";
+import { hostedManagerGrantReader, managerCapabilityActivationConfirmed } from "./current-grant.js";
 
 type Values = Record<string, string | undefined>;
 
@@ -519,9 +520,13 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       const contractArtifacts = [artifacts.document, artifacts.manifest];
       const registrationProof = remoteManagerRegistrationProof(material.owner, state, contractArtifacts);
       console.error(`manager startup: activating registered instance ${state.instanceId}`);
+      const offeredCapabilityAuthorization = material.managerCapabilityAuthorizationVersion === 1 && provider.authorizeRemoteManagerCapability !== undefined;
+      const activateRequest = remoteManagerAuthorityRequest(state, "cli", "activate", {
+        registrationProof, contractArtifacts, ...(offeredCapabilityAuthorization ? { managerCapabilityAuthorizationVersion: 1 } : {}),
+      });
       const activate = await provider.managerServiceAuthority({
         ...startCall,
-        request: remoteManagerAuthorityRequest(state, "cli", "activate", { registrationProof, contractArtifacts }),
+        request: activateRequest,
       });
       const retainedRegistrationProof = currentRegistrationProof(activate);
       const supervisorCreds = materialCredential(material, "supervisor", state.identities.supervisor);
@@ -547,6 +552,11 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         lifecycleUid: state.lifecycleUid,
         identities: state.identities,
         supervisorCreds,
+        ...(managerCapabilityActivationConfirmed(activateRequest, activate, material.owner)
+          ? { readCurrentGrant: hostedManagerGrantReader({ state, actor: activateRequest.actor, owner: material.owner,
+            accountPublicKey: standing.accountPublicKey, registrationProof: retainedRegistrationProof,
+            request: (request, signal, budgetMs) => provider.authorizeRemoteManagerCapability!({ ...providerCall, request, signal, budgetMs }),
+          }) } : {}),
         executorCreds: materialCredential(material, "executor", state.identities.executor),
         renewExecutor: async () => {
           const renewed = await provider.managerServiceAuthority!({

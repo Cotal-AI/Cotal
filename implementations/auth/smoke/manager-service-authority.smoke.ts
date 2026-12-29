@@ -446,7 +446,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
       assert.equal(canSign, true, "refused requests must not reach signing");
       return auth;
     },
-    composedSourceIsLive: unreachable, onConnection: undefined,
+    composedSourceIsLive: unreachable, readRunCredentialAdmission: unreachable, recordRunCaller: unreachable, onConnection: undefined,
   });
   const dispatchCtx = {
     space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,

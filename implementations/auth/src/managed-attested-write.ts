@@ -104,6 +104,7 @@ export interface AttestedWriteDeps {
   proofSecret: string;
   observeManagerGate: ObserveManagerGate;
   takeObservedSpawnRequest(subject: string, who: { actor: string; tokenHash: string }): Promise<boolean>;
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
   readRunStarterAdmission: ManagedAgentDeps["readRunStarterAdmission"];
   parentHandoffKv: KV;
   /** The one place a handoff is admitted and consumed. The write may not import it, so the plane hands it in. */
@@ -288,7 +289,7 @@ async function attempt(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Remo
   const { enabled, base, final, grant } = await grantPlan(deps, args, r, refuse);
   state.observationTaken = "unknown";
   const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: deps.takeObservedSpawnRequest,
-    readAdmission: runId => readAttestedRunAdmission(deps.readRunStarterAdmission, runId) });
+    readAdmission: runId => readAttestedRunAdmission(deps.readRunStarterAdmission, runId), liveAdmission: deps.liveAdmission });
   state.observationTaken = true;
   if (!matchesHostedStart(r.spawn, spawner.proof?.occurrence)) refuse("failed-precondition", "the observed spawn carries no matching parent proof");
   if (spawner.run) {
@@ -300,6 +301,7 @@ async function attempt(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Remo
     instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid, enrollmentDigest: t.tokenHash, runId: r.spawn.runId ?? null };
   const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, run: spawner.run, enabled, uid };
   const proof = await admitProbeClaimConsume(deps, r, plan, { handoffChild, spawner, served }, state);
+  await spawner.live?.recheck();
   return write(deps, args, r, plan, proof, state);
 }
 

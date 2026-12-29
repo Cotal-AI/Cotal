@@ -133,6 +133,7 @@ export interface Orientation {
   };
   /** Control-plane capabilities (e.g. `spawn`). Empty ⇒ none beyond the defaults granted to all. */
   capabilities: string[];
+  capabilitiesUnavailable?: true;
   /** Endpoint commands this session was handed at launch, `<endpoint> <command>` (plus the instance
    *  for a pinned entry). Launch metadata: `cotal_endpoints` lists what the credential's grants cover. */
   endpoints: string[];
@@ -201,6 +202,7 @@ export function buildOrientation(
   visibleTools: OrientationTool[],
   generatedAt: number,
   read: RosterRead,
+  capabilitiesUnavailable = false,
 ): Orientation {
   const core: OrientationTool[] = [];
   const more: OrientationTool[] = [];
@@ -262,6 +264,7 @@ export function buildOrientation(
         }),
     },
     capabilities: config.capabilities ?? [],
+    ...(capabilitiesUnavailable ? { capabilitiesUnavailable: true } : {}),
     endpoints: (config.endpoints ?? []).flatMap((e) => e.commands.map((c) => `${e.endpoint} ${c}${e.instanceId !== undefined ? ` (instance ${e.instanceId})` : ""}`)),
     tools: { core, more },
     peers: { present: peers.length, summary },
@@ -317,7 +320,7 @@ export function renderOrientation(o: Orientation): string {
   const endpointAdvice = [endpointHelp, pinHelp].filter(Boolean).join("; ");
   lines.push(
     `  • post: ${channelAccessList(o.access.state, o.access.post, o.access.partialPost, "— (read-only; no post channels)")}`,
-    `  • capabilities: ${o.capabilities.length ? o.capabilities.join(", ") : "none beyond defaults"}`,
+    `  • capabilities: ${o.capabilitiesUnavailable ? "current grant unavailable" : o.capabilities.length ? o.capabilities.join(", ") : "none beyond defaults"}`,
     ...(o.endpoints.length ? [`  • endpoint commands handed at launch: ${o.endpoints.join(", ")}${endpointAdvice ? ` (${endpointAdvice})` : ""}`] : []),
     "",
     `Tools — core loop: ${o.tools.core.map((t) => t.name).join(", ") || "—"}`,

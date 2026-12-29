@@ -569,7 +569,8 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.deepEqual([revoked.capabilities, revoked.subscribe, revoked.allowSubscribe, revoked.allowPublish], [[], [], [], []]);
   assert.deepEqual(revoked.quiet, []);
   assert.equal(configFromEnv({ ...base, COTAL_AGENT_FILE: file, COTAL_ROLE: "" }).role, undefined);
-  assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file }).capabilities, ["artifacts"]);
+  assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file, ...aclEnv({ capabilities: [] }) }).capabilities, [], "an explicitly empty launch grant clears the persona capabilities");
+  assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file }).capabilities, ["artifacts"], "an unset launch grant reads the persona capabilities");
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "null" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
 }

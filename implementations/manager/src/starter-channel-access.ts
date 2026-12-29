@@ -32,7 +32,8 @@ async function starterChannelAccess(opts: StartAgentOpts, input: LaunchChannelAu
     throw new Error("channelAccess: starter needs the workflow's admission to start a helper. Use the Manager that hosts the run or a persona with explicit channel lists.");
   let channels: ChannelLists | undefined;
   if (starter && hosted === undefined) {
-    channels = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(root, space), owner: starter.owner, actor: starter.actor });
+    channels = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(root, space), owner: starter.owner, actor: starter.actor,
+      standing: { space, pluginChannelsEnabled } });
   } else if (hosted && starter?.owner === hosted.owner && caller?.owner === hosted.owner && opts.served !== undefined) {
     if (starter.actor === CLI_USER_ACTOR && (admission !== undefined || caller.actor === CLI_USER_ACTOR)) {
       channels = await hostedInteractiveGrant(space, hosted);

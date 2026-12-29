@@ -43,6 +43,7 @@ export class EndpointCredentials {
    *  single-flight requirement. Runs `fn` after any in-flight transaction settles, whatever its
    *  outcome; the internal chain never rejects. */
   private credsTxn: Promise<unknown> = Promise.resolve();
+  private bearerTxn: Promise<unknown> = Promise.resolve();
   private credsTimer?: NodeJS.Timeout;
   private servingSwap?: Promise<void>;
   private missingSpawner = false;
@@ -108,9 +109,21 @@ export class EndpointCredentials {
    *  the live connection keeps working until its current JWT expiry, so a dead auth service is
    *  loud without instantly dropping the mesh, and without a line per attempt. */
   async refreshBearer(initial = false): Promise<void> {
+    await this.runBearerTxn(() => this.fetchBearer(initial));
+  }
+
+  private runBearerTxn<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.bearerTxn.then(work, work);
+    this.bearerTxn = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async fetchBearer(initial: boolean, explicit = false): Promise<void> {
     this.unansweredRenewal = undefined;
     try {
-      const bearer = await this.identity.bearerSource!();
+      const source = this.identity.bearerSource!();
+      const bearer = await (explicit ? withDeadline(source, EndpointCredentials.RELOAD_DEADLINE_MS, () => new Error("credential refresh timed out")) : source);
+      if (this.lifecycle.stopped) return;
       const claims = decodeBearerPrincipal(bearer);
       if (claims.owner !== this.identity.owner || claims.actor !== this.identity.actor)
         throw new Error(`bearer source returned principal ${claims.owner}.${claims.actor}, expected ${this.identity.owner}.${this.identity.actor}`);
@@ -158,7 +171,7 @@ export class EndpointCredentials {
       const { issuedAtMs, expiresAtMs } = bearerLifetimeMs(bearer, this.cred.bearerAdoptedAtMs);
       this.armBearerTimer(armRenewal(this.identity.space, issuedAtMs, expiresAtMs, () => void this.renewBearerOnTimer(), EndpointCredentials.BEARER_MIN_RENEWAL_MS));
     } catch (e) {
-      if (initial) throw e;
+      if (initial || explicit) throw e;
       const reason = e instanceof Error ? e.message : String(e);
       const missing = missingSpawnerRefusal.exec(reason);
       if (missing) {
@@ -213,11 +226,13 @@ export class EndpointCredentials {
    *  this endpoint could renew. With no live connection, it ends the rebuild loop's wait instead:
    *  that loop refuses to dial an expired token and leaves the retries to this timer. */
   private async renewBearerOnTimer(): Promise<void> {
-    const held = this.cred.currentBearer;
-    await this.refreshBearer();
-    if (this.lifecycle.stopped || this.cred.currentBearer === held) return;
-    if (this.conn.nc && !this.conn.nc.isClosed()) await this.swapConnectionOntoFreshCreds();
-    else this.parts.reconnection.kickBackoff();
+    await this.runBearerTxn(async () => {
+      const held = this.cred.currentBearer;
+      await this.fetchBearer(false);
+      if (this.lifecycle.stopped || this.cred.currentBearer === held) return;
+      if (this.conn.nc && !this.conn.nc.isClosed()) await this.swapConnectionOntoFreshCreds();
+      else this.parts.reconnection.kickBackoff();
+    });
   }
 
   /** The cached bearer, checked: every (re)connect attempt reads it, the reconnects nats.js runs
@@ -615,6 +630,7 @@ export class EndpointCredentials {
    * A dropped connection that is being re-established carries no request, so it redials now
    * instead of after its backoff; the rebuild re-fetches a stale credential from the source. */
   async refreshCredsRequestSafe(): Promise<void> {
+    if (this.identity.bearerSource) return this.refreshBearerRequestSafe();
     if (!this.identity.credsSource) throw new Error("credential refresh requires a creds source");
     const nc = this.conn.nc;
     if (!nc && !this.lifecycle.stopped && (this.lifecycle.reconnecting || this.lifecycle.reestablishing)) return await this.reconnect();
@@ -624,6 +640,17 @@ export class EndpointCredentials {
       await this.adoptFreshCreds({ deadline });
       if (this.conn.nc !== nc || this.lifecycle.stopped) throw new Error("endpoint connection changed during credential refresh");
       await requestSafeReconnect(nc, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0);
+      if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
+    });
+  }
+
+  private refreshBearerRequestSafe(): Promise<void> {
+    return this.runBearerTxn(async () => {
+      const nc = this.conn.nc;
+      if (!nc || nc.isClosed() || this.lifecycle.stopped) throw new Error("credential refresh requires a running endpoint");
+      await this.fetchBearer(false, true);
+      if (this.conn.nc !== nc || this.lifecycle.stopped) throw new Error("endpoint connection changed during credential refresh");
+      await requestSafeReconnect(nc, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0, { failOnAuthError: true });
       if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
     });
   }

@@ -21,7 +21,7 @@ import {
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS, initializeArtifactsServeDeadline, markArtifactsDeadlineGate, readArtifactsServeDeadline, STANDING_RENEWABLE_TTL_SEC,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
-  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, retireRequestReaders,
+  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, idFromCreds, retireRequestReader, retireRequestReaders,
   type ArtifactsServeDeadline, type EpServeLedgerRow, type RequestAccountAuth, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
   type ServiceNameAuthority, type SpaceAuth,
@@ -31,7 +31,7 @@ import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, singleUseKeyRelease, updateAccountClaims, type BrokerRevocationTarget } from "./broker-revocation.js";
 import { requestAccountFor, saveRequestAccount } from "./request-account.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
-import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
+import { daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
 /** Spaces whose missing broker-revocation step this process has already reported. */
 const warnedWithoutStep = new Set<string>();
@@ -241,14 +241,19 @@ async function claimTarget(t: ClaimTarget, store: SecretStore): Promise<BrokerRe
  *  A broker takes a pushed account only when it resolves accounts from its directory, or knows the account
  *  already. Otherwise it learns of it at its next start, for which the account is saved here, and this refuses.
  *  It refuses too when the broker did not confirm that the earlier readers ended. */
-export async function renewRequestAccount(t: ClaimTarget, store: SecretStore): Promise<RequestAccountAuth> {
+export async function renewRequestAccount(t: ClaimTarget, store: SecretStore, endpoint?: string): Promise<RequestAccountAuth> {
   const restart = `the broker does not know the request account of space "${t.space}"; it is saved now, so the broker loads it at its next start: \`cotal down\`, then \`cotal up\` with the same --serve`;
   let requests: RequestAccountAuth | undefined;
   try {
     await updateAccountClaims(await claimTarget(t, store), async (current) => {
-      const made = await requestAccountFor(store, current);
+      const made = await requestAccountFor(store, current, endpoint);
       while ((decodeNatsJwt<{ iat?: number }>(made.requests.account.jwt).iat ?? 0) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 100));
-      requests = await retireRequestReaders(current, made.requests, Math.floor(Date.now() / 1000));
+      const previousKey = endpoint === undefined ? undefined : daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_REQUEST_CREDS_KIND);
+      const previous = previousKey === undefined ? undefined : await store.get(previousKey);
+      const now = Math.floor(Date.now() / 1000);
+      requests = endpoint === undefined || made.requests.endpoints.length === 1
+        ? await retireRequestReaders(current, made.requests, now)
+        : previous === undefined ? made.requests : await retireRequestReader(current, made.requests, idFromCreds(previous), now);
       await saveRequestAccount(store, requests);
       return { jwt: made.jwt, first: [{ pub: requests.account.pub, jwt: requests.account.jwt }] };
     });

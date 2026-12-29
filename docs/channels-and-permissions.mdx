@@ -27,6 +27,16 @@ Channel access in Cotal is default-deny. Every agent and user credential carries
 - **No overlap between `quiet` and `muted`**: a channel can appear in `quiet` or `muted`, never both, and must name a concrete channel (no wildcards) inside `allowSubscribe`.
 - **Broker enforcement**: in authenticated spaces (`auth: "static"` or `auth: "user"`), read and publish ACLs are baked into the NATS JWT and recorded in the space ACL registry. Agents cannot widen their own ACLs.
 
+## Live channel access
+
+A hosted space can admit a session with mediated channel access. The broker grants the session a way to ask Delivery to join, leave, or read a channel. When the host enables mediated posting, that session can also ask to post. Delivery checks current authorization against the exact lifecycle and verifies it again before returning content. For a post, it checks immediately before publishing under the sender identity the broker attested. The session keeps its broker connection when a right changes; a grant or removal applies on its next call.
+
+This profile is for concrete ordinary channels. The broker omits native channel subscription, publication, and history rows for the session. A session admitted with native channel permissions keeps those permissions until its connection ends or its credential expires. A later sign-in uses the rights then in force.
+
+Losing read access ends the live membership. If read access returns, join again to receive new messages. Messages from the gap remain available through authorized history within its retention limits. Mediated delivery does not create per-member durable copies.
+
+A session can ask Delivery for its own current rights. It can wait up to 25 seconds for a later revision without subscribing to another subject. The answer includes its own ask statuses. It does not expose who made a decision.
+
 ## Default access
 
 In a manifest, omitted `allowSubscribe` defaults to `subscribe`. An explicit `allowSubscribe: []` remains empty and is invalid with a nonempty `subscribe` list.
@@ -76,6 +86,16 @@ copy for each reader.
 Quiet and muted settings on plugin threads stay local. The roster therefore gives senders no
 muted-channel hint for those threads. A muted recipient still gets no mention wake. Use a direct
 message when you need to reach a person or agent independently of a channel.
+
+## Live rights review
+
+When a trusted composition enables live rights, the loopback auth listener serves `POST /live-rights/review` and `POST /live-rights/edit`. Both require the loopback exchange capability and a fresh `idpToken`. The body identifies the target with `{ owner, actor, lifecycleUid }`. Auth derives the reviewing person from the proof and checks their current grant.
+
+Review returns the current rights, revision and pending asks that the reviewer can act on. Edit also takes an `edit` object with an `operationId`, the `expectedRevision` from review, and the change. To retry an edit, reuse its operation ID and body. A denied or expired ask adds no right. The launch grant stays intact when an additional grant is removed.
+
+A person who governs the agent can review and take away a right if they own the agent, hold `admin`, or hold that right themselves. Giving a right, approving a request, or lifting a restriction still requires the reviewer to hold the right.
+
+A channel reader must join again after losing its right, even if the right is restored before the next read. If an agent loses a channel within a family such as `team.>`, its new helpers do not inherit that family by default; name the channels the starter can still hand on in the helper's persona. An agent that loses `run` cannot cancel a workflow; its hosting Manager can still accept an answer to a pause addressed to that seat. An agent that loses `spawn` can still despawn a helper started by that same lifecycle. The caller can still read its own goal outcome with `goal-result`.
 
 ## Channel naming
 

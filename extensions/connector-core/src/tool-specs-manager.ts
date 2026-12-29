@@ -390,6 +390,10 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           if (partial) return partial;
           if (pending) {
             const goalId = d?.goalId;
+            if (reply.details?.some(detail => detail.kind === "live-spawn-accepted")) {
+              const message = `${lead}: the Manager accepted the start${goalId ? ` as goal "${goalId}"` : ""}. This connection cannot follow its readiness; watch the roster before retrying.${files}`;
+              return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
+            }
             const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.${files}`;
             return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
           }

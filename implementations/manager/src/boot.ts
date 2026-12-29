@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { localManagerGrantReader } from "./current-grant.js";
 import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
@@ -245,11 +246,7 @@ export class ManagerBoot {
     void this.parts.preservation.adoptReleasedSeats().catch((e) => console.error(`! a released seat was not adopted: ${rejectionText(e)}`));
   }
 
-  async runStart(): Promise<void> {
-    await this.admitExecutionState();
-    this.staticLifecycle.start();
-    await this.parts.connectorInventory.inspectConnectorsAtBoot();
-    await this.attach.start();
+  private async loadStartAuthority(): Promise<void> {
     // In auth mode the manager is just another user in the space's account — it mints
     // itself creds from the same signing key it uses for the agents it spawns. The signer comes
     // through the SecretStore seam (`this.config.secrets` — the injected `ManagerOptions.secretStore`, or
@@ -295,6 +292,18 @@ export class ManagerBoot {
       throw new Error(
         `space "${this.config.space}" has user-auth state but no auth.json under ${authDir(this.config.workspaceRoot)} - the pre-flip manager still needs the space trust bundle; re-run \`cotal up --user-auth\` here`,
       );
+    if (!this.remoteAuthority && this.userMode && this.auth)
+      this.state.readCurrentGrant = localManagerGrantReader(this.config, this.auth);
+    else if (this.remoteAuthority)
+      this.state.readCurrentGrant = this.remoteAuthority.readCurrentGrant;
+  }
+
+  async runStart(): Promise<void> {
+    await this.admitExecutionState();
+    this.staticLifecycle.start();
+    await this.parts.connectorInventory.inspectConnectorsAtBoot();
+    await this.attach.start();
+    await this.loadStartAuthority();
     // SPEC 13.6 item 7: the LOGICAL instance id + serve identity PERSIST across restart
     // (a space-scoped manager identity file under .cotal). A restart re-registers the SAME id with an
     // ADVANCED epoch (the successor fences the predecessor); a fresh mint over a malformed file is
