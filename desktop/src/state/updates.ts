@@ -513,13 +513,13 @@ export class Updates extends Store<UpdatesState> {
 
   /** Setup stopped partway, so the service is off until the same update, or a newer one, installs. */
   reinstall(): Promise<void> {
-    return this.app.operations.run(KEY, { label: "Checking for the update…", failure: "Cotal didn't finish updating", way: "leave" }, async handle => {
+    return this.app.operations.run(KEY, { label: "Checking for the update…", failure: "The update wasn't installed", way: "leave" }, async handle => {
       const failed = this.get().app?.phase === "failed";
       if (!this.get().app?.version || !["available", "ready"].includes(this.get().app!.phase)) await this.look(true);
       const { app } = this.get();
       // Nothing offered: the card turns into the installer's download by itself.
       if (app?.phase === "current") return;
-      if (!app?.version || !["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(app.phase)) throw new Error("The update could not be checked. Try again.");
+      if (!app?.version || !["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(app.phase)) throw new Error(app?.reason ?? "The update could not be checked. Choose Install again.");
       await this.apply(handle);
       const after = this.get().app;
       if (after?.phase === "installing") return;

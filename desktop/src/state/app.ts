@@ -2,7 +2,7 @@ import { runningAgentNamesInSpaces } from "../agents";
 import { failureOf } from "../failures";
 import { Bridge, uncertain } from "../lib/bridge";
 import type { Native } from "../lib/native";
-import { Operations, type Page } from "../lib/operations";
+import { Operations, progressing, type Page } from "../lib/operations";
 import { Store } from "../lib/store";
 import { approvalUrl, canonicalProvider, COTAL_CLOUD_IDP, hasDashboard, holdsSignIn, hostOf, isCotalCloudIdp, machinesUrl, onboardingLink, sameProvider } from "../model";
 import type { RemainingComputerSpaces, ServiceAction } from "../service-manage";
@@ -115,10 +115,10 @@ export class App implements Context {
     });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts, stops or
-    // restarts, and that a space is being turned on, while it is.
+    // restarts, that a space is being turned on, and that an update goes on, while it is.
     let busy = "";
     this.operations.subscribe(() => {
-      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns, retriesApps }) => `${key} ${state} ${turns} ${retriesApps}`), this.service.turns(), this.service.changes()].join();
+      const now = [...Object.values(this.operations.get().all).filter(({ key }) => key.startsWith("space:")).map(({ key, state, turns, retriesApps }) => `${key} ${state} ${turns} ${retriesApps}`), this.service.turns(), this.service.changes(), progressing(this.operations.of("update"))].join();
       if (now !== busy) { busy = now; draw(); }
     });
     this.apps.subscribe(() => this.lookIntoTrouble());
@@ -137,7 +137,7 @@ export class App implements Context {
 
   update(): UpdateView {
     const move = this.operations.of("move"), failed = move?.state === "failed" && this.presence.get().forUpdate;
-    return updateView({ updates: this.updates.get(), facts: this.facts.get(), service: this.service.get(), busy: this.operations.busy("update"), ...(failed ? { moveFailure: failureOf(move.error, move.failure) } : {}) });
+    return updateView({ updates: this.updates.get(), facts: this.facts.get(), service: this.service.get(), busy: progressing(this.operations.of("update")), ...(failed ? { moveFailure: failureOf(move.error, move.failure) } : {}) });
   }
 
   /** Whether the open connection link is about this space, in the account that the link names. */

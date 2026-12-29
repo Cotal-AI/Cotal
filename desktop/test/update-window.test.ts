@@ -536,6 +536,30 @@ test("a cancelled install after a setup that stopped partway is no failure, and 
   assert.deepEqual([it.state("update"), (it.app.operations.of("update")?.error as Error).message], ["failed", "The file didn't match."]);
 });
 
+test("after a setup that stopped partway, a try that fails says why, and Home says how things stand again", async context => {
+  const partway = { ...installed, target: NEXT, phase: "failed", reason: "Setup code 25: some files were not replaced." }, offline = "Cotal couldn't reach the update server. Nothing was installed.";
+  let answer = (_view: unknown): void => {};
+  const it = await offered(context, it => {
+    it.commands.app_update_receipt = () => ({ attempt: "4", taken: "late", result: partway });
+    it.commands.app_update_check = args => args.manual ? new Promise(resolve => { answer = resolve; }) : { phase: "failed", reason: offline };
+  }, "win32");
+  it.status = refused("SETUP_INTERRUPTED");
+  await it.app.service.read();
+  const home = () => { const { title, description, action } = it.app.home.get().surface; return [title, description, action?.label]; };
+  const stands = ["Cotal didn't finish updating", `Cotal ${NEXT} stopped partway through installing, so its background service is off. Install again finishes the update.`, "Install again"];
+  assert.deepEqual(home(), stands);
+  for (const _ of ["the first try", "and one more"]) {
+    it.app.updateStep("reinstall");
+    await settle();
+    assert.deepEqual([it.state("update"), home()[1]], ["running", "Checking for the update…"]);
+    answer({ phase: "failed", reason: offline });
+    await settle();
+    const { failure, error } = it.app.operations.of("update")!;
+    assert.deepEqual([it.state("update"), failureOf(error, failure).title, failureOf(error, failure).text], ["failed", "The update wasn't installed", offline]);
+    assert.deepEqual(home(), stands);
+  }
+});
+
 test("Linux: a copy no package installed keeps its choice to be told about new versions", async context => {
   const status = (notify: boolean) => ({ channel: "desktop", current: VERSION, lastResult: "current", automatic: true, notify });
   const it = await started(context, undefined, it => {
