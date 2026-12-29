@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, posix, win32 } from "node:path";
+import type { ApplicationPathRead } from "@cotal-ai/manager";
 import { CommandFailure, fullWindowsPath, windowsAccountPath } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
 
@@ -83,6 +84,7 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
   const settle = () => {
     if (settled) return;
     settled = true;
+    process.off("exit", killGroup);
     clearTimeout(timer); clearTimeout(drain);
     child.stdout!.destroy(); child.stderr!.destroy();
     if (stopped === "timeout") reject(new ApplicationPathProbeError("timeout", `reading the account's application PATH timed out after ${timeoutMs / 1000} seconds; no service was changed`, timeoutRemedy));
@@ -93,6 +95,8 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
   };
   const stop = (why: "timeout" | "MAXBUFFER") => { stopped ??= why; killGroup(); settle(); };
   const timer = setTimeout(() => stop("timeout"), timeoutMs);
+  // The reader has a group of its own, so it would outlive this process.
+  process.once("exit", killGroup);
   const collect = (into: "out" | "err") => (chunk: Buffer) => {
     bytes += chunk.length;
     if (bytes > 64 * 1024) return stop("MAXBUFFER");
@@ -182,4 +186,32 @@ export async function discoverDesktopApplicationPath(timeoutMs?: number, require
   const discovered = filterDesktopApplicationPath(terminalPath === undefined ? loginPath : appendTerminalPath(loginPath, terminalPath), dirname(process.execPath));
   return terminalRead.status === "rejected" ? { ...discovered,
     pathNote: "Cotal couldn't read the folders your .bashrc adds, so some apps may not be found. Check that file and try again." } : discovered;
+}
+
+/** An explicit daemon status has to return within its 2.5-second connector deadline. A login shell may need longer than that leaves. */
+const STATUS_WAITS_MS = 1_500, SHELL_MAY_TAKE_MS = 10_000;
+let reading: Promise<ApplicationPathRead> | undefined;
+
+/** The desktop bridge's filtered, same-user application search path, for this computer's Managers. A slow login shell is read once, however
+ *  many ask meanwhile, and what it says follows as `rest`. */
+export async function accountApplicationPath(): Promise<ApplicationPathRead> {
+  const rest = reading ??= wholeApplicationPath().finally(() => { reading = undefined; });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<ApplicationPathRead>(resolve => { timer = setTimeout(() => resolve({ ...unread(`reading PATH took longer than ${STATUS_WAITS_MS / 1_000} seconds`), rest }), STATUS_WAITS_MS); });
+  return await Promise.race([rest, late]).finally(() => clearTimeout(timer));
+}
+
+const unread = (detail: string) => ({ unavailableReason: `Could not refresh the account's application PATH: ${detail}. ${process.platform === "win32" ? "Check the Path variable in Windows' environment settings" : "Check that the login shell returns an absolute PATH promptly"}, then try again.` });
+
+async function wholeApplicationPath(): Promise<ApplicationPathRead> {
+  try {
+    const { path } = await discoverDesktopApplicationPath(SHELL_MAY_TAKE_MS, true);
+    return { path: process.platform === "win32" ? path : serviceApplicationPath(path) };
+  } catch (error) {
+    // Do not put the shell's output or environment on a connector row.
+    const windows = process.platform === "win32", failure = error instanceof ApplicationPathProbeError ? error : undefined;
+    return unread(failure?.kind === "timeout" ? `reading PATH timed out after ${SHELL_MAY_TAKE_MS / 1_000} seconds`
+      : failure?.kind === "empty" ? "the read returned no absolute entries"
+      : failure?.probeDetail ? windows ? failure.probeDetail : `the login shell ${failure.probeDetail}` : "the read failed");
+  }
 }

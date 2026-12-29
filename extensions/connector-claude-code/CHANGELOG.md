@@ -1,5 +1,38 @@
 # @cotal-ai/connector-claude-code
 
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+- f7bb81d: A session can ask for one right and check its own request when the service offers access requests.
+
+## 0.248.0
+
+### Minor Changes
+
+- 0ef4fe4: A saved Claude Code chat can move to another of your computers. Your Manager there receives a copy through the space's file service, checks its size and SHA-256, and starts a fork of it with the permissions and the folder you pick there. The chat on the first computer stays as it is. The Manager gains `chat-receive` and `chat-send`, which only the person the Manager runs for can use. Both computers need this version and run Linux, and the person needs the file permission in the space. A transfer that is cut leaves no chat to start, and the file service removes its file soon after the transfer has ended.
+
+### Patch Changes
+
+- abf8979: A Claude Code agent without a terminal, the default on Windows, receives a message of more than 16,000 characters, up to about 4 MB: it gets a turn of its own. Until now such a message stayed queued for good and the agent was never told about it.
+- 5468741: A Claude Code agent without a terminal that was started in `plan` now answers Cotal messages. Until now Claude Code asked its owner before each answer. Tools that start agents, run workflows, call other services or move files still ask. While an agent without a terminal waits for its owner's answer, the agent list now says so.
+- 889677b: A Claude Code agent without a terminal, the default on Windows, now shows in the roster why a turn failed, such as a used-up quota or a refused sign-in. While Claude Code tries a refused call again, the roster says that too. Until now such an agent looked idle after a failed turn. A Codex turn the provider refuses with HTTP 402 now also reads as a used-up quota or a due payment.
+- f845200: The CLI and the Manager load the Claude Code connector without the tool code that only a running agent uses, as they did before 0.243.0.
+
+## 0.247.0
+
+### Patch Changes
+
+- 5c77b4c: A Claude Code agent without a terminal, the default on Windows, no longer goes offline when a message reaches it while Claude Code runs a turn of its own for more than eight seconds, such as after a background command ended. The message is answered after that turn.
+- c5faf10: Cotal can remove a standalone Codex installation it installed, and can remove Claude Code on Windows. The app's sign-in, settings, and chats stay.
+
 ## 0.246.0
 
 ### Patch Changes

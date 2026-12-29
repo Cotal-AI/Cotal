@@ -144,14 +144,13 @@ let orientationTurns = 0;
 let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
 let heldSteer = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
-// behaviour. What it encodes was MEASURED against real jcode 0.81.5 (R1, 2026-09-09), not invented:
-// a plain send against a busy agent is accepted and QUEUED and still gets `message_accepted`
-// immediately (~1ms, request_kind=message), while a no_reply send is REJECTED with an error frame
-// whose code is `internal`. Without this the fake answers every no_reply frame `ok`, so a
-// regression test written against it is green in both directions over a server that still rejects.
+// behaviour. What it encodes was measured with real Jcode, not invented: a plain send against a busy
+// agent is accepted and QUEUED and still gets `message_accepted` immediately, while a no_reply send
+// gets no answer within 30 seconds (Jcode 0.81.5 refused it at once). Without this the fake answers
+// every no_reply frame `ok`, so a host that sends one to a busy session would look healthy here.
 const busyModel = process.env.FAKE_JCODE_BUSY_MODEL === "1";
 let turnBusy = false;
-let busyOwner;
+let firstTurnHeld = false;
 const queuedTurns = [];
 /** What the session holds. Jcode keeps the user message of a turn that then fails. */
 const history = [];
@@ -297,7 +296,6 @@ function runTurn(frame, socket) {
     return;
   }
   turnBusy = true;
-  busyOwner = socket;
   // A turn that STAYS OPEN, scoped by content. A real seat can take a message and then think for
   // minutes, and any host bookkeeping keyed to the turn's completion is held for exactly that long.
   // The turn is accepted normally and is genuinely running; only its completion is deferred until
@@ -324,7 +322,6 @@ function runTurn(frame, socket) {
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
-      busyOwner = undefined;
       const queued = queuedTurns.shift();
       if (queued) queued();
     };
@@ -337,7 +334,6 @@ function runTurn(frame, socket) {
     if (failOnceOn && String(frame.content).includes(failOnceOn)) {
       failOnceOn = undefined;
       turnBusy = false;
-      busyOwner = undefined;
       event({ ev: "error", session_id: frame.session_id, code: "internal", message: "synthetic turn failure" });
       return;
     }
@@ -361,6 +357,38 @@ function runTurn(frame, socket) {
           event({ ev: "tool_exec", session_id: frame.session_id, call_id, name });
           event({ ev: "tool_done", session_id: frame.session_id, call_id, name, output: "ok" });
         } else event({ ev: "tool_done", session_id: frame.session_id, call_id: "orientation", name: "mcp__cotal__cotal_orientation", output: "ok" });
+        // The first turn stays open after its orientation call, as a real one does while the model takes
+        // its time to end it. The host joins on that call, so the session is then busy without a turn
+        // the host drives. It ends on a file, or after a time. Another file ends the bridge instead.
+        if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS === "1" && !firstTurnHeld) {
+          firstTurnHeld = true;
+          log({ ev: "busy_after_readiness_status", status: "working", session_id: frame.session_id });
+          const releaseFile = process.env.FAKE_JCODE_BUSY_RELEASE_FILE;
+          const closeFile = process.env.FAKE_JCODE_BUSY_CLOSE_FILE;
+          const until = Date.now() + Number(process.env.FAKE_JCODE_BUSY_HOLD_MS ?? "5000");
+          const held = setInterval(() => {
+            if (closeFile && existsSync(closeFile)) {
+              clearInterval(held);
+              socket.destroy();
+              server.close();
+              return;
+            }
+            if (releaseFile ? !existsSync(releaseFile) : Date.now() < until) return;
+            clearInterval(held);
+            turnBusy = false;
+            log({ ev: "busy_after_readiness_status", status: "idle", session_id: frame.session_id });
+            if (process.env.FAKE_JCODE_REATTACH_BUSY === "1") {
+              // The native session outlives the original API socket. Its boundary is visible
+              // to a reattached observer as well, as in the real preserved-session replay.
+              for (const observer of liveSockets)
+                observer.write(JSON.stringify({ v: 1, ev: "session_status", session_id: frame.session_id, status: "idle" }) + "\n");
+            } else event({ ev: "turn_done", session_id: frame.session_id });
+            const next = queuedTurns.shift();
+            if (next) next();
+          }, 10);
+          held.unref();
+          return;
+        }
         if (process.env.FAKE_JCODE_WITHHOLD_TURN_DONE === "1") {
           // #1440: the required orientation call has arrived; keep the turn open so a host
           // that still waits for turn_done times out and kills a functional seat.
@@ -394,20 +422,8 @@ function runTurn(frame, socket) {
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
-      busyOwner = undefined;
       const next = queuedTurns.shift();
       if (next) next();
-      // v8's measured boot, opt-in so no existing suite changes: its TUI submitted a recovered
-      // continuation that begins after the readiness turn finishes, so the host sees a real working
-      // transition before it sends the post-join notice. Emit this after readiness turn_done: putting
-      // working before that event lets the host immediately clear turnActive again and makes the
-      // supposedly deterministic busy fixture race its own completion frame.
-      if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS === "1" && String(frame.content).includes("cotal_orientation")) {
-        turnBusy = true;
-        busyOwner = undefined;
-        if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS_STATUS !== "1")
-          setTimeout(() => { turnBusy = false; }, Number(process.env.FAKE_JCODE_BUSY_HOLD_MS ?? "5000"));
-      }
     };
     if (!foldAfterRecord) return completeTurn();
     const foldDelay = Number(process.env.FAKE_JCODE_FOLD_DELAY_MS ?? "0");
@@ -693,61 +709,7 @@ const server = createServer((socket) => {
           }
           if (busyModel && turnBusy) {
             if (frame.no_reply) {
-              // client_processing distinguishes the two topologies R1 measured: true when the busy
-              // turn belongs to this same connection, false when it belongs to another (v8's shape
-              // across all 81 of its events, where the TUI owns the turn and the connector sends).
-              log({
-                ev: "busy_agent_rejected",
-                client_processing: busyOwner === socket,
-                reason: "agent_busy",
-                request_kind: "context_message",
-                session_id: frame.session_id,
-              });
-              if (process.env.FAKE_JCODE_BUSY_AFTER_READINESS_STATUS === "1") {
-                // The host arms its client watcher after the readiness run returns and before it
-                // sends this notice. Publishing working from the refused notice therefore orders
-                // the status after the watcher, rather than racing a status written behind the
-                // readiness turn_done that completed the run.
-                log({ ev: "busy_after_readiness_status", status: "working", session_id: frame.session_id });
-                event({ ev: "session_status", session_id: frame.session_id, status: "working" });
-                const finishBusy = () => {
-                  turnBusy = false;
-                  log({ ev: "busy_after_readiness_status", status: "idle", session_id: frame.session_id });
-                  if (process.env.FAKE_JCODE_REATTACH_BUSY === "1") {
-                    // The native session outlives the original API socket. Its boundary is visible
-                    // to a reattached observer as well, as in the real preserved-session replay.
-                    for (const observer of liveSockets)
-                      observer.write(JSON.stringify({ v: 1, ev: "session_status", session_id: frame.session_id, status: "idle" }) + "\n");
-                  } else event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
-                  const afterBusy = queuedTurns.shift();
-                  if (afterBusy) afterBusy();
-                };
-                const releaseFile = process.env.FAKE_JCODE_BUSY_RELEASE_FILE;
-                if (releaseFile) {
-                  const release = setInterval(() => {
-                    if (!existsSync(releaseFile)) return;
-                    clearInterval(release);
-                    finishBusy();
-                  }, 10);
-                  release.unref();
-                } else {
-                  setTimeout(finishBusy, Number(process.env.FAKE_JCODE_BUSY_HOLD_MS ?? "5000"));
-                }
-              }
-              reply({
-                ev: "error",
-                code: "internal",
-                message:
-                  "internal: Cannot handle context_message while the session is busy. Try again after the current turn finishes.",
-              });
-              const closeAfterNoticeFile = process.env.FAKE_JCODE_CLOSE_AFTER_BUSY_NOTICE_FILE;
-              if (closeAfterNoticeFile && !existsSync(closeAfterNoticeFile)) {
-                writeFileSync(closeAfterNoticeFile, "closed");
-                setImmediate(() => {
-                  socket.destroy();
-                  server.close();
-                });
-              }
+              log({ ev: "busy_no_reply_unanswered", session_id: frame.session_id });
               break;
             }
             // Accepted and queued. The acknowledgement is immediate even though the turn is not:

@@ -1,5 +1,35 @@
 # @cotal-ai/connector-opencode
 
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
+## 0.248.0
+
+### Patch Changes
+
+- 5f056ae: An agent can clear old channel posts from its inbox without reading them: `cotal_inbox` with `discard: "history"`, and `channel` for one channel. The answer shows none of them: it says how many were cleared, names up to five of their channels, and counts what still waits. Direct messages, role requests and new posts stay. The agent's start card now counts old posts apart from new messages, for example `unread: 0 new, 200 history`.
+- 2f06b16: An OpenCode 1.x agent goes on when OpenCode closes and reopens its project. OpenCode does that when someone signs in to a provider with `/connect` in the agent's terminal, or when a global setting changes. Until now the agent ended there. OpenCode cancels a turn that was running. The agent reports that turn as failed and goes on with its messages afterwards. A turn that a person or the agent's first prompt started is not repeated.
+- f0fccc2: A `deny` rule in your OpenCode config or a project's now holds for the agents Cotal starts. Until now a launch allowed every tool and overrode it, on OpenCode 1.x and 2.x. Some agents can therefore do less after this update. An `ask` rule in your config or a project's still counts as `allow`, so agents don't stop to ask. One that you give to a single agent, or in `launchOptions.permission`, still asks. OpenCode's helper agents keep their own limits too: `explore` can no longer edit files or use Cotal tools. With `"*": "deny"` as your last rule for all tools in your config or a project's, an agent keeps the four tools it needs to read messages, answer, post and end its turn; name any other tool it should have. In `launchOptions.permission`, or in the rules of a single agent, `"*": "deny"` takes those four too, unless you name them there. `launchOptions.permission` and `askPermissions` work as before. This needs a supported OpenCode: 1.16 or later in 1.x, 2.1.2 or later in 2.x.
+- 16dfc7b: When OpenCode ends while its agent is running, Cotal now says so and says why where it knows: the last line of the agent's boot log under `.cotal/opencode-boot` has OpenCode's exit code, and the reason when the agent ended because OpenCode had unloaded the Cotal plugin. Until now an agent in a terminal left no line at all, and one without a terminal said that OpenCode had ended before the session was ready.
+- 7ff47c7: An agent on OpenCode 2.6.7 no longer ends when your list of OpenCode plugins changes, or when the Cotal plugin's files change while it runs. OpenCode sets its plugins up again then, and the agent goes on in the same session. Until now that worked on OpenCode 2.4.3 and 2.5.1 only; on 2.6.7 the agent left the mesh and ended with exit code 1.
+- f854a18: On Linux and macOS, `cotal setup` installs the OpenCode plugin while another user of the computer has OpenCode open. It asks you to close OpenCode only when one of your own OpenCode programs runs.
+- b7da370: Switching a running OpenCode 1 agent to a model of a provider without a sign-in is now refused, and the answer says what to do. Before, the switch went through and the next turn failed.
+
+## 0.247.0
+
+### Patch Changes
+
+- f831a90: A Codex or OpenCode chat you connected with `cotal_connect` shows as working while it runs a turn. When a turn fails, the roster names the kind of failure, such as a used-up quota or a refused key, until the next turn starts. Until now it always showed as idle.
+
 ## 0.246.0
 
 ### Patch Changes

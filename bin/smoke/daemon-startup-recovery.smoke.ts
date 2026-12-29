@@ -59,6 +59,7 @@
  *              a PATH refresh (`c10d-vm-path`).
  *          (c) `refreshServiceForApplication` (desktop agent-app install path) pins post-recovery
  *              `waitForDaemon` to `recoveredVersion`.
+ *          (e) While an agent runs, setup that finds a new app is refused, and nothing is changed or restarted.
  *  Cell 11: Offline interrupted upgrades for prepared restart and deferred admission. Native
  *           startup restores the prior version without waiting on its own service. SIGKILL during
  *           recovery exercises the next native start and the next operator update independently.
@@ -1692,7 +1693,7 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
 
     async function runSetupRecoveryScenario(opts: {
       name: string;
-      mode: "path-refresh-32s" | "version-mismatch" | "version-mismatch-then-path-refresh" | "desktop-app-refresh";
+      mode: "path-refresh-32s" | "path-refresh-busy" | "version-mismatch" | "version-mismatch-then-path-refresh" | "desktop-app-refresh";
     }): Promise<void> {
       const dir = join(root, opts.name);
       const home = join(dir, "home");
@@ -1816,6 +1817,10 @@ const server = createServer(peer => {
         peer.write(JSON.stringify({ v: ${DAEMON_PROTOCOL_VERSION}, id: req.id, ok: true, result: { spaces: [], signedInProviders: [idpUrl], failedProviders: [], refresh: "ok" } }) + "\\n");
         continue;
       }
+      if (req.op === "managers-prepare-restart" && ${opts.mode === "path-refresh-busy"}) {
+        peer.write(JSON.stringify({ v: ${DAEMON_PROTOCOL_VERSION}, id: req.id, ok: false, error: { code: "SEATS_ACTIVE", message: "hosted Manager for alpha holds 1 active seat" } }) + "\\n");
+        continue;
+      }
       const connectors = needsClaudeOnPath === "1"
         ? [{ agent: "claude", state: "unavailable", reason: "claude harness needs claude on PATH" }]
         : [{ agent: "claude", state: "available" }];
@@ -1883,8 +1888,9 @@ process.once("SIGINT", stop);
       // For version-mismatch modes: initial daemon runs `"0.181.0"` (so ensureInstalledUnderClosure restarts it!).
       const initialVer =
         opts.mode === "version-mismatch" || opts.mode === "version-mismatch-then-path-refresh" ? "0.181.0" : version;
-      let activeDaemon: ReturnType<typeof spawn> | undefined = await spawnFakeDaemon(initialVer, opts.mode === "path-refresh-32s");
+      let activeDaemon: ReturnType<typeof spawn> | undefined = await spawnFakeDaemon(initialVer, opts.mode.startsWith("path-refresh"));
       let mainPid = activeDaemon.pid!;
+      const firstPid = mainPid;
       let closureFreeDuringStart = false;
       let serviceLockFreeDuringStart = false;
       let startCalls = 0;
@@ -2031,7 +2037,19 @@ console.log(JSON.stringify({ result, lines }));
         });
         const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
 
-        if (opts.mode === "path-refresh-32s") {
+        if (opts.mode === "path-refresh-busy") {
+          const { error } = JSON.parse(stdout) as { error?: { code?: string; message?: string } };
+          check(
+            "setup that finds a new app while an agent runs is refused, and the service runs on unchanged",
+            code === 2 &&
+              error?.code === "LIFECYCLE_BLOCKED" &&
+              !!error.message?.includes("will become available after the seats stop and setup runs again") &&
+              startCalls === 0 &&
+              mainPid === firstPid &&
+              readFileSync(unitPath, "utf8") === initialUnit,
+            { code, error, startCalls, mainPid, firstPid, stderr },
+          );
+        } else if (opts.mode === "path-refresh-32s") {
           check(
             "PATH-refresh restart taking >30s + startup recovery to 0.182.1 exits 0 and rewrites unit PATH",
             code === 0 &&
@@ -2079,6 +2097,7 @@ console.log(JSON.stringify({ result, lines }));
 
     try {
       await runSetupRecoveryScenario({ name: "cell10a-path-refresh-32s", mode: "path-refresh-32s" });
+      await runSetupRecoveryScenario({ name: "c10e-path-busy", mode: "path-refresh-busy" });
       await runSetupRecoveryScenario({ name: "cell10b-version-mismatch", mode: "version-mismatch" });
       await runSetupRecoveryScenario({
         name: "c10d-vm-path",

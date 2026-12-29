@@ -5,15 +5,15 @@
  * `client_info.id`), so the rows are the target list a credential's eviction reads back.
  */
 import type { KV } from "@nats-io/kv";
-import { connectionRecordKey, connectionRecordPrefix, type KickTarget } from "@cotal-ai/core";
+import type { JetStreamManager } from "@nats-io/jetstream";
+import { assertGeneration, epAuthBucket, connectionRecordKey, connectionRecordPrefix, type KickTarget } from "@cotal-ai/core";
 import { assertScannerSpace, type AuthLedgerScanner, type RawScanEntry } from "./ledger-scanner.js";
 import { CLOCK_TOLERANCE_SEC, type ValidatedUserToken } from "./token.js";
 
-const BODY = new TextEncoder().encode(JSON.stringify({ v: 1 }));
-const BODY_TEXT = new TextDecoder().decode(BODY);
+type AdmittedConnection = { mediatedChannels: boolean; mediatedManagerIngress: boolean; mediatedArtifactIngress: boolean; generation?: string };
 
 /** One admission: the bearer, the broker's name for the connection, and the minted JWT's `exp` (seconds). */
-interface ConnectionAdmission { space: string; token: ValidatedUserToken; connection: KickTarget; exp: number }
+interface ConnectionAdmission { space: string; token: ValidatedUserToken; connection: KickTarget; exp: number; mediatedChannels?: true; mediatedManagerIngress?: true; mediatedArtifactIngress?: true; generation?: string }
 
 /**
  * Create the record. It lives at least as long as the JWT does, so a connection the broker still
@@ -28,11 +28,28 @@ export async function recordConnection(kv: KV, admission: ConnectionAdmission): 
   const remaining = admission.exp - Math.floor(Date.now() / 1000);
   if (!Number.isSafeInteger(remaining) || remaining <= 0) throw new Error("connection record: the minted JWT has no lifetime left to cover");
   try {
-    await kv.create(key, BODY, `${remaining + CLOCK_TOLERANCE_SEC}s`);
+    const body = { v: 1, ...(admission.mediatedChannels === true ? { mediatedChannels: true } : {}),
+       ...(admission.mediatedManagerIngress === true ? { mediatedManagerIngress: true } : {}),
+       ...(admission.mediatedArtifactIngress === true ? { mediatedArtifactIngress: true } : {}),
+      ...(admission.generation !== undefined ? { generation: assertGeneration(admission.generation) } : {}) };
+    await kv.create(key, new TextEncoder().encode(JSON.stringify(body)), `${remaining + CLOCK_TOLERANCE_SEC}s`);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`could not record the connection: ${reason}`, { cause: error });
   }
+}
+
+/** Read the exact admission from the leader using broker-attributed connection coordinates. */
+export async function readConnectionAdmission(jsm: JetStreamManager, space: string, lifecycleUid: string, credentialId: string, connection: KickTarget): Promise<AdmittedConnection | undefined> {
+  const key = connectionRecordKey(lifecycleUid, credentialId, connection.serverId, connection.cid);
+  const bucket = epAuthBucket(space);
+  const message = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${key}` }).catch((error: unknown) => {
+    if ((error as { code?: unknown }).code === 10037) return undefined;
+    throw error;
+  });
+  if (!message) return undefined;
+  return classifyAdmission({ key, seq: message.seq, data: message.data, op: message.header?.get("KV-Operation") || undefined,
+    markerReason: message.header?.get("Nats-Marker-Reason") || undefined });
 }
 
 /**
@@ -48,7 +65,7 @@ export async function listConnectionRecords(scanner: AuthLedgerScanner, lifecycl
   for (const entry of await scanner.scanConnectionRecords(lifecycleUid, credentialId)) {
     if (!entry.key.startsWith(prefix)) throw new Error(`connection record: ${JSON.stringify(entry.key)} is outside ${JSON.stringify(prefix)}`);
     const target = recordTarget(lifecycleUid, credentialId, prefix, entry.key);
-    if (target === undefined || isExpired(entry)) continue;
+    if (target === undefined || classifyAdmission(entry) === undefined) continue;
     targets.push(target);
   }
   return targets;
@@ -64,15 +81,21 @@ function recordTarget(lifecycleUid: string, credentialId: string, prefix: string
   return tail.length === 2 ? { serverId, cid } : undefined;
 }
 
-/** True for the empty marker a per-key TTL expiry leaves; throws for any other marker, and for a live row whose body is not the record's. */
-function isExpired(entry: RawScanEntry): boolean {
+/** An expired row confers no admission; unexpected markers or bodies are unreadable evidence. */
+function classifyAdmission(entry: RawScanEntry): AdmittedConnection | undefined {
   const name = JSON.stringify(entry.key);
   if (entry.markerReason === "MaxAge") {
     if (entry.op !== undefined || entry.data.length > 0) throw new Error(`connection record: ${name} claims a MaxAge expiry but is not an empty marker`);
-    return true;
+    return undefined;
   }
   if (entry.markerReason !== undefined) throw new Error(`connection record: ${name} carries the marker reason ${JSON.stringify(entry.markerReason)}`);
   if (entry.op !== undefined) throw new Error(`connection record: ${name} was removed by ${entry.op}; nothing deletes a connection record`);
-  if (new TextDecoder().decode(entry.data) !== BODY_TEXT) throw new Error(`connection record: ${name} does not carry ${BODY_TEXT}`);
-  return false;
+  const body = JSON.parse(new TextDecoder().decode(entry.data)) as { v?: unknown; mediatedChannels?: unknown; mediatedManagerIngress?: unknown; mediatedArtifactIngress?: unknown; generation?: unknown } | null;
+  if (!body || body.v !== 1 || Object.keys(body).some(key => !["v", "mediatedChannels", "mediatedManagerIngress", "mediatedArtifactIngress", "generation"].includes(key)) ||
+      [body.mediatedManagerIngress, body.mediatedArtifactIngress].some(flag => flag !== undefined && (flag !== true || body.mediatedChannels !== true || body.generation === undefined)) ||
+      (body.mediatedChannels !== undefined && body.mediatedChannels !== true) || (body.generation !== undefined && typeof body.generation !== "string"))
+    throw new Error(`connection record: ${name} has an unreadable admission profile`);
+  return { mediatedChannels: body.mediatedChannels === true, mediatedManagerIngress: body.mediatedManagerIngress === true,
+    mediatedArtifactIngress: body.mediatedArtifactIngress === true,
+    ...(body.generation !== undefined ? { generation: assertGeneration(body.generation) } : {}) };
 }

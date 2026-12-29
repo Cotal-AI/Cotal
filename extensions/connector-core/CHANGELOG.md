@@ -1,5 +1,42 @@
 # @cotal-ai/connector-core
 
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Let an admitted agent send and open files on its existing connection after a live grant change.
+  
+  A channel file send can check its current post right through Delivery before uploading, even when the standing channel ACL does not allow the post.
+
+### Patch Changes
+
+- f7bb81d: Waking or resuming a retained agent uses the capabilities currently granted to its lifecycle.
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+- f7bb81d: A hosted session can post to an ordinary channel after a live grant and loses that ability on its next call after removal. Delivery publishes on a broker-confined subject that preserves attributed sender identity.
+- f7bb81d: Agents on the live start profile can start helpers and workflows on the same connection when their grant changes.
+- f7bb81d: A session can ask for one right and check its own request when the service offers access requests.
+- f7bb81d: A session follows changes to its current rights and reports when it cannot verify them.
+
+## 0.248.0
+
+### Patch Changes
+
+- 5f056ae: An agent can clear old channel posts from its inbox without reading them: `cotal_inbox` with `discard: "history"`, and `channel` for one channel. The answer shows none of them: it says how many were cleared, names up to five of their channels, and counts what still waits. Direct messages, role requests and new posts stay. The agent's start card now counts old posts apart from new messages, for example `unread: 0 new, 200 history`.
+- f845200: The CLI and the Manager load the Claude Code connector without the tool code that only a running agent uses, as they did before 0.243.0.
+- 2f06b16: An OpenCode 1.x agent goes on when OpenCode closes and reopens its project. OpenCode does that when someone signs in to a provider with `/connect` in the agent's terminal, or when a global setting changes. Until now the agent ended there. OpenCode cancels a turn that was running. The agent reports that turn as failed and goes on with its messages afterwards. A turn that a person or the agent's first prompt started is not repeated.
+
+## 0.247.0
+
+### Patch Changes
+
+- f831a90: A Codex or OpenCode chat you connected with `cotal_connect` shows as working while it runs a turn. When a turn fails, the roster names the kind of failure, such as a used-up quota or a refused key, until the next turn starts. Until now it always showed as idle.
+
 ## 0.246.0
 
 ### Patch Changes

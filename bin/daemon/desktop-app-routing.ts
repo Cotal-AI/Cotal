@@ -10,7 +10,7 @@ import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
 import { APP_CHANGE_RUNNING, AppChangeRunning, appChangeRunning, withAppChange, withAppRequest, withServiceChange } from "./agent-app-admission.js";
-import { cancelled, isCancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
+import { cancelled, unlessStopped } from "./cancelled.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { compareVersions } from "./repair.js";
 
@@ -265,51 +265,70 @@ async function pickup(target: Target, inventory: Awaited<ReturnType<typeof servi
   return { state: "pending", reason: "unconfirmed" };
 }
 
+/** What this process finds, for a service that can't give the list, and why it can't. */
+const listHere = async (management: AppManagement, serviceOwner?: ServiceOwner, signal?: AbortSignal): Promise<AgentAppResult> =>
+  ({ apps: await unlessStopped(agentApps(), signal), management, ...(serviceOwner ? { serviceOwner } : {}) });
+
 async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
   const current = await route(target);
-  if (current.management !== "service") return { apps: await unlessStopped(agentApps(), signal), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
-  const result = await exchange(target, current, req, progress, signal), shown = publicResult(result, otherVersion(target, current));
-  if (!req.refresh) return shown;
-  if (result.serviceRefreshNeeded !== true) return { ...shown, serviceRefresh: { state: "refreshed" } };
-  // Take the lock only if a verified daemon actually reports a pickup is needed, and never make a check wait for another change.
-  let picked: Pick<AgentAppResult, "serviceRefresh">;
-  try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation, signal), { signal, waitMs: 0 }); }
-  catch (error) {
-    if (isCancelled(error)) throw error;
-    if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
-    picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
-  }
-  return { ...shown, serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
+  if (current.management !== "service") return listHere(current.management, current.serviceOwner, signal);
+  const shown = publicResult(await exchange(target, current, { op: "agent-apps" }, progress, signal), otherVersion(target, current));
+  return req.refresh ? { ...shown, serviceRefresh: await hostsLook(target) } : shown;
 }
 
-/** Let the service find new apps, under the service-change lock. The service has to restart for that, which would end another
- *  app change it runs, so while one runs this only says that the pickup is still to do: the last change to finish does it.
- *  It can be stopped until the restart begins, and never halfway through that. */
-async function pickUpApps(target: Target, progress: Progress, expected?: Generation, signal?: AbortSignal): Promise<Pick<AgentAppResult, "serviceRefresh">> {
-  const inventory = await serviceInventory(target, true, expected, signal);
+/** The first release whose agent hosts read the account's search path themselves, at every start and every look. */
+const HOSTS_LOOK_SINCE = "0.207.0";
+
+/** What a window of an earlier version waits for after an install or its Check again. The service restarted for that, and nothing restarts any
+ *  more: the word is true as long as every agent host that runs finds new apps itself. One from before that can go on with its agents after
+ *  an update. */
+async function hostsLook(target: Target): Promise<NonNullable<AgentAppResult["serviceRefresh"]>> {
+  const status = await queryDaemon({ ...target, timeoutMs: 3000 }).catch(() => undefined);
+  if (!status?.ok) return { state: "pending", reason: "unconfirmed" };
+  const { version, managers } = status.result;
+  // One without a version of its own is started from the service's own files.
+  const look = managers?.every(({ pid, managerVersion = version }) => pid === undefined || (compareVersions(managerVersion, HOSTS_LOOK_SINCE) ?? -1) >= 0);
+  return look ? { state: "refreshed" } : { state: "pending", reason: "unconfirmed" };
+}
+
+/** Restart the service where its own search path lacks a new app. No agent needs that, and only Repair asks for it. */
+export async function pickUpAgentApps(target: Target, progress: Progress): Promise<AgentAppResult> {
+  const current = await route(target);
+  if (current.management !== "service") return listHere(current.management, current.serviceOwner);
+  try {
+    const result = await exchange(target, current, { op: "agent-apps", refresh: true }, progress), shown = publicResult(result, otherVersion(target, current));
+    if (result.serviceRefreshNeeded !== true) return { ...shown, serviceRefresh: { state: "refreshed" } };
+    // Take the lock only if a verified daemon actually reports a pickup is needed, and never wait for another change.
+    let picked: Pick<AgentAppResult, "serviceRefresh">;
+    try { picked = await withServiceChange(target.paths, () => pickUpApps(target, progress, current.generation), { waitMs: 0 }); }
+    catch (error) {
+      if (error instanceof AppOwnerRefusal && error.serviceOwner) throw error;
+      picked = { serviceRefresh: { state: "pending", reason: "unconfirmed" } };
+    }
+    return { ...shown, serviceRefresh: picked.serviceRefresh ?? { state: "refreshed" } };
+  } catch (error) {
+    if (error instanceof AppOwnerRefusal) return listHere(error.management, error.serviceOwner);
+    throw error;
+  }
+}
+
+/** The pickup itself, under the service-change lock. The restart would end another app change that the service runs, so while one runs this
+ *  only says that the pickup is still to do. */
+async function pickUpApps(target: Target, progress: Progress, expected: Generation): Promise<Pick<AgentAppResult, "serviceRefresh">> {
+  const inventory = await serviceInventory(target, true, expected);
   if (inventory.result.serviceRefreshNeeded !== true) return {};
   if (appChangeRunning(target.paths)) return { serviceRefresh: { state: "pending", reason: "apps-changing" } };
-  stopIfCancelled(signal);
   const serviceRefresh = await pickup(target, inventory, progress);
   return serviceRefresh ? { serviceRefresh } : {};
 }
 
-/** Install in this process, whatever state the service is in. Only the pickup afterwards needs the service, and stopping that
- *  leaves the app installed and the pickup still to do. */
+/** Install in this process, whatever state the service is in: agent hosts find the app themselves. Another copy that runs the service is
+ *  named, since its spaces may look elsewhere. */
 async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "agent-app-install" }>, progress: Progress, signal?: AbortSignal): Promise<AgentAppResult> {
-  const result = await changeHere(target, req, progress, signal);
-  try {
-    return { ...result, ...await withServiceChange(target.paths, async () => {
-      const current = await route(target);
-      if (current.management === "local") return {};
-      if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);
-      current.socket.destroy();
-      return pickUpApps(target, progress, undefined, signal);
-    }, { signal }) };
-  } catch (error) {
-    return { ...result, serviceRefresh: { state: "pending", reason: "unconfirmed" },
-      ...(error instanceof AppOwnerRefusal && error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
-  }
+  const result = await changeHere(target, req, progress, signal), current = await route(target);
+  if (current.management === "service") current.socket.destroy();
+  else if (current.serviceOwner) return { ...result, serviceOwner: current.serviceOwner };
+  return result;
 }
 
 /** Change one app in this process. */
@@ -323,7 +342,7 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
   if (req.op === "agent-apps") {
     try { return await listApps(target, req, progress, signal); }
     catch (error) {
-      if (error instanceof AppOwnerRefusal) return { apps: await unlessStopped(agentApps(), signal), management: error.management, ...(error.serviceOwner ? { serviceOwner: error.serviceOwner } : {}) };
+      if (error instanceof AppOwnerRefusal) return listHere(error.management, error.serviceOwner, signal);
       throw error;
     }
   }

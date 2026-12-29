@@ -11,12 +11,14 @@ import type { ChatAdmissionRequest, ChatRetireRequest, ChatRetireResult, ChatSes
 import type { ServiceEndpointHost } from "./service-host-contract.js";
 import type { PlatformControlInput } from "./service-host.js";
 import type { ManagerCaller, ManagerInstanceCatalog } from "./service.js";
+import type { ServiceLiveRights } from "./service-live-rights.js";
 
 /** The service's AUTHORITY PLANE (R1, SPEC 13.1): the two self-minted data-account connections
  *  behind (a) the composed connect authorizer — the file-ledger arm PLUS the credential deny-new
  *  arm through the supervised, shape-proved reader — and (b) the exchange-time root-credential
  *  ensure both exchange arms stamp `act.credentialId` from. */
 export interface AuthAuthorityPlane extends CalloutAuthority {
+  liveRights?: ServiceLiveRights;
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;
   mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: boolean; renewal?: boolean }) => Promise<string>;
@@ -66,7 +68,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
     owner: string;
     scope: string[];
     request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
-  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string; attested: boolean }>;
+  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string; attested: boolean; receiver?: import("@cotal-ai/core").SessionTransferReceiver }>;
   /** The commit of one attested enrollment (the verify door with `commit`): the attested write and nothing else. It answers the write's result or throws its refusal, which carries the attempt state. */
   commitManagedAgentEnrollment: (args: import("./managed-attested-write.js").AttestedWriteArgs) => Promise<import("./managed-attested-write.js").AttestedWriteResult>;
   /** Authorize one host-owned managed-agent terminal release preparation (#1972 phase P0/P1). */
@@ -103,6 +105,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   authorizeManagerAdmin: (args: ManagerAuthorityHolder & {
     request: RemoteManagerAdminAuthorizationRequest;
   }) => Promise<import("@cotal-ai/core").RemoteManagerAdminAuthorizationResult>;
+  authorizeManagerCapability?: (args: ManagerAuthorityHolder & { request: unknown }) => Promise<import("@cotal-ai/core").RemoteManagerCapabilityAuthorizationResult>;
   authorizeManagerSkills: (args: { owner: string; scope: string[]; request: unknown }) => Promise<import("@cotal-ai/core").RemoteManagerSkillsAuthorizationResult>;
   authorizeManagerParticipation: (args: ManagerAuthorityHolder & {
     request: import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest;

@@ -51,16 +51,16 @@ cell("vitals does not change the existing manager.read command family",
 const validate = MANAGER_CONTRACTS.vitals!.output.validate;
 const windowsSample = { sampledAt: "2026-12-28T16:00:00.000Z", cpu: { logicalCount: 8, utilisationPercent: 0, intervalMs: 250 },
   unavailable: { loadAverage: "unsupported", memory: "unmeasurable", filesystems: "unmeasurable" } };
-cell("revision 73 validates partial Windows results and rejects a ratio without its window",
-  document.revision === 73 && validate(windowsSample) && !validate({ ...windowsSample, cpu: { logicalCount: 8, utilisationPercent: 0 } }) &&
+cell("revision 75 validates partial Windows results and rejects a ratio without its window",
+  document.revision === 75 && validate(windowsSample) && !validate({ ...windowsSample, cpu: { logicalCount: 8, utilisationPercent: 0 } }) &&
     !validate({ ...windowsSample, unavailable: { memory: "private error text" } }));
 cell("vitals remains a one-shot command and refuses watch input",
   MANAGER_CONTRACTS.vitals!.input.validate(null) && !MANAGER_CONTRACTS.vitals!.input.validate({ watch: true }));
 
 const spec = readFileSync(new URL("../../../SPEC.md", import.meta.url), "utf8");
 const specRevision = Number(/^The Manager cluster revision is (\d+)\./m.exec(spec)?.[1]);
-cell("the Manager revision and its vitals revision row agree with SPEC",
-  specRevision === document.revision && spec.includes(`Revision ${document.revision} changes the \`vitals\` output`),
+cell("the Manager revision agrees with SPEC, which names the revision that changed the vitals output",
+  specRevision === document.revision && spec.includes("Revision 73 changes the `vitals` output"),
   { specRevision, contractRevision: document.revision });
 
 const unavailable = { cpuCount: "unmeasurable", cpuUtilisation: "unmeasurable", ...windowsSample.unavailable };

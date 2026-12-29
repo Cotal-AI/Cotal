@@ -15,7 +15,7 @@ import { askPi } from "./src/rpc-once.js";
 import cotalMesh, { persistSessionId, supervisedProjectTrust } from "./src/extension.js";
 import { InboxTurn } from "./src/inbox-turn.js";
 import { piConnector } from "./src/connector.js";
-import { wrapped } from "./src/wrap.js";
+import { readyToWrap, wrapped } from "./src/wrap.js";
 import { createPiMapper, type PiSessionEntry } from "./src/agui-map.js";
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = <U extends { runId: string }>(r: U | { turn: true } | null): U | null => (r !== null && "runId" in r ? r : null);
@@ -96,6 +96,7 @@ else console.log(JSON.stringify(about));`);
     "**CI at `84bf0a2e…`: `docs` ✅, both CodeQL ✅; `unit`, `live` and all four smoke shards still running.** The `docs` check";
   ok(crashLine.length === width, "the live crash fixture exactly fills the old JS-length budget");
   ok(visibleWidth(crashLine) === 122, "Pi measures the live crash fixture two columns over the terminal");
+  await readyToWrap();
   const rendered = wrapped(crashLine).render(width);
   ok(rendered.length > 1, "the terminal-width wrapper splits the line that the JS-length wrapper missed");
   ok(rendered.every((line) => visibleWidth(line) <= width), "every rendered Cotal line fits Pi's terminal-width invariant");

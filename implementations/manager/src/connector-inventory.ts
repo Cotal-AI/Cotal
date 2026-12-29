@@ -18,8 +18,9 @@ export function unmanagedReason(name: string, on: Connector["unmanagedOn"], plat
   return limit === "terminal" ? `on ${SYSTEMS[platform]}, ${name} agents run only in a terminal you start them in` : `Cotal can't run ${name} agents on ${SYSTEMS[platform]}`;
 }
 
-/** The hosted composition supplies only a PATH or a user-facing, host-owned diagnostic. */
-export type ApplicationPathRead = { path: string } | { unavailableReason: string };
+/** The hosted composition supplies only a PATH or a user-facing, host-owned diagnostic. `rest` is the same read, still going on: a login
+ *  shell can need longer than a status may wait for it. */
+export type ApplicationPathRead = { path: string } | { unavailableReason: string; rest?: Promise<ApplicationPathRead> };
 
 const APPLICATION_PATH_UNREADABLE = "Could not read the account's application PATH. Check that the account's startup shell works, then try again.";
 const APPLICATION_PATH_EMPTY = "The account returned no absolute application PATH entries. Check the account's PATH, then try again.";
@@ -35,6 +36,8 @@ export interface ConnectorInventorySettings {
   startsElsewhere?: () => boolean;
   /** Read only this OS account's application PATH. Once read, it is also the PATH a program found on it runs with; its other variables never are. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
+  /** Aborted when the Manager begins to stop. */
+  stopping?: AbortSignal;
 }
 
 /** The connector inventory taken at boot: which harnesses resolve on this host and the notes for those that do not.
@@ -54,6 +57,8 @@ export class ConnectorInventory {
   private applicationPath?: string;
   private applicationPathFailure?: string;
   private pathRead?: Promise<void>;
+  /** The slow login shell that is still being read. */
+  private pathRest?: Promise<void>;
   /** The boot inventory's warnings, printed once start completes, so a refused start prints none. */
   bootNotes: string[] = [];
 
@@ -174,7 +179,8 @@ export class ConnectorInventory {
   get applicationPathReadFailure(): string | undefined { return this.applicationPathFailure; }
 
   /** The PATH the last application read resolved programs on, so a program runs where it was found. Undefined with no reader or
-   *  after a read that failed, since the value an earlier read left is not current. */
+   *  after a read that failed, since the value an earlier read left is not current. A read that is only late leaves that value standing
+   *  until its shell has answered or was given up. */
   get launchPath(): string | undefined { return this.applicationPathFailure === undefined ? this.applicationPath : undefined; }
 
   /** The program of an available row that is inside a desktop app: the one that has no pin. On Windows a Codex without one is the one
@@ -219,29 +225,56 @@ export class ConnectorInventory {
     const read = this.settings.readApplicationPath;
     if (!read) return undefined;
     return this.pathRead ??= Promise.resolve().then(read).then(result => {
-      if ("unavailableReason" in result) {
-        this.applicationPathFailure = result.unavailableReason;
-        return;
-      }
-      const entries = result.path.split(delimiter).filter(isAbsolute);
-      if (!entries.length) {
-        this.applicationPathFailure = APPLICATION_PATH_EMPTY;
-        return;
-      }
-      // The retained service PATH remains authoritative even if the login profile changes.
-      const key = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-      const servicePath = process.env.PATH ?? (process.platform === "win32" ? process.env.Path : undefined) ?? "";
-      const serviceEntries = servicePath.split(delimiter).filter(isAbsolute);
-      const seen = new Set<string>();
-      this.applicationPath = [...serviceEntries, ...entries].filter(dir => !seen.has(key(dir)) && !!seen.add(key(dir))).join(delimiter);
-      this.applicationPathFailure = undefined;
+      const rest = "rest" in result ? result.rest : undefined;
+      // A read that is only late takes nothing away from the last one that ended well.
+      if (!rest || this.launchPath === undefined) this.takeApplicationPath(result);
+      if (rest) this.pathRest ??= rest.catch(() => ({ unavailableReason: APPLICATION_PATH_UNREADABLE }))
+        .then(whole => { this.takeApplicationPath(whole); void this.recheckConnectors(); })
+        .catch(error => console.error(`! manager: the look after a slow login shell failed: ${rejectionText(error)}`))
+        .finally(() => { this.pathRest = undefined; });
     }, () => { this.applicationPathFailure = APPLICATION_PATH_UNREADABLE; }).finally(() => { this.pathRead = undefined; });
+  }
+
+  private takeApplicationPath(result: ApplicationPathRead): void {
+    if ("unavailableReason" in result) {
+      this.applicationPathFailure = result.unavailableReason;
+      return;
+    }
+    const entries = result.path.split(delimiter).filter(isAbsolute);
+    if (!entries.length) {
+      this.applicationPathFailure = APPLICATION_PATH_EMPTY;
+      return;
+    }
+    // The retained service PATH remains authoritative even if the login profile changes.
+    const key = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+    const servicePath = process.env.PATH ?? (process.platform === "win32" ? process.env.Path : undefined) ?? "";
+    const serviceEntries = servicePath.split(delimiter).filter(isAbsolute);
+    const seen = new Set<string>();
+    this.applicationPath = [...serviceEntries, ...entries].filter(dir => !seen.has(key(dir)) && !!seen.add(key(dir))).join(delimiter);
+    this.applicationPathFailure = undefined;
+  }
+
+  /** What runs a program of `name` waits for a slow login shell only where it has to: before its first answer, or when a program isn't found
+   *  yet. A stop waits for the starts under way, so it ends this wait. */
+  private slowShell(name: string): Promise<void> | undefined {
+    const requirements = this.connectorRequirements.get(name);
+    if (!this.pathRest || !requirements || requirements.unmanaged) return undefined;
+    const rest = this.pathRest, { stopping } = this.settings;
+    if (this.launchPath !== undefined && this.findPrograms(name, requirements.requires).reason === undefined) return undefined;
+    if (!stopping) return rest;
+    return new Promise(resolve => {
+      const done = () => { stopping.removeEventListener("abort", done); resolve(); };
+      stopping.addEventListener("abort", done);
+      if (stopping.aborted) done();
+      void rest.then(done);
+    });
   }
 
   /** Recheck on explicit status and launch. Synchronous internal views use the last PATH snapshot. */
   refreshConnectors(name?: string, setupClaude = false, freshPath = setupClaude): Promise<void> | undefined {
     const read = freshPath ? this.readApplicationPath() : undefined;
-    return read ? read.then(() => this.recheckConnectors(name, setupClaude)) : this.recheckConnectors(name, setupClaude);
+    if (!read) return this.recheckConnectors(name, setupClaude);
+    return read.then(() => setupClaude && name !== undefined ? this.slowShell(name) : undefined).then(() => this.recheckConnectors(name, setupClaude));
   }
 
   /** Available pins are not replaced merely because a different copy appeared on PATH. */

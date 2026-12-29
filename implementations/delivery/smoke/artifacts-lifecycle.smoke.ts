@@ -21,7 +21,8 @@
  *       channel-row delete, reservation-only, re-put before possession, chunks only, and between the meta
  *       and chunk purges, each with its pre-repair state shown; a channel row whose index row is gone.
  *  An upload too large to hold: its blocks go to the store as they arrive and nothing reads them before the
- *       commit; the sweep keeps the blocks of an upload under way and of a kept one, and removes all others.
+ *       commit; the sweep keeps the blocks of an upload under way and of a kept one, and removes all others, at the
+ *       latest once the upload's own end has passed, also in a daemon that starts again and again.
  *  Values the service did not write in the index: they open no file, and they keep bytes until the service
  *       writes a row in their place. A confirm or a pin whose attachment changed after it was read is never
  *       answered from the row it read.
@@ -31,8 +32,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
+import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
@@ -44,7 +45,7 @@ import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-
 import { ARTIFACT_STORE_CHUNK_BYTES, ArtifactObjects, chunkFilter, chunkSubject, metaSubject, storedChunkCount, UPLOAD_GROUP_CHUNKS, uploadChunkFilter, uploadChunkSubject } from "../src/stores/jetstream-store.js";
 import { attachmentIndexKey, attachmentKey, digestPrincipalFilter, principalDigestKey } from "../src/artifact-keys.js";
 import { type IndexRows } from "../src/artifact-index-rows.js";
-import { STREAM_WINDOW_BYTES } from "../src/artifact-staging.js";
+import { StagingLedger, STREAM_WINDOW_BYTES } from "../src/artifact-staging.js";
 import { sweepOnce, UnheldUploads } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
@@ -53,7 +54,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 55;
+const EXPECTED_CELLS = 76;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -65,7 +66,7 @@ const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("
 const bytesOf = (n: number, seed: number) => new Uint8Array(n).map((_, i) => (i * seed + 7) % 251);
 const space = "artlife";
 const who = (actor: string, ch: string): Caller => ({ owner: "local", actor, uid: ch.repeat(26) });
-const alice = who("alice", "a"), bob = who("bob", "b"), carol = who("carol", "c"), dave = who("dave", "d");
+const alice = who("alice", "a"), bob = who("bob", "b"), carol = who("carol", "c"), dave = who("dave", "d"), erin = who("erin", "e");
 /** The serialized error of a refused call, or "ok". */
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: { code?: string; message?: string; outcome?: string }) =>
   JSON.stringify({ code: e.code, message: e.message, outcome: e.outcome }));
@@ -256,6 +257,35 @@ try {
     check("a committing upload stays charged until its commit settles: the bound refuses while it is held, and admits after",
       others.every((o) => o === "ok") && /uploads staged or committing/.test(over) && chargedWhileHeld.uploads === ARTIFACT_MAX_STAGED_UPLOADS && chargedWhileHeld.bytes === 1030 && afterSettle === "ok",
       { others, over, chargedWhileHeld, afterSettle });
+  }
+
+  // The commit's first step reads where the index stream ends. Without an answer nothing was written yet.
+  {
+    const st = await stage(dave, bytesOf(5_000, 88), [5_000]);
+    const { o } = kv.reserve as unknown as { o: { jsm: typeof jsm; tail: { last?: number } } };
+    const real = o.jsm;
+    o.jsm = { streams: { info: async () => { throw new Error("no answer from the broker"); } } } as unknown as typeof jsm;
+    o.tail.last = undefined;
+    const unanswered = await refusal(st.commit());
+    o.jsm = real;
+    const nothing = (await kv.reserve.get(principalDigestKey(st.digest, dave))) === null, charged = verbs.staging.chargeOf(dave).uploads;
+    const again = await refusal(st.commit());
+    check("a commit that fails before its first write is refused unavailable, not-executed, and keeps the upload: the same commit goes through later",
+      /"code":"unavailable"/.test(unanswered) && /not-executed/.test(unanswered) && nothing && charged === 1 && again === "ok" && (await metaPresent(st.digest)), { unanswered, nothing, charged, again });
+  }
+
+  // The broker stores the reservation, and its answer is lost: the commit has written, so it must not say it did not run.
+  {
+    const st = await stage(dave, bytesOf(5_000, 89), [5_000]);
+    const { o } = kv.reserve as unknown as { o: { js: Pick<JetStreamClient, "publish"> } };
+    const real = o.js;
+    let sent = 0;
+    o.js = { publish: async (...a) => { await real.publish(...a); sent++; throw new Error("the answer was lost"); } };
+    const lost = await refusal(st.commit());
+    o.js = real;
+    const stored = (await kv.reserve.get(principalDigestKey(st.digest, dave))) !== null, charged = verbs.staging.chargeOf(dave).uploads;
+    check("a commit whose reservation is stored but whose answer is lost does not answer not-executed, and ends the upload",
+      sent === 1 && stored && /the answer was lost/.test(lost) && !/not-executed/.test(lost) && charged === 0 && !(await metaPresent(st.digest)), { sent, stored, lost, charged });
   }
 
   // ---- E18: the serve fence at each write and reply, across a real quiesce ----
@@ -589,6 +619,37 @@ try {
     check("uploads of two agents that do not fit in memory together: the second goes to the store as it arrives, both open, and the next one is held again",
       inMemory.streamed === undefined && spilled.streamed !== undefined && together === 60_000 && opened.every(Boolean) && again && large.staging.heldBytes() === 0, { together, opened, again });
 
+    // An upload that is cut while its bytes go up, by the name of a saved session's transfer that then ends (SPEC 13.22).
+    const mover = who(`transfer_${"ab".repeat(16)}_out`, "e"), torn = [mover, dave].map((c, i) => ({ c, d: sha(bytesOf(200_000, 90 + i)), id: "" }));
+    for (const t of torn) { t.id = await beginLarge(t.c, 200_000, t.d); await send(t.c, t.id, bytesOf(200_000, 95).subarray(0, 180_000)); }
+    let moverRuns = true;
+    const cutAges = new Map<string, number>();
+    const sweepAt = (minutes: number) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now() + minutes * 60_000, holdsUpload: (id) => large.staging.holds(id),
+      dropUploads: (over) => large.staging.dropOver(over), over: async (c) => c.actor === mover.actor && !moverRuns }, cutAges);
+    const blocks = () => Promise.all(torn.map((t) => stored(t.d, t.id)));
+    await sweepAt(0);
+    const underWay = await blocks();
+    moverRuns = false;
+    await sweepAt(5);
+    const goesOn = torn.map((t) => large.staging.holds(t.id));
+    await sweepAt(66);
+    const moverEnded = await blocks();
+    large.staging.drop(torn[1].id);
+    await sweepLarge();
+    check("an upload that was cut ends with the first sweep after its transfer's name has ended, and its blocks go an hour later; another agent's goes on",
+      underWay.every((n) => n > 0) && moverEnded[0] === 0 && moverEnded[1] === underWay[1] && goesOn.join() === "false,true", { underWay, moverEnded, goesOn });
+    // The same once such a name has stored a whole file, for a daemon that started since and never held the upload.
+    const chatFile = bytesOf(200_000, 97), chatDigest = sha(chatFile), finished = await beginLarge(mover, chatFile.byteLength, chatDigest);
+    await send(mover, finished, chatFile);
+    await commitLarge(mover, finished);
+    const inStore = await stored(chatDigest, finished);
+    const restarted = (runs: boolean) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, holdsUpload: () => false, over: async (c) => c.actor === mover.actor && !runs }, new Map());
+    await restarted(true);
+    const whileItRuns = await stored(chatDigest, finished);
+    await restarted(false);
+    check("a large file that a transfer's name stored goes with the first sweep after that name has ended, record and blocks, also for a daemon that started since",
+      inStore === storedChunkCount(chatFile.byteLength) && whileItRuns === inStore && (await stored(chatDigest, finished)) === 0 && !(await metaPresent(chatDigest)), { inStore, whileItRuns, left: await stored(chatDigest, finished) });
+
     // The age of an upload that this daemon never held counts under one hold of the lease only.
     const awayBytes = bytesOf(150_000, 80), awayDigest = sha(awayBytes), minutes = (n: number) => n * 60_000, ages = new UnheldUploads();
     const blocksOfAnother = async () => {
@@ -607,6 +668,170 @@ try {
     const oneHourOn = await passAt(122);
     check("an upload of another daemon keeps its blocks until this one has held the lease for an hour without a break, also when it was seen before that; a new bind under the same hold does not start the hour again",
       seenFirst === 0 && whileAway === 0 && backAgain.every((n) => n === 0) && keptAway === 3 && oneHourOn === 1 && (await stored(awayDigest, onTheOther)) === 0, { seenFirst, whileAway, backAgain, keptAway, oneHourOn });
+
+    {
+      // Uploads of this daemon during which the lease goes to another one and comes back. Three chunks fill blocks 0; 1 and 2; 3 and 4.
+      const leaving = async (seed: number) => {
+        const all = bytesOf(300_000, seed), digest = sha(all), uploadId = await beginLarge(alice, all.byteLength, digest);
+        return {
+          digest, uploadId, commit: () => refusal(commitLarge(alice, uploadId)),
+          part: (seq: number) => refusal(large.putChunk(s)(ctx(alice, { uploadId, seq, data: Buffer.from(all.subarray(seq * 100_000, (seq + 1) * 100_000)).toString("base64") }))),
+        };
+      };
+      const away = async (meanwhile: () => Promise<unknown> = async () => {}) => { await binder.quiesce("the lease goes to another daemon"); await meanwhile(); s = scope(); };
+      const removedBy = (uploadId: string) => sweepOnce({ space, objects, kv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: Date.now, holdsUpload: (id) => id !== uploadId }, longAgo);
+
+      const lost = await leaving(82), lostSent = [await lost.part(0), await lost.part(1)];
+      await away(() => removedBy(lost.uploadId));
+      const lostNext = await lost.part(2), lostLeft = await stored(lost.digest, lost.uploadId), lostCommit = await lost.commit();
+      check("an upload whose blocks another daemon removed while it held the lease takes no further chunk, so none of its blocks stays behind, and it can't be committed",
+        lostSent.every((x) => x === "ok") && /not-executed/.test(lostNext) && /begin a new one/.test(lostNext) && lostLeft === 0 && /"not-found"/.test(lostCommit) && !(await metaPresent(lost.digest)), { lostSent, lostNext, lostLeft, lostCommit });
+
+      const full = await leaving(84), fullSent = [await full.part(0), await full.part(1), await full.part(2)];
+      await away(() => removedBy(full.uploadId));
+      const fullCommit = await full.commit();
+      check("an upload that had every block before another daemon removed them is refused at its commit, and no record names it",
+        fullSent.every((x) => x === "ok") && /not-executed/.test(fullCommit) && /were removed while another files service/.test(fullCommit) && !(await metaPresent(full.digest)), { fullSent, fullCommit });
+
+      const intact = await leaving(83), intactSent = [await intact.part(0)];
+      await away();
+      intactSent.push(...await Promise.all([intact.part(1), intact.part(2)]));
+      const intactCommit = await intact.commit();
+      if (intactCommit === "ok") await confirm(alice, "team.large", intact.digest);
+      check("an upload that lost no block while another daemon held the lease takes the chunks sent at once after that in their order, commits, and opens with the same bytes",
+        intactSent.every((x) => x === "ok") && intactCommit === "ok" && sha(await fetchAll(bob, "team.large", intact.digest)) === intact.digest, { intactSent, intactCommit });
+
+      // Block 2 is on its way when the hold ends. The other daemon removes blocks 0 and 1, and only then it lands.
+      const { putBlock: putNow, holdsBlock } = objects.uploads;
+      let landLate = (): void => {}, onTheWay = (): void => {};
+      const lateLanding = new Promise<void>((r) => { landLate = r; }), sentLate = new Promise<void>((r) => { onTheWay = r; });
+      const crossedFrom = Date.now(), crossed = await leaving(85), crossedTo = Date.now(), crossedSent = [await crossed.part(0)];
+      objects.uploads.putBlock = async (digest, id, index, block, guard, endsAt) => {
+        if (index !== 2) return putNow(digest, id, index, block, guard, endsAt);
+        guard("block 2");
+        onTheWay();
+        await lateLanding;
+        return putNow(digest, id, index, block, () => {}, endsAt);
+      };
+      const underWay = crossed.part(1);
+      await sentLate;
+      for (let t = 0; t < 5_000 && (await stored(crossed.digest, crossed.uploadId)) < 2; t += 10) await wait(10);
+      await away(() => removedBy(crossed.uploadId));
+      const following = crossed.part(2);
+      await wait(50);
+      landLate();
+      crossedSent.push(await underWay, await following);
+      objects.uploads.putBlock = putNow;
+      const crossedLeft = await stored(crossed.digest, crossed.uploadId), crossedCommit = await crossed.commit();
+      check("a block that lands after its hold of the lease ended does not stand for the blocks before it: the upload is over, nothing is sent after that block, and no record names it",
+        crossedSent[0] === "ok" && /"outcome":"unknown"/.test(crossedSent[1]!) && /not-executed/.test(crossedSent[2]!) && crossedLeft === 1 && crossedCommit !== "ok" && !(await metaPresent(crossed.digest)), { crossedSent, crossedLeft, crossedCommit });
+
+      // Now that block is there without a block 0. The other one is as an earlier version wrote it, without an end.
+      const endless = randomUUID().replaceAll("-", ""), endlessDigest = sha(bytesOf(10, 88));
+      await jetstream(nc).publish(uploadChunkSubject(space, endlessDigest, endless, UPLOAD_GROUP_CHUNKS + 904), new Uint8Array(1));
+      const ordinary = bytesOf(70_000, 89), ordinaryDigest = sha(ordinary), inMemory = await beginLarge(alice, ordinary.byteLength, ordinaryDigest);
+      await send(alice, inMemory, ordinary);
+      await commitLarge(alice, inMemory);
+      await confirm(alice, "team.large", ordinaryDigest);
+      const clock = { at: Date.now() }, started = new ArtifactObjects(nc, space, nc, () => clock.at);
+      const day = 24 * 60 * 60_000, from = clock.at, seenAfter = new Map<string, number>();
+      for (; clock.at < from + 4 * day; clock.at += 5 * 60_000)
+        for (const { uploadId } of await started.uploads.list())
+          if ((uploadId === crossed.uploadId || uploadId === endless) && !seenAfter.has(uploadId)) seenAfter.set(uploadId, clock.at - from);
+      const passOf = (at: number, unheld: Map<string, number>) => sweepOnce({ space, objects: started, kv, locks, fence: () => {}, emit: () => {}, now: () => at, holdsUpload: (id) => large.staging.holds(id) }, unheld);
+      const lateLeft: number[] = [];
+      for (const at of [crossedFrom + 59 * 60_000, crossedTo + 61 * 60_000]) { await passOf(at, new Map()); lateLeft.push(await stored(crossed.digest, crossed.uploadId)); }
+      check("a block that landed after its upload was removed is found without block 0 by a service that just started, and goes with the first pass after the end it carries",
+        seenAfter.has(crossed.uploadId) && lateLeft.join() === "1,0", { seenAfter: [...seenAfter], lateLeft });
+      const endlessYoung = await stored(endlessDigest, endless);
+      await passOf(Date.now(), longAgo);
+      check("such a block without an end waits for the hour of the passes and goes then",
+        seenAfter.has(endless) && endlessYoung === 1 && (await stored(endlessDigest, endless)) === 0, { seenAfter: [...seenAfter], endlessYoung });
+      check("after a full round of that search and those passes an ordinary file and a kept upload are whole and open with the same bytes",
+        (await subjects(chunkFilter(space, ordinaryDigest))) === 2 && sha(await fetchAll(bob, "team.large", ordinaryDigest)) === ordinaryDigest
+        && (await stored(intact.digest, intact.uploadId)) === 5 && sha(await fetchAll(bob, "team.large", intact.digest)) === intact.digest);
+
+      // The end of these three has passed. One is still held, a save of the second one's digest is under way.
+      const ended = async (seed: number) => {
+        const digest = sha(bytesOf(10, seed)), uploadId = randomUUID().replaceAll("-", "");
+        for (const i of [0, 1]) await objects.uploads.putBlock(digest, uploadId, i, new Uint8Array(1), () => {}, Date.now() - 60_000);
+        return { digest, uploadId };
+      };
+      const three = [await ended(90), await ended(91), await ended(92)];
+      await index.writeReservation(three[1]!.digest, alice, { deadline: Date.now() + ARTIFACT_RESERVATION_TTL_MS, reservationId: randomUUID() }, () => {});
+      const passHolding = async (held: string | undefined, at: number, unheld: Map<string, number>) => {
+        await sweepOnce({ space, objects: new ArtifactObjects(nc!, space, nc!), kv, locks, fence: () => {}, emit: () => {}, now: () => at, holdsUpload: (id) => id === held }, unheld);
+        return Promise.all(three.map((u) => stored(u.digest, u.uploadId)));
+      };
+      const overdue = await passHolding(three[0]!.uploadId, Date.now(), new Map()), released = await passHolding(undefined, Date.now() + lapse, longAgo);
+      check("an end that has passed takes no block of an upload that the service still holds, nor of one while a save of its digest is reserved, also right after a start",
+        overdue.join() === "2,2,0" && released.join() === "0,0,0", { overdue, released });
+
+      // A block that is the first one of a later group, and an upload that has its block 0 as well. The end of both has passed.
+      const past = Date.now() - 60_000, firstOfGroup = { digest: sha(bytesOf(10, 93)), uploadId: randomUUID().replaceAll("-", "") }, withBlock0 = { digest: sha(bytesOf(10, 94)), uploadId: randomUUID().replaceAll("-", "") };
+      for (const [u, i] of [[firstOfGroup, UPLOAD_GROUP_CHUNKS], [withBlock0, 0], [withBlock0, UPLOAD_GROUP_CHUNKS]] as const)
+        await objects.uploads.putBlock(u.digest, u.uploadId, i, new Uint8Array(1), () => {}, past);
+      // The search of this service begins at place 0.
+      const round = UPLOAD_GROUP_CHUNKS * 75_000, place0 = Math.ceil(Date.now() / round) * round, beginning = new ArtifactObjects(nc, space, nc, () => place0);
+      const named = (await beginning.uploads.list()).map((u) => u.uploadId), times = [firstOfGroup, withBlock0].map((u) => named.filter((id) => id === u.uploadId).length);
+      await sweepOnce({ space, objects: beginning, kv, locks, fence: () => {}, emit: () => {}, now: () => Date.now(), holdsUpload: (id) => large.staging.holds(id) }, new Map());
+      const groupLeft = await Promise.all([firstOfGroup, withBlock0].map((u) => stored(u.digest, u.uploadId)));
+      check("a block that is the first one of a later group is found without block 0 by a service that just started with its search at place 0, and goes after its end; an upload that has its block 0 as well is named once",
+        times.join() === "1,1" && groupLeft.join() === "0,0", { times, groupLeft });
+
+      // A full round of that search, with a pass every five minutes. The broker's answers are made up here.
+      const turning = new ArtifactObjects(nc, space, nc, () => clock.at), places: number[] = [];
+      const asking = (await (turning as unknown as { sweeperManager(): Promise<JetStreamManager> }).sweeperManager()).streams, realAsk = asking.info;
+      asking.info = async (_name, query) => {
+        const [group, place] = String((query as { subjects_filter?: string }).subjects_filter).split(".").slice(-2);
+        if (group === "*") places.push(Number(place));
+        return { state: { subjects: {} } } as unknown as Awaited<ReturnType<typeof realAsk>>;
+      };
+      await turning.uploads.list();
+      const caughtUp = places.splice(0).length, passes = UPLOAD_GROUP_CHUNKS * 75 / 300;
+      for (let pass = 0; pass < passes; pass++) { clock.at += 5 * 60_000; await turning.uploads.list(); }
+      asking.info = realAsk;
+      check("in a full round, three and a half days of passes, the search asks for each of the 4,096 places in a group once",
+        caughtUp === 8 && places.length === UPLOAD_GROUP_CHUNKS && new Set(places).size === UPLOAD_GROUP_CHUNKS && places.every((p) => p >= 0 && p < UPLOAD_GROUP_CHUNKS), { caughtUp, asked: places.length, places: new Set(places).size });
+
+      // The same search over passes that come late, stop half way or follow a sleep of this computer, and over a clock that was set back.
+      {
+        let at = place0, answers = Infinity;
+        const asked: number[] = [], uneven = new ArtifactObjects(nc, space, nc, () => at);
+        (await (uneven as unknown as { sweeperManager(): Promise<JetStreamManager> }).sweeperManager()).streams.info = async (_name, query) => {
+          const [group, place] = String((query as { subjects_filter?: string }).subjects_filter).split(".").slice(-2);
+          if (group === "*") { if (answers-- <= 0) throw new Error("no answer from the store"); asked.push(Number(place)); }
+          return { state: { subjects: {} } } as unknown as Awaited<ReturnType<typeof realAsk>>;
+        };
+        const look = async (later: number) => { const before = asked.length; at += later; await uneven.uploads.list().catch(() => {}); return asked.length - before; };
+        const minute = 60_000, first = await look(0), late = await look(60 * minute);
+        answers = 20; const cut = await look(60 * minute); answers = Infinity; const rest = await look(0);
+        const slept = [await look(2 * 24 * 60 * minute)]; while (slept.at(-1)! > 4) slept.push(await look(5 * minute));
+        const all = asked.length === 8 + (at - place0) / 75_000 && asked.every((place, i) => i === 0 || place === (asked[i - 1]! + 1) % UPLOAD_GROUP_CHUNKS);
+        const back = await look(-24 * 60 * minute), on = await look(5 * minute);
+        check("the search leaves no place out after a pass that comes an hour late, one that stops half way or two days of sleep, asks for 256 places at most in one pass, and goes on after the clock was set back",
+          [first, late, cut, rest].join() === "8,48,20,28" && all && Math.max(...slept) === 256 && back === 0 && on === 4, { first, late, cut, rest, all, slept, back, on });
+      }
+
+      // The store does not answer the question once.
+      let silent = 0;
+      objects.uploads.holdsBlock = async (digest, id, index) => { if (silent-- > 0) throw new Error("no answer from the store"); return holdsBlock(digest, id, index); };
+      const asked = await leaving(86), askedSent = [await asked.part(0), await asked.part(1)];
+      await away();
+      silent = 1;
+      askedSent.push(await asked.part(2), await asked.part(2));
+      const askedCommit = await asked.commit();
+      check("a chunk that comes while the store does not say whether the earlier blocks are there is refused not-executed and keeps the upload, which takes the same chunk again and commits",
+        askedSent[0] === "ok" && askedSent[1] === "ok" && /"unavailable"/.test(askedSent[2]!) && /not-executed/.test(askedSent[2]!) && askedSent[3] === "ok" && askedCommit === "ok", { askedSent, askedCommit });
+
+      const waited = await leaving(87), waitedSent = [await waited.part(0), await waited.part(1), await waited.part(2)];
+      await away();
+      silent = 1;
+      const waitedCommits = [await waited.commit(), await waited.commit()];
+      objects.uploads.holdsBlock = holdsBlock;
+      check("a commit that comes while the store does not say it is refused not-executed and keeps the upload, and the same commit goes through later",
+        waitedSent.every((x) => x === "ok") && /"unavailable"/.test(waitedCommits[0]!) && /not-executed/.test(waitedCommits[0]!) && waitedCommits[1] === "ok", { waitedSent, waitedCommits });
+    }
 
     // A commit cut between its reservation and its record, by a daemon that is gone.
     const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");
@@ -648,6 +873,45 @@ try {
     await sweepLarge(61 * 60_000, seen);
     check("an upload that this daemon does not hold loses its blocks once the passes have found it so for an hour, and not before",
       young.join() === "1,1" && (await stored(aloneDigest, alone)) === 0 && !seen.has(alone), { young, seen: [...seen] });
+
+    {
+      // A daemon that starts again and again finds no upload for an hour. Every pass here is the first one of its daemon.
+      const firstPassAt = (at: number) => sweepOnce({ space, objects, kv, locks, fence: () => {}, emit: () => {}, now: () => at, holdsUpload: (id) => large.staging.holds(id) }, new Map());
+      const beginElsewhere = async (size: number, seed: number) => {
+        const some = bytesOf(150_000, seed), digest = sha(some), from = Date.now();
+        const { uploadId } = await elsewhere.putBegin(s)(ctx(erin, { name: "l.bin", mediaType: "x/y", size, digest }));
+        await elsewhere.putChunk(s)(ctx(erin, { uploadId, seq: 0, data: Buffer.from(some.subarray(0, 90_000)).toString("base64") }));
+        return { digest, uploadId, from, to: Date.now() };
+      };
+      const left = await beginElsewhere(150_000, 101), leftAt: number[] = [await stored(left.digest, left.uploadId)];
+      for (const at of [left.from + minutes(59), left.to + minutes(61)]) { await firstPassAt(at); leftAt.push(await stored(left.digest, left.uploadId)); }
+      check("an upload that was cut loses its blocks with the first pass after its own end, also of a daemon that just started, and a kept one stays",
+        leftAt.join() === "1,1,0" && (await stored(crossingDigest, crossed)) === 3 && sha(await fetchAll(bob, "team.large", crossingDigest)) === crossingDigest, { leftAt });
+
+      // 2 GiB take 8,192 s at the slowest rate that is waited for, so this one ends 3 h 16 min after its begin.
+      const longer = await beginElsewhere(2 * 1024 ** 3, 102), longerAt: number[] = [];
+      for (const at of [longer.from + minutes(61), longer.from + minutes(195), longer.to + minutes(198)]) { await firstPassAt(at); longerAt.push(await stored(longer.digest, longer.uploadId)); }
+      check("the end of an upload has room for sending its declared size", longerAt.join() === "1,1,0", { longerAt });
+
+      // Blocks that an earlier version wrote carry no end, and one may be garbled.
+      const noEnd = randomUUID().replaceAll("-", ""), garbled = randomUUID().replaceAll("-", ""), endless = sha(bytesOf(10, 103)), soon = headers();
+      await objects.uploads.putBlock(endless, noEnd, 0, new Uint8Array(1), () => {});
+      soon.set("Cotal-Upload-Ends", "soon");
+      await jetstream(nc).publish(uploadChunkSubject(space, endless, garbled, 0), new Uint8Array(1), { headers: soon });
+      await firstPassAt(Date.now() + minutes(600));
+      const withoutEnd = [await stored(endless, noEnd), await stored(endless, garbled)];
+      await sweepLarge();
+      check("blocks whose first one names no readable end wait for the hour of the passes", withoutEnd.join() === "1,1" && (await stored(endless, noEnd)) + (await stored(endless, garbled)) === 0, { withoutEnd });
+
+      // Its end does not move, or the blocks could go before the upload does.
+      const ledger = new StagingLedger(3_000), again = "e".repeat(32);
+      ledger.begin(again, { caller: alice, name: "l.bin", mediaType: "x/y", size: 10, digest: endless, blockBytes: ARTIFACT_STORE_CHUNK_BYTES });
+      await wait(1_500);
+      const notYet = await refusal(ledger.commit(again, async () => { throw new Error("the lease is away"); }, () => true)), refusedAt = performance.now(), openAgain = ledger.own(again, alice) !== undefined;
+      while (ledger.own(again, alice) !== undefined && performance.now() - refusedAt < 10_000) await wait(20);
+      const lasted = performance.now() - refusedAt;
+      check("a commit that was refused before its first write leaves the upload open, and does not move its end", /the lease is away/.test(notYet) && openAgain && lasted < 2_500, { notYet, openAgain, lasted });
+    }
 
     // The sweep finds an upload by its first block, so the writes themselves have to keep that true.
     const { putBlock } = objects.uploads;

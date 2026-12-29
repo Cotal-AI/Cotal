@@ -586,6 +586,8 @@ const kinds = (evts: AguiEvent[]): Record<string, number> => {
   expect("a kind that holds an HTTP status shows it", shown({ responseStreamConnectionFailed: { httpStatusCode: 503 } }),
     { code: "server", source: "responseStreamConnectionFailed", message: "The model provider had an error (503)." });
   expect("a refused sign-in reads auth", shown({ httpConnectionFailed: { httpStatusCode: 401 } }), { code: "auth", source: "httpConnectionFailed", message: "The model provider refused the sign-in (401)." });
+  expect("a payment that is due reads billing", shown({ httpConnectionFailed: { httpStatusCode: 402 } }),
+    { code: "billing", source: "httpConnectionFailed", message: "The quota is used up or a payment is due (402)." });
   expect("too many requests read rate_limit", shown({ responseTooManyFailedAttempts: { httpStatusCode: 429 } }),
     { code: "rate_limit", source: "responseTooManyFailedAttempts", message: "The model provider limits the number of requests (429)." });
   expect("another refusal reads request", shown({ httpConnectionFailed: { httpStatusCode: 403 } }), { code: "request", source: "httpConnectionFailed", message: "The model provider refused the request (403)." });

@@ -18,6 +18,10 @@ export interface UserAuthLaunch {
   bearerCmd: string[];
   /** Private Manager attestation that this seat and its hosted Manager have the same owner. */
   managerOwnerMatch?: boolean;
+  /** The issuer and host have admitted this lifecycle to the dedicated Manager start profile. */
+  mediatedManagerIngress?: true;
+  /** The issuer and host have admitted this lifecycle to the dedicated file profile. */
+  mediatedArtifacts?: true;
 }
 
 /** The managed skills a launch starts with. */
@@ -470,6 +474,9 @@ export interface SavedSessionInfo {
    *  is unchanged, a different one after any write to it. It stays on the Manager's host. A Manager
    *  binds a handle to it and refuses the fork when the record's revision changed since the listing. */
   revision: string;
+  /** The bytes that {@link ConnectorSessions.exportFile} writes for the session at this revision. A row without it
+   *  can't move to another computer. No listing shows it: a Manager answers it to a person who asks to send it. */
+  size?: number;
   state: "saved" | "active" | "archived" | "unknown";
 }
 
@@ -493,6 +500,9 @@ export interface SavedSessionSource {
   readonly snapshot?: Uint8Array;
   /** One-shot live capture held open by the Manager until buildLaunch finishes. Never serialized. */
   readonly snapshotFile?: LocalForkSnapshotFile;
+  /** For a session that another computer sent: the folder there, which its messages name in place of {@link cwd}. It
+   *  stays on the Manager's host. */
+  readonly recordedCwd?: string;
 }
 
 export interface LocalForkSnapshotFile {
@@ -558,7 +568,34 @@ export interface ConnectorSessions {
    *  No launch or source write is allowed here. The Manager passes the captured source to the
    *  connector as one-shot launch input, with the same custody as a saved-session handle. */
   captureResume?(opts: SavedSessionListOpts & { id: string }): Promise<SavedSessionSource>;
+  /** Copy one listed session, at the store and revision it was listed at, byte for byte into an open
+   *  empty file, for a move to another computer. Reads the session in pieces and gives way to the
+   *  Manager's other work. Starts no model and changes no saved state. Rejects as {@link capture} does,
+   *  and when it can't read the session whole. */
+  exportFile?(opts: SavedSessionExportOpts): Promise<SavedSessionFile>;
+  /** Read a session file that another computer sent, whole, before anything is offered from it. Rejects one
+   *  that is not a whole session of this harness. A connector with it also launches a fork of that file: the
+   *  Manager hands it over as {@link SavedSessionSource.snapshotFile} under {@link RECEIVED_SESSION_STORE}. */
+  readReceived?(file: { fd: number; size: number; signal?: AbortSignal }): Promise<ReceivedSession>;
 }
+
+/** The store that a received session is listed at: this and the ID of its transfer. No harness has such a store. */
+export const RECEIVED_SESSION_STORE = "received:";
+
+export interface SavedSessionExportOpts extends SavedSessionCaptureOpts {
+  /** Where the bytes go: open for writing, empty and private. Closing it belongs to the Manager. */
+  fd: number;
+  /** Told how many bytes there are before the first one is written. A throw from it ends the copy. */
+  begin?: (size: number) => void;
+  signal?: AbortSignal;
+}
+
+/** The copy that {@link ConnectorSessions.exportFile} wrote: its size in bytes and its SHA-256 in hexadecimal digits. */
+export interface SavedSessionFile { size: number; sha256: string }
+
+/** What a received session file holds: the session's native id, the revision its launch checks the file against, and
+ *  the folder of the other computer that its messages name. */
+export interface ReceivedSession { sessionId: string; revision: string; recordedCwd: string }
 
 /** The listed session {@link ConnectorSessions.capture} reads. */
 export interface SavedSessionCaptureOpts extends SavedSessionListOpts {
@@ -582,6 +619,9 @@ export interface LaunchObstacle {
   readonly reason: string;
   /** The system's setting that is certainly in the way. Absent: nobody could tell, and a launch finds out. */
   readonly setting?: "windows-developer-mode";
+  /** What an administrator can run in a terminal to take the obstacle away, as it stands: the command, what it allows in one sentence, and
+   *  the command that takes it back. The desktop app shows them to be copied and never runs them, and only from Cotal's own connectors. */
+  readonly command?: { readonly run: string; readonly effect: string; readonly undo: string };
 }
 
 /** How a person installs the harness a connector runs, from its maker. It is data, cached in the
@@ -670,11 +710,11 @@ export interface Connector extends Extension {
   /** Return a host-specific refusal without taking action or writing anything. A defined `cwd`
    *  means a supervised Manager launch. `buildLaunch` must refuse the same conditions itself. */
   launchUnavailable?(opts?: Pick<LaunchOpts, "cwd" | "resume">): string | undefined;
-  /** What on this computer keeps every agent of this type from starting here, whatever the launch asks for. The desktop app shows it
-   *  before one is started. It asks only a connector that declares {@link setup}, once Cotal has set up its connectors. It speaks only of
-   *  this process's own account and environment, and reads without changing anything. No answer says only that nothing is known to be
-   *  in the way. It is no permission, and {@link launchUnavailable} still decides. */
-  launchObstacle?(): LaunchObstacle | undefined;
+  /** What on this computer keeps agents of this type from starting here with the options that Cotal starts them with by itself. The desktop
+   *  app shows it before one is started. It asks only a connector that declares {@link setup}, once Cotal has set up its connectors, and
+   *  names the programs it found. It speaks only of this process's own account and environment, and reads without changing anything. No
+   *  answer says only that nothing is known to be in the way. It is no permission, and the launch still decides. */
+  launchObstacle?(found?: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath">): LaunchObstacle | undefined | Promise<LaunchObstacle | undefined>;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
   /** Optional nonblocking builder for a Manager. It receives the same trusted input and honors
    *  `validateOnly`; direct launchers still use {@link buildLaunch}. */

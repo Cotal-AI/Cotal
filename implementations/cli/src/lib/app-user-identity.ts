@@ -445,6 +445,8 @@ async function provisionRequest(
       const message = `this conversation's previous identity is still retiring: ${(error as Error).message}. Connect again to retry it`;
       throw error instanceof ConversationRequestError ? new ConversationRequestError(message, error.retryable) : new Error(message);
     }
+    // The ended one may have replaced an approval that is gone. The next one is saved under the conversation's own name, where it is looked for.
+    if (!replaces) dir = join(root, primaryKey(target.space, session));
   }
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
@@ -724,7 +726,9 @@ function* savedSessionRecords(session: string | undefined, retiring = false): It
     if ((!isUserAppDir(dir) && !setAside) || !existsSync(join(dir, RECORD))) continue;
     let record: SavedIdentity;
     try { record = read(dir); } catch { continue; }
-    if (record.session === session && (setAside ? matchesUnconfirmed(entry, record) :
+    // An older version could save a request in the folder of an ended one that had replaced another. Only a disconnect takes it there, to end it.
+    const misplaced = retiring && !record.replaces;
+    if (record.session === session && (setAside ? matchesUnconfirmed(entry, record) : misplaced ||
         entry === (record.replaces ? replacementKey(record, record.replaces) : primaryKey(record.space, session))) &&
         (retiring || !record.proof || matchesResumeBinding(record, record.proof))) yield { dir, record };
   }

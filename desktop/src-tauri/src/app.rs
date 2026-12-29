@@ -1,4 +1,4 @@
-use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, running_requests::{self, RunningRequests, Stop}, DesktopRequest, NODE_SIDECAR};
+use crate::{browser_url, daemon_env_key, request_slots::{admit, RequestSlots}, running_requests::{self, RunningRequests, Stop}, waiting_bridge::{Installed, Unused, WaitingBridge}, DesktopRequest, NODE_SIDECAR};
 use crate::native_presence;
 use crate::first_paint::{FirstPaint, ShowAction};
 use crate::full_access::review;
@@ -11,7 +11,7 @@ use tauri::{
     AppHandle, Emitter, Manager, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_shell::{process::CommandEvent, ShellExt};
+use tauri_plugin_shell::{process::{CommandChild, CommandEvent}, ShellExt};
 
 const MAX_FRAME: usize = 64 * 1024;
 struct TrayStatus(MenuItem<tauri::Wry>);
@@ -20,12 +20,19 @@ struct SurfaceWord(std::sync::Mutex<String>);
 struct AgentCount(std::sync::Mutex<String>);
 struct TrayUpdate(MenuItem<tauri::Wry>);
 struct PaintState(std::sync::Mutex<FirstPaint>);
-struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::CommandChild)>>);
+struct ActiveWatch(std::sync::Mutex<Option<(u32, CommandChild)>>);
+
+/// A started bridge. It ends when the app lets go of it.
+struct Bridge { events: tauri::async_runtime::Receiver<CommandEvent>, child: CommandChild }
+impl Unused for Bridge {
+    fn quiet(&mut self) -> bool { matches!(self.events.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)) }
+}
 
 /// Ending the app must end its bridges. `kill_on_drop` runs only when the app exits on its own, and an
 /// update ends it from outside (the updater exits it; setup's running-app check terminates it), so a
 /// bridge would keep running the installation's own Node and hold its files while setup replaces them.
 /// Each bridge joins one job that ends when the app's last handle to it closes, however the app ends.
+/// One that still waits for its request joins with it. Until then it ends because its input closes.
 /// General requests allow service launchers to survive. Codex replacement keeps its children in a
 /// request-owned job so they also stop if the app drops the bridge before its normal cleanup.
 #[cfg(windows)]
@@ -121,11 +128,42 @@ fn app_version(app: AppHandle) -> String {
 /// The app is about to end or to be replaced. What runs only for its window ends first.
 pub(crate) fn end_own_programs(app: &AppHandle) {
     review::close(app);
+    end_waiting_bridge(app);
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
         if let Some((_, prev)) = active.take() {
             let _ = prev.kill();
         }
     }
+}
+
+/// An update replaces the files that a waiting bridge has open, so this returns once it has ended.
+pub(crate) fn end_waiting_bridge(app: &AppHandle) {
+    if let Some(bridge) = app.state::<WaitingBridge<Bridge>>().end() { let _ = bridge.child.kill(); }
+}
+
+fn window_focus(app: &AppHandle, focused: bool) {
+    app.state::<WaitingBridge<Bridge>>().focus(focused);
+    if focused { load_next_bridge(app); }
+}
+
+/// Loads the bridge for the window's next request, while the window has the focus and no update replaces the app.
+fn load_next_bridge(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(Ok(runtime)) = packaged_runtime(&app) else { return };
+        let Some(installed) = Installed::read(&runtime).filter(|installed| installed.came_with(&app.package_info().version.to_string())) else { return };
+        let start = || {
+            let (events, mut child) = packaged_node(&app).ok()?.args(bridge_words(&runtime)).spawn().ok()?;
+            // An empty first line says that the request comes later.
+            child.write(b"\n").ok()?;
+            Some(Bridge { events, child })
+        };
+        app.state::<crate::app_activity::Activity>().unless_replacing(|| app.state::<WaitingBridge<Bridge>>().fill(installed, start));
+    });
+}
+
+fn bridge_words(runtime: &std::path::Path) -> [String; 3] {
+    [runtime.join("dist").join("cotal.js").to_string_lossy().into_owned(), "daemon".into(), "desktop".into()]
 }
 
 /// The runtime this app brings, or what to answer while its setup isn't finished.
@@ -225,7 +263,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         );
     }
     #[cfg(all(windows, feature = "updater-e2e"))]
-    let hold_listing = if matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) }) {
+    let hold_listing = if matches!(request, DesktopRequest::AgentApps {}) {
         app.path().app_config_dir().ok().filter(|dir| {
             std::fs::rename(dir.join("desktop-hold-listing"), dir.join("desktop-listing-armed")).is_ok()
         })
@@ -236,26 +274,32 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
             std::fs::rename(dir.join("desktop-hold-service"), dir.join("desktop-service-armed")).is_ok()
         })
     } else { None };
-    let command = packaged_node(app)?;
     // Only the main-window command admits this request. The bridge isn't a public CLI action.
-    let command = if matches!(&request, DesktopRequest::AgentAppSignOut { .. }) {
-        command.env("COTAL_DESKTOP_MAIN_WINDOW", "1")
-    } else { command };
+    let main_window = matches!(&request, DesktopRequest::AgentAppSignOut { .. });
+    // What a bridge has to be given at its start, one that waits doesn't have.
+    let own_start = main_window;
     #[cfg(all(windows, feature = "updater-e2e"))]
-    let command = if hold_listing.is_some() {
-        command.args(["--import", "data:text/javascript,setTimeout(()%3D%3E%7B%7D%2C150000)"])
-    } else { command };
-    let command = command
-        .args([entry.to_string_lossy().as_ref(), "daemon", "desktop"]);
-    let (mut events, mut child) = command
-        .spawn()
-        .map_err(|_| "Part of Cotal couldn't start. Quit Cotal and open it again.")?;
+    let own_start = own_start || hold_listing.is_some();
+    let waiting = if own_start { None } else { app.state::<WaitingBridge<Bridge>>().take(Installed::read(&runtime).as_ref()) };
+    let Bridge { mut events, mut child } = match waiting {
+        Some(bridge) => bridge,
+        None => {
+            let command = packaged_node(app)?;
+            let command = if main_window { command.env("COTAL_DESKTOP_MAIN_WINDOW", "1") } else { command };
+            #[cfg(all(windows, feature = "updater-e2e"))]
+            let command = if hold_listing.is_some() {
+                command.args(["--import", "data:text/javascript,setTimeout(()%3D%3E%7B%7D%2C150000)"])
+            } else { command };
+            let (events, child) = command.args(bridge_words(&runtime)).spawn().map_err(|_| "Part of Cotal couldn't start. Quit Cotal and open it again.")?;
+            Bridge { events, child }
+        }
+    };
     let watch_pid = child.pid();
     #[cfg(windows)]
     let mut activity = _activity;
     #[cfg(windows)]
     let (read, cancelled) = {
-        let listing = matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) });
+        let listing = matches!(request, DesktopRequest::AgentApps {});
         if activity.is_some() && crate::app_activity::cancellable_read(&request) {
             let tracker = app.state::<crate::app_activity::Activity>();
             let process = bridge_job::Process::open(watch_pid);
@@ -322,6 +366,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         let _ = child.kill();
         return Err("The daemon client input closed.".into());
     }
+    load_next_bridge(app);
     let mut child = if is_watch {
         if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
             if let Some((_, prev)) = active.replace((watch_pid, child)) {
@@ -651,6 +696,7 @@ pub fn run() {
         .manage(review::Review::default())
         .manage(PaintState(std::sync::Mutex::new(FirstPaint::default())))
         .manage(ActiveWatch(std::sync::Mutex::new(None)))
+        .manage(WaitingBridge::<Bridge>::default())
         .manage(crate::app_activity::Activity::default())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_shell::init())
@@ -771,6 +817,7 @@ pub fn run() {
         // A page that loads again knows nothing of the question that was open.
         .on_page_load(|webview, load| if load.event() == tauri::webview::PageLoadEvent::Started { review::close(webview.app_handle()); })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(focused) = event { window_focus(window.app_handle(), *focused); }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 match native_presence::explain_close(window.app_handle()) {
@@ -788,6 +835,7 @@ pub fn run() {
                 }
                 let result = (|| -> tauri::Result<()> {
                     window.hide()?;
+                    window_focus(window.app_handle(), false);
                     review::close(window.app_handle());
                     let _ = window.emit("desktop-hidden", ());
                     #[cfg(target_os = "macos")]

@@ -8,7 +8,7 @@
  * native plugin tools — so the surface stays identical across adapters.
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { cotalToolSpecs, type ToolResult } from "./tool-specs.js";
+import { currentToolConfig, cotalToolSpecs, type ToolResult } from "./tool-specs.js";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { stalledInboxNotice } from "./tool-specs-inbox.js";
@@ -31,23 +31,36 @@ export function toolResultContent(r: ToolResult, structured = true) {
  *  hosting connector for outgoing feedback. `emptyInboxNote` describes a prior hook handoff
  *  only when an ordinary inbox read has no unread items. */
 export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined, inboxScope?: "pull-only"): void {
+  const handles = new Map<string, ReturnType<McpServer["registerTool"]>>();
   // No schemaless branch. Registering a tool WITHOUT an `inputSchema` is what let a no-argument
   // tool accept `{owner, actor}` and drop it: the host has nothing to check against, so it forwards
   // whatever arrived. Every spec now carries a closed object, empty ones included, and the host
   // refuses the extras for us.
-  for (const spec of cotalToolSpecs(config, source, env, undefined, emptyInboxNote)) {
-    server.registerTool(
-      spec.name,
-      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-      async (args: Record<string, unknown>, extra) => {
-        const input = inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args;
-        const result = toolResultContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
-        if (source === "claude-code" && spec.name !== "cotal_inbox") {
-          const notice = stalledInboxNotice(agent);
-          if (notice) result.content.push({ type: "text", text: notice });
-        }
-        return result;
-      },
-    );
-  }
+  const refresh = () => {
+    const specs = cotalToolSpecs(currentToolConfig(agent, config), source, env, undefined, emptyInboxNote);
+    const visible = new Set(specs.map(spec => spec.name));
+    for (const [name, handle] of handles) {
+      if (visible.has(name)) continue;
+      handle.remove();
+      handles.delete(name);
+    }
+    for (const spec of specs) {
+      if (handles.has(spec.name)) continue;
+      handles.set(spec.name, server.registerTool(
+        spec.name,
+        { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
+        async (args: Record<string, unknown>, extra) => {
+          const input = inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args;
+          const result = toolResultContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
+          if (source === "claude-code" && spec.name !== "cotal_inbox") {
+            const notice = stalledInboxNotice(agent);
+            if (notice) result.content.push({ type: "text", text: notice });
+          }
+          return result;
+        },
+      ));
+    }
+  };
+  refresh();
+  if (config.userAuth) agent.on("capabilities-changed", refresh);
 }

@@ -7,7 +7,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -36,9 +36,14 @@ function environment(at: Home, extra: Record<string, string>): NodeJS.ProcessEnv
     XDG_RUNTIME_DIR: join(at.dir, "run"), COTAL_NO_UPDATE_CHECK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", NODE_DEBUG_NATIVE: "COMPILE_CACHE", ...extra,
   });
 }
-/** One short command. `asked` says whether Node looked for a cache at all, `reused` how many modules it took from its files. */
+/** One short command. `asked` says whether Node looked for a cache at all, `reused` how many modules it took from its files. Node says so on
+ *  the error output, which goes to a file here: through a pipe some of these lines are lost when this side reads slowly. */
 function start(at: Home, extra: Record<string, string> = {}) {
-  const { status, stdout, stderr } = spawnSync(process.execPath, [cli, "--version"], { cwd: at.dir, env: environment(at, extra), encoding: "utf8", timeout: 120_000, maxBuffer: 64 * 1024 ** 2, windowsHide: true });
+  const lines = join(root, "error-output"), out = openSync(lines, "w");
+  let ran;
+  try { ran = spawnSync(process.execPath, [cli, "--version"], { cwd: at.dir, env: environment(at, extra), encoding: "utf8", timeout: 120_000, stdio: ["pipe", "pipe", out], windowsHide: true }); }
+  finally { closeSync(out); }
+  const { status, stdout } = ran, stderr = readFileSync(lines, "utf8");
   const count = (what: RegExp): number => stderr.match(what)?.length ?? 0;
   return { status, stdout, asked: /\[compile cache\] (?!Disabled)/.test(stderr), reused: count(/\.\.\. success, size=/g) - count(/ was rejected/g), stderr: stderr.split("\n").filter(line => !line.startsWith("[compile cache]")).join("\n") };
 }

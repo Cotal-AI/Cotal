@@ -52,7 +52,7 @@ function ThisComputer() {
       {presence.loaded && (
         <Row name="Open at login" title="Open at login" operation={login}
           actions={<Switch id="autostart" label="Open Cotal at login" on={presence.loginEnabled} onChange={on => void app.presence.setLogin(on)} />}>
-          {`Shows Cotal in your ${platform === "darwin" ? "menu bar" : "system tray"} after you sign in.`}
+          {`Shows Cotal in your ${platform === "darwin" ? "menu bar" : "system tray"} after you sign in to this computer.`}
           {presence.loginError && <span role="alert" className="block">{presence.loginError}</span>}
         </Row>
       )}
@@ -94,6 +94,8 @@ function Accounts() {
   const issue = signInFile(service.status?.signInFile);
   // How something ended is said also where the account is gone by then.
   const others = [...new Set([...Object.keys(all).filter(key => key.startsWith("account:")).map(key => key.slice("account:".length)), ...Object.keys(questions), ...Object.keys(outcomes)])].filter(provider => !known.has(provider));
+  // The form went away with the list, so it doesn't come back by itself.
+  useEffect(() => { if (unread) setAdding(undefined); }, [unread]);
   const close = () => setAdding(undefined), cloudListed = [...known, ...others].some(isCotalCloudIdp);
   return (
     <Group title="Accounts" action={!adding && !unread && <Button size="sm" variant="ghost" onClick={() => setAdding(cloudListed ? "server" : "cloud")}>Add account</Button>}>
@@ -101,7 +103,7 @@ function Accounts() {
       {!issue && unread && !accounts.some(({ message }) => message === unread) && <Row name="Saved accounts" title={surfaceOf("accounts-unread").title} media={<Mark tone="problem" />}>{unread}</Row>}
       {accounts.map(account => <Account key={account.idpUrl} account={account} />)}
       {others.map(provider => <Account key={provider} account={{ idpUrl: provider, mode: "none", hostSupport: "", spaces: [] }} />)}
-      {!unread && !accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in, and your spaces can run agents on this computer.</Row>}
+      {!unread && !accounts.length && !others.length && !adding && <Row name="Accounts" title="No account" actions={<Button size="sm" onClick={() => app.signIn(COTAL_CLOUD_IDP)}>Sign in</Button>}>Sign in to Cotal Cloud, and agents such as Claude Code and Codex can work on this computer. Your browser opens for that.</Row>}
       {adding === "cloud" && !unread && <AddCloud onServer={() => setAdding("server")} onClose={close} />}
       {adding === "server" && !unread && <Row name="Add account" title="Another Cotal server" below={<HostForm onClose={close} />} />}
     </Group>
@@ -118,7 +120,7 @@ function AddCloud({ onServer, onClose }: { onServer: () => void; onClose: () => 
       <Button size="sm" onClick={() => { onClose(); app.signIn(COTAL_CLOUD_IDP); }}>Sign in</Button>
       <Button size="sm" variant="ghost" onClick={onServer}>Use another server</Button>
       <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
-    </>}>Sign in, and your spaces can run agents on this computer.</Row>
+    </>}>Sign in, and agents can work on this computer for your spaces there. If your company or project runs its own Cotal server, choose Use another server.</Row>
   );
 }
 
@@ -193,7 +195,7 @@ function AppUpdates() {
 
 /** What each choice means here. A file that can't be opened has no record, so nobody can be asked about it. */
 const FULL_ACCESS = {
-  undecided: ["Not decided", "Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start, yours included, needs your yes here first."],
+  undecided: ["Not decided", "Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start with Full access, yours included, needs your yes here first."],
   allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflows that Cotal started on this computer still can."],
   never: ["Never", "Nobody can start Claude Code with Full access."],
   unreadable: ["The saved choice can't be read", "Nobody can start Claude Code with Full access until you choose again."],

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -14,11 +15,13 @@ process.env.COTAL_TELEMETRY = 'off';
 const directory = join(process.env.LOCALAPPDATA, 'CotalSetup');
 mkdirSync(directory, { recursive: true });
 let lastStep = 'entry';
+// How long the look at the new files took, for the log.
+let checkedMs;
 process.on('exit', code => {
   try {
     const file = join(directory, 'helper.log');
     const lines = existsSync(file) ? readFileSync(file, 'utf8').trimEnd().split('\n').slice(-199) : [];
-    lines.push(JSON.stringify({ mode, code, step: lastStep }));
+    lines.push(JSON.stringify({ mode, code, step: lastStep, ms: Math.round(performance.now()), checkedMs }));
     writeFileSync(file, `${lines.join('\n')}\n`);
   } catch { /* Diagnostics must not replace the helper's actual exit status. */ }
 });
@@ -186,7 +189,7 @@ function census(servicePid) {
     for (const row of rows) if (allowed.has(row.parentPid) && !allowed.has(row.pid)) { allowed.add(row.pid); changed = true; }
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
-  if (foreign.length) blocking = programs(foreign);
+  blocking = foreign.length ? programs(foreign) : undefined;
   if (foreign.length) throw Object.assign(new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`), { foreign });
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
   // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
@@ -196,6 +199,17 @@ function census(servicePid) {
   if (state) state.appBridges = appBridges(rows, launcher?.pid);
   // The launcher is the one installed cotal-desktop.exe that close-app must never end.
   if (state && launcher) state.launcher = { pid: launcher.pid, birth: launcher.birth };
+}
+/** A short command, such as `cotal status` in a terminal, ends by itself. So a program that setup may not end gets
+ *  some seconds before the refusal names it. Setup only looks again: it ends nothing here. */
+const CENSUS_GRACE_MS = 10_000;
+async function settle(look) {
+  const deadline = Date.now() + CENSUS_GRACE_MS;
+  for (;;) {
+    try { return look(); }
+    catch (error) { if (!error.foreign || Date.now() >= deadline) throw error; }
+    await delay(500);
+  }
 }
 function appBridges(rows, launcherPid) {
   const desktop = join(root, 'cotal-desktop.exe').toLowerCase();
@@ -321,6 +335,27 @@ function rollbackSentence(result) {
   if (result === 'unconfirmed') return ' The previous version is still installed. Its background service was started, but did not confirm it was ready.';
   return ' The previous version is still installed. Its background service was not running before the update, so it was left off.';
 }
+// Every file is compared with the list. A virus scanner reads a new file when it is first opened, and that is most of the time here: four
+// files at once take about half as long as one after the other, and more than four gain nothing.
+async function checkFiles(files) {
+  const began = Date.now();
+  let next = 0;
+  const check = async () => {
+    while (next < files.length) {
+      if (Date.now() >= began + 120_000) throw new Error('Checking the new files took longer than 2 minutes. Run the installer again.');
+      const file = files[next++];
+      if (typeof file.path !== 'string' || file.path.split(/[\\/]/).includes('..') || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error('The replacement runtime inventory contains an invalid path or digest.');
+      const bytes = await readFile(join(root, 'runtime', file.path));
+      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`The replacement runtime is incomplete at ${file.path}. Run the installer again.`);
+    }
+  };
+  try { await Promise.all(Array.from({ length: 4 }, check)); }
+  finally {
+    // The first problem ends the others too.
+    next = files.length;
+    checkedMs = Date.now() - began;
+  }
+}
 /** `quiet` returns what happened instead of writing a result, for a caller that writes its own. */
 async function finish(rollback = false, quiet = false) {
   lastStep = rollback ? 'rollback' : 'finish';
@@ -335,13 +370,7 @@ async function finish(rollback = false, quiet = false) {
   if (!rollback) {
     const manifest = JSON.parse(readFileSync(join(root, 'runtime', 'desktop-runtime.json'), 'utf8'));
     if (manifest.version !== targetVersion || !Array.isArray(manifest.files) || manifest.files.length === 0) throw new Error('The replacement runtime inventory is invalid. Run the installer again.');
-    const hashDeadline = Date.now() + 120_000;
-    for (const file of manifest.files) {
-      if (Date.now() >= hashDeadline) throw new Error('Runtime verification exceeded 120 seconds. Run the installer again.');
-      if (typeof file.path !== 'string' || file.path.split(/[\\/]/).includes('..') || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error('The replacement runtime inventory contains an invalid path or digest.');
-      const bytes = readFileSync(join(root, 'runtime', file.path));
-      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`The replacement runtime is incomplete at ${file.path}. Run the installer again.`);
-    }
+    await checkFiles(manifest.files);
   }
   state.phase = 'ready';
   write(stateFile, state);
@@ -426,14 +455,14 @@ try {
           if (error.code !== 'SEATS_ACTIVE') throw error;
           keeping = Number(/holds (\d+) active seat/.exec(error.message)?.[1] ?? 1);
         }
-        census(status.pid);
+        await settle(() => census(status.pid));
         // Unsupported old versions refuse rather than substituting task termination. Live seats are kept
         // only by a stop that retains their Managers; a service that cannot do that is refused, never stopped.
         retaining = keeping > 0;
         await request(retaining ? 'daemon-retain-stop' : 'daemon-stop');
         state.running = true;
       } else {
-        census();
+        await settle(() => census());
         if (native.instances !== 0) throw new Error('A native service instance exists without a readable listener. Run cotal daemon start and retry setup.');
       }
       write(stateFile, state);
@@ -450,7 +479,7 @@ try {
         socket.destroy(); socket = undefined;
         await waitDead();
       }
-    } else census();
+    } else await settle(() => census());
     state.phase = 'copying';
     // Drain may roll back only a handover this setup process prepared and has not copied over. Recovery
     // rewrites the handover without this mark, and a later setup run has another process id.

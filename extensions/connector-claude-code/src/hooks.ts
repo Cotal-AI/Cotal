@@ -15,7 +15,8 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { reportedCondition, type PresenceCondition, type PresenceConditionCode, type PresenceStatus } from "@cotal-ai/core";
+import { reportedCondition, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
+import { claudeFailure } from "./failure-condition.js";
 import {
   formatInjection,
   READ_TAKE_ROUNDS,
@@ -244,26 +245,10 @@ function failureText(ev: HookEvent): string | undefined {
   return undefined;
 }
 
-const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
-  rate_limit: "rate_limit",
-  overloaded: "overloaded",
-  authentication_failed: "auth",
-  oauth_org_not_allowed: "auth",
-  cloud_credential_error: "auth",
-  account_on_hold: "billing",
-  billing_error: "billing",
-  invalid_request: "request",
-  model_not_found: "model",
-  server_error: "server",
-  max_output_tokens: "context",
-  unknown: "failed",
-};
-
 /** Relay Claude Code's closed StopFailure vocabulary without reclassifying absent or unknown input. */
 function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
-  const source = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  return reportedCondition(source === undefined ? "failed" : (CLAUDE_FAILURE_CONDITIONS[source] ?? "failed"), { source });
+  return claudeFailure(ev.error);
 }
 
 /** The condition a Notification raises: approval for a permission prompt, input when Claude needs an
