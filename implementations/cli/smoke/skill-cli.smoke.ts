@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { SKILL_REPORT_FORMAT, type SelectedSkills, type SkillReport } from "@cotal-ai/core/agent-selection";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
-import { changeSeatSkills, FROM_CLOUD_NOTICE, prepareSeatSkills, readSeatSelection, recordMesh, spaceSegment } from "@cotal-ai/workspace";
+import { changeSeatSkills, daemonManagerRoot, FROM_CLOUD_NOTICE, prepareSeatSkills, readSeatSelection, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { fixture } from "../../../packages/core/smoke/skill-fixture.js";
 import { promisify } from "node:util";
@@ -29,7 +29,7 @@ const run = (...words: string[]) => JSON.parse(execFileSync(process.execPath, co
 function serviceAgents(local: string) {
   const daemon = join(process.env.COTAL_HOME!, "daemon");
   const start = (agent: string, space: string) => {
-    const workspaceRoot = join(daemon, spaceSegment(space), "manager"), lifecycleUid = mintLifecycleUid();
+    const workspaceRoot = daemonManagerRoot(space, process.env.COTAL_HOME!), lifecycleUid = mintLifecycleUid();
     mkdirSync(workspaceRoot, { recursive: true });
     prepareSeatSkills({ workspaceRoot, lifecycleUid, agent, space, choice: { skills: ["general-skills/hand-over-work"] } });
     return lifecycleUid;

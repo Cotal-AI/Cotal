@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { rejectionText, type Command, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { selectedSkills, type AgentSelection, type ChoiceValue, type SelectedSkills, type SelectionChange, type SkillReport } from "@cotal-ai/core/agent-selection";
 import {
-  canonicalRoot, changeSeatSkills, CommandFailure, findCotalRoot, homeCotalDir, jsonFlag, localSkillAgents, operatingModelChange,
+  canonicalRoot, changeSeatSkills, CommandFailure, daemonManagerFolder, findCotalRoot, homeCotalDir, jsonFlag, localSkillAgents, operatingModelChange,
   parsePackageReference, pinSkillReferences, plainFlag, presentationOf, readMeshRegistry, readPreparedSpaces,
   readSeatSelection, readSeatSkillReport, spaceFromSegment, storedPackage, writeResult, type Report,
 } from "@cotal-ai/workspace";
@@ -43,8 +43,8 @@ function choiceValue(text: string): ChoiceValue {
 
 /** The folders the background service runs its spaces from. No mesh record names them. */
 function serviceRoots(): string[] {
-  const daemon = join(homeCotalDir(), "daemon");
-  try { return readdirSync(daemon).filter((name) => spaceFromSegment(name) !== undefined).map((name) => join(daemon, name, "manager")); }
+  const home = homeCotalDir();
+  try { return readdirSync(join(home, "daemon")).filter((name) => spaceFromSegment(name) !== undefined).map((name) => daemonManagerFolder(name, home)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
 }
 
