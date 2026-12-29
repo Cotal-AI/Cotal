@@ -1,15 +1,15 @@
 /**
  * A daemon whose startup ownership check was replaced must still activate a newer installed version.
  *
- * The daemon checks once at start whether its recorded native service owns it. A request that needs
+ * The daemon checks at start whether its recorded native service owns it. A request that needs
  * the answer while that check is unfinished replaces it with a new check. This suite starts the
  * shipped daemon from a private copy of the package, lets that replacement happen, then changes the
  * copy's version and reads the one line the daemon's version watcher prints for the new version.
  *
- * Three cells, each with a daemon of its own. The control sends nothing. The second sends a stop
+ * Four cells, each with a daemon of its own. The control sends nothing. The second sends a stop
  * prepare with no commit during the unfinished startup check. The third sends the desktop app's read
- * of its app list, which the daemon answers only after asking who owns it. `--startup-unknown` runs
- * one more daemon whose startup check fails and prints what the watcher does; it grades nothing.
+ * of its app list, which the daemon answers only after asking who owns it. The fourth's startup check
+ * fails, and the daemon has to ask again by itself, a minute later.
  * Each daemon is stopped as soon as the watcher's line is read, before any activation runs.
  *
  * Run: pnpm smoke:daemon-ownership-rearm   (Linux only)
@@ -84,10 +84,10 @@ async function drive(mode: Mode, root: string, running: { child?: ChildProcess; 
   writeFileSync(unitPath, source, { mode: 0o600 });
   writeFileSync(join(paths.state, "service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
   // The stand-in for systemctl answers the one read the ownership check makes, after 1.2 s. In the
-  // startup-unknown mode it fails every call, so the startup check ends unknown.
-  const marker = join(root, "native-started"), count = join(root, "calls");
+  // startup-unknown mode it fails until `answers` exists, so the startup check ends unknown.
+  const marker = join(root, "native-started"), count = join(root, "calls"), answers = join(root, "answers");
   const fails = mode === "startup-unknown";
-  writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst fs=require('node:fs');if(process.argv.slice(2).join(' ')!=='--user show-environment')process.exit(99);fs.appendFileSync(${JSON.stringify(count)},'query\\n');fs.writeFileSync(${JSON.stringify(marker)},'started');setTimeout(()=>{if(${fails})process.exit(1);console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});},1200);\n`, { mode: 0o700 });
+  writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst fs=require('node:fs');if(process.argv.slice(2).join(' ')!=='--user show-environment')process.exit(99);fs.appendFileSync(${JSON.stringify(count)},'query\\n');fs.writeFileSync(${JSON.stringify(marker)},'started');setTimeout(()=>{if(${fails}&&!fs.existsSync(${JSON.stringify(answers)}))process.exit(1);console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});},1200);\n`, { mode: 0o700 });
   const seed = join(config, "cotal/seed");
   mkdirSync(seed, { recursive: true, mode: 0o700 });
   writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: version }), { mode: 0o600 });
@@ -154,8 +154,12 @@ async function drive(mode: Mode, root: string, running: { child?: ChildProcess; 
       setup = owned;
     } else {
       const unknown = await seen("native ownership unknown: ", 10_000);
-      check("startup unknown setup: the startup check ended unknown and nothing asked again", unknown && !output.includes("native ownership owned"), { ownership: ownership() });
-      setup = unknown;
+      const status = await queryDaemon({ paths }), update = status.ok ? status.result.update : undefined;
+      check("startup unknown setup: the startup check ended unknown, and the status says that it is being checked", unknown && !output.includes("native ownership owned") && update?.automatic === true && update.lastResult === "verifying native service ownership", { ownership: ownership(), update });
+      writeFileSync(answers, "");
+      const owned = await seen("native ownership owned: verified", 90_000), later = await queryDaemon({ paths });
+      check("startup unknown: the daemon asks again by itself and is the installed one", owned && later.ok && later.result.update?.automatic === true && later.result.update.lastResult !== "verifying native service ownership", { ownership: ownership() });
+      setup = unknown && owned;
     }
     if (!setup) notReached(`${mode}: the watcher's line for the newer version`, "the setup above did not hold");
     else {
@@ -165,19 +169,16 @@ async function drive(mode: Mode, root: string, running: { child?: ChildProcess; 
       else {
         const reason = watcherReason();
         console.log(`  INFO the watcher's reason: ${reason}`);
-        if (mode === "startup-unknown") console.log(`  INFO measured only: with an unknown startup check and no later check, the watcher ${reason === "verifying" ? "goes on to verify the new version" : "does not activate the new version"}`);
-        else check(`${mode}: the watcher goes on to verify the newer version`, reason === "verifying", { reason });
+        check(`${mode}: the watcher goes on to verify the newer version`, reason === "verifying", { reason });
       }
     }
   }
 }
 
-if (process.argv.includes("--startup-unknown")) await cell("startup-unknown");
-else {
-  await cell("control");
-  await cell("early-prepare");
-  await cell("early-app-read");
-  // A cell that was not reached prints no result, so the count is what shows it.
-  check("every cell ran (6 expected)", passed() + failed() === 6, { ran: passed() + failed() });
-}
+await cell("control");
+await cell("early-prepare");
+await cell("early-app-read");
+await cell("startup-unknown");
+// A cell that was not reached prints no result, so the count is what shows it.
+check("every cell ran (9 expected)", passed() + failed() === 9, { ran: passed() + failed() });
 finish();

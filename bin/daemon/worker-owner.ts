@@ -512,7 +512,8 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
     if (method === "initialized") return initialized(peer);
     if (method === "owned") {
       const owner = await stopAllowed?.();
-      return owner === true || (typeof owner === "object" && owner.state === "owned");
+      // A worker of an earlier version reads everything but `true` as a no.
+      return typeof owner === "object" ? owner.state === "unknown" ? "unknown" : owner.state === "owned" : owner === true;
     }
     if (method === "manager") {
       const [, slug, launch, frame] = args;
