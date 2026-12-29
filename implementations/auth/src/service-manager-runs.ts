@@ -88,7 +88,7 @@ function runReads(deps: ManagerRunDeps): AuthAuthorityPlane["answerManagerRunRea
     readAdmission: (runId: string) => readCancellationAdmission(recordsJsm, space, "manager", runId),
     readRunState: async (runId: string) => (await readRunRecord(await openRecordsBucket(remoteIssuer.nc, space), "manager", runId))?.status?.value.state,
     readLifecycle: (owner: string, actor: string) => readLifecycleHeadForOperation(barrierReg, owner, actor),
-    readChannel: runChannelReader(deps), bound: boundReads(),
+    readChannel: runChannelReader(deps), bound: boundReads(), refuseIfFenced: deps.refuseIfFenced,
   };
   return async ({ request, ...holder }) => {
     deps.refuseIfFenced();

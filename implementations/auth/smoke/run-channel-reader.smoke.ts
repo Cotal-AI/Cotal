@@ -72,7 +72,7 @@ async function answerCells(): Promise<Through> {
     readAdmission: async (asked) => { if (asked !== runId) throw new EpEnvelopeError("permission-denied", `no admission for ${asked}`); return view(); },
     readRunState: async () => "running",
     readLifecycle: async () => ({ mapping: { lifecycleUid: starter.lifecycleUid!, state: "active" } }),
-    resolvePluginChannelState: async () => ({ enabled: false }), readChannel: async () => page, bound: boundReads(), ...over,
+    resolvePluginChannelState: async () => ({ enabled: false }), readChannel: async () => page, bound: boundReads(), refuseIfFenced: () => {}, ...over,
   });
   const ask = (over: Partial<RunReadHost> = {}, read: Record<string, unknown> = {}, body: Record<string, unknown> = {}, from = owner) =>
     outcomeOf(answerRemoteRunRead(host(over), from, request(read, body)));
@@ -113,6 +113,17 @@ async function answerCells(): Promise<Through> {
   let reads = 0;
   const gone = await ask({ readRunState: async () => ++reads === 1 ? "running" : down() });
   check("a run record that cannot be read before the answer: no message", said(gone) === "unavailable" && heard(gone) === "no answer", gone);
+
+  // A service that found a fault or closes gives nothing out, also when it had the messages already.
+  for (const when of ["after the last message", "while the right is asked again"]) {
+    let fenced = false, states = 0;
+    const outcome = await ask({
+      refuseIfFenced: () => { if (fenced) throw new EpEnvelopeError("unavailable", "the auth service is momentarily unavailable"); },
+      readChannel: async () => { fenced = when === "after the last message"; return page; },
+      readRunState: async () => { if (++states === 2) fenced = true; return "running"; },
+    });
+    check(`a service that closes ${when}: unavailable, no message and no place`, fenced && said(outcome) === "unavailable" && heard(outcome) === "no answer", outcome);
+  }
 
   // What cannot be read is never a no.
   const unreadable: [string, Partial<RunReadHost>][] = [

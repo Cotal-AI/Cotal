@@ -47,6 +47,8 @@ export interface RunReadHost {
   resolvePluginChannelState: (space: string) => Promise<{ enabled: boolean }>;
   readChannel: ReadRunChannel;
   bound: BoundRead;
+  /** Refuses as `unavailable` once the service found a fault or closes. */
+  refuseIfFenced: () => void;
 }
 
 /** One channel read for an admitted run (SPEC 14.8). What the host cannot read is `unavailable`, never a no. */
@@ -64,7 +66,10 @@ export async function answerRemoteRunRead(host: RunReadHost, owner: string, requ
   return host.bound(owner, runId, async () => {
     const page = await host.readChannel(route, { after, waitMs, limit }).catch((error: unknown) => { throw unreadable("the channel's stream", error); });
     // The right may have gone since. What was read leaves the host only on a yes given now.
-    return await authorizedRoute(host, owner, r) === undefined ? { ...answer, authorized: false } : { ...answer, authorized: true, ...page };
+    const may = await authorizedRoute(host, owner, r) !== undefined;
+    // So may the service itself: a read is open for as long as ten seconds.
+    host.refuseIfFenced();
+    return may ? { ...answer, authorized: true, ...page } : { ...answer, authorized: false };
   });
 }
 
