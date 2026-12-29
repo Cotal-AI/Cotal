@@ -1236,7 +1236,7 @@ async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, wo
     if (refuseStop && !reply.ok && reply.code === "OPERATION_UNKNOWN") {
       const second = await manager.wake(name);
       const stop = await manager["opStop"]({ name }, "operator", true);
-      const held = `${name}'s wake process has not confirmed exit; custody was kept`;
+      const held = `${name}'s process has not confirmed exit; custody was kept`;
       check("Cell 22j: a post-start fault without exit proof keeps custody and blocks wake and stop",
         reply.outcome === undefined && reply.error === `${expectedCause}; custody was kept because exit was not confirmed (${stopRefusal})` &&
         state === "waking" && keeper === undefined && childStatus === "running" && childStart !== undefined &&
@@ -1950,14 +1950,34 @@ async function checkFullAccessWake(manager: Manager, peer: CotalEndpoint, provid
   }
 }
 
-async function wakeCrashHost(): Promise<void> {
-  const [workspaceRoot, space, servers, custodyRoot] = process.argv.slice(2);
+interface CrashEvent {
+  pid?: number;
+  start?: string;
+  reference?: NonNullable<AgentHandle["reference"]>;
+  lifecycleUid?: string;
+  result?: unknown;
+}
+
+/** Runs a Manager that the suite kills: during the sleep of `sleeper` when one is named, otherwise during a wake. */
+async function runCrashHost(): Promise<void> {
+  const [workspaceRoot, space, servers, custodyRoot, sleeper] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
   await manager.start();
   // Keep the real Pi writer and its PTY alive when the Manager dies.
   const custodian = new CustodialPtyRuntime(custodyRoot!);
   const spawn = manager["spawnCustodied"].bind(manager);
   manager["spawnCustodied"] = (_runtime, name, spec, cwd, custody) => spawn(custodian, name, spec, cwd, custody);
+  if (sleeper) {
+    manager["runtimeFor"] = () => custodian;
+    const spawned = await manager.startAgent({ name: sleeper, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(spawned.ok, JSON.stringify(spawned));
+    const { handle, lifecycleUid } = manager["agents"].get(sleeper)!;
+    // The Manager is ended here: the sleep is recorded and the process was not stopped yet.
+    handle.stop = () => { process.send!({ pid: handle.pid, start: handle.pid && processStartToken(handle.pid), reference: handle.reference, lifecycleUid }); };
+    handle.waitForExit = () => new Promise(() => {});
+    process.send!({ result: await manager.sleep(sleeper) });
+    return;
+  }
   const awaitReadiness = manager["awaitReadiness"].bind(manager);
   manager["awaitReadiness"] = async (...args) => {
     const ready = await awaitReadiness(...args);
@@ -1971,8 +1991,61 @@ async function wakeCrashHost(): Promise<void> {
   await manager.stop({ withAgents: true });
 }
 
+/** A Manager that ends between the sleep record and the exit of the agent's process. */
+async function checkCrashDuringSleep(workspace: string, space: string, servers: string, cotalHome: string): Promise<void> {
+  const name = "crash-sleeper";
+  writePersona(workspace, name);
+  const custodyRoot = makeSeatRoot("crash-sleep-");
+  const custody = new CustodialPtyRuntime(custodyRoot);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+  const host = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), workspace, space, servers, custodyRoot, name], {
+    env: { ...env, COTAL_HOME: cotalHome, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const hostExit = new Promise((resolveExit) => host.once("exit", resolveExit));
+  let event: CrashEvent | undefined;
+  host.on("message", (value) => { event ??= value as CrashEvent; });
+  try {
+    await until(() => event, 60_000);
+  } finally {
+    host.kill("SIGKILL");
+    await hostExit;
+  }
+  assert.ok(event?.pid && event.start && event.reference, `the sleep never reached its stop: ${JSON.stringify(event)}`);
+  const running = () => {
+    const fields = processStatFields(event!.pid!);
+    return fields !== undefined && fields[19] === event!.start && fields[0] !== "Z" && fields[0] !== "X";
+  };
+  const manager = new FixtureManager({ space, servers, runtime: "pty", workspaceRoot: workspace });
+  let reaped = false;
+  const reap = async () => {
+    if (reaped) return;
+    reaped = true;
+    assert.equal((await custody.reap(event!.reference!)).outcome, "reaped");
+  };
+  try {
+    await manager.start();
+    const before = running();
+    const wake = await manager.wake(name);
+    const second = manager["agents"].has(name);
+    const stop = second ? undefined : await manager["opStop"]({ name }, "operator", true);
+    check("a Manager that ended during a sleep leaves no second process for the agent",
+      before && running() && !second && !wake.ok && wake.code === "OPERATION_UNKNOWN" && stop?.ok === false && stop.code === "OPERATION_UNKNOWN" &&
+        readSeatRecord(workspace, space, name)?.agent.identity.lifecycleUid === event.lifecycleUid, { before, running: running(), second, wake, stop });
+    await reap();
+    const again = second ? wake : await manager.wake(name);
+    check("and the agent wakes once that process has exited",
+      !second && !running() && again.ok && (again.data as { lifecycleUid?: string }).lifecycleUid === event.lifecycleUid &&
+        manager["agents"].get(name)?.handle.status() === "running", again);
+  } finally {
+    await reap().catch((error: unknown) => shutdownErrors.push(error));
+    await manager["opStop"]({ name }, "operator", true);
+    await manager.shutdown(true);
+    rmSync(custodyRoot, { recursive: true, force: true });
+  }
+}
+
 if (process.send && process.env.COTAL_SLEEP_SMOKE_CRASH_HOST === "1") {
-  await wakeCrashHost();
+  await runCrashHost();
   process.exit(0);
 }
 
@@ -2749,7 +2822,7 @@ try {
         check("Cell 22i: wake and stop refuse after an ambiguous start and do not attempt a second process",
           second?.ok === false &&
           second.code === "OPERATION_UNKNOWN" &&
-          second.error === "ambiguous-seat's wake process has not confirmed exit; custody was kept" &&
+          second.error === "ambiguous-seat's process has not confirmed exit; custody was kept" &&
           stop?.ok === false && stop.code === "OPERATION_UNKNOWN" &&
           wakeStarts === 1 &&
           readSeatRecord(staticWs, staticSpace, "ambiguous-seat")?.state === "waking",
@@ -2874,8 +2947,8 @@ try {
       env: { ...cleanEnv, COTAL_HOME: sandboxCotalHome, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
     });
     const crashExit = new Promise((resolveExit) => crashHost.once("exit", resolveExit));
-    let crashEvent: { pid?: number; start?: string; reference?: NonNullable<AgentHandle["reference"]>; result?: unknown } | undefined;
-    crashHost.on("message", (value) => { crashEvent = value as typeof crashEvent; });
+    let crashEvent: CrashEvent | undefined;
+    crashHost.on("message", (value) => { crashEvent = value as CrashEvent; });
     let transitionRecorded = false;
     try {
       assert.ok(await until(() => crashEvent, 45_000), "wake never reached process readiness");
@@ -2913,6 +2986,9 @@ try {
       rmSync(crashCustodyRoot, { recursive: true, force: true });
     }
     await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
+    await mgr.shutdown(false);
+    mgr = undefined;
+    await checkCrashDuringSleep(staticWs, staticSpace, staticBroker.servers, sandboxCotalHome);
   } finally {
     await provEp?.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
@@ -3425,7 +3501,7 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-const EXPECTED_SHUTDOWNS = 6; // Cell 27 shares the existing static Manager restart.
+const EXPECTED_SHUTDOWNS = 7; // Cell 27 shares the existing static Manager restart.
 check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownsChecked === EXPECTED_SHUTDOWNS && shutdownErrors.length === 0,
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
@@ -3436,7 +3512,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 171;
+const EXPECTED_CHECKS = 173;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

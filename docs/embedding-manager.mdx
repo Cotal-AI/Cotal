@@ -100,7 +100,9 @@ sleep before touching the process if it cannot establish the expiry or there are
 minutes available. A sleep that is refused after the agent paused for it lets the agent go on. If the
 agent does not confirm that, the reply is `OPERATION_UNKNOWN` and says so. On a local user-auth mesh,
 the auth service reads the expiry from its existing lifecycle registry. On restart, the Manager
-restores sleeping seats without launching them. A failed
+restores sleeping seats without launching them. If the Manager ended while it put an agent to sleep,
+the next one first checks that the agent's process has exited. While it still runs, wake and stop
+refuse with `OPERATION_UNKNOWN`, so no second process starts for the agent. A failed
 wake can return a seat to sleep when the Manager proves no process started or proves that the
 process it started has exited. If the record is `waking`, no process started, and writing it back to
 `asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. When a wake fails after

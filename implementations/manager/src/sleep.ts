@@ -455,7 +455,7 @@ export class ManagerSleep {
 
   private restoreInterruptedWake(entry: AsleepSeatEntry): boolean {
     if (interruptedWakeState(entry.record) !== "ended") {
-      console.error(`! ${entry.name}: wake was interrupted and its process is not proved gone; keeping custody without a presence keeper`);
+      console.error(`! ${entry.name}: its sleep or wake was interrupted and its process is not proved gone; keeping custody without a presence keeper`);
       return false;
     }
     this.settleFailedPlacement(entry);
@@ -575,7 +575,7 @@ export class ManagerSleep {
         userOwner: sleeping.record.agent.identity.mode === "user" ? sleeping.record.agent.identity.owner : undefined,
       }, callerOpts);
       if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
-      if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s wake process has not confirmed exit; custody was kept` };
+      if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s process has not confirmed exit; custody was kept` };
       const { at, sessionId, wakeBy } = sleeping.record.sleep;
       return { ok: true, data: { name, lifecycleUid: sleeping.record.agent.identity.lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
     }
@@ -774,9 +774,12 @@ export class ManagerSleep {
       return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not record ${a.name}'s conversation: ${privateSessionError(error, quiesced.sessionId)}`, outcome: "not-executed" });
     }
     const resumeAgent: ManagerResumeAgent = { ...baseEntry, launch: { ...baseEntry.launch, sessionId: quiesced.sessionId } };
+    // As during a wake, the record names the process that may still run. It says `asleep` only after that process has exited.
+    const running = launchEvidence(a.handle);
     const currentRecord: AsleepSeatRecord = {
       version: "cotal-seat-record/v2",
-      state: "asleep",
+      state: "waking",
+      wakeProcess: { ...running.launchProcess, boot: running.launchBoot, host: running.launchHost, workReference: running.launchWorkReference },
       instanceId: this.state.managerInstanceId!,
       ...(a.restart?.policy ? { supervise: a.restart.policy } : {}),
       crashes: a.restart?.crashes ?? [],
@@ -855,6 +858,9 @@ export class ManagerSleep {
 
     this.m["agents"].delete(a.name);
     this.asleep.set(a.name, entry);
+    // If this write fails, the next wake or stop proves the exit from the record and writes it again.
+    try { this.markAsleep(entry); }
+    catch (error) { console.error(`! ${a.name}: could not record it as asleep: ${rejectionText(error)}`); }
     this.m["servePlane"].sessionPlane?.endForTarget(a.name, a.lifecycleUid, "process-exit");
     await keeper.startHeartbeat().catch((err) => console.error(`! ${a.name}: presence-keeper initial heartbeat failed: ${rejectionText(err)}`));
     return {
@@ -906,7 +912,7 @@ export class ManagerSleep {
     const denied = await this.authorizeSeatTarget({ name, spawner: entry.record.agent.spawner, userOwner }, callerOpts);
     if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
     if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live))
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s wake process has not confirmed exit; custody was kept` };
+      return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s process has not confirmed exit; custody was kept` };
 
     const sleepInfo = entry.record.sleep;
     const now = Date.now();
@@ -1075,7 +1081,7 @@ export class ManagerSleep {
     }
     const live = this.m["agents"].get(entry.name);
     if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live)) {
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name}'s wake process has not confirmed exit; custody was kept` };
+      return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name}'s process has not confirmed exit; custody was kept` };
     }
     const processRefusal = entry.record.stopped ? await this.proveStoppedExecutions(entry, "remove", graceful) : undefined;
     if (processRefusal) return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name} remains held: ${processRefusal}` };
