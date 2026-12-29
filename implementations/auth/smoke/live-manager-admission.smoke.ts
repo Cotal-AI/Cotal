@@ -1,10 +1,13 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { headers } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
 import { contractDigest, epRequestSubject, mintLifecycleUid, principalKey, REQUEST_INFO_HEADER } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { makeLiveManagerAdmission } from "../src/live-manager-admission.js";
 import type { ServiceLiveRights } from "../src/service-live-rights.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const space = "live_manager_fixture";
 const owner = `u_${"a".repeat(26)}`;
 const actor = "recipient", uid = mintLifecycleUid();
@@ -51,3 +54,4 @@ await assert.rejects(admission("live-spawn", subject, owner), refusal("permissio
 await assert.rejects(admission(command, subject, `u_${"b".repeat(26)}`), refusal("permission-denied"));
 await assert.rejects(makeLiveManagerAdmission(space, `A${"B".repeat(55)}`, source, rights, claims)(command, subject, owner), refusal("permission-denied"));
 console.log("PASS: dedicated Manager admission pins attribution and generation, shares the replay claim, and rechecks at mutation");
+emitSentinel({ passed: counted.cells(), failed: 0 });

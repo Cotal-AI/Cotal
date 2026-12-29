@@ -89,7 +89,7 @@ Omit `--variant` if you want the default. The model list isn't a launch guarante
 
 If OpenCode stops listing the model after the launch, the agent's next turn ends with Model unavailable and the agent shows a model condition.
 
-Cotal waits two minutes for the agent's Cotal session. On OpenCode 1 the first agent can take longer while OpenCode installs its own dependencies, so after the two minutes Cotal keeps waiting for as long as the server answers its health check, up to 400 seconds, and stops waiting 10 seconds after the last answer. You can stop the agent while it starts. OpenCode 2 keeps the two minutes.
+Cotal waits two minutes for the agent's Cotal session. On OpenCode 1 it waits up to 400 seconds, because the first agent on a computer waits while OpenCode installs its own dependencies. You can stop the agent while it starts.
 OpenCode 1 checks a launch that names only a model in the agent's own session. Choosing a variant or listing models can still start a separate catalog lookup.
 Each launch keeps its server boot output in `<workspace>/.cotal/opencode-boot/<name>.<token>.log`, including failed launches.
 If OpenCode exits during startup, the launch failure names the retained boot log and the connector's last message. OpenCode's own output goes only to that private boot log, because it can repeat an MCP server's settings.
@@ -163,5 +163,6 @@ not edited. See [Skill stacks](agent-files.mdx#skill-stacks).
 - Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.
 - OpenCode runs tools without asking by default. In **Ask** mode, most tools prompt, including reads of `.env` files other than `.env.example`. You can answer in Cotal or the OpenCode terminal. The first reply wins.
 - **Allow always** lasts for the session on 1.x. On 2.x it saves a rule for the project, so use **Allow once** if you don't want that rule to persist.
-- OpenCode can take minutes to start. Cotal waits two minutes for it, and on 1.x up to 400 seconds as long as its server answers. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
+- OpenCode can take minutes to start. Cotal waits two minutes for it, and up to 400 seconds on 1.x. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
 - On 1.x, `/new` resets the context and keeps the Cotal identity. On 2.x, Cotal stays with the session it launched rather than following `/new`. Launch another agent if you want a separate Cotal conversation.
+- On Linux, OpenCode 2 needs a file watcher to start, and an agent with its terminal view keeps about three. Linux gives each user a fixed number, and the kernel's default is 128. When none is left, the start ends with "Linux has no file watcher left for OpenCode on this computer." Stop agents you no longer need, or raise the limit with `sudo sysctl fs.inotify.max_user_instances=1024`. To keep the new limit after a restart of the computer, write `fs.inotify.max_user_instances=1024` to a file in `/etc/sysctl.d/`.

@@ -1,0 +1,2 @@
+# A team that `cotal team boot` started is stopped with its agents and started again from its file.
+smoke:team-boot-again:live

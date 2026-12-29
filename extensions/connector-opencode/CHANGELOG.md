@@ -1,5 +1,23 @@
 # @cotal-ai/connector-opencode
 
+## 0.249.2
+
+### Patch Changes
+
+- 47d13e7: The first OpenCode 1 agent on a computer gets up to 400 seconds to start, also while OpenCode's server answers nothing. OpenCode 1.19.6 installs its own dependencies first and is silent while it does, so a start that needed more than two minutes was stopped, and the next one began the installation again.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
 ## 0.248.0
 
 ### Patch Changes

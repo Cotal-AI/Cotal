@@ -79,6 +79,15 @@ try {
   await roster.flush();
   const labels = [...first.values()].filter((row) => row.card.role === "manager").map((row) => row.activity);
   check("each Manager's first roster record carries its label", labels.length === 2 && labels.every((label) => label === "supervisor (pty)"), labels);
+
+  // Both start again at the same moment, as the services of two folders do after a restart of the computer.
+  await m2.stop({ withAgents: true });
+  await m1.stop({ withAgents: true });
+  m1 = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: root1 });
+  m2 = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: root2 });
+  const together = await Promise.allSettled([m1.start(), m2.start()]);
+  check("two Managers of one space that start at the same moment both register", together.every((end) => end.status === "fulfilled"),
+    together.map((end) => end.status === "rejected" ? (end.reason as Error).message : end.status));
 } finally {
   await roster?.close();
   await m2?.stop({ withAgents: true }).catch(() => {});

@@ -32,7 +32,7 @@ import { heldMoveSpaces, movesInPlace, planRetainedMove, resumeRetainedServiceMo
 import { pendingNativeInstall } from "./install-native-intent.js";
 import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
-import { desktopAppRequest } from "./desktop-app-routing.js";
+import { pickUpAgentApps } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
 import { repairLockHeld, withServiceChange } from "./agent-app-admission.js";
@@ -836,7 +836,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
   }
   if (step.step === "agent-apps") {
     // The agent-app routing's pickup entry takes the agent-app admission itself, so no gate wraps it here.
-    return pickupOutcome(await desktopAppRequest({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, { op: "agent-apps", refresh: true }, line => opts.report?.(line)));
+    return pickupOutcome(await pickUpAgentApps({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, line => opts.report?.(line)));
   }
   if (step.step === "connectors") {
     // For one account, the service repairs as one step with its launches: while it runs, that account's launches

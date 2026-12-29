@@ -10,6 +10,7 @@ import { credRenewIntervalMs } from "./credential-renewal.js";
 import { resumesRefusedFullAccess } from "./full-access.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
+import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
@@ -646,7 +647,12 @@ export class Preservation {
     return undefined;
   }
 
-  inventoryReferenceError(entry: ManagerResumeAgent): string | undefined {
+  inventoryReferenceError(entry: ManagerResumeAgent, forWake = false): string | undefined {
+    if (forWake && usesInlineOpenCodePermission(entry)) {
+      try { readInlineOpenCodePermission(this.config.workspaceRoot, entry); }
+      catch (error) { return rejectionText(error); }
+      return this.inventoryIntegrityError(entry);
+    }
     return this.inventoryRelaunchError(entry) ?? this.inventoryIntegrityError(entry);
   }
 

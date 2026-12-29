@@ -549,6 +549,8 @@ A foreground manager stops through the same request-bound native stop as
 `service stop`, keeping its agents: the SIGINT or SIGTERM the CLI receives is the confirmation.
 Ctrl-C also reaches the native child, which ignores a `SIGINT` that carries no stop request and
 prints one warning line for it. A plain `SIGTERM` stops it with the default agent policy.
+A signal the CLI receives while the process is still coming up stops the process as well. A manager
+that is not ready yet gets a plain `SIGTERM` for that, so it keeps its agents.
 If the foreground CLI receives either signal, regular telemetry records the signal without service
 details. The event does not confirm that the service stopped.
 Native service child boot never repairs or seeds connector packages. Background stdout/stderr
@@ -890,9 +892,14 @@ agent-app change starts while the lock is held.
 Each agent app has its own lock (`agent-app-<name>.lock`), so changes of different apps run side by
 side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. The desktop app runs an
 install itself, whatever state the service is in. It hands the other changes to the service, and holds a
-second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer. The service
-restarts to pick up a new app only when no other agent-app change runs; until then the answer carries
-`serviceRefresh: {"state":"pending","reason":"apps-changing"}`.
+second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer.
+
+An install and a check of the agent apps never restart the service. Each hosted Manager reads the account's own `PATH`
+when it starts an agent and when it is asked for its status, so it finds a new app while other agents run. Only
+`cotal daemon setup` and Repair restart the service so that its recorded `PATH` has the app's folder too. An app window
+from before an update still sends `agent-apps` with `refresh: true`. That changes nothing either, and the answer's
+`serviceRefresh` is `{"state":"refreshed"}` if every running Manager is from 0.207.0 or later, and otherwise
+`{"state":"pending","reason":"unconfirmed"}`.
 
 A desktop request that changes an agent app, checks the agent apps, signs in or sets up this computer
 keeps its input open and accepts the line `{"cancel":true}`. The answer is then `USAGE_INVALID` with the
@@ -928,11 +935,11 @@ app instead receives `{steps, repaired, remaining}`: each step has `changed` or 
 `bin/daemon/repair.ts` exports `planRepair`, `applyRepair`, `planFrom`, `probeRepair`, `probeFailure`,
 `runSteps`, `startSpaces`, `pickupOutcome`, `failedCopy`, `accountSteps` and `compareVersions`.
 
-The agent-apps step asks the bridge's agent-app routing for a fresh inventory with a pickup
-(`agent-apps {refresh: true}`), the same entry the Agent apps pane uses, which takes the agent-app
-admission lock itself. The step is fixed only when the reply's `serviceRefresh` is `refreshed`. While
-agents run (`pending`, `agents-running`) the step reports that the service picks the apps up once they
-finish. Any other reply, including one without `serviceRefresh`, fails the step.
+The agent-apps step reads a fresh inventory from the service. If the service's own `PATH` lacks an app, the step takes the
+agent-app admission lock, records the new `PATH` and restarts the service. It is fixed only when the result's
+`serviceRefresh` is `refreshed`. While agents run (`pending`, `agents-running`) nothing restarts, and the step reports that
+the service picks the apps up once they finish. Any other result fails the step, also `apps-changing` while another
+agent-app change runs.
 
 When another Cotal installation runs the service, the plan moves it to this installation. A move
 needs consent `takeover` and lists the agents that stop. When the service's status or an agent row
@@ -1086,8 +1093,8 @@ shell, such as `NODE_EXTRA_CA_CERTS` for a private certificate.
 After setup restarts the service, it shows progress if it needs to wait for the account to confirm
 which spaces use this computer. If the account has not confirmed the list within 60 seconds, setup says so instead of
 suggesting you connect a space. JSON uses `result.message` and omits `result.next` and `result.dashboard`.
-Hosted Managers pick up newly installed applications after the guarded service restart.
-Active seats block that restart until they stop. When a desired space has no available
+Hosted Managers find a newly installed application on your login shell's `PATH` without that restart, which only
+brings the service's recorded `PATH` up to date. Active seats block it until they stop. When a desired space has no available
 application, `daemon status` shows this recovery under Next.
 
 To connect directly to a user-auth participant space, use `cotal daemon setup --space <s> [--idp <url>]`.
@@ -1450,9 +1457,9 @@ tells you how to retry. If the Manager cannot establish the starter's channel gr
 persona with explicit channel lists.
 Setup succeeds when the registered instance answers `status`. The computer is connected whether or not an agent app is installed. With none,
 JSON reports `launchReady: false`, and setup and `cotal daemon status` name the apps to install. Connector
-availability is read from the daemon-hosted Manager. Install one of those apps. If its directory is already
-on the service's PATH, the Manager discovers it on the next launch, model catalog or status read
-without a restart. If the directory is not on the service's PATH, confirm the application runs in
+availability is read from the daemon-hosted Manager. Install one of those apps. If its directory is on the
+service's PATH or on your login shell's, the Manager discovers it on the next launch, model catalog or
+status read without a restart. If it is on neither, confirm the application runs in
 the terminal that runs setup, then run the same setup command again. On Linux and macOS, setup
 refreshes the service's pinned PATH.
 Terminal directories come first, followed by existing service directories without duplicates.
