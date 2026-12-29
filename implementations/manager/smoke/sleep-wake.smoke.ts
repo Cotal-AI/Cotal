@@ -43,7 +43,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, watch, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -992,6 +992,12 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
 }
 
 /** A presence entry lasts six seconds, so one written later than that after `since` is no remnant. */
+/** The refusal for an agent whose process may still run: it names the process, or else the restart that proves its end. */
+function heldBy(name: string, pid?: number): string {
+  return `${name}'s process has not confirmed exit; custody was kept. ${pid === undefined
+    ? `It can be woken or stopped once ${hostname()} has been restarted` : `Process ${pid} still runs on ${hostname()}: end it there, then try again`}`;
+}
+
 function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
   return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
@@ -1029,25 +1035,45 @@ async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspac
   }
 }
 
+async function startIdlePi(manager: Manager, peer: CotalEndpoint, workspace: string, name: string) {
+  writePersona(workspace, name);
+  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(started.ok, JSON.stringify(started));
+  assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+  return manager["agents"].get(name)!;
+}
+
+/** A caller that sends workflow turns and stops to agents of one Manager. */
+async function openTurnCaller(servers: string, space: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, instanceId: string, payload = "") {
+  const instrument = await mintControlInstrument({ server: servers, space, auth, tlsRequired: false }, "admin", instanceId);
+  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
+  const turn = async (agent: { id: string; lifecycleUid: string }, id = randomUUID().replaceAll("-", "")) => {
+    const service = await resolveService(nc, space, MANAGER_ENDPOINT, instrument.epCaller, { instanceId, commands: ["turn"] });
+    return (await invokeCommand(nc, space, service, "turn", { payload, deadlineMs: 120_000 }, {
+      id, target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 10_000,
+    })).reply;
+  };
+  /** As `cotal stop` does it: read the agent by its name, then stop that one. */
+  const stop = async (name: string) => {
+    const service = await resolveService(nc, space, MANAGER_ENDPOINT, instrument.epCaller, { instanceId, commands: ["inspect", "despawn"] });
+    const { reply } = await invokeCommand(nc, space, service, "inspect", { name }, { deadlineMs: 10_000 });
+    const agent = reply.data as { id: string; lifecycleUid: string } | undefined;
+    if (!reply.ok || !agent) return reply;
+    return (await invokeCommand(nc, space, service, "despawn", {}, {
+      target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 20_000,
+    })).reply;
+  };
+  return { turn, stop, close: () => nc.close() };
+}
+
 /** Send workflow turns to an agent while it falls asleep, once its stop has begun, and while it is asleep. */
 async function checkTurnDuringSleep(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, servers: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>): Promise<void> {
   const first = "turn-before-sleep", second = "turn-after-sleep", payload = "a workflow turn that arrives during the sleep";
-  const instanceId = manager["managerInstanceId"], executor = manager["withEndpointServeExecutor"];
-  const start = async (name: string) => {
-    writePersona(workspace, name);
-    const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
-    assert.ok(started.ok, JSON.stringify(started));
-    assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
-    return manager["agents"].get(name)!;
-  };
-  const awake = await start(first), stopped = await start(second), { handle } = stopped, stop = handle.stop;
-  const instrument = await mintControlInstrument({ server: servers, space, auth, tlsRequired: false }, "admin", instanceId);
-  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
+  const executor = manager["withEndpointServeExecutor"];
+  const awake = await startIdlePi(manager, peer, workspace, first), stopped = await startIdlePi(manager, peer, workspace, second);
+  const { handle } = stopped, stop = handle.stop;
+  const { turn, close } = await openTurnCaller(servers, space, auth, manager["managerInstanceId"], payload);
   try {
-    const service = await resolveService(nc, space, MANAGER_ENDPOINT, instrument.epCaller, { instanceId, commands: ["turn"] });
-    const turn = async (agent: { id: string; lifecycleUid: string }) => (await invokeCommand(nc, space, service, "turn", { payload, deadlineMs: 120_000 }, {
-      target: { mode: "any" as const, owner: DEV_OWNER, actor: agent.id, lifecycleUid: agent.lifecycleUid }, deadlineMs: 10_000,
-    })).reply;
     const refused = (reply: Awaited<ReturnType<typeof turn>>, words: RegExp) => !reply.ok && reply.error?.code === "failed-precondition" &&
       reply.error.outcome === "not-executed" && words.test(reply.error.message) &&
       reply.error.details?.some((detail) => detail.kind === "ai.cotal.manager.agent-asleep" && detail.code === "L4030") === true;
@@ -1086,8 +1112,71 @@ async function checkTurnDuringSleep(manager: Manager, peer: CotalEndpoint, works
   } finally {
     manager["withEndpointServeExecutor"] = executor;
     handle.stop = stop;
-    await nc.close();
+    await close();
     for (const name of [first, second]) await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
+/** An agent carries out a workflow turn and falls asleep, and the turn is asked for again after `endManager` and a restart. */
+async function checkTurnEndedBeforeSleep(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, servers: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, endManager: () => Promise<void>): Promise<void> {
+  const name = "turn-then-sleep", payload = "a workflow turn that ends before the sleep", goalId = randomUUID().replaceAll("-", "");
+  const agent = await startIdlePi(manager, peer, workspace, name);
+  const { turn, close } = await openTurnCaller(servers, space, auth, manager["managerInstanceId"], payload);
+  const restarted = new FixtureManager({ space, servers, runtime: "pty", workspaceRoot: workspace });
+  try {
+    const accepted = await turn(agent, goalId);
+    assert.ok(accepted.ok, JSON.stringify(accepted));
+    assert.ok(await until(() => provider.turns.some((seen) => seen.allText.includes(payload))));
+    await manager["turnRelay"].serveTurnYield({ owner: DEV_OWNER, actor: agent.id, uid: agent.lifecycleUid }, { goalId, status: "done" });
+    assert.ok(await until(async () => (await manager.sleep(name)).ok, 30_000, 1_000), "the agent could not sleep after its turn had ended");
+    await endManager();
+    await restarted.start();
+    const again = await turn(agent, goalId);
+    check("a turn that the agent carried out before it fell asleep is not refused as one that was never sent",
+      !again.ok && again.error.message === `goal "${goalId}" already ended succeeded; a bound goal is never accepted again (SPEC 13.6)` &&
+      again.error.details?.some((detail) => detail.kind === "ai.cotal.manager.agent-asleep") !== true &&
+      restarted["sleepComponent"].asleep.has(name), again);
+  } finally {
+    await close();
+    await restarted.shutdown(true);
+  }
+}
+
+/** Refuse a wake while the keeper can't sign in, for its first try and the two after it. */
+async function checkKeeperSignInAgain(manager: Manager, peer: CotalEndpoint, name: string, keeperRows: () => Promise<number>): Promise<void> {
+  const deps = manager["sleepComponent"].asleep.get(name)!.keeper!["deps"], { dial } = deps, rows = await keeperRows();
+  let tries = 0;
+  Object.assign(deps, { dial: (...args: Parameters<typeof dial>) => ++tries <= 3 ? Promise.reject(new Error("smoke: the broker is away")) : dial(...args) });
+  try {
+    const refused = await manager.wake(name);
+    await until(() => tries > 3, 40_000);
+    check("a keeper that can't sign in after a refused wake tries again with the same credential",
+      !refused.ok && await stillAsleep(peer, name, Date.now()) && tries === 4 && await keeperRows() === rows,
+      { refused, tries, before: rows, after: await keeperRows() });
+  } finally {
+    Object.assign(deps, { dial });
+  }
+}
+
+/** Stop a sleeping agent, and end the Manager while that stop waits for the keeper to be shut out. */
+async function checkFenceAtShutdown(manager: FixtureManager, peer: CotalEndpoint, workspace: string, setEvictionHook: SetEvictionHook): Promise<void> {
+  const name = "stop-at-shutdown";
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
+  const keeper = manager["sleepComponent"].asleep.get(name)!.keeper!, deps = keeper["deps"], { dial } = deps;
+  let dials = 0, reached = false, refuse!: (error: Error) => void;
+  Object.assign(deps, { dial: (...args: Parameters<typeof dial>) => { dials++; return dial(...args); } });
+  setEvictionHook(() => { reached = true; return new Promise((_, reject) => { refuse = reject; }); });
+  try {
+    const stopping = manager["opStop"]({ name }, "operator", true);
+    assert.ok(await until(() => reached));
+    await manager.shutdown(false);
+    refuse(new Error("smoke: the eviction was refused"));
+    const stopped = await stopping;
+    check("a stop that can't shut out the keeper opens no connection again once the Manager is ending",
+      !stopped.ok && dials === 0 && keeper["nc"] === undefined, { stopped, dials, connected: keeper["nc"] !== undefined });
+  } finally {
+    setEvictionHook(undefined);
+    await keeper.closeConnection();
   }
 }
 
@@ -1236,7 +1325,7 @@ async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, wo
     if (refuseStop && !reply.ok && reply.code === "OPERATION_UNKNOWN") {
       const second = await manager.wake(name);
       const stop = await manager["opStop"]({ name }, "operator", true);
-      const held = `${name}'s process has not confirmed exit; custody was kept`;
+      const held = heldBy(name, pid);
       check("Cell 22j: a post-start fault without exit proof keeps custody and blocks wake and stop",
         reply.outcome === undefined && reply.error === `${expectedCause}; custody was kept because exit was not confirmed (${stopRefusal})` &&
         state === "waking" && keeper === undefined && childStatus === "running" && childStart !== undefined &&
@@ -1958,24 +2047,33 @@ interface CrashEvent {
   result?: unknown;
 }
 
-/** Runs a Manager that the suite kills: during the sleep of `sleeper` when one is named, otherwise during a wake. */
+/** Runs a Manager that the suite kills: with a `name`, during the sleep of that agent or at the start of its wake,
+ *  otherwise once a woken agent is ready. */
 async function runCrashHost(): Promise<void> {
-  const [workspaceRoot, space, servers, custodyRoot, sleeper] = process.argv.slice(2);
+  const [workspaceRoot, space, servers, custodyRoot, during, name] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
   await manager.start();
   // Keep the real Pi writer and its PTY alive when the Manager dies.
   const custodian = new CustodialPtyRuntime(custodyRoot!);
   const spawn = manager["spawnCustodied"].bind(manager);
   manager["spawnCustodied"] = (_runtime, name, spec, cwd, custody) => spawn(custodian, name, spec, cwd, custody);
-  if (sleeper) {
-    manager["runtimeFor"] = () => custodian;
-    const spawned = await manager.startAgent({ name: sleeper, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  if (name) {
+    if (during === "sleep") manager["runtimeFor"] = () => custodian;
+    const spawned = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     assert.ok(spawned.ok, JSON.stringify(spawned));
-    const { handle, lifecycleUid } = manager["agents"].get(sleeper)!;
-    // The Manager is ended here: the sleep is recorded and the process was not stopped yet.
-    handle.stop = () => { process.send!({ pid: handle.pid, start: handle.pid && processStartToken(handle.pid), reference: handle.reference, lifecycleUid }); };
-    handle.waitForExit = () => new Promise(() => {});
-    process.send!({ result: await manager.sleep(sleeper) });
+    const { handle, lifecycleUid } = manager["agents"].get(name)!;
+    if (during === "sleep") {
+      // The Manager is ended here: the sleep is recorded and the process was not stopped yet.
+      handle.stop = () => { process.send!({ pid: handle.pid, start: handle.pid && processStartToken(handle.pid), reference: handle.reference, lifecycleUid }); };
+      handle.waitForExit = () => new Promise(() => {});
+      process.send!({ result: await manager.sleep(name) });
+      return;
+    }
+    const slept = await manager.sleep(name);
+    assert.ok(slept.ok, JSON.stringify(slept));
+    // The Manager is ended here: the wake is recorded and nothing was started yet.
+    manager["spawnCustodied"] = () => { process.send!({ lifecycleUid }); return new Promise(() => {}); };
+    process.send!({ result: await manager.wake(name) });
     return;
   }
   const awaitReadiness = manager["awaitReadiness"].bind(manager);
@@ -1991,36 +2089,74 @@ async function runCrashHost(): Promise<void> {
   await manager.stop({ withAgents: true });
 }
 
-/** A Manager that ends between the sleep record and the exit of the agent's process. */
-async function checkCrashDuringSleep(workspace: string, space: string, servers: string, cotalHome: string): Promise<void> {
-  const name = "crash-sleeper";
+/** Runs the crash host until it reports, and kills it there. */
+async function crashManager(workspace: string, space: string, servers: string, cotalHome: string, custodyRoot: string, during: "sleep" | "wake", name: string): Promise<CrashEvent | undefined> {
   writePersona(workspace, name);
-  const custodyRoot = makeSeatRoot("crash-sleep-");
-  const custody = new CustodialPtyRuntime(custodyRoot);
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-  const host = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), workspace, space, servers, custodyRoot, name], {
+  const host = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), workspace, space, servers, custodyRoot, during, name], {
     env: { ...env, COTAL_HOME: cotalHome, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
   const hostExit = new Promise((resolveExit) => host.once("exit", resolveExit));
   let event: CrashEvent | undefined;
   host.on("message", (value) => { event ??= value as CrashEvent; });
   try {
-    await until(() => event, 60_000);
+    return await until(() => event, 60_000);
   } finally {
     host.kill("SIGKILL");
     await hostExit;
   }
+}
+
+/** A Manager that ends after it recorded a wake and before it started or recorded a process. */
+async function checkCrashBeforeWakeStart(workspace: string, space: string, servers: string, cotalHome: string): Promise<void> {
+  const name = "crash-waker", custodyRoot = makeSeatRoot("crash-wake-");
+  const event = await crashManager(workspace, space, servers, cotalHome, custodyRoot, "wake", name);
+  rmSync(custodyRoot, { recursive: true, force: true });
+  assert.ok(event?.lifecycleUid, `the wake never reached its start: ${JSON.stringify(event)}`);
+  const path = seatRecordPath(workspace, space, name);
+  const restart = async (run: (manager: FixtureManager) => Promise<void>, withAgents: boolean) => {
+    const manager = new FixtureManager({ space, servers, runtime: "pty", workspaceRoot: workspace });
+    try {
+      await manager.start();
+      await run(manager);
+    } finally {
+      await manager.shutdown(withAgents);
+    }
+  };
+  await restart(async (manager) => {
+    const wake = await manager.wake(name);
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    check("a wake that ended before its process was recorded stays held while that process could run",
+      !wake.ok && wake.code === "OPERATION_UNKNOWN" && wake.error === heldBy(name) && !manager["agents"].has(name) && record.state === "waking" && record.wakeProcess === undefined, { wake, record: record.state });
+  }, false);
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  // The record as it reads after a restart of the computer.
+  if (record.wakeBoot) writeFileSync(path, `${JSON.stringify({ ...record, wakeBoot: randomUUID() })}\n`, { mode: 0o600 });
+  await restart(async (manager) => {
+    const wake = await manager.wake(name);
+    check("and the agent wakes after the computer has restarted",
+      wake.ok && (wake.data as { lifecycleUid?: string }).lifecycleUid === event.lifecycleUid && manager["agents"].get(name)?.handle.status() === "running", wake);
+    await manager["opStop"]({ name }, "operator", true);
+  }, true);
+}
+
+/** A Manager that ends between the sleep record and the exit of the agent's process. */
+async function checkCrashDuringSleep(workspace: string, space: string, servers: string, cotalHome: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>): Promise<void> {
+  const name = "crash-sleeper";
+  const custodyRoot = makeSeatRoot("crash-sleep-");
+  const custody = new CustodialPtyRuntime(custodyRoot);
+  const event = await crashManager(workspace, space, servers, cotalHome, custodyRoot, "sleep", name);
   assert.ok(event?.pid && event.start && event.reference, `the sleep never reached its stop: ${JSON.stringify(event)}`);
   const running = () => {
-    const fields = processStatFields(event!.pid!);
-    return fields !== undefined && fields[19] === event!.start && fields[0] !== "Z" && fields[0] !== "X";
+    const fields = processStatFields(event.pid!);
+    return fields !== undefined && fields[19] === event.start && fields[0] !== "Z" && fields[0] !== "X";
   };
   const manager = new FixtureManager({ space, servers, runtime: "pty", workspaceRoot: workspace });
   let reaped = false;
   const reap = async () => {
     if (reaped) return;
     reaped = true;
-    assert.equal((await custody.reap(event!.reference!)).outcome, "reaped");
+    assert.equal((await custody.reap(event.reference!)).outcome, "reaped");
   };
   try {
     await manager.start();
@@ -2028,9 +2164,19 @@ async function checkCrashDuringSleep(workspace: string, space: string, servers: 
     const wake = await manager.wake(name);
     const second = manager["agents"].has(name);
     const stop = second ? undefined : await manager["opStop"]({ name }, "operator", true);
-    check("a Manager that ended during a sleep leaves no second process for the agent",
+    const held = heldBy(name, event.pid);
+    check("a Manager that ended during a sleep leaves no second process for the agent, and the refusals name the one that runs",
       before && running() && !second && !wake.ok && wake.code === "OPERATION_UNKNOWN" && stop?.ok === false && stop.code === "OPERATION_UNKNOWN" &&
-        readSeatRecord(workspace, space, name)?.agent.identity.lifecycleUid === event.lifecycleUid, { before, running: running(), second, wake, stop });
+        wake.error === held && stop.error === held && readSeatRecord(workspace, space, name)?.agent.identity.lifecycleUid === event.lifecycleUid, { before, running: running(), second, wake, stop });
+    const caller = await openTurnCaller(servers, space, auth, manager["managerInstanceId"]);
+    try {
+      const answer = await caller.stop(name).catch((error: unknown) => error);
+      const refusal = (answer as { error?: { code?: string; message?: string; outcome?: string } }).error;
+      check("a person who stops that agent reads the same refusal",
+        refusal?.code === "internal" && refusal.outcome === "unknown" && refusal.message === held && running(), answer instanceof Error ? answer.message : answer);
+    } finally {
+      await caller.close();
+    }
     await reap();
     const again = second ? wake : await manager.wake(name);
     check("and the agent wakes once that process has exited",
@@ -2324,6 +2470,7 @@ try {
           memoryKeepers: memoryKeepers?.length, diskKeepers: diskKeepers?.length, keeper: entry?.keeper !== undefined });
       check("a refused wake leaves the sleeper in the roster", await stillAsleep(peerB, sleeperName, blockedAt), peerB.getRoster());
       check("and still without a new keeper credential", await keeperRows() === beforeFence);
+      await checkKeeperSignInAgain(mgr, peerB, sleeperName, keeperRows);
     } finally {
       allowEviction = true;
     }
@@ -2822,7 +2969,7 @@ try {
         check("Cell 22i: wake and stop refuse after an ambiguous start and do not attempt a second process",
           second?.ok === false &&
           second.code === "OPERATION_UNKNOWN" &&
-          second.error === "ambiguous-seat's process has not confirmed exit; custody was kept" &&
+          second.error === heldBy("ambiguous-seat", hidden[0]?.pid) &&
           stop?.ok === false && stop.code === "OPERATION_UNKNOWN" &&
           wakeStarts === 1 &&
           readSeatRecord(staticWs, staticSpace, "ambiguous-seat")?.state === "waking",
@@ -2985,10 +3132,14 @@ try {
       assert.ok(!wakeProcessLive(), "the crash fixture Pi did not exit");
       rmSync(crashCustodyRoot, { recursive: true, force: true });
     }
-    await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
-    await mgr.shutdown(false);
+    const removed = await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
+    check("and stop removes that agent once its process has been ended", removed.ok && !mgr["sleepComponent"].asleep.has("crash-seat"), removed);
+    const last = mgr;
+    await checkTurnEndedBeforeSleep(last, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth,
+      () => checkFenceAtShutdown(last, peerA!, staticWs, (hook) => { onEviction = hook; }));
     mgr = undefined;
-    await checkCrashDuringSleep(staticWs, staticSpace, staticBroker.servers, sandboxCotalHome);
+    await checkCrashDuringSleep(staticWs, staticSpace, staticBroker.servers, sandboxCotalHome, staticAuth);
+    await checkCrashBeforeWakeStart(staticWs, staticSpace, staticBroker.servers, sandboxCotalHome);
   } finally {
     await provEp?.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
@@ -3501,7 +3652,7 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-const EXPECTED_SHUTDOWNS = 7; // Cell 27 shares the existing static Manager restart.
+const EXPECTED_SHUTDOWNS = 10; // Cell 27 shares the existing static Manager restart.
 check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownsChecked === EXPECTED_SHUTDOWNS && shutdownErrors.length === 0,
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
@@ -3512,7 +3663,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 173;
+const EXPECTED_CHECKS = 180;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

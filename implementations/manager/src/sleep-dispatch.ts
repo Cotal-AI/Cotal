@@ -1,4 +1,4 @@
-import { EpEnvelopeError, type ControlReply, type EpErrorCode } from "@cotal-ai/core";
+import { EpEnvelopeError, type ControlReply, type EpEffectOutcome, type EpErrorCode } from "@cotal-ai/core";
 
 const refusalCodes = new Map<string, EpErrorCode>([
   ["BAD_REQUEST", "bad-request"],
@@ -13,6 +13,12 @@ const refusalCodes = new Map<string, EpErrorCode>([
   ["OPERATION_UNKNOWN", "internal"],
 ]);
 
+/** The code and outcome a refused control reply carries on the wire. A caller refuses a reply whose code is not in the
+ *  endpoint catalog, and with it the text that says what happened. */
+export function wireRefusal(reply: ControlReply): { code: EpErrorCode | undefined; outcome: EpEffectOutcome | undefined } {
+  return { code: refusalCodes.get(reply.code ?? ""), outcome: reply.outcome ?? (reply.code === "OPERATION_UNKNOWN" ? "unknown" : undefined) };
+}
+
 export function sleepResult(command: "sleep" | "wake", reply: ControlReply, privateSessionIds: readonly string[]): unknown {
   if (reply.ok && reply.data && typeof reply.data === "object") {
     const data = reply.data as Record<string, unknown>;
@@ -22,8 +28,7 @@ export function sleepResult(command: "sleep" | "wake", reply: ControlReply, priv
       : { name, lifecycleUid, asleepForMs: data.asleepForMs, conversation: data.conversation };
   }
   if (reply.ok) return undefined;
-  const code = refusalCodes.get(reply.code ?? "") ?? "internal";
-  const outcome = reply.outcome ?? (reply.code === "OPERATION_UNKNOWN" ? "unknown" : undefined);
+  const { code = "internal", outcome } = wireRefusal(reply);
   const message = reply.error ?? "the operation failed";
   const safeMessage = privateSessionIds.reduce((text, id) => text.replaceAll(id, "[conversation]"), message);
   const details = reply.details?.filter((detail) => {

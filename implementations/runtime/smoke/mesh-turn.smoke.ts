@@ -27,6 +27,8 @@ import { connect, TimeoutError } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
+  AGENT_ASLEEP_CODE,
+  AGENT_ASLEEP_DETAIL,
   isReachable,
   createEndpointStreams,
   createSpaceStreams,
@@ -984,6 +986,20 @@ if (!placedHostOnly) {
   const gone = await withDeadline(safe(h2.turn({ agent: b2!, deadline: "5m" }, stepCtx(token("Ub")).ctx)), 90_000, "the turn whose re-read found the seat gone");
   c("a seat that died between the submit and the acceptance re-read is the catchable L4002",
     (gone as { code?: string })?.code === "L4002" && (gone as { kind?: string })?.kind === "turn", JSON.stringify(gone));
+
+  // The Manager refuses for a sleeping agent. A turn that is not on record was never sent, and the program may send
+  // it again. One that landed may have been carried out before the agent fell asleep, so it must not look unsent.
+  const asleep = () => new EpEnvelopeError("failed-precondition", "the agent is asleep", [{ kind: AGENT_ASLEEP_DETAIL, code: AGENT_ASLEEP_CODE }], "not-executed");
+  turnFaults.push({ where: "entry", err: asleep() });
+  const unsent = await withDeadline(safe(h2.turn({ agent: b2!, deadline: "5m" }, stepCtx(token("Vb")).ctx)), 20_000, "the turn refused for a sleeping agent");
+  c("a turn that the Manager refuses because the agent is asleep is the catchable L4030",
+    (unsent as { code?: string })?.code === AGENT_ASLEEP_CODE && (unsent as { kind?: string })?.kind === "turn", JSON.stringify(unsent));
+  turnFaults.push({ where: "hang" }, { where: "entry", err: asleep() });
+  const sent = await withDeadline(safe(h2.turn({ agent: b2!, deadline: "5m" }, stepCtx(token("Wb")).ctx)), 90_000, "the landed turn whose agent fell asleep");
+  c("a turn that landed is not reported as unsent when its agent is asleep by the time it is asked for again",
+    (sent as { code?: string })?.code === undefined && (sent as { kind?: string })?.kind === undefined
+      && String((sent as { message?: string })?.message).includes("landed but its acceptance could not be re-read: the agent is asleep")
+      && turnInvokes.filter(({ goalId }) => goalId === token("Wb")).length === 2, JSON.stringify(sent));
 }
 
 // ── 17) permits.wallClock: a deadline the agent's remaining wall clock cannot hold is refused ─
@@ -1567,7 +1583,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 21 : 129;
+const EXPECTED_CELLS = placedHostOnly ? 21 : 131;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

@@ -175,7 +175,11 @@ export class SeatWatch {
       const err = reply.reply.error;
       if (err.code === "expired")
         throw new EffectError("L4002", kind, `${kind}(${step}): ${name}#${uid} ${seatDownReading(err, seat.host)} before its relay began: ${err.message}`);
-      if (isAsleepRefusal(err)) throw new EffectError(AGENT_ASLEEP_CODE, kind, err.message);
+      if (isAsleepRefusal(err)) {
+        // A relay on record landed, also when the seat has fallen asleep since.
+        if ((await readGoalStatus(actx, ref)) !== undefined) return;
+        throw new EffectError(AGENT_ASLEEP_CODE, kind, err.message);
+      }
       if (err.code === "deadline-exceeded" && this.now() >= deadlineAt) return;
       throw new Error(`${kind}(${step}) was refused by the ${this.binding.endpoint} endpoint: ${err.message}`);
     }

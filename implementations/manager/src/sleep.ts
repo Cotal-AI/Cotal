@@ -1,5 +1,6 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, rejectionText, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
@@ -575,7 +576,7 @@ export class ManagerSleep {
         userOwner: sleeping.record.agent.identity.mode === "user" ? sleeping.record.agent.identity.owner : undefined,
       }, callerOpts);
       if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
-      if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s process has not confirmed exit; custody was kept` };
+      if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(sleeping.record) };
       const { at, sessionId, wakeBy } = sleeping.record.sleep;
       return { ok: true, data: { name, lifecycleUid: sleeping.record.agent.identity.lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
     }
@@ -912,7 +913,7 @@ export class ManagerSleep {
     const denied = await this.authorizeSeatTarget({ name, spawner: entry.record.agent.spawner, userOwner }, callerOpts);
     if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
     if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live))
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `${name}'s process has not confirmed exit; custody was kept` };
+      return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(entry.record) };
 
     const sleepInfo = entry.record.sleep;
     const now = Date.now();
@@ -1027,9 +1028,9 @@ export class ManagerSleep {
     const wakeProcess = execution && {
       ...previous, ...execution, workReference: execution.workReference ?? previous?.workReference,
     };
+    // Until the process is known, only a later boot of this computer proves that it does not run.
     const waking = { ...record, state: "waking" as const, wakeProcess,
-      wakeBoot: record.stopped ? record.wakeBoot ?? bootIdentity() : undefined,
-      wakeHost: record.stopped ? record.wakeHost ?? processHost() : undefined,
+      wakeBoot: record.wakeBoot ?? bootIdentity(), wakeHost: record.wakeHost ?? processHost(),
     };
     writeAsleepSeatRecord(this.config.workspaceRoot, waking);
     entry.record = waking;
@@ -1038,9 +1039,9 @@ export class ManagerSleep {
   }
 
   /** Shut out every presence keeper of a sleeping seat before it wakes or is removed. When that or its record fails, the
-   *  seat stays asleep: its record is unchanged and its keeper goes on. */
+   *  seat stays asleep: its record is unchanged and its keeper goes on, unless the Manager is ending. */
   private async fenceEntryKeepers(entry: AsleepSeatEntry, deleteKey: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
-    const goOn = () => entry.keeper?.resume().catch((error: unknown) => console.error(`! ${entry.name}: ${rejectionText(error)}`));
+    const goOn = () => this.m["leaseStopping"] ? undefined : entry.keeper?.resume().catch((error: unknown) => console.error(`! ${entry.name}: ${rejectionText(error)}`));
     const fenced = entry.keeper
       ? await entry.keeper.closeAndFence({ deleteKey })
       : await fencePresenceKeepers(this.keeperDeps(entry), entry.record.sleep.keepers ?? []);
@@ -1081,7 +1082,7 @@ export class ManagerSleep {
     }
     const live = this.m["agents"].get(entry.name);
     if (!entry.record.stopped && !await this.settleInterruptedWake(entry, live)) {
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name}'s process has not confirmed exit; custody was kept` };
+      return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(entry.record) };
     }
     const processRefusal = entry.record.stopped ? await this.proveStoppedExecutions(entry, "remove", graceful) : undefined;
     if (processRefusal) return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name} remains held: ${processRefusal}` };
@@ -1196,7 +1197,7 @@ export class ManagerSleep {
       this.m["agents"].delete(agent.name);
     } else if (entry.record.state === "waking") {
       const state = interruptedWakeState(entry.record);
-      if (state === "unknown") return false;
+      if (state === "unknown" || state === "running") return false;
       if (state === "starter-ended" && await this.closeStoppedScope(entry.record, interruptedExecution(entry.record))) return false;
       this.settleFailedPlacement(entry);
     }
@@ -1237,7 +1238,7 @@ function interruptedExecution(record: AsleepSeatRecord, confirmedExit = false): 
 
 /** What is proved about the run of an interrupted wake. In a work container, the recorded process can be
  *  the one that only started the agent, so its end does not prove the end of the run. */
-function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ended" | "unknown" {
+function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ended" | "running" | "unknown" {
   const { wakeProcess: identity, wakeBoot, wakeHost } = record;
   const host = identity?.host ?? wakeHost;
   if (stoppedOnEarlierBoot({ boot: identity?.boot ?? wakeBoot, host })) return "ended";
@@ -1245,8 +1246,20 @@ function interruptedWakeState(record: AsleepSeatRecord): "ended" | "starter-ende
   if (host === undefined || host !== processHost()) return "unknown";
   if (identity?.boot?.toLowerCase() !== bootIdentity()?.toLowerCase() || !identity?.boot || identity.pid === undefined || identity.start === undefined) return "unknown";
   if (record.stopped && stoppedProcessRefusal(identity)) return "unknown";
-  if (!recordedProcessExited({ pid: identity.pid, start: identity.start })) return "unknown";
+  if (!recordedProcessExited({ pid: identity.pid, start: identity.start })) return "running";
   return identity.workReference ? "starter-ended" : "ended";
+}
+
+/** Why a seat is neither woken nor removed while its process may still run, and what a person can do about it. */
+function heldProcessText(record: AsleepSeatRecord): string {
+  const { wakeProcess, wakeBoot, wakeHost } = record;
+  const held = `${record.agent.name}'s process has not confirmed exit; custody was kept`;
+  if (interruptedWakeState(record) === "running")
+    return `${held}. Process ${wakeProcess!.pid} still runs on ${hostname()}: end it there, then try again`;
+  // A later boot of the same computer proves the exit where nothing else does.
+  const host = wakeProcess?.host ?? wakeHost;
+  return host !== undefined && host === processHost() && isBootIdentity(wakeProcess?.boot ?? wakeBoot)
+    ? `${held}. It can be woken or stopped once ${hostname()} has been restarted` : held;
 }
 
 function replacementExecution(replacement: FailedReplacement): StoppedExecution {

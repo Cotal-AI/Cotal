@@ -21,7 +21,7 @@ Each peer writes its own identity card and state. The card describes its name, r
 The state reports whether the peer is `idle`, `waiting`, `working`, `asleep`, or `offline`.
 An asleep agent keeps its name and can receive stored messages, but is not running or ready to take a turn.
 A fresh workflow turn to an asleep agent fails without submitting the turn. Ask the Manager that holds the agent to wake it.
-A turn that arrives while an agent is still falling asleep keeps it awake: the sleep is refused, and the agent takes the turn. Once the agent's stop has begun, the turn is refused as for an asleep agent.
+A turn that arrives while an agent is still falling asleep keeps it awake: the sleep is refused, and the agent takes the turn. Once the agent's stop has begun, the turn is refused as for an asleep agent. A turn that was already carried out is never reported that way.
 An expired heartbeat reads as offline, not asleep. Presence alone does not tell you whether an offline agent crashed or is updating.
 
 A connector publishes a changed status and its activity in one record, so readers never combine the new activity with the old status.

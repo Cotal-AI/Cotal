@@ -16,15 +16,16 @@ import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
 import { ManagerSkills } from "./manager-skills.js";
-import { sleepResult } from "./sleep-dispatch.js";
+import { sleepResult, wireRefusal } from "./sleep-dispatch.js";
 import { launchCredentialRefusal } from "./starter-channel-access.js";
 import { checkManagerGrants } from "./current-grant.js";
 import { liveManagerEffectCheck } from "./live-ingress.js";
 
 // Convert a control failure into the structured error the serve boundary publishes.
 function unwrap(r: ControlReply): unknown {
-  if (!r.ok) throw new EpEnvelopeError((r.code ?? "failed-precondition") as EpErrorCode, r.error ?? "the operation failed", r.details, r.outcome);
-  return r.data;
+  if (r.ok) return r.data;
+  const { code = (r.code ?? "failed-precondition") as EpErrorCode, outcome } = wireRefusal(r);
+  throw new EpEnvelopeError(code, r.error ?? "the operation failed", r.details, outcome);
 }
 
 export function participantKey(owner: string, actor: string, uid: string): string {

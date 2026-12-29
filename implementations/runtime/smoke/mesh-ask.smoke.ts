@@ -26,6 +26,8 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   digestIdToken,
+  AGENT_ASLEEP_CODE,
+  AGENT_ASLEEP_DETAIL,
   isReachable,
   createEndpointStreams,
   createSpaceStreams,
@@ -228,6 +230,8 @@ const turnInvokes: Array<{ goalId: string; payload: string; deadlineAt: number; 
 const turnAccepts = new Map<string, Record<string, unknown>>();
 /** Cell knob: refuse the next relay at accept, the way the real manager refuses a gone seat. */
 let refuseNextTurn: EpEnvelopeError | undefined;
+/** Cell knob: refuse the next relay once its goal is on record. */
+let refuseLandedTurn: EpEnvelopeError | undefined;
 
 const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const args = (ctx.request.args ?? {}) as Record<string, unknown>;
@@ -258,6 +262,11 @@ const turnHandler = async (ctx: EpServeContext): Promise<unknown> => {
     acceptedEpoch: EXEC_EPOCH, requestId: goalId, sourceSeq: 0, acceptedAt, readinessDeadlineMs: deadlineAt - acceptedAt,
     target: { owner: t.owner, actor: t.actor, lifecycleUid: t.lifecycleUid, mappingRevision: 1 },
   });
+  if (refuseLandedTurn !== undefined) {
+    const refusal = refuseLandedTurn;
+    refuseLandedTurn = undefined;
+    throw refusal;
+  }
   const acceptance = {
     name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid, goalId, fingerprint,
     deadlineAt, executor: { lifecycleUid: MGR_IID, epoch: EXEC_EPOCH },
@@ -887,9 +896,25 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   }
 }
 
+{
+  console.log("• 13 — a relay on record stands, also when the Manager says that the agent is asleep");
+  const h = mk("ak-13");
+  const seat = await spawnSeat(h, "13");
+  refuseLandedTurn = new EpEnvelopeError("failed-precondition", "the agent is asleep", [{ kind: AGENT_ASLEEP_DETAIL, code: AGENT_ASLEEP_CODE }], "not-executed");
+  const ask = stepCtx(token("landedAsk"));
+  const asked = safe(h.ask({ agent: seat, schema: { estimate: "number" }, deadline: "1m" } as never, ask.ctx));
+  const ref = { endpoint: EP, token: token("landedAsk") };
+  const armed = async () => (await readCheckpointStatus(kv, ref))?.value.state === "waiting";
+  for (let i = 0; i < 30 && !(await armed()); i += 1) await wait(100);
+  c("the ask goes on waiting for its answer", refuseLandedTurn === undefined && await armed(),
+    JSON.stringify(await Promise.race([asked, wait(100)])));
+  ask.cancel("the cell has what it came for");
+  await withDeadline(asked, 15_000, "ask cleanup");
+}
+
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
-const EXPECTED_CELLS = 56;
+const EXPECTED_CELLS = 57;
 const ran = ok + fail;
 console.log(`mesh-ask.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

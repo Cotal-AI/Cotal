@@ -361,9 +361,6 @@ export class TurnRelay {
     this.assertSeatTurnFree(name, t, goalId);
     if (target.kind === "managed" && target.agent.once)
       throw new EpEnvelopeError("failed-precondition", `seat "${name}" is a once seat; it takes only the task it was spawned with`, undefined, "not-executed");
-    const asleep = target.kind === "managed" ? this.deps.sleepRefusal?.({ name, uid: t.lifecycleUid }) : undefined;
-    if (asleep !== undefined)
-      throw new EpEnvelopeError("failed-precondition", asleep, [{ kind: AGENT_ASLEEP_DETAIL, code: AGENT_ASLEEP_CODE }], "not-executed");
 
     const raw = (ctx.request.args ?? {}) as Record<string, unknown>;
     const payload = String(raw.payload);
@@ -384,6 +381,10 @@ export class TurnRelay {
     const ended = await readGoalResult(gw.ctx, ref);
     if (ended !== undefined)
       throw new EpEnvelopeError("failed-precondition", `goal "${goalId}" already ended ${ended.state}; a bound goal is never accepted again (SPEC 13.6)`);
+    // After the read above: this refusal says that nothing was submitted, and the agent may have ended the turn before it fell asleep.
+    const asleep = target.kind === "managed" ? this.deps.sleepRefusal?.({ name, uid: t.lifecycleUid }) : undefined;
+    if (asleep !== undefined)
+      throw new EpEnvelopeError("failed-precondition", asleep, [{ kind: AGENT_ASLEEP_DETAIL, code: AGENT_ASLEEP_CODE }], "not-executed");
     // Index-CAS-before-bind, exactly as spawn: the entry (floor + note) is the durable relay
     // record a successor rebuilds from, so it must exist before the acceptance is servable.
     const idx = await recordGoalIndex(gw.ctx, ref, executor.lifecycleUid, { name, owner: t.owner, actor: t.actor, uid: t.lifecycleUid, readinessDeadlineMs: deadlineMs }, note);

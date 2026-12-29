@@ -248,25 +248,25 @@ export class TurnAsk {
       // ONE reading of a refused acceptance, for both submits: a seat that dies between the first
       // submit and the re-read is the same dead seat, and the resubmit path classing it as an
       // ordinary refusal made an L4002 the program can catch arrive as an uncatchable L4000.
-      const refusal = (r: EpAttributedReply, resubmitted: boolean): Error => {
+      const refusal = async (r: EpAttributedReply, resubmitted: boolean): Promise<Error> => {
         const err = r.reply.error;
         // `expired` is the serve boundary's "target is not a live managed agent". From the placed
         // host that is the seat's own manager answering about it. From the class rail it is only
         // the members this call reached, so the message does not claim more than that.
         if (err?.code === "expired")
           return new EffectError("L4002", "turn", `turn(${name}#${uid}) ${seatDownReading(err, host)} before the relay began: ${err.message}`);
-        // The agent went to sleep after its presence was read. It is not down, and the turn was not submitted.
-        if (err !== undefined && isAsleepRefusal(err)) return new EffectError(AGENT_ASLEEP_CODE, "turn", err.message);
+        // The agent went to sleep after its presence was read. A turn on record was submitted, so it is not reported as unsent.
+        if (err !== undefined && isAsleepRefusal(err) && (await readGoalStatus(await this.actionCtx(), ref)) === undefined) return new EffectError(AGENT_ASLEEP_CODE, "turn", err.message);
         return new Error(resubmitted
           ? `turn(${name}#${uid}) landed but its acceptance could not be re-read: ${err?.message ?? "refused with no message"}`
           : `turn(${name}#${uid}) was refused by the ${this.binding.endpoint} endpoint: ${err?.message ?? "refused with no message"}`);
       };
-      if (reply !== undefined && reply.reply.ok === false) throw refusal(reply, false);
+      if (reply !== undefined && reply.reply.ok === false) throw await refusal(reply, false);
       if (reply === undefined) {
         // The acceptance carries the deadline authority, so a lost reply is asked for again: the
         // same goalId under the same fingerprint is served from the manager's acceptance cache.
         reply = await submit(await whenServed((limitMs) => this.manager("turn", host, limitMs), served(true)), true);
-        if (reply.reply.ok === false) throw refusal(reply, true);
+        if (reply.reply.ok === false) throw await refusal(reply, true);
       }
       const floor = reply.reply.data as { deadlineAt?: unknown } | undefined;
       if (typeof floor?.deadlineAt !== "number")
