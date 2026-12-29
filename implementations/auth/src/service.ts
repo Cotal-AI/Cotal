@@ -646,7 +646,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // scanner exactly like the boot resume); the listener only authorizes (subject attribution +
   // the FRESH space-manager-lease holder check) and dispatches.
   const labelWiring = { onConnection, server, space, dataAccount, log };
-  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg,
+  const liveRights = opts.liveRightsChannelPolicy ? serviceLiveRights({ dir: opts.dir, space, registry: barrierReg,
+    channelPolicy: opts.liveRightsChannelPolicy, reader: () => reader.current(), assertServing: () => refuseIfFenced(),
+    ...(opts.liveManagerAdmissionSource ? { claimManagerNonce: (target, nonce) => claimManagerIngressNonce(authKv, space, target, nonce) } : {}),
+    channelAdmission: target => liveChannelProfileIsMediated(opts.dir, target, opts.liveChannelAdmission) }) : undefined;
+  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg, ...(liveRights ? { liveRights } : {}),
     reader: () => reader.current(), refuse: () => refuseIfFenced(), sealOwed: () => displayLabelSealOwed(opts.identityRoot, space) }, opts.probeDisplayLabelWriter);
   unwind.push(labels.close);
   fenceOnLoss(labels, `cotal:display-labels:${space}`);
@@ -1074,10 +1078,6 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   });
   // A standing connection lost while the plane was still opening fails the open: the catch unwinds it.
   if (fatalReason !== undefined) throw new EpEnvelopeError("unavailable", fatalReason);
-  const liveRights = opts.liveRightsChannelPolicy ? serviceLiveRights({ dir: opts.dir, space, registry: barrierReg,
-    channelPolicy: opts.liveRightsChannelPolicy, reader: () => reader.current(), assertServing: refuseIfFenced,
-    ...(opts.liveManagerAdmissionSource ? { claimManagerNonce: (target, nonce) => claimManagerIngressNonce(authKv, space, target, nonce) } : {}),
-    channelAdmission: target => liveChannelProfileIsMediated(opts.dir, target, opts.liveChannelAdmission) }) : undefined;
   const liveAdmission = liveRights && opts.liveManagerAdmissionSource ? makeLiveManagerAdmission(space, dataAccount.pub, opts.liveManagerAdmissionSource, liveRights, authKv) : undefined;
   return {
     ...callout,

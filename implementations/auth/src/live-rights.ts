@@ -45,7 +45,7 @@ const full = (message: string) => new EpEnvelopeError("resource-exhausted", mess
 const unsupported = () => new EpEnvelopeError("failed-precondition", "This lifecycle has no verified channel mediation.", undefined, "not-executed");
 const randomId = () => randomBytes(16).toString("hex");
 
-async function atLiveSnapshot<T>(authority: LiveRightsAuthority, target: LiveRightsTarget, run: (snapshot: Snapshot) => T): Promise<T> {
+async function observePolicy(authority: LiveRightsAuthority, target: LiveRightsTarget): Promise<LiveRightsPolicy> {
   try { assertLiveRightsTarget(target); } catch { throw bad("The live rights target is malformed."); }
   if (target.space !== authority.space) throw liveDenied("The target is outside this space.");
   let policy: LiveRightsPolicy | "ended";
@@ -53,14 +53,22 @@ async function atLiveSnapshot<T>(authority: LiveRightsAuthority, target: LiveRig
   catch { throw liveUnavailable(); }
   if (policy === "ended") throw liveDenied("The target lifecycle has ended or is not current.");
   if (!policy || typeof policy.pluginChannelsEnabled !== "boolean") throw liveUnavailable();
+  return policy;
+}
+
+/** Call it while the grant lock is held. */
+function snapshotOf(dir: string, target: LiveRightsTarget, policy: LiveRightsPolicy, read: Snapshot["read"]): Snapshot {
+  if (!livePolicyCurrent(policy, target)) throw liveDenied("The target lifecycle has ended or is not current.");
+  const now = Date.now();
+  const row = readLiveTarget(dir, read, target, now);
+  return { state: readLiveRightsLedger(dir, target, row.occurrence), row, read, policy, now };
+}
+
+async function atLiveSnapshot<T>(authority: LiveRightsAuthority, target: LiveRightsTarget, run: (snapshot: Snapshot) => T): Promise<T> {
+  const policy = await observePolicy(authority, target);
   try {
-    return await withCurrentGrantLock(authority.dir, () => {
-      if (!livePolicyCurrent(policy, target)) throw liveDenied("The target lifecycle has ended or is not current.");
-      const now = Date.now();
-      const read: Snapshot["read"] = (owner, actor) => findActorUnified(authority.dir, owner, actor);
-      const row = readLiveTarget(authority.dir, read, target, now);
-      return run({ state: readLiveRightsLedger(authority.dir, target, row.occurrence), row, read, policy, now });
-    });
+    return await withCurrentGrantLock(authority.dir, () =>
+      run(snapshotOf(authority.dir, target, policy, (owner, actor) => findActorUnified(authority.dir, owner, actor))));
   } catch (error) {
     if (error instanceof EpEnvelopeError && ["bad-request", "permission-denied", "conflict", "resource-exhausted", "unavailable", "failed-precondition"].includes(error.code)) throw error;
     throw liveUnavailable();
@@ -339,6 +347,23 @@ export async function readLiveArtifactAccess(authority: LiveRightsAuthority, tar
 export function readLiveChannel(authority: LiveRightsAuthority, target: LiveRightsTarget, action: LiveChannelRight["action"], channel: string): Promise<LiveChannelDecision> {
   try { return decideLiveRight(authority, target, normalizeLiveRights([{ kind: "channel", action, channel }])[0]!); }
   catch { return Promise.resolve({ decision: "denied" }); }
+}
+
+/** Which of `channels` the lifecycle may read at this moment, by the ledger that `read` reads under the grant lock its caller holds. */
+export type LiveChannelReads = (read: ManagedGrantTransaction["read"], channels: readonly string[]) => string[];
+
+/** Observe the channel policy once, for a check that has to decide in the same turn as its caller's own ledger check. */
+export async function observeLiveChannelReads(authority: LiveRightsAuthority, target: LiveRightsTarget): Promise<LiveChannelReads> {
+  const policy = await observePolicy(authority, target);
+  if (policy.mediatedChannels !== true) throw unsupported();
+  return (read, channels) => {
+    const snapshot = snapshotOf(authority.dir, target, policy, read);
+    return channels.filter(channel => {
+      let right: LiveRight;
+      try { right = normalizeLiveRights([{ kind: "channel", action: "read", channel }])[0]!; } catch { return false; }
+      return decideAtSnapshot(authority.dir, target, snapshot, right);
+    });
+  };
 }
 
 /** Use only for an already attributed request with broker and handler authorization intact. */
