@@ -73,11 +73,32 @@ for (const checkedLive of [false, true]) {
 
 const idle = open("idle", false);
 const checked = open("busy", true);
+const late = open("late", false);
 const gaps = (asked: number[]) => asked.slice(1).map((at, i) => at - asked[i]!);
+
+/** The host stays silent for six questions and answers from then on. */
+async function lateAnswer() {
+  const tagTool = () => late.offered()[1];
+  await until(() => late.asked.length >= 6, 15_000);
+  late.answer(["spawn"]);
+  const signIn = tagTool();
+  const heard = await until(() => typeof sessionLiveRights(late.agent) === "object", 12_000);
+  const without = tagTool();
+  late.answer(["spawn", "tags"]);
+  const given = await until(() => tagTool() === true, 1_000);
+  late.answer(["spawn"]);
+  const taken = await until(() => tagTool() === false, 1_000);
+  const pause = gaps(late.asked)[5];
+  check("A host that begins to answer is heard at the next question after the long pause, and the tool list follows it from then on",
+    signIn === true && heard && without === false && given && taken && pause! >= 7_500, { signIn, heard, without, given, taken, pause });
+}
+const lateHeard = lateAnswer();
 const seven = await until(() => idle.asked.length >= 7 && checked.asked.length >= 7, 25_000);
 const last = [idle, checked].map(({ asked }) => gaps(asked)[5]!);
 check("Without an answer an idle session waits longer each time, and a session that is checked live at most five seconds",
   seven && last[0]! >= 7_500 && last[1]! >= 4_500 && last[1]! < 7_000, { idle: gaps(idle.asked), checked: gaps(checked.asked) });
+
+await lateHeard;
 
 async function reconnect(session: typeof idle) {
   session.transport(false);
@@ -96,5 +117,5 @@ const before = idle.asked.length;
 idle.answer(undefined);
 await delay(1_500);
 check("Once it had an answer, an idle session asks quickly again", answered && idle.asked.length - before >= 2, { answered, asked: idle.asked.length - before });
-for (const session of [idle, checked]) session.transport(false);
+for (const session of [idle, checked, late]) session.transport(false);
 finish();
