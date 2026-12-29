@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import { SKILL_REPORT_FORMAT, type SelectedSkills, type SkillReport } from "@cotal-ai/core/agent-selection";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
-import { changeSeatSkills, FROM_CLOUD_NOTICE, prepareSeatSkills, readSeatSelection, recordMesh } from "@cotal-ai/workspace";
+import { changeSeatSkills, FROM_CLOUD_NOTICE, prepareSeatSkills, readSeatSelection, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { fixture } from "../../../packages/core/smoke/skill-fixture.js";
 import { promisify } from "node:util";
@@ -24,6 +24,43 @@ process.env.COTAL_HOME = join(home, ".cotal");
 const opts = { cwd: root, encoding: "utf8" as const, timeout: 20_000 };
 const command = (...words: string[]) => [cli, ...words];
 const run = (...words: string[]) => JSON.parse(execFileSync(process.execPath, command(...words, "--json"), opts)).result;
+
+/** An agent of the background service lies in a folder that no mesh record names, and the command finds it from any other folder. */
+function serviceAgents(local: string) {
+  const daemon = join(process.env.COTAL_HOME!, "daemon");
+  const start = (agent: string, space: string) => {
+    const workspaceRoot = join(daemon, spaceSegment(space), "manager"), lifecycleUid = mintLifecycleUid();
+    mkdirSync(workspaceRoot, { recursive: true });
+    prepareSeatSkills({ workspaceRoot, lifecycleUid, agent, space, choice: { skills: ["general-skills/hand-over-work"] } });
+    return lifecycleUid;
+  };
+  mkdirSync(join(daemon, "mr", "manager"), { recursive: true });
+  mkdirSync(join(daemon, spaceSegment("never-started")), { recursive: true });
+  const refusal = (...words: string[]) => {
+    try { run("agent", "selection", ...words); return undefined; }
+    catch (error) { return JSON.parse((error as { stdout: string }).stdout).error; }
+  };
+  assert.equal(refusal("hosted")?.code, "TARGET_NOT_FOUND");
+  const team = start("hosted", "Team A");
+  start(local, "Team A");
+  const found = run("agent", "selection", "hosted");
+  assert.deepEqual(found.selection.skills.map((entry: { package: string; only?: string[] }) => [entry.package, entry.only]), [["general-skills", ["hand-over-work"]]]);
+  assert.equal(refusal(local)?.code, "TARGET_AMBIGUOUS", "one here and one of the service share a name");
+  assert.equal(run("agent", "selection", local, "--space", "Team A").selection.agent, local);
+  const other = start("hosted", "Team B"), both = refusal("hosted");
+  assert.ok(both?.code === "TARGET_AMBIGUOUS" && both.message.includes(`Team A: ${team}`) && both.message.includes(`Team B: ${other}`), JSON.stringify(both));
+  assert.equal(refusal("hosted", "--space", "Team C")?.code, "TARGET_NOT_FOUND");
+  const permissionChecks = process.platform !== "win32" && process.getuid?.() !== 0;
+  if (permissionChecks) {
+    chmodSync(daemon, 0);
+    const unread = refusal("hosted"), here = run("agent", "selection", local);
+    chmodSync(daemon, 0o700);
+    assert.ok(unread?.code === "OPERATION_FAILED" && unread.message.includes("EACCES"), `a folder that can't be read isn't a missing agent: ${JSON.stringify(unread)}`);
+    assert.equal(here.selection.agent, local, "an agent of this folder is still found");
+  }
+  rmSync(daemon, { recursive: true });
+  return permissionChecks ? 8 : 6;
+}
 
 /** What an update from one version to another says about what is on by default since then. */
 function updateNotice(previous: string | undefined, current: string, code = 0): string[] {
@@ -74,6 +111,7 @@ try {
   const revision = launch.view.revision;
   assert.equal(run("agent", "selection", agent).selection.revision, revision);
   assert.throws(() => run("agent", "selection", "remote-reader"), (error) => (error as { stdout?: string }).stdout?.includes("remote-reader has no skill list on this computer") === true);
+  const serviceCells = serviceAgents(agent);
 
   const pending = promisify(execFile)(process.execPath, command("agent", "selection", agent, "--remove", "example/write-copy", "--from", String(revision), "--json"), opts);
   const deadline = Date.now() + 8_000;
@@ -120,6 +158,6 @@ try {
   for (const previous of ["0.242.0", "0.244.0"]) assert.deepEqual(updateNotice(previous, "0.245.0"), [FROM_CLOUD_NOTICE], previous);
   for (const [previous, current, code] of [["0.245.0", "0.245.0", 0], ["0.245.0", "0.246.0", 0], ["0.244.0", "0.245.0", 1]] as const)
     assert.deepEqual(updateNotice(previous, current, code), [], `${previous} to ${current}, exit ${code}`);
-  console.log("skill CLI smoke: library commands, local selection, removals and personal reports passed");
-  emitSentinel({ passed: 26, failed: 0 });
+  console.log("skill CLI smoke: library commands, local selection, the background service's agents, removals and personal reports passed");
+  emitSentinel({ passed: 26 + serviceCells, failed: 0 });
 } finally { rmSync(root, { force: true, recursive: true }); }
