@@ -7,7 +7,7 @@ import { displayCmd } from "../lib/self-exec.js";
 import { personaCatalog, type PersonaCatalog } from "../lib/persona-files.js";
 import { formatIssue, loadManifest, manifestPathFailure, ManifestError, type PreparedManifest } from "../lib/manifest/index.js";
 import { findLedgerByRun, listLedgerFiles, type MeshLedger } from "../lib/manifest/ledger.js";
-import { findFreshTeamAttempt, findFreshTeamSummary, freshTeamAttemptSettled, freshTeamSummaryRecordedElsewhere, listFreshTeamAttempts, listFreshTeamSummaries, type FreshTeamSummary } from "../lib/team-fresh.js";
+import { findFreshTeamAttempt, findFreshTeamSummary, freshTeamAgentsEnded, freshTeamAttemptSettled, freshTeamSummaryRecordedElsewhere, listFreshTeamAttempts, listFreshTeamSummaries, type FreshTeamSummary } from "../lib/team-fresh.js";
 import { additiveTeamRecordedState, findAdditiveTeamAttempt, listAdditiveTeamAttempts, removedAdditiveDeploymentIds, retainedAdditiveTeamAttempts, stoppedAttemptEffects, type AdditiveTeamAttempt } from "../lib/team-additive-attempt.js";
 import { completedFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { cardsWithoutLiveDelivery, inspectTeamDeployment, invalidTeamChannelCards, liveDeliveryRemedy, readOwnedChannelRevisions, stoppedTeamDeploy } from "../lib/team-deploy-inspection.js";
@@ -26,7 +26,7 @@ export const teamFlags = [spaceFlag, jsonFlag, plainFlag,
   { name: "runtime", type: "string", value: "<name>", description: "deploy: require the selected manager's native runtime; channel-only apply refuses it" },
   { name: "allow-stale", type: "string", value: "<names>", description: "retained agents: keep named stale agents on their old policy without restarting; new/channel-only apply refuses it" },
   { name: "foreground", type: "boolean", description: "boot: hold the booted stack's lifetime in this terminal; Ctrl-C runs the guarded whole-stack stop" },
-  { name: "yes", short: "y", type: "boolean", description: "remove: confirm recorded static agent retirement and unchanged channel-card removal, or record observed outcomes of an unsettled removal; not accepted with a preview" },
+  { name: "yes", short: "y", type: "boolean", description: "boot: start a team that ran here before without asking, also when its file changed; remove: confirm recorded static agent retirement and unchanged channel-card removal, or record observed outcomes of an unsettled removal; not accepted with a preview" },
 ] as const satisfies readonly FlagSpec[];
 
 export type TeamValues = FlagValues<typeof teamFlags>;
@@ -65,7 +65,7 @@ export function validateTeamArguments(args: ParsedArgs): void {
   presentationOf(args.values);
   const [mode = "list", subject, ...extra] = args.positionals;
   if (!["list", "show", "check", "boot", "deploy", "remove"].includes(mode) || extra.length || (mode === "list" ? subject !== undefined : !subject?.trim()))
-    throw new CommandFailure("refused", "USAGE_INVALID", "use team, team show <deployment-id>, team check <file> [--graph], team boot <file> [--dry-run], team deploy <file> [--dry-run], or team remove <deployment-id> [--dry-run] [--yes]");
+    throw new CommandFailure("refused", "USAGE_INVALID", "use team, team show <deployment-id>, team check <file> [--graph], team boot <file> [--dry-run] [--yes], team deploy <file> [--dry-run], or team remove <deployment-id> [--dry-run] [--yes]");
   if (mode !== "check" && args.values.graph) throw new CommandFailure("refused", "USAGE_INVALID", "--graph belongs to team check");
   if (!["boot", "deploy", "remove"].includes(mode) && args.values["dry-run"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--dry-run belongs to team boot, deploy or remove in this source");
   if (mode !== "deploy" && (args.values.runtime !== undefined || args.values["allow-stale"] !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "--runtime and --allow-stale belong to team deploy");
@@ -73,7 +73,7 @@ export function validateTeamArguments(args: ParsedArgs): void {
   if (mode === "deploy" && args.values["dry-run"] === true && args.values["allow-stale"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--allow-stale is apply-only and cannot be validated by a declaration-only preview");
   if (mode !== "boot" && args.values.foreground !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--foreground belongs to team boot");
   if (mode === "boot" && args.values["dry-run"] !== true && args.values.foreground === true && (args.values.json === true || args.values.plain === true)) throw new CommandFailure("refused", "USAGE_INVALID", "a foreground team boot keeps terminal custody and cannot produce a finite JSON or plain receipt");
-  if ((mode !== "remove" && args.values.yes !== undefined) || (mode === "remove" && args.values["dry-run"] === true && args.values.yes === true)) throw new CommandFailure("refused", "USAGE_INVALID", "--yes belongs only to a real guarded team removal, not a read or dry-run");
+  if ((mode !== "remove" && mode !== "boot" && args.values.yes !== undefined) || (args.values["dry-run"] === true && args.values.yes === true)) throw new CommandFailure("refused", "USAGE_INVALID", "--yes belongs only to a real team boot or guarded team removal, not a read or dry-run");
   if (mode === "remove" && !/^[a-f0-9]{16}$/.test(subject!)) throw new CommandFailure("refused", "USAGE_INVALID", "team remove requires the complete recorded 16-character deployment ID, not a manifest path or prefix");
   if (mode === "show" && !/^[A-Za-z0-9_-]+$/.test(subject!)) throw new CommandFailure("refused", "USAGE_INVALID", "use the full recorded deployment ID, not a manifest path");
 }
@@ -584,7 +584,7 @@ async function bootTeam(file: string, values: TeamValues): Promise<void> {
   };
   process.chdir(selected);
   try {
-    await controllerTeamBoot({ file: path, space, transport: recordedBrokerTransport(selected), foreground, presentation, retry });
+    await controllerTeamBoot({ file: path, space, transport: recordedBrokerTransport(selected), foreground, presentation, yes: values.yes === true, retry });
   } finally { process.chdir(previous); }
 }
 
@@ -644,8 +644,11 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
   if ((waiting || local) && (bootAttempts.valid.length || bootSummaries.valid.length)) {
     try {
       const stack = readStackJournal(root)?.journal;
-      if (stack?.space === space && stack.operation.kind === "down" && stack.operation.phase === "completed")
-        priorBootBlocker = "This stopped root records an earlier team boot. It blocks another team boot even when its summary matches.";
+      const last = bootAttempts.valid.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
+      if (stack?.space === space && stack.operation.kind === "down" && stack.operation.phase === "completed") {
+        if (!freshTeamAgentsEnded(root, stack.operation)) priorBootBlocker = "This stopped root records an earlier team boot, and nothing shows that the last stop ended its agents. That blocks another team boot even when its summary matches.";
+        else if (last?.manifestPath !== path) priorBootBlocker = "This stopped root records an earlier team boot of another file. That blocks a boot of this one.";
+      }
     } catch { /* This advisory check cannot establish a completed stop from an unreadable journal. */ }
   }
   const presentation = presentationOf(values);

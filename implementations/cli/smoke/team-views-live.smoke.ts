@@ -493,13 +493,13 @@ try {
     changedReceipt?.result?.effectAttempted === false && changedReceipt.warnings?.some((warning) =>
       warning.code === "LIFECYCLE_BLOCKED" && warning.target.space === SPACE_B && warning.target.root === realpathSync(b) &&
       warning.message.includes(priorBootNotice)) === true, changedPreview.out);
-  // A stopped stack that carried a team is not booted with another one. The refusal names the
-  // earlier boot's ID and space, and cotal up, which starts that stack again.
+  // A stop without --with-agents may leave the team's agents running, so the team is not booted again.
+  // The refusal names the earlier boot's ID and space, and cotal up, which starts that stack again.
   const again = cotal(b, "team", "boot", "boot.yaml", "--json");
   const againRefusal = envelope(again.stdout);
   check("a second team boot after down refuses LIFECYCLE_BLOCKED and scopes the earlier boot inspection",
     stopped.status === 0 && again.status === 2 && againRefusal?.target?.space === SPACE_B && againRefusal.error?.code === "LIFECYCLE_BLOCKED" &&
-      againRefusal.error.remedy === `start this stack again with \`cotal up\` in ${realpathSync(b)}, or inspect the earlier boot with \`cotal team show ${bootId} --space ${SPACE_B}\``, { down: stopped.out.slice(-400), again: again.out.slice(-800) });
+      againRefusal.error.remedy === `start this stack again with \`cotal up\` in ${realpathSync(b)}. To start the team from its file instead, run \`cotal down --with-agents\` after that, then this boot again. Or inspect the earlier boot with \`cotal team show ${bootId} --space ${SPACE_B}\``, { down: stopped.out.slice(-400), again: again.out.slice(-800) });
   const selectedForRefusal = cotal(s, "use", SPACE);
   check("another space is selected while the booted stack is stopped", selectedForRefusal.status === 0 &&
     envelope(cotal(b, "use", "--json").stdout)?.result?.current === SPACE, selectedForRefusal.out);

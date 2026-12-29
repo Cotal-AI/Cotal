@@ -1,6 +1,6 @@
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { canonicalRoot, protectedLocalDirectory } from "@cotal-ai/workspace";
 import { z } from "zod";
 
@@ -51,6 +51,71 @@ export function freshTeamAttemptSettled(attempt: FreshTeamAttempt, summary: Fres
 
 const attemptFile = (dir: string, id: string) => join(dir, `team-boot-attempt-${id}.json`);
 
+/** The files one boot read, for the next boot of the same stack to compare. It is a record of its own, under that boot's
+ *  ID, because an earlier version refuses an attempt or a summary that has a field it does not know. */
+const Inputs = z.strictObject({
+  schemaVersion: z.literal(1), kind: z.literal("fresh-team-inputs"), deploymentId: z.string().regex(ID),
+  /** The SHA-256 of the team file and of each persona file it names, by path. */
+  sources: z.record(z.string(), z.string()),
+});
+export type FreshTeamInputs = z.infer<typeof Inputs>;
+const inputsFile = (dir: string, id: string) => join(dir, `team-boot-inputs-${id}.json`);
+
+export function writeFreshTeamInputs(root: string, inputs: FreshTeamInputs): void {
+  const valid = Inputs.parse(inputs), dir = realDirNoSymlink(root, ".cotal");
+  if (!dir) throw new Error("fresh boot inputs require a real prepared control directory");
+  protectedLocalDirectory(dir);
+  const body = JSON.stringify(valid, null, 2) + "\n";
+  if (Buffer.byteLength(body) > MAX_BYTES) throw new Error("fresh boot inputs exceed their record limit");
+  writeSecretFileCreateOnly(inputsFile(dir, valid.deploymentId), body);
+}
+
+/** The inputs of boot `id`, or undefined when they are missing, as after a boot of an earlier version, or unreadable. */
+export function findFreshTeamInputs(root: string, id: string): FreshTeamInputs | undefined {
+  try {
+    const dir = realDirNoSymlink(root, ".cotal");
+    if (!dir) return undefined;
+    protectedLocalDirectory(dir);
+    const inputs = Inputs.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(inputsFile(dir, id)))));
+    return inputs.deploymentId === id ? inputs : undefined;
+  } catch { return undefined; }
+}
+
+/** The last whole-stack stop that ended every agent its manager had. It is a record of its own, because an earlier version
+ *  refuses a stack journal that has a field it does not know. */
+const Stop = z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("fresh-team-stop"), operation: z.string().min(1) });
+const STOP_FILE = "team-boot-stopped.json";
+
+/** Record under a root with a team boot that stop `operation` left no agent. Anything still in the space's seat records speaks
+ *  against it: a sleeping agent, which no stop plan names and the next Manager brings back, or a retirement that is not finished. */
+export function recordFreshTeamStop(root: string, space: string, operation: string): void {
+  if (!listFreshTeamAttempts(root).valid.length) return;
+  const seats = realDirNoSymlink(root, ".cotal", "seat-records", space);
+  if (seats && readdirSync(seats).length) return;
+  writeSecretFileAtomic(join(realDirNoSymlink(root, ".cotal")!, STOP_FILE), JSON.stringify(Stop.parse({ schemaVersion: 1, kind: "fresh-team-stop", operation }), null, 2) + "\n");
+}
+
+/** Whether a completed stop ended every agent: it was asked to, or its record says so. Without a readable record of this
+ *  same stop, as after one by an earlier version, the answer is no. */
+export function freshTeamAgentsEnded(root: string, stop: { id: string; withAgents: boolean }): boolean {
+  if (stop.withAgents) return true;
+  try {
+    const dir = realDirNoSymlink(root, ".cotal");
+    if (!dir) return false;
+    protectedLocalDirectory(dir);
+    return Stop.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(join(dir, STOP_FILE))))).operation === stop.id;
+  } catch { return false; }
+}
+
+/** The bytes of one of these records: an owned, private, bounded regular file. */
+function readPrivate(path: string): Buffer {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) throw new Error("not an owned private bounded regular record file");
+  const bytes = readFileSync(path);
+  if (bytes.length > MAX_BYTES) throw new Error("record file changed or exceeds its limit");
+  return bytes;
+}
+
 /** Publish one private intent before the launch spec or broker changes. A matching summary settles
  * the command's returned outcome; an intent without one remains a visible unknown, not authority
  * to retry or stop. The already prepared `.cotal` is fsynced before the first native effect. */
@@ -71,11 +136,7 @@ export function writeFreshTeamAttempt(root: string, attempt: FreshTeamAttempt): 
 }
 
 function readAttempt(path: string, id: string, root: string): FreshTeamAttempt {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) throw new Error("not an owned private bounded regular attempt file");
-  const bytes = readFileSync(path);
-  if (bytes.length > MAX_BYTES) throw new Error("attempt file changed or exceeds its record limit");
-  const parsed = BootAttempt.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  const parsed = BootAttempt.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(path))));
   if (!parsed.success || parsed.data.deploymentId !== id || canonicalRoot(parsed.data.root) !== canonicalRoot(root)) throw new Error("attempt schema, root or full deployment ID differs from its file");
   return parsed.data;
 }
@@ -123,11 +184,7 @@ export function writeFreshTeamSummary(root: string, summary: FreshTeamSummary): 
 }
 
 function readSummary(path: string, name: string): FreshTeamSummary {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_BYTES || (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))) throw new Error("not an owned private bounded regular summary file");
-  const bytes = readFileSync(path);
-  if (bytes.length > MAX_BYTES) throw new Error("summary file changed or exceeds its record limit");
-  const result = Summary.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  const result = Summary.safeParse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(readPrivate(path))));
   if (!result.success || result.data.deploymentId !== name) throw new Error("summary schema or full deployment ID does not match its file");
   return result.data;
 }

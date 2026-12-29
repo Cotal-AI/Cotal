@@ -367,9 +367,9 @@ attempts, and fresh boot attempts/summaries, plus selected-space service
 definitions, instances, supervisor receipts and retained native attempts. An
 unreadable additive or fresh record is listed rather than treated as absent.
 If the selected root records a completed stack stop and an earlier team boot, the preview
-reports that another team boot is blocked even when the earlier attempt's summary matches.
-JSON includes this notice in `warnings`. A matched summary does not establish current liveness,
-and the preview does not authorize an apply.
+reports when that blocks this boot: nothing shows that the stop ended the earlier team's agents, or
+the earlier boot read another file. JSON includes this notice in `warnings`. A matched summary does
+not establish current liveness, and the preview does not authorize an apply.
 The team inventory separately lists unsettled fresh and additive attempts
 and returned agent/channel receipts. `team show <id>` distinguishes those
 historical records without inferring current card or broker state. Bare
@@ -449,18 +449,33 @@ from its recorded project root to preview a stop. The preview and restart comman
 that root. The restart includes `--no-manager` when the stack started without a manager. To add new
 channels or agents, use `cotal team deploy <file>` with a separate manifest that declares only new
 resources.
-A recorded stack resumes only after its last whole-stack stop completed and its manager was never
-attempted. The manifest's `broker.servers`, `broker.host` and `broker.auth` must match that stack.
+A recorded stack resumes only after its last whole-stack stop completed. Its manager was never
+attempted, or an earlier boot of the same file started it and the stop ended the team's agents.
+The manifest's `broker.servers`, `broker.host` and `broker.auth` must match that stack.
 For a single broker URL, the scheme's letter case and an optional trailing slash do not affect
 the match. The stack resumes at its recorded address.
 A manifest that differs refuses `CONFLICT` (exit 2) and names each setting that differs with its
 recorded and declared values. Its Next names the manifest change that matches the stack, or a new
 space in another folder prepared with `cotal space create <space>`.
 The stack's broker inputs must be recorded, every applicable member must have its original
-settled stopped record, and no supervisor, retained custody or earlier team boot may remain. A
-stack that an earlier team boot started refuses with `LIFECYCLE_BLOCKED`, and its Next names
-`cotal up` in the root, which starts that stack again. It also offers `cotal team show <id> --space <space>`
-for each recorded boot so you can inspect it without changing your saved space selection.
+settled stopped record, and no supervisor or retained custody may remain.
+
+To start a booted team again, stop its stack with `cotal down` and boot the same file.
+The agents start new runs from the files as they are now, with the permissions of the person who
+boots them now. If the team file or a persona file changed since the last boot, or the last boot left
+no record of the files it read, `team boot` names that and asks first. `--yes` answers it, and a run
+without a terminal needs `--yes`. On a stack with user sign-in the team starts again only for the
+person who booted it before. A team file at another path refuses `CONFLICT`.
+
+A plain `cotal down` ends the agents that run inside the Manager, as the built-in pty runtime runs
+them. After one that left an agent running or left one asleep, or whose Manager was killed or
+already gone, `team boot` refuses with `LIFECYCLE_BLOCKED`, because the agents could start twice. So
+it does after a stop by an earlier version, which kept no record of it. Its Next names `cotal up` in
+the root, which starts that stack again, and then `cotal down --with-agents`, which ends the agents.
+It also offers `cotal team show <id> --space <space>` for each recorded boot so you can inspect it
+without changing your saved space selection. A boot whose outcome was not recorded as settled
+refuses in the same way.
+
 The broker requires its kernel-exit receipt. Auth and delivery use their settled process
 stop and released custody; that is not proof of credential, lease or authority retirement. A generic
 process stop now records a `process-exit` receipt on the stopped instance when that stop signalled

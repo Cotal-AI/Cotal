@@ -134,7 +134,7 @@ Validate, boot, deploy, inspect, and retire teams defined in `cotal.yaml`.
 cotal team [list] [--space <s>] [--json|--plain]
 cotal team show <deployment-id> [--space <s>] [--json|--plain]
 cotal team check <file> [--graph] [--space <s>] [--json|--plain]
-cotal team boot <file> [--dry-run] [--space <s>] [--json|--plain]
+cotal team boot <file> [--dry-run|--yes] [--space <s>] [--json|--plain]
 cotal team deploy <file> [--dry-run] [--space <s>] [--json|--plain]
 cotal team remove <deployment-id> [--dry-run] [--space <s>] [--json|--plain]
 ```
@@ -146,7 +146,7 @@ Aliases: `t`.
 | `list` (default) | List local fresh and additive team deployment records. |
 | `show <id>` | Show one recorded boot summary or additive deployment ledger. |
 | `check <file>` | Validate a `cotal.yaml` manifest and all referenced persona files offline. Pass `--graph` to inspect channel access relationships. |
-| `boot <file>` | Boot a fresh controller-owned stack from a manifest. |
+| `boot <file>` | Boot a controller-owned stack from a manifest, or start its team again after `cotal down`. |
 | `deploy <file>` | Add new channels and agents to a running space through a Manager. |
 | `remove <id>` | Retire a recorded static agent-only deployment. Pass `--dry-run` to preview impact. |
 
