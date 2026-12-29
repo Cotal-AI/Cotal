@@ -210,6 +210,7 @@
   "implementations/manager/smoke/renewal-request-continuity.smoke.ts": 4,
   "implementations/manager/smoke/renewal-retirement-bound.smoke.ts": 3,
   "implementations/manager/smoke/renewal-terminal-race.smoke.ts": 1,
+  "implementations/manager/smoke/repeated-start.smoke.ts": 1,
   "implementations/manager/smoke/resolve-rtt-probe.smoke.ts": 1,
   "implementations/manager/smoke/retained-rights.smoke.ts": 1,
   "implementations/manager/smoke/run-owned-agents.smoke.ts": 4,

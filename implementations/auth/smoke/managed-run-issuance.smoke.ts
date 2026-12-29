@@ -109,6 +109,7 @@ const names = [
   "a hosted workflow retries its default helper without files after a live cut, including when both file tokens were stored",
   "a hosted default helper retries a live file cut while an explicit file grant is refused",
   "local and hosted default helpers keep their starter's remaining channels after a live cut",
+  "a run's helper whose first answer was lost is answered under the run's next start of it, and refused after the run was revoked",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -1692,6 +1693,26 @@ try {
         assert.notEqual(replacement.lifecycleUid, person.caller.uid);
         await checkLabelRefusals(session, channel, "after-new-grant", stored);
       });
+    });
+  });
+  await cell(47, async () => {
+    const actor = "repeated_run_helper", channel = "workflow.repeated";
+    const person = await labelStarter("labels_repeated_person", [channel]);
+    const source = `${labelSpawn(actor, channel)} await checkpoint("finish", "Finish?");`;
+    await withLabelRun(person, source, async runId => {
+      await readyStatus(person.conn, person.caller, runId, "pending", "/checkpoint:finish#0");
+      const { lifecycleUid } = attestedRunHelper(person.caller, actor, channel, runId);
+      const sent = enrollments.get(actor), row = findManagedActor(a.stateDir, owner, actor);
+      assert.ok(sent?.spawn);
+      // The Manager sends the enrollment it kept with the start request it serves now.
+      const again = (spawn: { runId?: string } = { runId }) => post<{ material: { lifecycleUid: string } }>("/manager-service-authority", { idpToken, request: { ...sent, spawn: { ...spawn,
+        served: epRequestSubject(a.space, { route: { mode: "inst", instanceId: sent.instanceId }, endpoint: "manager", command: "spawn", caller: runDriverCaller(runId, owner), nonce: mintLifecycleUid() }) } } });
+      const answer = await again();
+      assert.equal(answer.material.lifecycleUid, lifecycleUid);
+      await assert.rejects(again({}), /does not match the admitted child handoff/);
+      await runHosting.revokeRun({ runId, reason: "Withdraw the repeated start" });
+      await assert.rejects(again(), new RegExp(`run ${runId} was revoked`));
+      assert.deepEqual(findManagedActor(a.stateDir, owner, actor), row);
     });
   });
 } finally {

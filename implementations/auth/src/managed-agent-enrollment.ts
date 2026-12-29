@@ -22,6 +22,7 @@ import {
   parseRemoteManagedAgentPrepareRetirementRequest,
   parseRemoteManagedAgentRuntimeCreateRequest,
   parseRemoteManagedAgentRuntimeStatusRequest,
+  type EpCaller,
   type EpGateState,
   type RemoteManagedAgentEnrollmentRequest,
   type RemoteManagedAgentPrepareRetirementRequest,
@@ -62,6 +63,28 @@ export async function authorizeRemoteManagedAgentEnrollment(
   return r;
 }
 
+/** The caller of the start that a hosted enrollment names, and whether it came on the dedicated ingress. The start is a
+ *  request for the enrolling command that this instance serves, from a caller of the manager's own owner. A start sent to
+ *  any instance (route `one`) names none in its subject, so for it the instance is not compared. An enrollment asks this
+ *  before it takes the start, so it cannot use up one of another owner or one sent to another instance by name. */
+export function servedStart(r: RemoteManagedAgentEnrollmentRequest, served: string, owner: string): { caller: EpCaller; dedicated: boolean } {
+  const command = admittingCommand(r), parsed = parseEpSubject(served);
+  const dedicated = command === "spawn" && parsed?.plane === "request" && parsed.command === "live-spawn";
+  if (!served.startsWith(`cotal.${r.space}.`) || parsed === null || parsed.plane !== "request" || parsed.endpoint !== "manager"
+    || (parsed.command !== command && !dedicated) || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
+    throw new EpEnvelopeError("permission-denied", `a hosted enrollment's spawn must name a manager ${command} request served on this instance`);
+  if (parsed.caller.owner !== owner)
+    throw new EpEnvelopeError("permission-denied", "a helper is enrolled only for a spawn asked for by a caller of the manager's own owner");
+  return { caller: parsed.caller, dedicated };
+}
+
+/** Refuse a start that the driver of the run it names did not send. */
+export function assertRunDriver(runId: string, owner: string, caller: EpCaller): void {
+  const driver = runDriverCaller(runId, owner);
+  if (driver.owner !== caller.owner || driver.actor !== caller.actor || driver.uid !== caller.uid)
+    throw new EpEnvelopeError("permission-denied", `the spawn request was not sent by run ${runId}'s driver`);
+}
+
 /** Who a hosted enrollment's helper is delegated by (SPEC 13.6): the parent its managed row records,
  *  whose current grant the ledger walk bounds it by. With no served spawn the manager starts the
  *  helper on its own behalf and is its parent. With one, the parent is the caller this host saw
@@ -82,16 +105,9 @@ export async function resolveRemoteSpawner(args: {
   run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
   const r = args.request, command = admittingCommand(r);
   if (r.spawn === undefined) return { parent: principalKey(args.owner, r.actor).key };
-  const parsed = parseEpSubject(r.spawn.served);
-  const dedicated = command === "spawn" && parsed?.plane === "request" && parsed.command === "live-spawn";
-  if (!r.spawn.served.startsWith(`cotal.${r.space}.`) || parsed === null || parsed.plane !== "request" || parsed.endpoint !== "manager"
-    || (parsed.command !== command && !dedicated) || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
-    throw new EpEnvelopeError("permission-denied", `a hosted enrollment's spawn must name a manager ${command} request served on this instance`);
+  const { caller, dedicated } = servedStart(r, r.spawn.served, args.owner);
   if (!dedicated && !(await args.takeObserved(r.spawn.served, r.target)))
     throw new EpEnvelopeError("permission-denied", "the issuing host did not observe this spawn request within its window, or it was taken by another enrollment (SPEC 13.6)");
-  const caller = parsed.caller;
-  if (caller.owner !== args.owner)
-    throw new EpEnvelopeError("permission-denied", "a helper is enrolled only for a spawn asked for by a caller of the manager's own owner");
   if (dedicated) {
     if (!args.liveAdmission || r.spawn.runId !== undefined || !isIssuedCaller(caller))
       throw new EpEnvelopeError("permission-denied", "A dedicated spawn requires a live issued caller and cannot name a workflow driver.");
@@ -107,9 +123,7 @@ export async function resolveRemoteSpawner(args: {
   const admission = await args.readAdmission(runId);
   if (admission === undefined || admission.instanceId !== r.instanceId)
     throw new EpEnvelopeError("permission-denied", `run ${runId} is not admitted on this manager instance, so it has no starter to delegate a helper`);
-  const driver = runDriverCaller(runId, admission.caller.owner);
-  if (driver.owner !== caller.owner || driver.actor !== caller.actor || driver.uid !== caller.uid)
-    throw new EpEnvelopeError("permission-denied", `the spawn request was not sent by run ${runId}'s driver`);
+  assertRunDriver(runId, admission.caller.owner, caller);
   const starter = { owner: admission.caller.owner, actor: admission.caller.actor };
   const initiating = admission.caller, source = admission.provenance;
   const proof: ParentAdmission | undefined = admission.delegation !== undefined && admission.space === r.space &&

@@ -1,0 +1,2 @@
+# An agent whose start got no answer from the space's host starts when it is started again.
+smoke:repeated-start
