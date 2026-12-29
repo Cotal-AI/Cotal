@@ -996,6 +996,39 @@ function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
   return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
 
+/** Refuse a sleep after the agent paused for it, once while the agent can't be told to go on and once while it can. */
+async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "sleep-refused-late", text = `a message after the refused sleep of ${name}`;
+  writePersona(workspace, name);
+  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(started.ok, JSON.stringify(started));
+  const idle = () => until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle"));
+  assert.ok(await idle());
+  const agent = manager["agents"].get(name)!, control = agent.control!, executor = manager["withEndpointServeExecutor"];
+  const refuse = (reachable: boolean) => {
+    manager["withEndpointServeExecutor"] = async () => {
+      if (!reachable) agent.control = { ...control, path: `${control.path}.gone` };
+      throw new Error("smoke: no keeper credential");
+    };
+    return manager.sleep(name).finally(() => { manager["withEndpointServeExecutor"] = executor; agent.control = control; });
+  };
+  try {
+    const silent = await refuse(false);
+    check("a refused sleep says when the paused agent did not confirm that it takes work again",
+      !silent.ok && silent.code === "OPERATION_UNKNOWN" && silent.outcome === "unknown" &&
+      /smoke: no keeper credential; sleep-refused-late is still running but did not confirm that it takes work again/.test(silent.error ?? "") &&
+      agent.handle.status() === "running" && manager["agents"].get(name) === agent, silent);
+    const refused = await refuse(true);
+    check("a refused sleep is an ordinary refusal when the agent confirmed it",
+      !refused.ok && refused.code === "DEPENDENCY_UNAVAILABLE" && refused.outcome === "not-executed" &&
+      refused.error === `could not prepare presence-keeper for ${name}: smoke: no keeper credential`, refused);
+    await sendPeerDm(peer, name, text);
+    check("and that agent takes the next message", await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await idle());
+  } finally {
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 function obstructSeatRecordWrite(path: string): () => void {
   const saved = `${path}.smoke-saved`;
   renameSync(path, saved);
@@ -2186,6 +2219,7 @@ try {
     }
 
     await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
+    await checkRefusedSleep(mgr, peerA, staticWs);
     await checkKeeperFenceWords(mgr, peerA, staticWs,
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
 
@@ -3339,7 +3373,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 164;
+const EXPECTED_CHECKS = 167;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

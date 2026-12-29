@@ -401,10 +401,12 @@ export async function callControlQuiesce(endpoint: ControlEndpoint): Promise<
   }
 }
 
-export async function callControlUnquiesce(endpoint: ControlEndpoint): Promise<void> {
+/** Lift the sleep gate that a `quiesce` raised. True once the connector confirmed it. */
+export async function callControlUnquiesce(endpoint: ControlEndpoint): Promise<boolean> {
   try {
-    await controlCall(endpoint, { op: "unquiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
-  } catch { /* best-effort unquiesce on pre-stop abort */ }
+    const raw = await controlCall(endpoint, { op: "unquiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
+    return (JSON.parse(raw) as { ok?: unknown }).ok === true;
+  } catch { return false; }
 }
 
 /** Read the exact seat's retained root expiry before quiescing or stopping it. */
