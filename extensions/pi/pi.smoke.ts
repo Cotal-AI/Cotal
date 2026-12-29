@@ -1645,12 +1645,13 @@ for (const assistant of [
   const previous = root[symbol];
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   let starts = 0;
+  const replaced: (boolean | undefined)[] = [];
   const runtime = {
     config: { name: "partial-control", space: "reload-fixture", id: "reload-actor", subscribe: [], allowSubscribe: [], allowPublish: [] },
     mesh: {},
     driver: {
       bind(): void {},
-      onSessionStart(): void { starts++; },
+      onSessionStart(_context: unknown, another?: boolean): void { starts++; replaced.push(another); },
     },
   };
   root[symbol] = new Map([["reload-fixture\0reload-actor", runtime]]);
@@ -1664,6 +1665,10 @@ for (const assistant of [
       sessionManager: { getSessionId: () => "reloaded-session", getSessionFile: () => undefined },
     });
     ok(starts === 1, "managed reload rebinds the cached driver after launch material was scrubbed");
+    for (const id of ["reloaded-session", "another-session"])
+      await handlers.get("session_start")?.({ reason: "resume" }, { sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } });
+    ok(starts === 3 && replaced[1] === false, "resuming the session that is open keeps what it holds, so nothing is sent to it a second time");
+    ok(replaced[2] === true, "resuming another session sends that one what the last one held");
   } finally {
     if (previous) root[symbol] = previous;
     else delete root[symbol];

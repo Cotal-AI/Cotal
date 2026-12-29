@@ -95,8 +95,9 @@ provider had taken the batch and a later request of the same turn failed. Pi's s
 it took, so the continuation tells the agent to go on where it stopped and does not repeat the
 message. A message that Pi had not taken yet is sent in full with it.
 
-When `new`, `resume` or `fork` replaces the session before the held work is through, nothing of it
-counts as taken any more. The new session gets the messages, run turns and mention hints in full. A
+When `new`, `resume` or `fork` opens another session before the held work is through, nothing of it
+counts as taken any more. The new session gets the messages, run turns and mention hints in full.
+Resuming the session that is already open sends nothing again, because it still holds them. A
 once task that the model had taken is not run again: it ends as `blocked`. After a user abort, or once
 the attempts are spent, the next turn that the person starts in the new session carries them.
 

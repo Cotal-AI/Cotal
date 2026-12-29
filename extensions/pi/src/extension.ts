@@ -316,6 +316,7 @@ function bindSessionHooks(
   pi.on("session_start", async (_event, context) => {
     runtime.session = context;
     runtime.native?.bind(context);
+    const previous = runtime.sessionId;
     runtime.sessionId = context.sessionManager.getSessionId();
     if (runtime.expectedSessionId && runtime.sessionId !== runtime.expectedSessionId)
       throw new Error(`pi connector: expected session ${runtime.expectedSessionId}, host opened ${runtime.sessionId}`);
@@ -325,7 +326,8 @@ function bindSessionHooks(
       _event.reason === "new" || _event.reason === "fork" ||
       (_event.reason === "startup" && (freshManagedSession || !startupSessionId && !expectedSessionId)));
     runtime.skills?.started();
-    runtime.driver.onSessionStart(asContext(context), _event.reason !== "startup" && _event.reason !== "reload");
+    // A person can resume the session that is open, and that one still holds what it was sent.
+    runtime.driver.onSessionStart(asContext(context), _event.reason !== "startup" && _event.reason !== "reload" && runtime.sessionId !== previous);
   });
   pi.on("agent_start", async (_event, context) => {
     runtime.mesh.noteActivity();
