@@ -63,6 +63,14 @@ const running = async (...wanted: string[]): Promise<Map<string, string> | undef
   for (const until = Date.now() + 60_000; !wanted.every((name) => seen?.has(name)) && Date.now() < until; seen = agents()) await sleep(2_000);
   return seen;
 };
+const onMesh = (state: string | null | undefined) => ["idle", "waiting", "working"].includes(state ?? "");
+/** Wait until the agent itself is on the mesh: it is listed as soon as it is started. Returns its last state there. */
+const ready = async (name: string): Promise<string | null | undefined> => {
+  const state = () => (envelope(cotal("ps", "--space", SPACE, "--json"))?.result?.items as { name?: string; mesh?: { presenceState?: string | null } }[] | undefined)?.find((row) => row.name === name)?.mesh?.presenceState;
+  let seen = state();
+  for (const until = Date.now() + 180_000; !onMesh(seen) && Date.now() < until; seen = state()) await sleep(2_000);
+  return seen;
+};
 /** The names of what is left in the space's seat records. After a plain stop of awake agents that is nothing. */
 const seatRecords = (): string[] => { try { return readdirSync(join(project, ".cotal", "seat-records", SPACE)); } catch { return []; } };
 /** Stop the stack. While an agent is still being started or ended the Manager refuses, so it is asked again for a while. */
@@ -116,21 +124,28 @@ try {
   check("of two boots of the same file at the same moment one starts the stopped stack, its Manager included, and a new run of the agent; the other is refused",
     again !== undefined && resumed(again) === "broker,delivery,manager" && refused?.status === 2 && !booted(refused) && list(fresh) === "observer" && fresh?.get("observer") !== one?.get("observer"),
     { pair: pair.map((run) => run.out.slice(-900)), one: [...one ?? []], fresh: [...fresh ?? []] });
+  const awake = await ready("observer");
+  check("control: the agent is ready before the plain stop", onMesh(awake), { awake, listed: cotal("ps", "--space", SPACE, "--json").out.slice(-1200) });
   const plain = await stop(), kin = seatRecords(), same = boot(), anew = await running("observer");
   check("after a plain cotal down, which ends these agents too, the same file starts the team again without a question, with a new run of the agent",
     wasShown && plain.status === 0 && booted(same) && resumed(same) === "broker,delivery,manager" && list(anew) === "observer" && anew?.get("observer") !== fresh?.get("observer"),
     { wasShown, seatRecords: [left, kin], plain: plain.out.slice(-600), same: same.out.slice(-900), fresh: [...fresh ?? []], anew: [...anew ?? []] });
 
   console.log("\nD. after a stop that left the agent asleep");
-  // The agent can sleep once it is ready. A sleeping one is still listed.
+  // A starting agent is refused as one that can never sleep, so the test waits until it is ready.
+  const settled = await ready("observer");
   let slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json");
-  for (const until = Date.now() + 90_000; slept.status !== 0 && slept.out.includes("LIFECYCLE_BLOCKED") && Date.now() < until; slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json")) await sleep(3_000);
-  const seat = join(project, ".cotal", "seat-records", SPACE, "observer.json"), halt = await stop(), state = existsSync(seat) && (JSON.parse(readFileSync(seat, "utf8")) as { state?: string }).state;
+  for (const until = Date.now() + 60_000; slept.status !== 0 && Date.now() < until; slept = cotal("sleep", "observer", "--now", "--space", SPACE, "--json")) await sleep(3_000);
+  const seat = join(project, ".cotal", "seat-records", SPACE, "observer.json");
+  const record = () => existsSync(seat) && (JSON.parse(readFileSync(seat, "utf8")) as { state?: string }).state;
+  const inBed = record();
+  check("control: the agent is asleep before the stop", slept.status === 0 && inBed === "asleep", { settled, slept: slept.out.slice(-600), inBed });
+  const halt = await stop(), stillAsleep = record();
   const early = boot();
   check("after a plain cotal down with the agent asleep a boot refuses and names the same two steps",
-    slept.status === 0 && halt.status === 0 && state === "asleep" && early.status === 2 && envelope(early)?.error?.code === "LIFECYCLE_BLOCKED" &&
+    halt.status === 0 && stillAsleep === "asleep" && early.status === 2 && envelope(early)?.error?.code === "LIFECYCLE_BLOCKED" &&
       ["`cotal up`", "`cotal down --with-agents`"].every((step) => envelope(early)?.error?.remedy?.includes(step)),
-    { slept: slept.out.slice(-600), halt: halt.out.slice(-600), state, early: early.out.slice(-900) });
+    { halt: halt.out.slice(-600), stillAsleep, early: early.out.slice(-900) });
   const roused = cotal("up", "--detach", "--json"), sleeper = await running("observer"), over = await stop("--with-agents"), next = boot(), single = await running("observer");
   check("after those two steps the team starts with one run of that agent, a new one",
     roused.status === 0 && sleeper?.get("observer") === anew?.get("observer") && over.status === 0 && booted(next) && list(single) === "observer" && single?.get("observer") !== anew?.get("observer"),
@@ -147,15 +162,16 @@ try {
   copyFileSync(join(project, "team.yaml"), join(project, "other.yaml"));
   const other = cotal("team", "boot", "other.yaml", "--yes", "--json");
   check("a file at another path is refused, also with --yes", other.status === 2 && envelope(other)?.error?.code === "CONFLICT" && agents() === undefined, other.out.slice(-900));
-  const said = boot("--yes"), both = await running("observer", "helper");
+  const inputs = () => readdirSync(join(project, ".cotal")).filter((name) => name.startsWith("team-boot-inputs-"));
+  const earlier = inputs(), said = boot("--yes"), both = await running("observer", "helper");
   check("with --yes the changed files start the team they describe now", booted(said) && list(both) === "helper,observer", { said: said.out.slice(-900), both: list(both) });
   await stop("--with-agents");
   // An earlier version writes no such record. The records of the boots before the last one stay, and say nothing about it.
-  const last = String(envelope(said)?.result?.deploymentId), records = readdirSync(join(project, ".cotal")).filter((name) => name.startsWith("team-boot-inputs-"));
+  const last = String(envelope(said)?.result?.deploymentId), records = inputs();
   rmSync(join(project, ".cotal", `team-boot-inputs-${last}.json`), { force: true });
   const unknown = boot();
   check("a team whose last boot left no record of its files is refused without --yes, whatever the boots before it recorded",
-    records.length === 5 && records.includes(`team-boot-inputs-${last}.json`) && askedFor(unknown, /left no record of the files it read/), { records, unknown: unknown.out.slice(-900) });
+    earlier.length > 0 && records.length === earlier.length + 1 && records.includes(`team-boot-inputs-${last}.json`) && askedFor(unknown, /left no record of the files it read/), { earlier, records, unknown: unknown.out.slice(-900) });
 } finally {
   if (up) {
     const down = await stop("--with-agents"), idle = down.status !== 0 && down.out.includes("needs the stack's running manager") ? cotal("down", "--yes") : down;
