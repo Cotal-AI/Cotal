@@ -18,7 +18,7 @@ import { isDeepStrictEqual } from "node:util";
 import { commitAcl, compileContractSchema, contractDigest, EpEnvelopeError, eventChannel, managedRetirementOpId, mintLifecycleUid, narrowGrantedReads, openAclRegistry, readAcl, remoteManagerServePrincipal } from "@cotal-ai/core";
 import { actorLedgerDir, findManagedActor, grantActor, grantManagedActor, ledgerRowFilename, loadActorLedger, managedActorLedgerDir, narrowAttestedManagedChild, newActorToken, restoreAttestedManagedChannels, revokeActor, StoredGrantChanged, withManagedGrantTransaction } from "../src/ledger.js";
 import { captureGrantOccurrence, recordParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
-import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
+import { authorizeChildHandoff, childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { createPendingChatSessionRow } from "../src/chat-session-row.js";
 import { tryReserveUid } from "../src/lifecycle-registry.js";
 import {
@@ -148,7 +148,7 @@ function rivalRunStart(r: Rig, helper: Started, runId: string): Started {
 
 function runEnrollmentCells(r: Rig): Cell[] {
   return [
-    { id: "D20", label: "a run commits two helpers on distinct served subjects; exact verification and replay preserve the row and another start cannot adopt it", run: async () => {
+    { id: "D20", label: "a run commits two helpers on distinct served subjects; exact verification and replay preserve the row and a start with another secret cannot adopt it", run: async () => {
       const admission = r.admitRun(r.parent()), first = r.startRun(admission), second = r.startRun(admission);
       const parentPin = captureGrantOccurrence(r.dir, admission.caller);
       if (!parentPin) throw new Error("fixture run starter has no pin");
@@ -439,10 +439,139 @@ function runEnrollmentCells(r: Rig): Cell[] {
   ];
 }
 
+/** The enrollment of `first` under the start `s`, as the Manager sends it when the agent is started again. */
+const under = (s: Started, first: Started, over: Partial<Started["request"]> = {}): Started["request"] =>
+  ({ ...s.request, requestId: first.request.requestId, target: first.request.target, ...over });
+
+/** What the host keeps of one enrolled agent, byte for byte. */
+const kept = async (r: Rig, actor: string, uid: string): Promise<string> =>
+  JSON.stringify([r.rowBytes(actor), readFileSync(pinFile(r, actor), "utf8"), await reservationBytes(r, uid)]);
+
+/** An agent whose attested enrollment the host wrote. Its answer counts as lost. */
+async function lostAnswer(r: Rig, first: Started, narrower: Narrower) {
+  const uid = mintLifecycleUid(), answer = await r.door(commitBody(r, first.request, uid, narrower));
+  answered(answer);
+  must(answer.body.wrote === true && findManagedActor(r.dir, r.owner, first.actor)?.lifecycleUid === uid, `control: ${JSON.stringify(answer)}`);
+  /** One repeat of it that is refused: the refusal names why, no handoff is written, and nothing kept of the agent changes. */
+  const refused = async (what: string, request: Started["request"], text: RegExp, o: { uid?: string; narrower?: Narrower; status?: number; over?: DoorOverrides } = {}) => {
+    const before = await kept(r, first.actor, uid), log: string[] = [];
+    const reply = await r.door(commitBody(r, request, o.uid ?? uid, o.narrower ?? narrower), { parentHandoffKv: recordingKv(r.handoffs, log), ...o.over });
+    must(reply.status === (o.status ?? 409) && text.test(String(reply.body.error)), `${what}: ${JSON.stringify(reply)}`);
+    matchesCommitRefusal(reply);
+    must(log.length === 0 && await kept(r, first.actor, uid) === before, `${what}: something changed`);
+  };
+  return { uid, answer, refused };
+}
+
+const HANDOFF = /does not match the admitted child handoff/, UNRESOLVED = /^replay unresolved: no attempt-bound evidence/;
+
+/** A start that is repeated because its answer was lost (SPEC 13.1), for an agent that the door enrolled. */
+function repeatedStartCells(r: Rig): Cell[] {
+  const target = { capabilities: ["run", "tags"] }, narrower: Narrower = { capabilities: ["tags"], allowSubscribe: ["general", "chan.a"] };
+  return [
+    { id: "D32", label: "a start repeated after a lost answer is attested, gets the enrolled agent, writes nothing, and is then used up", run: async () => {
+      const parent = r.parent(), first = await r.start(parent, { target }), { uid, answer } = await lostAnswer(r, first, narrower);
+      const second = await r.start(parent, { actor: first.actor }), request = under(second, first), before = await kept(r, first.actor, uid), log: string[] = [];
+      let claims = 0;
+      const over: DoorOverrides = { parentHandoffKv: recordingKv(r.handoffs, log), claimUid: async () => { claims++; return "burned"; } };
+      const verified = await r.door({ owner: r.owner, request }, over);
+      must(second.subject !== first.subject && verified.status === 200 && verified.body.attested === true && verified.body.parent === `${r.owner}.${parent.actor}`, JSON.stringify(verified));
+      for (const time of ["the repeat", "the repeat again"]) {
+        const again = await r.door(commitBody(r, request, uid, narrower), over);
+        answered(again);
+        must(again.body.wrote === false && again.body.lifecycleUid === uid && again.body.parent === `${r.owner}.${parent.actor}` && isDeepStrictEqual(again.body.final, answer.body.final), `${time}: ${JSON.stringify(again)}`);
+      }
+      must(log.length === 0 && claims === 0 && await kept(r, first.actor, uid) === before, "the repeat wrote something");
+      const other = r.name(), taken = r.requestFor(other, newActorToken().tokenHash, second.subject), otherUid = mintLifecycleUid();
+      const refusals = [await r.door({ owner: r.owner, request: taken }, over), await r.door(commitBody(r, taken, otherUid), over)];
+      must(refusals.every(reply => reply.status === 403 && /taken by another enrollment/.test(String(reply.body.error))), JSON.stringify(refusals));
+      must(findManagedActor(r.dir, r.owner, other) === undefined && await reservationBytes(r, otherUid) === undefined, "the start enrolled a second agent");
+      const exact = await r.door(commitBody(r, first.request, uid, narrower), over);
+      answered(exact);
+      must(exact.body.wrote === false && await kept(r, first.actor, uid) === before, "the first start no longer answers");
+    } },
+    { id: "D33", label: "a repeated start gets the rights the agent has now: one that was taken away does not come back, and a starter that was granted anew refuses it", run: async () => {
+      const parent = r.parent(), first = await r.start(parent, { target }), { uid, answer, refused } = await lostAnswer(r, first, narrower);
+      const had = answer.body.final as { scope: string[]; allowPublish: string[] };
+      must(same(had.scope, ["tags"]) && same(had.allowPublish, ["general", "chan.a"]), `control: ${JSON.stringify(had)}`);
+      const identity = { owner: r.owner, actor: first.actor, lifecycleUid: uid };
+      narrowAttestedManagedChild(r.dir, identity, findManagedActor(r.dir, r.owner, first.actor)!, { scope: [], allowPublish: ["general"] });
+      const before = await kept(r, first.actor, uid), again = await r.door(commitBody(r, under(await r.start(parent, { actor: first.actor }), first), uid, narrower));
+      answered(again);
+      const final = again.body.final as typeof had;
+      must(again.body.wrote === false && same(final.scope, []) && same(final.allowPublish, ["general"]) && await kept(r, first.actor, uid) === before, JSON.stringify(again));
+      const late = await r.start(parent, { actor: first.actor });
+      grantActor(r.dir, { owner: r.owner, actor: parent.actor, scope: PARENT_SCOPE, allowSubscribe: PARENT_ACL, allowPublish: PARENT_ACL });
+      await refused("a starter that was granted anew", under(late, first), /no longer names the original parent grant/, { status: 403 });
+    } },
+    { id: "D34", label: "what a repeated start is refused for, each with the agent's records byte for byte", run: async () => {
+      const parent = r.parent(), first = await r.start(parent, { target }), { uid, refused } = await lostAnswer(r, first, narrower);
+      const next = (o: Parameters<Rig["start"]>[1] = {}) => r.start(parent, { actor: first.actor, ...o });
+      const RIGHTS = /asks for other rights than the row held/;
+      await refused("another narrowing", under(await next(), first), RIGHTS, { narrower: { ...narrower, allowPublish: ["general"] } });
+      await refused("a request for less", under(await next(), first, { target: { ...first.request.target, allowPublish: ["general"] } }), RIGHTS);
+      await refused("another role", under(await next(), first, { target: { ...first.request.target, role: "other" } }), RIGHTS);
+      const fresh = mintLifecycleUid();
+      await refused("another lifecycle", under(await next(), first), UNRESOLVED, { uid: fresh });
+      must(await reservationBytes(r, fresh) === undefined, "another lifecycle was claimed");
+      const secret = await next(), said = await r.door({ owner: r.owner, request: secret.request });
+      must(said.status === 200 && said.body.attested === false, JSON.stringify(said));
+      await refused("another secret", secret.request, UNRESOLVED);
+
+      const instanceId = mintLifecycleUid(), gate = await r.observeManagerGate(INSTANCE);
+      if (!gate) throw new Error("fixture Manager gate is absent");
+      const theirs: DoorOverrides = { observeManagerGate: async () => ({ ...gate, principal: remoteManagerServePrincipal(r.owner, instanceId) }) };
+      const elsewhere = await next({ instanceId });
+      await refused("another Manager that knows the digest", under(elsewhere, first), /is held by an agent that this Manager did not start/, { over: theirs });
+      await refused("a start that another Manager serves", under(await next(), first, { spawn: { served: elsewhere.subject } }), /must name a manager spawn request served on this instance/, { status: 403 });
+      const stranger = await r.start(r.parent({ owner: `u_${"w".repeat(26)}` }));
+      await refused("a start of another owner", under(await next(), first, { spawn: { served: stranger.subject } }), /asked for by a caller of the manager's own owner/, { status: 403 });
+
+      const used = await r.start(parent);
+      answered(await r.door(commitBody(r, used.request, mintLifecycleUid())));
+      await refused("a start that enrolled another agent", under(used, first), UNRESOLVED);
+      const begun = await next();
+      await authorizeChildHandoff(r.handoffs, r.space, begun.subject, { another: "child" }, async () => false);
+      await refused("a start with an unfinished handoff", under(begun, first), HANDOFF);
+      const live = { liveAdmission: async () => ({ recheck: async () => {}, claim: async () => {} }) } as unknown as DoorOverrides;
+      const dedicated = under(await next({ command: "live-spawn" }), first), told = await r.door({ owner: r.owner, request: dedicated }, live);
+      must(told.status === 409 && told.body.error === `The name "${first.actor}" is already taken by another agent. Start the helper under another name.`, JSON.stringify(told));
+      await refused("a new start on the dedicated ingress", dedicated, HANDOFF, { over: live });
+      const unread = new Proxy(r.handoffs, { get: (kv, member) => {
+        if (member === "get") return async () => { throw new Error("the store did not answer"); };
+        const value = Reflect.get(kv, member, kv) as unknown;
+        return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(kv) : value;
+      } });
+      await refused("handoffs that cannot be read", under(await next(), first), /could not be read, so nothing was changed; try again/, { status: 503, over: { parentHandoffKv: unread } });
+      await refused("a run's start", under(r.startRun(r.admitRun(parent), { actor: first.actor }), first), HANDOFF);
+
+      const again = await r.door(commitBody(r, under(await next(), first), uid, narrower));
+      answered(again);
+      must(again.body.wrote === false && again.body.lifecycleUid === uid, `after all that: ${JSON.stringify(again)}`);
+      rmSync(join(r.dir, "parent-evidence", `attempt.${contractDigest([r.space, first.subject]).slice(7)}.json`));
+      await refused("the first start without its receipt", first.request, HANDOFF);
+    } },
+    { id: "D35", label: "a run's helper whose answer was lost is answered under that run's next start of it, and under no other", run: async () => {
+      const starter = r.parent(), run = r.admitRun(starter), first = r.startRun(run, { target }), { uid, answer, refused } = await lostAnswer(r, first, narrower);
+      const next = (admission = run) => under(r.startRun(admission, { actor: first.actor }), first), before = await kept(r, first.actor, uid);
+      const request = next(), verified = await r.door({ owner: r.owner, request }), again = await r.door(commitBody(r, request, uid, narrower));
+      must(verified.status === 200 && verified.body.attested === true, JSON.stringify(verified));
+      answered(again);
+      must(again.body.wrote === false && again.body.lifecycleUid === uid && isDeepStrictEqual(again.body.final, answer.body.final) && await kept(r, first.actor, uid) === before, JSON.stringify(again));
+      await refused("another run's start", next(r.admitRun(starter)), HANDOFF);
+      await refused("a person's start", under(await r.start(starter, { actor: first.actor }), first), HANDOFF);
+      await refused("a run without an admission", next(), HANDOFF, { over: { readRunStarterAdmission: async () => undefined } });
+      await refused("a run admitted anew", next(), HANDOFF, { over: { readRunStarterAdmission: async () => ({ ...run, admittedAt: run.admittedAt + 1 }) } });
+      await refused("a run that cannot be read", next(), /could not be read/, { status: 503, over: { readRunStarterAdmission: async () => { throw new Error("no answer"); } } });
+    } },
+  ];
+}
+
 export function managedAttestedDoorCells(r: Rig): Cell[] {
   const fresh = async (over: Parameters<Rig["start"]>[1] = {}) => { const parent = r.parent(), s = await r.start(parent, over); return { parent, s, uid: mintLifecycleUid() }; };
   return [
     ...runEnrollmentCells(r),
+    ...repeatedStartCells(r),
     { id: "D-managed-starter", label: "a hosted request without a spawn uses its manager as starter; an attested write needs a served spawn", run: async () => {
       // grantActor and grantManagedActor are operator writes. These requests are from the signed-in, non-admin manager actor.
       const channel = eventChannel({ owner: `u_${"z".repeat(26)}`, actor: "speaker" });

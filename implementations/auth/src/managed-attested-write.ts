@@ -11,19 +11,20 @@
  * carries the durable state as the function knows it, which is not the same as what the caller was told.
  */
 import {
-  EpEnvelopeError, assertLifecycleToken, patternInAllow, resolveReadAcl, sameManagedGrantCustody,
+  EpEnvelopeError, assertLifecycleToken, canonicalJson, patternInAllow, resolveReadAcl, sameManagedGrantCustody,
   type EpErrorCode, type ManagedGrantCustody, type RemoteManagedAgentEnrollmentRequest,
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
 import {
   SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, loadActorLedger, withManagedGrantTransaction, type ActorRow,
 } from "./ledger.js";
-import { assertManagedParentContinuity, captureManagedParent } from "./managed-parent-edge.js";
+import { assertManagedParentContinuity, captureManagedParent, ceilingOf } from "./managed-parent-edge.js";
 import { attemptReceipt, readAttemptReceipt, recordAttemptReceipt, sameReceipt } from "./managed-attempt-receipt.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { captureGrantOccurrence } from "./managed-parent-admission.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { childHandoffWasConsumed } from "./managed-child-handoff.js";
+import { assertRetriedStart, enrolledEdge } from "./managed-repeated-start.js";
 import { matchesHostedStart, readAttestedRunAdmission, type AdmitAndConsume, type HostedParentDeps, type HostedProof } from "./managed-hosted-admission.js";
 import type { ManagedAgentDeps } from "./service-managed-agents.js";
 
@@ -228,8 +229,10 @@ const receiptOf = (deps: AttestedWriteDeps, r: RemoteManagedAgentEnrollmentReque
   attemptReceipt({ space: deps.space, served: r.spawn!.served, lifecycleUid: uid, tokenHash: r.target.tokenHash, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid, final });
 
 /**
- * A held row is answered only for the exact attempt that wrote it: the attempt receipt matches in every field, the registration proof verified a moment ago in this
- * call, and the edge still verifies against the parent's current grant. Anything else holds. A row whose pin is missing is the state a crash between the two file
+ * A held row is answered to two kinds of request, and only while its edge still verifies against the parent's current grant. The first is the exact attempt that wrote
+ * the row: the attempt receipt matches in every field. The second repeats that enrollment under a start of its own, because the answer was lost: the row names its token
+ * digest, its Manager instance and its lifecycle, it asks for the rights the row was enrolled with, and nothing is on record for the new start. The registration proof
+ * was verified a moment ago in this call. Both get the rights the row has now. Anything else holds. A row whose pin is missing is the state a crash between the two file
  * writes leaves: the row of this occurrence alone is removed, before the edge is checked, so a regranted parent never strands it; the uid stays burned and the consumed handoff stays consumed.
  */
 async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManagedAgentEnrollmentRequest, held: ActorRow, state: AttemptState,
@@ -237,16 +240,26 @@ async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Re
   const t = r.target, uid = args.proposed.lifecycleUid, spawn = r.spawn!, elsewhere = heldElsewhere(held, { kind: "remote-manager", instanceId: r.instanceId });
   if (elsewhere !== undefined) refuse("conflict", elsewhere);
   const receipt = readAttemptReceipt(deps.dir, deps.space, spawn.served);
-  if (receipt === undefined || receipt.lifecycleUid !== held.lifecycleUid)
+  const repeated = receipt === undefined && held.lifecycleUid === uid ? enrolledEdge(held, r) : undefined;
+  if (repeated === undefined && (receipt === undefined || receipt.lifecycleUid !== held.lifecycleUid))
     refuse("conflict", `replay unresolved: no attempt-bound evidence that this write is the one that wrote the row held for "${t.actor}" at lifecycle ${held.lifecycleUid}; it is neither adopted nor answered`);
   const { enabled, final } = await grantPlan(deps, args, r, refuse);
-  if (!sameReceipt(receipt, receiptOf(deps, r, uid, final)))
+  if (repeated !== undefined) {
+    if (canonicalJson(ceilingOf(final)) !== canonicalJson(repeated.ceiling))
+      refuse("conflict", `the request asks for other rights than the row held for "${t.actor}" at lifecycle ${held.lifecycleUid} was enrolled with, and this start stays held`);
+    const takeObservedSpawnRequest: AttestedWriteDeps["takeObservedSpawnRequest"] = async (subject, who) => {
+      state.observationTaken = "unknown";
+      return state.observationTaken = await deps.takeObservedSpawnRequest(subject, who);
+    };
+    // No child is named, so a start with a handoff of any kind on record is refused.
+    await assertRetriedStart({ ...deps, takeObservedSpawnRequest }, held, r, args.owner, null);
+  } else if (receipt === undefined || !sameReceipt(receipt, receiptOf(deps, r, uid, final)))
     refuse("conflict", `the request differs from the attempt that wrote the row held for "${t.actor}" at lifecycle ${held.lifecycleUid}: a field of the attempt receipt changed, and this start stays held`);
   return withManagedGrantTransaction(deps.dir, tx => {
     const current = tx.read(args.owner, t.actor);
     const edge = current?.originalDelegation;
     if (current?.kind !== "managed-agent" || current.lifecycleUid !== uid || edge === undefined ||
-        !matchesHostedStart(spawn, edge.occurrence))
+        !(repeated === undefined ? matchesHostedStart(spawn, edge.occurrence) : edge.grantOccurrence === repeated.grantOccurrence))
       refuse("conflict", `the row held for "${t.actor}" carries no edge for this spawn: it is neither adopted nor answered`);
     if (captureGrantOccurrence(deps.dir, { owner: args.owner, actor: t.actor, uid })?.grantOccurrence !== edge.grantOccurrence) {
       if (current.restrictionRevision !== undefined || current.custody === undefined)

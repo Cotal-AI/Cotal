@@ -28,7 +28,8 @@ function deny(reason: string): never {
   throw new EpEnvelopeError("permission-denied", `Managed parent delegation ${reason}.`);
 }
 
-function ceilingOf(row: Ceiling): Ceiling {
+/** The rights of a grant that an edge keeps as its ceiling. */
+export function ceilingOf(row: Ceiling): Ceiling {
   return { scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish],
     ...(row.role !== undefined ? { role: row.role } : {}) };
 }
