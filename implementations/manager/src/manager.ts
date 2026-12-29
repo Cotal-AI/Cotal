@@ -903,7 +903,7 @@ export class Manager {
     );
     this.connectorInventory = new ConnectorInventory(
       { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath,
-        startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
+        stopping: this.config.shutdownReadiness.signal, startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
