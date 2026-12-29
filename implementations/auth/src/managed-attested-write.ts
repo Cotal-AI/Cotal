@@ -16,7 +16,7 @@ import {
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
 import {
-  SpawnerGrantRefusal, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, loadActorLedger, withManagedGrantTransaction, type ActorRow,
+  SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, loadActorLedger, withManagedGrantTransaction, type ActorRow,
 } from "./ledger.js";
 import { assertManagedParentContinuity, captureManagedParent } from "./managed-parent-edge.js";
 import { attemptReceipt, readAttemptReceipt, recordAttemptReceipt, sameReceipt } from "./managed-attempt-receipt.js";
@@ -133,6 +133,7 @@ interface Plan {
   final: FinalGrant;
   grant: { owner: string; actor: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[]; role?: string };
   parent: string;
+  run: Awaited<ReturnType<typeof resolveRemoteSpawner>>["run"];
   enabled: boolean;
   uid: string;
 }
@@ -290,11 +291,14 @@ async function attempt(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Remo
     readAdmission: runId => readAttestedRunAdmission(deps.readRunStarterAdmission, runId) });
   state.observationTaken = true;
   if (!matchesHostedStart(r.spawn, spawner.proof?.occurrence)) refuse("failed-precondition", "the observed spawn carries no matching parent proof");
-  if (spawner.run) assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, grant, enabled);
+  if (spawner.run) {
+    assertRunStarterMayStart(deps.dir, spawner.run);
+    assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, grant, enabled);
+  }
   assertWithinSpawnerGrant(deps.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
   const handoffChild = { grant: { owner, actor: t.actor, scope: base.scope, allowSubscribe: base.allowSubscribe, allowPublish: base.allowPublish, ...(t.role !== undefined ? { role: t.role } : {}) },
     instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid, enrollmentDigest: t.tokenHash, runId: r.spawn.runId ?? null };
-  const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, enabled, uid };
+  const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, run: spawner.run, enabled, uid };
   const proof = await admitProbeClaimConsume(deps, r, plan, { handoffChild, spawner, served }, state);
   return write(deps, args, r, plan, proof, state);
 }
@@ -351,6 +355,11 @@ function write(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManage
       if (current !== undefined) refuse("conflict", `the alias "${t.actor}" is held at lifecycle ${current.lifecycleUid}: ${claimed}, and no row was written`);
       const holder = loadActorLedger(deps.dir).find(row => row.lifecycleUid === plan.uid);
       if (holder !== undefined) refuse("conflict", `the uid ${plan.uid} is held by the current row of "${holder.actor}": ${claimed}, and no row was written`);
+      // The starter may have lost the right to start agents since the check before the claim (SPEC 14.8).
+      if (plan.run) {
+        try { assertRunStarterMayStart(deps.dir, plan.run); }
+        catch (e) { refuse("permission-denied", `${e instanceof Error ? e.message : String(e)}: ${claimed}, and no row was written`); }
+      }
       recordAttemptReceipt(deps.dir, receiptOf(deps, r, plan.uid, plan.final));
       const child = { ...plan.grant, ...(plan.final.eventPayloads === false ? { eventPayloads: false as const } : {}),
         ...(t.label !== undefined ? { label: t.label } : {}), parent: plan.parent, lifecycleUid: plan.uid, tokenHash: t.tokenHash, custody: plan.custody };

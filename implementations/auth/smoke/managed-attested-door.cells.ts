@@ -22,7 +22,7 @@ import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { createPendingChatSessionRow } from "../src/chat-session-row.js";
 import { tryReserveUid } from "../src/lifecycle-registry.js";
 import {
-  INSTANCE, PARENT_ACL, PARENT_SCOPE, inner, must, precondition, recordingKv, refuses, reservationBytes, same, untouched,
+  INSTANCE, PARENT_ACL, PARENT_SCOPE, afterConsume, inner, must, precondition, recordingKv, refuses, reservationBytes, same, untouched,
   type Cell, type DoorAnswer, type Narrower, type Rig, type Started,
 } from "./managed-attested-write.cells.js";
 
@@ -335,6 +335,46 @@ function runEnrollmentCells(r: Rig): Cell[] {
         await refuseRunStart(r, rivalRunStart(r, helper, admission.runId), 403, "permission-denied", over);
         must(same(log, puts), JSON.stringify(log));
       }
+    } },
+    { id: "D28", label: "a run enrolls no further helper once its starter may not start agents, before the claim and at the locked write; the helper enrolled before stays", run: async () => {
+      const chain = async () => {
+        const middle = await r.start(r.parent(), { target: { capabilities: ["spawn", "run", "tags"], role: undefined } });
+        answered(await r.door(commitBody(r, middle.request, mintLifecycleUid())));
+        const starter = findManagedActor(r.dir, r.owner, middle.actor);
+        if (!starter?.lifecycleUid) throw new Error("the run starter was not enrolled");
+        const target = { owner: r.owner, actor: starter.actor, lifecycleUid: starter.lifecycleUid }, admission = r.admitRun(starter);
+        const occurrence = captureGrantOccurrence(r.dir, admission.caller)?.grantOccurrence;
+        const lose = () => {
+          narrowAttestedManagedChild(r.dir, target, starter, { scope: ["tags"] });
+          must(occurrence !== undefined && captureGrantOccurrence(r.dir, admission.caller)?.grantOccurrence === occurrence, "the cut started a new grant occurrence");
+        };
+        // Every helper asks only for what the starter still holds after the cut, so nothing else can refuse it.
+        const helper = () => r.startRun(admission, { target: { capabilities: ["tags"], role: undefined } });
+        return { admission, lose, helper };
+      };
+      const refusal = (runId: string, answer: DoorAnswer) =>
+        must(String(answer.body.error).includes(`run ${runId}'s starter`) && String(answer.body.error).includes("may not start agents now"), JSON.stringify(answer));
+
+      const early = await chain(), first = early.helper(), firstUid = mintLifecycleUid();
+      answered(await r.door(commitBody(r, first.request, firstUid)));
+      const bytes = r.rowBytes(first.actor), late = early.helper(), log: string[] = [];
+      early.lose();
+      const { verified, result } = await refuseRunStart(r, late, 403, "permission-denied", { parentHandoffKv: recordingKv(r.handoffs, log) });
+      refusal(early.admission.runId, verified);
+      refusal(early.admission.runId, result);
+      must(log.length === 0, "a start of a stopped starter reached the handoff");
+      const replay = await r.door(commitBody(r, first.request, firstUid));
+      answered(replay);
+      must(replay.body.wrote === false && r.rowBytes(first.actor) === bytes, "the helper enrolled before the cut changed");
+
+      const racing = await chain(), helper = racing.helper(), uid = mintLifecycleUid();
+      const answer = await r.door(commitBody(r, helper.request, uid), { parentHandoffKv: afterConsume(r.handoffs, racing.lose) });
+      refusedByWrite(answer, 403);
+      matchesCommitRefusal(answer);
+      refusal(racing.admission.runId, answer);
+      const state = stateOf(answer);
+      must(answer.body.code === "permission-denied" && state?.uidClaimed === true && state.handoffConsumed === true && state.rowWritten === false && state.pinWritten === false, JSON.stringify(answer));
+      must(findManagedActor(r.dir, r.owner, helper.actor) === undefined, "the locked write enrolled a helper of a stopped starter");
     } },
   ];
 }
