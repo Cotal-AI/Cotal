@@ -1,14 +1,15 @@
-import { codeOf, uncertain } from "../lib/bridge";
+import { codeOf, uncertain, unknownToService } from "../lib/bridge";
 import { Store } from "../lib/store";
 import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessRestored, accessTargets, ACCESS_QUESTION, accessTargetCopy, changedLogoutAccount, logoutOutcome, logoutRequest, logoutReviewCopy, logoutReviewRequest, reviewedLogout, reviewFor, reviewRequired, type LogoutReview } from "../logout-review";
 import { canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, isCotalCloudIdp, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
+import { SIGN_IN_FILE_RESTART, signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
 import type { SpaceRow } from "../space-rows";
 import { ACCOUNT_SPACES_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
 import type { Fixes } from "./fixes";
-import type { Service } from "./service";
+import { instanceOf, type Service } from "./service";
 import type { Spaces } from "./spaces";
 
 /** A space of the account, and what its removal stops. */
@@ -27,9 +28,18 @@ export interface AccountOutcome { readonly text: string; readonly detail?: strin
 export interface AccountsState {
   readonly questions: Readonly<Record<string, AccountQuestion>>;
   readonly outcomes: Readonly<Record<string, AccountOutcome>>;
+  readonly repair?: { readonly issue: SignInFileIssue; readonly provider: string; readonly intent: "sign-in" | "sign-out" };
+  readonly confirming?: boolean;
+  readonly deleting?: boolean;
+  readonly deleteFailed?: boolean;
+  readonly repairRestart?: string;
+  readonly repairReading?: number;
+  /** The run of the service that was asked to delete the file and was too old for it. */
+  readonly repairRun?: string;
 }
 
 export const accountKey = (provider: string): string => `account:${canonicalProvider(provider)}`;
+export const SIGN_IN_FILE_OPERATION = "sign-in-file";
 const SIGNED_OUT_UNFINISHED = "You're signed out on this computer. Cotal still has to clean up after some of your spaces.";
 const without = <T>(all: Readonly<Record<string, T>>, provider: string): Readonly<Record<string, T>> => { const { [canonicalProvider(provider)]: _, ...rest } = all; return rest; };
 
@@ -49,7 +59,11 @@ export class Accounts extends Store<AccountsState> {
       const result = await this.approvals.inTurn(handle, () => {
         update({ line: "Opening your browser…" });
         return this.approvals.during(provider, handle, (signal, show) => this.app.bridge.request({ op: "login", idp: provider }, { signal, onEvent: show }));
+      }).catch(error => {
+        if (handle.live() && this.offerRepair(error, provider, "sign-in")) return undefined;
+        throw error;
       });
+      if (!result) return false;
       if (result.outcome !== "signed-in") {
         // Only another server's address was typed, so only there can it be the wrong one.
         const reason = String(result.reason ?? "refused"), typed = !isCotalCloudIdp(provider);
@@ -64,6 +78,69 @@ export class Accounts extends Store<AccountsState> {
       if (typeof result.mcpNotice === "string" && result.mcpNotice) this.app.tell(result.mcpNotice);
       return true;
     });
+  }
+
+  askRepair(issue: DamagedSignIn, provider: string, intent: "sign-in" | "sign-out"): void {
+    if (!this.get().deleting) this.set({ repair: { issue, provider, intent }, confirming: true, deleteFailed: false, repairRestart: undefined, repairReading: this.service.get().reading });
+  }
+
+  cancelRepair(): void { this.set({ repair: undefined, confirming: false, deleteFailed: false, repairRestart: undefined, repairReading: undefined, repairRun: undefined }); }
+
+  async confirmRepair(): Promise<void> {
+    const { repair, confirming, deleting } = this.get();
+    if (deleting || !confirming || repair?.issue.kind !== "damaged") return;
+    // The run that is asked, taken before the request, because the service can be replaced while it is under way.
+    const digest = repair.issue.digest, run = instanceOf(this.service.get().status);
+    await this.app.operations.run(SIGN_IN_FILE_OPERATION, { label: "Checking the saved sign-in file…", failure: "Cotal couldn't check the file", way: "leave" }, async () => {
+      this.set({ confirming: false, deleting: true });
+      let reopen = false;
+      try {
+        const result = await this.app.bridge.request({ op: "logout", idp: repair.provider, deleteDamagedSession: digest });
+        reopen = result.damagedSession === "deleted" && repair.intent === "sign-in";
+        this.cancelRepair();
+      } catch (error) {
+        this.repairRefused(error, repair, run);
+      } finally {
+        await this.service.read();
+        this.set({ deleting: false });
+        this.readSignInFile();
+      }
+      if (reopen) void this.signIn(repair.provider);
+    });
+  }
+
+  private repairRefused(error: unknown, { provider, intent }: NonNullable<AccountsState["repair"]>, run: string | undefined): void {
+    if (this.offerRepair(error, provider, intent)) return;
+    if (error instanceof DaemonRefusal && error.detail?.damagedSessionKept === true) {
+      this.set({ deleteFailed: true, repairReading: this.service.get().reading });
+      return;
+    }
+    if (unknownToService(error)) {
+      const now = instanceOf(this.service.get().status);
+      // Another run is known by now, so the restart that would be asked for has happened, also when the next look fails.
+      if (run !== undefined && now !== undefined && now !== run) return this.cancelRepair();
+      this.set({ repairRestart: SIGN_IN_FILE_RESTART, repairReading: this.service.get().reading, repairRun: run ?? now });
+      return;
+    }
+    this.cancelRepair();
+  }
+
+  private offerRepair(error: unknown, provider: string, intent: "sign-in" | "sign-out"): boolean {
+    const issue = error instanceof DaemonRefusal && signInFile(error.detail?.signInFile);
+    if (!issue) return false;
+    this.set({ repair: { issue, provider, intent }, confirming: false, deleteFailed: false, repairRestart: undefined, repairReading: this.service.get().reading });
+    return true;
+  }
+
+  /** Clear a refusal only when a later read establishes that the saved file can be used, or that the service which was too old to delete it
+   *  has restarted, however that happened. */
+  readSignInFile(): void {
+    const { repairReading, repairRestart, repairRun, confirming, deleting } = this.get(), { status, reading } = this.service.get();
+    if (repairReading === undefined || reading <= repairReading || confirming || deleting) return;
+    const run = instanceOf(status), restarted = repairRestart !== undefined && repairRun !== undefined && run !== undefined && run !== repairRun;
+    if (status?.signInFileReadable === true || restarted) return this.cancelRepair();
+    // Nothing was known about the service when it was asked, so the first run that is seen stands for the one that refused.
+    if (repairRestart !== undefined && repairRun === undefined && run !== undefined) this.set({ repairRun: run });
   }
 
   /** Look whether the computer is signed in by now. The row says it. */
@@ -171,6 +248,7 @@ export class Accounts extends Store<AccountsState> {
   }
 
   private refused(provider: string, error: unknown, file: LogoutFile | undefined, reading: boolean, lead?: string): void {
+    if (this.offerRepair(error, provider, "sign-out")) return;
     const outcome = logoutOutcome(error, this.spaces.label, reading, file !== undefined);
     const targets = accessTargets(error, this.app.facts.get().platform);
     if (targets && outcome.action.kind === "local-only") return this.askAccess(provider, targets, outcome.action.file, lead);
