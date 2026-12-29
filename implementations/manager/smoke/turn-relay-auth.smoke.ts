@@ -68,7 +68,8 @@ const envFor = (o: LaunchOpts): Record<string, string> => ({
 });
 const stubCon: Connector = { kind: "connector", name: "turn-stub", requires: ["node"], buildLaunch: (o): LaunchSpec => ({ command: "node", args: [STUB], env: envFor(o) }) };
 registry.register(stubCon);
-registry.register({ ...stubCon, name: "turn-once-stub", supportsPrompt: true, supportsTurnRelay: true });
+const onceStubCon: Connector = { ...stubCon, name: "turn-once-stub", supportsPrompt: true, supportsTurnRelay: true };
+registry.register(onceStubCon);
 
 /** Set to lose one answer: the first request that matches is carried out, then its connection breaks, and its sender
  *  hears a timeout. `also` runs while the sender waits. */
