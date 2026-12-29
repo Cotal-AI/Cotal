@@ -255,9 +255,9 @@ async function starterEnded(host: Host) {
 }
 
 /** STAND-IN: the stored record is overwritten by hand, as a damaged file would be, and put back afterwards. */
-async function damaged(session: Session, path: string) {
+async function damaged(session: Session, path: string, text = "{") {
   const stored = readFileSync(path);
-  writeFileSync(path, "{");
+  writeFileSync(path, text);
   try { await refused(session, base, unchecked); }
   finally { writeFileSync(path, stored); }
 }
@@ -325,8 +325,11 @@ async function rootRecordMissing(host: Host) {
   await allowed(session, base, "status:recorded");
   const head = await readLifecycleHeadForOperation(host.registry, host.owner, agent.actor);
   assert.equal(readGenerationRoot(host.dir, host.space, session.issued), head?.mapping.currentCredentialId);
-  const path = rootRecord(host, session.issued);
+  const path = rootRecord(host, session.issued), record = JSON.parse(readFileSync(path, "utf8")) as object;
+  assert.deepEqual(record, { v: 1, generation: session.issued.generation, credentialId: head?.mapping.currentCredentialId });
   await damaged(session, path);
+  for (const change of [{ v: 2 }, { generation: mintGeneration(4_000_000_000) }, { other: true }])
+    await damaged(session, path, JSON.stringify({ ...record, ...change }));
   await allowed(session, base, "status:readable-again");
   rmSync(path);
   await refused(session, base);

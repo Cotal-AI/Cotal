@@ -80,15 +80,18 @@ export function readParentAdmission(dir: string, space: string, kind: ParentAdmi
  *  must prove the root reads it here. Written once, before the accepted row; a failed write fails the sign-in. */
 export function recordGenerationRoot(dir: string, space: string, caller: IssuedCaller, credentialId: string): void {
   mkSecretDir(join(dir, "parent-evidence"));
-  writeSecretFileCreateOnly(path(dir, "generation-root", [space, generationKey(caller)]), JSON.stringify({ credentialId }));
+  writeSecretFileCreateOnly(path(dir, "generation-root", [space, generationKey(caller)]), JSON.stringify({ v: 1, generation: caller.generation, credentialId }));
 }
 
-/** Undefined when no root was recorded. A record that cannot be read throws. */
+/** Undefined when no root was recorded. A record that cannot be read or names another generation throws. */
 export function readGenerationRoot(dir: string, space: string, caller: IssuedCaller): string | undefined {
   let text: string;
   try { text = readFileSync(path(dir, "generation-root", [space, generationKey(caller)]), "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
-  return assertCredentialIdTail((JSON.parse(text) as { credentialId?: unknown }).credentialId as string, "recorded root credential");
+  const row = JSON.parse(text) as Record<string, unknown> | null;
+  if (!row || Object.keys(row).sort().join(",") !== "credentialId,generation,v" || row.v !== 1 || row.generation !== caller.generation)
+    throw new Error("the recorded root credential does not belong to this sign-in");
+  return assertCredentialIdTail(row.credentialId as string, "recorded root credential");
 }
 
 export function recordIssuedParentAdmission(dir: string, space: string, kind: "spawn" | "run", key: string, caller: IssuedCaller): void {
