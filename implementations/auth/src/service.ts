@@ -1034,7 +1034,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     now: Date.now,
     log,
   });
-  // One bounded chat sweep pass per interval. A failed pass is logged and the next one retries; it
+  // One bounded chat sweep pass per interval, and the names of session transfers that ended. A failed pass is logged and the next one retries; it
   // never fences the plane, because every chat authority decision re-reads its own records.
   const chatSweepMs = opts.chatSweepMs ?? 60_000;
   if (!Number.isSafeInteger(chatSweepMs) || chatSweepMs < 100 || chatSweepMs > 3_600_000)
@@ -1044,9 +1044,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const scheduleChatSweep = (): void => {
     if (closing || fatalReason !== undefined) return;
     chatSweepTimer = setTimeout(() => {
-      chatSweepFlight = chat.sweepPass().catch((e: unknown) => {
-        if (!closing) log(`auth-plane: chat sweep pass failed: ${e instanceof Error ? e.message : String(e)}`);
-      }).then(scheduleChatSweep);
+      const failed = (what: string) => (e: unknown): void => { if (!closing) log(`auth-plane: ${what}: ${e instanceof Error ? e.message : String(e)}`); };
+      chatSweepFlight = Promise.all([
+        chat.sweepPass().catch(failed("chat sweep pass failed")),
+        managedRetirement.retireEndedSessionTransfers().catch(failed("cleanup of ended session transfers failed")),
+      ]).then(scheduleChatSweep);
     }, chatSweepMs);
   };
   const stopChatSweep = async (): Promise<void> => { clearTimeout(chatSweepTimer); await chatSweepFlight; };
@@ -1401,7 +1403,7 @@ function observeHostedSpawnRequests(nc: AuthorityClient["nc"], dir: string, spac
       // Re-observing a subject keeps its original window and taker.
       if (observed.has(msg.subject)) return;
       const parsed = parseEpSubject(msg.subject);
-      if (parsed?.plane === "request" && isIssuedCaller(parsed.caller))
+      if (parsed?.plane === "request" && parsed.command === "spawn" && isIssuedCaller(parsed.caller))
         recordIssuedParentAdmission(dir, space, "spawn", msg.subject, parsed.caller);
       observed.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS });
     } });

@@ -124,17 +124,23 @@ export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLoc
  * to identify this session and cwd. Hash the stat identity so a replacement or same-mtime edit
  * invalidates a listing without exposing native paths. */
 export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<string | undefined> {
-  return (await withClaudeRecord(store, cwd, sessionId, async (file, size) => {
+  return (await claudeRecordListed(store, cwd, sessionId))?.revision;
+}
+
+/** The record's revision, and its size at that revision. */
+export async function claudeRecordListed(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<{ revision: string; size: number } | undefined> {
+  const record = await withClaudeRecord(store, cwd, sessionId, async (file, size) => {
     try {
       for await (const line of claudeListingLines(file, size)) {
         const scope = claudeRowScope(line ? JSON.parse(line) : undefined, cwd, sessionId, false);
-        if (scope !== undefined) return scope || undefined;
+        if (scope !== undefined) return scope ? Number(size) : undefined;
       }
     } catch (error) {
       if (!(error instanceof ClaudeTranscriptSizeError) && !(error instanceof TypeError)) throw error;
     }
     return undefined;
-  }))?.revision;
+  });
+  return record && { revision: record.revision, size: record.value };
 }
 
 /** Use only the exact regular file and reject an append or replacement during the read. */

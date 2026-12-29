@@ -1117,13 +1117,13 @@ try {
     const origProve = ref.prove.bind(ref);
     (ref as unknown as { prove: typeof origProve }).prove = async () => { throw new Error("the store refused"); };
     const hook = directSweepFor(setLike, state, () => {}, () => {});
-    await hook.direct!(clock, new DigestLocks());
-    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks());
+    await hook.direct!(clock, new DigestLocks(), undefined);
+    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks(), undefined);
     const failedNow = state.proofFailedFor === ref.configId;
     // What serveState reports for this bound set, through the function it uses.
     const reportedFailed = proofFailedOf(referenceDirectStore, objects, state);
     (ref as unknown as { prove: typeof origProve }).prove = origProve;
-    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks());
+    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks(), undefined);
     const reportedCleared = proofFailedOf(referenceDirectStore, objects, state);
     check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
       failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,

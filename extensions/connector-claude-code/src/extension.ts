@@ -15,8 +15,9 @@ import { imageFolder } from "./turn-images.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
-import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
+import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork, isReceivedClaudeSession } from "./saved-session-fork.js";
 import { reopenClaudePickerFork, retainClaudeLocalForkInChild, retainClaudePickerFork } from "./retained-picker-fork.js";
+import { exportClaudeSession, readReceivedClaudeSession } from "./session-transfer.js";
 import { assertForkPackage } from "./session-package.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
@@ -201,7 +202,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
   supportsSleep: process.platform !== "win32",
-  sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
+  sessions: {
+    list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER),
+    ...(process.platform === "linux" && { exportFile: (opts) => exportClaudeSession(opts), readReceived: readReceivedClaudeSession }),
+  },
   // A live seat can be forked into a new one through the Manager (fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const, supportsFileSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,
@@ -226,7 +230,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   chooseClaudeSeatMode: opts => firstRunStructured(opts) ? "first-run-structured" : undefined,
   buildLaunch: (opts) => buildClaudeLaunch(opts, false),
   buildManagedLaunch(opts) {
-    const saved = opts.resumeFromHandle === true && !opts.validateOnly && opts.resumeSource !== undefined && /^[a-f0-9]{64}$/.test(opts.resumeSource.store);
+    const saved = opts.resumeFromHandle === true && !opts.validateOnly && opts.resumeSource !== undefined &&
+      (/^[a-f0-9]{64}$/.test(opts.resumeSource.store) || isReceivedClaudeSession(opts.resumeSource));
     const reopen = opts.reopenSession !== undefined || opts.continueSession !== undefined;
     return saved || reopen ? buildClaudeLaunch(opts, true) : this.buildLaunch(opts);
   },
@@ -490,8 +495,9 @@ function finishClaudeLaunch(state: {
         };
       };
       if (opts.resumeFromHandle !== true) return finish();
-      if (managed && approvedSnapshot === undefined)
-        return retainClaudeLocalForkInChild(opts, env).then(finish).catch(cleanFailedLaunch);
+      const received = typeof approvedSnapshot === "object" && approvedSnapshot.recordedCwd !== undefined ? approvedSnapshot : undefined;
+      if (managed && (approvedSnapshot === undefined || received))
+        return retainClaudeLocalForkInChild(opts, env, received).then(finish).catch(cleanFailedLaunch);
       return finish(retainClaudePickerFork(opts, env, ISOLATED_SESSION_HELPER, approvedSnapshot));
     } catch (e) {
       return cleanFailedLaunch(e);

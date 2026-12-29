@@ -347,7 +347,7 @@ try {
   let nextHold: ((point: "bound" | "retiring") => Promise<void>) | undefined;
   const own = new DaemonEndpointBinder({
     space, servers, tls: false, log: () => {},
-    endpoint: artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: async () => undefined }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore),
+    endpoint: artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: async () => undefined, lifecycleRetired: async () => false }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore),
     hold: async (point) => { const h = nextHold; if (h) await h(point); },
   });
   const ownAdopt = async () => own.adopt({ creds: (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!,
@@ -635,7 +635,7 @@ try {
   aclReader.on("error", () => {});
   endpoints.push(aclReader);
   await aclReader.start();
-  const realEndpoint = artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: (p) => aclReader.aclForAlias(p) }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore);
+  const realEndpoint = artifactsServedEndpoint({ space, servers, tls: false, store, delivery: { aclForAlias: (p) => aclReader.aclForAlias(p), lifecycleRetired: (p, uid) => aclReader.lifecycleRetired(p, uid) }, deliveryJsm: () => readerJsm, log: () => {} }, jetstreamArtifactStore);
   const gated = new DaemonEndpointBinder({
     space, servers, tls: false, log: () => {},
     endpoint: { ...realEndpoint, defs: (scope) => realEndpoint.defs(scope).map((def) => def.command !== ARTIFACTS_LIST_COMMAND && def.command !== ARTIFACTS_PUT_CHUNK_COMMAND ? def : {

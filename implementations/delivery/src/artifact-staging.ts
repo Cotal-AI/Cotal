@@ -153,6 +153,11 @@ export class StagingLedger {
     release(s);
   }
 
+  /** Drop every open upload whose caller is over. */
+  async dropOver(over: (caller: Caller) => Promise<boolean>): Promise<void> {
+    for (const [id, s] of [...this.open]) if (await over(s.caller)) this.drop(id);
+  }
+
   /** Why `bytes` cannot be appended at `seq`, or `undefined` when it can. Nothing is changed. */
   appendRefusal(s: StagedUpload, seq: number, bytes: Uint8Array, maxChunk: number): AppendRefusal | undefined {
     if (s.streamed !== undefined && tooFast(s.streamed, bytes.byteLength)) return "too-fast";
