@@ -1563,14 +1563,20 @@ async function checkWakePersonaReadFault(manager: Manager, workspace: string, sp
     });
     const { reply, attempts } = await checkWakeRelaunchFault(manager, name, (spec) => spec);
     const state = readSeatRecord(workspace, space, name)?.state;
-    // The wake creates and removes the folder within one synchronous block; watch its parent.
-    const sawDir = await until(() => dirs.size > 0, 5_000);
-    const personaGone = dirs.size === 1 && ![...dirs].some(existsSync);
-    check("Cell 34b: a persona read failure removes the temporary wake folder",
+    // The wake reads the saved persona before it makes its folder, so the watched parent stays empty for the whole wake.
+    // The watcher's events arrive in order and a little late. A probe folder made after the wake shows that the
+    // watcher sees a folder here, and once its event is in, every event of a folder made during the wake is in too.
+    const probe = join(root, `${prefix}probe`);
+    mkdirSync(probe);
+    rmSync(probe, { recursive: true });
+    const watching = await until(() => dirs.has(probe), 5_000);
+    const seen = [...dirs].filter((dir) => dir !== probe);
+    const left = readdirSync(root).filter((file) => file.startsWith(prefix));
+    check("Cell 34b: a persona that can't be read when the wake starts is refused before a wake folder exists",
       !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
-      reply.error === wakeRefusalSays(name, `ENOENT: no such file or directory, open '${source}'`) &&
-      moved && sawDir && personaGone && state === "asleep" && attempts === 0 && !manager["agents"].has(name),
-      { reply, state, moved, dirs: [...dirs], personaGone, attempts });
+      reply.error === wakeRefusalSays(name, `ENOENT: no such file or directory, lstat '${source}'`) &&
+      moved && watching === true && seen.length === 0 && left.length === 0 && state === "asleep" && attempts === 0 && !manager["agents"].has(name),
+      { reply, state, moved, watching, seen, left, attempts });
   } finally {
     setEvictionHook(undefined);
     watcher.close();
