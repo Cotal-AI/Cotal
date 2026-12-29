@@ -33,6 +33,7 @@ import { seedChannelRegistry, isReachable, CotalEndpoint } from "@cotal-ai/core"
 import { opencodeConnector } from "../src/extension.js";
 import { opencodeLine } from "../src/opencode-line.js";
 import { opencode2ModelSwitch } from "../src/model-switch.js";
+import { OPENCODE_MODEL_MISSING, OPENCODE_SIGNED_OUT } from "../src/startup.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { ReplyCheck, replyCheckPrompt } from "../src/reply-check.js";
 import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
@@ -286,15 +287,17 @@ try {
   process.env.COTAL_ID = "model_readiness";
   process.env.COTAL_MODEL = catalog.models[0].id;
   // A provider without a sign-in stands in the same listing, with its models.
-  for (const [cell, models, signedIn, said] of [
-    ["catalog/server model mismatch refuses before mesh join", { "served-only": {} }, ["or1stub"], [catalog.source, "server /provider"]],
-    ["a listed model of a provider without a sign-in refuses before mesh join", { "catalog-only": {} }, ["another"], ["OpenCode isn't signed in to or1stub"]],
-    ["a listing that doesn't say which providers are connected refuses before mesh join", { "catalog-only": {} }, undefined, ["did not return a model catalog"]],
+  // `mark` is the line that the launcher looks for to name the reason.
+  for (const [cell, models, signedIn, said, mark] of [
+    ["catalog/server model mismatch refuses before mesh join", { "served-only": {} }, ["or1stub"], [catalog.source, "server /provider"], OPENCODE_MODEL_MISSING],
+    ["a listed model of a provider without a sign-in refuses before mesh join", { "catalog-only": {} }, ["another"], ["OpenCode isn't signed in to or1stub"], OPENCODE_SIGNED_OUT],
+    ["a listing that doesn't say which providers are connected refuses before mesh join", { "catalog-only": {} }, undefined, ["did not return a model catalog"], undefined],
   ] as const) {
   serverModels = models;
   connected = signedIn && [...signedIn];
   const readsBefore = providerReads;
   let modelRefusal = "";
+  const marks: string[] = [];
   let exitCode: number | undefined;
   const originalExit = process.exit;
   const originalStderrWrite = process.stderr.write;
@@ -302,6 +305,7 @@ try {
   process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
     const line = String(chunk);
     if (line.includes("or1stub/catalog-only") || line.includes("did not return a model catalog")) modelRefusal = line;
+    if (/^\[cotal-[a-z-]+\]\n$/.test(line)) marks.push(line.trim());
     return originalStderrWrite.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
   }) as typeof process.stderr.write;
   clearPluginGuard();
@@ -312,8 +316,9 @@ try {
   check(cell,
     exitCode === 1 && providerReads === readsBefore + 1 && sessionSeq === beforeSession &&
     !watcher.getRoster().some((p) => p.card.name === "ModelReadiness") &&
-    (signedIn === undefined || modelRefusal.includes("or1stub/catalog-only")) && said.every((part) => modelRefusal.includes(part)),
-    { exitCode, providerReads, readsBefore, sessionSeq, beforeSession, modelRefusal });
+    (signedIn === undefined || modelRefusal.includes("or1stub/catalog-only")) && said.every((part) => modelRefusal.includes(part)) &&
+    marks.join() === (mark ?? ""),
+    { exitCode, providerReads, readsBefore, sessionSeq, beforeSession, modelRefusal, marks });
   }
   delete process.env.COTAL_MODEL;
   serverModels = { "catalog-only": {} };

@@ -162,12 +162,14 @@ pub(crate) fn packaged_node(app: &AppHandle) -> Result<tauri_plugin_shell::proce
 #[tauri::command]
 async fn daemon_request(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     slots: tauri::State<'_, RequestSlots>,
     running: tauri::State<'_, RunningRequests>,
     request: DesktopRequest,
     id: Option<u32>,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
+    request.check_window(window.label(), |key| std::env::var_os(key))?;
     let mut stop = running.begin(id)?;
     let activity = app.state::<crate::app_activity::Activity>();
     let admitted = {
@@ -235,6 +237,10 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         })
     } else { None };
     let command = packaged_node(app)?;
+    // Only the main-window command admits this request. The bridge isn't a public CLI action.
+    let command = if matches!(&request, DesktopRequest::AgentAppSignOut { .. }) {
+        command.env("COTAL_DESKTOP_MAIN_WINDOW", "1")
+    } else { command };
     #[cfg(all(windows, feature = "updater-e2e"))]
     let command = if hold_listing.is_some() {
         command.args(["--import", "data:text/javascript,setTimeout(()%3D%3E%7B%7D%2C150000)"])

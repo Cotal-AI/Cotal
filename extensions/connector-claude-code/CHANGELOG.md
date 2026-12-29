@@ -1,5 +1,21 @@
 # @cotal-ai/connector-claude-code
 
+## 0.247.0
+
+### Patch Changes
+
+- 5c77b4c: A Claude Code agent without a terminal, the default on Windows, no longer goes offline when a message reaches it while Claude Code runs a turn of its own for more than eight seconds, such as after a background command ended. The message is answered after that turn.
+- c5faf10: Cotal can remove a standalone Codex installation it installed, and can remove Claude Code on Windows. The app's sign-in, settings, and chats stay.
+
+## 0.246.0
+
+### Patch Changes
+
+- 2c195db: On Windows, `cotal setup` and **Set up chats** find the Claude Code inside the current Claude desktop app, where agents already find it. Until now they looked only in the folder that older versions of the app use and said that Claude was unavailable.
+- 817ff7a: A Claude Code agent without a terminal, the default on Windows, no longer goes offline when the model takes more than eight seconds to begin its first answer. It also shows `working` from the moment Claude Code takes the message.
+- da0babf: Fork and reopen large saved Claude Code chats without blocking the Manager. The local copy uses the free space on the project drive, and the saved picker can find chats whose first message is large.
+- 7c434b0: On Windows, copying a saved Claude Code chat no longer opens a console window.
+
 ## 0.245.0
 
 ### Minor Changes

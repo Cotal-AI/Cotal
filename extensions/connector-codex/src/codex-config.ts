@@ -2,7 +2,9 @@
  * The `-c key=value` overrides the host passes to the codex child: the operator's launch options,
  * the model selectors, the autonomy defaults and the wiring to this host's cotal_* tools.
  */
-import { MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js";
+import { MCP_SERVER_NAME, MCP_TOKEN_ENV } from "./mcp-config.js";
+import type { CotalMcpEndpoint } from "./mcp.js";
+import { restrictDefaultWindowsRoots, setWindowsSeatTemp, WINDOWS_SANDBOX, windowsLaunch, windowsSandboxDefault, type WindowsLaunch } from "./windows-sandbox.js";
 
 /** The `-c key=value` override list for the codex child: the operator's launch options first
  *  (verbatim), then the selectors and autonomy defaults ONLY where the operator didn't set that
@@ -10,9 +12,9 @@ import { MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js"
  *  approval_policy is answered on the agent's prompt desk, which a seat serves on every mesh mode.
  *  `askPermissions` launches the thread with {@link ASKING_THREAD} in place of the autonomy defaults.
  *  A service tier beside an operator `service_tier` is refused, as buildLaunch refuses it. */
-export function configOverrides(model: string | undefined, variant: string | undefined, askPermissions: boolean, serviceTier: string | undefined): [string, string][] {
+export function configOverrides(model: string | undefined, variant: string | undefined, askPermissions: boolean, serviceTier: string | undefined, env: NodeJS.ProcessEnv = process.env, windows?: WindowsLaunch & { onDefault?: () => void }): [string, string][] {
   const overrides: [string, string][] = [];
-  const raw = process.env.COTAL_CODEX_CONFIG?.trim();
+  const raw = env.COTAL_CODEX_CONFIG?.trim();
   if (raw) {
     let parsed: unknown;
     try {
@@ -32,12 +34,12 @@ export function configOverrides(model: string | undefined, variant: string | und
     overrides.push(["service_tier", `"${serviceTier}"`]);
   }
   if (askPermissions) refuseAskingConflicts(overrides);
-  else pushAutonomy(overrides);
+  else pushAutonomy(overrides, windows);
   // The connector OWNS the `mcp_servers.cotal.*` namespace — it is where this agent's own mesh
   // voice is wired up, not a tunable. A later `-c` wins in codex, so an operator key here would
   // be silently overridden; refuse instead, so a bad launch says so rather than half-applying.
-  // The whole `mcp_servers` namespace, not just our dotted keys. A launch option cannot even
-  // express a dotted key (the key grammar refuses `.`), so the reachable shape is a TOP-LEVEL
+  // The whole `mcp_servers` namespace, not just our dotted keys. `windows.sandbox` is the only
+  // dotted key a launch option can express, so the reachable shape is a TOP-LEVEL
   // `mcp_servers` inline table — which would merge against ours and leave last-`-c`-wins to sort
   // out a half-applied result. Refuse the whole namespace instead, matching the loud refusal
   // tool-sharing already gets.
@@ -70,15 +72,22 @@ export function mcpOverrides(mcp: CotalMcpEndpoint): [string, string][] {
   ];
 }
 
+/** The overrides of a seat that starts now, in the folder it works in. On Windows they name its sandbox, and a seat that nobody chose one for
+ *  also gets a temporary folder of its own. */
+export function seatOverrides(seat: { model?: string; variant?: string; askPermissions?: boolean }, serviceTier: string | undefined, home: string,
+  env: NodeJS.ProcessEnv = process.env, launch: WindowsLaunch = windowsLaunch(process.cwd())): [string, string][] {
+  return configOverrides(seat.model, seat.variant, seat.askPermissions === true, serviceTier, env, { ...launch, onDefault: () => setWindowsSeatTemp(env, home) });
+}
+
 /** The autonomy defaults for a launch that does not ask before Codex uses a tool. */
-function pushAutonomy(overrides: [string, string][]): void {
+function pushAutonomy(overrides: [string, string][], windows?: WindowsLaunch & { onDefault?: () => void }): void {
   const has = (key: string): boolean => overrides.some(([k]) => k === key);
   const approval = overrides.find(([k]) => k === "approval_policy");
   if (!approval) overrides.push(["approval_policy", '"never"']);
   // `never` means never ASK, not never allow: the agent runs its commands, and what bounds it is
   // the sandbox below, not a prompt nobody would be there to answer.
   const sandbox = overrides.find(([k]) => k === "sandbox_mode");
-  const sandboxMode = sandbox ? sandbox[1].replace(/"/g, "") : "workspace-write";
+  const sandboxMode = sandbox ? sandbox[1].trim().replace(/^(['"])(.*)\1$/, "$2") : "workspace-write";
   if (!sandbox) overrides.push(["sandbox_mode", '"workspace-write"']);
   // ...and inside that sandbox, network ON. Codex defaults workspace-write to no network, which
   // silently breaks most real work an agent is asked to do (installing a dependency, pushing a
@@ -93,6 +102,13 @@ function pushAutonomy(overrides: [string, string][]): void {
   // about codex's precedence we would be making without proving it.
   if (sandboxMode === "workspace-write" && !has("sandbox_workspace_write"))
     overrides.push(["sandbox_workspace_write", "{network_access=true}"]);
+  if (windows) {
+    const backend = windowsSandboxDefault(overrides, windows);
+    if (backend !== undefined) {
+      if (restrictDefaultWindowsRoots(overrides)) windows.onDefault?.();
+      overrides.push([WINDOWS_SANDBOX, JSON.stringify(backend)]);
+    }
+  }
 }
 
 /**

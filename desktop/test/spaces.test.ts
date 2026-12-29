@@ -1168,7 +1168,7 @@ test("a list that can't be read or has gaps takes no space away, and is never ca
   it.replies.spaces = { spaces: [listed("acme", "Acme Research"), null, { space: 3 }], unreadable: 1 };
   await spaces.load(false);
   assert.deepEqual([names(), spaces.get().partial], [["Acme Research", "Launch week", "The lab"], true]);
-  assert.equal(spaces.get().notice, NOT_REFRESHED, "a plain read doesn't take back that the refresh failed");
+  assert.equal(spaces.get().notice, `${NOT_REFRESHED} Some of your spaces couldn't be read on this computer, so there may be more than these.`, "a plain read doesn't take back that the refresh failed");
   await spaces.refresh();
   assert.match(spaces.get().notice, /^Some of your spaces couldn't be read/, "a refresh of such a list says so");
   it.replies.spaces = { spaces: [listed("acme", "Acme Research")] };

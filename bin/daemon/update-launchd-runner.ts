@@ -7,6 +7,7 @@ import { homeCotalDir, readUpdateSettings, UPDATE_HOUR_MS } from "@cotal-ai/work
 import { admitLaunchUpdate, launchUpdateFailureCount, launchUpdateResultPath, readLaunchUpdateResult } from "./update-launchd.js";
 import { runUpdaterWithLimit } from "./update-launchd-child.js";
 import { UPDATE_HANDOFF_LIMIT_MS, UPDATE_HANDOFF_TIMEOUT } from "./update-handoff-limit.js";
+import { handoffAttemptResult } from "./update-handoff-attempt.js";
 
 const admitted = admitLaunchUpdate(process.argv[2] ?? "");
 // A receipt from before limits existed carries none; the runner still holds its updater to the hand-off limit.
@@ -26,7 +27,7 @@ let done = false;
 try {
   if (!readUpdateSettings().auto || process.env.COTAL_NO_UPDATE_CHECK === "1") {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: "automatic updates disabled before launchd handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, checkRefusal: undefined, result: "automatic updates disabled before launchd handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
     done = true;
   } else {
     const log = openPrivateAppend(join(homeCotalDir(), "update-attempt.log"));
@@ -50,7 +51,7 @@ try {
       else if (wellFormed) {
         const result = `launchd automatic update refused: updater exited with ${exit.code ?? "a signal"}; inspect update-attempt.log. Run \`cotal update --self\``;
         // A stop that did not count itself is not counted here either: it waits an hour.
-        writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+        writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, exit.code !== null), next: Date.now() + UPDATE_HOUR_MS })}\n`);
         done = true;
       }
     }
@@ -61,7 +62,7 @@ try {
   process.exitCode = 1;
   if (error instanceof HandoffTimeout) {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures: launchUpdateFailureCount(attempt.failures, admitted.failures), result: UPDATE_HANDOFF_TIMEOUT, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, checkRefusal: undefined, failures: launchUpdateFailureCount(attempt.failures, admitted.failures), result: UPDATE_HANDOFF_TIMEOUT, next: Date.now() + UPDATE_HOUR_MS })}\n`);
     // Only a finished write makes the timeout complete. If the read, the count or the write throws, done stays false and cleanup counts it.
     done = true;
   }

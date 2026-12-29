@@ -4,8 +4,7 @@ import { protectedConnection } from "./broker-protected.js";
 import { sealedCommand, sealedFailure } from "./endpoint-sealed.js";
 import { base64url } from "./base64url.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
-import { PermissionViolationError } from "@nats-io/nats-core";
-import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish-denial.js";
+import { BROKER_REFUSAL_CAUSE, isPermissionViolation, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { carriesStoredReplyProvenance } from "./endpoint-provenance.js";
 import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
@@ -598,7 +597,7 @@ async function exchange(
       sub = nc.subscribe(x.replyFilter, {
         callback: (err, msg) => {
           if (err) {
-            if (x.readRefused === "permission" && err instanceof PermissionViolationError) {
+            if (x.readRefused === "permission" && isPermissionViolation(err)) {
               const refusal = readRefusal = new EpEnvelopeError("permission-denied", `the broker refused this caller's reply read "${x.replyFilter}" for ${x.what}: the request was published and may have run, and its reply cannot be read here; ${BROKER_REFUSAL_CAUSE}`, [{ ...x.unanswered, requestId: x.requestId }], "unknown");
               void nc.flush().catch(() => undefined).then(() => new Promise<void>((resolve) => setImmediate(resolve))).then(() => reject(refusal));
               return;

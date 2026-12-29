@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, unreadLists, unreadNotice } from "../src/model.ts";
+import { addressToType, approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, unreadLists, unreadNotice } from "../src/model.ts";
 
 test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
@@ -15,12 +15,23 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
 test("a sign-out that the account's server didn't confirm says so first, and what else is left", () => {
   const said = "You're signed out on this computer. 127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.";
   assert.equal(conversationLogoutNotice({ serverRevoked: false }, "127.0.0.1:4780"), said);
-  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), said);
   assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "127.0.0.1:4780"), `${said} Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to 127.0.0.1:4780.`);
   assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme"] }, "127.0.0.1:4780"), "");
   assert.equal(conversationLogoutNotice({ serverRevoked: true, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "Cotal Cloud"), "You're signed out. The space acme didn't confirm it, so it may still list this computer.");
-  assert.equal(conversationLogoutNotice({ serverRevoked: true, unconfirmedSpaces: ["acme", "team"] }, "Cotal Cloud"), "You're signed out. 2 spaces didn't confirm it, so they may still list this computer.");
-  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} Your spaces may still list this computer.`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, unconfirmedSpaces: ["acme", "team"] }, "Cotal Cloud"), "You're signed out. The spaces acme and team didn't confirm it, so they may still list this computer.");
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} The space acme didn't confirm it either, so it may still list this computer.`);
+  const labels: Record<string, string> = { acme: "Acme Inc.", team: "Team" };
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedSpaces: ["acme", "team"] }, "127.0.0.1:4780", space => labels[space]!), `${said} The spaces Acme Inc. and Team didn't confirm it either, so they may still list this computer.`);
+});
+
+test("the address that a message names is the one the Add account form takes back to the same server", () => {
+  for (const [provider, typed] of [["https://cotal.example.com/api/auth", "cotal.example.com"], ["https://cotal.example.com:8443/api/auth", "cotal.example.com:8443"], ["http://127.0.0.1:4780/api/auth", "http://127.0.0.1:4780"],
+    ["https://cotal.example.com/team/auth", "https://cotal.example.com/team/auth"]] as const) {
+    assert.equal(addressToType(provider), typed);
+    assert.ok(sameProvider(typedProvider(typed), provider), typed);
+  }
+  assert.equal(addressToType(COTAL_CLOUD_IDP), undefined);
 });
 
 test("a blank space label is the space id and a label with a character stays", () => {
@@ -53,9 +64,9 @@ test("Cloud identity recognizes only the canonical and legacy auth URLs", () => 
 });
 
 test("browser links reject executable schemes and embedded credentials", () => {
-  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com"]) assert.throws(() => approvalUrl(url));
+  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com", "http://127.example.com", "http://128.0.0.1"]) assert.throws(() => approvalUrl(url));
   assert.equal(approvalUrl("https://example.com/approve?user_code=ABCD"), "https://example.com/approve?user_code=ABCD");
-  assert.equal(approvalUrl("http://127.0.0.1:8080/approve"), "http://127.0.0.1:8080/approve");
+  for (const url of ["http://127.0.0.1:8080/approve", "http://127.0.0.2:8080/approve", "http://[::1]:8080/approve"]) assert.equal(approvalUrl(url), url);
 });
 test("a prompt, malformed version or refusal is never a successful operation", () => {
   assert.throws(() => requireResult({ v: 1, event: "login-prompt", ok: true }));

@@ -1,11 +1,12 @@
 /** The goal follow (SPEC 13.6) with no Node built-in, shared by the root's `submitAndFollowGoal` and
  *  the browser Manager caller. The host passes how a goal-result fact is verified, because the
  *  outcome digest is hashed synchronously in Node and through Web Crypto in a browser. */
-import { PermissionViolationError, type NatsConnection, type Subscription } from "@nats-io/nats-core";
+import type { NatsConnection, Subscription } from "@nats-io/nats-core";
 import { EpEnvelopeError, renderLifecycleBlocked, lifecycleBlockedFrom, unansweredRequest } from "./endpoint-envelope.js";
 import type { GoalResultFact, GoalRef } from "./endpoint-action.js";
 import type { EpAttributedReply } from "./endpoint-call.js";
 import { callerTokens, endpointToken, epGoalProgressGrantRow, type EpCaller } from "./endpoint-subjects.js";
+import { isPermissionViolation } from "./endpoint-publish-denial.js";
 import { spacePrefix } from "./subjects.js";
 import { GOAL_FOLLOW_MARGIN_MS, dec } from "./endpoint-caller.js";
 
@@ -339,7 +340,7 @@ export async function submitAndFollowGoalWith(
     });
     if (stopped) return observationFailure("unavailable", "the endpoint was stopped while awaiting its outcome");
     if (observationError) return observationFailure("unavailable", `following its outcome failed: ${observationError.message}`);
-    if (!terminal && subError) return subError instanceof PermissionViolationError
+    if (!terminal && subError) return isPermissionViolation(subError)
       ? observationFailure("permission-denied", `this caller is NOT PERMITTED to hear its outcome: the broker refused the per-goal progress subscription \"${progressSubject}\" (${subError.message}); grant this caller the per-goal progress read row`)
       : observationFailure("unavailable", `the per-goal progress subscription \"${progressSubject}\" FAILED (${subError.name}: ${subError.message}); this is NOT a grant refusal, so changing ACLs is the wrong remedy`);
     if (!terminal) return observationFailure("deadline-exceeded", `no terminal arrived within ${wait.ms}ms; this is a timeout on the WAIT${unansweredRead ? `, and the last result read was not answered (${unansweredRead.message})` : ""}`);

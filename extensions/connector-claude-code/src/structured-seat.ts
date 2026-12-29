@@ -3,7 +3,7 @@ import { reportedCondition, type CommandEntry, type CommandTarget, type ModelCho
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
 import { claudeFailure } from "./failure-condition.js";
-import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
+import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
@@ -12,7 +12,10 @@ import { structuredSkills } from "./structured-skills.js";
 const ACK_MS = 8_000;
 const TERMINAL_MS = 8_000;
 const COMPACT_MS = 90_000;
+/** What the messages of one turn may add up to. A larger message gets a turn of its own. */
 const INBOX_MAX_CHARS = 16_000;
+/** Whether Claude Code's input takes a text. The rest of its frame stays far under 1 KB. */
+const fitsFrame = (text: string): boolean => Buffer.byteLength(JSON.stringify(text)) <= STRUCTURED_FRAME_BYTES - 1_024;
 const MAX_CHECKPOINT_INPUTS = 256;
 type Frame = Record<string, unknown>;
 type Compact = { manual: boolean; finish(output: string | undefined): void };
@@ -237,6 +240,11 @@ export class StructuredSeat implements CommandDispatcher {
       target.compact.manual = true;
       return;
     }
+    // Claude Code has the message, and starts it when a turn that it runs of its own ends.
+    if (frame.type === "command_lifecycle" && frame.command_uuid === target.uuid && frame.state === "queued") {
+      clearTimeout(target.timer);
+      return;
+    }
     if (!target.acknowledged && took(frame, target.uuid)) {
       this.accept(target);
       return;
@@ -374,19 +382,31 @@ export class StructuredSeat implements CommandDispatcher {
     await this.skills?.beforeTurn();
     if (this.first !== undefined && !await this.startFirst()) return false;
     if (this.turnState || this.dead || (!this.pullHint && !this.agent.pendingWake())) return false;
+    let behind = false;
     const items = await this.agent.takeChosen("automatic", (pending) => {
       const fitting: InboxItem[] = [];
       for (const item of pending) {
         const text = formatInjection([...fitting, item]);
-        if (text && text.length <= INBOX_MAX_CHARS) fitting.push(item);
+        if (!text) continue;
+        if (text.length > INBOX_MAX_CHARS) {
+          // One that Claude Code's input cannot take at all stays queued, and nothing waits for it.
+          if (!fitsFrame(formatInjection([item]) ?? "")) continue;
+          // It goes alone, after the smaller messages before it and the run turns, and everything behind it waits too.
+          behind = fitting.length > 0 || this.agent.peekPendingTurns() !== undefined;
+          if (behind) break;
+        }
+        fitting.push(item);
       }
       return fitting;
     });
-    // Read once nothing is waited for any more: a run turn can end or pass its deadline during the wait above.
-    const turns = this.agent.peekPendingTurns();
+    const messages = formatInjection(items) ?? "";
+    // Read once nothing is waited for any more: a run turn can come, end or pass its deadline during the wait above.
+    // A large message that was taken goes now, alone, so a run turn that came meanwhile has the next turn.
+    const turns = messages.length > INBOX_MAX_CHARS ? undefined : this.agent.peekPendingTurns();
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
-    const text = [turns?.text, formatInjection(items), hint].filter(Boolean).join("\n\n");
-    if (!text || this.turnState || this.dead) return false;
+    const text = [turns?.text, messages, hint].filter(Boolean).join("\n\n");
+    // What a large message waited for can be gone by now. Nothing else would ask for it again.
+    if (!text || this.turnState || this.dead) return behind;
     const keys = items.map((item) => item.recvKey);
     if (!this.agent.holdInFlight(keys)) return false;
     // A once task is handed over at most once, so its permit is taken right before the send.

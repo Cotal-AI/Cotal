@@ -88,9 +88,13 @@ export interface ArtifactStoreSpace {
  *  and nothing reads it until {@link ArtifactStoreUploads.keep} made that upload the digest's bytes. */
 export interface ArtifactStoreUploads {
   /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. `guard`
-   *  runs before the call first waits for anything. The daemon sends no other block of an upload before its
-   *  block 0 landed, so {@link list} may look for that one alone. */
+   *  runs before the call first waits for anything. The daemon sends the blocks in order. It sends no other block of
+   *  an upload before its block 0 landed, and none once {@link holdsBlock} said that one is gone, so {@link list}
+   *  may look for block 0 alone. */
   putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard): Promise<void>;
+  /** Whether block `index` of `uploadId` is stored now. The answer comes from where writes go, never from a copy
+   *  that may be behind. */
+  holdsBlock(digest: string, uploadId: string, index: number): Promise<boolean>;
   /** Write the commit record that makes the blocks of `uploadId` the bytes of `record.digest`. The caller has
    *  hashed them to it. A record already there is kept, and then the blocks of `uploadId` stay unread. */
   keep(record: ArtifactStoreRecord, uploadId: string, guard: ArtifactStoreGuard): Promise<ArtifactStoreRecord>;
@@ -100,12 +104,17 @@ export interface ArtifactStoreUploads {
   record(digest: string): Promise<{ uploadId?: string } | "absent" | "unknown">;
   /** Every upload the store holds blocks for, kept or not. Names only, no bytes. */
   list(): Promise<{ digest: string; uploadId: string }[]>;
-  /** Remove the blocks of `uploadId`. Idempotent. */
+  /** Remove the blocks of `uploadId`. Idempotent. A removal that is cut off takes from the end: no block of the
+   *  upload goes in a later step than one before it, and block 0 goes in the last step. The store may count on the
+   *  order in which {@link putBlock} sends the blocks to find the last one. */
   remove(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
 }
 
 /** A short-lived link and the exact headers signed into it. A bearer: never logged or stored. */
 export interface ArtifactStoreLink { url: string; headers: Record<string, string>; expiresAt: string }
+
+/** Absolute Unix second included in the store's signed authorization. */
+export interface ArtifactStoreLinkDeadline { readonly notAfter: number }
 
 /** What a store holds at one key, by its own account. */
 export interface ArtifactStoredObject {
@@ -131,7 +140,7 @@ export interface ArtifactStoreDated<T> { key: T; lastModifiedMs: number }
 export interface ArtifactStoreDirectAt {
   /** A PUT link for the stage key of `uploadId`, with the SHA-256, the length, create-only and the
    *  content type signed in. */
-  uploadLink(uploadId: string, digest: string, size: number): Promise<ArtifactStoreLink>;
+  uploadLink(uploadId: string, digest: string, size: number, options?: ArtifactStoreLinkDeadline): Promise<ArtifactStoreLink>;
   /** The stage object, or "absent" only when the store proved it absent. Anything ambiguous throws. */
   staged(uploadId: string): Promise<ArtifactStoredObject | "absent">;
   /** The durable copy of (digest, uploadId), or "absent" as for {@link staged}. */
@@ -139,7 +148,7 @@ export interface ArtifactStoreDirectAt {
   /** Copy the stage to its durable key in the store, conditioned on `sourceEtag`, with safe metadata. */
   copy(uploadId: string, digest: string, sourceEtag: string, guard: ArtifactStoreGuard): Promise<void>;
   /** A GET link for one closed range of the durable copy of (digest, uploadId). Signs locally. */
-  rangeLink(digest: string, uploadId: string, offset: number, length: number): Promise<ArtifactStoreLink>;
+  rangeLink(digest: string, uploadId: string, offset: number, length: number, options?: ArtifactStoreLinkDeadline): Promise<ArtifactStoreLink>;
   /** Put an empty object in the place of the stage of an ended upload, in one step. Its bytes go, and its key
    *  stays taken, so its link stores nothing again. */
   emptyStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
@@ -155,6 +164,8 @@ export interface ArtifactStoreDirectAt {
 export interface ArtifactStoreDirect {
   /** The longest a link stays usable for starting a request, in seconds: at most 300. */
   readonly linkTtlSeconds: number;
+  readonly supportsUploadLinkDeadline?: true;
+  readonly supportsRangeLinkDeadline?: true;
   /** The largest object that one upload and one copy can make, in bytes. Absent: 256 MiB (`ARTIFACT_MAX_BYTES`). */
   readonly maxObjectBytes?: number;
   /** Identifies the bound location. Records carry it. */

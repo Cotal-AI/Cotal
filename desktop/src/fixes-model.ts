@@ -65,9 +65,13 @@ const spacesOf = (step: PlanStep, name: Name): string[] => (step.spaces ?? (step
 /** These steps are about a space, and their sentence doesn't always say which. */
 const IN_SPACES = ["stale-registration", "service-registration", "space-reconnect", "spaces"];
 
+/** A space that finds no agent app is no trouble with the service: most often none is installed. The Agent apps page lists them, and its
+ *  Check again lets the service look for them too. */
+const noTrouble = (step: PlanStep): boolean => step.step === "agent-apps" && step.outcome === "fix";
+
 /** What the check found that somebody has to act on, in the service's own plain words. */
 export function findings(steps: readonly PlanStep[], name = asIs): string[] {
-  return [...new Set(steps.filter(step => step.outcome !== "ok" && step.outcome !== "unchecked").map(step => {
+  return [...new Set(steps.filter(step => step.outcome !== "ok" && step.outcome !== "unchecked" && !noTrouble(step)).map(step => {
     const unsaid = IN_SPACES.includes(step.step) && !spacesOf(step, asIs).some(space => step.found.includes(space)) ? spacesOf(step, name) : [];
     return unsaid.length ? `${unsaid.join(", ")}: ${step.found}` : step.found;
   }))];

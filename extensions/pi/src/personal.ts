@@ -13,6 +13,7 @@ import { z } from "zod";
 import { stopped, type PiSessionEntry } from "./agui-map.js";
 import { PiSessionSource } from "./agui-source.js";
 import { PiEvents } from "./events.js";
+import { piPackages } from "./pi-packages.js";
 
 const SETUP = "Run `cotal setup --harness pi`, then reopen Pi.";
 const STALE = "This Cotal extension no longer serves the active Pi session.";
@@ -47,7 +48,8 @@ function installedCommand(dir: string): { argv: string[]; release: string } {
       if (!stat.isDirectory() || !trusted(stat, uid)) throw new Error(SETUP);
     }
     const entry = lstatSync(join(dir, "index.js"));
-    if (!entry.isFile() || !trusted(entry, uid)) throw new Error(SETUP);
+    const program = lstatSync(join(dir, "cotal.mjs"), { throwIfNoEntry: false });
+    if (![entry, program ?? entry].every((file) => file.isFile() && trusted(file, uid))) throw new Error(SETUP);
     const { argv } = JSON.parse(readSetting(join(dir, "cli.json"), uid)) as { argv?: unknown };
     if (!Array.isArray(argv) || argv.length < 2 || !argv.every((arg) => typeof arg === "string" && arg.length > 0 && !arg.includes("\0")) ||
         !isAbsolute(argv[0]) || !isAbsolute(argv.at(-1))) throw new Error(SETUP);
@@ -105,7 +107,7 @@ function turnFailed(messages: readonly unknown[]): boolean {
 export async function registerPiPersonal(pi: ExtensionAPI, url: string): Promise<void> {
   const entry = configuredEntry(url);
   if (!entry) return;
-  const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
+  const { getAgentDir } = await piPackages().codingAgent();
   const dir = resolve(getAgentDir(), "extensions", "cotal");
   const expected = join(dir, "index.js");
   if (entry !== expected) {

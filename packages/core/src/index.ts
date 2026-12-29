@@ -125,6 +125,7 @@ export * from "./agent-selection.js";
 export * from "./skill-package.js";
 export * from "./launch.js";
 export * from "./fs-safe.js";
+export * from "./replace-file.js";
 // Explicit, NOT `export *`, and deliberately so: a star export would put the test-only seam
 // `__setPublishLinkForTest` on this package's public root, where any dependent could swap the
 // publish primitive of the code that writes secrets. Everything a consumer legitimately needs is
@@ -179,6 +180,7 @@ export * from "./artifact-store.js";
 export { type ArtifactSource } from "./artifact-source.js";
 export * from "./artifacts-client.js";
 export * from "./file-sharer.js";
+export * from "./session-transfer.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
 export * from "./tool-view.js";

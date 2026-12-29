@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
 import { claudeLocalStore, claudeProjectGap, ClaudeProjectRefused, isClaudeSessionId, launchFolderRule, openClaudeProject, withClaudeForkRecord, type ClaudeLocalStore } from "./saved-session-record.js";
+import type { ApprovedFile } from "./saved-session-fork.js";
 import { copyClaudeSavedTranscript } from "./saved-transcript-copy.js";
 import { runClaudeTranscriptChild } from "./saved-copy-child.js";
 import { newClaudeCopyTemp, reapClaudeCopyTemps } from "./saved-copy-temps.js";
@@ -103,7 +104,7 @@ function materializeInIsolation<T>(reader: string, cwd: string, source: string, 
 }
 
 export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv, reader: string,
-  snapshot?: string | { fd: number; size: number; revision: string }): { path: string; ref: string } {
+  snapshot?: string | ApprovedFile): { path: string; ref: string } {
   try {
     if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
     const cwd = opts.cwd, source = opts.resume;
@@ -113,14 +114,10 @@ export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv,
     if (snapshot !== undefined) return withProject(opts, env, (store, pinned, assertCurrent) => {
       const id = randomUUID(), bytes = BigInt(snapshot.size);
       try {
-        const disk = statfsSync(pinned, { bigint: true });
-        if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
+        assertRoom(pinned, bytes);
         return publishFork(store, pinned, seat, id, (output) =>
-          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision), assertCurrent);
-      } catch (error) {
-        if (["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw noRoom(bytes);
-        throw error;
-      }
+          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision, undefined, snapshot.recordedCwd), assertCurrent);
+      } catch (error) { throw outOfRoom(error) ? noRoom(bytes) : error; }
     });
     return withProject(opts, env, (store, pinned, assertCurrent) => retainLocalFork({ store, pinned, seat, cwd, source, assertCurrent }, opts.resumeSource,
       (input, size, output, id) => copyClaudeSavedTranscript(input, size, output, cwd, source, id, undefined, {})));
@@ -129,18 +126,30 @@ export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv,
   }
 }
 
-export async function retainClaudeLocalForkInChild(opts: LaunchOpts, env: NodeJS.ProcessEnv): Promise<{ path: string; ref: string }> {
+/** Fork in a child process, which has no time limit and leaves the Manager free: a saved session of this computer, or
+ *  the one `received` from another computer. */
+export async function retainClaudeLocalForkInChild(opts: LaunchOpts, env: NodeJS.ProcessEnv, received?: ApprovedFile): Promise<{ path: string; ref: string }> {
   try {
     if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
     const cwd = opts.cwd, source = opts.resume, seat = seatPin(opts);
+    if (received) return await withProject(opts, env, async (store, pinned, assertCurrent) => {
+      const { fd, revision, recordedCwd } = received, id = randomUUID(), bytes = BigInt(received.size);
+      try {
+        reapClaudeCopyTemps(pinned);
+        assertRoom(pinned, bytes);
+        return await publishFork(store, pinned, seat, id, (output) =>
+          runClaudeTranscriptChild(fd, bytes, cwd, source, { output, destination: id, revision, recordedCwd }), assertCurrent);
+      } catch (error) { throw outOfRoom(error) ? noRoom(bytes) : error; }
+    });
     return await withProject(opts, env, (store, pinned, assertCurrent) =>
       retainLocalFork({ store, pinned, seat, cwd, source, assertCurrent }, opts.resumeSource,
         (input, size, output, destination) => runClaudeTranscriptChild(input, size, cwd, source, { output, destination })));
-  } catch (error) { throw forkRefusal(error); }
+  } catch (error) { throw forkRefusal(error, received !== undefined); }
 }
 
-function forkRefusal(error: unknown): Error {
+function forkRefusal(error: unknown, received = false): Error {
   if (error instanceof ClaudeProjectRefused || error instanceof ClaudeTranscriptSizeError) return error;
+  if (received) return new Error("Claude could not start from the received session; move the session again.");
   return new Error("Claude could not retain the approved saved-session fork; list the saved sessions again.");
 }
 
@@ -159,7 +168,7 @@ function retainLocalFork(context: { store: ClaudeLocalStore; pinned: string; sea
   reapClaudeCopyTemps(pinned);
   let bytes = 0n;
   const refuse = (error: unknown): never => {
-    if (["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) {
+    if (outOfRoom(error)) {
       if (bytes === 0n) bytes = lstatSync(join(pinned, `${source}.jsonl`), { bigint: true }).size;
       throw noRoom(bytes);
     }
@@ -169,12 +178,18 @@ function retainLocalFork(context: { store: ClaudeLocalStore; pinned: string; sea
     const result = publishFork(store, pinned, seat, id, (output) =>
       withClaudeForkRecord(store, pinned, cwd, source, approved.revision, (input, entry) => {
         bytes = entry.size;
-        const disk = statfsSync(pinned, { bigint: true });
-        if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
+        assertRoom(pinned, bytes);
         return copy(input, bytes, output, id);
       }), assertCurrent);
     return result instanceof Promise ? result.catch(refuse) : result;
   } catch (error) { return refuse(error); }
+}
+
+const outOfRoom = (error: unknown): boolean => ["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "");
+
+function assertRoom(folder: string, bytes: bigint): void {
+  const disk = statfsSync(folder, { bigint: true });
+  if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
 }
 
 function noRoom(bytes: bigint): ClaudeTranscriptSizeError {

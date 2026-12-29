@@ -45,7 +45,7 @@ import { OpenCode2DeltaStream } from "./stream2.js";
 import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
 import { buildCotalTools2 } from "./tools.js";
 import { ReplyCheck } from "./reply-check.js";
-import { opencode2FailureCondition } from "./failure-condition.js";
+import { opencode2FailureCondition, type TurnFailure } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
@@ -440,7 +440,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   });
   const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
-  const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"),
+  const idleGate = new IdleGate(() => sessionSteer.inFlight(), (failure) => safeStatus("idle", undefined, failure),
     (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()));
   const agent = new MeshAgent(config, undefined, {
     commands: {
@@ -523,9 +523,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     return (persona !== undefined || reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
-  const safeStatus = async (status: PresenceStatus, activity?: string): Promise<void> => {
+  const safeStatus = async (status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
     try {
-      if (agent.connected) await agent.setStatus(status, activity);
+      if (agent.connected) await agent.setStatus(status, activity, failure);
     } catch {
       /* presence is best-effort — never throw into opencode, same rule as plugin.ts's safeStatus */
     }
@@ -728,7 +728,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
    *  batch driven below before its turn ran. The latter's position is still recorded, so a replay of
    *  it closes nothing either once an execution is running. An end at or before the running
    *  execution's start belongs to an earlier one, so it is not recorded and closes nothing. */
-  async function completeTurn(ev: OpenCode2Event, settle: () => void, succeeded: boolean, failure?: PresenceCondition): Promise<void> {
+  async function completeTurn(ev: OpenCode2Event, settle: () => void, succeeded: boolean, failure?: TurnFailure): Promise<void> {
     // An end with no log position closes nothing, but a submission in flight cannot order itself
     // against it, so it counts as a turn end for that submission's once task.
     if (!positioned(ev)) unorderedEnds += 1;
@@ -752,7 +752,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     // A failed turn says why before it reads idle, so no observer sees a bare idle for it. The
     // next turn's `working` clears it (connector-core).
     if (failure) await safeCondition(failure);
-    await idleGate.turnEnded();
+    await idleGate.turnEnded(failure?.message);
     // Not awaited: the event loop must keep consuming while the POST is unanswered, so a turn that
     // starts meanwhile sets `execution` and `drive` declines instead of submitting into it.
     void (async () => {
@@ -1058,7 +1058,7 @@ export async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSig
   asks: { event(type: string, data: Record<string, unknown>, log: OpenCode2Event["durable"]): void };
   events?: { path?: string; flush(id: string): void };
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
-  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, failure?: TurnFailure): Promise<void>;
   ack(): void;
   abandon(): void;
   inboxCancelled?(session: unknown, inboxId: unknown): void;
@@ -1095,7 +1095,7 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
   idleGate?: Pick<IdleGate, "executionStarted">;
   unboundDeletions?: Pick<UnboundDeletions, "seen">;
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
-  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, failure?: TurnFailure): Promise<void>;
   ack(): void;
   abandon(): void;
   inboxCancelled?(session: unknown, inboxId: unknown): void;

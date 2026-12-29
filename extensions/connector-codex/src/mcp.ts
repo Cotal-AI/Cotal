@@ -32,13 +32,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { cotalToolSpecs, DOCS_VERSION, type CotalToolInput, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { MCP_SERVER_NAME } from "./mcp-config.js";
 
 type RegisteredToolHandle = ReturnType<McpServer["registerTool"]>;
 
-/** The env var the codex child reads the bearer token from (`mcp_servers.cotal.bearer_token_env_var`). */
-export const MCP_TOKEN_ENV = "COTAL_MCP_TOKEN";
-/** The MCP server name, and therefore the `mcp_servers.<name>` config prefix. */
-export const MCP_SERVER_NAME = "cotal";
+export { MCP_TOKEN_ENV, MCP_SERVER_NAME } from "./mcp-config.js";
+
 /** The path the endpoint answers on. */
 const MCP_PATH = "/mcp";
 /** Concurrent MCP sessions to keep. One live app-server needs exactly one; the cap only bounds

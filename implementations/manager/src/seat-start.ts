@@ -371,11 +371,13 @@ export class SeatStart {
       launch.fullAccess = await this.deps.fullAccess(connector,
         { ...launch, ...(start.carried && { carried: { transcript: start.carried.path, cwd: launch.cwd } }) }, { caller: start.caller, preflight: true });
     }
-    if ((resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation) {
-      await buildManagedLaunch(connector, { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
-        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
-      this.seatCustody.assertPlacementAllowed();
-    }
+    const checked = { ...launch, ...(resumeFromHandle && { resumeFromHandle: true as const }), reopenSession,
+      prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined };
+    const validates = (resumeFromHandle || launch.resumeSource?.snapshot !== undefined) && connector.supportsLaunchValidation;
+    if (validates) await buildManagedLaunch(connector, { ...checked, validateOnly: true });
+    if (connector.preflightLaunch && !start.runtime.spawnDelegated) await connector.preflightLaunch(checked, launch.cwd);
+    // Both looks take a moment, in which the placement can have changed.
+    if (validates || connector.preflightLaunch) this.seatCustody.assertPlacementAllowed();
     return reopenSession;
   }
 
@@ -738,7 +740,7 @@ export class SeatStart {
       const err = lifecycleBlocked("failed-precondition",
         `the name "${identityName}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
         { blockedOp: "retirement", opId: held.opId, remedy: "retry" });
-      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details };
+      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details, data: { heldName: identityName } };
     }
     // A manifest `continuity: exact` agent reopens the session this manager last bound to its
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
@@ -759,7 +761,7 @@ export class SeatStart {
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
       }, exact, resumeFromHandle, { caller: authenticatedCaller, runtime, carried });
-    } catch (error) { return { ok: false, error: rejectionText(error) }; }
+    } catch (error) { return error instanceof EpEnvelopeError ? controlReplyFromThrown(error, rejectionText(error)) : { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
