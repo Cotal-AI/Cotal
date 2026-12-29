@@ -467,6 +467,55 @@ test("an update that failed says why on Home and can be tried again there", asyn
   assert.equal(it.app.update().ended, undefined, "a new try replaces the old outcome");
 });
 
+test("a version that setup took back can be tried again with one press, and a newer one is offered as usual", async context => {
+  const LEFT_OUT = "It didn't work on this computer before, so Cotal doesn't install it by itself.", back = `The update to Cotal ${NEXT} didn't work, so Cotal went back to ${VERSION}.`;
+  const receipt = { schema: 1, from: VERSION, target: NEXT, phase: "failed", reopen: true, reason: `Setup code 26: The update to Cotal ${NEXT} did not work, so Cotal ${VERSION} is installed again and its background service is running. What happened: Its background service did nothing for 2 minutes.` };
+  const it = await offered(context, it => { it.commands.app_update_receipt = () => ({ attempt: "7", taken: "startup", result: receipt }); it.commands.app_update_check = () => ({ ...available, reason: LEFT_OUT }); }, "win32");
+  let view = it.app.update();
+  assert.deepEqual([view.ended?.text, view.ended?.problem, view.ended?.action?.label, view.offer], [back, true, "Try again", undefined], "one row on Home");
+  assert.deepEqual([view.summary, view.action?.label, view.detail], [back, "Try again", receipt.reason]);
+  it.app.updateStep("update");
+  await settle();
+  assert.deepEqual([applied(it), it.called("app_update_download").length], [[{ explicit: true }], 0], "that press downloads and installs it");
+  await it.finish("app_update_apply", { ...available, reason: LEFT_OUT });
+  // Without the result, which is told once, the version is there like any other and says why it stays.
+  view = it.app.update();
+  assert.deepEqual([view.ended, view.summary, view.offer?.text, view.action?.label], [undefined, `Version ${NEXT} is available. ${LEFT_OUT}`, `Version ${NEXT} is available. ${LEFT_OUT}`, "Download update"]);
+
+  context.mock.timers.reset();
+  const newer = await offered(context, it => { it.commands.app_update_receipt = () => ({ attempt: "8", taken: "startup", result: receipt }); it.commands.app_update_check = () => ({ phase: "available", version: "0.232.0" }); }, "win32");
+  view = newer.app.update();
+  assert.deepEqual([view.ended?.text, view.ended?.action, view.offer?.version, view.action?.label, view.before], [back, undefined, "0.232.0", "Download update", back]);
+});
+
+test("a check that finds nothing newer leaves the sentence that Cotal went back until it is put away, and drops another failure", async context => {
+  for (const [code, stays] of [[26, true], [24, false]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, undefined, it => {
+      it.commands.app_platform = () => "win32";
+      it.commands.app_update_check = () => ({ phase: "current", checkedAt: 1_000 });
+      it.commands.app_update_receipt = () => ({ attempt: "9", taken: "startup", result: { schema: 1, from: VERSION, target: NEXT, phase: "failed", reopen: true, reason: `Setup code ${code}: it didn't work.` } });
+    });
+    assert.ok(it.called("app_update_check").length > 0);
+    const { ended } = it.app.update();
+    assert.deepEqual([ended?.text, ended?.action], [stays ? `The update to Cotal ${NEXT} didn't work, so Cotal went back to ${VERSION}.` : undefined, undefined], "there is nothing to try again");
+    if (ended) it.app.updates.putAway(ended.text);
+  }
+});
+
+test("where setup couldn't go back, the row for the service that doesn't answer has the reason in its details", async context => {
+  const reason = (more: string) => `Cotal ${VERSION} is installed. Its background service has not answered yet. Open Cotal to see when it is ready.${more}`;
+  for (const [more, detail] of [[" Its background service did nothing for 2 minutes. Going back to Cotal 0.229.0 was not possible: node.exe of Cotal 0.229.0 changed.", true], ["", false]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, silent(), it => {
+      it.commands.app_platform = () => "win32";
+      it.commands.app_update_receipt = () => ({ attempt: "9", taken: "startup", result: { schema: 1, from: "0.229.0", target: VERSION, phase: "installed", reopen: true, outcome: "started-unconfirmed", code: 23, reason: reason(more) } });
+    });
+    const view = it.app.update();
+    assert.deepEqual([view.state, view.detail], ["service-not-confirmed", detail ? reason(more) : undefined]);
+  }
+});
+
 test("a cancelled install after a setup that stopped partway is no failure, and one that failed is", async context => {
   const partway = { ...installed, target: NEXT, phase: "failed", reason: "Setup code 25: some files were not replaced." };
   const it = await offered(context, it => { it.commands.app_update_receipt = () => ({ attempt: "4", taken: "late", result: partway }); }, "win32");

@@ -122,23 +122,29 @@ test('pinned installer guard precedes the old uninstaller without changing updat
   assert.ok(source.indexOf('StrCpy $CotalCopying 1') > source.indexOf('!insertmacro CheckIfAppIsRunning', pre));
   assert.ok(pre < source.indexOf('File "${MAINBINARYSRCPATH}"'));
 });
-test('the installed app carries the last step of setup, and gives it as long as setup does', () => {
+test('the installed app carries the last step of setup, and gives it the time that it needs without going back', () => {
   const { resources } = JSON.parse(readText('../tauri.windows.conf.json')).bundle;
   assert.equal(resources['installers/service-update.mjs'], 'setup/service-update.mjs');
-  assert.equal(resources['installers/service-task.ps1'], 'setup/service-task.ps1', 'the helper looks for it beside itself');
+  for (const name of ['service-task.ps1', 'previous-version.mjs']) assert.equal(resources[`installers/${name}`], `setup/${name}`, 'the helper looks for it beside itself');
   const finish = readText('../src/setup_finish.rs');
-  assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\["finish", folder, version\]\)/);
+  assert.match(finish, /directory\.join\("setup"\)\.join\("service-update\.mjs"\)\)\n\s*\.args\(\[mode, folder, version\]\)/);
+  assert.ok(finish.includes('step(directory, "finish", folder, version, LIMIT)') && finish.includes('step(&before, "resume", &handover.folder, target, RESUME_LIMIT)'));
+  // Windows runs this line after a restart, and the program knows it.
+  assert.ok(readText('service-update.mjs').includes("join(root, 'previous', 'cotal-desktop.exe')}\" --finish-setup") && readText('../src/main.rs').includes('Some("--finish-setup")'));
   const limit = /const LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish);
   const setups = /TIMEOUT=(\d+) '"\$PLUGINSDIR\\node\.exe" "\$PLUGINSDIR\\service-update\.mjs" finish/.exec(readText('hooks.nsh'));
   assert.ok(limit && setups, 'both limits are found');
-  assert.equal(Number(limit[1]) * 1000, Number(setups[1]));
+  // The check of the files, the wait for the service, and a few looks at the task of thirty seconds at most each.
+  assert.ok(Number(limit[1]) * 1000 >= 120_000 + 60_000 + 5 * 30_000 && Number(limit[1]) * 1000 < Number(setups[1]));
+  assert.equal(Number(/const RESUME_LIMIT: Duration = Duration::from_secs\((\d+)\)/.exec(finish)?.[1]) * 1000, Number(setups[1]), 'the version before gets as long as setup');
+  assert.match(readText('service-update.mjs'), /const byApp = dirname\(script\)\.toLowerCase\(\) === join\(root, 'setup'\)\.toLowerCase\(\);[\s\S]*const kept = rollback \|\| byApp \|\| /);
   assert.ok(finish.includes('w!("Local\\\\CotalDesktopSetup")') && readText('hooks.nsh').includes('w "Local\\CotalDesktopSetup"'), 'both hold the same mutex');
   const app = readText('../src/app.rs'), setup = app.indexOf('.setup(|app| {'), begin = app.indexOf('crate::setup_finish::begin(', setup);
   assert.ok(setup > 0 && begin > setup && begin < app.indexOf('crate::updater::load(', setup), 'before the updater reads the result');
   const taken = finish.indexOf('SetupMutex::take()'), away = finish.indexOf('std::thread::spawn(');
   assert.ok(taken > 0 && away > taken, 'the mutex is held before the window goes on');
   const helper = readText('service-update.mjs'), body = helper.slice(helper.indexOf('async function finish('), helper.indexOf("\ntry {\n  if (mode === 'drain')"));
-  const reopened = body.indexOf("if (!rollback && state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }"), looked = body.search(/task\(|join\(root/);
+  const reopened = body.indexOf("if (!rollback) { state.phase = 'copying'; state.copied ||= mode === 'finish'; write(stateFile, state); }"), looked = body.search(/task\(|join\(root/);
   assert.ok(reopened > 0 && looked > reopened, 'files that an earlier run checked are closed again before anything about them is read');
 });
 test('setup owns task suppression without task termination and persists caller-readable results', () => {
@@ -177,11 +183,18 @@ test('setup owns task suppression without task termination and persists caller-r
   // One stop request serves both paths: the plain stop, and the one that keeps live seats' Managers running.
   const stop = "await request(retaining ? 'daemon-retain-stop' : 'daemon-stop')";
   assert.ok(helper.indexOf('census(status.pid)') < helper.indexOf(stop));
-  assert.ok(helper.indexOf("await request('managers-prepare-restart')") < helper.indexOf("task('disable')"));
+  // The pause for the copy stands below the last step, which pauses the service only to go back to the version before.
+  const paused = helper.lastIndexOf("task('disable')");
+  assert.equal(helper.split("task('disable')").length, 3);
+  assert.ok(helper.indexOf("await request('managers-prepare-restart')") < paused);
   assert.match(helper, /if \(prepared && !committed && socket && !keeping\) await request\('managers-abort-restart'\)/);
   const commit = "await request(retaining ? 'daemon-retain-stop' : 'daemon-stop', true)";
-  assert.ok(helper.indexOf("task('disable')") < helper.indexOf(commit));
-  assert.match(helper, /rmSync\(stateFile\);\n    outcome\(23/);
+  assert.ok(paused < helper.indexOf(commit));
+  // Both places that leave the new version without a confirmed service end the handover first.
+  for (const place of ['async function goBack(', 'async function finish(']) {
+    const from = helper.indexOf(place), ended = helper.indexOf('rmSync(stateFile);', from), told = helper.indexOf('outcome(23', from);
+    assert.ok(from > 0 && ended > from && told > ended && told < helper.indexOf('\n}\n', from), place);
+  }
   assert.doesNotMatch(helper, /outcome\(0,.*'prepared'/);
   const app = readText('../src/app.rs');
   const closed = app.indexOf('setup_state::closed(');
@@ -198,10 +211,10 @@ test('setup owns task suppression without task termination and persists caller-r
   assert.match(hooks, /Call CotalHelperExit/);
   for (const phase of ['recover', 'prepare', 'finish', 'abort']) assert.ok(hooks.includes(`StrCpy $CotalPhase "${phase}"`));
   for (const field of ['helperExit', 'phase']) assert.ok(hooks.includes(field));
-  assert.match(hooks, /TIMEOUT=360000[^\n]*finish/);
+  assert.match(hooks, /TIMEOUT=960000[^\n]*finish/);
   // Each of the two long steps says what it does right before it begins.
   assert.match(hooks, /DetailPrint "Waiting for Cotal to close before replacing its files\."\n(?: *;.*\n)* *nsExec::ExecToLog [^\n]* drain /);
-  assert.match(hooks, /DetailPrint "Checking the new files and the background service\."\n *nsExec::ExecToLog [^\n]* finish /);
+  assert.match(hooks, /DetailPrint "Checking the new files and the background service\."\n(?: *;.*\n)* *nsExec::ExecToLog [^\n]* finish /);
   // An exit code of 0 counts only with the result that the helper leaves. Without one the last step runs once more, and then setup refuses.
   assert.match(hooks, /finish "\$INSTDIR" "\$\{VERSION\}"'\n *Pop \$CotalCode\n(?: *;.*\n)* *\$\{IfNot\} \$\{FileExists\} "\$LOCALAPPDATA\\CotalSetup\\result\.json"\n *\$\{If\} \$CotalFinishRun < 2\n[^\n]*"timeout"\n *Goto cotal_finish\n *\$\{EndIf\}\n *\$\{If\} \$CotalCode == "0"\n *StrCpy \$CotalCode "0 without a result"\n *\$\{EndIf\}\n *\$\{EndIf\}\n *Call CotalHelperExit\n/);
   assert.match(task, /'preparing','copying','ready'/);
@@ -257,7 +270,7 @@ test('helper exit diagnostics retain only 200 private-safe run summaries and pre
 
 test('setup compares every new file with the list, four at a time, and the first problem ends it', async () => {
   const source = readText('service-update.mjs');
-  const start = source.indexOf('async function checkFiles('), end = source.indexOf('async function finish(', start);
+  const start = source.indexOf('async function checkFiles('), end = source.indexOf('async function bringUp(', start);
   assert.ok(start > 0 && end > start);
   assert.match(source.slice(end), /\n    await checkFiles\(manifest\.files\);\n/, 'the last step uses it');
   const sha256 = (path: string) => createHash('sha256').update(path).digest('hex');
@@ -423,7 +436,7 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   assert.doesNotMatch(hooks, /AllowSkipFiles/);
   assert.match(hooks, /\$\{AndIf\} \$CotalCode != "24"/);
   // Drain waits for the app tree prepare recorded, ends only those same lifetimes, and restores the service on refusal.
-  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'resume', 'abort'\]/);
   assert.match(helper, /state\.appBridges = appBridges\(rows, launcher\?\.pid\)/);
   assert.match(helper, /recorded\.get\(row\.pid\) === row\.birth/);
   assert.match(helper, /error\.code === 'STILL_RUNNING' \? 24 : 21/);
@@ -514,11 +527,12 @@ test('drain may end only the app window\'s own bridge children, never the servic
   assert.match(helper, /if \(state && launcher\) state\.launcher = \{ pid: launcher\.pid, birth: launcher\.birth \};/);
   // Drain ends a process only when both its pid and its start time match what prepare recorded.
   assert.match(helper, /try \{ endOwned\(running\.filter\(row => recorded\.get\(row\.pid\) === row\.birth\)\); \}/);
-  // Setup ends processes in two places only, both through the owned task's end action: recorded bridges in
-  // drain, and reopened app windows. The helper never ends a process by id itself.
+  // Setup ends processes in three places only, all through the owned task's end action: recorded bridges in drain,
+  // reopened app windows, and what the new version started when setup goes back to the one before. The helper never
+  // ends a process by id itself.
   assert.equal(helper.split('process.kill(').length, 1);
   assert.equal(helper.split("task('end'").length, 2);
-  assert.equal(helper.split('endOwned(').length, 4, 'defined once, called for windows and for recorded bridges');
+  assert.equal(helper.split('endOwned(').length, 5, 'defined once, called for windows, for recorded bridges and on the way back');
   assert.match(helper, /function endReopenedApps\(rows\) \{\n  return endOwned\(reopenedApps\(rows, state\.launcher\)\);\n\}/);
   // The end action checks and ends through one handle, as the uninstaller's pass in main.rs does: opened
   // once with query, terminate and synchronize rights, the same handle confirms the start time and the
@@ -531,7 +545,7 @@ test('drain may end only the app window\'s own bridge children, never the servic
   const order = ['GetExitCodeProcess($handle', 'GetProcessTimes($handle', 'QueryFullProcessImageNameW($handle', 'TerminateProcess($handle', 'WaitForSingleObject($handle', 'CloseHandle($handle)'].map(call => endBody.indexOf(call));
   assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `checks, then end, then wait, on one handle: ${order}`);
   assert.match(endBody, /\$creationTime\.ToString\(\) -cne \[string\]\$target\.birth\) \{ \$left \+= \[int\]\$target\.pid; continue \}/);
-  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','watch','recover'\)/);
 });
 
 test('setup goes on when either the service record or its task is gone', () => {
@@ -597,7 +611,7 @@ test('a stop partway (code 25) records which files were held and by what, and ne
   const clear = hooks.slice(hooks.indexOf('Function CotalClearPhaseResult'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalClearPhaseResult')));
   assert.match(clear, /Delete "\$LOCALAPPDATA\\CotalSetup\\stopped-partway\.txt"/);
   // The helper's held mode leaves setup's result in place: only the other modes clear it on start.
-  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'resume', 'abort'\]/);
   assert.match(helper, /if \(mode !== 'held'\) \{\n  rmSync\(resultFile, \{ force: true \}\);\n  rmSync\(messageFile, \{ force: true \}\);\n\}/);
   assert.doesNotMatch(helper.slice(helper.indexOf('function recordHeld'), helper.indexOf('\n}\n', helper.indexOf('function recordHeld'))), /outcome\(|messageFile/);
   // The record's lines, run in isolation: one per held file, or one that says none or why it could not be read.
@@ -654,7 +668,7 @@ test('a stop partway (code 25) records which files were held and by what, and ne
   // The task's held action reads only: Restart Manager's list, one session per batch and per narrowed file,
   // and nothing that ends, restarts or changes a process.
   const action = task.slice(task.indexOf("if ($Action -eq 'held')"), task.indexOf('$owned = Get-OwnedTask'));
-  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','watch','recover'\)/);
   assert.match(action, /RmGetList/);
   assert.doesNotMatch(action, /RmShutdown|RmRestart|TerminateProcess|Stop-Process|\.Kill\(/);
   assert.match(action, /function Get-HeldInSession\(\[string\[\]\]\$paths\) \{\n      \$session = \[uint32\]0\n      if \(\[HeldFiles\]::RmStartSession/);

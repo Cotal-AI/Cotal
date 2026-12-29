@@ -1,14 +1,17 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import * as previous from './previous-version.mjs';
 
 const [mode, rawRoot, targetVersion] = process.argv.slice(2);
-if (process.platform !== 'win32' || !['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
+if (process.platform !== 'win32' || !['prepare', 'drain', 'close-app', 'held', 'finish', 'resume', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
 const root = resolve(rawRoot);
+// Whether the app updates itself with this setup. One that somebody started by hand installs any version.
+const updating = process.env.COTAL_SETUP_UPDATE === '1';
 for (const key of Object.keys(process.env)) if (key.startsWith('COTAL_')) delete process.env[key];
 process.env.COTAL_SKIP_CONNECTOR_SEED = '1';
 process.env.COTAL_TELEMETRY = 'off';
@@ -36,7 +39,22 @@ if (mode !== 'held') {
 }
 const heldFile = join(directory, 'stopped-partway.txt');
 const script = fileURLToPath(new URL('service-task.ps1', import.meta.url));
-const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+// The app finishes a setup whose last step was ended. It uses the helper it came with, while it runs itself.
+const byApp = dirname(script).toLowerCase() === join(root, 'setup').toLowerCase();
+const place = { root, directory };
+const system = join(process.env.SystemRoot, 'System32');
+const ps = join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const WINDOWS = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion';
+const registry = (...args) => { try { execFileSync(join(system, 'reg.exe'), [...args, '/f'], { windowsHide: true, stdio: 'ignore', timeout: 10_000 }); } catch { /* Nothing depends on it. */ } };
+/** A computer that restarts in the middle of an update has no other program that is sure to run. At this person's next sign-in Windows starts
+ *  the app of the version before, which finishes the update or takes it back. Windows takes the entry away as soon as it has started that
+ *  program, also with the "!". So the program writes it again while it works, and only its end leaves none. */
+function runAfterRestart(on) {
+  const entry = [`${WINDOWS}\\RunOnce`, '/v', '!CotalSetup'], command = `"${join(root, 'previous', 'cotal-desktop.exe')}" --finish-setup`;
+  if (!on) registry('delete', ...entry);
+  // Windows ignores a longer one.
+  else if (command.length <= 260) registry('add', ...entry, '/t', 'REG_SZ', '/d', command);
+}
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')), COTAL_SETUP_ROOT: root, COTAL_SETUP_VERSION: targetVersion };
 const write = (file, value) => { const temp = `${file}.${process.pid}.tmp`; writeFileSync(temp, `${JSON.stringify(value)}\n`); renameSync(temp, file); };
 const task = (action, extra = {}) => {
@@ -337,7 +355,7 @@ function rollbackSentence(result) {
 }
 // Every file is compared with the list. A virus scanner reads a new file when it is first opened, and that is most of the time here: four
 // files at once take about half as long as one after the other, and more than four gain nothing.
-async function checkFiles(files) {
+async function checkFiles(files, runtime = join(root, 'runtime')) {
   const began = Date.now();
   let next = 0;
   const check = async () => {
@@ -345,7 +363,7 @@ async function checkFiles(files) {
       if (Date.now() >= began + 120_000) throw new Error('Checking the new files took longer than 2 minutes. Run the installer again.');
       const file = files[next++];
       if (typeof file.path !== 'string' || file.path.split(/[\\/]/).includes('..') || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error('The replacement runtime inventory contains an invalid path or digest.');
-      const bytes = await readFile(join(root, 'runtime', file.path));
+      const bytes = await readFile(join(runtime, file.path));
       if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`The replacement runtime is incomplete at ${file.path}. Run the installer again.`);
     }
   };
@@ -356,15 +374,8 @@ async function checkFiles(files) {
     checkedMs = Date.now() - began;
   }
 }
-/** `quiet` returns what happened instead of writing a result, for a caller that writes its own. */
-async function finish(rollback = false, quiet = false) {
-  lastStep = rollback ? 'rollback' : 'finish';
-  state = JSON.parse(readFileSync(stateFile, 'utf8'));
-  if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || !['preparing', 'copying', 'ready'].includes(state.phase)) throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
-  // An earlier run may have got as far as `ready`. Everything is checked again, and until then nothing may start from these files.
-  if (!rollback && state.phase === 'ready') { state.phase = 'copying'; write(stateFile, state); }
-  const native = task('inspect');
-  if (Boolean(native.installed) !== state.installed || state.installed && native.receiptDigest !== state.receiptDigest) throw new Error('The owned installation changed during setup. No task was started.');
+/** Checks the installed files and starts the service where one ran. Answers how that ended: `running`, `unconfirmed`, or `off` where none ran. */
+async function bringUp(rollback, watched) {
   const version = JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version;
   if (version !== (rollback ? state.oldVersion : targetVersion)) throw new Error('The installed version does not match the setup handover. Run the installer again.');
   if (!rollback) {
@@ -375,37 +386,196 @@ async function finish(rollback = false, quiet = false) {
   state.phase = 'ready';
   write(stateFile, state);
   if (state.installed && state.taskEnabled) task('enable');
-  if (state.running) {
-    task('start');
-    await load();
-    const deadline = Date.now() + 60_000;
-    do {
-      try {
-        const reply = await modules.client.queryDaemon({ paths: modules.paths, timeoutMs: 1000 });
-        if (reply.ok && reply.result.version === version && reply.result.state === 'ready') {
-          rmSync(stateFile);
-          if (quiet) return 'running';
-          outcome(0, rollback ? 'Setup cancelled. The previous background service is running.' : `Cotal ${version} is installed and its background service is running.`, rollback ? 'cancelled' : 'updated');
-          return;
-        }
-      } catch (error) {
-        if (!(error instanceof modules.endpoint.EndpointRefusal && error.code === 'NOT_RUNNING')) throw error;
-      }
-      await delay(500);
-    } while (Date.now() < deadline);
-    if (quiet) { rmSync(stateFile); return 'unconfirmed'; }
-    rmSync(stateFile);
-    outcome(23, `Cotal ${version} is installed. Its background service is still starting. Open Cotal to see when it is ready.`, 'started-unconfirmed');
-    return;
+  if (!state.running) return 'off';
+  task('start');
+  await load();
+  return answered(version, watched);
+}
+const READY_MS = 60_000;
+const STILL_MS = 120_000;
+/** Waits a minute for the service's answer. `watched` is for a new version that can be taken back. It throws once that one has ended twice,
+ *  or has done nothing for two minutes. One that is only slow has then not been confirmed, as without a way back. */
+async function answered(version, watched) {
+  lastStep = 'wait-ready';
+  const began = Date.now(), watch = watched ? watchProgram() : undefined;
+  for (;;) {
+    let listens = false, refused;
+    try {
+      const reply = await modules.client.queryDaemon({ paths: modules.paths, timeoutMs: 1000 });
+      if (reply.ok && reply.result.version === version && reply.result.state === 'ready') return 'running';
+      listens = true;
+    } catch (error) {
+      // A service that takes the question and is late with its answer runs.
+      if (!(error instanceof modules.endpoint.EndpointRefusal)) listens = true;
+      else if (error.code !== 'NOT_RUNNING') refused = error;
+    }
+    if (Date.now() - began >= READY_MS) {
+      if (refused) throw refused;
+      if (listens || !watch || watch.still() < 10_000) return 'unconfirmed';
+      if (watch.still() >= STILL_MS) throw new Error('Its background service did nothing for 2 minutes.');
+    }
+    if (watch && !listens) watch.look();
+    await delay(500);
   }
+}
+/** What the program that Task Scheduler started does while nobody answers. A look that fails says nothing against it. */
+function watchProgram() {
+  let next = Date.now() + 10_000, moved = Date.now(), seen, ends = 0;
+  return {
+    still: () => Date.now() - moved,
+    look() {
+      if (Date.now() < next) return;
+      let now;
+      try { now = task('watch'); } catch { /* the next look may tell */ }
+      next = Date.now() + 5_000;
+      const gone = now?.run === null && now.instances === 0;
+      if (gone || now?.run && seen && now.run !== seen.run) {
+        if (++ends === 2) throw new Error('Its background service ended twice right after its start.');
+        // Task Scheduler starts it again by itself, but only once a minute.
+        if (gone) task('start');
+        moved = Date.now();
+      } else if (!now?.run || seen && (Math.abs(now.cpuMs - seen.cpuMs) >= 100 || Math.abs(now.bytes - seen.bytes) >= 65_536)) moved = Date.now();
+      seen = now?.run ? now : undefined;
+    },
+  };
+}
+/** Nothing runs from the installation any more, so the installed version can be set aside. Only this run's own handover still has one that
+ *  is whole, and only a service that ran before can show whether the new version works. A version from before this file existed is not
+ *  kept: it doesn't know which version to leave out, so it would install the same one again and again. Where nothing is kept, the update
+ *  goes on without a way back. */
+async function keepPrevious() {
+  if (state.preparedHere !== true || state.preparedBy !== process.ppid) return keepOn();
+  if (!state.running || state.oldVersion === targetVersion) return;
+  if (!existsSync(join(root, 'setup', 'previous-version.mjs'))) return;
+  try {
+    if (JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version !== state.oldVersion) throw new Error('another version ran');
+    await previous.keep({ ...place, version: state.oldVersion, records: strictRecords(), ready: () => runAfterRestart(true) });
+    lastStep = 'kept';
+  } catch (error) { runAfterRestart(false); lastStep = `not-kept:${error.code ?? error.message}`; }
+}
+/** This setup goes on after one that was cut off, and copies all files again. What that one kept stays, unless it had been put back already. */
+function keepOn() {
+  if (state.copied) { state.copied = false; write(stateFile, state); }
+  const record = previous.recorded({ ...place, version: state.oldVersion });
+  if (!record) return;
+  if (record.swapping) previous.note(directory, record, { swapping: undefined });
+  if (previous.kept({ ...place, version: state.oldVersion })) runAfterRestart(true); else dropPrevious();
+}
+const strictRecords = () => previous.strictRecords(process.env.LOCALAPPDATA, process.env.APPDATA);
+/** Deleting thousands of files takes a while, and setup doesn't wait for it. What a shutdown leaves of them goes with the next update. */
+function dropPrevious() {
+  runAfterRestart(false);
+  try {
+    const folder = previous.forget(place);
+    if (!folder) return;
+    // The app ends everything that its own last step started. The version before can run from this folder, and then its two programs stay.
+    if (byApp || mode === 'resume') {
+      for (const name of readdirSync(folder)) try { rmSync(join(folder, name), { recursive: true, force: true, maxRetries: 3 }); } catch { /* the next update deletes it */ }
+      return rmdirSync(folder);
+    }
+    spawn(join(system, 'cmd.exe'), ['/d', '/s', '/c', `"rmdir /s /q "\\\\?\\${folder}""`], { cwd: system, detached: true, windowsHide: true, windowsVerbatimArguments: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  } catch { /* It only takes up space. */ }
+}
+/** Ends what Task Scheduler started from the new version, with everything that this started here, and app windows opened meanwhile. Agents
+ *  that went on during the update aren't among them: their programs lie in Cotal's own folder. */
+async function endService() {
+  const deadline = Date.now() + 30_000, own = new Set();
+  for (;;) {
+    const scan = task('census');
+    if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
+    // After a restart this step and the program that waits for it run from the kept version.
+    const kept = join(root, 'previous', '-').slice(0, -1).toLowerCase(), rows = scan.processes.filter(row => !row.path.toLowerCase().startsWith(kept));
+    if (rows.length === 0 && task('inspect').instances === 0) return;
+    // A program is still its child after the one that started it has ended.
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const row of rows) if (!own.has(row.pid) && (row.daemon === true || own.has(row.parentPid))) { own.add(row.pid); grew = true; }
+    }
+    endOwned([...reopenedApps(rows), ...rows.filter(row => own.has(row.pid))]);
+    if (Date.now() >= deadline) throw new Error(`these programs still run from the installation: ${rows.map(row => `${row.name} (${row.pid})`).join(', ')}`);
+    await delay(500);
+  }
+}
+/** The new version didn't come up. Puts the one before back where nothing speaks against it, and starts that one. */
+async function goBack(record, why) {
+  const { version } = record, checked = state.phase === 'ready';
+  const plain = error => error.message.replace(/\.?( Run the installer again\.?)?$/, '.');
+  const reason = plain(why);
+  try {
+    lastStep = 'going-back';
+    const native = task('inspect');
+    if (native.receiptDigest !== state.receiptDigest) throw new Error('the record of the background service changed');
+    // A swap that was cut off had passed both checks, and it is finished in any case.
+    if (!record.swapping) await previous.check({ ...place, record, files: checkFiles });
+    if (native.enabled) task('disable');
+    await endService();
+    if (!record.swapping && previous.changedRecords(record, strictRecords()).length) throw new Error(`Cotal ${targetVersion} saved something that Cotal ${version} may not be able to read`);
+    state.phase = 'copying';
+    write(stateFile, state);
+    await previous.putBack({ ...place, record });
+  } catch (error) {
+    const stays = `Going back to Cotal ${version} was not possible: ${plain(error)}`;
+    // Only files that were all checked may start, and none that lie half in one version and half in the other.
+    if (!checked || error.torn) throw new Error(`${reason} ${stays} Run the installer again.`);
+    state.phase = 'ready';
+    write(stateFile, state);
+    task('enable');
+    task('start');
+    rmSync(stateFile);
+    dropPrevious();
+    return outcome(23, `Cotal ${targetVersion} is installed. Its background service has not answered yet. Open Cotal to see when it is ready. ${reason} ${stays}`, 'started-unconfirmed');
+  }
+  state.phase = 'ready';
+  write(stateFile, state);
+  // Files that setup never got to check say nothing about the version.
+  if (state.copied) previous.leaveOut(directory, targetVersion, version);
+  // Windows' list of apps had the new one by then.
+  registry('add', `${WINDOWS}\\Uninstall\\Cotal`, '/v', 'DisplayVersion', '/t', 'REG_SZ', '/d', version);
+  // This process has loaded the new version's modules, so the version before starts its service itself. It is the step that ends a cancelled setup.
+  const { status } = spawnSync(join(root, 'node.exe'), [join(root, 'setup', 'service-update.mjs'), 'abort', root, targetVersion], { stdio: 'ignore', windowsHide: true, timeout: 150_000 });
+  dropPrevious();
+  const service = status === 0 ? ' and its background service is running.' : status === 23 ? '. Its background service is still starting.' : '. Its background service was not confirmed. Open Cotal to start it.';
+  outcome(26, `The update to Cotal ${targetVersion} did not work, so Cotal ${version} is installed again${service} What happened: ${reason}`, 'went-back');
+}
+/** `quiet` returns what happened instead of writing a result, for a caller that writes its own. */
+async function finish(rollback = false, quiet = false) {
+  lastStep = rollback ? 'rollback' : 'finish';
+  state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  if (state.schema !== 1 || state.installPath !== root || state.targetVersion !== targetVersion || !['preparing', 'copying', 'ready'].includes(state.phase)) throw new Error('The setup handover is missing, invalid or belongs to another installation. Run the installer again.');
+  // An earlier run may have got as far as `ready`. Everything is checked again, and until then nothing may start from these files.
+  if (!rollback) { state.phase = 'copying'; state.copied ||= mode === 'finish'; write(stateFile, state); }
+  const native = task('inspect');
+  if (Boolean(native.installed) !== state.installed || state.installed && native.receiptDigest !== state.receiptDigest) throw new Error('The owned installation changed during setup. No task was started.');
+  // On a busy computer Windows may have taken the entry away only after this step wrote it.
+  if (mode === 'resume') runAfterRestart(true);
+  const kept = rollback || byApp || !state.running ? undefined : previous.kept({ ...place, version: state.oldVersion });
+  let service;
+  try {
+    // After a restart the new version has one more try, and only where all of its files had been there.
+    if (mode === 'resume' && kept) {
+      if (!state.copied) throw new Error('Setup was cut off before it had checked the new files.');
+      if (kept.resumed || kept.swapping) throw new Error(`The computer went off before Cotal ${targetVersion} had shown that it works.`);
+      previous.note(directory, kept, { resumed: true });
+    }
+    service = await bringUp(rollback, kept !== undefined);
+  } catch (error) { if (!kept) throw error; return goBack(kept, error); }
   rmSync(stateFile);
-  if (quiet) return 'off';
-  outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`),
+  if (!rollback) { dropPrevious(); previous.stopLeavingOut(directory); }
+  if (quiet) return service;
+  const version = rollback ? state.oldVersion : targetVersion;
+  if (service === 'running') outcome(0, rollback ? 'Setup cancelled. The previous background service is running.' : `Cotal ${version} is installed and its background service is running.`, rollback ? 'cancelled' : 'updated');
+  else if (service === 'unconfirmed') {
+    outcome(23, `Cotal ${version} is installed. Its background service is still starting. Open Cotal to see when it is ready.`, 'started-unconfirmed');
+  } else outcome(0, state.recoveryMessage ?? (state.foreign ? `Cotal ${version} is installed. The service from another installation was left unchanged.` : state.installed ? `Cotal ${version} is installed. The background service remains stopped.` : `Cotal ${version} is installed. No background service was installed.`),
     undefined, 0, !state.recoveryMessage && !state.foreign && !state.installed ? 'none' : undefined);
 }
 try {
   if (mode === 'drain') {
-    try { await drain(); process.stdout.write('Nothing runs from this installation. Setup can replace the files.\n'); }
+    try {
+      await drain();
+      await keepPrevious();
+      process.stdout.write('Nothing runs from this installation. Setup can replace the files.\n');
+    }
     catch (error) {
       const code = error.code === 'STILL_RUNNING' ? 24 : 21;
       if (state?.preparedHere !== true || state.preparedBy !== process.ppid) {
@@ -428,10 +598,25 @@ try {
     state = JSON.parse(readFileSync(stateFile, 'utf8'));
     if (state.schema !== 1 || state.installPath !== root || state.phase !== 'copying') throw new Error('The setup handover is missing or not copying.');
     process.stdout.write(`${closeReopenedApps()}\n`);
+  } else if (mode === 'resume') {
+    // Run by the version before, from the folder where it was set aside. It is known to work, and the new one isn't.
+    if (!existsSync(stateFile)) runAfterRestart(false);
+    else {
+      state = JSON.parse(readFileSync(stateFile, 'utf8'));
+      const record = previous.recorded({ ...place, version: state.oldVersion });
+      if (!record) throw new Error('What setup had kept of the version before is gone. Run the installer again.');
+      try { previous.checkPrograms({ root, record }); } catch (error) { throw new Error(`${error.message}. Run the installer again.`); }
+      runAfterRestart(true);
+      // Cut off before the first file was replaced: only the service of the version before has to start again.
+      const untouched = !previous.kept({ ...place, version: state.oldVersion });
+      await finish(untouched);
+      if (untouched) dropPrevious();
+    }
   } else if (mode === 'finish' || mode === 'abort') {
     if (mode === 'abort' && !existsSync(stateFile)) { outcome(0, 'Setup cancelled. No service state changed.', 'cancelled'); }
     else await finish(mode === 'abort');
   } else {
+    if (updating && previous.leftOut(directory)?.version === targetVersion) throw new Error(`Cotal ${targetVersion} did not work on this computer before, so this update leaves it out. The next version installs as usual. To install this one all the same, run its setup file.`);
     if (existsSync(stateFile)) throw new Error('An interrupted setup must be recovered by the installer before loading installed commands.');
     const native = task('inspect');
     const oldVersion = existsSync(join(root, 'runtime', 'package.json')) ? JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version : null;
@@ -489,6 +674,7 @@ try {
     process.stdout.write('Background service prepared. Setup can replace the files.\n');
   }
 } catch (error) {
+  if (mode === 'resume') runAfterRestart(false);
   const active = error.code === 'SEATS_ACTIVE' ? Number(/holds (\d+) active seat/.exec(error.message)?.[1] ?? 1) : 0;
   let recovery = '';
   try {

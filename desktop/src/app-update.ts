@@ -319,9 +319,14 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
+/** The new version's background service didn't come up, so setup put the version before back. */
+export function updateWentBack(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "failed" && /^Setup code 26:/.test(receipt.reason ?? "");
+}
+
 /** Whether the desktop update button downloads the release or starts installing it. */
 export function updateNeedsDownload(app: AppUpdate, receipt: AppUpdateReceipt | undefined): boolean {
-  return app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt);
+  return app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt) && !(updateWentBack(receipt) && receipt!.target === app.version);
 }
 
 const stoppedPartwaySentence = (target: string): string =>
@@ -353,6 +358,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
   if (updateStoppedPartway(receipt)) return stoppedPartwaySentence(receipt.target);
+  if (updateWentBack(receipt)) return `The update to Cotal ${receipt.target} didn't work, so Cotal went back to ${receipt.from}.`;
   if (receipt.phase === "failed" && (receipt.code === 20 || receipt.code === undefined && /^Setup code 20:/.test(receipt.reason ?? ""))) {
     if (receipt.outcome === "agents-unreadable") return "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.";
     if (receipt.outcome === "agents-not-kept") return `Cotal ${receipt.target} wasn't installed because the update couldn't keep your running agents going. ${automatic === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running."}`;

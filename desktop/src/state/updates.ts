@@ -1,4 +1,4 @@
-import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateNeedsDownload, updateStoppedPartway, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
+import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateNeedsDownload, updateStoppedPartway, updateWentBack, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
 import type { Handover } from "../fixes-model";
 import type { Handle, Operation } from "../lib/operations";
 import { pause } from "../lib/pause";
@@ -314,7 +314,8 @@ export class Updates extends Store<UpdatesState> {
       // A Linux check in progress has no candidate yet. Read its result on the next progress tick.
       else if (this.linux && app.phase === "installing" && app.version === undefined) next = 0;
       const { receipt } = this.get();
-      if (app.phase === "current" && receipt && (receipt.phase === "failed" || !this.linux && receipt.target !== this.app.facts.get().version)) this.set({ receipt: undefined });
+      // Setup went back to the version before: that stands until the person puts it away, also where the release was withdrawn meanwhile.
+      if (app.phase === "current" && receipt && !updateWentBack(receipt) && (receipt.phase === "failed" || !this.linux && receipt.target !== this.app.facts.get().version)) this.set({ receipt: undefined });
       return true;
     } finally { this.nextCheck = Date.now() + next; this.set({ checking: false }); }
   }

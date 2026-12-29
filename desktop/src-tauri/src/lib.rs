@@ -58,7 +58,7 @@ pub mod setup_state;
 #[cfg(any(test, windows))]
 pub mod started_by;
 #[cfg(all(windows, feature = "desktop"))]
-mod setup_finish;
+pub mod setup_finish;
 #[cfg(any(test, all(windows, feature = "desktop", cotal_updater)))]
 mod setup_start;
 
