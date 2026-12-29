@@ -221,8 +221,14 @@ try {
   const names = () => (loadActorLedger(a.stateDir) as { actor: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[]; kind: string; lifecycleUid: string }[]).filter((row) => row.actor.startsWith("transfer_"));
   const stage = () => { const folder = join(home, core.LOCAL_FORK_FILE_DIR); return existsSync(folder) ? readdirSync(folder) : []; };
   const records = (root: string) => { const folder = join(root, ".cotal", "seat-records", a.space); return existsSync(folder) ? readdirSync(folder).filter((f) => f.endsWith(".retirement")) : []; };
-  const files = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "delivery"), tls: false }) }); callers.push(files);
-  const stored = async (): Promise<number> => (await (await import("@nats-io/jetstream")).jetstreamManager(files)).streams.info(core.objectStoreStream(core.artifactBucket(a.space))).then((i) => i.state.bytes, () => 0);
+  // The file service's own login for its clean-up: it may ask what the object stream holds. A refusal ends the suite.
+  const files = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "artifact-sweeper"), tls: false }) }); callers.push(files);
+  const objects = await (await import("@nats-io/jetstream")).jetstreamManager(files);
+  const inStore = async () => { const { state: { bytes, subjects } } = await objects.streams.info(core.objectStoreStream(core.artifactBucket(a.space)), { subjects_filter: ">" }); return { bytes, names: Object.keys(subjects ?? {}) }; };
+  const stored = async (): Promise<number> => (await inStore()).bytes;
+  /** What the next clean-ups leave: nothing, or what the cell on the parts of a cut upload found. */
+  let kept = 0;
+  const emptied = () => until(async () => { cleanUp(); return await stored() === kept; });
   const listed = await list();
   cell("list: no line, id or folder of the chat, and no size that an older reader would refuse", listed.length === 1 && Object.keys(listed[0]!).sort().join() === "handle,state,title,updatedAt" && ![PHRASE, TITLE, large.id, there].some((s) => JSON.stringify(listed).includes(s)), listed);
   const measure = (handle: string, c = atSource) => call(c, "chat-send", { handle, measure: true });
@@ -275,7 +281,7 @@ try {
   cell("send: the same request again answers how it stands and sends nothing twice", again.ok && again.data.transfer === transfer, again);
   let sent: any;
   await until(async () => (sent = await state(atSource, "chat-send", transfer)).state !== "sending", 3000);
-  cell("send: the file has the session's size and digest", sent.state === "sent" && sent.size === large.size && sent.file.digest === `sha256:${large.sha256}`, sent);
+  cell("send: the file has the session's size and digest, and the store holds its bytes", sent.state === "sent" && sent.size === large.size && sent.file.digest === `sha256:${large.sha256}` && await stored() >= large.size, { sent, stored: await stored() });
   const takes = await call(atTarget, "chat-receive", { transfer, file: sent.file });
   cell("take: the target starts to fetch", takes.ok && ["receiving", "ready"].includes(takes.data.state), takes);
   let got: any;
@@ -384,13 +390,13 @@ try {
 
   const giveUp = async (id: string) => { await call(atSource, "chat-send", { transfer: id, end: true }); await call(atTarget, "chat-receive", { transfer: id, end: true }); };
 
-  const copying = stopAt("copy"), cut = await begin(small.size), before = await stored();
+  const clean = await emptied(), copying = stopAt("copy"), cut = await begin(small.size);
   assert.ok((await cut.start()).ok);
   await copying.reached;
   const over1 = await call(atSource, "chat-send", { transfer: cut.id, end: true });
   copying.go();
   await giveUp(cut.id);
-  cell("interrupted at the source: a transfer that is ended while the chat is copied stores nothing and leaves no name", over1.ok && over1.data.state === "ended" && await quiet() && await stored() === before && stage().length === 0, { over1, names: names() });
+  cell("interrupted at the source: a transfer that is ended while the chat is copied stores nothing and leaves no name", clean && over1.ok && over1.data.state === "ended" && await quiet() && await stored() === 0 && stage().length === 0, { clean, over1, names: names(), stored: await stored() });
 
   const checking = stopAt("check"), torn = await begin(small.size);
   assert.ok((await torn.start()).ok);
@@ -437,9 +443,17 @@ try {
   }
 
   // ---- what stays in the file store ----
-  const emptied = () => until(async () => { cleanUp(); return await stored() === empty; });
   await quiet();
-  cell("the store: after every way to end above, the next clean-up leaves no byte of a transfer that is over", await emptied(), { empty, stored: await stored() });
+  // The parts of a cut upload over the memory limit stay for an hour (SPEC 13.23), so those of one may be left, and nothing else.
+  const part = /\.C\.[0-9a-f]{64}\.([0-9a-f]{32})\.\d+\.\d+$/, mayStay = LARGE > core.ARTIFACT_MAX_BYTES ? 1 : 0;
+  let remains: string[] = [];
+  const cleared = await until(async () => {
+    cleanUp();
+    const now = await inStore();
+    [kept, remains] = [now.bytes, now.names];
+    return remains.every((name) => part.test(name)) && new Set(remains.map((name) => part.exec(name)![1])).size <= mayStay;
+  });
+  cell("the store: after every way to end above, the next clean-up leaves no byte of a transfer that is over, but the parts of an upload over 256 MiB that was cut", cleared && (mayStay > 0 || kept === 0), { kept, remains: remains.slice(0, 5) });
 
   const late = stopAt("copy"), unheard = await begin(small.size);
   assert.ok((await unheard.start()).ok);
@@ -450,8 +464,8 @@ try {
   let refusedSend: any;
   await until(async () => (refusedSend = await state(atSource, "chat-send", unheard.id)).state !== "sending");
   const namesGone = await quiet(), unshared = await stored();
-  cell("the store: a chat that was stored after its receiver had ended is shared with nobody, and goes with the next clean-up", receiverGone && refusedSend.state === "ended" && refusedSend.file === undefined && namesGone && unshared > empty && await emptied(),
-    { receiverGone, refusedSend, namesGone, unshared, empty, stored: await stored() });
+  cell("the store: a chat that was stored after its receiver had ended is shared with nobody, and goes with the next clean-up", receiverGone && refusedSend.state === "ended" && refusedSend.file === undefined && namesGone && unshared > kept && await emptied(),
+    { receiverGone, refusedSend, namesGone, unshared, kept, stored: await stored() });
 
   // Both computers go away with the file shared, so neither side gives the share up. The file service starts again meanwhile.
   const dropped = await begin(small.size);
@@ -470,7 +484,7 @@ try {
   }
   const byHost = await until(() => names().length === 0, 1500);
   cell("the store: a file that was shared when both Managers went away goes with the first clean-up after the host has ended the two names, also when the file service was started again meanwhile",
-    parted.state === "sent" && standing > empty && byHost && await emptied(), { parted, standing, empty, byHost, stored: await stored() });
+    parted.state === "sent" && standing > kept && byHost && await emptied(), { parted, standing, kept, byHost, stored: await stored() });
   target = await start(roots.target);
   atTarget = await open("launcher", targetId);
 
