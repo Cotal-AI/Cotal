@@ -425,9 +425,10 @@ a file. If you want questions, start the agent with `askPermissions` (see [promp
 
 - **Everything denied.** When your last rule for all tools is `"*": "deny"`, the agent keeps
   `cotal_inbox`, `cotal_dm`, `cotal_send` and `cotal_yield`, so it can read messages, answer, post
-  and end its turn. Any other tool, `cotal_spawn` included, needs an `allow` with its name after that
-  rule. A `deny` that names a Cotal tool holds wherever it stands. In `launchOptions.permission`,
-  `"*": "deny"` leaves the tools you name there and no others.
+  and end its turn. OpenCode's helper agents don't get these four. Any other tool, `cotal_spawn`
+  included, needs an `allow` with its name after that rule. A `deny` that names a Cotal tool, also by
+  a pattern such as `*_dm`, holds wherever it stands. In `launchOptions.permission`, `"*": "deny"`
+  leaves the tools you name there and no others.
 - **A launch with `askPermissions`** puts its own rules after yours. A tool you deny then asks, or
   runs if it is one of the tools that don't ask.
 - **An OpenCode that doesn't hand over its rules**, such as 2.x before 2.0.24, gets one line in the

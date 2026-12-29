@@ -37,27 +37,44 @@ function matches(name: string, pattern: string): boolean {
 }
 
 /** Where the person's last word on every tool is a denial, the names in {@link ANSWERING} to allow right behind it, and its place. A denial
- *  of theirs that names a Cotal tool holds wherever it stands. */
+ *  of theirs that matches a Cotal tool by more than a bare `*` holds wherever it stands. */
 function keepAnswering(rules: readonly PermissionRule[]): { at: number; tools: string[] } {
   const at = rules.findLastIndex((r) => everything(r.action) && everything(r.resource));
   if (rules[at]?.effect !== "deny") return { at: -1, tools: [] };
-  return { at, tools: ANSWERING.filter((tool) => !rules.some((r) => r.effect === "deny" && r.action.startsWith("cotal") && matches(tool, r.action))) };
+  return { at, tools: ANSWERING.filter((tool) => !rules.some((r) => r.effect === "deny" && !everything(r.action) && matches(tool, r.action))) };
 }
 
 type Value = Effect | Record<string, Effect>;
+interface Agent1 { mode?: string; hidden?: boolean; permission?: unknown }
+
+const listed1 = (entries: readonly [string, Value][]): PermissionRule[] => entries.flatMap(([action, value]) =>
+  typeof value === "string" ? [{ action, resource: "*", effect: value }] : Object.entries(value).map(([resource, effect]) => ({ action, resource, effect })));
+
+/** 1.x's own agents that only another agent starts, or that it hides. */
+const OPENCODE1_HELPERS = ["general", "explore", "compaction", "title", "summary"];
+
+/** Allows `tools` in front of the own rules of every agent a person can pick. 1.x gives its helpers the shared rules too, so there the tools
+ *  would be theirs as well. */
+function keepOnAgents1(agents: Record<string, Agent1 | undefined>, tools: readonly string[]): void {
+  for (const id of new Set(["build", "plan", ...Object.keys(agents)])) {
+    const agent = agents[id];
+    if (agent?.hidden || (agent?.mode ?? (OPENCODE1_HELPERS.includes(id) ? "subagent" : "primary")) === "subagent") continue;
+    const own = typeof agent?.permission === "string" ? { "*": agent.permission } : (agent?.permission ?? {}) as object;
+    agents[id] = { ...agent, permission: { ...Object.fromEntries(tools.filter((tool) => !(tool in own)).map((tool) => [tool, "allow"])), ...own } };
+  }
+}
 
 /** 1.x has merged every layer into one object when it calls the plugin's `config` hook, and builds its agents from it afterwards. It reads
  *  the keys in their order. Returns false when the launch wrote no {@link RULES_END}. */
-export function settleRules1(config: { permission?: unknown }): boolean {
+export function settleRules1(config: { permission?: unknown; agent?: unknown }): boolean {
   const entries = Object.entries((config.permission ?? {}) as Record<string, Value>);
   const end = entries.findIndex(([name]) => name === RULES_END);
   if (end < 0) return false;
   const theirs = entries.slice(0, end).map(([name, value]): [string, Value] =>
     [name, typeof value === "string" ? answered(value) : Object.fromEntries(Object.entries(value).map(([pattern, effect]) => [pattern, answered(effect)]))]);
-  const rules = theirs.flatMap(([action, value], entry) => (typeof value === "string" ? [{ action, resource: "*", effect: value, entry }]
-    : Object.entries(value).map(([resource, effect]) => ({ action, resource, effect, entry }))));
-  const { at, tools } = keepAnswering(rules);
-  if (tools.length) theirs.splice(rules[at]!.entry + 1, 0, ...tools.map((tool): [string, Value] => [`${tool}*`, "allow"]));
+  const behind = listed1(entries.slice(end + 1));
+  const tools = keepAnswering(listed1(theirs)).tools.filter((tool) => !behind.some((r) => matches(tool, r.action)));
+  if (tools.length) keepOnAgents1((config.agent ??= {}) as Record<string, Agent1 | undefined>, tools);
   config.permission = Object.fromEntries([...Object.entries(OPENCODE1_ASKS), ...theirs, ...entries.slice(end + 1)]);
   return true;
 }

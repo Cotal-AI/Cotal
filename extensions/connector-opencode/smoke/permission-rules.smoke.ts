@@ -47,12 +47,12 @@ type Line = { name: string; shell: string; ask(person: Written, own?: Written, m
 const line1: Line = {
   name: "1.x", shell: "bash",
   ask(person, own = {}, managed = {}) {
-    const config = { permission: { ...person, ...mark, ...managed } };
+    const config: { permission: Written; agent: Record<string, { mode?: string; permission?: Written }> } = { permission: { ...person, ...mark, ...managed }, agent: { cotal: { mode: "primary", permission: own } } };
     settleRules1(config);
     const defaults = listed({ "*": "allow", doom_loop: "ask", external_directory: { "*": "ask" }, question: "deny", read: { "*": "allow", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow" } });
     const builtIn: Record<Agent, Written> = { cotal: {}, explore: { "*": "deny", grep: "allow", glob: "allow", bash: "allow", read: "allow", external_directory: { "*": "ask" } }, general: { todowrite: "deny" } };
     return (agent, action, resource = "x") =>
-      decide([...defaults, ...listed(builtIn[agent]), ...listed(config.permission), ...(agent === "cotal" ? listed(own) : [])], action, resource);
+      decide([...defaults, ...listed(builtIn[agent]), ...listed(config.permission), ...listed(config.agent[agent]?.permission ?? {})], action, resource);
   },
 };
 /** 2.6.7: `plugin/agent.ts` and `config/plugin/agent.ts`. Each agent has a list, and every layer's rules go to its end. */
@@ -95,8 +95,18 @@ for (const { name, shell, ask } of [line1, line2]) {
   const front = ask({ cotal_dm: "deny", cotal_spawn: "deny", "*": "deny" });
   check(`${name}: a denied Cotal tool stays denied, also in front of that denial`,
     front("cotal", "cotal_dm") === "deny" && front("cotal", "cotal_spawn") === "deny" && front("cotal", "cotal_send") === "allow");
+  const wildcard = [ask({ "*_dm": "deny", "*": "deny" }), ask({ "*": "deny", "*dm": "deny" }), ask({ "*": "deny", "c?tal_d*": "deny" })];
+  check(`${name}: and one denied by a pattern, wherever its wildcard is`, wildcard.every((rules) => rules("cotal", "cotal_dm") === "deny" && rules("cotal", "cotal_send") === "allow"),
+    wildcard.map((rules) => rules("cotal", "cotal_dm")));
   const off = ask({ "cotal_*": "deny", "*": "deny" });
   check(`${name}: so do all of them, denied together`, ANSWERS.every((tool) => off("cotal", tool) === "deny"));
+  check(`${name}: with every tool denied, a helper has no Cotal tool either`,
+    [...ANSWERS, ...REST].every((tool) => nothing("explore", tool) === "deny" && nothing("general", tool) === "deny"), ANSWERS.map((tool) => [nothing("explore", tool), nothing("general", tool)]));
+  const alone = ask({ "*": "deny" }, { "*": "deny", cotal_dm: "allow", read: "allow" });
+  check(`${name}: an agent's own rules have the last word over what is kept`,
+    alone("cotal", "cotal_dm") === "allow" && alone("cotal", "read") === "allow" && ["cotal_inbox", "cotal_send", "cotal_yield"].every((tool) => alone("cotal", tool) === "deny"));
+  const managed = ask({ "*": "deny" }, {}, { cotal_dm: "deny", cotal_send: "ask" });
+  check(`${name}: so has a rule behind the launch's`, managed("cotal", "cotal_dm") === "deny" && managed("cotal", "cotal_send") === "ask" && managed("cotal", "cotal_inbox") === "allow");
 
   const four = ["cotal_inbox", "read", "grep", "glob"];
   const own = ask({ webfetch: "deny" }, { "*": "deny", ...Object.fromEntries(four.map((tool) => [tool, "allow" as const])) });
@@ -111,6 +121,19 @@ for (const { name, shell, ask } of [line1, line2]) {
   check(`${name}: general runs a command and edits`, helpers("general", shell, "echo x") === "allow" && helpers("general", "edit") === "allow");
   check(`${name}: a person's denial holds for a helper`, ask({ [shell]: { "rm *": "deny" } })("general", shell, "rm x") === "deny");
   check(`${name}: a rule OpenCode reads behind the launch's stays as it is`, ask({ edit: "deny" }, {}, { webfetch: "ask" })("cotal", "webfetch") === "ask");
+}
+
+{
+  type Agents = Record<string, { mode?: string; hidden?: boolean; disable?: boolean; permission?: unknown }>;
+  const config = { permission: { "*": "deny", ...mark }, agent: { mine: { permission: "ask" }, side: { mode: "subagent" }, secret: { hidden: true }, explore: { model: "x/y" }, plan: { disable: true } } as Agents };
+  settleRules1(config);
+  const kept = Object.entries(config.agent).filter(([, agent]) => (agent.permission as Written | undefined)?.cotal_dm === "allow").map(([id]) => id).sort().join();
+  check("1.x: the tools to answer with go to the agents a person can pick, OpenCode's own two among them", kept === "build,mine,plan", kept);
+  check("1.x: and leave the rest of an agent as it was", config.agent.plan!.disable === true && (config.agent.mine!.permission as Written)["*"] === "ask" && Object.keys(config.agent.mine!.permission as Written).at(-1) === "*"
+    && JSON.stringify(config.agent.explore) === '{"model":"x/y"}');
+  const free = { permission: { bash: "deny", ...mark }, agent: {} as Agents };
+  settleRules1(free);
+  check("1.x: without a denial of everything no agent is touched", Object.keys(free.agent).length === 0);
 }
 
 {
