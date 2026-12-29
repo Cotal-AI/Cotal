@@ -60,22 +60,28 @@ export async function checkTeamFilePermission({ cotal, check, home, root, space,
   writeFileSync(saved, team, { mode: 0o600 });
   const add = await service("add", "team-manager", "--preset", "manager", "--root", root, "--runtime", "pty", "--launch", saved,
     "--launch-sha256", createHash("sha256").update(team).digest("hex"));
-  const starts = async (...args: string[]) => {
-    for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
+  // A Manager that still starts or retires an agent refuses to stop, and says to try again once that is done.
+  const settled = async (...args: string[]) => {
     let run = await service(...args);
-    // A Manager that still starts an agent refuses to stop, and says to try again once that is done.
     for (const end = Date.now() + 60_000; run.status !== 0 && run.out.replace(/\s+/g, " ").includes("has pending blockers") && Date.now() < end; run = await service(...args))
       await new Promise((resolve) => setTimeout(resolve, 1000));
+    return run;
+  };
+  const starts = async (...args: string[]) => {
+    for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
+    const run = await settled(...args);
     const [holds, none] = run.status === 0 ? [await seen(names[0]!), await seen(names[1]!)] : ["not started", "not started"];
     return { status: run.status, holds, none, out: run.out, log: (await service("logs", "team-manager")).out.slice(-3000) };
   };
   const kept = await starts("start", "team-manager");
   check("control: a Manager that starts the saved team again gives its agent the same file permission while the member's grant is the same one",
-    kept.status === 0 && kept.holds === "artifacts", { kept, down: down.out, up: up.out, add: add.out });
+    kept.status === 0 && kept.holds === "artifacts" && kept.none === "", { kept, down: down.out, up: up.out, add: add.out });
   await grantScope("spawn,run,role:default");
   const lost = await starts("restart", "team-manager", "--with-agents", "--yes");
-  check("after the member lost the permission, the restarted Manager starts the team's agent without it", lost.status === 0 && lost.holds === "", lost);
-  await service("stop", "team-manager", "--with-agents", "--yes");
+  check("after the member lost the permission, the restarted Manager starts the team's agent without it", lost.status === 0 && lost.holds === "" && lost.none === "", lost);
+  // What comes next starts another mesh at this address.
+  const stopped = await settled("stop", "team-manager", "--with-agents", "--yes"), off = await cotal(["down", "--yes"]);
+  if (stopped.status !== 0 || off.status !== 0) throw new Error(`the team's Manager or its stack did not stop:\n${stopped.out}\n${off.out}`);
 }
 
 export async function checkDefaultPersonaLaunches({ cotal, check, home, root, space, grantFull, grantScope, readGrant }: Context): Promise<void> {
