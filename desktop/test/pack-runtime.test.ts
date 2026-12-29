@@ -157,6 +157,20 @@ test("a module keeps its own address also where a link leads to the runtime, and
   assert.equal((await import(pathToFileURL(join(one, "dist/index.js")).href) as { folder: string }).folder, pathToFileURL(join(one, "dist/deep/")).href);
 });
 
+test("a package of others of which one entry is opened keeps that entry only", async context => {
+  const { root } = runtime(context), folder = join(root, "node_modules/tools");
+  const put = (name: string, text: string) => { mkdirSync(dirname(join(folder, name)), { recursive: true }); writeFileSync(join(folder, name), text); };
+  put("package.json", JSON.stringify({ name: "tools", exports: { "./compat": { import: { default: "./dist/compat/index.mjs" }, require: "./dist/compat/index.js" } } }));
+  put("LICENSE", "Free.\n");
+  put("dist/compat/index.mjs", 'export { once } from "./once.mjs";\nexport { twice } from "../twice.mjs";\n');
+  put("dist/compat/once.mjs", "export const once = (n) => n;\n");
+  put("dist/twice.mjs", 'import { once } from "./compat/once.mjs";\nexport const twice = (n) => once(n) * 2;\n');
+  assert.equal((await packRuntime(root, { tools: { only: "./compat" } })).removed, 3 + 2, "besides the three of Cotal's own packages");
+  assert.deepEqual(["package.json", "LICENSE", "dist/compat/index.mjs", "dist/compat/index.js", "dist/compat/once.mjs", "dist/twice.mjs"].map(name => existsSync(join(folder, name))), [true, true, true, false, false, false]);
+  const { once, twice } = await import(pathToFileURL(join(folder, "dist/compat/index.mjs")).href) as Record<string, (n: number) => number>;
+  assert.deepEqual([once!(3), twice!(3)], [3, 6]);
+});
+
 test("a module that uses a name of the packing stops it", async context => {
   const { root } = runtime(context, { "dist/same-name.js": 'export { shared } from "./said-twice.js";\nexport const text = "__packedUrl", own = import.meta.url;\n' });
   await assert.rejects(packRuntime(root, {}), /same-name\.js uses a name that begins with __packed\./);
