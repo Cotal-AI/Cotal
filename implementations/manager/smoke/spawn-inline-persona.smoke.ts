@@ -17,7 +17,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager, type FreeSlotCause, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
-import { inlinePersonaDir, inlineSnapshotPath } from "../src/launch.js";
+import { inlinePersonaDir, inlineSnapshotPath, launchAgentToStartOpts, materializePersona } from "../src/launch.js";
 import { readSeatRecord } from "../src/resume.js";
 import type { SeatLaunch } from "../src/seat-launch.js";
 import {
@@ -1078,13 +1078,31 @@ try {
     // A team's agent, each time a Manager starts it from the launch file: the lesser of what the file says and what the
     // grant that the permission came from holds now.
     const teamed = async (filesFromStarter: string | undefined, capabilities: string[], of = owner) => {
-      const got = await launch.teamCapabilities({ name: "teamed", agent: "smoke-inline", subscribe: [], allowSubscribe: [], allowPublish: [], hash: "h", capabilities, ...(filesFromStarter ? { filesFromStarter } : {}) }, of);
+      const got = await launch.teamCapabilities({ name: "teamed", agent: "smoke-inline", subscribe: [], allowSubscribe: [], allowPublish: [], hash: "h", capabilities, ...(filesFromStarter ? { filesFromStarter } : {}) }, of, { enabled: false });
       return [(got.capabilities ?? []).join(), got.lost ?? ""] as const;
     };
     const began = holds(["spawn", "artifacts"]).lifecycleUid!, readOnly = ["spawn", "artifacts-read"];
     const same = { sends: await teamed(began, report), opens: await teamed(began, readOnly) };
     check("a team's agent keeps its file permission while the person's grant is the same one, and gets no more than the file says",
       same.sends.join() === "spawn,artifacts," && same.opens.join() === "spawn,artifacts-read,", same);
+    // The same through the start that a launch file takes. What the agent is enrolled with is what it gets.
+    const enrolledWith = new Map<string, string | undefined>(), enrols = U.mgr as unknown as { provisionUserAgent: (name: string, opts: { capabilities?: string[]; lifecycleUid: string }) => Promise<unknown> }, before = enrols.provisionUserAgent;
+    enrols.provisionUserAgent = async (name, opts) => {
+      enrolledWith.set(name, opts.capabilities?.join());
+      return { owner, lifecycleUid: opts.lifecycleUid, files: agentLifecycleSecretFilePaths(root, space, name, opts.lifecycleUid), launch: { owner, actor: name, sentinelCredsPath: join(root, "sentinel.creds"), bearerCmd: ["true"] } };
+    };
+    const fromFile = async (name: string, filesFromStarter: string) => {
+      const agent: Parameters<typeof materializePersona>[2] = { name, agent: "smoke-inline", body: "x", events: false, subscribe: [], allowSubscribe: ["review"], allowPublish: [], hash: "h", capabilities: report, filesFromStarter };
+      const r = await U.mgr.startAgent(launchAgentToStartOpts(agent, materializePersona(root, "teamrun", agent), owner));
+      if (!r.ok) return `refused: ${r.error}`;
+      U.seats.get(name)!.exit();
+      await until(() => seatOf(U.M, name) === undefined);
+      return enrolledWith.get(name);
+    };
+    const started = { same: await fromFile("team_same", began), another: await fromFile("team_another", mintLifecycleUid()) };
+    enrols.provisionUserAgent = before;
+    check("a Manager that starts a team's agent from its launch file enrols it with the file permission while the person's grant is the same one, and without it when the file names another grant",
+      started.same === "spawn,artifacts" && started.another === "spawn", started);
     // The grant as another writer of the ledger would leave it: the same lifecycle with less in it.
     const rowPath = join(actorLedgerDir(ledger), ledgerRowFilename(owner, "cli")), savedRow = readFileSync(rowPath, "utf8"), narrowed = (scope: string[]) => writeFileSync(rowPath, JSON.stringify({ ...JSON.parse(savedRow), scope }), { mode: 0o600 });
     narrowed(["spawn", "artifacts-read"]); const opensNow = await teamed(began, report);

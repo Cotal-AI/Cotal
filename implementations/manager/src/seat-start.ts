@@ -1474,9 +1474,9 @@ export class SeatStart {
   ): Promise<string[] | undefined> {
     // A list even when it is empty: a hosted space may fill in defaults of its own, files included, for a missing one.
     if (opts.files === false) return (capabilities ?? []).filter((c) => !mayFetchArtifacts([c]));
-    if (opts.resolved) return await this.launch.teamCapabilities(opts.resolved, opts.owner);
-    if (def === undefined || !takesStarterFiles(def)) return capabilities;
     const [asked, bound, , channelMode] = starter;
+    if (opts.resolved) return await this.launch.teamCapabilities(opts.resolved, opts.owner, channelMode);
+    if (def === undefined || !takesStarterFiles(def)) return capabilities;
     const files = run === undefined ? await this.launch.defaultCapabilities(...starter)
       : [await this.launch.runFileCapability(run.admission, bound, channelMode, asked)].filter((token) => token !== undefined);
     return files?.length ? [...new Set([...(capabilities ?? []), ...files])] : capabilities;
