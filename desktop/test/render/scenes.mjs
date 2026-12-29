@@ -344,6 +344,12 @@ export const scenes = [
     if (await page.getByRole("button", { name: /^(Sign in|Add account)/ }).count()) throw new Error("a sign-in is offered that can't be saved");
     if (await page.locator("main").getByText("sign in again").count()) throw new Error("the account still asks for a sign-in");
   } },
+  // The file can be read again. The form that was open doesn't come back by itself.
+  { name: "settings-accounts-read-again", native: working, act: steps(settings, press("button", "Add account"), page => page.getByLabel("Web address").waitFor(), page => page.evaluate(account => window.__status({ account }), { ...lapsed, unread: UNREAD, accounts: [lapsed] }),
+    waitForText("Cotal can't read your saved accounts"), page => page.evaluate(account => window.__status({ account }), working.status.account)), expect: async page => {
+    await page.getByRole("button", { name: "Add account" }).waitFor();
+    if (await page.getByLabel("Web address").count()) throw new Error("the form came back by itself");
+  } },
   { name: "settings-login-error", native: { ...working, platform: "win32", presence: { loginError: "An older entry still opens Cotal for everyone on this computer. Remove it as an administrator." } }, act: settings, expect: async page => {
     await waitForText("Remove it as an administrator.")(page);
     if (!await page.getByRole("switch", { name: "Open Cotal at login" }).isEnabled()) throw new Error("the switch can't be used beside the error");

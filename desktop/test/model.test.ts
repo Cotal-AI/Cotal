@@ -55,9 +55,9 @@ test("Cloud identity recognizes only the canonical and legacy auth URLs", () => 
 });
 
 test("browser links reject executable schemes and embedded credentials", () => {
-  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com"]) assert.throws(() => approvalUrl(url));
+  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com", "http://127.example.com", "http://128.0.0.1"]) assert.throws(() => approvalUrl(url));
   assert.equal(approvalUrl("https://example.com/approve?user_code=ABCD"), "https://example.com/approve?user_code=ABCD");
-  assert.equal(approvalUrl("http://127.0.0.1:8080/approve"), "http://127.0.0.1:8080/approve");
+  for (const url of ["http://127.0.0.1:8080/approve", "http://127.0.0.2:8080/approve", "http://[::1]:8080/approve"]) assert.equal(approvalUrl(url), url);
 });
 test("a prompt, malformed version or refusal is never a successful operation", () => {
   assert.throws(() => requireResult({ v: 1, event: "login-prompt", ok: true }));
