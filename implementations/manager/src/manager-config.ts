@@ -48,6 +48,7 @@ export interface ManagerConfig {
   readonly managerLifecycleUid: string;
   /** The hosting authority this manager was built with; absent for a self-hosted manager. */
   readonly remoteAuthority?: NonNullable<ManagerOptions["remoteAuthority"]>;
+  readonly liveManagerAuthority?: ManagerOptions["liveManagerAuthority"];
   readonly onServiceIdentity?: ManagerOptions["onServiceIdentity"];
   /** Process start, for the served `status` uptime. */
   readonly startedAtMs: number;

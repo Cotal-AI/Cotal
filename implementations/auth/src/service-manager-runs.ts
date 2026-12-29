@@ -5,7 +5,7 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { dialerFor, admissionBucket, EpEnvelopeError, mintCreds, mintPublicUserJwt, newIdentity, newTakeoverId, openRecordsBucket, readCheckpointStatus, readRunAdmission, readRunRevocation, readRunRecord, replayRunJournal, runDriverCaller, standaloneConnectOpts, withIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, type SpaceAuth } from "@cotal-ai/core";
 import { requireManagerAuthorityHolder } from "./platform-control.js";
-import { handleRemoteRunCancel, parseRemoteRunCancelRequest, admitRemoteRun, handleRemoteRunSubmission, authorizeRemoteRunAttempt, parseRemoteRunAdmissionRequest, parseRemoteRunAttemptRequest, parseRemoteRunRevokeRequest, revokeRemoteRun, type ObservedRunRequest } from "./manager-authority.js";
+import { handleRemoteRunCancel, parseRemoteRunCancelRequest, admitRemoteRun, handleRemoteRunSubmission, authorizeRemoteRunAttempt, parseRemoteRunAdmissionRequest, parseRemoteRunAttemptRequest, parseRemoteRunRevokeRequest, revokeRemoteRun, type ObservedRunRequest, type RemoteRunAttemptGrant } from "./manager-authority.js";
 import { authorizeRemoteManagerGoalIndexScan, completeRemoteManagerGoalIndexScan } from "./manager-goal-index.js";
 import { authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
 import { authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
@@ -13,7 +13,8 @@ import { authorizeRemoteManagerSkills } from "./manager-skills-authorization.js"
 import { remoteManagerSurface } from "./manager-contract.js";
 import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 import type { RunCancelObservations } from "./run-cancel-observation.js";
-import { findActorUnified } from "./ledger.js";
+import { findActorUnified, withCurrentGrantRead } from "./ledger.js";
+import { liveCapabilityRestricted } from "./live-native-restriction.js";
 import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
 import { readCancellationAdmission, type RunDelegation } from "@cotal-ai/core";
 import type { managerGateReads } from "./callout-authority.js";
@@ -40,17 +41,43 @@ export interface ManagerRunDeps {
   registeredManagerCluster: (owner: string, instanceId: string, observed: { registrationRevision: number }) => Promise<ManagerCluster>;
   refuseIfFenced: () => void;
   issuerAuth: () => SpaceAuth;
+  readRunCredentialAdmission: (runId: string, instanceId: string, owner: string) => Promise<import("@cotal-ai/core").RunAdmission>;
+  recordRunCaller: (admission: import("@cotal-ai/core").RunAdmission, exp: number, placement?: string) => Promise<void>;
+  revokeRunCaller: (admission: import("@cotal-ai/core").RunAdmission) => Promise<void>;
   composedSourceIsLive: (session: IssuerSession) => (source: IssuedSourceRef) => Promise<boolean>;
   ledgerDelegation: (owner: string, actor: string) => RunDelegation | undefined;
   takeObservedRunRequest: (subject: string) => Promise<ObservedRunRequest | undefined>;
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
   opts: OpenAuthAuthorityPlaneOptions;
   onConnection: AuthorityClientOpts["onConnection"] | undefined;
+}
+
+async function issueRunAttemptCredentials(deps: ManagerRunDeps, request: ReturnType<typeof parseRemoteRunAttemptRequest>, owner: string,
+  grant: Extract<RemoteRunAttemptGrant, { kind: "attempt" }>) {
+  const admission = await deps.readRunCredentialAdmission(grant.driver.runDriver.runId, request.instanceId, owner);
+  const caller = runDriverCaller(admission.runId, admission.caller.owner);
+  const opts = { principal: { owner, actor: caller.actor }, lifecycleUid: request.managerLifecycleUid, expiresInSeconds: deps.standingTtl };
+  const driver = await mintPublicUserJwt(deps.issuerAuth(), grant.driver.id, "run-driver", { ...opts, runDriver: grant.driver.runDriver });
+  const mediator = await mintPublicUserJwt(deps.issuerAuth(), grant.mediator.id, "run-mediator", { ...opts, runMediator: grant.mediator.runMediator });
+  await deps.recordRunCaller(admission, mediator.exp, grant.mediator.runMediator.placement?.instanceId);
+  return { driver, mediator };
+}
+
+async function verifyCancellationGrant(dir: string, space: string, caller: import("@cotal-ai/core").IssuedCaller, sources: readonly IssuedSourceRef[]): Promise<void> {
+  const source = sources.length === 1 && sources[0]!.space === space ? parseActorLedgerSource(sources[0]!) : undefined;
+  if (source?.owner !== caller.owner || source.actor !== caller.actor || source.lifecycleUid !== caller.uid) return;
+  await withCurrentGrantRead(dir, read => {
+    const row = read(caller.owner, caller.actor);
+    if (row?.lifecycleUid !== caller.uid || (!row.scope.includes("run") && !(row.kind === "interactive" && row.scope.includes("admin"))) ||
+        liveCapabilityRestricted(dir, space, caller, row, "run", read))
+      throw new EpEnvelopeError("permission-denied", "the caller's current run grant does not permit cancellation", undefined, "not-executed");
+  });
 }
 
 /** The plane's manager run operations (goal-index scan, admin and participation authorization, run
  *  submit, admit, cancel and revoke, and run-attempt issuance), over the closure's deps. */
 export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerSkills" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "issueManagerRunAttempt"> {
-  const { server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
+  const { server, space, dataAccount, cancelObservations, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
   return {
     scanManagerGoalIndex: async (holder) => {
       refuseIfFenced();
@@ -138,6 +165,12 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
             issued: session.store,
             sourceIsLive: composedSourceIsLive(session),
             takeObserved: takeObservedRunRequest,
+            liveAdmission: deps.liveAdmission,
+            registeredLiveCommand: async (instanceId, registrationRevision) => {
+              const found = remoteManagerSurface(await registeredManagerCluster(owner, instanceId, { registrationRevision }))["run-start"];
+              if (!found) throw new EpEnvelopeError("permission-denied", "The manager does not register the run-start contract.");
+              return found;
+            },
             delegationOf: ledgerDelegation,
             recordParentAdmission: (admission, caller) => recordIssuedParentAdmission(opts.dir, space, "run", runParentAdmissionKey(admission), caller),
             admissions: await new Kvm(admitterNc).open(admissionBucket(space)),
@@ -156,6 +189,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         proofSecret: dataAccount.signingSeed, observeManagerGate: observeLegacyManagerGate,
         observations: cancelObservations, flush: () => remoteIssuer.nc.flush(), assertServing: refuseIfFenced,
         issued: session.store, sourceIsLive: composedSourceIsLive(session),
+        checkCurrentRun: (caller, sources) => verifyCancellationGrant(opts.dir, space, caller, sources),
         interactiveScope: async (caller, sources) => {
           if (sources.length !== 1 || sources[0]!.space !== space) return undefined;
           const source = parseActorLedgerSource(sources[0]!);
@@ -170,6 +204,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         },
         readAdmission: runId => readCancellationAdmission(recordsJsm, space, "manager", runId),
         readRevocation: runId => readRunRevocation(recordsJsm, space, "manager", runId),
+        revokeRunCaller: deps.revokeRunCaller,
         withStore: async (runId, work) => {
           const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({
             creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId }, expiresInSeconds: 60 }), tls: false,
@@ -199,6 +234,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
           observeManagerGate: observeLegacyManagerGate,
           readAdmission: (runId) => readRunAdmission(recordsJsm, space, "manager", runId),
           readRevocation: (runId) => readRunRevocation(recordsJsm, space, "manager", runId),
+          revokeRunCaller: deps.revokeRunCaller,
           admissions: await new Kvm(admitterNc).open(admissionBucket(space)),
         });
       } finally {
@@ -231,7 +267,8 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         proofSecret: dataAccount.signingSeed,
         endpoint: "manager",
         observeManagerGate: observeLegacyManagerGate,
-        readAdmission: (runId) => readRunAdmission(recordsJsm, space, "manager", runId),
+        readAdmission: (runId) => req.attempt === undefined ? readRunAdmission(recordsJsm, space, "manager", runId)
+          : readCancellationAdmission(recordsJsm, space, "manager", runId),
         readRunStatus: async (runId) => (await readRunRecord(recordsKv, "manager", runId))?.status?.value,
         // Replayed under a read operator minted for that one run, the rows the manager's own read rides.
         readJournal: async (runId) => {
@@ -262,19 +299,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         ? await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, (session) => authorize(session))
         : await authorize();
       if (grant.kind === "attempt") {
-        const caller = runDriverCaller(grant.driver.runDriver.runId, owner);
-        const driver = await mintPublicUserJwt(issuerAuth(), grant.driver.id, "run-driver", {
-          principal: { owner, actor: caller.actor },
-          lifecycleUid: req.managerLifecycleUid,
-          runDriver: grant.driver.runDriver,
-          expiresInSeconds: standingTtl,
-        });
-        const mediator = await mintPublicUserJwt(issuerAuth(), grant.mediator.id, "run-mediator", {
-          principal: { owner, actor: caller.actor },
-          lifecycleUid: req.managerLifecycleUid,
-          runMediator: grant.mediator.runMediator,
-          expiresInSeconds: standingTtl,
-        });
+        const credentials = await issueRunAttemptCredentials(deps, req, owner, grant);
         return {
           v: 1 as const,
           kind: "manager-run-attempt" as const,
@@ -289,7 +314,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
           processEpoch: req.processEpoch,
           identities: req.identities,
           attempt: req.attempt,
-          credentials: { driver, mediator },
+          credentials,
         };
       }
       const operator = await mintPublicUserJwt(issuerAuth(), grant.operator.id, "run-operator", {

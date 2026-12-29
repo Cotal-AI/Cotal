@@ -81,4 +81,5 @@ export interface EndpointIdentity {
   /** See {@link EndpointOptions.backfillFloor}. */
   backfillFloor?: number;
   acceptedToken?: string;
+  issuedUserAuthority?: true;
 }

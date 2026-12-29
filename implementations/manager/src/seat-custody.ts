@@ -433,6 +433,7 @@ export class SeatCustody {
       lifecycleUid: entry.identity.lifecycleUid,
       secretPaths: { creds: entry.identity.credential.path, control: controlPath },
       spawner: entry.spawner,
+      spawnerLifecycleUid: entry.spawnerLifecycleUid,
       authorityParent: entry.authorityParent,
       startedAt: Date.parse(entry.startedAt),
       lastStoppedAt: record.lastStoppedAt,

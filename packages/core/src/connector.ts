@@ -18,6 +18,10 @@ export interface UserAuthLaunch {
   bearerCmd: string[];
   /** Private Manager attestation that this seat and its hosted Manager have the same owner. */
   managerOwnerMatch?: boolean;
+  /** The issuer and host have admitted this lifecycle to the dedicated Manager start profile. */
+  mediatedManagerIngress?: true;
+  /** The issuer and host have admitted this lifecycle to the dedicated file profile. */
+  mediatedArtifacts?: true;
 }
 
 /** The managed skills a launch starts with. */

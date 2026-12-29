@@ -63,17 +63,18 @@ export async function authorizeRemoteManagedAgentEnrollment(
   return r;
 }
 
-/** The caller of the start that a hosted enrollment names. The start is a request for the enrolling command that this
- *  instance serves, from a caller of the manager's own owner. An enrollment asks this before it takes the start, so it
- *  cannot use up one that belongs to another instance or owner. */
-export function servedStartCaller(r: RemoteManagedAgentEnrollmentRequest, served: string, owner: string): EpCaller {
+/** The caller of the start that a hosted enrollment names, and whether it came on the dedicated ingress. The start is a
+ *  request for the enrolling command that this instance serves, from a caller of the manager's own owner. An enrollment
+ *  asks this before it takes the start, so it cannot use up one that belongs to another instance or owner. */
+export function servedStart(r: RemoteManagedAgentEnrollmentRequest, served: string, owner: string): { caller: EpCaller; dedicated: boolean } {
   const command = admittingCommand(r), parsed = parseEpSubject(served);
+  const dedicated = command === "spawn" && parsed?.plane === "request" && parsed.command === "live-spawn";
   if (!served.startsWith(`cotal.${r.space}.`) || parsed === null || parsed.plane !== "request" || parsed.endpoint !== "manager"
-    || parsed.command !== command || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
+    || (parsed.command !== command && !dedicated) || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
     throw new EpEnvelopeError("permission-denied", `a hosted enrollment's spawn must name a manager ${command} request served on this instance`);
   if (parsed.caller.owner !== owner)
     throw new EpEnvelopeError("permission-denied", "a helper is enrolled only for a spawn asked for by a caller of the manager's own owner");
-  return parsed.caller;
+  return { caller: parsed.caller, dedicated };
 }
 
 /** Refuse a start that the driver of the run it names did not send. */
@@ -98,12 +99,21 @@ export async function resolveRemoteSpawner(args: {
    *  never observed. */
   takeObserved: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readAdmission: (runId: string) => Promise<RunAdmission | undefined>;
-}): Promise<{ parent: string; proof?: ParentAdmission; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
+}): Promise<{ parent: string; proof?: ParentAdmission; live?: { recheck(): Promise<void>; claim(): Promise<void> };
+  run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
   const r = args.request, command = admittingCommand(r);
   if (r.spawn === undefined) return { parent: principalKey(args.owner, r.actor).key };
-  const caller = servedStartCaller(r, r.spawn.served, args.owner);
-  if (!(await args.takeObserved(r.spawn.served, r.target)))
+  const { caller, dedicated } = servedStart(r, r.spawn.served, args.owner);
+  if (!dedicated && !(await args.takeObserved(r.spawn.served, r.target)))
     throw new EpEnvelopeError("permission-denied", "the issuing host did not observe this spawn request within its window, or it was taken by another enrollment (SPEC 13.6)");
+  if (dedicated) {
+    if (!args.liveAdmission || r.spawn.runId !== undefined || !isIssuedCaller(caller))
+      throw new EpEnvelopeError("permission-denied", "A dedicated spawn requires a live issued caller and cannot name a workflow driver.");
+    const live = await args.liveAdmission("live-spawn", r.spawn.served, args.owner);
+    return { parent: principalKey(caller.owner, caller.actor).key, live,
+      proof: { caller, occurrence: { kind: "issued-spawn", subject: r.spawn.served } } };
+  }
   // A transfer's name is no agent, so it records no parent admission to hand on.
   if (command !== "spawn") return { parent: principalKey(caller.owner, caller.actor).key };
   if (r.spawn.runId === undefined) return { parent: principalKey(caller.owner, caller.actor).key,

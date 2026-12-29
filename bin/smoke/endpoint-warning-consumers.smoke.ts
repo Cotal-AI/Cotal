@@ -262,6 +262,17 @@ const sites: Site[] = [
     limit: "delivery-renewal owns the daemon behavior; this census keeps the shipped registration in the full closure",
   },
   {
+    cell: "a saved session's transfer writes its connection's warnings to the Manager's log",
+    consumer: "Manager session transfer name",
+    disposition: "surface",
+    source: "implementations/manager/src/session-transfer-name.ts",
+    dist: "implementations/manager/dist/session-transfer-name.js",
+    sourceNeedle: 'ep.on("warning", report);',
+    distNeedle: 'ep.on("warning",report);',
+    proof: "structural",
+    limit: "the shipped registration is proven; the Manager's stderr is not captured by this suite",
+  },
+  {
     cell: "Linear user-auth serve deliberately ignores recoverable side-channel warnings",
     consumer: "Linear user-auth serve endpoint",
     disposition: "ignore",

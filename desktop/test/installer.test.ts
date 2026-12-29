@@ -501,7 +501,7 @@ test('drain may end only the app window\'s own bridge children, never the servic
   // as a bridge. That branch refuses before recording whenever a native instance exists, and with none
   // the service is not running, so no service node can be in the census to be recorded.
   assert.equal(JSON.stringify(appBridges(rows, undefined).map(row => row.pid)), '[11,12,21]');
-  assert.match(helper, /census\(\);\n        if \(native\.instances !== 0\) throw new Error/);
+  assert.match(helper, /census\(\)\);\n        if \(native\.instances !== 0\) throw new Error/);
   // Reopened app windows: every installed cotal-desktop.exe except the launcher recorded by lifetime.
   const reopenedStart = helper.indexOf('function reopenedApps(');
   const reopenedApps = runInNewContext(`${helper.slice(reopenedStart, helper.indexOf('\n}\n', reopenedStart) + 2)}\nreopenedApps;`, { root, join }) as (rows: unknown[], launcher?: { pid: number; birth: string }) => { pid: number }[];

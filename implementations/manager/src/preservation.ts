@@ -1098,6 +1098,7 @@ export class Preservation {
         health: identity.health.path,
       },
       spawner: record.agent.spawner,
+      spawnerLifecycleUid: record.agent.spawnerLifecycleUid,
       authorityParent: record.agent.authorityParent,
       startedAt: Date.parse(record.agent.startedAt) || Date.now(),
       lastStoppedAt: record.lastStoppedAt,

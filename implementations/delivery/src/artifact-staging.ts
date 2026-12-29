@@ -40,6 +40,8 @@ export interface StagedUpload {
   tailFill: number;
   received: number;
   nextSeq: number;
+  /** When it ends at the latest, in Unix milliseconds. Set at its begin, and nothing moves it. */
+  endsAt: number;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -131,11 +133,13 @@ export class StagingLedger {
     return undefined;
   }
 
-  /** Begin an upload. `streamedUnder` is the hold of the lease a streamed one begins under. */
-  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "timer">, streamedUnder?: number): void {
+  /** Begin an upload. `streamedUnder` is the hold of the lease a streamed one begins under. A streamed upload also has
+   *  the time that sending its bytes may take. */
+  begin(uploadId: string, upload: Omit<StagedUpload, "id" | "streamed" | "blocks" | "tail" | "tailFill" | "received" | "nextSeq" | "endsAt" | "timer">, streamedUnder?: number): void {
+    const endsAt = Date.now() + this.ttlMs + (streamedUnder === undefined ? 0 : artifactSendMs(upload.size));
     this.open.set(uploadId, {
       ...upload, id: uploadId, ...(streamedUnder === undefined ? {} : { streamed: { hash: createHash("sha256"), written: 0, incarnation: streamedUnder, before: new Set<number>(), unsettled: 0, waiting: 0 } }),
-      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, timer: this.lapse(uploadId, streamedUnder === undefined ? 0 : upload.size),
+      blocks: [], tail: undefined, tailFill: 0, received: 0, nextSeq: 0, endsAt, timer: this.lapse(uploadId, endsAt),
     });
   }
 
@@ -149,9 +153,9 @@ export class StagingLedger {
     streamed.recheck = { block: streamed.written - 1 };
   }
 
-  /** Drop `uploadId` when its time is over. A streamed upload also has the time that sending its bytes may take. */
-  private lapse(uploadId: string, streamedBytes: number): ReturnType<typeof setTimeout> {
-    const timer = setTimeout(() => this.drop(uploadId), Math.min(this.ttlMs + artifactSendMs(streamedBytes), TIMER_MAX_MS));
+  /** Drop `uploadId` when its time is over. */
+  private lapse(uploadId: string, endsAt: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => this.drop(uploadId), Math.min(Math.max(endsAt - Date.now(), 0), TIMER_MAX_MS));
     timer.unref?.();
     return timer;
   }
@@ -282,7 +286,7 @@ export class StagingLedger {
   /** Take the open upload `uploadId` for commit: it stops being addressable, and stays charged until
    *  `run` settles. On success, or a refusal `restorable` rejects, its buffers are released. A refusal
    *  `restorable` accepts (one raised before any write, such as the serve fence) puts the same upload
-   *  back, open and charged, so the generation that serves next can still commit it (E18). */
+   *  back, open and charged until its own end, so the generation that serves next can still commit it (E18). */
   async commit<T>(uploadId: string, run: (s: StagedUpload) => Promise<T>, restorable: (error: unknown) => boolean = () => false): Promise<T> {
     const s = this.open.get(uploadId);
     if (s === undefined) throw new Error(`no upload ${uploadId} is open`);
@@ -294,7 +298,7 @@ export class StagingLedger {
     catch (e) {
       this.committing.delete(s);
       if (restorable(e)) {
-        s.timer = this.lapse(uploadId, 0);
+        s.timer = this.lapse(uploadId, s.endsAt);
         this.open.set(uploadId, s);
       } else release(s);
       throw e;

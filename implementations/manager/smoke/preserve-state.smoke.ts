@@ -2069,6 +2069,23 @@ let openInventory: ManagerResumeAgent;
   check("user resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor("userworker"), capturedLaunch?.lifecycleUid);
   check("user bearer command is reconstructed from provider command", capturedLaunch?.userAuth?.bearerCmd.includes("agent-bearer") === true, capturedLaunch?.userAuth?.bearerCmd);
 
+  const currentGrantManager = managerWith((name) => fakeHandle(name));
+  (currentGrantManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
+  afterRetainedValidation = () => {
+    afterRetainedValidation = undefined;
+    retainedAuthority = { ...retainedAuthority, scope: ["artifacts"] };
+  };
+  const currentGrant = await currentGrantManager.resumePreserved(inventoryOf(entry));
+  check("user resume launches with the grant read after preflight", currentGrant.ok && isDeepStrictEqual(capturedLaunch?.capabilities, ["artifacts"]), currentGrant);
+  retainedAuthority = { ...retainedAuthority, scope: [] };
+
+  const narrowedManager = managerWith((name) => fakeHandle(name));
+  (narrowedManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
+  const narrowed = await narrowedManager.resumePreserved(inventoryOf({ ...entry, launch: { ...entry.launch, capabilities: ["artifacts"] } }));
+  check("user resume does not restore a capability from the inventory", narrowed.ok && isDeepStrictEqual(capturedLaunch?.capabilities, []), narrowed);
+
   // A retained inventory must pin the WHOLE secret family as ONE unit — {actorToken, sentinel,
   // health} all the lifecycle triple OR all the legacy triple. Two negatives, both must refuse
   // BEFORE any spawn (a rejected resume records nothing, so teardown never deletes a foreign file):

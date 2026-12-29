@@ -4,7 +4,10 @@
 
 `uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.
 When another file service held the space in between, the file service asks it before it goes on with an upload and before it commits one.
-A store of your own that has `uploads` no longer compiles without it. In plain JavaScript the file service refuses to go on with such an upload. A store without `uploads` needs no change.
+
+`putBlock` now also gets `endsAt`, when the upload ends at the latest. Keep it with each block, and return it from the new `endsAt(digest, uploadId)`. The clean-up removes what a cut upload left once that time is over. A block can still land after its upload was removed, so `list` also has to name an upload that has lost its first block. It need not do so in every answer.
+
+A store of your own that has `uploads` no longer compiles without the two functions. In plain JavaScript the file service refuses to go on with an upload it cannot check, and the clean-up fails for the uploads that nobody holds. A store without `uploads` needs no change.
 
 ## Files in a space that `cotal up` starts
 
@@ -56,6 +59,21 @@ agents accept them on a computer you registered for yourself. The update says so
 
 An agent that already runs keeps what it was started with, until you restart it. Once it was started by
 this version, a `deny` and another account that signs in also count for it at once.
+
+## Workflows after their starter is removed
+
+Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+Taking `run` from a starter without removing their grant does not stop turns from an already running workflow.
+Find its run ID with `cotal run ps` on its hosting Manager. The owner can send the
+[`run-cancel` command](workflow-operations.mdx#run-admission) with the run ID and a reason.
+
+Upgrade Auth and the Manager hosting the run together. An older host can still hold a credential
+that predates Auth's caller records. An updated answering Manager refuses those requests until
+the hosting Manager renews the credential with updated Auth or starts a new attempt.
+
+## Manager rollback with retained seats
+
+An older Manager rejects the whole resume inventory before starting any agent if even one entry contains `spawnerLifecycleUid`. Its seat records are strict too: it skips an individual record carrying that field and cannot wake an affected asleep or waking seat. Before rolling back, finish any pending resume or wake and end the affected seats with `cotal stop <name>` while the updated Manager still runs. Start fresh seats after rollback. If the older Manager has already refused the records, bring back the updated Manager to recover them before rolling back again.
 
 ## The default persona's channel access
 

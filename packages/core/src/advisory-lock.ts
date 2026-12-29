@@ -392,6 +392,19 @@ function lockTimeoutError(path: string, opts: AcquireOptions, { kind, owner }: {
  * budget of paused time for the whole wait, whichever of the two is in the way.
  */
 export async function acquireLockAsync(path: string, opts: AcquireOptions = {}): Promise<HeldLock> {
+  return acquireAndUseLockAsync(path, opts, held => held);
+}
+
+/** Wait asynchronously, then run and release in the acquisition turn so synchronous users of
+ * the same lock in this process cannot block the callback from running. */
+export function withSynchronousLockAsync<T>(path: string, opts: AcquireOptions, body: () => T): Promise<T> {
+  return acquireAndUseLockAsync(path, opts, held => {
+    try { return body(); }
+    finally { held.release(); }
+  });
+}
+
+async function acquireAndUseLockAsync<T>(path: string, opts: AcquireOptions, use: (held: HeldLock) => T): Promise<T> {
   const waitMs = opts.waitMs ?? 300000;
   const pollMs = opts.pollMs ?? 200;
   const attempt = newAttempt(path, opts);
@@ -400,7 +413,7 @@ export async function acquireLockAsync(path: string, opts: AcquireOptions = {}):
 
   for (;;) {
     const result = tryAcquireOnce(attempt);
-    if (result.kind === "acquired") return result.held;
+    if (result.kind === "acquired") return use(result.held);
     if (result.kind === "retry") continue;
     const left = Math.min(...budgets.map((b) => b.remaining()));
     if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);

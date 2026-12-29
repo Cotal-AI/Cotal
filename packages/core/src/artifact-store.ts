@@ -89,9 +89,10 @@ export interface ArtifactStoreSpace {
 export interface ArtifactStoreUploads {
   /** Write block `index` of `uploadId`. Create-only: the same block again succeeds, other bytes refuse. `guard`
    *  runs before the call first waits for anything. The daemon sends the blocks in order. It sends no other block of
-   *  an upload before its block 0 landed, and none once {@link holdsBlock} said that one is gone, so {@link list}
-   *  may look for block 0 alone. */
-  putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard): Promise<void>;
+   *  an upload before its block 0 landed, and none once {@link holdsBlock} said that one is gone. A block that was
+   *  on its way when {@link remove} ran can still land after it. `endsAt` is when the upload ends at the latest, in
+   *  Unix milliseconds. It comes with every block, and the store keeps it with the block. */
+  putBlock(digest: string, uploadId: string, index: number, bytes: Uint8Array, guard: ArtifactStoreGuard, endsAt?: number): Promise<void>;
   /** Whether block `index` of `uploadId` is stored now. The answer comes from where writes go, never from a copy
    *  that may be behind. */
   holdsBlock(digest: string, uploadId: string, index: number): Promise<boolean>;
@@ -102,8 +103,12 @@ export interface ArtifactStoreUploads {
    *  otherwise. `absent` only when nothing is stored in the record's place. `unknown` when what is there can't be
    *  read, or may not be the newest. */
   record(digest: string): Promise<{ uploadId?: string } | "absent" | "unknown">;
-  /** Every upload the store holds blocks for, kept or not. Names only, no bytes. */
+  /** Every upload the store holds blocks for, kept or not. Names only, no bytes. One that has lost its block 0 may
+   *  be missing from an answer, but not for good: nothing else finds it, and its blocks would stay. */
   list(): Promise<{ digest: string; uploadId: string }[]>;
+  /** The `endsAt` that the blocks of `uploadId` came with, also when block 0 is gone. `undefined` when they came with
+   *  none or it can't be read. */
+  endsAt(digest: string, uploadId: string): Promise<number | undefined>;
   /** Remove the blocks of `uploadId`. Idempotent. A removal that is cut off takes from the end: no block of the
    *  upload goes in a later step than one before it, and block 0 goes in the last step. The store may count on the
    *  order in which {@link putBlock} sends the blocks to find the last one. */

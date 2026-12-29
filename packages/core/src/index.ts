@@ -107,6 +107,15 @@ export * from "./secret-store.js";
 export * from "./provision.js";
 export * from "./account-claims.js";
 export * from "./request-account.js";
+export type { LiveChannelAdmission, LiveChannelAuthority, LiveChannelAction, LiveChannelDecision,
+  LiveRightsAdmission, LiveRightsCallerAuthority, LiveRightsTarget, LiveRightsWireAuthority } from "./live-channel-authority.js";
+export { authorizeLiveChannel, liveChannelName, requireLiveChannelRight, resolveLiveRightsRequest } from "./live-channel-authority.js";
+export { LIVE_CHANNEL_ENDPOINT, MEDIATED_POST_MAX_PAYLOAD, liveChannelContracts, type LiveChannelJoin, type LiveChannelPage } from "./live-channel-contract.js";
+export { askLiveRight, canAskLiveRight, checkLiveChannelPost, joinLiveChannel, leaveLiveChannel, readLiveChannelHistory, readLiveChannelPage, readOwnLiveRights } from "./live-channel-client.js";
+export { assertMediatedPostContent, MEDIATED_POST_LIFECYCLE_HEADER, mediatedPostMessage } from "./mediated-channel-post.js";
+export { isFromSubjectSender } from "./endpoint-messages.js";
+export { LIVE_RIGHTS_ASK_COMMAND, MAX_LIVE_RIGHTS_WAIT_MS,
+  type LiveCapability, type LiveRight, type LiveRightsAskStatus, type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireView } from "./live-rights-wire.js";
 export * from "./space-auth.js";
 export * from "./streams.js";
 export * from "./anycast-requests.js";
@@ -169,6 +178,7 @@ export * from "./conversation-selection.js";
 export * from "./conversation-approval.js";
 export * from "./manager-caller.js";
 export * from "./remote-manager-authority.js";
+export * from "./remote-manager-capability-authorization.js";
 export * from "./remote-service-authority.js";
 export * from "./endpoint-capability-policy.js";
 export * from "./delegated-recovery.js";
@@ -225,7 +235,7 @@ export {
   pluginChannelFilter,
   pluginChannelStream,
 } from "./plugin-channel-route.js";
-export { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
+export { SPAWN_VIEW_READS, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 export { ChannelRegistryReadRefusedError, PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 export { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 export {

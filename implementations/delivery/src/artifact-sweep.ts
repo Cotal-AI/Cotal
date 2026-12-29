@@ -30,7 +30,10 @@
  *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
  *     that is not the one its digest's commit record names, loses its blocks once the passes have found it so for an
  *     hour under one unbroken hold of the lease ({@link UnheldUploads}). Another daemon commits only while it holds
- *     the lease, so none has been able to since. Without a commit record a stored reservation keeps the blocks, for a
+ *     the lease, so none has been able to since. It loses them sooner once its own end has passed, which its blocks
+ *     carry (`ArtifactStoreUploads.endsAt`), so a service that starts again and again does not keep them. A block that
+ *     lands after that removal is found later, by itself (`ArtifactStoreUploads.list`), and goes by the same rules.
+ *     Without a commit record a stored reservation keeps the blocks, for a
  *     commit that was cut between the two. A record the store can't vouch for keeps them too, until the digest itself
  *     is reclaimed. The one that a commit record named which this sweep removed waits for nothing: it was committed, so
  *     every block had landed and no daemon commits it again. The open uploads of a lifecycle that is over are dropped
@@ -331,7 +334,7 @@ export async function sweepOnce(deps: SweepDeps, unheld = new Map<string, number
     if (holdsUpload(uploadId)) continue;
     const since = unheld.get(uploadId) ?? now;
     unheld.set(uploadId, since);
-    if (now - since < UNHELD_UPLOAD_MS && !committed.has(uploadId)) continue;
+    if (now - since < UNHELD_UPLOAD_MS && !committed.has(uploadId) && (await uploads.endsAt(digest, uploadId) ?? Infinity) > now) continue;
     await deps.locks.run(digest, async () => {
       if (holdsUpload(uploadId)) return;
       // Nothing commits it any more, so the two reads can't miss a commit that is under way.

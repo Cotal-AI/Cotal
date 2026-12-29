@@ -11,58 +11,65 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { exportJWK, generateKeyPair } from "jose";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  ARTIFACT_CHUNK_MAX, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, EpEnvelopeError, confirmAttach, fetchArtifact, fetchArtifactTo, listArtifacts,
+  ARTIFACT_CHUNK_MAX, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_READ_CAPABILITY, CotalEndpoint, EpEnvelopeError, beginPut, commitPut, confirmAttach, fetchArtifact, fetchArtifactTo, listArtifacts, pinArtifact,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, principalKey, provisionAgent, provisionAgentDurables, putArtifact, setupSpaceStreams,
 } from "@cotal-ai/core";
 import {
-  DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey,
+  DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey,
+  recordMesh, retainSystemSigningSeed, saveSpaceAuth, userAuthStateDir, workspaceSecretStore,
 } from "@cotal-ai/workspace";
-import { createSuite } from "@cotal-ai/smoke-kit";
-import { deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedActor, loadOwnerSecret, newActorToken, startAuthService, type AuthServiceHandle } from "../src/index.js";
-import { startDeliveryService, type DeliveryServiceHandle } from "../../delivery/src/index.js";
+import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
+import { actorLedgerDir, cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, findManagedActor, grantActor, grantManagedActor, ledgerRowFilename, loadOwnerSecret, newActorToken, startAuthService, type AuthServiceHandle } from "../src/index.js";
+import { openDeliveryLane, type DeliveryLane } from "../../delivery/src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
-const EXPECTED_CELLS = 43;
+const EXPECTED_CELLS = 62;
 const { check, finish, passed, failed } = createSuite();
 /** "ok" with the right content, or the exact refusal. Anything else, a timeout too, is neither. */
 const outcome = async (p: Promise<boolean>): Promise<string> => p.then((right) => right ? "ok" : "wrong content", (e: Error) =>
   e instanceof EpEnvelopeError ? `${e.code}, ${e.outcome}: ${e.message}` : `${e.name}: ${e.message}`);
 
+const measureDownload = process.env.COTAL_MEASURE_FILE_GRANT === "1";
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+process.env.COTAL_HOME = join(privateUserHome().dir, ".cotal");
 const fx = await startHostedAuthFixture("artgrant", 1, { fullResolver: true });
 const a = fx.accounts[0]!;
-const { publicKey } = await generateKeyPair("EdDSA");
+const root = fx.dir, store = workspaceSecretStore(root), dir = userAuthStateDir(root, a.space);
+const { publicKey, privateKey } = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(publicKey), kid: "artsigned-idp", alg: "EdDSA" };
 const idp = createServer((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ keys: [jwk] })); });
 await new Promise<void>((r) => idp.listen(0, "127.0.0.1", r));
 const ISS = `http://127.0.0.1:${(idp.address() as AddressInfo).port}`;
-writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${ISS}/api/auth`, issuer: ISS, audience: ISS, jwksUri: `${ISS}/jwks` }), { mode: 0o600 });
-const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))!, ISS, "grant-human");
+const pin = ensurePinnedIdp(dir, `${ISS}/api/auth`);
+const ownerSecret = (await loadOwnerSecret(a.store, a.space))!;
+const owner = deriveOwnerForIdpSubject(ownerSecret, ISS, "grant-human");
 
 let service: AuthServiceHandle | undefined;
-let delivery: DeliveryServiceHandle | undefined;
+let delivery: DeliveryLane | undefined;
 let provisioner: CotalEndpoint | undefined;
 const endpoints: CotalEndpoint[] = [];
 
 try {
   const channel = "work.files", other = "work.other", third = "new.room";
+  saveSpaceAuth(authDir(root), a.auth);
+  await retainSystemSigningSeed(store, a.auth);
+  recordMesh({ root, space: a.space, server: fx.servers, mode: "user", userAuth: { provider: cotalAuthProvider.name, idp: pin }, ts: new Date().toISOString() });
   await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   service = await startAuthService({
     context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers,
-    stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false },
+    stateDir: dir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false },
   });
-  const composition = { injected: true as const };
-  await a.store.put(deliveryCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "delivery"));
-  await a.store.put(membershipRwCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "membership-rw"));
-  await a.store.put(membershipObserverCredsKey(a.space, composition), await mintMembershipObserverCreds(a.auth, newIdentity()));
-  await a.store.put(connectionEvictorCredsKey(a.space, composition), await mintConnectionEvictorCreds(a.auth, newIdentity()));
-  delivery = await startDeliveryService({
-    context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers,
-    stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, endpoints: [ARTIFACTS_ENDPOINT],
+  const composition = { injected: false as const, root };
+  await store.put(deliveryCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "delivery"));
+  await store.put(membershipRwCredsKey(a.space, composition), await mintCreds(a.auth, newIdentity(), "membership-rw"));
+  await store.put(membershipObserverCredsKey(a.space, composition), await mintMembershipObserverCreds(a.auth, newIdentity()));
+  await store.put(connectionEvictorCredsKey(a.space, composition), await mintConnectionEvictorCreds(a.auth, newIdentity()));
+  delivery = await openDeliveryLane({
+    root, rootNamed: true, space: a.space, server: fx.servers, tls: false, serve: [ARTIFACTS_ENDPOINT], log: { out: console.log, err: console.error },
   });
   const startProvisioner = async (): Promise<CotalEndpoint> => {
     const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner"), channels: [], registerPresence: false, watchPresence: false, consume: false, card: { name: "provisioner", kind: "endpoint" } });
@@ -77,14 +84,14 @@ try {
     if (!r.ok || typeof answer.token !== "string") throw new Error(`exchange ${r.status}: ${answer.error ?? "no token"}`);
     return answer.token;
   };
-  grantActor(a.stateDir, { owner, actor: "cli", scope: ["spawn", ARTIFACTS_CAPABILITY], allowSubscribe: [">"], allowPublish: [">"] });
+  grantActor(dir, { owner, actor: "cli", scope: ["spawn", ARTIFACTS_CAPABILITY], allowSubscribe: [">"], allowPublish: [">"] });
   interface Agent { actor: string; uid: string; actorToken: string; tokenHash: string }
   /** The whole row again, with another read list: the same lifecycle and the same secret, as an access edit writes it. */
-  const grant = (g: Agent, read: string[]) => grantManagedActor(a.stateDir, { owner, actor: g.actor, lifecycleUid: g.uid, scope: [ARTIFACTS_CAPABILITY],
+  const grant = (g: Agent, read: string[], scope = [ARTIFACTS_CAPABILITY]) => grantManagedActor(dir, { owner, actor: g.actor, lifecycleUid: g.uid, scope,
     allowSubscribe: read, allowPublish: [channel, other], tokenHash: g.tokenHash, parent: `${owner}.cli`, custody: { kind: "foreground" } });
   /** The committed row, read again on every call. */
   const committed = async (g: Agent) => {
-    const row = findManagedActor(a.stateDir, owner, g.actor);
+    const row = findManagedActor(dir, owner, g.actor);
     if (row?.lifecycleUid !== g.uid) throw new Error(`no current grant for ${g.actor} at ${g.uid}`);
     return { owner, actor: g.actor, lifecycleUid: row.lifecycleUid, allowSubscribe: row.allowSubscribe };
   };
@@ -99,35 +106,112 @@ try {
     await provision(g, read, durableMembership);
     return g;
   };
-  const connectAs = async (g: Agent, onConnection?: () => void): Promise<CotalEndpoint> => {
-    const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer: await exchange({ owner, actor: g.actor, actorToken: g.actorToken }), sentinelCreds: a.sentinelCreds,
-      lifecycleUid: g.uid, card: { owner, actor: g.actor, name: g.actor, kind: "agent" }, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, onConnection });
+  const open = async (owner: string, actor: string, uid: string, bearer: string, onConnection?: () => void): Promise<CotalEndpoint> => {
+    const ep = new CotalEndpoint({ space: a.space, servers: fx.servers, bearer, sentinelCreds: a.sentinelCreds,
+      lifecycleUid: uid, card: { owner, actor, name: actor, kind: "agent" }, channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, onConnection });
     if (onConnection) ep.on("transport", onConnection);
     ep.on("error", () => {});
     endpoints.push(ep);
     await ep.start();
     return ep;
   };
+  const connectAs = async (g: Agent, onConnection?: () => void) =>
+    open(owner, g.actor, g.uid, await exchange({ owner, actor: g.actor, actorToken: g.actorToken }), onConnection);
   const reconnect = async (g: Agent, old: CotalEndpoint) => { await old.stop(); return connectAs(g); };
   const bytes = randomBytes(2 * ARTIFACT_CHUNK_MAX + 1000), digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
   const posts = new Map<string, string>();
+  const postSeqs = new Map<string, number>();
   const reads = (ep: CotalEndpoint, ch = channel) => outcome(ep.channelHistoryPage(ch, { limit: 5 }).then((page) => page.items.some((m) => m.id === posts.get(ch))));
   const mediated = (ep: CotalEndpoint, ch = channel) => outcome(ep.readHistory(ch, { limit: 5 }).then((page) => page.items.some((m) => m.id === posts.get(ch))));
   const opens = (ep: CotalEndpoint, ch = channel) => outcome(fetchArtifact(ep, digest, ch).then((f) => f.name === "a.bin" && Buffer.compare(f.bytes, bytes) === 0));
-  const lists = (ep: CotalEndpoint, ch = channel) => outcome(listArtifacts(ep, { channel: ch }).then((page) => page.rows.length === 1 && page.rows[0]!.digest === digest));
+  const lists = (ep: CotalEndpoint, ch = channel) => outcome(listArtifacts(ep, { channel: ch }).then((page) => page.rows.some((row) => row.digest === digest)));
   const joins = (ep: CotalEndpoint, ch = channel) => outcome(ep.durableJoinChannel(ch).then((r) => r.durable));
   const refused = (command: string) => `permission-denied, not-executed: ${command}: not authorized for that channel`;
   const notInRecord = (ch: string, record: string[]) => `Error: channel "${ch}" is not within your read ACL [${record.join(", ")}]`;
   const is = (what: string, got: string, want: string) => check(what, got === want, { got, want });
   const brokerRefuses = (what: string, got: string) => check(what, /Permissions Violation/i.test(got), got);
 
-  await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store: a.store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  await bootstrapDaemonEndpoint({ auth: a.auth, servers: fx.servers, space: a.space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
   const sender = await connectAs(await enroll("sender", [channel, other]));
   await putArtifact(sender, bytes, { name: "a.bin", mediaType: "application/octet-stream" });
   for (const ch of [channel, other]) {
     const post = await sender.multicastWithAck("a file", { channel: ch, parts: [{ kind: "artifact", name: "a.bin", mediaType: "application/octet-stream", digest, size: bytes.byteLength }] });
     await confirmAttach(sender, { digest, channel: ch, seq: post.seq });
     posts.set(ch, post.msg.id);
+    postSeqs.set(ch, post.seq);
+  }
+
+  // Scope alone changes. The broker connection, lifecycle and channel ACL remain in place.
+  const transfer = await enroll("transfer", [channel]);
+  const standing = await connectAs(transfer);
+  const meta = { name: "scope.bin", mediaType: "application/octet-stream", size: 2, digest: `sha256:${createHash("sha256").update("ab").digest("hex")}` };
+  const upload = await beginPut(standing, meta);
+  const fileDenied = "permission-denied, not-executed: the caller's current grant does not permit file access";
+  let downloaded = 0;
+  const scopeCut = await outcome(fetchArtifactTo(standing, digest, channel, () => async () => {
+    if (++downloaded === 1) grant(transfer, [channel], []);
+  }).then(() => true));
+  check("the saved scope is cut without changing the claimant or the channel read", findManagedActor(dir, owner, transfer.actor)?.scope.length === 0 && (await committed(transfer)).lifecycleUid === transfer.uid);
+  is("scope cut stops the next download chunk on the original connection", `${downloaded} piece, ${scopeCut}`, `1 piece, ${fileDenied}`);
+  is("scope cut does not remove channel read", await reads(standing), "ok");
+  is("scope cut refuses a new download", await opens(standing), fileDenied);
+  is("scope cut refuses list", await lists(standing), fileDenied);
+  is("scope cut refuses confirm", await outcome(confirmAttach(standing, { digest, channel, seq: postSeqs.get(channel)! }).then(() => true)), fileDenied);
+  is("scope cut refuses pin", await outcome(pinArtifact(standing, { digest, channel }).then(() => true)), fileDenied);
+  is("scope cut refuses a new upload", await outcome(beginPut(standing, meta).then(() => true)), fileDenied);
+  const append = (sequence: number, byte: string) => standing.invokeService(ARTIFACTS_ENDPOINT, "put-chunk", { uploadId: upload.uploadId, seq: sequence, data: Buffer.from(byte).toString("base64") });
+  const piece = await append(0, "a");
+  check("the admitted stage can still take a piece", piece.reply.ok, piece.reply);
+  is("scope cut refuses commit and discards the upload", await outcome(commitPut(standing, upload.uploadId).then(() => true)), fileDenied);
+  grant(transfer, [channel]);
+  is("restored scope opens the file on the original connection", await opens(standing), "ok");
+  check("the discarded stage cannot take another piece", (await append(1, "b")).reply.error?.code === "not-found");
+  check("the restored scope still cannot commit the discarded stage", (await outcome(commitPut(standing, upload.uploadId).then(() => true))).startsWith("not-found"));
+  grant(transfer, [channel], [ARTIFACTS_READ_CAPABILITY]);
+  is("the read-only scope still opens the file on the original connection", await opens(standing), "ok");
+  is("the read-only scope does not retain upload authority on the original connection",
+    await outcome(beginPut(standing, meta).then(() => true)), fileDenied);
+
+  const foreignSub = "another-files-owner";
+  const foreignOwner = deriveOwnerForIdpSubject(ownerSecret, ISS, foreignSub);
+  const foreign = grantActor(dir, { owner: foreignOwner, actor: "web", scope: [ARTIFACTS_CAPABILITY], allowSubscribe: [channel], allowPublish: [] });
+  const bearer = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject(foreignSub).setIssuer(ISS).setAudience(ISS).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+  await provisionAgentDurables(provisioner, { owner: foreignOwner, actor: foreign.actor, lifecycleUid: foreign.lifecycleUid! }, { subscribe: [], allowSubscribe: [channel] });
+  const browser = await open(foreignOwner, foreign.actor, foreign.lifecycleUid!, await exchange({ idpToken: bearer, actor: foreign.actor }));
+  is("Delivery admits another owner's signed-in lifecycle", await opens(browser), "ok");
+  grantActor(dir, { ...foreign, scope: [] });
+  is("another owner's cut applies on the same connection", await opens(browser), fileDenied);
+  grantActor(dir, foreign);
+  const path = join(actorLedgerDir(dir), ledgerRowFilename(foreignOwner, foreign.actor));
+  const saved = readFileSync(path);
+  try {
+    writeFileSync(path, "not-json");
+    is("unreadable file grant refuses before the effect", await opens(browser), "unavailable, not-executed: the current file grant could not be verified");
+  } finally { writeFileSync(path, saved); }
+  is("repaired grant opens from the same lifecycle", await opens(browser), "ok");
+
+  if (measureDownload) {
+    const large = randomBytes(100_000_000);
+    const savedFile = await putArtifact(sender, large, { name: "100mb.bin", mediaType: "application/octet-stream" });
+    const post = await sender.multicastWithAck("benchmark file", { channel, parts: [{ kind: "artifact", name: "100mb.bin", mediaType: "application/octet-stream", ...savedFile }] });
+    await confirmAttach(sender, { digest: savedFile.digest, channel, seq: post.seq });
+    const samples: number[] = [];
+    const read = cotalAuthProvider.decideCurrentArtifactsGrant!;
+    cotalAuthProvider.decideCurrentArtifactsGrant = async (...args) => {
+      const start = performance.now();
+      try { return await read(...args); }
+      finally { samples.push(performance.now() - start); }
+    };
+    const start = performance.now();
+    try {
+      const hash = createHash("sha256");
+      const file = await fetchArtifactTo(browser, savedFile.digest, channel, () => async (chunk) => { hash.update(chunk); });
+      if (file.size !== large.length || `sha256:${hash.digest("hex")}` !== savedFile.digest || samples.length < 2) throw new Error("100 MB measurement did not exercise the reader and transfer the intact file");
+    } finally { cotalAuthProvider.decideCurrentArtifactsGrant = read; }
+    const elapsed = performance.now() - start;
+    samples.sort((a, b) => a - b);
+    const total = samples.reduce((sum, sample) => sum + sample, 0);
+    console.log(`100 MB inline download: ${samples.length} grant reads, median ${samples[Math.floor(samples.length / 2)]!.toFixed(3)} ms, p95 ${samples[Math.ceil(samples.length * 0.95) - 1]!.toFixed(3)} ms, ${total.toFixed(1)} ms total grant time, ${elapsed.toFixed(1)} ms end-to-end`);
   }
 
   // ---- a channel is taken away while the agent stays connected ----

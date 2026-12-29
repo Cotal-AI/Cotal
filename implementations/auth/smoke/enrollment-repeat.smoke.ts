@@ -19,7 +19,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
   CotalEndpoint, contractDigest, createEndpointStreams, createSpaceAuth, ensureAuthorityStores, EpEnvelopeError, isReachable, mintCreds, mintLifecycleUid,
-  newIdentity, principalKey, remoteManagerServePrincipal, serverConfig, type RemoteManagedAgentEnrollmentRequest,
+  newIdentity, parseEpSubject, principalKey, remoteManagerServePrincipal, serverConfig, type RemoteManagedAgentEnrollmentRequest,
 } from "@cotal-ai/core";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { openAuthorityClient } from "../src/authority-client.js";
@@ -145,6 +145,16 @@ try {
     await refused("a first enrollment under a start of another owner", "newcomer", rig.requestFor("newcomer", newActorToken().tokenHash, foreign.subject), "permission-denied", NOT_OWNED);
     const foreigners = await enroll(foreign.request, gateOf(other, INSTANCE), other);
     check("and it leaves that start to its own agent too", foreigners.uid !== undefined && row("newcomer") === undefined, foreigners);
+    // Live rights admit a start on the dedicated ingress. A repeat reads none, so it can't use such a start.
+    const admitted: Parameters<Rig["enroll"]>[1] = { liveAdmission: async (_command, subject) => {
+      const asked = parseEpSubject(subject);
+      if (asked?.plane !== "request") throw new Error(`${subject} is no request`);
+      return { caller: asked.caller, request: {} as never, recheck: async () => {}, claim: async () => {} };
+    } };
+    const dedicated = await rig.start(parent, { dedicated: true });
+    await refused("a repeat under a new start on the dedicated ingress", first.actor, naming(dedicated), "conflict", HANDOFF, admitted);
+    const dedicateds = await enroll(dedicated.request, admitted), more = await enroll(rig.requestFor("twice", newActorToken().tokenHash, dedicated.subject), admitted);
+    check("that start then enrolls its own agent, once", dedicateds.uid !== undefined && row(dedicated.actor)?.lifecycleUid === dedicateds.uid && more.code === "conflict" && row("twice") === undefined, { dedicateds, more });
     check("after all that the repeated start is still answered", (await enroll(under(await next(), first))).uid === uid);
   }
 

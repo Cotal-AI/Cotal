@@ -141,6 +141,7 @@ const agent = z.strictObject({
   }),
   dependencies: z.array(path).max(16),
   spawner: z.string().min(1).max(256),
+  spawnerLifecycleUid: lifecycleUid.optional(),
   authorityParent: z.string().min(1).max(256).optional(),
   startedAt: z.string().min(1).max(64),
   // The CHAT stream frontier at the preservation cut. Optional because an inventory written before
