@@ -4,8 +4,8 @@ import { AccountMachineLiveRefused, askAccountMachineWatch, sendAccountMachineVi
 import { measureWatchedVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
 import { accountRetryDelayMs } from "./account-retry.js";
 
-/** The shortest time from one question to the next, so an answer that comes back at once never becomes a loop without a pause. */
-const ASK_EVERY_MS = 1_000;
+/** The shortest time from one question to the next, so answers that come back at once never become a loop without a pause: after samples, and where nobody looked. */
+const ASK_AGAIN_MS = 1_000, ASK_IDLE_MS = 10_000;
 
 /** What the poll of one account knows: its server and this computer's id there, whether that server has the question, and what ends the account here. */
 export interface WatchedAccount { state: { mode: string; idpUrl?: string; machineId?: string }; watch?: boolean; abort: AbortController }
@@ -45,7 +45,7 @@ export function createAccountWatches(home: string, latest: () => ComputerVitals 
         if (account.failures) log("daemon: account computer live vitals are reachable");
         account.failures = 0;
         if (watch) await show(to, watch);
-        await delay(Math.max(0, asked + ASK_EVERY_MS - performance.now()), undefined, { signal: to.signal });
+        await delay(Math.max(0, asked + (watch ? ASK_AGAIN_MS : ASK_IDLE_MS) - performance.now()), undefined, { signal: to.signal });
       }
     } catch (error) {
       if (to.signal.aborted) return;

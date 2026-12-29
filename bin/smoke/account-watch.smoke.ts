@@ -100,9 +100,14 @@ try {
   check("a server that doesn't say it has the question is never asked", asks.length === 0, asks.length);
 
   const quiet = account(); watches.follow(quiet); watches.follow(quiet);
-  await delay(3_300); await watches.stop();
+  await until(() => asks.length === 2, 12_000); await delay(1_200); await watches.stop();
   const gaps = asks.slice(1).map((ask, i) => Math.round(ask.at - asks[i]!.at));
-  check("a server that answers at once is asked once a second, by one question at a time, and gets no sample", asks.length >= 3 && asks.length <= 4 && gaps.every(gap => gap >= 980) && samples.length === 0, { gaps, samples: samples.length });
+  check("a server that says at once that nobody looks is asked again after ten seconds, by one question at a time, and gets no sample", gaps.length === 1 && gaps[0]! >= 9_980 && gaps[0]! <= 11_000 && samples.length === 0, { gaps, samples: samples.length });
+
+  forget(); watchReply = count => count === 1 ? { status: 204, after: 10_300 } : "hold";
+  watches.follow(account()); await until(() => held === 1, 13_000);
+  const next = asks.length === 2 ? Math.round(asks[1]!.at - asks[0]!.at) : undefined; await watches.stop();
+  check("a server that held the question longer than that is asked again at once", next !== undefined && next >= 10_280 && next <= 10_800, next);
 
   forget(); watchReply = count => count === 1 ? looks(500, 2_600) : NOBODY;
   watches.follow(account()); await delay(4_200); await watches.stop();
