@@ -557,9 +557,16 @@ export const cotalAuthProvider: AuthProvider = {
     return postManagerAuthority(endpoint, idpUrl, authorization, request, "manager participation authorization") as Promise<RemoteManagerParticipationAuthorizationResult>;
   },
 
+  /** The host's own refusal rejects as `permission-denied`. Any other failure found out nothing about the caller. */
   async authorizeRemoteManagerSkills({ store, dir, request }) {
     const { endpoint, idpUrl, authorization } = await managerAuthorityEndpoint(store, dir, request.space, "checking skills authority");
-    return await postManagerAuthority(endpoint, idpUrl, authorization, request, "skills authorization", undefined, AbortSignal.timeout(5_000)) as import("@cotal-ai/core").RemoteManagerSkillsAuthorizationResult;
+    try {
+      return await postManagerAuthority(endpoint, idpUrl, authorization, request, "skills authorization", undefined, AbortSignal.timeout(5_000)) as import("@cotal-ai/core").RemoteManagerSkillsAuthorizationResult;
+    } catch (error) {
+      if (!isRunAuthorityOutage(error, request.space) && error instanceof ManagerAuthorityRefusal && error.status < 500 && error.status !== 429)
+        throw new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed");
+      throw error;
+    }
   },
 
   async validateRemoteRetainedAgent({ store, dir, request }: { store: SecretStore; dir: string; request: RemoteRetainedAgentValidationRequest }): Promise<RemoteRetainedAgentValidationAnswer> {
