@@ -307,16 +307,19 @@ async function chatsOf(app: Declared, resolvedPath: string): Promise<AgentApp["c
 
 /** What the connector itself says is in the way of its agents here. Its package is loaded by now where it has a setup for the person's
  *  own chats, and Cotal has set up its connectors, which it does for the first space. It is not loaded for this alone. On Windows a Codex
- *  sign-in says nothing about its agents without that check, so the row says why it wasn't made. */
-function obstacleOf(app: Declared, signed: boolean | undefined): LaunchObstacle | undefined {
+ *  sign-in says nothing about its agents without that check, so the row says why it wasn't made. A command comes only from Cotal's own
+ *  connectors: the person is told to run it as an administrator. */
+async function obstacleOf(app: Declared, signed: boolean | undefined, found: { resolvedBinaries: Record<string, string>; resolvedPath: string }): Promise<LaunchObstacle | undefined> {
   const unchecked = system === "win32" && app.pkg === OFFICIAL_CONNECTORS.codex && signed !== false
     ? { reason: existsSync(extensionsManifestPath()) ? "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it."
       : "Once you connect a space, Cotal checks whether Windows lets Codex agents use your sign-in." } : undefined;
   const connector = registry.all().find(ext => ext.kind === "connector" && ext.name === app.name) as Connector | undefined;
   if (!connector?.launchObstacle) return unchecked;
   try {
-    const found = connector.launchObstacle(), reason = typeof found?.reason === "string" ? found.reason.trim() : "";
-    return found && reason ? { reason, ...(found.setting === "windows-developer-mode" ? { setting: found.setting } : {}) } : undefined;
+    const says = await connector.launchObstacle(found), reason = typeof says?.reason === "string" ? says.reason.trim() : "";
+    if (!says || !reason) return undefined;
+    const command = Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? says.command : undefined;
+    return { reason, ...(says.setting === "windows-developer-mode" ? { setting: says.setting } : {}), ...(command ? { command } : {}) };
   } catch { return unchecked; }
 }
 
@@ -344,7 +347,8 @@ async function row(app: Declared, path: string, { verifiedCodexVersion, copy = a
     selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(programOf(app, app.requires[0]!, copy), path),
     signedIn(app, path, copy),
   ]);
-  const chats = await chatsOf(app, path), obstacle = obstacleOf(app, signed);
+  const programs = app.requires.flatMap(name => { const file = resolveOnPath(programOf(app, name, copy), env); return file ? [[name, file]] : []; });
+  const chats = await chatsOf(app, path), obstacle = await obstacleOf(app, signed, { resolvedBinaries: Object.fromEntries(programs), resolvedPath: path });
   const command = app.install?.signIn?.status[0];
   const executable = command && resolveOnPath(programOf(app, command, copy), { ...process.env, PATH: path });
   const signOut = !!command && !!executable && !copy.desktop && !desktopAppOf(command, executable) && !!accountLogout(app);

@@ -10,6 +10,7 @@ import { useState } from "react";
 import { applicationName, shownAgentName } from "../agents";
 import { suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
+import { Copy } from "../components/Copy";
 import { FixCard } from "../components/FixCard";
 import { Icon } from "../components/Icon";
 import { Mark, type Tone } from "../components/Mark";
@@ -69,6 +70,17 @@ function Logo({ item }: { item: AgentApp }) {
   );
 }
 
+/** A command for the person's own terminal. Cotal doesn't run it. */
+function Command({ title, value, name }: { title: string; value: string; name: string }) {
+  return (
+    <div className="grid justify-items-start gap-1.5">
+      <p>{title}</p>
+      <code className="font-mono text-xs break-all select-all">{value}</code>
+      <Copy value={value} name={name} />
+    </div>
+  );
+}
+
 function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   const app = useApp(), { replace, pages, choose, signedOut } = useStore(app.apps), operation = useOperation(appKey(item.name));
   useStore(app.facts);
@@ -119,8 +131,8 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
     }
   };
   const asks = !operation && action?.kind === "replace" && !item.pendingCodexUpdate && replace[name] !== undefined;
-  // The way to the setting gives way to whatever else goes on in the row. The reason then stands with the other lines.
-  const blocked = !operation && !asks && !spaces.length && obstacle?.setting ? obstacle : undefined;
+  // The way out gives way to whatever else goes on in the row. The reason then stands with the other lines.
+  const blocked = !operation && !asks && !spaces.length && (obstacle?.setting || obstacle?.command) ? obstacle : undefined;
   return (
     <Row name={title} id={`app-${name}`} title={<>{title}{item.maker && <span className="ml-2 font-normal text-muted-foreground">{item.maker}</span>}</>} media={<Logo item={item} />} operation={operation}
       instead={folder && <Button size="sm" onClick={() => void app.apps.openCodexFolder(item)}>Open folder</Button> || undefined}
@@ -160,7 +172,13 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         </div>
         : failed && older ? <p className="text-muted-foreground break-words">The older Codex is in {older}.</p>
         : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div>
-        : blocked ? (
+        : blocked?.command ? (
+          <div className="grid gap-3 rounded-lg bg-muted px-3 py-2.5">
+            <p>{blocked.reason}</p>
+            <Command title={`An administrator can allow it with this command in a terminal. ${blocked.command.effect} Then choose Check again.`} value={blocked.command.run} name={`Copy the command that allows it: ${title}`} />
+            <Command title="This takes it back:" value={blocked.command.undo} name={`Copy the command that takes it back: ${title}`} />
+          </div>
+        ) : blocked ? (
           <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
             <div className="min-w-0 flex-1 basis-56 space-y-1">
               <p>{blocked.reason}</p>
