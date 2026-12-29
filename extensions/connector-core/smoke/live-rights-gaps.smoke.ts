@@ -46,7 +46,8 @@ function open(name: string, checkedLive: boolean) {
   return { agent, asked, answer, transport, offered };
 }
 
-const until = async (reached: () => boolean, ms: number) => {
+/** Waits for a state, not for a time: the limit only ends a run in which it never comes. */
+const until = async (reached: () => boolean, ms = 20_000) => {
   const deadline = Date.now() + ms;
   while (!reached() && Date.now() < deadline) await delay(20);
   return reached();
@@ -59,15 +60,15 @@ for (const checkedLive of [false, true]) {
     const [starts, tagged] = session.offered();
     check(`A session that is ${checkedLive ? "" : "not "}checked live: ${label}`, reached && starts === true && tagged === tagsTool, { reached, starts, tagged });
   };
-  expect(`before any answer the tags tool is ${checkedLive ? "not offered" : "offered"}`, await until(() => session.asked.length > 1, 3_000), !checkedLive);
+  expect("before any answer the tags tool is offered", await until(() => session.asked.length > 1), true);
   session.answer(["spawn", "tags"]);
-  expect("an answer with tags offers the tags tool", await until(() => typeof rights() === "object", 6_000), true);
+  expect("an answer with tags offers the tags tool", await until(() => typeof rights() === "object"), true);
   session.answer(undefined);
-  expect(`a gap after it ${checkedLive ? "removes" : "keeps"} the tags tool`, await until(() => rights() === "unavailable", 3_000), !checkedLive);
+  expect("a gap after it keeps the tags tool", await until(() => rights() === "unavailable"), true);
   session.answer(["spawn"]);
-  expect("an answer without tags removes the tags tool", await until(() => typeof rights() === "object", 6_000), false);
+  expect("an answer without tags removes the tags tool", await until(() => typeof rights() === "object"), false);
   session.answer(undefined);
-  expect("a gap after that does not bring it back", await until(() => rights() === "unavailable", 3_000), false);
+  expect("a gap after that does not bring it back", await until(() => rights() === "unavailable"), false);
   session.transport(false);
 }
 
@@ -79,43 +80,45 @@ const gaps = (asked: number[]) => asked.slice(1).map((at, i) => at - asked[i]!);
 /** The host stays silent for six questions and answers from then on. */
 async function lateAnswer() {
   const tagTool = () => late.offered()[1];
-  await until(() => late.asked.length >= 6, 15_000);
+  await until(() => late.asked.length >= 6);
   late.answer(["spawn"]);
   const signIn = tagTool();
-  const heard = await until(() => typeof sessionLiveRights(late.agent) === "object", 12_000);
+  const heard = await until(() => typeof sessionLiveRights(late.agent) === "object");
   const without = tagTool();
   late.answer(["spawn", "tags"]);
-  const given = await until(() => tagTool() === true, 1_000);
+  const given = await until(() => tagTool() === true);
   late.answer(["spawn"]);
-  const taken = await until(() => tagTool() === false, 1_000);
+  const taken = await until(() => tagTool() === false);
   const pause = gaps(late.asked)[5];
   check("A host that begins to answer is heard at the next question after the long pause, and the tool list follows it from then on",
     signIn === true && heard && without === false && given && taken && pause! >= 7_500, { signIn, heard, without, given, taken, pause });
 }
 const lateHeard = lateAnswer();
-const seven = await until(() => idle.asked.length >= 7 && checked.asked.length >= 7, 25_000);
+const seven = await until(() => idle.asked.length >= 7 && checked.asked.length >= 7, 40_000);
 const last = [idle, checked].map(({ asked }) => gaps(asked)[5]!);
 check("Without an answer an idle session waits longer each time, and a session that is checked live at most five seconds",
   seven && last[0]! >= 7_500 && last[1]! >= 4_500 && last[1]! < 7_000, { idle: gaps(idle.asked), checked: gaps(checked.asked) });
 
 await lateHeard;
 
+/** Returns how often the session has asked since it connected again. */
 async function reconnect(session: typeof idle) {
   session.transport(false);
   await delay(50);
   const before = session.asked.length;
   session.transport(true);
-  await delay(1_500);
-  return session.asked.length - before;
+  return () => session.asked.length - before;
 }
-const again = await Promise.all([idle, checked].map(reconnect));
-check("After a reconnect an idle session asks once and keeps its long pause; a session that is checked live starts over", again[0] === 1 && again[1]! >= 3, again);
+const [idleAsked, checkedAsked] = await Promise.all([reconnect(idle), reconnect(checked)]);
+const startsOver = await until(() => idleAsked() >= 1 && checkedAsked() >= 3, 10_000);
+check("After a reconnect an idle session asks once and keeps its long pause; a session that is checked live starts over",
+  startsOver && idleAsked() === 1, { idle: idleAsked(), checked: checkedAsked() });
 idle.answer(["spawn", "tags"]);
 await reconnect(idle);
-const answered = typeof sessionLiveRights(idle.agent) === "object";
+const answered = await until(() => typeof sessionLiveRights(idle.agent) === "object");
 const before = idle.asked.length;
 idle.answer(undefined);
-await delay(1_500);
-check("Once it had an answer, an idle session asks quickly again", answered && idle.asked.length - before >= 2, { answered, asked: idle.asked.length - before });
+const quickly = await until(() => idle.asked.length - before >= 2) && gaps(idle.asked).at(-1)! < 7_500;
+check("Once it had an answer, an idle session asks quickly again", answered && quickly, { answered, gaps: gaps(idle.asked) });
 for (const session of [idle, checked, late]) session.transport(false);
 finish();

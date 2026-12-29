@@ -51,7 +51,7 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
       if (rights && rights !== "unavailable") {
         answered = true;
         state.rights = { ...rights, scope: [...new Set(rights.scope)].sort() };
-        state.tagsInGap = !checkedLive && rights.scope.includes(TAGS_CAPABILITY);
+        state.tagsInGap = rights.scope.includes(TAGS_CAPABILITY);
       } else state.rights = rights === undefined && !agent.config.mediatedManagerIngress ? undefined : unread();
       const current = currentCapabilities(agent);
       if (!sameCapabilities(before, current) || wasUnavailable !== (state.rights === "unavailable")) change();
@@ -123,10 +123,10 @@ function currentCapabilities(agent: MeshAgent, config = agent.config): readonly 
   const native = state.bearer ?? [];
   const canUse = (capability: string) => (state.mediatedArtifacts && isFileCapability(capability)) || native.includes(capability);
   if (config?.mediatedManagerIngress) return live.filter(capability => isStartCapability(capability) || canUse(capability));
-  // Sessions on native Manager routes keep the start tools their standing bearer grants. While no answer comes, the tags tool stays
-  // if the last answer still had it and the session's calls are not checked live.
+  // Sessions on native Manager routes keep the start tools their standing bearer grants, and while no answer comes the tags tool,
+  // unless the last answer was without it.
   return [...live.filter(capability => !isStartCapability(capability) && canUse(capability)),
-    ...native.filter(capability => isStartCapability(capability) || (state.rights === "unavailable" && state.tagsInGap && capability === TAGS_CAPABILITY))];
+    ...native.filter(capability => isStartCapability(capability) || (state.rights === "unavailable" && state.tagsInGap !== false && capability === TAGS_CAPABILITY))];
 }
 
 export function currentToolConfig(agent: MeshAgent, config: AgentConfig): AgentConfig {
