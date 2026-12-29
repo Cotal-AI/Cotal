@@ -124,15 +124,16 @@ interface RunStartOptions {
   target?: Partial<RemoteManagedAgentEnrollmentRequest["target"]>;
 }
 type FixtureRequest = (actor: string, tokenHash: string, served?: string, target?: Partial<Record<keyof Target, unknown>>,
-  manager?: { instanceId?: string; managerLifecycleUid?: string }) => RemoteManagedAgentEnrollmentRequest;
+  manager?: { instanceId?: string; managerLifecycleUid?: string; owner?: string }) => RemoteManagedAgentEnrollmentRequest;
 export interface Rig {
   space: string; dir: string; owner: string; reg: LifecycleRegistry; handoffs: KV;
   /** The rig's own broker connection, address and space auth, for a cell that builds a shipped authority on them. */
   wire: { nc: NatsConnection; servers: string; auth: SpaceAuth };
   name(): string;
   take: AttestedWriteDeps["takeObservedSpawnRequest"];
-  parent(over?: Partial<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
-  start(parent: ActorRow, o?: { actor?: string; served?: boolean; association?: boolean; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
+  parent(over?: Partial<{ owner: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
+  /** A start that the instance `instanceId` of the parent's owner serves, and that instance's enrollment under it. */
+  start(parent: ActorRow, o?: { actor?: string; instanceId?: string; served?: boolean; association?: boolean; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
   admitRun(parent: ActorRow, opts?: { association?: boolean; delegation?: RunAdmission["delegation"] }): RunAdmission;
   startRun(admission: RunAdmission, opts?: RunStartOptions): Started;
   observeManagerGate: ObserveManagerGate;
@@ -141,7 +142,7 @@ export interface Rig {
   door(body: unknown, over?: Partial<AttestedWriteDeps>, plane?: { noHandoffKv?: true }): Promise<DoorAnswer>;
   prepareRetirement(dir: string, request: unknown, deprovision: ManagedRetirementDeps["deprovisionManagedFootprint"]): Promise<unknown>;
   /** Stock's own `enrollManagedAgent` over the same deps, with the durables it provisions made on the rig's broker. */
-  enroll(request: RemoteManagedAgentEnrollmentRequest, over?: Partial<AttestedWriteDeps>): Promise<RemoteManagedAgentEnrollmentResult>;
+  enroll(request: RemoteManagedAgentEnrollmentRequest, over?: Partial<AttestedWriteDeps>, as?: string): Promise<RemoteManagedAgentEnrollmentResult>;
   write(request: RemoteManagedAgentEnrollmentRequest, proposed?: Partial<AttestedWriteArgs["proposed"]>, over?: Partial<AttestedWriteDeps>): Promise<AttestedWriteResult>;
   /** One call of the single consume interface for a started spawn, with the same admission inputs the write builds. */
   hosted(s: Started, policy: unknown, over?: { parentHandoffKv?: KV }): Promise<HostedResult>;
@@ -347,7 +348,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     const base = { space, actor: MANAGER_ACTOR, instanceId: manager?.instanceId ?? INSTANCE, managerLifecycleUid: manager?.managerLifecycleUid ?? MANAGER_UID, identities };
     return {
       v: 1, kind: "manager-managed-agent-enrollment", ...base, requestId: `enroll${mintLifecycleUid()}`,
-      registrationProof: remoteManagerCurrentRegistrationProof(SECRET, owner, base as never, { registrationRevision: REVISION, processEpoch: EPOCH }),
+      registrationProof: remoteManagerCurrentRegistrationProof(SECRET, manager?.owner ?? owner, base as never, { registrationRevision: REVISION, processEpoch: EPOCH }),
       serveEpoch: EPOCH, target: { actor, tokenHash, ...DEFAULT_TARGET, ...target }, ...(served ? { spawn: { served } } : {}),
     } as unknown as RemoteManagedAgentEnrollmentRequest;
   };
@@ -424,12 +425,12 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
       }));
       return dispatchManagerAuthorityRequest(partialCtx({ dir: targetDir, ...retirement }), owner, { request });
     },
-    enroll: async (request, over = {}) => {
+    enroll: async (request, over = {}, as = owner) => {
       streamsReady ??= (async () => { await setupSpaceStreams({ servers: issuer.servers, space, creds: await mintCreds(issuer.auth, newIdentity(), "provisioner") }); })();
       await streamsReady;
       active.over = over;
       active.noKv = false;
-      return authority().enrollManagedAgent({ owner, scope: ["supervise"], request, sentinelCreds: "unused", agentBearerExchangeUrl: "http://127.0.0.1:9/unused" });
+      return authority().enrollManagedAgent({ owner: as, scope: ["supervise"], request, sentinelCreds: "unused", agentBearerExchangeUrl: "http://127.0.0.1:9/unused" });
     },
     door: async (body, over = {}, plane = {}) => {
       const url = await serveDoor();
@@ -440,8 +441,9 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     },
     parent: over => grantActor(dir, { owner, actor: name(), scope: PARENT_SCOPE, allowSubscribe: PARENT_ACL, allowPublish: PARENT_ACL, ...over }),
     start: async (parent, o = {}) => {
+      const { owner } = parent, instanceId = o.instanceId ?? INSTANCE;
       const caller: IssuedCaller = { owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
-      const subject = epRequestSubject(space, { route: { mode: "inst", instanceId: INSTANCE }, endpoint: "manager", command: "spawn", caller, nonce: mintLifecycleUid() });
+      const subject = epRequestSubject(space, { route: { mode: "inst", instanceId }, endpoint: "manager", command: "spawn", caller, nonce: mintLifecycleUid() });
       const staged = await issued.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, caller.actor, caller.uid)],
         permissions: { publish: { allow: { mode: "patterns", patterns: [subject, `cotal.${space}.>`] }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } } });
       await issued.release(staged, async () => {});
@@ -449,7 +451,7 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
       if (o.association !== false && occurrence) recordParentAdmission(dir, space, "spawn", subject, { ...occurrence, ceiling: ceilingOf(parent) });
       taken.set(subject, undefined);
       const secret = newActorToken(), actor = o.actor ?? name(), tokenHash = secret.tokenHash;
-      return { actor, tokenHash, actorToken: secret.actorToken, subject, request: requestFor(actor, tokenHash, o.served === false ? undefined : subject, o.target) };
+      return { actor, tokenHash, actorToken: secret.actorToken, subject, request: requestFor(actor, tokenHash, o.served === false ? undefined : subject, o.target, { instanceId, owner }) };
     },
     write: async (request, proposed = {}, over = {}) => {
       if (loaded.writeAttestedManagedChild === undefined) throw new FunctionAbsent();

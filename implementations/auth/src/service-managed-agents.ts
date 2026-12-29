@@ -2,7 +2,7 @@
  *  its verification, prepare-retirement, and the managed runtime check. */
 import { CotalEndpoint, patternInAllow, provisionAgentDurables, EpEnvelopeError, mintCreds, newIdentity, type readRunAdmission, mintLifecycleUid, type SpaceAuth, sameManagedGrantCustody, withIssuerSession, sessionTransferOf } from "@cotal-ai/core";
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
-import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
+import { assertRunDriver, authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, servedStartCaller, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
 import { sessionTransferReceiver } from "./session-transfer-names.js";
 import { SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, rollbackManagedActorIf, withManagedGrantTransaction, type ActorRow } from "./ledger.js";
@@ -190,7 +190,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
             heldRetry.allowSubscribe.every(channel => allowSubscribe.includes(channel)))) {
           throw new EpEnvelopeError("conflict", `managed agent "${t.actor}" is enrolled at lifecycle ${heldRetry.lifecycleUid} to read [${heldRetry.allowSubscribe.join(", ")}], and this retry reads [${allowSubscribe.join(", ")}]; prepare that lifecycle's retirement and enroll it again`);
         }
-        if (heldRetry) await assertRetriedStart(deps, heldRetry, r, handoffChild);
+        if (heldRetry) await assertRetriedStart(deps, heldRetry, r, owner, handoffChild);
         const proof = await authorizeHostedParent(deps, r.spawn?.served, handoffChild, spawner, grant, enabled);
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
@@ -353,14 +353,19 @@ export async function admitAndConsumeHostedParent(deps: HostedParentDeps, served
  *
  *  The start the grant came from answers with its own handoff. A start of its own has none: the first answer was lost,
  *  the agent was started again, and the token digest names the enrollment. Any other handoff under the start refuses it,
- *  and so does a start of another kind than the grant's, or of a run whose admission was revoked. */
+ *  and so does a start of another kind than the grant's, or of a run whose admission was revoked. A start that a first
+ *  enrollment could not name is refused before it is taken. */
 async function assertRetriedStart(deps: ManagedAgentDeps, held: Pick<ActorRow, "originalDelegation">,
-  { spawn, target }: RemoteManagedAgentEnrollmentRequest, child: unknown): Promise<void> {
-  const { space, parentHandoffKv: kv } = deps, origin = held.originalDelegation?.occurrence;
+  request: RemoteManagedAgentEnrollmentRequest, owner: string, child: unknown): Promise<void> {
+  const { spawn, target } = request, { space, parentHandoffKv: kv } = deps, origin = held.originalDelegation?.occurrence;
   const refusal = new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
+  if (origin && !(spawn && kv)) throw refusal;
+  if (!spawn) return;
+  const caller = servedStartCaller(request, spawn.served, owner);
+  if (spawn.runId !== undefined) assertRunDriver(spawn.runId, owner, caller);
   // The start is this enrollment's from here on and enrolls no second agent. The answer does not depend on it.
-  if (spawn) await deps.takeObservedSpawnRequest(spawn.served, target);
-  if (!spawn || !kv) { if (origin) throw refusal; return; }
+  await deps.takeObservedSpawnRequest(spawn.served, target);
+  if (!kv) return;
   const handoff = await readChildHandoff(kv, space, spawn.served, child).catch((e: unknown) => {
     throw new EpEnvelopeError("unavailable", `the record of this start could not be read, so nothing was changed; try again (${e instanceof Error ? e.message : String(e)})`);
   });

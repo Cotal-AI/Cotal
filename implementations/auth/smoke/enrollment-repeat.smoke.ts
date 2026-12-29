@@ -28,7 +28,7 @@ import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
 import { openLifecycleRegistry } from "../src/lifecycle-registry.js";
 import { authorizeChildHandoff } from "../src/managed-child-handoff.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
-import { buildRig, PARENT_ACL, PARENT_SCOPE, type Rig, type Started } from "./managed-attested-write.cells.js";
+import { buildRig, INSTANCE, PARENT_ACL, PARENT_SCOPE, type Rig, type Started } from "./managed-attested-write.cells.js";
 
 const { check, finish } = createSuite();
 type Request = RemoteManagedAgentEnrollmentRequest;
@@ -51,8 +51,8 @@ try {
   const registry = await openLifecycleRegistry(writer.nc, space, makeLedgerScannerOverConnection(writer.nc, space));
   const rig: Rig = await buildRig(writer.nc, space, dir, registry, { servers, auth });
 
-  const enroll = async (request: Request, over?: Parameters<Rig["enroll"]>[1]) => {
-    try { const { material } = await rig.enroll(request, over); return { uid: material.lifecycleUid, material, message: "" }; }
+  const enroll = async (request: Request, over?: Parameters<Rig["enroll"]>[1], as?: string) => {
+    try { const { material } = await rig.enroll(request, over, as); return { uid: material.lifecycleUid, material, message: "" }; }
     catch (e) { return { code: e instanceof EpEnvelopeError ? e.code : (e as Error).name, message: (e as Error).message }; }
   };
   const row = (actor: string) => findManagedActor(dir, rig.owner, actor);
@@ -78,7 +78,11 @@ try {
     const before = await records(), uid = row(actor)?.lifecycleUid, answer = await enroll(request, over);
     check(`${what} is refused, and nothing changes`, answer.code === code && text.test(answer.message) && (uid === undefined || !("uid" in answer)) && await records() === before, answer);
   };
-  const HANDOFF = /does not match the admitted child handoff/;
+  const HANDOFF = /does not match the admitted child handoff/, NOT_SERVED = /must name a manager spawn request served on this instance/,
+    NOT_OWNED = /asked for by a caller of the manager's own owner/, NOT_THE_RUNS = /was not sent by run \S+ driver/;
+  /** What the host reads about the Manager `instanceId` of `owner`. */
+  const gateOf = (owner: string, instanceId: string): Parameters<Rig["enroll"]>[1] =>
+    ({ observeManagerGate: async (id) => ({ ...(await rig.observeManagerGate(id))!, principal: remoteManagerServePrincipal(owner, instanceId) }) });
 
   console.log("A. a start repeated after a lost answer");
   {
@@ -115,11 +119,10 @@ try {
     await refused("the first start with less to post to", first.actor, { ...first.request, target: { ...target, allowPublish: ["general"] } }, "conflict", HANDOFF);
     await refused("the first start from another life of the Manager", first.actor,
       { ...rig.requestFor(first.actor, first.tokenHash, first.subject, target, { managerLifecycleUid: mintLifecycleUid() }) }, "conflict", HANDOFF);
-    await refused("the first start as a workflow run's", first.actor, { ...first.request, spawn: { served: first.subject, runId: `run-${mintLifecycleUid()}` } }, "conflict", HANDOFF);
+    await refused("the first start as a workflow run's", first.actor, { ...first.request, spawn: { served: first.subject, runId: `run-${mintLifecycleUid()}` } }, "permission-denied", NOT_THE_RUNS);
     const grant = JSON.stringify(row(first.actor)), secret = await enroll((await next()).request);
     check("a start with another secret is refused while the agent holds its grant", secret.code === "conflict" && /is enrolled at lifecycle/.test(secret.message) && JSON.stringify(row(first.actor)) === grant, secret);
-    const elsewhere = mintLifecycleUid(), own = await next();
-    const gate: Parameters<Rig["enroll"]>[1] = { observeManagerGate: async (id) => ({ ...(await rig.observeManagerGate(id))!, principal: remoteManagerServePrincipal(rig.owner, elsewhere) }) };
+    const elsewhere = mintLifecycleUid(), own = await rig.start(parent, { actor: first.actor, instanceId: elsewhere }), gate = gateOf(rig.owner, elsewhere);
     await refused("a repeat by another Manager that knows the digest", first.actor,
       rig.requestFor(first.actor, first.tokenHash, own.subject, target, { instanceId: elsewhere }), "conflict", /under another custody/, gate);
     const unread = new Proxy(rig.handoffs, { get: (kv, member) => {
@@ -128,6 +131,20 @@ try {
       return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(kv) : value;
     } }) as KV;
     await refused("a repeat while the handoffs cannot be read", first.actor, under(await next(), first), "unavailable", /could not be read, so nothing was changed; try again/, { parentHandoffKv: unread });
+    // The host sees the starts of every Manager and every owner. A start that is not this Manager's stays free for its own agent.
+    const other = `u_${"w".repeat(26)}`, naming = (s: Started): Request => ({ ...first.request, spawn: { served: s.subject } });
+    const sibling = await rig.start(parent, { instanceId: elsewhere });
+    await refused("a repeat under a start that another Manager serves", first.actor, naming(sibling), "permission-denied", NOT_SERVED);
+    const siblings = await enroll(sibling.request, gate);
+    check("that start then enrolls its own agent", siblings.uid !== undefined && row(sibling.actor)?.lifecycleUid === siblings.uid, siblings);
+    const stranger = await rig.start(rig.parent({ owner: other }));
+    await refused("a repeat under a start of another owner", first.actor, naming(stranger), "permission-denied", NOT_OWNED);
+    const strangers = await enroll(stranger.request, gateOf(other, INSTANCE), other);
+    check("that start then enrolls its own agent, for its own owner", strangers.uid !== undefined && findManagedActor(dir, other, stranger.actor)?.lifecycleUid === strangers.uid, strangers);
+    const foreign = await rig.start(rig.parent({ owner: other }));
+    await refused("a first enrollment under a start of another owner", "newcomer", rig.requestFor("newcomer", newActorToken().tokenHash, foreign.subject), "permission-denied", NOT_OWNED);
+    const foreigners = await enroll(foreign.request, gateOf(other, INSTANCE), other);
+    check("and it leaves that start to its own agent too", foreigners.uid !== undefined && row("newcomer") === undefined, foreigners);
     check("after all that the repeated start is still answered", (await enroll(under(await next(), first))).uid === uid);
   }
 
@@ -174,6 +191,10 @@ try {
     check("the run's own next start of that helper is answered at the same lifecycle, and nothing is recorded", answer.uid !== undefined && again.uid === answer.uid && await records() === before, again);
     const person = await lost(starter);
     await refused("a repeat under a start that a person made", first.actor, under(await rig.start(starter, { actor: first.actor }), first), "conflict", HANDOFF);
+    const theirs = await rig.start(starter);
+    await refused("a repeat that calls a person's start the run's", first.actor, { ...first.request, spawn: { served: theirs.subject, runId: run.runId } }, "permission-denied", NOT_THE_RUNS);
+    const own = await enroll(theirs.request);
+    check("that start then enrolls the person's agent", own.uid !== undefined && row(theirs.actor)?.lifecycleUid === own.uid, own);
     await refused("a repeat under another run's start", first.actor, next(rig.admitRun(starter)), "conflict", HANDOFF);
     await refused("a person's start repeated under a run's start", person.first.actor, under(rig.startRun(run, { actor: person.first.actor }), person.first), "conflict", HANDOFF);
     await refused("a repeat of a run the host has no admission for", first.actor, next(), "conflict", HANDOFF, { readRunStarterAdmission: async () => undefined });

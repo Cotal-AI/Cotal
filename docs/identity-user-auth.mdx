@@ -654,8 +654,8 @@ spawn as a `details` entry of kind `ai.cotal.auth.agent-lifecycle-held`, with th
 
 When the answer to an enrollment is lost, start the agent again the same way as the first time: same
 persona with the same access, same options, same caller. The manager repeats its enrollment, and the
-host answers with the lifecycle it gave the agent the first time. A workflow run's helper is refused
-once its run was revoked.
+host answers with the lifecycle it gave the agent the first time. After the agent was started again, a
+workflow run's helper is refused once its run was revoked.
 
 An enrollment that is repeated for an agent that is being ended, and that asks for channels to read,
 gets a 409 too, also from the stock auth service:
