@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 57;
+const EXPECTED_CELLS = 63;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -638,6 +638,84 @@ try {
     const oneHourOn = await passAt(122);
     check("an upload of another daemon keeps its blocks until this one has held the lease for an hour without a break, also when it was seen before that; a new bind under the same hold does not start the hour again",
       seenFirst === 0 && whileAway === 0 && backAgain.every((n) => n === 0) && keptAway === 3 && oneHourOn === 1 && (await stored(awayDigest, onTheOther)) === 0, { seenFirst, whileAway, backAgain, keptAway, oneHourOn });
+
+    {
+      // Uploads of this daemon during which the lease goes to another one and comes back. Three chunks fill blocks 0; 1 and 2; 3 and 4.
+      const leaving = async (seed: number) => {
+        const all = bytesOf(300_000, seed), digest = sha(all), uploadId = await beginLarge(alice, all.byteLength, digest);
+        return {
+          digest, uploadId, commit: () => refusal(commitLarge(alice, uploadId)),
+          part: (seq: number) => refusal(large.putChunk(s)(ctx(alice, { uploadId, seq, data: Buffer.from(all.subarray(seq * 100_000, (seq + 1) * 100_000)).toString("base64") }))),
+        };
+      };
+      const away = async (meanwhile: () => Promise<unknown> = async () => {}) => { await binder.quiesce("the lease goes to another daemon"); await meanwhile(); s = scope(); };
+      const removedBy = (uploadId: string) => sweepOnce({ space, objects, kv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: Date.now, holdsUpload: (id) => id !== uploadId }, longAgo);
+
+      const lost = await leaving(82), lostSent = [await lost.part(0), await lost.part(1)];
+      await away(() => removedBy(lost.uploadId));
+      const lostNext = await lost.part(2), lostLeft = await stored(lost.digest, lost.uploadId), lostCommit = await lost.commit();
+      check("an upload whose blocks another daemon removed while it held the lease takes no further chunk, so none of its blocks stays behind, and it can't be committed",
+        lostSent.every((x) => x === "ok") && /not-executed/.test(lostNext) && /begin a new one/.test(lostNext) && lostLeft === 0 && /"not-found"/.test(lostCommit) && !(await metaPresent(lost.digest)), { lostSent, lostNext, lostLeft, lostCommit });
+
+      const full = await leaving(84), fullSent = [await full.part(0), await full.part(1), await full.part(2)];
+      await away(() => removedBy(full.uploadId));
+      const fullCommit = await full.commit();
+      check("an upload that had every block before another daemon removed them is refused at its commit, and no record names it",
+        fullSent.every((x) => x === "ok") && /not-executed/.test(fullCommit) && /were removed while another files service/.test(fullCommit) && !(await metaPresent(full.digest)), { fullSent, fullCommit });
+
+      const intact = await leaving(83), intactSent = [await intact.part(0)];
+      await away();
+      intactSent.push(...await Promise.all([intact.part(1), intact.part(2)]));
+      const intactCommit = await intact.commit();
+      if (intactCommit === "ok") await confirm(alice, "team.large", intact.digest);
+      check("an upload that lost no block while another daemon held the lease takes the chunks sent at once after that in their order, commits, and opens with the same bytes",
+        intactSent.every((x) => x === "ok") && intactCommit === "ok" && sha(await fetchAll(bob, "team.large", intact.digest)) === intact.digest, { intactSent, intactCommit });
+
+      // Block 2 is on its way when the hold ends. The other daemon removes blocks 0 and 1, and only then it lands.
+      const { putBlock: putNow, holdsBlock } = objects.uploads;
+      let landLate = (): void => {}, onTheWay = (): void => {};
+      const lateLanding = new Promise<void>((r) => { landLate = r; }), sentLate = new Promise<void>((r) => { onTheWay = r; });
+      const crossed = await leaving(85), crossedSent = [await crossed.part(0)];
+      objects.uploads.putBlock = async (digest, id, index, block, guard) => {
+        if (index !== 2) return putNow(digest, id, index, block, guard);
+        guard("block 2");
+        onTheWay();
+        await lateLanding;
+        return putNow(digest, id, index, block, () => {});
+      };
+      const underWay = crossed.part(1);
+      await sentLate;
+      for (let t = 0; t < 5_000 && (await stored(crossed.digest, crossed.uploadId)) < 2; t += 10) await wait(10);
+      await away(() => removedBy(crossed.uploadId));
+      const following = crossed.part(2);
+      await wait(50);
+      landLate();
+      crossedSent.push(await underWay, await following);
+      objects.uploads.putBlock = putNow;
+      const crossedLeft = await stored(crossed.digest, crossed.uploadId), crossedCommit = await crossed.commit();
+      check("a block that lands after its hold of the lease ended does not stand for the blocks before it: the upload is over, nothing is sent after that block, and no record names it",
+        crossedSent[0] === "ok" && /"outcome":"unknown"/.test(crossedSent[1]!) && /not-executed/.test(crossedSent[2]!) && crossedLeft === 1 && crossedCommit !== "ok" && !(await metaPresent(crossed.digest)), { crossedSent, crossedLeft, crossedCommit });
+      await objects.uploads.remove(crossed.digest, crossed.uploadId, () => {});
+
+      // The store does not answer the question once.
+      let silent = 0;
+      objects.uploads.holdsBlock = async (digest, id, index) => { if (silent-- > 0) throw new Error("no answer from the store"); return holdsBlock(digest, id, index); };
+      const asked = await leaving(86), askedSent = [await asked.part(0), await asked.part(1)];
+      await away();
+      silent = 1;
+      askedSent.push(await asked.part(2), await asked.part(2));
+      const askedCommit = await asked.commit();
+      check("a chunk that comes while the store does not say whether the earlier blocks are there is refused not-executed and keeps the upload, which takes the same chunk again and commits",
+        askedSent[0] === "ok" && askedSent[1] === "ok" && /"unavailable"/.test(askedSent[2]!) && /not-executed/.test(askedSent[2]!) && askedSent[3] === "ok" && askedCommit === "ok", { askedSent, askedCommit });
+
+      const waited = await leaving(87), waitedSent = [await waited.part(0), await waited.part(1), await waited.part(2)];
+      await away();
+      silent = 1;
+      const waitedCommits = [await waited.commit(), await waited.commit()];
+      objects.uploads.holdsBlock = holdsBlock;
+      check("a commit that comes while the store does not say it is refused not-executed and keeps the upload, and the same commit goes through later",
+        waitedSent.every((x) => x === "ok") && /"unavailable"/.test(waitedCommits[0]!) && /not-executed/.test(waitedCommits[0]!) && waitedCommits[1] === "ok", { waitedSent, waitedCommits });
+    }
 
     // A commit cut between its reservation and its record, by a daemon that is gone.
     const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");
