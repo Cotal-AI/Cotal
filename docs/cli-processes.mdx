@@ -638,6 +638,16 @@ without treating an option's value as another command word.
 
 ## daemon [#daemon]
 
+On Linux and Windows the service keeps a folder for Node's [module compile
+cache](https://nodejs.org/docs/latest-v22.x/api/module.html#modulenablecompilecachecachedir), so that
+later `cotal` commands don't compile the program again: `~/.cotal/compile-cache/cotal-<version>`
+(`%LOCALAPPDATA%\Cotal\compile-cache\cotal-<version>` on Windows). Only the service makes this folder. It
+keeps those of the last three versions and removes older ones. A command uses the folder only while
+nobody but your account can write to it, and on Windows only when Cotal is installed in your own
+profile. In any other case, with `COTAL_HOME` set to another folder, and on macOS, a command starts
+without it. `NODE_DISABLE_COMPILE_CACHE=1` turns it off, `NODE_COMPILE_CACHE` names a folder of your
+own instead, and you can delete the folder at any time.
+
 Daemon command discovery does not load the Manager implementation. Computer vitals sampling and
 hosted Manager registration cleanup load their Manager helpers when those operations run.
 
@@ -661,7 +671,8 @@ automatic updates.
 
 `cotal daemon status` includes an Updates section in human output and an optional `update`
 object in JSON and desktop status replies. Its fields are `current`, `latest`, `lastCheck`,
-`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. On Windows, `windowsPause`
+`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. `nextAttempt` is there
+only while automatic updates are on. On Windows, `windowsPause`
 is there while an interrupted update pauses automatic updates, with that update's `version`. The channel is `npm` for
 standalone installations and `desktop` for the app's bundled runtime. Desktop runtimes keep registry
 checks, report `automatic` as false and say in `lastResult` that Cotal Desktop updates the service.

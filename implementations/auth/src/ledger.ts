@@ -710,13 +710,14 @@ type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string;
  *  with the secret hash and custody REQUIRED — and never shadowing an interactive row. Takes the
  *  managed-grant lock for this one write; a caller that must decide on a read first uses
  *  {@link withManagedGrantTransaction} instead. A strict reduction pinned to the current row and
- *  lifecycle uses the take-away-only writer. Pinned rights-only edits that add and remove
- *  rights are refused. Adding an explicit `spawn` under `admin` or `run` rechecks
- *  admission because `spawn` uses distinct owner-mode grants. */
+ *  lifecycle uses the take-away-only writer. An ordinary edit that adds and removes rights
+ *  checks the whole proposed row against the starter before writing. Adding an explicit `spawn`
+ *  under `admin` or `run` rechecks admission because `spawn` uses distinct owner-mode grants. */
 export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginChannelsEnabled = false, expected?: ActorRow | null): ActorRow {
   return withManagedGrantTransaction(dir, (tx) => {
     if (expected && row.lifecycleUid && row.lifecycleUid === expected.lifecycleUid && row.parent === expected.parent) {
       const current = expectedManagedGrant(dir, { ...row, lifecycleUid: row.lifecycleUid }, expected);
+      if (current.eventPayloads === false && row.eventPayloads === undefined) row = { ...row, eventPayloads: false };
       const cut = pinnedGrantCut(current, row, pluginChannelsEnabled);
       if (cut) return writeManagedRestriction(dir, current, cut);
     } else assertStoredGrant(dir, "managed-agent", row, expected);
@@ -745,15 +746,7 @@ function pinnedGrantCut(current: ActorRow, input: ManagedGrantInput, pluginChann
   if (next.eventPayloads !== undefined && next.eventPayloads !== false)
     throw new EpEnvelopeError("bad-request", "An event payload restriction must be false.");
   if (next.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
-  if (!grantCutWithin(current, next, pluginChannelsEnabled)) {
-    // Admin and run can delegate spawn, but adding the word adds distinct owner-mode rows.
-    if (next.scope.includes("spawn") && !current.scope.includes("spawn") &&
-        (current.scope.includes("admin") || current.scope.includes("run")) &&
-        grantCutWithin({ ...current, scope: [...current.scope, "spawn"] }, next, pluginChannelsEnabled)) return undefined;
-    if (!grantCutWithin(next, current, pluginChannelsEnabled))
-      throw new EpEnvelopeError("permission-denied", "A managed grant edit cannot add and remove rights at the same time.");
-    return undefined;
-  }
+  if (!grantCutWithin(current, next, pluginChannelsEnabled)) return undefined;
   // Mode-dependent cuts still go through admission; enabling split rails can change their reach.
   if (grantCutWithin(next, current, pluginChannelsEnabled) || !grantCutWithin(current, next)) return undefined;
   assertManagedRestriction(current, next);
