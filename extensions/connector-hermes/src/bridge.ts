@@ -327,7 +327,7 @@ function deskFrame(sock: Socket, frame: Record<string, unknown>, desk: ReturnTyp
 /** Bind the bridge's shared tool surface. The frame arguments have not been validated against
  *  the published descriptor yet. Refuse unmodelled keys here before entering its correlation.
  *
- *  `cotal_inbox` takes the caller's `peek`, and the bridge adds `scope: "pull-only"`: a pull of quiet
+ *  `cotal_inbox` takes the caller's arguments, and the bridge adds `scope: "pull-only"`: a pull of quiet
  *  traffic cannot race the connector's automatic per-turn delivery ack, and a peek clears nothing. */
 function bridgeTools(agent: MeshAgent, config: AgentConfig) {
   const specs = new Map<string, CotalToolSpec>(cotalToolSpecs(config, "hermes").map((s) => [s.name, s]));

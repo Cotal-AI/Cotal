@@ -13,5 +13,10 @@ export const MODEL_REFUSALS: ReadonlyMap<string, (model: string) => string> = ne
   [OPENCODE_MODEL_MISSING, (model: string) => `OpenCode doesn't offer model ${JSON.stringify(model)} in this agent's folder. To see models, run \`cotal models -H opencode\` (model)`],
   [OPENCODE_SIGNED_OUT, (model: string) => `${signedOutSentence(model)} (model)`],
 ]);
+export const OPENCODE_UNLOADED = "OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting";
+export const OPENCODE_NOT_RECOVERED = "OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting";
+/** Why the plugin ends an agent that was running, each on a line of its own. The launcher repeats these sentences and no other
+ *  line of the server's output. */
+export const SEAT_ENDINGS: readonly string[] = [OPENCODE_UNLOADED, OPENCODE_NOT_RECOVERED];
 /** Let the launcher stop its server and report the boot failure before the manager settles. */
 export const OPENCODE_READINESS_TIMEOUT_MS = opencodeBootTimeoutMs(1) + 5_000;

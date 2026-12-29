@@ -143,7 +143,8 @@ export interface Orientation {
   presence: { live: boolean; detail?: string };
   status: PresenceStatus;
   attention: AttentionMode;
-  unread: { total: number };
+  /** Every message waiting in the inbox, and how many of them are old channel posts. */
+  unread: { total: number; history: number };
   /** A factual map from intent → tool. Not a prescribed sequence. */
   actions: { read: string; replyChannel: string; replyPrivate: string; askRole: string };
 }
@@ -267,9 +268,15 @@ export function buildOrientation(
     presence: presenceLiveness(agent, read),
     status: agent.status,
     attention: agent.attention,
-    unread: { total: agent.inboxCount() },
+    unread: { total: agent.inboxCount(), history: agent.inboxPending().filter((i) => i.backlog).length },
     actions: { ...MESH_ACTIONS },
   };
+}
+
+/** The unread count, with old channel posts counted apart so that they don't look like new mail. */
+function unreadLine({ total, history }: Orientation["unread"], inbox: boolean): string {
+  if (!history) return String(total);
+  return `${total - history} new, ${history} history${inbox ? ' (cotal_inbox with discard: "history" clears those from your inbox without showing them)' : ""}`;
 }
 
 /** Render the card as compact, glanceable text — the view the model reads. */
@@ -320,7 +327,7 @@ export function renderOrientation(o: Orientation): string {
     `  • status: ${honestStatus(o.status)} · attention: ${o.attention}`,
     `  • peers present: ${o.peers.present} — ${o.peers.summary}`,
     `  • presence view: ${o.presence.live ? "live" : `NOT LIVE — ${o.presence.detail}`}`,
-    `  • unread: ${o.unread.total}`,
+    `  • unread: ${unreadLine(o.unread, tools.has("cotal_inbox"))}`,
   );
   const actions = ([
     ["read", o.actions.read], ["reply on a channel", o.actions.replyChannel],

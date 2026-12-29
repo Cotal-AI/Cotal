@@ -516,7 +516,7 @@ function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise
  *  carries them. */
 async function runFor(spec: CotalToolSpec, c: GatewayConnection, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
   const result = await spec.run(c.agent, c.config, parseToolArgs(spec, args), { signal });
-  if (spec.name === "cotal_inbox" && !args.peek && !signal.aborted) mentionsOf(c.agent).count = 0;
+  if (spec.name === "cotal_inbox" && !args.peek && !args.discard && !signal.aborted) mentionsOf(c.agent).count = 0;
   return result;
 }
 
