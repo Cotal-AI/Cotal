@@ -383,6 +383,9 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "$KV.cotal_auth_d32m.agentlinkchildadmitted.*",
     "$KV.cotal_auth_d32m.agentlinkchildreleased.*",
     "$KV.cotal_auth_d32m.agentlinkchildconsumed.*",
+    // The one-time marks of live requests: the issuer's claim per caller lifecycle and the receiver's per target lifecycle.
+    "$KV.cotal_auth_d32m.liveclaim.*.*",
+    "$KV.cotal_auth_d32m.liverecv.*.*",
     "$JS.API.DIRECT.GET.EPC_d32m.cotal.d32m.epc.>",
     "$JS.API.DIRECT.GET.EPC_d32m",
     "$JS.API.STREAM.INFO.KV_cotal_admission_d32m",
@@ -416,6 +419,15 @@ const FIXTURE: Record<string, { publish: string[]; subscribe: string[] }> = {
     "cotal.d32m.ep.v1.one.manager.spawn.>",
     "cotal.d32m.ep.inst.manager.*.spawn.>",
     "cotal.d32m.ep.one.manager.spawn.>",
+    // Read-only witness of a saved session's transfer requests (SPEC 13.22), on both rails: the issuer sees that the caller asked.
+    "cotal.d32m.ep.v1.inst.manager.*.chat-receive.>",
+    "cotal.d32m.ep.v1.one.manager.chat-receive.>",
+    "cotal.d32m.ep.inst.manager.*.chat-receive.>",
+    "cotal.d32m.ep.one.manager.chat-receive.>",
+    "cotal.d32m.ep.v1.inst.manager.*.chat-send.>",
+    "cotal.d32m.ep.v1.one.manager.chat-send.>",
+    "cotal.d32m.ep.inst.manager.*.chat-send.>",
+    "cotal.d32m.ep.one.manager.chat-send.>",
   ] },
   "auth-barrier": { publish: [
     "$JS.API.INFO",
