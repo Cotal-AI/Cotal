@@ -1,6 +1,7 @@
 /**
  * How a hosted Manager reads the account's application PATH from Bash as the login shell: a quick one answers at once, a slow one is read
- * once however many ask, and what it says follows, one that never ends is given up, and none outlives the process that asked.
+ * once however many ask, and what it says follows, one that breaks gives none and says why, one that never ends is given up, and none
+ * outlives the process that asked.
  *
  * Run: pnpm smoke:account-path-read
  */
@@ -39,6 +40,19 @@ try {
   const [whole, same] = [await ("rest" in one ? one.rest : undefined), await ("rest" in two ? two.rest : undefined)];
   check("what it says follows, for everybody who asked", !!whole && names(whole) && whole === same, { whole, same });
   check("two questions start one login shell", shells().length === 1, shells());
+
+  for (const [what, text, reason] of [
+    ["ends with an error", "exit 7", /the login shell exited with status 7\./],
+    ["starts another program instead", "exec true", /the read failed\./],
+    ["prints more than 64 KiB", "head -c 70000 /dev/zero | tr '\\0' x", /the login shell printed more than 64 KiB while starting\./],
+  ] as const) {
+    profile(text);
+    const quick = await accountApplicationPath();
+    check(`one that ${what} gives no PATH and says why`, "unavailableReason" in quick && reason.test(quick.unavailableReason) && !quick.rest, quick);
+    profile(`sleep 2\n${text}`);
+    const slow = await accountApplicationPath(), last = await ("rest" in slow ? slow.rest : undefined);
+    check(`and so does a slow one that ${what}`, !!last && "unavailableReason" in last && reason.test(last.unavailableReason) && !last.rest && shells().length === 1, { slow, last });
+  }
 
   profile("sleep 317");
   const hung = await accountApplicationPath(), since = Date.now(), end = await ("rest" in hung ? hung.rest : undefined);
