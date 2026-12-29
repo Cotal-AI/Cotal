@@ -33,6 +33,7 @@ import {
 import type { ParentAdmission } from "./managed-parent-edge.js";
 import { runParentAdmissionKey } from "./managed-parent-admission.js";
 import { ledgerAuthorizeGrant } from "./ledger.js";
+import { admittingCommand } from "./session-transfer-names.js";
 import { assertCurrentManagerRegistration } from "./retained-manager-validation.js";
 
 /** The live manager gate the host observes for itself. A null answer is an absent registration. */
@@ -66,7 +67,8 @@ export async function authorizeRemoteManagedAgentEnrollment(
  *  helper on its own behalf and is its parent. With one, the parent is the caller this host saw
  *  publish that exact subject, so the request names no one: the broker forge-locks the caller in
  *  the subject. A run's spawn is delegated by the run's starter, and its admission's delegation
- *  bounds it as well. A subject this host did not observe, or already answered, is refused. */
+ *  bounds it as well. A subject this host did not observe, or already answered, is refused. A name of a
+ *  saved session's transfer takes the same way for the request of its own command (SPEC 13.22). */
 export async function resolveRemoteSpawner(args: {
   request: RemoteManagedAgentEnrollmentRequest;
   owner: string;
@@ -76,17 +78,19 @@ export async function resolveRemoteSpawner(args: {
   takeObserved: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readAdmission: (runId: string) => Promise<RunAdmission | undefined>;
 }): Promise<{ parent: string; proof?: ParentAdmission; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
-  const r = args.request;
+  const r = args.request, command = admittingCommand(r);
   if (r.spawn === undefined) return { parent: principalKey(args.owner, r.actor).key };
   const parsed = parseEpSubject(r.spawn.served);
   if (!r.spawn.served.startsWith(`cotal.${r.space}.`) || parsed === null || parsed.plane !== "request" || parsed.endpoint !== "manager"
-    || parsed.command !== "spawn" || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
-    throw new EpEnvelopeError("permission-denied", "a hosted enrollment's spawn must name a manager spawn request served on this instance");
+    || parsed.command !== command || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
+    throw new EpEnvelopeError("permission-denied", `a hosted enrollment's spawn must name a manager ${command} request served on this instance`);
   if (!(await args.takeObserved(r.spawn.served, r.target)))
     throw new EpEnvelopeError("permission-denied", "the issuing host did not observe this spawn request within its window, or it was taken by another enrollment (SPEC 13.6)");
   const caller = parsed.caller;
   if (caller.owner !== args.owner)
     throw new EpEnvelopeError("permission-denied", "a helper is enrolled only for a spawn asked for by a caller of the manager's own owner");
+  // A transfer's name is no agent, so it records no parent admission to hand on.
+  if (command !== "spawn") return { parent: principalKey(caller.owner, caller.actor).key };
   if (r.spawn.runId === undefined) return { parent: principalKey(caller.owner, caller.actor).key,
     ...(isIssuedCaller(caller) ? { proof: { caller, occurrence: { kind: "issued-spawn", subject: r.spawn.served } } } : {}) };
   const runId = r.spawn.runId;

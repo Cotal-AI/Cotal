@@ -12,6 +12,14 @@ export const SEAT_ATTRIBUTION_ENV: ReadonlySet<string> = new Set([
   "COTAL_HOME",
 ]);
 
+/** Forward the seat's allow-listed environment while keeping private host variables out of Codex. */
+export function codexChildEnv(source: NodeJS.ProcessEnv, home: string): Record<string, string> {
+  const env: Record<string, string> = { CODEX_HOME: home };
+  for (const [k, v] of Object.entries(source))
+    if (v !== undefined && (!k.startsWith("COTAL_") || SEAT_ATTRIBUTION_ENV.has(k)) && k !== "CODEX_HOME") env[k] = v;
+  return env;
+}
+
 /**
  * Write the capability token fail-closed.
  *

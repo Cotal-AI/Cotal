@@ -191,7 +191,7 @@ try {
   holdReads();
   const errored = fire({
     type: "session.error",
-    properties: { sessionID: A, error: { name: "APIError", data: { message: "upstream returned 500", statusCode: 500, isRetryable: true } } },
+    properties: { sessionID: A, error: { name: "APIError", data: { message: '500 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', statusCode: 500, isRetryable: true } } },
   }).then(() => "returned" as const);
   const errorArm = await Promise.race([errored, sleep(600).then(() => "in flight" as const)]);
   check("barrier:the error arm is still in flight while the terminal's position read is held", errorArm === "in flight", errorArm);
@@ -209,8 +209,8 @@ try {
   // The failed turn says why in presence (SPEC §6), so no observer sees a bare idle for it.
   const failedPresence = otto();
   const { since: failedSince, ...failure } = failedPresence?.condition ?? { since: undefined };
-  check("condition:the failed turn reads idle with OpenCode's own error name and message as its condition",
-    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "failed", source: "APIError", message: "upstream returned 500" }) && typeof failedSince === "number",
+  check("condition:the failed turn reads idle with OpenCode's own error name and HTTP status as its condition",
+    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "failed", source: "APIError", message: "The turn failed (500)." }) && typeof failedSince === "number",
     { status: failedPresence?.status, condition: failedPresence?.condition });
 
   // ---- Turn 2: a real turn, then a USER ABORT. Not a failure, and the control that says so.
@@ -219,6 +219,10 @@ try {
   await sleep(2_000);
 
   await busy(A);
+  await fire({ type: "session.status", properties: { sessionID: A, status: { type: "retry", attempt: 1, message: "key sk-made-up-4f1c refused", next: Date.now() + 1_000 } } });
+  let retrying = otto();
+  for (let i = 0; i < 25 && !retrying?.activity?.startsWith("retrying"); i++, await sleep(200)) retrying = otto();
+  check("retrying:a call OpenCode tries again shows only that", retrying?.status === "working" && retrying.activity === "retrying", retrying);
   await fire({
     type: "session.error",
     properties: { sessionID: A, error: { name: "MessageAbortedError", data: { message: "The operation was aborted" } } },
@@ -232,8 +236,8 @@ try {
   await fire({ type: "question.asked", properties: { id: "que_1", sessionID: A, questions: [{ question: "Which color?", header: "Color", options: [{ label: "Red" }] }] } });
   let asking = otto();
   for (let i = 0; i < 25 && asking?.status !== "waiting"; i++, await sleep(200)) asking = otto();
-  check("waiting:an open question reads waiting, with its header as the activity",
-    asking?.status === "waiting" && asking.activity === "Color", { status: asking?.status, activity: asking?.activity });
+  check("waiting:an open question reads waiting, and its activity carries none of the question",
+    asking?.status === "waiting" && asking.activity === "question", { status: asking?.status, activity: asking?.activity });
   await fire({ type: "question.rejected", properties: { sessionID: A, requestID: "que_1" } });
 
   // ---- Turn 3: a turn that ends on `session.idle`, the same barrier on the other arm.
@@ -373,6 +377,28 @@ try {
   await fire({ type: "session.idle", properties: { sessionID: A } });
   await sleep(2_500);
 
+  // ---- Turn 10: stopped, and nobody announced the stop. Turn 11 starts 100 ms later and has written to the
+  // session by then, so the seat settles turn 10 while turn 11 runs. Turn 11 is then cut with the project.
+  const aborted = (): Promise<void> => fire({ type: "session.error", properties: { sessionID: A, error: { name: "MessageAbortedError", data: { message: "Aborted" } } } });
+  content.set(A, [...(content.get(A) as unknown[]), ...turn(A, 10)]);
+  await part(A);
+  await sleep(2_000);
+  await busy(A);
+  const stopped = aborted();
+  await sleep(100);
+  content.set(A, [...(content.get(A) as unknown[]), ...turn(A, 11)]);
+  await busy(A);
+  await stopped;
+  await part(A);
+  await sleep(2_500);
+  check("stopped:the turn that started right after the stop reads working", otto()?.status === "working", otto()?.status);
+  void aborted();
+  await hooks.dispose!();
+  await sleep(2_500);
+  const { since: cutSince, ...cut } = otto()?.condition ?? { since: undefined };
+  check("cut:the turn cut with the project reads failed, with no error name OpenCode never gave",
+    JSON.stringify(cut) === JSON.stringify({ code: "failed", message: "OpenCode closed the project during this turn." }) && typeof cutSince === "number", otto()?.condition);
+
   // ---- Read the whole stream back from the broker and grade it as an ORDER.
   const reader = new CotalEndpoint({
     space: SPACE, servers, card: { name: "Reader", kind: "agent", id: "reader" }, channels: [CHANNEL],
@@ -426,6 +452,8 @@ try {
   const nextStart = (from: number): number => seen.findIndex((e, i) => i > from && e.type === "RUN_STARTED");
   const earlyCloses = closesBetween(a7i, nextStart(a7i));
   const a9i = idx((e) => e.text.includes("answer-9"));
+  const a10i = idx((e) => e.text.includes("answer-10"));
+  const a11i = idx((e) => e.text.includes("answer-11"));
   const s8 = nextStart(a7i);
   const emptyCloses = closesBetween(s8, nextStart(s8));
 
@@ -458,10 +486,15 @@ try {
     s8 >= 0 && a9i >= 0 && nextStart(s8) >= 0 && nextStart(s8) < a9i, { s8, next: nextStart(s8), a9i });
   check("empty:and that run closed exactly once, as the error",
     emptyCloses.length === 1 && emptyCloses[0]?.type === "RUN_ERROR", emptyCloses);
-  check("empty:the turn after it closed exactly once, as a finish", a9i >= 0 && closesBetween(a9i, -1).length === 1 && closesBetween(a9i, -1)[0]?.type === "RUN_FINISHED", closesBetween(a9i, -1));
+  check("empty:the turn after it closed exactly once, as a finish", a9i >= 0 && closesBetween(a9i, a10i).length === 1 && closesBetween(a9i, a10i)[0]?.type === "RUN_FINISHED", closesBetween(a9i, a10i));
+  const stoppedCloses = closesBetween(a10i, a11i), cutCloses = closesBetween(a11i, -1);
+  check("stopped:the stop closed its own turn once, as a finish, ahead of the turn that started after it",
+    a10i >= 0 && a11i > a10i && stoppedCloses.length === 1 && stoppedCloses[0]?.type === "RUN_FINISHED", { a10i, a11i, stoppedCloses });
+  check("cut:that next turn stayed open until the project closed, and closed once, as the error with no code",
+    cutCloses.length === 1 && cutCloses[0]?.type === "RUN_ERROR" && !cutCloses[0].code, cutCloses);
 
   // ---- Cell count, because a harness that threw early would DELETE cells rather than fail them.
-  const EXPECTED = 31;
+  const EXPECTED = 36;
   check(`every cell ran - ${EXPECTED} expected, a cell that vanishes is invisible without this`,
     pass + fail === EXPECTED, `${pass + fail} cells reported`);
 

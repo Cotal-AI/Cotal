@@ -4,20 +4,13 @@
 // `runAgentBearerEntry` before it loads anything else.
 import { readFileSync } from "node:fs";
 import { parseCommandArgs, type Command, type ParsedArgs } from "@cotal-ai/core/command";
-import { isCredentialTransportUrl } from "@cotal-ai/core/loopback";
 import { writePrivateRecord } from "@cotal-ai/core/secret-fs";
 import { assertLifecycleToken } from "@cotal-ai/core/subjects";
 import type { AgentAuthHealth } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, conversationDeviceKeyPath, conversationResumeToken } from "@cotal-ai/workspace/conversation-resume";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { exchangeWithRetry, failureCode, type ExchangeLimits } from "./exchange-retry.js";
-import { exchangeRateLimit, readAuthResponseJson } from "./response-json.js";
+import { agentExchangeUrl, exchangeAgentToken, type AgentExchangeFailure } from "./agent-exchange.js";
 import { loadAuthServiceInfo } from "./store-file.js";
-
-// Callers kill this command after 30 s by default, so both attempts and the pause fit inside 28.
-const EXCHANGE_LIMITS: ExchangeLimits = {
-  attemptMs: 15_000, budgetMs: 28_000, minLeftMs: 5_000, waitMs: () => 1_000 + Math.random() * 1_000, retryAfterCapSeconds: 10,
-};
 
 /** Record one `agent-bearer` attempt in the manager-composed health file, 0o600 and never through a
  *  symlink ({@link writePrivateRecord}). */
@@ -25,18 +18,10 @@ export function writeAgentAuthHealth(path: string, state: "ok" | "failed", reaso
   writePrivateRecord(path, JSON.stringify({ state, at: new Date().toISOString(), ...(reason ? { reason } : {}) } satisfies AgentAuthHealth));
 }
 
-// Keep the diagnosis from both current and older authorities, without their operator instructions.
-function missingSpawnerDiagnosis(reason: string | undefined, actor: string, space: string): string | undefined {
-  const missing = /^agent "([A-Za-z0-9_]+)": spawner "[A-Za-z0-9_]+\.[A-Za-z0-9_]+"(?: \(an ancestor\))? is no longer granted(?=[. ]|$)/.exec(reason ?? "");
-  if (missing?.[1] !== actor) return reason;
-  return `${missing[0]}. Renewal requires that spawner's grant in space ${JSON.stringify(space)}.`;
-}
-
 /** `cotal agent-bearer` — the ONE thing a spawned user-mode agent execs to refresh its auth: read
  *  its spawn-time secret from the 0600 token file, exchange it at the space's auth service (agent
- *  grant type), print the fresh bearer to STDOUT, exit. Machine-facing: stdout carries the bearer
- *  and NOTHING else; every failure is a stderr sentence + exit 1 (the endpoint surfaces it as a
- *  loud "error" event and retries). A rate-limited exchange is the one exception: stdout carries
+ *  grant type), print the fresh bearer to STDOUT, exit. Failures report a stderr sentence and exit 1;
+ *  an exchange with no HTTP response also prints `exchange-unanswered`. A rate-limited exchange prints
  *  `retry-after <seconds>`, the exit is 2, and the endpoint waits that long before it runs this
  *  again. The secret rides a file, never argv (ps-visible) or env. */
 async function runAgentBearer(args: ParsedArgs): Promise<void> {
@@ -79,20 +64,9 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
     }
     const remote = v["exchange-url"];
     let exchangeUrl: string;
-    let headers: Record<string, string> = { "content-type": "application/json" };
+    let headers: Record<string, string> | undefined;
     if (remote) {
-      let u: URL;
-      try { u = new URL(remote); }
-      catch { throw new Error(`agent-bearer: --exchange-url is not a URL (got ${JSON.stringify(remote)})`); }
-      // Match the remote-registration and enrollment transport rule: HTTPS, except a loopback HTTP
-      // literal where the actor token never leaves this machine. Names such as localhost get no
-      // exception because name resolution chooses where the credential goes.
-      if (!isCredentialTransportUrl(u))
-        throw new Error(`agent-bearer: --exchange-url must be https://, except for a loopback HTTP literal (got ${u.protocol}//) - the actor token must never cross plaintext off this machine`);
-      u.pathname = `${u.pathname.replace(/\/$/, "")}/exchange`;
-      u.search = "";
-      u.hash = "";
-      exchangeUrl = u.toString();
+      exchangeUrl = agentExchangeUrl(remote, "--exchange-url");
     } else {
       const info = loadAuthServiceInfo(dir!);
       // Proof required: only `alive` counts as running. The old two-state probe called EPERM dead, so
@@ -108,43 +82,21 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
       if (svc !== "alive" || info === undefined)
         throw new Error(`agent-bearer: the user-auth service for space "${space}" is not running - restart it with \`cotal up\``);
       exchangeUrl = `${info.url}/exchange`;
-      headers = { ...headers, authorization: `Bearer ${info.cap}` };
+      headers = { authorization: `Bearer ${info.cap}` };
     }
-    const requestBody = JSON.stringify({
-      owner,
-      actor,
-      actorToken,
-      ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}),
+    const token = await exchangeAgentToken({
+      exchangeUrl, headers, space, ...(remote ? {} : { local: true as const }),
+      body: { owner, actor, actorToken, ...(managerCall ? { view: "manager-caller", ...(managerInstance !== undefined ? { managerInstanceId: managerInstance } : {}) } : {}) },
+    }).catch(async (e: Error & AgentExchangeFailure) => {
+      // The endpoint that runs this reads the wait here and does not run it again before then.
+      const line = e.unanswered ? "exchange-unanswered" : e.retryAfterSeconds !== undefined ? `retry-after ${e.retryAfterSeconds}` : undefined;
+      if (line !== undefined) await new Promise<void>((resolve, reject) => {
+        process.stdout.write(`${line}\n`, error => error ? reject(error) : resolve());
+      });
+      throw e;
     });
-    let res: Response;
-    try {
-      res = await exchangeWithRetry((signal) => fetch(exchangeUrl, { method: "POST", headers, redirect: "manual", body: requestBody, signal }), EXCHANGE_LIMITS);
-    } catch (e) {
-      const reason = [e instanceof Error ? e.message : String(e), failureCode(e)].filter((part) => part !== undefined).join(": ");
-      throw new Error(
-        remote
-          ? `agent-bearer: the pinned exchange did not answer at ${exchangeUrl} (${reason})`
-          : `agent-bearer: the user-auth service did not answer at ${exchangeUrl.replace(/\/exchange$/, "")} (${reason}) - restart it with \`cotal up\``,
-      );
-    }
-    if (res.status >= 300 && res.status < 400)
-      throw new Error(`agent-bearer: the pinned exchange answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so an HTTPS pin cannot walk the actor token onto plaintext or another host`);
-    if (!res.ok) {
-      const body = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { error?: string };
-      const limited = exchangeRateLimit(res.status, body, actor);
-      if (limited) {
-        // The endpoint that runs this reads the wait here and does not run it again before then.
-        process.stdout.write(`retry-after ${limited.retryAfterSeconds}\n`);
-        throw Object.assign(new Error(`agent-bearer: ${limited.message}; ${limited.remedy}`), { exitCode: 2 });
-      }
-      const detail = res.status === 401 ? missingSpawnerDiagnosis(body.error, actor, space) : body.error;
-      throw new Error(`agent-bearer: exchange refused: ${detail ?? `HTTP ${res.status}`}`);
-    }
-    const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string };
-    if (typeof out.token !== "string" || !out.token)
-      throw new Error("agent-bearer: the auth service's exchange returned no token - its build may be stale; restart it with `cotal up`");
     health("ok");
-    process.stdout.write(`${out.token}\n`);
+    process.stdout.write(`${token}\n`);
   } catch (e) {
     health("failed", e instanceof Error ? e.message : String(e));
     throw e;

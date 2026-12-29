@@ -387,6 +387,8 @@ export class CotalEndpoint extends EventEmitter {
     if (!this.lifecycle.stopped && this.lifecycle.reestablishing && !this.lifecycle.rebuildPromise) this.reconnection.kickBackoff();
   }
 
+  retryAfterManagerRecovery(): boolean { return this.credentials.retryAfterManagerRecovery(() => this.retryNow()); }
+
   /** Manual reconnect: retire the current connection and rebuild without stopping. Only
    *  already-sent endpoint requests can keep their reply waits for up to five seconds. Serialized via
    *  {@link EndpointReconnect.rebuild}, and interruptible — if a backoff is in flight, kick it so the attempt
@@ -1294,12 +1296,23 @@ export class CotalEndpoint extends EventEmitter {
     return this.durableBackstop.narrowGrantedReads(target, readGrant, opts);
   }
 
+  /** Privileged: restore reads in the committed grant within the mint-time ceiling.
+   *  `"retiring"` is a final refusal. Do not retry it.
+   *  A throw means unconfirmed: keep the edit pending and call again. */
+  async restoreGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"restored" | "absent" | "retiring"> {
+    return this.durableBackstop.restoreGrantedReads(target, readGrant, opts);
+  }
+
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
   async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
     return this.durableBackstop.aclForOwner(owner, lifecycleUid);
+  }
+
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return this.durableBackstop.lifecycleRetired(owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's

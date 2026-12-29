@@ -362,7 +362,8 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
 lists every owner's. A person's own view that carries `spawn` also carries
-[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+[`harness-sessions`](control-discovery.mdx#harness-sessions) and the two commands of a
+[session transfer](control-discovery.mdx#session-transfer) there, which no managed agent's or
 operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
@@ -371,11 +372,11 @@ on its own; `reopen` acquires again and re-checks every pin.
 
 A person's own signed-in web or terminal session can use every one of these commands under the
 conditions this page gives. A Manager-started agent can list and edit labels with its own credential
-using `cotal_tags` or a direct Auth call. Every start in its chain must be an issued spawn up to a
-live, signed-in session of the same owner. The agent and each link need `tags` and channel read
-access. A batch omits channels the agent or a link cannot read and refuses the whole call if the
-chain fails or a link lacks `tags`. A started agent cannot use `label-purge`. Connected chats and
-agents started by a run cannot use these commands.
+using `cotal_tags` or a direct Auth call. Every start in its chain must be an issued spawn or a start by
+a workflow run, up to a live, signed-in session of the same owner. The agent and each link need
+`tags` and channel read access. A batch omits channels the agent or a link cannot read and refuses
+the whole call if the chain fails or a link lacks `tags`. A started agent cannot use `label-purge`.
+Connected chats cannot use these commands.
 
 For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
 sentinel credential, and the registered broker and TLS settings. A started agent connects with its own

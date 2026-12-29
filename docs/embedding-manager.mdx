@@ -370,10 +370,12 @@ and asks the auth service for the decision at
 `@cotal-ai/auth`) with the `Bearer <cap>` from `auth-service.json` and only `{ owner, request }`. That
 door has the managed retirement door's guards, derives the caller's scope from the local ledger rather
 than the body, checks the manager gate and registration proof in-process, and answers
-`{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. `attested` is true only
-for an enrollment of a served issued spawn with no run, whose recorded parent admission matches the
-caller's current grant. Reading it prepares, claims and writes nothing, and a host that predates the field
-leaves it out, which reads as false. `parent` is the ledger
+`{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. A served issued spawn or
+an admitted workflow run's spawn can be attested when its recorded parent admission matches the
+starter's current grant and the name is free or already held by this start. `attested: true` means
+the start has recorded proof for an attested enrollment; the agent's permission to use tags is
+checked again on every call. Reading `attested` does not prepare a handoff, claim a UID or write a
+grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
 principal the helper is bounded by: the caller the auth service saw send the manager's `spawn`
 request, the run's starter for a run's spawn, or the manager. The door refuses a target wider than
 that parent's grant. It counts a list the target leaves out as empty, so the platform fills such a
@@ -395,9 +397,20 @@ name-only enrollment. Read `state` outside `found`: if any step is `"unknown"`, 
 request and the same `lifecycleUid`, which answers `wrote: false` for an exact replay and holds for any
 other change. If every step is `true` or `false`, the refusal is terminal for that attempt: provision
 nothing, release the reservation and start again with a new spawn. A `state` that is missing or
-malformed counts as unknown. A refusal with `code: "unavailable"` answers 503 and is read by the same
-rule: a claim, a consume or a write that did not complete leaves its step `"unknown"`, and a host with
-no child handoff store leaves every step `false`. An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
+malformed counts as unknown. A refusal with `code: "unavailable"` answers 503. A claim, consume or
+write that did not complete leaves its step `"unknown"`, and a host with no child handoff store leaves
+every step `false`. If the store doesn't answer the first read of the run's admission, the door also
+answers 503 (a missing or damaged admission answers 403).
+Without `commit`, the body is `{ error }` and the spawn stays reserved for this helper: ask again
+with the same `target.actor` and `target.tokenHash`, because the door refuses any other. With `commit`,
+`observationTaken` is `"unknown"`, so retry once with the same request and `lifecycleUid`. With `commit`,
+the door also checks the start again while it admits the handoff. If that check fails or can't be read,
+the answer is 412 with `handoffPrepared`, `handoffAdmitted` and `handoffReleased` `"unknown"`. Retry once
+as well. Neither of these two refusals claims the UID, consumes the handoff or writes the row, so a
+refused retry is terminal as above when its `uidClaimed`, `handoffConsumed`, `rowWritten` and
+`pinWritten` are all `false`. If any of them is `true` or `"unknown"`, the retry got further: handle its
+`state` by the rule above, with the same request and `lifecycleUid`.
+An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
 being unavailable. If provisioning fails after a commit, retire the agent through the managed
 retirement door.
 
@@ -407,18 +420,37 @@ lists depend on that link: its exchange no longer issues the `tags` capability, 
 replacement occurrence of the same parent does not restore it. The agent keeps its read and post
 access and its role. An agent with no recorded edge keeps its rights.
 
-A trusted host can remove rights from an attested managed grant with
-`narrowAttestedManagedChild(dir, target, expected, restriction)` from `@cotal-ai/auth`.
+A grant can name the event channel of another person's agent and still give only the activity there,
+without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
+one managed agent's row. `read(owner, actor)` returns the current row of a starter, or `undefined`. A host
+that lists access can mark them the way `cotal actor list` does, with `(activity only)`.
+
+A trusted host can remove rights from an ordinary, attested or linked managed grant with
+`narrowManagedActor(dir, target, expected, restriction)` from `@cotal-ai/auth`.
 It requires the full current row and the exact owner, actor and lifecycle UID. The host authorizes
-the change before calling it. Omitted fields stay as they are; `role: null` removes the role.
+the change before calling it. A cut does not recheck the starter chain. Omitted fields stay as they
+are; `role: null` removes the role. `narrowManagedActor` refuses any increase, including an edit that
+adds and removes rights. A concrete event channel owned by someone else must already appear in the
+read list as written. A wildcard does not grant its structured payloads. The existing
+`narrowAttestedManagedChild` entry point remains available for unlinked attested grants.
+For ordinary, linked and attested grants, every scope kept by a cut must already appear word for
+word in the stored row. A cut can replace `artifacts` with `artifacts-read`.
 If the cut also removes the retained role's `role:<name>` scope, it must explicitly remove the role.
 The immutable admission edge and the grant occurrence stay the same. Replaying the enrollment
 can return only the persisted narrower grant. The call does not evict broker connections. For
 trusted history reads, pass a fresh read of the narrowed lifecycle to `narrowGrantedReads`.
-Use this writer only where all readers support restricted rows. Older readers refuse their row
-version: one such row can stop the space's ledger listing and old code cannot revoke that row.
-Deploy readers that support restricted rows everywhere before the first write, and keep that
-version as the rollback floor.
+Before using `narrowManagedActor` or making a pinned reduction through `grantManagedActor`, upgrade
+every reader of the ledger. Both paths record the restriction revision, including on an ordinary
+managed grant. Older readers can refuse such rows during lookup, listing and revocation. Keep a
+version that supports these rows as the rollback floor.
+For an ordinary managed grant, `grantManagedActor` checks the whole proposed row against the starter
+when a pinned edit both adds and removes rights. A write that adds rights starts a new grant
+occurrence. If the starter check refuses the addition, the edit writes nothing, and the host can
+send the removal alone without rechecking the starter. An edit pinned to the current grant of the
+same lifecycle and starter keeps a stored `eventPayloads: false` when the field is omitted.
+`grantManagedActor` still rechecks the starter when a channel edit reduces access only in the
+space's current routing mode, or when adding `spawn` to a grant that holds only `admin` or `run`
+as its authority to spawn. An explicit `spawn` adds owner-mode grants.
 
 A cut changes only the named lifecycle. Cut affected descendants deepest first, including their
 trusted-history ACLs, then cut their starter. A descendant can otherwise retain access on a live

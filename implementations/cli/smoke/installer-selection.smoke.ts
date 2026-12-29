@@ -238,6 +238,7 @@ try {
   const sameNode = spawnSync("/bin/sh", ["-x", npmLauncher, "--version"], { env: projectEnv, encoding: "utf8", timeout: 10_000 });
   assert.equal(sameNode.status, 0, output(sameNode));
   assert.equal(sameNode.stdout.trim(), "cotal-ai 0.0.0");
+  assert.match(sameNode.stderr, /^\++ export COTAL_NPM_COMMAND=1$/m, "the npm marker is exported before the launch");
   assert.match(sameNode.stderr, /^\++ exec node .* --version$/m, "the trace includes the CLI launch");
   assert.doesNotMatch(sameNode.stderr, /^\++ (?:.*\/)?node --version$/m, "the recorded Node on PATH needs no version probe");
   rmSync(pathNode);

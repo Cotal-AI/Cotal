@@ -25,32 +25,36 @@ import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } 
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
   displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
-  resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
+  EpEnvelopeError, resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, contractDigest, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
-  type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
-  type RunStatusView, type EndpointReply, type RemoteManagedAgentEnrollmentRequest,
+  type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult, type RemoteRunRevokeResult,
+  type RunAdmission, type RunStatusView, type EndpointReply, type RemoteManagedAgentEnrollmentRequest,
   registry, RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost,
   identityFromCreds, credsFromJwt,
   CotalEndpoint, type Connector, type LaunchOpts, type RuntimeProvider, type AgentHandle,
-  runDriverCaller, epRequestSubject,
+  runDriverCaller, epRequestSubject, mintConnectionEvictorCreds, mintMembershipObserverCreds, type IssuedCaller,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import {
   deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, loadOwnerSecret, startAuthService,
-  findManagedActor, grantManagedActor, newActorToken, revokeManagedActor, ledgerActorSourceIsLive,
+  findManagedActor, grantManagedActor, newActorToken, revokeActor, revokeManagedActor, ledgerActorSourceIsLive,
   loadCalloutAuth,
   VERIFY_ENROLLMENT_PATH,
   type AuthServiceHandle,
 } from "../src/index.js";
 import { openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
+import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
+import { captureGrantOccurrence, readParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
+import { assertWithinRunDelegation, SpawnerGrantRefusal } from "../src/ledger.js";
 import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from "../../manager/src/index.js";
 import * as remote from "../../manager/src/remote-authority.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
+import { startDeliveryService } from "../../delivery/src/index.js";
 import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
 import { decode, encodeUser, type AuthorizationRequest, type AuthorizationResponse } from "@nats-io/jwt";
 import { fromCurveSeed, fromPublic, fromSeed } from "@nats-io/nkeys";
-import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey } from "@cotal-ai/workspace";
 import { decodeJwt } from "jose";
 import { decodeDisplayLabelRecord } from "../../../packages/core/src/display-label-record.js";
 
@@ -86,12 +90,63 @@ const names = [
   "U1 the signerless Manager becomes ready while its run inventory credential is pending",
   "an enrolled child with verified original delegation adds a display label and the stored record names it as an agent",
   "U1 a run's helper wider than the grant its admission froze is refused with one message and status 403 on the verify door and on enrollment",
+  "U1 a run's helper gets its starter's file permission, and after the starter loses some of it only what is left",
+  "U1 a run whose starter lost its capabilities, or was revoked, starts no helper, also when it asks for less",
+  "U1 a run starts a helper only while its starter, an agent or a person, may start one",
+  "a helper that stays after its run completed can label only a readable channel until its starter grant changes",
+  "label authority for a workflow helper walks through the starting agent to the person's original grant",
+  "a run with no parent record enrolls a helper without a label-authorizing edge",
+  "a helper whose run was revoked can edit until its starter is revoked; a fresh starter grant does not restore access",
+  "a run needs an issued caller and recorded delegation to prove its helper's parent",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
   try { await fn(); pass++; console.log(`  ✓ ${names[index]}`); }
   catch (error) { fail++; console.error(`  ✗ FAIL: ${names[index]}`); console.error(error instanceof Error ? error.message : "unknown failure"); }
 }
+
+await cell(38, async () => {
+  const space = "proof-fixture", runId = "run-fixture", instanceId = mintLifecycleUid();
+  const owner = `u_${"a".repeat(26)}`;
+  const caller: EpCaller = { owner, actor: "starter", uid: mintLifecycleUid() };
+  const issued: IssuedCaller = { ...caller, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
+  const delegation = { scope: ["tags"], allowSubscribe: ["general"], allowPublish: [] };
+  const admission: RunAdmission = {
+    version: 1, space, endpoint: "manager", runId, instanceId, caller: issued, admittedAt: Date.now(),
+    ceiling: { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } },
+    provenance: { kind: "issued", ref: { space, ...issued }, resolvedRevision: 1 },
+  };
+  const served = epRequestSubject(space, { route: { mode: "inst", instanceId }, endpoint: "manager", command: "spawn",
+    caller: runDriverCaller(runId, owner), nonce: mintLifecycleUid() });
+  const request: RemoteManagedAgentEnrollmentRequest = {
+    v: 1, kind: "manager-managed-agent-enrollment", space, actor: "manager", instanceId,
+    managerLifecycleUid: mintLifecycleUid(), requestId: mintLifecycleUid(), registrationProof: `sha256:${"a".repeat(64)}`, serveEpoch: 1,
+    identities: { supervisor: { id: "fixture-supervisor" }, executor: { id: "fixture-executor" },
+      serve: { id: "fixture-serve" }, goalWriter: { id: "fixture-goals" }, sessionLedger: { id: "fixture-sessions" } },
+    target: { actor: "helper", tokenHash: "a".repeat(64) }, spawn: { served, runId },
+  };
+  const resolve = (entry: RunAdmission) => resolveRemoteSpawner({ request, owner, takeObserved: async subject => subject === served,
+    readAdmission: async id => id === runId ? entry : undefined });
+  const delegated = { ...admission, delegation };
+  const withStarter: RunAdmission = { ...delegated, starter: { kind: "person", id: owner } };
+  for (const entry of [delegated, withStarter]) {
+    const admitted = await resolve(entry);
+    assert.equal(admitted.parent, `${owner}.${caller.actor}`);
+    assert.deepEqual(admitted.proof, { caller: issued,
+      occurrence: { kind: "run-admission", runId, admissionDigest: runParentAdmissionKey(entry) } });
+    assert.deepEqual(admitted.run?.delegation, delegation);
+  }
+  const legacy = await resolve(admission);
+  assert.equal(legacy.proof, undefined);
+  const bound = legacy.run;
+  assert.ok(bound);
+  assert.deepEqual(bound.delegation, { scope: [], allowSubscribe: [], allowPublish: [] });
+  assert.throws(() => assertWithinRunDelegation(bound.runId, bound.starter, bound.delegation,
+    { owner, actor: "helper", scope: ["tags"], allowSubscribe: [], allowPublish: [] }), SpawnerGrantRefusal);
+  const unissued = await resolve({ ...delegated, caller, provenance: { kind: "operator", by: "fixture", reason: "local run" } });
+  assert.equal(unissued.proof, undefined);
+});
+
 const fx = await startHostedAuthFixture("u1", 1);
 const a = fx.accounts[0]!;
 const { publicKey, privateKey } = await generateKeyPair("EdDSA");
@@ -105,6 +160,7 @@ const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))
 const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise", "tags"], allowSubscribe: [">"], allowPublish: [">"] });
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" }).setSubject("u1-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 let service: AuthServiceHandle | undefined;
+let delivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
 let manager: Manager | undefined;
 let signedObserver: NatsConnection | undefined;
 const signed = new Map<string, Record<string, unknown>>();
@@ -136,6 +192,8 @@ const state = remote.loadOrCreateRemoteManagerIdentity(join(fx.dir, "mgr"), a.sp
 // injection at a real pause, not an authored run status or a copied interpreter.
 const drives = new Map<string, import("@cotal-ai/core").RunHostDrive>();
 const mediators = new Map<string, import("@cotal-ai/core").RunHostPlanes>();
+/** The enrollment request the manager sent for each helper, as a host platform would send it again. */
+const enrollments = new Map<string, RemoteManagedAgentEnrollmentRequest>();
 const realHost = registry.resolve<RunHost>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 registry.unregister(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
 const observingHost: RunHost = { ...realHost, drive: (planes, request, mediator) => {
@@ -148,7 +206,7 @@ registry.register(observingHost);
 async function post<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
   const result = await response.json() as T & { error?: string };
-  if (!response.ok) throw new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`);
+  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`), { status: response.status });
   return result;
 }
 const authority = (request: import("@cotal-ai/core").RemoteManagerAuthorityRequest) => post<RemoteManagerAuthorityMaterial>("/manager-service-authority", { idpToken, request });
@@ -158,6 +216,79 @@ async function dial(actor: string, actorToken?: string, nonce = mintLifecycleUid
   conns.push(nc);
   return { nc, nonce, token: exchange.token };
 }
+
+type LabelCommand = "label-add" | "label-list";
+type StoredLabel = { seq: number; bytes: Buffer; value: unknown };
+type LabelSession = {
+  ask(command: LabelCommand, channel: string, tag?: string): Promise<EndpointReply>;
+  read(channel: string): Promise<StoredLabel | undefined>;
+};
+
+function agentToken(root: string, actor: string, uid: string): string {
+  return readFileSync(agentLifecycleSecretFilePaths(root, a.space, actor, uid).actorToken, "utf8");
+}
+
+async function withLabelSession(root: string, actor: string, uid: string, commands: LabelCommand[], use: (session: LabelSession) => Promise<void>) {
+  const actorToken = agentToken(root, actor, uid);
+  const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
+  const opts = standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false });
+  const child = await connect({ ...opts, servers: fx.servers, reconnect: false });
+  try {
+    const caller = { owner, actor, uid };
+    const issued = await registryListingCaller(child, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+    assert.ok(issued);
+    const labels = await resolveService(child, a.space, "auth", caller, { commands });
+    const stream = displayLabelStream(a.space), bucket = displayLabelBucket(a.space);
+    const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
+      dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed }, label: "smoke:attested-label-reader",
+      grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+    try {
+      const jsm = await jetstreamManager(reader.nc);
+      await use({
+        ask: async (command, channel, tag) => (await invokeCommand(child, a.space, labels, command,
+          { channel, ...(tag !== undefined && { tag }) }, { caller: issued, noInstanceRepair: true })).reply,
+        read: async channel => {
+          const stored = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.channel.${channel}` })
+            .catch(error => { if (!isStreamNotFound(error) && !isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
+          return stored ? { seq: stored.seq, bytes: Buffer.from(stored.data), value: stored.json() } : undefined;
+        },
+      });
+    } finally { await reader.close(); }
+  } finally { await child.close(); }
+}
+
+async function addAndCheckLabel(session: LabelSession, actor: string, uid: string, parentUid: string, channel: string, tag: string,
+  version = 1, labels = [tag]) {
+  const reply = await session.ask("label-add", channel, tag);
+  assert.ok(reply.ok, JSON.stringify(reply));
+  assert.deepEqual(reply.data, { channel, labelVersion: version, status: "stored" });
+  const stored = await session.read(channel);
+  assert.ok(stored, `${channel}: no stored label record`);
+  const record = decodeDisplayLabelRecord(stored.value, a.space, channel);
+  assert.ok(typeof record !== "string", `stored record does not decode: ${record}`);
+  assert.ok(record.audit.operation === "add" && record.audit.principal);
+  const { generation, ...principal } = record.audit.principal;
+  assert.match(generation ?? "", /^[0-9a-f]{32}$/);
+  assert.deepEqual(principal, { kind: "agent", owner, actor, uid });
+  assert.notEqual(principal.uid, parentUid);
+  assert.deepEqual({ channel: record.channel, labels: record.labels, version: record.version, operation: record.audit.operation, tag: record.audit.tag },
+    { channel, labels, version, operation: "add", tag });
+  return stored;
+}
+
+function expectLabelRefusal(reply: EndpointReply): void {
+  assert.equal(reply.ok, false);
+  assert.deepEqual(reply.error, { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." });
+  assert.equal(reply.data, undefined);
+}
+
+async function checkLabelRefusals(session: LabelSession, channel: string, tag: string, stored?: StoredLabel) {
+  expectLabelRefusal(await session.ask("label-add", channel, tag));
+  assert.deepEqual(await session.read(channel), stored);
+  expectLabelRefusal(await session.ask("label-list", channel));
+  assert.deepEqual(await session.read(channel), stored);
+}
+
 try {
   await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   // Passive auth-account witness. The native signed, sealed response is decoded without modifying
@@ -187,6 +318,15 @@ try {
   } });
   await signedObserver.flush();
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false } });
+  // A helper's retirement ends only once this service has checked its connections and memberships.
+  for (const [key, creds] of [
+    [deliveryCredsKey, await mintCreds(a.auth, newIdentity(), "delivery")],
+    [membershipRwCredsKey, await mintCreds(a.auth, newIdentity(), "membership-rw")],
+    [membershipObserverCredsKey, await mintMembershipObserverCreds(a.auth, newIdentity())],
+    [connectionEvictorCredsKey, await mintConnectionEvictorCreds(a.auth, newIdentity())],
+  ] as const) await a.store.put(key(a.space, { injected: true }), creds);
+  delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
+  for (const until = Date.now() + 10_000; (await delivery.readiness()).state !== "ready" && Date.now() < until;) await deadline(100);
   const prepared = await authority(remote.remoteManagerAuthorityRequest(state, "cli", "prepare"));
   const registered = await registerRemoteManagerAuthority({ space: a.space, server: fx.servers, owner, instanceId: state.instanceId, serveActor: prepared.actors.serve, prepareCreds: remote.materialCredential(prepared, "executor", state.identities.executor), tlsRequired: false, evict: async () => [] });
   const cluster = managerClusterArtifacts();
@@ -205,7 +345,8 @@ try {
   const inventoryReleased = new Promise<void>((resolve) => { releaseInventory = resolve; });
   const runHosting = remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: a.accountPublicKey, processEpoch: registered.processEpoch,
     requestRunAdmission: (request) => post<RemoteRunAdmissionResult>("/manager-service-authority", { idpToken, request }),
-    requestRunAttempt: (request) => post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request }), call: authority });
+    requestRunAttempt: (request) => post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request }),
+    requestRunRevoke: (request) => post<RemoteRunRevokeResult>("/manager-service-authority", { idpToken, request }), call: authority });
   manager = new Manager({ space: a.space, servers: fx.servers, workspaceRoot: managerRoot, runtime: "u1-fixture", remoteAuthority: {
     ...standing, owner, actors: prepared.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid,
     identities: state.identities, supervisorCreds,
@@ -216,8 +357,12 @@ try {
     sessionLedgerCreds: remote.materialCredential(activated, "sessionLedger", state.identities.sessionLedger),
     serveGrant: registered.serveGrant,
     mintSessionServing: async () => { throw new Error("this suite opens no terminal session"); },
-    mintRetirementRequester: async () => { throw new Error("this suite retires no managed process"); },
-    prepareAgentRetirement: async () => { throw new Error("this suite retires no managed process"); },
+    mintRetirementRequester: async ({ identity, target, opId, serveEpoch }) => remote.materialCredential(await authority(
+      remote.remoteManagerAuthorityRequest(state, "cli", "retire", { registrationProof: remoteManagerRegistrationProof(owner, state), retirement: { id: identity.id, target, opId, serveEpoch } })), "retirementRequester", identity),
+    prepareAgentRetirement: async ({ target, opId }) => {
+      const request = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch, target, opId);
+      remote.remoteManagedAgentRetirementPrepared(await post("/manager-service-authority", { idpToken, request }), request);
+    },
     validateRetainedAgent: async () => { throw new Error("this fresh manager retains no seat"); },
     scanGoalIndex: async () => {
       const request = remote.remoteManagerGoalIndexScanRequest(state, "cli", proof, registered.processEpoch);
@@ -230,7 +375,12 @@ try {
     agentBearerExchangeUrl: service.publicUrl!,
     enrollManagedAgent: async ({ target, spawn }) => {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
-      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      enrollments.set(target.actor, request);
+      // A refusal reaches the Manager as `enrollRemoteManagedAgent` passes it on.
+      const answer = await post<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult>("/manager-service-authority", { idpToken, request }).catch((error: Error & { status?: number }) => {
+        throw error.status !== undefined && error.status < 500 && error.status !== 409 ? new EpEnvelopeError("permission-denied", error.message, undefined, "not-executed") : error;
+      });
+      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(answer, request);
       if (target.actor === "attested") {
         const retried = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
         assert.equal(retried.lifecycleUid, enrolled.lifecycleUid);
@@ -270,6 +420,85 @@ try {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     throw new Error(`run never reached ${wanted}`);
+  };
+  const labelStarter = async (actor: string, channels: string[]) => {
+    const creds = await mintCreds(a.auth, newIdentity(), "channel-writer");
+    await seedChannelRegistry({ servers: fx.servers, space: a.space, tls: false, creds,
+      file: { channels: Object.fromEntries(channels.map(channel => [channel, { description: "Workflow label fixture" }])) } });
+    const grant = grantActor(a.stateDir, { owner, actor, scope: ["spawn", "run", "tags"], allowSubscribe: channels, allowPublish: [] });
+    assert.ok(grant.lifecycleUid);
+    const conn = await dial(actor);
+    const caller = await issuedUserCaller(conn.nc, a.space, conn.nonce, { owner, actor, uid: grant.lifecycleUid });
+    return { grant, conn, caller };
+  };
+
+  type LabelStarter = Pick<Awaited<ReturnType<typeof labelStarter>>, "caller" | "conn">;
+  const labelSpawn = (actor: string, channel: string, retain = false) => {
+    writeFileSync(join(managerRoot, ".cotal", "agents", `${actor}.md`),
+      `---\nname: ${actor}\nagent: u1-fixture\ncapabilities: [tags]\nallowSubscribe: [${channel}]\nallowPublish: []\n---\n`);
+    return `await spawn(${JSON.stringify(actor)}, { events: false${retain ? ', onFork: "adopt"' : ""} });`;
+  };
+
+  const withLabelRun = async ({ conn, caller }: LabelStarter, source: string,
+    use: (runId: string, finish: () => Promise<void>) => Promise<void>) => {
+    const started = await call(conn, caller, "run-start", { source });
+    assert.ok(started.ok, started.error?.message);
+    assert.ok(started.data && typeof started.data === "object" && "runId" in started.data && typeof started.data.runId === "string");
+    const { runId } = started.data;
+    let completed = false;
+    const finish = async () => {
+      const answer = await call(conn, caller, "run-answer", { runId, stepKey: "/checkpoint:finish#0", value: true });
+      assert.ok(answer.ok, answer.error?.message);
+      await readyStatus(conn, caller, runId, "completed");
+      completed = true;
+    };
+    try { await use(runId, finish); }
+    finally {
+      const drive = drives.get(runId);
+      // A released drive stops at its next effect, which a run parked at its checkpoint does not reach.
+      // Only a completed run is waited for; the Manager's stop closes the others.
+      if (completed) await drive?.done;
+      else drive?.release("label authority fixture finished");
+    }
+  };
+
+  const runHelperRow = (starter: IssuedCaller, actor: string, channel: string) => {
+    const row = findManagedActor(a.stateDir, owner, actor);
+    assert.ok(row?.lifecycleUid);
+    assert.equal(row.parent, `${owner}.${starter.actor}`);
+    assert.deepEqual(row.scope, ["tags"]);
+    assert.deepEqual(row.allowSubscribe, [channel]);
+    return { ...row, lifecycleUid: row.lifecycleUid };
+  };
+
+  const attestedRunHelper = (starter: IssuedCaller, actor: string, channel: string, runId: string) => {
+    const row = runHelperRow(starter, actor, channel);
+    const edge = row.originalDelegation;
+    assert.ok(edge && edge.occurrence.kind === "run-admission");
+    assert.equal(edge.occurrence.runId, runId);
+    assert.equal(edge.parent.lifecycleUid, starter.uid);
+    assert.equal(edge.parent.generation, starter.generation);
+    assert.equal(edge.parent.grantOccurrence, captureGrantOccurrence(a.stateDir, starter)?.grantOccurrence);
+    return row;
+  };
+
+  const checkTagsWithdrawal = async (session: LabelSession, person: Awaited<ReturnType<typeof labelStarter>>,
+    channel: string, stored: StoredLabel) => {
+    const { grant, caller } = person;
+    const original = captureGrantOccurrence(a.stateDir, caller);
+    assert.ok(original);
+    let previous = original.grantOccurrence;
+    for (const scope of [grant.scope.filter(capability => capability !== "tags"), grant.scope]) {
+      const updated = grantActor(a.stateDir, { ...grant, scope, lifecycleUid: caller.uid });
+      assert.equal(updated.lifecycleUid, caller.uid);
+      assert.deepEqual(updated.scope, scope);
+      const current = captureGrantOccurrence(a.stateDir, caller);
+      assert.ok(current);
+      assert.notEqual(current.grantOccurrence, previous);
+      assert.notEqual(current.grantOccurrence, original.grantOccurrence);
+      previous = current.grantOccurrence;
+      await checkLabelRefusals(session, channel, "after-change", stored);
+    }
   };
   const workflow = async (d: Awaited<ReturnType<typeof dial>>, caller: EpCaller) => {
     const started = await call(d, caller, "run-start", { source: 'await checkpoint("approve", "Continue?"); await checkpoint("finish", "Finish?"); log("done");' });
@@ -353,39 +582,10 @@ try {
     assert.equal(row.originalDelegation?.parent.generation, parent.generation);
     assert.equal(row.originalDelegation?.occurrence.kind, "issued-spawn");
     assert.deepEqual(row.scope, ["tags"]);
-    const actorToken = readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, actor, row.lifecycleUid).actorToken, "utf8");
-    const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
-    const opts = standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false });
-    const child = await connect({ ...opts, servers: fx.servers, reconnect: false });
-    try {
-      const caller = { owner, actor, uid: row.lifecycleUid };
-      const issued = await registryListingCaller(child, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
-      assert.ok(issued);
-      const labels = await resolveService(child, a.space, "auth", caller, { commands: ["label-add"] });
-      const reply = (await invokeCommand(child, a.space, labels, "label-add", { channel: actor, tag: "attested" },
-        { caller: issued, noInstanceRepair: true })).reply;
-      assert.ok(reply.ok, JSON.stringify(reply));
-      assert.deepEqual(reply.data, { channel: actor, labelVersion: 1, status: "stored" });
-      const bucket = displayLabelBucket(a.space), stream = displayLabelStream(a.space);
-      const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
-        dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:attested-label-reader",
-        grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
-      try {
-        const jsm = await jetstreamManager(reader.nc);
-        const stored = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.channel.${actor}` })
-          .catch(error => { if (!isStreamNotFound(error) && !isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
-        assert.ok(stored, `${actor}: no stored label record`);
-        const record = decodeDisplayLabelRecord(stored.json(), a.space, actor);
-        assert.ok(typeof record !== "string", `stored record does not decode: ${record}`);
-        assert.ok(record.audit.operation === "add" && record.audit.principal);
-        const { generation, ...principal } = record.audit.principal;
-        assert.match(generation ?? "", /^[0-9a-f]{32}$/);
-        assert.deepEqual(principal, { kind: "agent", owner, actor, uid: row.lifecycleUid });
-        assert.notEqual(principal.uid, parent.uid);
-        assert.deepEqual({ channel: record.channel, labels: record.labels, version: record.version, operation: record.audit.operation, tag: record.audit.tag },
-          { channel: actor, labels: ["attested"], version: 1, operation: "add", tag: "attested" });
-      } finally { await reader.close(); }
-    } finally { await child.close(); }
+    const uid = row.lifecycleUid;
+    await withLabelSession(managerRoot, actor, uid, ["label-add"], async session => {
+      await addAndCheckLabel(session, actor, uid, parent.uid, actor, "attested");
+    });
   });
   await cell(2, async () => {
     assert.ok(d && caller);
@@ -593,6 +793,105 @@ try {
     assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:pinwiden#0", value: true })).ok);
     await readyStatus(d, caller, runId, "completed");
   });
+  const filePersona = (name: string, list = "") => writeFileSync(join(managerRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nagent: u1-fixture\n${list}---\n`);
+  const hold = (row: NonNullable<ReturnType<typeof findManagedActor>>, scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, scope, tokenHash: row.tokenHash! });
+  await cell(31, async () => {
+    assert.ok(d && caller);
+    for (const name of ["files_all", "files_read", "files_none"]) filePersona(name);
+    const row = findManagedActor(a.stateDir, owner, "runner")!, held = (name: string) => findManagedActor(a.stateDir, owner, name)?.scope;
+    hold(row, [...row.scope, "artifacts"]);
+    try {
+      const started = await call(d, caller, "run-start", { source: 'await spawn("files_all", { events: false }); await checkpoint("narrow", "Only opening files?"); await spawn("files_read", { events: false }); await checkpoint("lose", "No files?"); await spawn("files_none", { events: false }); await checkpoint("end", "Done?");' });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      // The admission keeps `artifacts` throughout. Only the starter's current row changes.
+      for (const [step, scope] of [["narrow", [...row.scope, "artifacts-read"]], ["lose", row.scope]] as const) {
+        await readyStatus(d, caller, runId, "pending", `/checkpoint:${step}#0`);
+        hold(row, [...scope]);
+        assert.ok((await call(d, caller, "run-answer", { runId, stepKey: `/checkpoint:${step}#0`, value: true })).ok);
+      }
+      // A finished run ends its helpers, so their rows are read before.
+      await readyStatus(d, caller, runId, "pending", "/checkpoint:end#0");
+      assert.deepEqual([held("files_all"), held("files_read"), held("files_none")], [["artifacts"], ["artifacts-read"], []]);
+      assert.ok((await call(d, caller, "run-answer", { runId, stepKey: "/checkpoint:end#0", value: true })).ok);
+      await readyStatus(d, caller, runId, "completed");
+    } finally { hold(row, row.scope); }
+  });
+  await cell(32, async () => {
+    filePersona("leaver", "capabilities: [spawn, run, artifacts]\n");
+    const human = await dial("cli");
+    const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const leaver = await manager!.startAgent({ name: "leaver", events: false }, `${owner}.cli`);
+    assert.ok(leaver.ok, leaver.error);
+    const row = findManagedActor(a.stateDir, owner, "leaver")!;
+    const dialed = await dial("leaver", readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "leaver", row.lifecycleUid!).actorToken, "utf8"));
+    const starter = await issuedUserCaller(dialed.nc, a.space, dialed.nonce, { owner, actor: "leaver", uid: row.lifecycleUid! });
+    for (const [name, lose, refusal] of [["files_stripped", () => hold(row, ["tags"]), "may not start agents now"], ["files_revoked", () => revokeManagedActor(a.stateDir, owner, "leaver"), ""]] as const) {
+      filePersona(name);
+      hold(row, row.scope);
+      const started = await call(dialed, starter, "run-start", { source: `await checkpoint("lose", "Take it away?"); await spawn("${name}", { events: false });` });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:lose#0");
+      lose();
+      assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:lose#0", value: true })).ok);
+      await assert.rejects(readyStatus(human, humanCaller, runId, "completed"), new RegExp(`the real run failed.*spawn\\(${name}\\) was refused.*${refusal}`));
+      assert.equal(findManagedActor(a.stateDir, owner, name), undefined);
+    }
+  });
+  await cell(33, async () => {
+    const agents = join(managerRoot, ".cotal", "agents");
+    writeFileSync(join(agents, "starting.md"), "---\nname: starting\nagent: u1-fixture\ncapabilities: [run]\n---\n");
+    const human = await dial("cli");
+    const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const launched = await manager!.startAgent({ name: "starting", events: false }, `${owner}.cli`);
+    assert.ok(launched.ok, launched.error);
+    const agent = findManagedActor(a.stateDir, owner, "starting")!;
+    const person = grantActor(a.stateDir, { owner, actor: "startingperson", scope: ["run"], allowSubscribe: [], allowPublish: [] });
+    // Both hold `run` alone, which carries the right to start an agent.
+    for (const [row, token, hold] of [
+      [agent, readFileSync(agentLifecycleSecretFilePaths(managerRoot, a.space, "starting", agent.lifecycleUid!).actorToken, "utf8"),
+        (scope: string[]) => grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...agent, scope, tokenHash: agent.tokenHash! })],
+      [person, undefined, (scope: string[]) => grantActor(a.stateDir, { ...person, scope })],
+    ] as const) {
+      const dialed = await dial(row.actor, token);
+      const starter = await issuedUserCaller(dialed.nc, a.space, dialed.nonce, { owner, actor: row.actor, uid: row.lifecycleUid! });
+      const [first, second] = [`${row.actor}_first`, `${row.actor}_second`];
+      for (const name of [first, second]) writeFileSync(join(agents, `${name}.md`), `---\nname: ${name}\nagent: u1-fixture\n---\n`);
+      const started = await call(dialed, starter, "run-start", { source: `await spawn("${first}", { events: false }); await checkpoint("cut", "Go on?"); await spawn("${second}", { events: false });` });
+      assert.ok(started.ok, started.error?.message);
+      const runId = (started.data as { runId: string }).runId;
+      await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:cut#0");
+      assert.equal(findManagedActor(a.stateDir, owner, first)?.parent, `${owner}.${row.actor}`);
+      const served = await observeSpawn(mediators.get(runId)!.nc, runDriverCaller(runId, owner), `doorcut${mintLifecycleUid()}`);
+      const ask = () => verify(remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, next, { served, runId }));
+      const next = { actor: second, tokenHash: newActorToken().tokenHash, label: second, allowSubscribe: [] };
+      for (const scope of [["run"], ["spawn"], ...(row === person ? [["admin"]] : [])]) {
+        hold(scope);
+        assert.equal((await ask()).parent, `${owner}.${row.actor}`, `a starter that holds ${scope} may start a helper`);
+      }
+      hold(["tags"]);
+      // The host platform asks again for the helper that runs: neither door takes that for a further one.
+      const again = enrollments.get(first)!, standing = findManagedActor(a.stateDir, owner, first)!;
+      assert.equal((await verify(again)).parent, `${owner}.${row.actor}`);
+      const enroll = async () => remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request: again }), again).lifecycleUid;
+      // `cotal actor grant` replaced the person's grant, and an attested helper is bound to the grant it was started under.
+      if (row === person) await assert.rejects(enroll(), /^Error: HTTP 403: Managed parent delegation no longer names the original parent grant\.$/);
+      else assert.equal(await enroll(), standing.lifecycleUid);
+      const refusal = `run ${runId}'s starter "${owner}\\.${row.actor}" may not start agents now, so this start is refused - its scope \\[tags\\] holds none of \`spawn\`, \`run\` and \`admin\``;
+      await assert.rejects(ask(), new RegExp(`^Error: HTTP 403: ${refusal}`));
+      assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:cut#0", value: true })).ok);
+      await assert.rejects(readyStatus(human, humanCaller, runId, "completed"),
+        new RegExp(`the real run failed.*spawn\\(${second}\\) was refused.*${refusal}`));
+      assert.equal(findManagedActor(a.stateDir, owner, second), undefined);
+      // The host kept the first helper enrolled. The run did not catch the refusal, so it failed, and that ends its helpers.
+      for (const until = Date.now() + 30_000; findManagedActor(a.stateDir, owner, first) !== undefined && Date.now() < until;) await deadline(100);
+      assert.equal(findManagedActor(a.stateDir, owner, first), undefined, "a failed run ends the helper it started before");
+      if (row !== person) continue;
+      revokeActor(a.stateDir, owner, row.actor);
+      await assert.rejects(ask(), new RegExp(`^Error: HTTP 403: spawner "${owner}\\.${row.actor}" has no grant in this space`));
+    }
+  });
   await cell(20, async () => {
     assert.ok(d && caller);
     // The same digest under another actor is another helper, so the observation it took refuses it.
@@ -777,11 +1076,130 @@ try {
       await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
     });
   });
+  await cell(34, async () => {
+    const actor = "person_run_helper", channel = "workflow.person", unreadable = "workflow.unreadable";
+    const person = await labelStarter("labels_run_person", [channel, unreadable]);
+    // The run marks this helper for adoption. Completion retires an ordinary helper.
+    const source = `${labelSpawn(actor, channel, true)} await checkpoint("finish", "Finish?");`;
+    await withLabelRun(person, source, async (runId, finish) => {
+      await readyStatus(person.conn, person.caller, runId, "pending", "/checkpoint:finish#0");
+      const { lifecycleUid } = attestedRunHelper(person.caller, actor, channel, runId);
+      await withLabelSession(managerRoot, actor, lifecycleUid, ["label-add", "label-list"], async session => {
+        await addAndCheckLabel(session, actor, lifecycleUid, person.caller.uid, channel, "workflow");
+        const list = await session.ask("label-list", channel);
+        assert.ok(list.ok, JSON.stringify(list));
+        assert.deepEqual(list.data, { channel, labelVersion: 1, labels: ["workflow"] });
+        assert.equal(await session.read(unreadable), undefined);
+        await checkLabelRefusals(session, unreadable, "workflow");
+        await finish();
+        const stored = await addAndCheckLabel(session, actor, lifecycleUid, person.caller.uid, channel, "completed", 2, ["completed", "workflow"]);
+        await checkTagsWithdrawal(session, person, channel, stored);
+      });
+    });
+  });
+  await cell(35, async () => {
+    const middle = "label_run_starter", actor = "agent_run_helper", channel = "workflow.agent";
+    const sibling = "agent_run_sibling", otherChannel = "workflow.sibling";
+    const person = await labelStarter("labels_chain_person", [channel, otherChannel]);
+    const start = await call(person.conn, person.caller, "spawn", { name: middle, agent: "u1-fixture", events: false,
+      persona: { prompt: "Start a workflow helper", allowSubscribe: [channel, otherChannel], allowPublish: [], capabilities: ["spawn", "run", "tags"] } });
+    assert.ok(start.ok, start.error?.message);
+    const row = findManagedActor(a.stateDir, owner, middle);
+    assert.ok(row?.lifecycleUid && row.originalDelegation);
+    assert.equal(row.originalDelegation.occurrence.kind, "issued-spawn");
+    assert.equal(row.originalDelegation.parent.lifecycleUid, person.caller.uid);
+    assert.equal(row.originalDelegation.parent.generation, person.caller.generation);
+    assert.equal(row.originalDelegation.parent.grantOccurrence, captureGrantOccurrence(a.stateDir, person.caller)?.grantOccurrence);
+    assert.deepEqual(row.scope, ["spawn", "run", "tags"]);
+    const conn = await dial(middle, agentToken(managerRoot, middle, row.lifecycleUid));
+    const caller = await issuedUserCaller(conn.nc, a.space, conn.nonce, { owner, actor: middle, uid: row.lifecycleUid });
+    const source = `${labelSpawn(actor, channel)} ${labelSpawn(sibling, otherChannel)} await checkpoint("finish", "Finish?");`;
+    await withLabelRun({ conn, caller }, source, async runId => {
+      await readyStatus(conn, caller, runId, "pending", "/checkpoint:finish#0");
+      const { lifecycleUid } = attestedRunHelper(caller, actor, channel, runId);
+      const siblingRow = attestedRunHelper(caller, sibling, otherChannel, runId);
+      await withLabelSession(managerRoot, actor, lifecycleUid, ["label-add", "label-list"], async session => {
+        const first = await addAndCheckLabel(session, actor, lifecycleUid, caller.uid, channel, "workflow");
+        await withLabelSession(managerRoot, sibling, siblingRow.lifecycleUid, ["label-add", "label-list"], async revoked => {
+          const stored = await addAndCheckLabel(revoked, sibling, siblingRow.lifecycleUid, caller.uid, otherChannel, "workflow");
+          assert.equal(revokeManagedActor(a.stateDir, owner, sibling), true);
+          assert.equal(findManagedActor(a.stateDir, owner, sibling), undefined);
+          await checkLabelRefusals(revoked, otherChannel, "after-revoke", stored);
+        });
+        assert.deepEqual(await session.read(channel), first);
+        const stored = await addAndCheckLabel(session, actor, lifecycleUid, caller.uid, channel, "sibling-revoked", 2, ["sibling-revoked", "workflow"]);
+        await checkTagsWithdrawal(session, person, channel, stored);
+        assert.deepEqual(findManagedActor(a.stateDir, owner, middle), row);
+      });
+    });
+  });
+  await cell(36, async () => {
+    const actor = "unproved_run_helper", channel = "workflow.unproved";
+    const person = await labelStarter("labels_unproved_person", [channel]);
+    const source = `await checkpoint("spawn", "Spawn the helper?"); ${labelSpawn(actor, channel)} await checkpoint("finish", "Finish?");`;
+    await withLabelRun(person, source, async runId => {
+      await readyStatus(person.conn, person.caller, runId, "pending", "/checkpoint:spawn#0");
+      const mediator = mediators.get(runId);
+      assert.ok(mediator);
+      const { admission, revoked } = await readRunAdmission(mediator.jsm, a.space, "manager", runId);
+      assert.equal(revoked, undefined);
+      assert.deepEqual(admission.caller, person.caller);
+      const key = runParentAdmissionKey(admission);
+      const evidence = readParentAdmission(a.stateDir, a.space, "run", key);
+      assert.ok(evidence?.ceiling);
+      assert.equal(evidence.lifecycleUid, person.caller.uid);
+      assert.equal(findManagedActor(a.stateDir, owner, actor), undefined);
+      // Remove only the test run's parent proof, leaving its admission and the seen marker in place.
+      rmSync(join(a.stateDir, "parent-evidence", `run.${contractDigest([a.space, key]).slice(7)}.json`));
+      assert.equal(readParentAdmission(a.stateDir, a.space, "run", key), undefined);
+      const answer = await call(person.conn, person.caller, "run-answer", { runId, stepKey: "/checkpoint:spawn#0", value: true });
+      assert.ok(answer.ok, answer.error?.message);
+      await readyStatus(person.conn, person.caller, runId, "pending", "/checkpoint:finish#0");
+      const row = runHelperRow(person.caller, actor, channel);
+      assert.equal(row.originalDelegation, undefined);
+      await withLabelSession(managerRoot, actor, row.lifecycleUid, ["label-add", "label-list"], async session => {
+        assert.equal(await session.read(channel), undefined);
+        await checkLabelRefusals(session, channel, "unproved");
+      });
+    });
+  });
+  await cell(37, async () => {
+    const actor = "revoked_run_helper", channel = "workflow.revoked";
+    const person = await labelStarter("labels_revoked_person", [channel]);
+    const source = `${labelSpawn(actor, channel)} await checkpoint("finish", "Finish?");`;
+    await withLabelRun(person, source, async runId => {
+      await readyStatus(person.conn, person.caller, runId, "pending", "/checkpoint:finish#0");
+      const { lifecycleUid } = attestedRunHelper(person.caller, actor, channel, runId);
+      const mediator = mediators.get(runId);
+      assert.ok(mediator);
+      await withLabelSession(managerRoot, actor, lifecycleUid, ["label-add", "label-list"], async session => {
+        await addAndCheckLabel(session, actor, lifecycleUid, person.caller.uid, channel, "workflow");
+        // The revocation marker leaves the run parked at its open checkpoint.
+        const reason = "Withdraw workflow approval";
+        const revocation = await runHosting.revokeRun({ runId, reason });
+        const { revoked } = await readRunAdmission(mediator.jsm, a.space, "manager", runId);
+        assert.deepEqual(revoked, revocation);
+        assert.equal(revocation.runId, runId);
+        assert.equal(revocation.by, `${owner}.cli`);
+        assert.equal(revocation.reason, reason);
+        assert.equal(attestedRunHelper(person.caller, actor, channel, runId).lifecycleUid, lifecycleUid);
+        const stored = await addAndCheckLabel(session, actor, lifecycleUid, person.caller.uid, channel, "run-revoked", 2, ["run-revoked", "workflow"]);
+        assert.equal(revokeActor(a.stateDir, owner, person.caller.actor), true);
+        await checkLabelRefusals(session, channel, "after-revoke", stored);
+        const { scope, allowSubscribe, allowPublish } = person.grant;
+        const replacement = grantActor(a.stateDir, { owner, actor: person.caller.actor, scope, allowSubscribe, allowPublish });
+        assert.ok(replacement.lifecycleUid);
+        assert.notEqual(replacement.lifecycleUid, person.caller.uid);
+        await checkLabelRefusals(session, channel, "after-new-grant", stored);
+      });
+    });
+  });
 } finally {
   await manager?.stop();
   for (const ep of endpoints) await ep.stop();
   for (const nc of conns) await nc.close();
   await service?.close();
+  await delivery?.close();
   await signedObserver?.close();
   await new Promise<void>((resolve) => idp.close(() => resolve()));
   await fx.close();

@@ -46,7 +46,7 @@ function cfg(over: Partial<AgentConfig> = {}): AgentConfig {
 
 // The card reads channel rights and session state from this stand-in. The roster tool uses readRoster.
 function agentStub(
-  over: { id?: string; displayName?: string; roster?: any[]; unread?: number; presenceWriteFailure?: unknown; readFailure?: Error; connected?: boolean; notes?: Record<string, string> } = {},
+  over: { id?: string; displayName?: string; roster?: any[]; unread?: number; old?: number; presenceWriteFailure?: unknown; readFailure?: Error; connected?: boolean; notes?: Record<string, string> } = {},
   config: AgentConfig = cfg(),
 ): MeshAgent {
   return {
@@ -60,6 +60,7 @@ function agentStub(
     presenceWriteFailure: over.presenceWriteFailure,
     readRoster: async () => ({ roster: over.roster ?? [], ...(over.readFailure ? { failure: over.readFailure } : {}) }),
     inboxCount: () => over.unread ?? 0,
+    inboxPending: () => Array.from({ length: over.unread ?? 0 }, (_, i) => (i < (over.old ?? 0) ? { backlog: true } : {})),
     channelAccess: () => declaredChannelAccess(config.allowSubscribe, config.allowPublish, isAuthed(config) ? "last-known" : "open"),
     // The registry note of a channel, as the card reads it for the channels the seat is not on yet.
     channelInfo: (channel: string) => ({ replay: false, registered: over.notes?.[channel] !== undefined, description: over.notes?.[channel] }),
@@ -351,7 +352,10 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.match(o.peers.summary, /bob\/worker \(working · progress unknown\)/,
     "a textual working peer must expose that no outside progress observation exists");
   assert.ok(!o.peers.summary.includes("alice"), "self not in the peer summary");
-  assert.equal(o.unread.total, 3);
+  assert.deepEqual(o.unread, { total: 3, history: 0 });
+  assert.match(renderOrientation(o), /• unread: 3$/m, "with no old posts the line stays one number");
+  const old = await orient(agentStub({ roster, unread: 200, old: 198 }), cfg({ creds: "CREDS" }), [], 1);
+  assert.match(renderOrientation(old), /• unread: 2 new, 198 history$/m, "without cotal_inbox on offer the card names no way to clear them");
 }
 
 // A blank name is not a peer label. The summary uses the id, and a role still follows it.

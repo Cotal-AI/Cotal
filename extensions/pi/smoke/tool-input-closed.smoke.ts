@@ -16,7 +16,7 @@
  * WHAT THIS FILE ASSERTS, against the parameters handed to the real `pi.registerTool`:
  *   1. tools with arguments are actually registered   <- the control
  *   2. every one of them carries `additionalProperties: false`
- *   3. `cotal_inbox` takes `peek` and nothing else, and a peek shows the queued automatic messages
+ *   3. `cotal_inbox` takes the shared tool's arguments and no scope, and a peek shows the queued automatic messages
  *   4. a JSON round-trip of every tool's parameters carries only JSON Schema keywords
  *      (no `~standard` brand or other vendor member survives stringify — #1835)
  *
@@ -83,14 +83,14 @@ check(`EVERY pi tool is registered CLOSED, zero-argument ones included (${regist
   const cleared: string[] = [];
   const seen = (scope: InboxScope = "all") => scope === "pull-only" ? [] : items;
   const busy = { attention: "open", connected: true, transportConnected: true, connectionState: "ready", peekInbox: seen, inboxPreview: seen, inboxKeys: (scope?: InboxScope) => seen(scope).map((item) => item.recvKey),
-    takeChosen: async (scope: InboxScope, choose: (preview: InboxItem[]) => readonly InboxItem[]) => choose(seen(scope)), heldTakes: () => ({ count: 0 }), inboxCount: (scope?: InboxScope) => seen(scope).length,
+    takeChosen: async (scope: InboxScope, choose: (preview: InboxItem[]) => readonly InboxItem[]) => choose(seen(scope)), notePeeked: () => {}, heldTakes: () => ({ count: 0 }), inboxCount: (scope?: InboxScope) => seen(scope).length,
     drainInboxDeliveries: (keys: readonly string[]) => { cleared.push(...keys); return { items: [], missingKeys: [] }; }, answersQuestion: () => false } as unknown as MeshAgent;
   const tools: Registered[] = [];
   registerCotalTools({ registerTool: (def: Registered) => { tools.push(def); } } as unknown as ExtensionAPI, busy, configFromEnv());
   const inbox = tools.find((tool) => tool.name === "cotal_inbox")!;
   const ask = async (params: object) => (await inbox.execute("call", params)).content.map((part) => part.text ?? "").join("");
   const empty = await ask({}), peeked = await ask({ peek: true });
-  check("an empty pull names the queued automatic message and the peek that shows it", Object.keys(inbox.parameters.properties ?? {}).join() === "peek" && empty.includes("1 connector-managed automatic message is still queued; peek to read it now"), { parameters: inbox.parameters, empty });
+  check("an empty pull names the queued automatic message and the peek that shows it", Object.keys(inbox.parameters.properties ?? {}).join() === "peek,discard,channel" && empty.includes("1 connector-managed automatic message is still queued; peek to read it now"), { parameters: inbox.parameters, empty });
   check("a peek shows it and clears nothing", peeked.includes("dm body") && cleared.length === 0, { peeked, cleared });
 }
 

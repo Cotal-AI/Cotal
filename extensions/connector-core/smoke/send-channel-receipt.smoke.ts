@@ -688,14 +688,14 @@ const proto = MeshAgent.prototype as unknown as {
   );
   check(
     "the cotal_spawn description delegates capabilities without a named list",
-    spawn.description.includes("It gets one of your capabilities only if its persona lists it in capabilities.") &&
+    spawn.description.includes("It gets one of your capabilities only if its persona lists it in capabilities, with one exception: when the persona names no capabilities, or has fileAccess: starter beside its list, the helper gets your file permission") &&
       !spawn.description.includes("It can spawn agents or run workflows only if its persona lists spawn or run."),
     spawn.description,
   );
   // Unsupported connectors are refused by the manager, so do not maintain a harness list here.
   check(
     "the cotal_spawn description offers once without a harness list",
-    spawn.description.includes("For a single job, pass once: true with the prompt, and the helper is stopped when it ends that turn"),
+    spawn.description.includes("For a single job, pass once: true with the prompt, as in the example, and the helper is stopped when it ends that turn"),
     spawn.description,
   );
   const persona = cotalToolSpecs(cfg, "smoke").find((s) => s.name === "cotal_persona")!;

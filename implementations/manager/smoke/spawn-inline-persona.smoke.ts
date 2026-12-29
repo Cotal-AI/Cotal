@@ -42,10 +42,16 @@ import {
   type LaunchOpts,
   type ControlReply,
   type EpCaller,
+  type RunAdmission,
   type IssuedCaller,
   type LaunchSpec,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import {
+  acquireMaintenanceLock, agentLifecycleSecretFilePaths, beginMaintenanceCut, DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_STARTER_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, migrateDefaultPersonaFile,
+  recordPreservationManagerCommit, releaseMaintenanceLock, seatCheckpointDir, userAuthStateDir, workspaceSecretStore, writeMaintenanceResumeDocument,
+} from "@cotal-ai/workspace";
+import { captureSeatCheckpoints } from "../../cli/src/commands/down-preserve.js";
+import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
 import { configFromEnv, MeshAgent } from "@cotal-ai/connector-core";
 import { connect } from "@nats-io/transport-node";
 import { bootBroker } from "./_boot-broker.js";
@@ -854,6 +860,65 @@ try {
     check("and the resumed seat's retirement removes the snapshot", !existsSync(path));
   }
 
+  console.log("the shipped persona is updated under an agent");
+  {
+    // `cotal up` and `cotal setup` replace an untouched older copy of the shipped persona. An agent that started from
+    // that copy resumes with the rights it had. A file that is not byte for byte a shipped one stays refused. The way is
+    // that of `cotal down --preserve-state` and `cotal up`: the Manager's cut, the seat checkpoints, their admission, the resume.
+    const configHome = process.env.XDG_CONFIG_HOME, attemptId = "shipped-cut", refused = /launch config changed since it became effective/;
+    process.env.XDG_CONFIG_HOME = join(scratch, "no-config");
+    const checkpoints = async (root: string, inventory: ManagerResumeInventory) => {
+      const storeDir = join(root, ".cotal", "nats"), launch = { server: SERVERS, storeDir };
+      mkdirSync(storeDir, { recursive: true });
+      const lock = acquireMaintenanceLock(root);
+      try {
+        const resume = writeMaintenanceResumeDocument(lock, { version: 1, inventory: JSON.parse(JSON.stringify(inventory)), launch: { attemptId, space, ...launch } });
+        beginMaintenanceCut(lock, { attemptId, space, mode: "open", sourcePath: storeDir, resume, launch });
+        recordPreservationManagerCommit(lock, { operation: "commitPreservation", attemptId, state: "preserved" });
+        return resume;
+      } finally { releaseMaintenanceLock(lock); }
+    };
+    const spaced = LEGACY_DEFAULT_AGENT.replace("tags: []", "tags:  []"), edited = `${DEFAULT_AGENT}Edited by hand.\n`;
+    for (const [what, started, now] of [
+      ["the oldest shipped persona", LEGACY_DEFAULT_AGENT, undefined],
+      ["the later shipped persona", LEGACY_WILDCARD_DEFAULT_AGENT, undefined],
+      ["the last shipped persona without `fileAccess`", LEGACY_STARTER_DEFAULT_AGENT, undefined],
+      ["a shipped persona that a person then edited", LEGACY_DEFAULT_AGENT, edited],
+      ["a copy with one more space", spaced, DEFAULT_AGENT],
+    ] as const) for (const when of ["while it runs", "after the stop"] as const) {
+      // A checkpoint is never restored over a workspace root, so the agent works in a folder below it.
+      const root = mkdtempSync(join(scratch, "shipped-")), path = join(root, ".cotal", "agents", "default.md"), cwd = join(root, "work");
+      mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
+      mkdirSync(cwd);
+      writeFileSync(path, started);
+      const update = () => { const replaced = migrateDefaultPersonaFile(path); if (now) writeFileSync(path, now); return replaced; };
+      const A = managerAt(root, {});
+      stoppable(A.mgr);
+      const d = okData(await A.mgr.startAgent({ name: "default_agent", config: path, cwd, agent: "smoke-inline", events: false }));
+      const name = d?.name ?? "", rights = launched.get(name)?.capabilities;
+      let replaced = when === "while it runs" ? update() : undefined, inventory: ManagerResumeInventory | undefined;
+      const cut = await A.mgr.preserveState({ attemptId, persistInventory: async (inv) => { inventory = inv; } });
+      if (now && when === "while it runs") {
+        check(`the stop is refused while an agent runs from ${what}, and the agent goes on`, !cut.ok && refused.test(JSON.stringify(cut)) && A.M.agents.has(name), cut);
+        await A.mgr.stop({ withAgents: true });
+        continue;
+      }
+      await A.mgr.stop({ withAgents: true });
+      const sealed = cut.ok && inventory ? await captureSeatCheckpoints(root, space, attemptId, await checkpoints(root, inventory), seatCheckpointDir(root, attemptId), []) : [];
+      replaced ??= update();
+      check(`control: an agent from ${what} was kept, and an update ${when} replaces an untouched file only`, sealed.length === 1 && rights !== undefined && replaced === (started !== spaced), { cut, rights, replaced });
+      let admission = "admitted";
+      try { admitAndRestoreSeatCheckpoints(root, space, attemptId, {}, inventory, () => undefined); } catch (e) { admission = (e as Error).message; }
+      launched.delete(name);
+      const B = managerAt(root, {}), resumed = await B.mgr.resumePreserved(inventory!);
+      if (now) check(`an agent from ${what} is refused, by its checkpoint and by the Manager`,
+        /this destination's profile revision is/.test(admission) && !resumed.ok && refused.test(JSON.stringify(resumed)) && !B.spawned.has(name), { admission, resumed });
+      else check(`an agent from ${what} resumes after an update ${when} with the rights it had`,
+        admission === "admitted" && resumed.ok && B.spawned.get(name) === 1 && readFileSync(path, "utf8") === DEFAULT_AGENT && JSON.stringify(launched.get(name)?.capabilities) === JSON.stringify(rights), { admission, resumed, rights, now: launched.get(name)?.capabilities });
+    }
+    if (configHome === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = configHome;
+  }
+
   console.log("user-auth mesh");
   {
     // The ledger is the bound on a user-auth mesh, and it runs inside the grant: the real provider,
@@ -996,6 +1061,31 @@ try {
     const remote = { reported: await asks("files_unknown", report), silent: await asks("files_unknown", ["spawn"]) };
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
     check("under a hosted authority the spawner's report is asked for, and its host decides", remote.reported === all && remote.silent === undefined, remote);
+    // A person reports nothing. The Manager reads their own current grant.
+    const starts = (who: { owner: string; actor: string } | undefined, spawnedBy = principalKey(owner, "cli").key) =>
+      launch.defaultCapabilities(undefined, { kind: "exempt" }, spawnedBy, { enabled: false }, who as EpCaller | undefined).then((c) => JSON.stringify(c), (e: Error) => `threw ${e.message}`);
+    const person = { owner, actor: "cli" }, holds = (scope: string[]) => grantActor(ledger, { owner, actor: "cli", scope, allowSubscribe: ["review"], allowPublish: [], label: "smoke person" });
+    holds(["spawn", "run"]); const without = await starts(person);
+    holds(["spawn", "artifacts-read"]); const opening = await starts(person);
+    holds(["spawn", "artifacts"]); const sending = await starts(person);
+    check("an agent that a person starts gets what the person's ledger row holds, and nothing where it holds no files", without === undefined && opening === read && sending === all, { without, opening, sending });
+    const others = { agent: await starts({ owner, actor: "files_all" }, principalKey(owner, "files_all").key), foreign: await starts({ owner: owner.replace("smoke", "other"), actor: "cli" }), unauthenticated: await starts(undefined) };
+    check("an agent that reports nothing, a caller of another owner and a start without a caller get nothing that way (control: the person did)", Object.values(others).every((r) => r === undefined), others);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = { owner, agentBearerExchangeUrl: "https://nowhere.example.test" };
+    const unread = await starts(person);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
+    check("where a hosted Manager cannot read the person's grant, the agent starts without files", unread === undefined, unread);
+    // A workflow's helper: the lesser of what the run's admission records and what the starter holds now.
+    const inRun = (actor: string, scope?: string[], asked?: string[]) => launch.runFileCapability({ caller: { owner, actor, uid: mintLifecycleUid() }, ...(scope ? { delegation: { scope, allowSubscribe: [], allowPublish: [] } } : {}) } as RunAdmission, { kind: "exempt" }, { enabled: false }, asked);
+    const run = { both: await inRun("files_all", report), admittedLess: await inRun("files_all", open), holdsLess: await inRun("files_open", report), lost: await inRun("files_none", report), never: await inRun("files_all", ["spawn"]), unrecorded: await inRun("files_all"), person: await inRun("cli", report) };
+    check("a workflow's helper on a signed-in mesh gets what its run's starter held at the start and still holds",
+      run.both === "artifacts" && run.person === "artifacts" && run.admittedLess === "artifacts-read" && run.holdsLess === "artifacts-read" && [run.lost, run.never, run.unrecorded].every((r) => r === undefined), run);
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = { owner, agentBearerExchangeUrl: "https://nowhere.example.test" };
+    const hostedRun = { agent: await inRun("files_unknown", open), person: await inRun("cli", report) };
+    const less = { opening: await inRun("files_unknown", report, open), none: await inRun("files_unknown", report, []), more: await inRun("files_unknown", open, report), never: await inRun("files_unknown", ["spawn"], report) };
+    (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
+    check("on a hosted one it asks for what the admission records of an agent, and gives a person's helper none where their grant cannot be read", hostedRun.agent === "artifacts-read" && hostedRun.person === undefined, hostedRun);
+    check("and the run may ask for less than the admission, never for more", less.opening === "artifacts-read" && less.none === undefined && less.more === "artifacts-read" && less.never === undefined, less);
     // A run spawns under its own derived driver, and saves for the caller it was admitted for, so the
     // copy belongs to the run's starter, whose catalog reads then find it. The host stands in for a
     // run this manager drives: it maps the driver to the starter and holds no admission, which a

@@ -19,7 +19,7 @@ import { cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from 
 import { CODE_MODE_WITHHELD, type OpenCode2ToolEditor } from "./opencode2-types.js";
 
 export const INBOX_DESCRIPTION =
-  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn.";
+  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo.";
 
 /** Build the cotal_* tool map wired to one mesh agent, rendered from the shared specs. */
 export function buildCotalTools(agent: MeshAgent, config: AgentConfig): Record<string, ToolDefinition> {
@@ -30,15 +30,15 @@ export function buildCotalTools(agent: MeshAgent, config: AgentConfig): Record<s
         description: INBOX_DESCRIPTION,
         args: spec.schema.shape as Record<string, never>,
         // This host validates nothing, so check the caller's object against the published contract
-        // first, then pass `peek` on and supply our own scope.
+        // first, then pass it on and supply our own scope.
         async execute(args: unknown) {
-          let parsed: { peek?: boolean };
+          let parsed: Record<string, unknown>;
           try {
             parsed = parseToolArgs(spec, args);
           } catch (e) {
             return `⚠ ${(e as Error).message}`;
           }
-          const r = await spec.run(agent, config, { peek: parsed.peek, scope: "pull-only" });
+          const r = await spec.run(agent, config, { ...parsed, scope: "pull-only" });
           return r.isError ? `⚠ ${r.text}` : r.text;
         },
       };
@@ -91,13 +91,13 @@ export function buildCotalTools2(
         description: INBOX_DESCRIPTION,
         input: spec.schema,
         async execute(args: unknown) {
-          let parsed: { peek?: boolean };
+          let parsed: Record<string, unknown>;
           try {
             parsed = parseToolArgs(spec, args);
           } catch (e) {
             return { content: `⚠ ${(e as Error).message}` };
           }
-          const r = await spec.run(agent, config, { peek: parsed.peek, scope: "pull-only" });
+          const r = await spec.run(agent, config, { ...parsed, scope: "pull-only" });
           return { content: r.isError ? `⚠ ${r.text}` : r.text };
         },
       });

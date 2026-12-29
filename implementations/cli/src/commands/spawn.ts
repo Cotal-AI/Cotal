@@ -15,6 +15,8 @@ import {
   mintCreds,
   newIdentity,
   DEV_OWNER,
+  EP_LAUNCH_DEPENDENCY,
+  EpEnvelopeError,
   parseShareSelection,
   assertLifecycleToken,
   mintLifecycleUid,
@@ -40,6 +42,7 @@ import {
   rejectionText,
   removeSeatStore,
   type CleanupFailure,
+  ARTIFACTS_CAPABILITY, mayFetchArtifacts, takesStarterFiles,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -426,6 +429,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     stderrLine("✗ ", `${ENROLLMENT_URL_ENV}/${ENROLLMENT_FILE_ENV} apply only to a foreground persona spawn`, c.red);
     process.exit(1);
   }
+  if (values["no-files"] && (enrollmentUrl || handoffText !== undefined)) throw noFilesElsewhere();
   if (enrollmentUrl && !values.space) {
     stderrLine("✗ ", `${ENROLLMENT_URL_ENV}/${ENROLLMENT_FILE_ENV} require --space <s>`, c.red);
     process.exit(1);
@@ -570,7 +574,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   // A missing file, preference or other catalog name is still refused.
   const implicitDefault = ref === "default" && personaFrom === undefined && values.config === undefined && handoffText === undefined && redeemedEnrollment === undefined;
   const { def, refusal: personaOptionsRefused } = readDirectPersona(target, path, ref, personaFrom, personaProject, implicitDefault, handoffText !== undefined);
-  const starterAccess = def.channelAccess === "starter";
+  const starterAccess = def.channelAccess === "starter", starterFiles = !values["no-files"] && takesStarterFiles(def);
+  let capabilities = values["no-files"] ? def.capabilities?.filter((c) => !mayFetchArtifacts([c])) : def.capabilities;
   if (personaOptionsRefused) {
     stderrLine("✗ ", displayProjectTrustFailure(personaOptionsRefused), c.red);
     process.exit(1);
@@ -760,6 +765,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     console.error(c.dim(`  a user-mode agent's credentials are granted where the mesh's signer lives; ask the mesh operator to advertise one (\`cotal up --agent-provisioning-url …\`), run the agent there, or add -d to launch it through one of your managers`));
     process.exit(1);
   }
+  if (values["no-files"] && remoteProvisioningUrl) throw noFilesElsewhere({ space, path });
   // The persona's endpoint commands (SPEC 13.15). A user-auth mesh grants endpoint access through the
   // service owner's records, so a persona that names the field is refused there, `[]` included. On a
   // static mesh the operator's own spawn mints them; an open mesh mints nothing.
@@ -864,17 +870,20 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         allowSubscribe,
         allowPublish,
         starterAccess,
+        starterFiles,
         role,
-        capabilities: def.capabilities,
+        capabilities,
         lifecycleUid,
         liveOnly: values["live-only"] as boolean | undefined,
         requireEvents: eventsRequired || events === true,
         ...(launchEvents ? { eventChannel: connector.eventChannel! } : {}),
       }));
     name = selected.name;
-    ({ userAuth, cleanup: userCleanup, allowSubscribe, allowPublish, events: launchEvents } = selected.provisioned);
+    ({ userAuth, cleanup: userCleanup, allowSubscribe, allowPublish, capabilities, events: launchEvents } = selected.provisioned);
   } else if (auth) {
     const identity = newIdentity();
+    // Whoever holds the space's signing key here is its operator, who holds every file permission.
+    if (starterFiles) capabilities = [...new Set([...(capabilities ?? []), ARTIFACTS_CAPABILITY])];
     // What the retirement needs is recorded before the first durable exists, so a throw anywhere from
     // provisioning through the creds write can still find and remove the footprint.
     id = identity.id;
@@ -909,7 +918,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
             allowSubscribe,
             allowPublish,
             role,
-            capabilities: def.capabilities,
+            capabilities,
             ...(endpointCapabilities.length ? { endpointCapabilities } : {}),
             ...(values["live-only"] ? { durableMembership: false } : {}),
             lifecycleUid,
@@ -954,7 +963,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     if (target.source === "registry" || target.source === "current")
       console.error(c.dim(`→ joining mesh ${space} (${server}) as ${name}`));
     try {
-      spec = connector.buildLaunch({
+      const launch: LaunchOpts = {
         ...launchOpts,
         name,
         id,
@@ -967,10 +976,16 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         subscribe,
         allowSubscribe,
         allowPublish,
+        // Only what the file does not say already: the session reads its own capabilities from the file.
+        ...(capabilities !== def.capabilities ? { capabilities } : {}),
         events: launchEvents,
-      });
+      };
+      await connector.preflightLaunch?.(launch, launchCwd ?? process.cwd());
+      spec = connector.buildLaunch(launch);
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
+      if (error instanceof EpEnvelopeError && error.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target: { space, path } });
       throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } }));
     }
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);
@@ -1074,6 +1089,13 @@ function hostedForegroundChannels(material: RemoteAgentMaterial, starterAccess: 
     allowSubscribe: material.allowSubscribe ?? (starterAccess ? subscribe : local.allowSubscribe),
     allowPublish: material.allowPublish ?? (starterAccess ? [] : local.allowPublish),
   };
+}
+
+/** A foreground start on a mesh that runs elsewhere sends that mesh the agent's name only, so nothing here can keep a
+ *  file permission from the agent. */
+function noFilesElsewhere(target?: { space: string; path: string }): CommandFailure {
+  return new CommandFailure("refused", "UNSUPPORTED", "--no-files has no effect on this start: the mesh runs elsewhere, and it alone decides what an agent started in this terminal may do", {
+    ...(target ? { target } : {}), remedy: "add --detach to start the agent through one of your managers, or leave --no-files out" });
 }
 
 function foregroundChildSignals(child: ReturnType<typeof spawnProcess>, agentType: string) {

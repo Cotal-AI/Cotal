@@ -18,8 +18,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
+import { createHash } from "node:crypto";
 import { loadAgentFile, parseAgentFileSource, saveAgentFile } from "@cotal-ai/core";
-import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT } from "@cotal-ai/workspace";
+import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_STARTER_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT } from "@cotal-ai/workspace";
 import { defaultPersonaFix, reconcileDefaultAgent } from "../src/lib/default-persona.js";
 
 let pass = 0;
@@ -117,6 +118,13 @@ try {
     legacyResult === "migrated" && upgradedLegacy === DEFAULT_AGENT,
     legacyResult,
   );
+  ok("the template of the releases before the file permission is kept byte for byte",
+    createHash("sha256").update(LEGACY_STARTER_DEFAULT_AGENT).digest("hex") === "e91ae0667e2d1b57edcd2fb9cf1d7b1cbf24489c96caca3043bb90d1b5a967e3");
+  writeFileSync(legacyPath, LEGACY_STARTER_DEFAULT_AGENT);
+  ok("an untouched copy of it takes the starter's file permission", reconcileDefaultAgent(legacyPath) === "migrated" && loadAgentFile(legacyPath).fileAccess === "starter");
+  const ownList = LEGACY_STARTER_DEFAULT_AGENT.replace("capabilities: [spawn, run]", "capabilities: [run]");
+  writeFileSync(legacyPath, ownList);
+  ok("a copy that somebody edited stays as it is", reconcileDefaultAgent(legacyPath) === "unchanged" && readFileSync(legacyPath, "utf8") === ownList);
   writeFileSync(legacyPath, LEGACY_WILDCARD_DEFAULT_AGENT);
   const handles = new Set<number>();
   const open = fs.openSync, close = fs.closeSync, rename = fs.renameSync;

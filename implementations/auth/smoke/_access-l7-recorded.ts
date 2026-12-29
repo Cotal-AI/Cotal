@@ -42,6 +42,8 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile control-caller-admin", was: "profile control-caller-admin", digest: "bfacfc716636a63bdd3e395af5be469c89a18a38b07ee71ff7f9c99c591441aa" },
   { key: "profile deployer", was: "profile deployer", digest: "3567b95fe32f88712ee19e9d4ac7682d68900a9571f7438923b0ab5f36eec9db" },
   { key: "profile agent-caller", was: "profile agent-caller", digest: "bc00c087ddc9c10f698993f31b5f89e2df84f476a2446aa5e13b53c853a0cbfc" },
+  { key: "profile file-sharer", was: "profile file-sharer", digest: "bd3316b31e99b626ed6d45b170648f6d4d18fc33e3063201e0f038ec1c85e8a7" },
+  { key: "profile session-transfer", was: "profile session-transfer", digest: "9bf4996f83b2f7fa980323979cf454b3cc6648e127f5e723afd3d895eaa75250" },
   { key: "profile endpoint-serve", was: "profile endpoint-serve", digest: "b135b92cbcfc5f54a00a5b157a63d0bd9e8d53e6a043cff08354d5f3ae3d08b8" },
   { key: "profile goal-writer", was: "profile goal-writer", digest: "08c95e0774fbfefdc5c947f5c4a044d39b7e304e6def04d630a4bba04798b8b8" },
   { key: "profile session-caller", was: "profile session-caller", digest: "686e5c68071524fd209a19248a70cdc9e15fd34b051152a1a4cc547269030f09" },

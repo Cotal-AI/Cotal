@@ -13,7 +13,7 @@ import { sayLiveRegions } from "./linux-announcements";
 import { App } from "./state/app";
 
 function open(root: HTMLElement): void {
-  const app = new App(tauri);
+  const app = new App(tauri, { getItem: key => localStorage.getItem(key), setItem: (key, value) => localStorage.setItem(key, value) });
   flushSync(() => createRoot(root).render(<StrictMode><AppProvider value={app}><Window /></AppProvider></StrictMode>));
   answerClicks(document);
 

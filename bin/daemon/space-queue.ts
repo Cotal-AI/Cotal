@@ -35,7 +35,8 @@ export class SpaceQueue {
     }
   }
 
-  private track<T>(start: Promise<T>): Promise<T> {
+  /** Count the start until its own work ends, even if the request that began it answers first. */
+  track<T>(start: Promise<T>): Promise<T> {
     const gone = () => { this.running.delete(start); };
     this.running.add(start);
     start.then(gone, gone);

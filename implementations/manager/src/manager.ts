@@ -8,7 +8,7 @@ import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInst
 import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import { createRuntime, isCustodialRuntime, materializeSeatRuntime, requireRuntimeAdopt, type AgentHandle, type ExecutionRuntime, type Runtime, type RuntimeMode } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
-import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import type { ManagedAgent, ManagedLaunch, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 export type { ManagedAgent, SpawnAcceptance, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { ServePlane, servePlaneDeps } from "./serve-plane.js";
 import { NamesCapacity, namesCapacityDeps, type Occupancy } from "./names-capacity.js";
@@ -187,7 +187,7 @@ export interface ManagerOptions {
   /** Remote manager-service prepare material. The participant owns every private seed; the host
    * returned only scoped JWTs. When present, local signer/static trust is forbidden and the
    * manager follows the remote authority path. */
-  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & {
+  remoteAuthority?: import("./session-signer.js").RemoteSessionSigner & import("./other-person.js").RegisteredAccount & {
     owner: string;
     actors: import("@cotal-ai/core").RemoteManagerActors;
     instanceId: string;
@@ -262,16 +262,10 @@ export interface ManagerOptions {
        *  makes the caller it saw publish that subject the helper's parent, or the run's starter for
        *  a run's spawn (SPEC 13.6). */
       spawn?: { served: string; runId?: string };
-    }) => Promise<{
-      owner: string;
-      actor: string;
-      lifecycleUid: string;
-      sentinelCreds: string;
-      subscribe: string[];
-      allowSubscribe: string[];
-      allowPublish: string[];
-      agentBearerExchangeUrl: string;
-    }>;
+    }) => Promise<Omit<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult["material"], "rootExpiresAt">>;
+    /** One fresh bearer for a name this Manager holds itself, from the exchange its enrollment named. The token never
+     * reaches the disk. Absent: this Manager takes part in no session transfer (SPEC 13.22). */
+    exchangeAgentToken?: (args: { exchangeUrl: string; owner: string; actor: string; actorToken: string }) => Promise<string>;
     /** Host-owned continuity check for a retained managed actor. A signerless participant cannot
      * validate the actor token or sentinel from public material alone, and must never receive the
      * provider's issuer/callout private records. Hosted compositions keep those records host-side
@@ -316,6 +310,9 @@ export interface ManagerStopOptions {
   withAgents?: boolean;
   /** Quit on this computer without retiring broker-side authority. */
   local?: boolean;
+  /** This computer withdraws from the space, so no next manager here adopts a released seat. Every running agent is stopped and
+   *  deprovisioned, as it is where a seat cannot outlive the manager. A sleeping agent stays as it is. */
+  withdrawn?: boolean;
 }
 
 /** Public identity selected by this manager before constructing its endpoint. Not a grant. */
@@ -399,7 +396,7 @@ export interface ManagerResumeAgent {
   displayName?: string;
   role?: string;
   identity: ManagerResumeIdentity;
-  launch: {
+  launch: Pick<ManagedLaunch, "seatMode" | "unresolvedLaunchOptionKeys"> & {
     connector: string; staticManagerInstanceRoutes?: true;
     runtime: string;
     cwd: string;
@@ -435,8 +432,6 @@ export interface ManagerResumeAgent {
      *  cut captures it so the destination can reopen the same session; without it the checkpoint
      *  carries no pointer and the continuity class is capped below what the connector declares. */
     sessionStatePath?: string;
-    /** Values are deliberately not persisted: connector launch options are opaque and may be secrets. */
-    unresolvedLaunchOptionKeys?: string[];
   };
   /** Host-local files that must survive the maintenance cut, including `.cotal/run` artifacts. */
   dependencies: string[];
@@ -648,7 +643,7 @@ export class Manager {
   /** The one stop this manager runs, with the agent policy it was asked for. A stop takes seats out
    *  of `agents` before they have exited, so a second teardown would find none and report success
    *  while the first still waits on a live seat. */
-  private stopTask?: { withAgents: boolean; local: boolean; done: Promise<void> };
+  private stopTask?: { withAgents: boolean; local: boolean; withdrawn: boolean; done: Promise<void> };
   /** Retirements holding one of the {@link RETIREMENT_CONCURRENCY} slots. */
   private retirementsRunning = 0;
   /** Retirements waiting for a slot, oldest first. */
@@ -911,7 +906,7 @@ export class Manager {
     );
     this.connectorInventory = new ConnectorInventory(
       { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath,
-        startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
+        stopping: this.config.shutdownReadiness.signal, startsElsewhere: () => this.execution === "runtime" && this.requiredRuntime.spawnDelegated !== undefined },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -1044,7 +1039,7 @@ export class Manager {
    * reads `--allow-subscribe` only for the agent profile while the observer arm of `permissionsFor`
    * hardcodes `chat.>`: an operator narrowing a reader to one event plane was handed a reader of every
    * channel in the space. The user half named a bare `cotal actor grant`, and an omitted flag there is
-   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,tags,role:default` scope), so the same
+   * not "leave it alone" but the WIDE default (`>` read, `>` post, `spawn,run,tags,artifacts,role:default` scope), so the same
    * sentence handed out a full-mesh reader-writer with spawn and workflow scope. The static half was found by RUNNING
    * the printed command and decoding what it produced; the user half was found by READING it against
    * `runActor`'s defaults. Neither is the only way in, and a remedy string is not proved by either
@@ -1085,7 +1080,7 @@ export class Manager {
         return (
           `\`cotal actor grant <reader> --owner ${owner} --scope '' --allow-subscribe '${channel}' ` +
           `--allow-publish ''\`, with every field spelled out: \`actor grant\` is an upsert of the ` +
-          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,tags,role:default\` ` +
+          `WHOLE row, and an omitted flag is refused, or with \`--full\` is the WIDE default (\`>\` read, \`>\` post, \`spawn,run,tags,artifacts,role:default\` ` +
           `scope).`
         );
       case "static":
@@ -1254,18 +1249,20 @@ export class Manager {
   stop(options: ManagerStopOptions = {}): Promise<void> {
     const withAgents = options.withAgents === true;
     const local = options.local === true;
-    this.stopTask ??= { withAgents, local, done: this.stopOnce(withAgents, local) };
-    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local) return this.stopTask.done;
-    return Promise.reject(new Error(this.stopTask.local !== local ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
+    const withdrawn = options.withdrawn === true;
+    this.stopTask ??= { withAgents, local, withdrawn, done: this.stopOnce(withAgents, local, withdrawn) };
+    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local && this.stopTask.withdrawn === withdrawn) return this.stopTask.done;
+    return Promise.reject(new Error(this.stopTask.local !== local || this.stopTask.withdrawn !== withdrawn ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
   }
 
-  private async stopOnce(withAgents: boolean, local: boolean): Promise<void> {
+  private async stopOnce(withAgents: boolean, local: boolean, withdrawn: boolean): Promise<void> {
     this.leaseStopping = true;
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
     this.credentialRenewal.stopRetries();
     this.retirement.pending.stop();
     this.transcripts?.stop();
+    this.seatLaunch.sessionTransfers.stop();
     this.staticLifecycle.stop();
     const starting = this.startTask;
     await this.staticLifecycle.awaitStaticReconcileDrain();
@@ -1300,9 +1297,9 @@ export class Manager {
           // An in-process seat cannot be detached from the process that is exiting, and a released
           // seat that already exited cannot come back, so the default stop stops and deprovisions
           // both as `withAgents` does instead of orphaning their footprints.
-          const detached = await this.preservationComponent.releaseManagedAgents();
-          releaseFailures = detached.failures;
-          await this.teardownManagedAgents(detached.stop);
+          const detached = withdrawn ? undefined : await this.preservationComponent.releaseManagedAgents();
+          releaseFailures = detached?.failures ?? [];
+          await this.teardownManagedAgents(detached?.stop);
         }
       } else {
         await this.sleepComponent.stopKeepersForShutdown(false);

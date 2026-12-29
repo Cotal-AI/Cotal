@@ -1,15 +1,15 @@
-/** What an update to the first version with remote skill management, and to the first with files by default, owes a computer. */
-import { readUpdateRecoveryState, SKILLS_FROM_CLOUD_NOTICE } from "@cotal-ai/workspace";
+/** What an update to the first version with these defaults for Cloud, and with files by default, owes a computer. */
+import { FROM_CLOUD_NOTICE, readUpdateRecoveryState } from "@cotal-ai/workspace";
 import { compareSemver } from "../seed/reconcile.js";
 import type { UpdateRuntime } from "./update.js";
 
 export const HELPER_FILES_NOTICE = "A helper that an agent starts now gets that agent's permission to send and open files. To start one without it, write `capabilities: []` in its persona. Do that again in a persona you saved with an empty list before this update, because the list was not kept in its file.";
 
 /** Each notice with the last release that did not have what it tells. */
-const NOTICES = [[SKILLS_FROM_CLOUD_NOTICE, "0.240.0"], [HELPER_FILES_NOTICE, "0.241.0"]] as const;
+const NOTICES = [[FROM_CLOUD_NOTICE, "0.244.0"], [HELPER_FILES_NOTICE, "0.241.0"]] as const;
 
 /** Say each once an update that crossed its version ended well. The update's own exit code is passed through. */
-export function reportSkillsUpdate(rt: Pick<UpdateRuntime, "env" | "out">, current: string, code: number): number {
+export function reportUpdateNotices(rt: Pick<UpdateRuntime, "env" | "out">, current: string, code: number): number {
   if (code !== 0) return code;
   for (const [notice, lastWithout] of NOTICES) if (!knownBefore(rt.env.COTAL_UPDATE_PREVIOUS_VERSION, current, lastWithout)) rt.out(notice);
   return code;

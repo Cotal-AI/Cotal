@@ -734,21 +734,117 @@ static int set_bool(napi_env env, napi_value object, const char *name, int flag)
   return napi_get_boolean(env, flag != 0, &value) == napi_ok && napi_set_named_property(env, object, name, value) == napi_ok;
 }
 
-// One path's owner and access list, read from a handle opened on the entry itself, never through a
-// link or junction it may be. Returns { owner, dacl: [{ sid, type, mask, flags }] | null, directory,
-// reparse, inherits }. `inherits` says whether the list takes on entries of the folder above, also while
-// it holds none. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
-static napi_value security_info(napi_env env, napi_callback_info info) {
+// Pin a real directory against rename, removal and opening for reparse-point changes.
+static napi_value pin_directory(napi_env env, napi_callback_info info) {
   size_t argc = 1;
-  napi_value argv[1], holder;
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 1) return refuse(env, "securityInfo needs one path");
+  napi_value arg, holder;
+  if (napi_get_cb_info(env, info, &argc, &arg, NULL, NULL) != napi_ok || argc != 1) return refuse(env, "pinDirectory needs a path");
+  if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", arg) != napi_ok) return NULL;
+  wchar_t *path = string_property(env, holder, "path", 0);
+  if (path == NULL) return refuse(env, "pinDirectory needs a path");
+  // Attribute-only opens do not enforce sharing. Request directory read access so the pin blocks deletion.
+  HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  DWORD error = GetLastError();
+  HeapFree(GetProcessHeap(), 0, path);
+  if (handle == INVALID_HANDLE_VALUE) { SetLastError(error); return fail(env, "open directory pin"); }
+  FILE_BASIC_INFO basic;
+  FILE_ID_INFO id;
+  if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
+      !GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)) ||
+      !(basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    CloseHandle(handle);
+    return refuse(env, "could not pin a physical directory");
+  }
+  char identity[64];
+  int length = snprintf(identity, sizeof(identity), "%016llx:", (unsigned long long)id.VolumeSerialNumber);
+  for (size_t i = 0; i < sizeof(id.FileId.Identifier); i++)
+    length += snprintf(identity + length, sizeof(identity) - (size_t)length, "%02x", (unsigned int)id.FileId.Identifier[i]);
+  process_pin *pin = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(process_pin));
+  if (pin == NULL) { CloseHandle(handle); return refuse(env, "directory pin allocation failed"); }
+  pin->handle = handle;
+  napi_value result, token;
+  napi_property_descriptor close = { "close", NULL, pin_close, NULL, NULL, NULL, napi_default, NULL };
+  if (napi_create_object(env, &result) != napi_ok || napi_create_string_utf8(env, identity, (size_t)length, &token) != napi_ok ||
+      napi_set_named_property(env, result, "identity", token) != napi_ok || napi_define_properties(env, result, 1, &close) != napi_ok ||
+      napi_wrap(env, result, pin, finalize_pin, NULL, NULL) != napi_ok) {
+    finalize_pin(env, pin, NULL); return NULL;
+  }
+  return result;
+}
+
+static napi_value system_directory(napi_env env, napi_callback_info info) {
+  (void)info;
+  wchar_t directory[MAX_PATH];
+  UINT length = GetSystemDirectoryW(directory, MAX_PATH);
+  if (length == 0) return fail(env, "GetSystemDirectoryW");
+  if (length >= MAX_PATH) return refuse(env, "Windows system directory is too long");
+  napi_value result;
+  if (napi_create_string_utf16(env, (const char16_t *)directory, length, &result) != napi_ok) return NULL;
+  return result;
+}
+
+// Replace a path's DACL in one call, protected from the folder above. Owner and group stay as they are.
+static napi_value replace_access_list(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2], holder;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 2) return refuse(env, "replaceAccessList needs a path and a list");
+  if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", argv[0]) != napi_ok ||
+      napi_set_named_property(env, holder, "list", argv[1]) != napi_ok) return NULL;
+  wchar_t *strings[2] = { string_property(env, holder, "path", 0), string_property(env, holder, "list", 0) };
+  if (strings[0] == NULL || strings[1] == NULL) { free_strings(strings, 2); return refuse(env, "replaceAccessList needs a path and a list"); }
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  PACL dacl = NULL;
+  BOOL present = FALSE, defaulted = FALSE;
+  const char *what = "reading the new access list";
+  DWORD error = ERROR_SUCCESS;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(strings[1], SDDL_REVISION_1, &descriptor, NULL) ||
+      !GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted)) error = GetLastError();
+  // Writing no list would open the path to everyone.
+  else if (!present || dacl == NULL) error = ERROR_INVALID_ACL;
+  else {
+    what = "SetNamedSecurityInfoW";
+    error = SetNamedSecurityInfoW(strings[0], SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL);
+  }
+  if (descriptor != NULL) LocalFree(descriptor);
+  free_strings(strings, 2);
+  if (error != ERROR_SUCCESS) { SetLastError(error); return fail(env, what); }
+  return unreadable(env);
+}
+
+// An optional switch of a call: absent and undefined are both off.
+static bool optional_switch(napi_env env, const napi_value *argv, size_t argc, size_t index, bool *on) {
+  napi_valuetype type;
+  if (index >= argc) return true;
+  if (napi_typeof(env, argv[index], &type) != napi_ok) return false;
+  return type == napi_undefined || napi_get_value_bool(env, argv[index], on) == napi_ok;
+}
+
+// Read the ACL on the entry itself, without traversing a reparse point. When asked, also probe
+// WRITE_DAC and resolve account names for the person reviewing a repair.
+static napi_value security_info(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3], holder;
+  bool check_write_dac = false, lookup_names = false;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1 || argc > 3) return refuse(env, "securityInfo needs a path and at most two switches");
+  if (!optional_switch(env, argv, argc, 1, &check_write_dac)) return refuse(env, "securityInfo needs a boolean permissions check");
+  if (!optional_switch(env, argv, argc, 2, &lookup_names)) return refuse(env, "securityInfo needs a boolean name lookup");
   if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", argv[0]) != napi_ok) return NULL;
   wchar_t *path = string_property(env, holder, "path", 0);
   if (path == NULL) return refuse(env, "securityInfo needs a path");
   HANDLE handle = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
     OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  DWORD open_error = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  DWORD write_dac_error = ERROR_SUCCESS;
+  if (handle != INVALID_HANDLE_VALUE && check_write_dac) {
+    // This probe only chooses the remedy wording. The descriptor still comes from the first handle.
+    HANDLE acl = CreateFileW(path, WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (acl == INVALID_HANDLE_VALUE) write_dac_error = GetLastError();
+    else CloseHandle(acl);
+  }
   HeapFree(GetProcessHeap(), 0, path);
-  if (handle == INVALID_HANDLE_VALUE) return fail(env, "CreateFileW");
+  if (handle == INVALID_HANDLE_VALUE) { SetLastError(open_error); return fail(env, "CreateFileW"); }
   FILE_BASIC_INFO basic;
   if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) { DWORD code = GetLastError(); CloseHandle(handle); SetLastError(code); return fail(env, "GetFileInformationByHandleEx"); }
   PSID owner = NULL;
@@ -770,6 +866,12 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
   ok = ok && set_bool(env, result, "directory", basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
   ok = ok && set_bool(env, result, "reparse", basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
   ok = ok && set_bool(env, result, "inherits", !(control & SE_DACL_PROTECTED));
+  if (ok && check_write_dac) {
+    ok = set_number(env, result, "daclControl", control & (SE_DACL_PRESENT | SE_DACL_DEFAULTED | SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED));
+    if (write_dac_error == ERROR_SUCCESS || write_dac_error == ERROR_ACCESS_DENIED)
+      ok = ok && set_bool(env, result, "canChangePermissions", write_dac_error == ERROR_SUCCESS);
+    if (ok && write_dac_error != ERROR_SUCCESS) ok = set_number(env, result, "changePermissionsError", write_dac_error);
+  }
   if (ok && dacl == NULL) ok = napi_get_null(env, &value) == napi_ok && napi_set_named_property(env, result, "dacl", value) == napi_ok;
   else if (ok) {
     ok = napi_create_array_with_length(env, dacl->AceCount, &list) == napi_ok;
@@ -787,6 +889,16 @@ static napi_value security_info(napi_env env, napi_callback_info info) {
         if (header->AceSize < fixed + 8 || !IsValidSid(ace_sid) || fixed + GetLengthSid(ace_sid) > header->AceSize) { ok = 0; failed = "a malformed access entry"; SetLastError(ERROR_INVALID_ACL); break; }
         napi_value sid = sid_string(env, ace_sid);
         ok = sid != NULL && napi_set_named_property(env, ace, "sid", sid) == napi_ok && set_number(env, ace, "mask", (double)simple->Mask);
+        if (ok && lookup_names && header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+          wchar_t name[256], domain[256];
+          DWORD name_size = 256, domain_size = 256;
+          SID_NAME_USE use;
+          if (LookupAccountSidW(NULL, ace_sid, name, &name_size, domain, &domain_size, &use)) {
+            napi_value label;
+            ok = napi_create_string_utf16(env, (const char16_t *)name, name_size, &label) == napi_ok &&
+              napi_set_named_property(env, ace, "accountName", label) == napi_ok;
+          }
+        }
       } else if (ok) {
         napi_value empty = NULL;
         ok = napi_create_string_utf8(env, "", 0, &empty) == napi_ok && napi_set_named_property(env, ace, "sid", empty) == napi_ok && set_number(env, ace, "mask", 0);
@@ -849,6 +961,9 @@ NAPI_MODULE_INIT() {
     { "processTree", NULL, process_tree, NULL, NULL, NULL, napi_enumerable, NULL },
     { "userSid", NULL, user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
     { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "pinDirectory", NULL, pin_directory, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "systemDirectory", NULL, system_directory, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "replaceAccessList", NULL, replace_access_list, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accountPath", NULL, account_path, NULL, NULL, NULL, napi_enumerable, NULL },
     { "systemId", NULL, system_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "scheduledTask", NULL, cotal_scheduled_task, NULL, NULL, NULL, napi_enumerable, NULL },

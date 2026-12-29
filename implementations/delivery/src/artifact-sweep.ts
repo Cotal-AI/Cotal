@@ -17,15 +17,24 @@
  *     `artifact.undecided-commit` instead. After the delete the rows are read once more, for what another
  *     daemon wrote meanwhile; when that read fails, it is not known either. On a store that takes bytes
  *     directly the events are the same, and the delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
- *  2. An attachment past `expiresAt` and not pinned becomes a tombstone (`state: expired`), so the next
- *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
- *     first, then its index row (S19). An index row with nothing stored in its attachment's place is deleted
+ *     The reservation of a lifecycle that is over ({@link transferOver}) goes before its deadline, judged the same way.
+ *  2. An attachment past `expiresAt` and not pinned, or a share made for a lifecycle that is over, becomes a
+ *     tombstone (`state: expired`), so the next fetch says `artifact expired`; a tombstone 14 days past its own
+ *     `expiresAt` is deleted, channel row first, then its index row (S19). An index row with nothing stored in its attachment's place is deleted
  *     too once it is an hour old: a daemon that stops between the two leaves it.
  *  3 and 4. A digest the store holds anything for, or with possession rows, that has no live attachment
  *     and no live reservation, is reclaimed ({@link reclaim}): its possession rows are taken, it is judged
  *     again, and then its commit record goes and then its bytes. What holds a digest is read from the
  *     attachment rows themselves, never from their index rows, which this sweep and others delete. A store that
  *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
+ *  5. An upload the store took block by block (`ArtifactStoreSpace.uploads`) that this daemon does not hold, and
+ *     that is not the one its digest's commit record names, loses its blocks once the passes have found it so for an
+ *     hour under one unbroken hold of the lease ({@link UnheldUploads}). Another daemon commits only while it holds
+ *     the lease, so none has been able to since. Without a commit record a stored reservation keeps the blocks, for a
+ *     commit that was cut between the two. A record the store can't vouch for keeps them too, until the digest itself
+ *     is reclaimed. The one that a commit record named which this sweep removed waits for nothing: it was committed, so
+ *     every block had landed and no daemon commits it again. The open uploads of a lifecycle that is over are dropped
+ *     before pass 1, and the hour begins then.
  *
  * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
  * row it stands in for may have held them. The sweep deletes only rows of the service's own, so it keeps
@@ -34,11 +43,11 @@
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
-import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
-import { isStored, type IndexSet } from "./artifact-index-rows.js";
+import { ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_INDEX_MARKER_TTL_MS, isCasLoss, principalKey, sessionTransferOf, type ArtifactStoreSpace, type CotalEndpoint } from "@cotal-ai/core";
+import { isStored, type IndexEntry, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestOfToken, digestPrincipalFilter, isIndexKey, isShareHold, isSharePlace, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
-import { attachedFrom, attachmentsByDigest, channelHolds, dropIndexRow, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
+import { attachedFrom, attachmentsByDigest, channelHolds, dropIndexRow, type AttachmentRow, type Caller, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -57,7 +66,13 @@ export interface SweepDeps {
    *  every write (E18). */
   fence: (what: string) => void;
   /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4 with the locks given. */
-  direct?: (now: number, locks: Pick<DigestLocks, "ifFree">) => Promise<DirectSweepReport>;
+  direct?: (now: number, locks: Pick<DigestLocks, "ifFree">, over: SweepDeps["over"]) => Promise<DirectSweepReport>;
+  /** Whether what this lifecycle holds ends now, before its own time ({@link transferOver}). Absent: nothing does. */
+  over?: (holder: Caller) => Promise<boolean>;
+  /** Drop the open uploads that this daemon holds for a lifecycle that is over. */
+  dropUploads?: (over: NonNullable<SweepDeps["over"]>) => Promise<void>;
+  /** Whether this daemon still holds an upload. Absent: pass 5 does not run, and no upload's blocks go. */
+  holdsUpload?: (uploadId: string) => boolean;
   /** One audit event for a lapsed reservation. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT | typeof UNDECIDED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
@@ -72,20 +87,33 @@ export interface SweepReport {
   reservationsDeleted: number;
   unconfirmedCommits: number;
   digestsReclaimed: number;
+  uploadsRemoved: number;
   direct?: DirectSweepReport;
 }
 
 /** The digest a possession or reservation key names, and its principal and lifecycle. */
-function splitPrincipalKey(key: string): { digest: string; principal: string; lifecycleUid: string } | undefined {
+function splitPrincipalKey(key: string): { digest: string; principal: string; lifecycleUid: string; holder: Caller } | undefined {
   const parts = key.split(".");
   if (parts.length !== 4) return undefined;
-  try { return { digest: digestOfToken(parts[0]!), principal: `${parts[1]}.${parts[2]}`, lifecycleUid: parts[3]! }; }
+  try { return { digest: digestOfToken(parts[0]!), principal: `${parts[1]}.${parts[2]}`, lifecycleUid: parts[3]!, holder: { owner: parts[1]!, actor: parts[2]!, uid: parts[3]! } }; }
   catch { return undefined; }
 }
+
+/** What a name that the space's host gave out for one transfer of a saved session holds here ends with that name's
+ *  lifecycle (SPEC 13.23, Lifetime). The form of the name only says whom this is asked about. The answer is the marker
+ *  that retirement leaves on the lifecycle's row. Without it, and when it can't be read, everything keeps its time. */
+export const transferOver = (delivery: Pick<CotalEndpoint, "lifecycleRetired">, log: (line: string) => void): NonNullable<SweepDeps["over"]> =>
+  async ({ owner, actor, uid }) => {
+    if (sessionTransferOf(actor) === undefined) return false;
+    try { return await delivery.lifecycleRetired(principalKey(owner, actor).key, uid); }
+    catch (e) { log(`! artifacts: whether ${actor} has ended can't be read (${(e as Error).message}); what it holds stays until a later sweep`); return false; }
+  };
 
 /** How old an index row without an attachment has to be before it goes. A daemon of an earlier release may still be
  *  writing the attachment. Where it takes longer only its index row is missing: {@link reclaim} reads the attachments. */
 const ORPHAN_INDEX_ROW_MS = 60 * 60 * 1000;
+/** How long the passes of one daemon have to find an upload that it does not hold before its blocks go. */
+export const UNHELD_UPLOAD_MS = 60 * 60 * 1000;
 
 /** Delete an index row whose attachment is not stored. */
 async function dropOrphanIndexRow(deps: SweepDeps, key: string, now: number): Promise<void> {
@@ -115,8 +143,10 @@ const reserved = async (deps: SweepDeps, digest: string) => (await deps.kv.reser
  *  It writes its row first and reads the possession after that. So the possessions are taken first here, and the
  *  rows are read after that: either that daemon finds no possession and takes its row back, or its row is seen here
  *  and the possessions are put back. A taken possession is a deletion marker that keeps its row, so where this pass
- *  stops, the next one decides again. The markers lose their rows before the first byte goes. */
-async function reclaim(deps: SweepDeps, report: SweepReport): Promise<void> {
+ *  stops, the next one decides again. The markers lose their rows before the first byte goes.
+ *
+ *  Returns the uploads that the removed records named: their blocks are left for pass 5. */
+async function reclaim(deps: SweepDeps, report: SweepReport): Promise<Set<string>> {
   const { attach, possess } = deps.kv;
   const candidates = new Set<string>(), takenBefore = new Set<string>();
   for (const e of await possess.scan()) {
@@ -145,7 +175,8 @@ async function reclaim(deps: SweepDeps, report: SweepReport): Promise<void> {
       free.push(digest);
     });
   }
-  if (free.length === 0) return;
+  const committed = new Set<string>();
+  if (free.length === 0) return committed;
 
   const heldNow = await channelHolds(attach);
   for (const digest of free) {
@@ -156,22 +187,50 @@ async function reclaim(deps: SweepDeps, report: SweepReport): Promise<void> {
       for (const e of rows) {
         if (e.taken !== undefined && !(await deleteAt(possess, e.key, e.revision, deps.fence, "the possession row delete"))) return putBack(deps, digest);
       }
+      const record = await deps.objects.uploads?.record(digest);
       // The store runs the fence immediately before each removal's effect (E18).
       await deps.objects.removeRecord(digest, deps.fence);
+      if (typeof record === "object" && record.uploadId !== undefined) committed.add(record.uploadId);
       await deps.hold?.("between-purges", digest);
       await deps.objects.removeBytes(digest, deps.fence);
       report.digestsReclaimed++;
     });
   }
+  return committed;
 }
 
-/** One sweep, all four passes. */
-export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
-  const now = deps.now?.() ?? Date.now();
-  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
+/** Since when the passes find each upload that this daemon does not hold, for one unbroken hold of the lease. When the
+ *  lease was away, another daemon may have served and be committing one of them, so the time begins again. */
+export class UnheldUploads {
+  private incarnation: number | undefined;
+  private since = new Map<string, number>();
 
-  // Pass 1: lapsed reservations.
-  const lapsed = (await deps.kv.reserve.live()).filter((e) => e.json<ReservationRow>().deadline <= now);
+  under(incarnation: number): Map<string, number> {
+    if (this.incarnation !== incarnation) {
+      this.incarnation = incarnation;
+      this.since = new Map();
+    }
+    return this.since;
+  }
+}
+
+/** One sweep, every pass. `unheld` is what {@link UnheldUploads} keeps from one pass to the next. Without it no upload
+ *  is old enough to go. */
+export async function sweepOnce(deps: SweepDeps, unheld = new Map<string, number>()): Promise<SweepReport> {
+  const now = deps.now?.() ?? Date.now();
+  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0, uploadsRemoved: 0 };
+
+  if (deps.over !== undefined) await deps.dropUploads?.(deps.over);
+
+  // Pass 1: lapsed reservations, and those of a lifecycle that is over. It never runs again, so one answer is enough.
+  const lapsed: IndexEntry[] = [], over = new Set<string>();
+  for (const e of await deps.kv.reserve.live()) {
+    if (e.json<ReservationRow>().deadline <= now) { lapsed.push(e); continue; }
+    const holder = isShareHold(e.key) ? undefined : splitPrincipalKey(e.key)?.holder;
+    if (holder === undefined || !(await deps.over?.(holder))) continue;
+    over.add(e.key);
+    lapsed.push(e);
+  }
   const attachments = lapsed.length === 0 ? undefined : await attachmentsByDigest(deps.kv.attach);
   const unsettled = new Set<string>();
   for (const e of lapsed) {
@@ -191,7 +250,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<ReservationRow>();
-      if (live.deadline > now) return;
+      if (live.deadline > now && !over.has(e.key)) return;
       const possession = await deps.kv.possess.one(e.key, { anyStore: true });
       // One that another daemon's sweep has taken, and not decided about yet, counts too.
       const row = possession?.operation === "PUT" ? possession.json<PossessionRow>() : possession?.taken as PossessionRow | undefined;
@@ -214,7 +273,8 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     if (!reached) unsettled.add(k.digest);
   }
 
-  // Pass 2: lapse attachments, and delete old tombstones and the index rows that nothing stands behind.
+  // Pass 2: lapse attachments and the shares made for a lifecycle that is over, and delete old tombstones and the
+  // index rows that nothing stands behind.
   const stored = new Map((await deps.kv.attach.scan()).filter(isStored).map((e) => [e.key, e]));
   for (const e of stored.values()) {
     if (e.operation !== "PUT") continue;
@@ -237,7 +297,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       if (cur?.operation !== "PUT") return;
       const live = cur.json<AttachmentRow>();
       const dropIndex = async (what: string) => { if (idx?.operation === "PUT" && idx.revision < cur.revision) await dropIndexRow(deps.kv.attach, (at) => deps.kv.attach.one(at), place, digest, idx.revision, () => deps.fence(what)); };
-      if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
+      if (live.state === "attached" && !live.pinned && (live.expiresAt <= now || (live.share !== undefined && await deps.over?.(live.share.to)))) {
         // Tombstone first, then drop its index row (plan obligation 1, S19): an expired row is not a
         // live attachment, so its bytes are reclaimed on schedule while fetch still says `artifact expired`.
         await deps.kv.attach.update(e.key, { ...live, state: "expired", expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS }, cur.revision, () => deps.fence("the attachment tombstone"));
@@ -256,11 +316,33 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
 
   // A direct store reclaims through its own passes, claim first.
   if (deps.direct !== undefined) {
-    report.direct = await deps.direct(now, { ifFree: async (digest, work) => (unsettled.has(digest) ? undefined : deps.locks.ifFree(digest, work)) });
+    report.direct = await deps.direct(now, { ifFree: async (digest, work) => (unsettled.has(digest) ? undefined : deps.locks.ifFree(digest, work)) }, deps.over);
     return report;
   }
 
-  await reclaim(deps, report);
+  const committed = await reclaim(deps, report);
+
+  // Pass 5: blocks of uploads that nothing will commit.
+  const { uploads } = deps.objects, { holdsUpload } = deps;
+  if (uploads === undefined || holdsUpload === undefined) return report;
+  const listed = await uploads.list(), ids = new Set(listed.map((u) => u.uploadId));
+  for (const id of unheld.keys()) if (!ids.has(id) || holdsUpload(id)) unheld.delete(id);
+  for (const { digest, uploadId } of listed) {
+    if (holdsUpload(uploadId)) continue;
+    const since = unheld.get(uploadId) ?? now;
+    unheld.set(uploadId, since);
+    if (now - since < UNHELD_UPLOAD_MS && !committed.has(uploadId)) continue;
+    await deps.locks.run(digest, async () => {
+      if (holdsUpload(uploadId)) return;
+      // Nothing commits it any more, so the two reads can't miss a commit that is under way.
+      const committing = await reserved(deps, digest), record = await uploads.record(digest);
+      if (record === "unknown" || (record !== "absent" && record.uploadId === uploadId)) return;
+      if (record === "absent" && committing) return;
+      await uploads.remove(digest, uploadId, deps.fence);
+      unheld.delete(uploadId);
+      report.uploadsRemoved++;
+    });
+  }
   return report;
 }
 
@@ -273,14 +355,14 @@ export async function expireOldMarkers(deps: Pick<SweepDeps, "kv" | "fence" | "n
 }
 
 /** Run {@link sweepOnce} every `intervalMs` while `current()` names an installed set and a bound
- *  generation, one sweep at a time. A pass that fails part way is finished by the next one. After the first
- *  one over a set, and every `tidyMs` from then on, {@link expireOldMarkers} runs. Returns the
- *  function that stops it, with `settled()`: the pass running now (on whichever set it began with),
- *  finished. */
+ *  generation, one sweep at a time, with the ages of the uploads it found under that hold of the lease. A
+ *  pass that fails part way is finished by the next one. After the first one over a set, and every `tidyMs`
+ *  from then on, {@link expireOldMarkers} runs. Returns the function that stops it, with `settled()`: the
+ *  pass running now (on whichever set it began with), finished. */
 export function startSweeps(opts: {
   intervalMs: number;
   tidyMs?: number;
-  current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"] }) | undefined;
+  current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"]; unheld?: Map<string, number> }) | undefined;
   log: (line: string) => void;
 }): (() => void) & { settled: () => Promise<void> } {
   let pass: Promise<void> | undefined;
@@ -288,7 +370,7 @@ export function startSweeps(opts: {
   const timer = setInterval(() => {
     const deps = opts.current();
     if (pass !== undefined || deps === undefined) return;
-    pass = sweepOnce(deps)
+    pass = sweepOnce(deps, deps.unheld)
       .then(async () => {
         const last = tidied.get(deps.kv), now = performance.now();
         if (last !== undefined && now - last < tidyMs) return;

@@ -12,14 +12,14 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { commandUsage, findCommand, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
+import { commandUsage, findCommand, globalConfigDir, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
 import type { InstalledExtension } from "@cotal-ai/workspace";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
 import { complete } from "../src/commands/completion.js";
 import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
-import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
+import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, waitingRestore, UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE } from "@cotal-ai/workspace";
 import { executeUpdate, recoverInterruptedUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
@@ -2435,6 +2435,95 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
   assert.ok(view?.includes(" --logs-max=0") && view.includes(" --update-notifier=false"), `the read writes no npm log and runs no npm update notifier: ${view}`);
   assert.ok(cache !== undefined && cache.startsWith(tmpdir()) && !existsSync(cache), `the throwaway cache is under the temp directory and removed afterwards: ${cache}`);
   assert.equal(JSON.parse(out).result.latest, "0.13.2", "the check still reports the registry version");
+}
+
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-update-notice-")), previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  const attempt = join(home, "update-attempt.json"), settings = join(home, "update-settings.json");
+  const { rt } = updateRuntime({ npm: () => ({ status: 0, stdout: '"0.13.2"' }) });
+  const report = async (json: boolean) => {
+    let output = "";
+    const write = process.stdout.write;
+    process.stdout.write = ((text: string) => ((output += text), true)) as typeof process.stdout.write;
+    try { await update({ values: { check: true, ...(json ? { json: true } : { plain: true }) }, positionals: [], raw: ["--check"] }, rt); }
+    finally { process.stdout.write = write; }
+    return output;
+  };
+  try {
+    writeFileSync(settings, JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
+    const next = Date.now() + 60 * 60 * 1000;
+    const reason = "the running Manager check stopped the update (DEPENDENCY_UNAVAILABLE); see update-attempt.log";
+    for (const [version, result, failures, expected] of [
+      ["0.13.2", reason, 1, "Cotal couldn't confirm that your agents would keep running"],
+      ["0.13.2", "waiting for registry access", 0, "couldn't reach the npm registry"],
+      ["0.13.2", "waiting for agents to stop", 0, "waits until your running agents have stopped"],
+      ["0.13.1", reason, 1, undefined],
+      ["0.13.2", "updated to 0.13.2", 0, undefined],
+    ] as const) {
+      writeFileSync(attempt, JSON.stringify({ version, result, next, failures }), { mode: 0o600 });
+      const notice = JSON.parse(await report(true)).result.automaticUpdate;
+      if (expected) {
+        assert.equal(notice.version, version);
+        assert.equal(notice.nextAttempt, new Date(next).toISOString());
+        assert.ok((await report(false)).includes(expected));
+      } else assert.equal(notice, undefined);
+    }
+    writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: reason, next, failures: 2 }), { mode: 0o600 });
+    assert.equal(JSON.parse(await report(true)).result.automaticUpdate.nextAttempt, null);
+    assert.match(await report(false), /To update now, run `cotal update --self`\./);
+    writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: "waiting for agents to stop", next: Date.now() - 1000, failures: 0 }), { mode: 0o600 });
+    assert.match(await report(false), /It looks again at its next check, if the background service is running\./, "the check doesn't ask the service, so it says what the next look needs");
+    writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: reason, next, failures: 1 }), { mode: 0o600 });
+    const recovery = join(home, "update-recovery.json");
+    const snapshot = join(globalConfigDir(), ".update-snapshot-notice");
+    mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+    const interrupted = { v: 1, previous: "0.13.1", target: "0.13.2", installed: "0.13.1", phase: "paused", snapshot,
+      owner: { pid: 2147483647, start: "dead-start", nonce: "old-owner" }, reason: "interrupted update", recordedAt: new Date().toISOString() };
+    const promised = async (record: string) => {
+      writeFileSync(recovery, record, { mode: 0o600 });
+      return JSON.parse(await report(true)).result.automaticUpdate.nextAttempt !== null;
+    };
+    for (const phase of ["paused", "replacing", "restoring", "verified-ready"])
+      assert.equal(await promised(JSON.stringify({ ...interrupted, phase })), false, `an update interrupted while ${phase} waits for a person`);
+    assert.equal(await promised("{"), false, "a damaged record cannot promise a retry");
+    assert.equal(await promised(JSON.stringify({ ...interrupted, phase: "restoring", reason: waitingRestore })), true, "the background service finishes a restore that waits");
+    assert.equal(await promised(JSON.stringify({ ...interrupted, snapshot: join(home, "snapshot") })), true, "a record that the next update retires holds nothing up");
+    rmSync(recovery);
+    rmSync(snapshot, { recursive: true });
+    if (process.platform === "win32") {
+      const windowsPause = join(home, "update-windows-paused.json"), clear = join(home, "update-windows-clear.json"), nonce = "a".repeat(32);
+      writeFileSync(windowsPause, JSON.stringify({ v: 1, nonce, bootId: 1 }), { mode: 0o600 });
+      for (const result of ["updating to 0.13.2", UPDATE_HANDOFF_INTERRUPTED, WINDOWS_INTERRUPTED_UPDATE]) {
+        writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result, next, failures: 1 }), { mode: 0o600 });
+        assert.deepEqual(JSON.parse(await report(true)).result.automaticUpdate, { state: "paused", version: "0.13.2", nextAttempt: null });
+        assert.match(await report(false), /The automatic update to 0\.13\.2 was interrupted\. Automatic updates are paused\. Restart the computer or run `cotal update` to clear it\./);
+      }
+      writeFileSync(clear, JSON.stringify({ v: 1, nonce }), { mode: 0o600 });
+      assert.equal(JSON.parse(await report(true)).result.automaticUpdate, undefined, "matching manual clearance hides the pause even before cleanup");
+      rmSync(windowsPause);
+      rmSync(clear);
+      writeFileSync(attempt, JSON.stringify({ version: "0.13.2", result: reason, next, failures: 1 }), { mode: 0o600 });
+    }
+    const entry = process.argv[1];
+    try {
+      const desktop = join(home, "desktop-runtime");
+      mkdirSync(desktop);
+      writeFileSync(join(desktop, "package.json"), '{"name":"cotal-ai","version":"0.13.1"}');
+      writeFileSync(join(desktop, "desktop-runtime.json"), "{}");
+      process.argv[1] = join(desktop, "cotal.js");
+      writeFileSync(process.argv[1], "");
+      assert.equal(JSON.parse(await report(true)).result.automaticUpdate, undefined, "desktop runtime checks do not read the CLI attempt record");
+    } finally { process.argv[1] = entry!; }
+    writeFileSync(attempt, "unreadable PRIVATE", { mode: 0o600 });
+    assert.deepEqual(JSON.parse(await report(true)).result.automaticUpdate, { state: "unreadable" });
+    assert.doesNotMatch(await report(false), /PRIVATE/);
+    writeFileSync(settings, JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
+    assert.equal(JSON.parse(await report(true)).result.automaticUpdate, undefined);
+  } finally {
+    if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
 }
 
 // --- from a source checkout, the --self hint says it installs a separate global copy -------------

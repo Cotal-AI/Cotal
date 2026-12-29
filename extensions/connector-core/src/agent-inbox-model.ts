@@ -1,7 +1,7 @@
 // The inbox item shapes, limits and small pure helpers the AgentInbox class works with, moved verbatim
 // from agent-inbox.ts. agent-inbox.ts re-exports the ones other modules import, so their paths are unchanged.
 import { createHash } from "node:crypto";
-import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
+import { ANYCAST_NOTICE_KEY, MENTION_NOTICE_KEY, PLUGIN_MENTION_POINTER_KEY, PLUGIN_CHANNEL_ROOT, classifyChannel, isConcreteChannel, type AttentionMode, type CotalMessage, type Delivery, type PluginMentionPointer } from "@cotal-ai/core";
 import type { AgentConfig } from "./config.js";
 import type { LogicPort, ReceiptResult } from "./agent-port.js";
 
@@ -54,6 +54,9 @@ export interface InboxItem {
   mentionsMe: boolean;
   /** True iff this is backfilled history (a "catching up" block on join), not a live message. */
   historical: boolean;
+  /** Set on an old channel post: it carries {@link MessageMeta.backlog} and is `historical`. So the sender's own time can keep a stored
+   *  post current, and it can't make one old. */
+  backlog?: true;
   text: string;
   /** Text parts only when the full rendering also contains structured parts or artifact handles. */
   previewText?: string;
@@ -72,11 +75,19 @@ export interface InboxItem {
   /** The broker's count on the copy this session first handed to its host, 0 for a live copy. Below
    *  {@link deliveryCount}, that handoff was never confirmed and the broker delivered it again. */
   handedOverAt?: number;
+  /** A peek showed this message in full, so the agent knows it although nothing cleared it. */
+  peeked?: true;
   /** Set on a DM from the space's delivery daemon about one of this session's own role requests
    *  (`anycast`, SPEC §8.1) or about a channel post whose mention the daemon could not deliver
    *  (`mention`, SPEC §8): its sender was checked against the delivery lease holder. A notice asks
    *  for no reply and answers no question. */
   notice?: DeliveryNotice;
+}
+
+/** Whether attention permits an automatic item to wake the conversation. */
+export function wakesForAttention(item: InboxItem, attention: AttentionMode, skip?: (item: InboxItem) => boolean): boolean {
+  if ((item.kind === "channel" && item.historical) || skip?.(item)) return false;
+  return item.kind !== "channel" || item.mentionsMe || attention === "open";
 }
 
 /** A bounded, non-consuming view of the currently buffered inbox for presentation-only surfaces. */

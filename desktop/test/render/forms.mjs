@@ -10,7 +10,7 @@ import { scenes } from "./scenes.mjs";
 const HOST = "https://cloud.example.com/api/auth";
 const FORMS = {
   "Rename this computer": { from: "settings-rename", value: "workbench", send: "Save", op: "name", carries: body => body.name === "workbench" },
-  "Another Cotal host": { from: "settings", act: page => page.getByRole("button", { name: "Add account" }).click(), value: HOST, send: "Sign in", op: "login", carries: body => JSON.stringify(body).includes(HOST) },
+  "Another Cotal server": { from: "settings", act: page => page.getByRole("button", { name: "Add account" }).click(), value: "cloud.example.com/machines?space=acme", send: "Sign in", op: "login", carries: body => JSON.stringify(body).includes(HOST) },
 };
 const named = (page, name) => page.locator("form").getByRole("button", { name, exact: true });
 /** Every way to leave a form, and how often its value is sent by then. One that `stays` open wasn't left. */
@@ -37,8 +37,50 @@ const OPENINGS = { ...PRESSES, "five clicks in one place": async (page, button) 
 /** And the presses that are meant for the question, from its text on. */
 const ANSWERS = { "Tab, then Enter": { keys: ["Tab", "Enter"], sent: 1 }, "Tab, then Space": { keys: ["Tab", "Space"], sent: 1 }, "Enter on the text": { keys: ["Enter"], sent: 0 }, Escape: { keys: ["Escape"], sent: 0 } };
 
+const FULL_ACCESS_ACTIONS = {
+  "Reset to Not decided": { access: { choice: "allowed", record: "3".repeat(64) }, choices: ["undecided"] },
+  "Check again": { access: { choice: "unreadable" }, choices: [] },
+};
+
+async function pressFullAccessAction(page, action, held, choices) {
+  const row = page.locator('[data-row="Full access"]');
+  const button = row.getByRole("button", { name: `${action}: Full access` });
+  await button.waitFor();
+  await page.evaluate(() => {
+    const native = window.__TAURI_INTERNALS__, invoke = native.invoke;
+    let first = true;
+    native.invoke = async (command, args) => {
+      const answer = invoke.call(native, command, args);
+      if (first && command === "daemon_request" && args.request.op === "full-access") {
+        first = false;
+        await new Promise(resolve => { window.__finishFullAccess = resolve; });
+      }
+      return answer;
+    };
+  });
+  const before = await page.evaluate(() => window.__asked.length);
+  await button.focus();
+  if (held) await page.keyboard.down("Enter");
+  else await page.keyboard.press("Enter");
+  try {
+    await page.waitForFunction(at => window.__asked.slice(at).some(({ op }) => op === "full-access"), before);
+    await button.waitFor({ state: "detached" });
+    if (held) {
+      for (let i = 0; i < 10; i++) await page.keyboard.down("Enter");
+    } else await page.keyboard.press("Enter");
+  } finally { if (held) await page.keyboard.up("Enter"); }
+  const requests = () => page.evaluate(at => window.__asked.slice(at).filter(({ op }) => op === "full-access"), before);
+  assert.deepEqual((await requests()).map(({ choice }) => choice), choices.length ? choices : [undefined]);
+  assert.ok(await row.evaluate(el => el.contains(document.activeElement) && !document.activeElement.matches("button")), "focus stays on non-action text in the row");
+  await page.evaluate(() => window.__finishFullAccess());
+  await page.waitForFunction(() => !document.querySelector('[data-row="Full access"][data-operation]'));
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await requests()).flatMap(({ choice }) => choice === undefined ? [] : [choice]), choices);
+  assert.ok(await row.evaluate(el => el.contains(document.activeElement) && !document.activeElement.matches("button")), "focus is still on text after the reply");
+}
+
 const { browser, address, close } = await openRenderer(), failed = [];
-let left = 0, kept = 0, asked = 0;
+let left = 0, kept = 0, asked = 0, safe = 0, reviewed = 0, removals = 0;
 try {
   for (const [form, { from, act, value, send, op, carries }] of Object.entries(FORMS)) for (const [way, { leave, sent, stays }] of Object.entries(WAYS)) try {
     const scene = scenes.find(item => item.name === from), { page, context } = await openScene(browser, address, { ...scene, native: structuredClone(scene.native) });
@@ -74,6 +116,50 @@ try {
     console.log(`ok   Install pressed with ${way}: started once, and stopped only by Cancel`);
     await context.close();
   } catch (error) { failed.push(`Install, ${way}`); console.log(`BAD  Install, ${way}: ${error.message}`); }
+  for (const [way, open] of Object.entries(PRESSES)) try {
+    const { native } = scenes.find(item => item.name === "app-sign-out-asks");
+    const { page, context } = await openScene(browser, address, { native: structuredClone(native), act: page => page.getByRole("button", { name: /^Agent apps/ }).click() });
+    await page.getByRole("button", { name: "More: Claude Code" }).click();
+    const button = page.getByRole("button", { name: "Sign out: Claude Code" });
+    const question = page.getByRole("group", { name: /Sign out of Claude Code/ });
+    const count = () => page.evaluate(() => window.__asked.filter(({ op, stop }) => op === "agent-app-sign-out" && Array.isArray(stop)).length);
+    await open(page, button);
+    await page.waitForTimeout(300);
+    assert.equal(await count(), 0, "opening the sign-out review does not answer it");
+    if (!await question.count()) await button.click();
+    await question.waitFor();
+    await page.keyboard.press("Enter");
+    assert.equal(await count(), 0, "Enter on the confirmation text does not answer it");
+    await question.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await count(), 0, "Cancel does not sign out");
+    await context.close();
+    reviewed++;
+    console.log(`ok   Sign out opened with ${way}: nothing was sent until its own button is pressed`);
+  } catch (error) { failed.push(`Sign out, ${way}`); console.log(`BAD  Sign out, ${way}: ${error.message}`); }
+  for (const [way, open] of Object.entries(PRESSES)) try {
+    const { native } = scenes.find(item => item.name === "app-removed");
+    const { page, context } = await openScene(browser, address, { native: structuredClone(native), act: page => page.getByRole("button", { name: /^Agent apps/ }).click() });
+    try {
+      const more = page.getByRole("button", { name: "More: Codex" }), remove = page.getByRole("button", { name: "Remove: Codex" });
+      const question = page.getByRole("group", { name: /Remove Codex from this computer/ });
+      const count = () => page.evaluate(() => window.__asked.filter(({ op }) => op === "agent-app-remove").length);
+      await more.click();
+      await open(page, remove);
+      assert.equal(await count(), 0, "opening Remove does not confirm it");
+      if (!await question.count()) { if (!await remove.count()) await more.click(); await remove.click(); }
+      await question.waitFor();
+      await page.keyboard.press("Enter");
+      assert.equal(await count(), 0, "Enter on the confirmation text does not remove");
+      await question.getByRole("button", { name: "Cancel" }).click();
+      assert.equal(await count(), 0, "Cancel does not remove");
+      await more.click();
+      await remove.click();
+      await question.getByRole("button", { name: "Remove", exact: true }).click();
+      assert.equal(await count(), 1, "the explicit answer removes once");
+      removals++;
+      console.log(`ok   Remove opened with ${way}: only its confirmation sends a request`);
+    } finally { await context.close(); }
+  } catch (error) { failed.push(`Remove, ${way}`); console.log(`BAD  Remove, ${way}: ${error.message}`); }
   for (const [way, open] of Object.entries(OPENINGS)) for (const [answer, { keys, sent }] of Object.entries(ANSWERS)) try {
     const { native, act } = scenes.find(item => item.name === "settings"), { texts } = scenes.find(item => item.name === "full-access-asks").native;
     const { page, context } = await openScene(browser, address, { native: { ...structuredClone(native), texts }, act });
@@ -101,15 +187,29 @@ try {
     const given = await answers();
     assert.equal(given.length, sent, "how often it was answered");
     assert.deepEqual(given, Array(sent).fill(`ticket-${opened}`), "with the ticket of the question that was open");
-    assert.deepEqual(await page.evaluate(() => window.__asked.filter(({ op, choice }) => op === "full-access" && choice !== undefined)), [], "no press reached the button for Never beside it");
+    assert.deepEqual(await page.evaluate(() => window.__asked.filter(({ op, choice }) => op === "full-access" && choice !== undefined)), [], "no press reached Never allow, the first button on the row");
     if (sent) await page.locator("main").getByText("Everyone who may start agents on this computer").first().waitFor();
     assert.equal(await question.count(), answer === "Enter on the text" ? 1 : 0, "whether it is still open");
     asked++;
     console.log(`ok   Full access opened with ${way}, then ${answer}: answered ${given.length} times`);
     await context.close();
   } catch (error) { failed.push(`Full access, ${way}, ${answer}`); console.log(`BAD  Full access, ${way}, ${answer}: ${error.message}`); }
+  for (const [action, { access, choices }] of Object.entries(FULL_ACCESS_ACTIONS)) for (const held of [false, true]) {
+    const name = `Full access ${action}, ${held ? "held Enter" : "second Enter"}`;
+    const scene = scenes.find(item => item.name === "settings");
+    try {
+      const { page, context } = await openScene(browser, address, { ...scene, native: { ...structuredClone(scene.native), access } });
+      try { await pressFullAccessAction(page, action, held, choices); }
+      finally { await context.close(); }
+      safe++;
+      console.log(`ok   ${name}: no extra choice saved`);
+    } catch (error) { failed.push(name); console.log(`BAD  ${name}: ${error.message}`); }
+  }
 } finally { await close(); }
 assert.deepEqual(failed, [], "these forms failed");
 assert.equal(kept, Object.keys(PRESSES).length);
 assert.equal(left, Object.keys(FORMS).length * Object.keys(WAYS).length);
 assert.equal(asked, Object.keys(OPENINGS).length * Object.keys(ANSWERS).length);
+assert.equal(safe, Object.keys(FULL_ACCESS_ACTIONS).length * 2);
+assert.equal(reviewed, Object.keys(PRESSES).length);
+assert.equal(removals, Object.keys(PRESSES).length);

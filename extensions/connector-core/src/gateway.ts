@@ -350,9 +350,10 @@ export interface GatewayOptions {
 /** How an embedder wakes its client when a connection has something to read. */
 export interface GatewayWake {
   /** Called when a connection gets something that ends a `cotal_wait` while none holds it, and
-   *  not again until a read or explicit settlement rearms that connection. A true return means
-   *  a reader heard the signal, not that content was admitted or acknowledged. */
+   *  not again until a read or explicit rearm. A true return means a reader heard the signal. */
   signal(connection: GatewayConnection, preview: RenderedInboxPreview): boolean;
+  /** Offer complete messages eligible to wake the reader. Return true while it owns an offer. */
+  inline?(connection: GatewayConnection, check: () => void): boolean;
   /** What `cotal_connect` adds about listening, read when the connection opens: whether this
    *  client will be woken. */
   listening(connection: GatewayConnection): string;
@@ -515,7 +516,7 @@ function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise
  *  carries them. */
 async function runFor(spec: CotalToolSpec, c: GatewayConnection, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
   const result = await spec.run(c.agent, c.config, parseToolArgs(spec, args), { signal });
-  if (spec.name === "cotal_inbox" && !args.peek && !signal.aborted) mentionsOf(c.agent).count = 0;
+  if (spec.name === "cotal_inbox" && !args.peek && !args.discard && !signal.aborted) mentionsOf(c.agent).count = 0;
   return result;
 }
 
@@ -637,12 +638,13 @@ export function registerCotalGatewayTools(
     // Counted before `fire` runs, so a focus @mention is in the count `fire` reads.
     mentionsOf(c.agent);
     const fire = () => {
-      if (c.agent.stopping || signalled.has(c.agent) || wakeCount(c.agent) === 0) return;
+      if (c.agent.stopping || wakeCount(c.agent) === 0) return;
       // A held connection is checked again when the last hold ends (see holdFor).
       if ((holding.get(c.agent) ?? 0) > 0) {
         missed.add(c.agent);
         return;
       }
+      if (wake.inline?.(c, fire) || signalled.has(c.agent)) return;
       if (wake.signal(c, renderInboxPreview(c.agent.inboxSnapshot()))) signalled.add(c.agent);
     };
     const replay = (fireNow = true) => {

@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 
-export const WINDOWS_INTERRUPTED_UPDATE = "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it.";
+/** What a Windows handoff records when its helper is interrupted before proving its job is empty. */
+export const UPDATE_HANDOFF_INTERRUPTED = "The last automatic update was interrupted.";
+export const WINDOWS_UPDATE_RESUME = "Restart the computer or run `cotal update` to clear it.";
+export const WINDOWS_INTERRUPTED_UPDATE = `${UPDATE_HANDOFF_INTERRUPTED} ${WINDOWS_UPDATE_RESUME}`;
 export interface WindowsUpdatePause { readonly nonce: string; readonly bootId: number; }
 
 /** A boot sequence comparison, never a wall-clock or process FILETIME subtraction. */
@@ -13,21 +16,21 @@ export function windowsBootDisposition(recorded: number, current: number): "same
   return current === recorded ? "same" : "later";
 }
 
-export function windowsUpdateManuallyCleared(nonce: string): boolean {
-  const source = readLocalRecordSource(join(homeCotalDir(), "update-windows-clear.json"), 4096, true);
+export function windowsUpdateManuallyCleared(nonce: string, home = homeCotalDir()): boolean {
+  const source = readLocalRecordSource(join(home, "update-windows-clear.json"), 4096, true);
   if (!source) return false;
   const value = JSON.parse(source.toString("utf8"));
   if (value?.v !== 1 || typeof value.nonce !== "string" || !/^[a-f0-9]{32}$/.test(value.nonce)) throw new Error("invalid Windows automatic update clearance");
   return value.nonce === nonce;
 }
 
-export function readWindowsUpdatePause(): WindowsUpdatePause | undefined {
-  const source = readLocalRecordSource(join(homeCotalDir(), "update-windows-paused.json"), 4096, true);
+export function readWindowsUpdatePause(home = homeCotalDir()): WindowsUpdatePause | undefined {
+  const source = readLocalRecordSource(join(home, "update-windows-paused.json"), 4096, true);
   if (!source) return undefined;
   const value = JSON.parse(source.toString("utf8"));
   if (value === null) return undefined;
   if (value?.v !== 1 || !/^[a-f0-9]{32}$/.test(value.nonce) || !Number.isInteger(value.bootId) || value.bootId < 0 || value.bootId > 0xffffffff) throw new Error("invalid Windows automatic update pause");
-  return windowsUpdateManuallyCleared(value.nonce) ? undefined : value;
+  return windowsUpdateManuallyCleared(value.nonce, home) ? undefined : value;
 }
 
 /** Successful manual reconciliation clears only the attempt it observed, never a future attempt. */

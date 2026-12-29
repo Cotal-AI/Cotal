@@ -1,4 +1,5 @@
 import { execFile, type ExecFileException } from "node:child_process";
+import { createHash } from "node:crypto";
 import { registry, type Extension } from "./registry.js";
 import type { SecretStore } from "./secret-store.js";
 import type { ServiceAuthorityInfo, ServiceAuthorityProof, ServiceAuthorityRequest, ServiceAuthorityResult, ServiceRegistrationWitness } from "./remote-service-authority.js";
@@ -293,6 +294,10 @@ export interface AuthProvider extends Extension {
     /** The request belongs to a Manager's start, which begins again from nothing if it fails. The provider may
      * then wait longer for its own sign-in proof. A request without it keeps the ordinary wait. */
     starting?: boolean;
+    /** Told whose sign-in proves a `starting` request, before it is sent, as the {@link keptSignInKey} it has at
+     * each address of its server, and `server`, the keys a sign-in there would have that names no account.
+     * `account` is undefined where the sign-in names none. */
+    signedInAs?(account: string[] | undefined, server: string[]): void;
   }): Promise<RemoteManagerAuthorityMaterial>;
   /** The registered host resolves issued admission and native run state before returning a
    * closed admission or fixed JWT set for a caller-held nkey. No signer reaches the manager. */
@@ -478,6 +483,9 @@ export interface AuthProvider extends Extension {
    * failure, such as an IdP that does not answer, throws.
    */
   confirmLogin?(opts: { dir: string; space: string }): Promise<"confirmed" | "signed-out" | "rejected">;
+  /** Whose sign-ins this computer account keeps, read from its files alone. Never throws for a sign-in that
+   *  cannot be read: the answer is then not `complete`. */
+  keptSignIns?(): KeptSignIns;
   /**
    * SERVER side, agent lifecycle: author an agent grant for `(owner, actor)` in this space's
    * ledger — the spawn path's half of "actors are server-ledger-authorized, never taken from
@@ -512,7 +520,12 @@ export interface AuthProvider extends Extension {
      *  logical instance id; a foreground spawn passes `foreground`. A remote-manager row is written
      *  only by the auth service's enrollment, never through this method. */
     custody: Exclude<ManagedGrantCustody, { kind: "remote-manager" }>;
-  }): Promise<{ actorToken: string; sentinelCreds: string }>;
+  }): Promise<{
+    actorToken: string;
+    sentinelCreds: string;
+    /** Requested event channels from other owners that grant activity without tool details. */
+    activityOnlySubscribe?: string[];
+  }>;
   /** Revoke an agent grant. False when there was nothing to revoke. New exchanges and new
    *  connects die immediately (both boundaries read the ledger fresh); an already-live
    *  connection dies at its bearer-bound JWT expiry (live eviction is a separate lever).
@@ -532,9 +545,10 @@ export interface AuthProvider extends Extension {
   /**
    * Read-only FRESH read of one granted principal's scope and channel lists, `undefined` when it
    * holds no grant (fail-closed, as {@link actorScope}). Never a mint, never a write. The manager's
-   * `define-persona` bounds a persona's capabilities and channel lists against it.
+   * `define-persona` bounds a persona's capabilities and channel lists against it. `kind` says whose row it is: a
+   * managed agent can carry the actor name of a person who holds no grant.
    */
-  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
+  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ kind: "interactive" | "managed-agent"; scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
   /**
    * Remove this provider's SECRET material for a space from the given store — the DELETE half of
    * the seam pair (every kind that reads and writes through a {@link SecretStore} must be
@@ -585,6 +599,10 @@ export interface AuthProvider extends Extension {
    * command prints `retry-after <seconds>` on stdout instead and exits non-zero, and the endpoint runs
    * it again when those seconds have passed, not before. */
   readonly agentBearerCommand: string;
+  /** The exchange of {@link agentBearerCommand} for a token that its holder keeps in memory: one fresh bearer from a
+   *  pinned public exchange. A Manager signs in with it as its side of a session's transfer (SPEC 13.22). An error
+   *  carries `retryAfterSeconds` when the exchange names a wait. A provider without it takes part in no transfer. */
+  exchangeAgentToken?(opts: { exchangeUrl: string; space: string; owner: string; actor: string; actorToken: string }): Promise<string>;
 }
 
 /** The current agent authority the user-auth issuer read before minting one bearer. This is issuer
@@ -622,11 +640,13 @@ export interface ManagerInstanceListing {
  *  Empty stderr means the child never reached its handler, and Node's `Command failed` message
  *  would repeat the whole argv, with its exchange URL, principal and file paths, while hiding
  *  whether the child timed out, was killed or exited. A `retry-after <seconds>` line on stdout rides
- *  the error as `retryAfterSeconds`. */
+ *  the error as `retryAfterSeconds`; an `exchange-unanswered` line on exit 1 marks that no
+ *  HTTP response was observed. */
 export function bearerCommandFailure(err: ExecFileException, stderr: string, timeoutMs: number, stdout = ""): Error {
   const said = stderr.trim();
   const retryAfter = /^retry-after (\d+)$/.exec(stdout.trim());
-  if (said) return Object.assign(new Error(said), retryAfter ? { retryAfterSeconds: Number(retryAfter[1]) } : {});
+  if (said) return Object.assign(new Error(said), retryAfter ? { retryAfterSeconds: Number(retryAfter[1]) }
+    : err.code === 1 && stdout.trim() === "exchange-unanswered" ? { exchangeUnanswered: true } : {});
   // execFile marks an exit error `killed` only when its own timeout killed the child.
   if (err.killed) return new Error(`the bearer command timed out after ${timeoutMs}ms`);
   if (err.signal) return new Error(`the bearer command was killed by ${err.signal}`);
@@ -651,6 +671,30 @@ export function runAgentBearer(
       (err, stdout, stderr) => err ? reject(bearerCommandFailure(err, stderr, timeoutMs, stdout)) : resolve(stdout.trim()),
     );
   });
+}
+
+/** What {@link AuthProvider.keptSignIns} answers. */
+export interface KeptSignIns {
+  /** Every account that is kept, each once and as an opaque key. */
+  accounts: string[];
+  /** False where a sign-in could not be read or names no account. */
+  complete: boolean;
+  /** True where a sign-in names no account or a Manager service's sign-ins can't be found. A file that can't
+   *  be read is in `unreadable` instead. */
+  unclear: boolean;
+  /** Each server with a sign-in, once: the {@link keptSignInKey} without a subject, under its first address. */
+  servers: string[];
+  /** The sign-in files this answer was looked for in, and {@link keptSignInKey} of each sign-in in them. A
+   *  running agent reads the same files again before it adds an MCP server, and compares. */
+  files: string[];
+  known: string[];
+  /** Those of `files` that are there and could not be read. A running agent adds nothing while one is. */
+  unreadable: string[];
+}
+
+/** The opaque key of one kept sign-in: the server's address as the sign-in file has it, and the subject. */
+export function keptSignInKey(idp: string, sub: string | undefined): string {
+  return createHash("sha256").update(JSON.stringify([idp, sub])).digest("hex");
 }
 
 /** Non-secret proved account identity returned beside a catalog snapshot. */

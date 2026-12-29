@@ -1,11 +1,11 @@
-import { uncertain, unknownToService, type Answer } from "../lib/bridge";
+import { codeOf, uncertain, unknownToService, type Answer } from "../lib/bridge";
 import type { Handle } from "../lib/operations";
 import { pause } from "../lib/pause";
 import { Store } from "../lib/store";
-import { accountSpace, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
+import { accountSpace, APPS_FAILED, collisionNotice, COTAL_CLOUD_IDP, DaemonRefusal, everyAccountAnswered, holdsSignIn, hostOf, isAway, plain, sameProvider, unreadLists, unreadNotice, type AccountSpace, type ComputerAccount } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, reviewedDisconnect, type DisconnectReview } from "../removal";
 import { accountsOf, accountsUnread, managerOf, matches, proves, spaceRows, targetOf, unhosted, type Attempt, type SpaceRow, type Status, type Target } from "../space-rows";
-import { ADD_QUESTION, MOVE_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
+import { ADD_QUESTION, APP_RETRY_COPY, MOVE_QUESTION, REMOVAL_QUESTION, ROW_COPY } from "../surface-copy";
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
 import type { Fixes } from "./fixes";
@@ -42,8 +42,10 @@ type Named = Pick<SpaceRow, "space" | "label">;
 const START_SEEN_MS = 5_000;
 /** How long a cancelled add gets to show up. */
 const LATE_MS = 5_000;
+/** How long it waits before it asks a space that gave no answer once more. The last one counts for every time after that. */
+const ASK_AGAIN_MS = [2_000, 5_000, 10_000, 30_000];
+const NO_ANSWER = "Your space doesn't answer yet. Cotal keeps trying.";
 const ADDED_ANYWAY = "It was turned on before Cancel reached it. Turn it off if you don't want it on this computer.";
-const UNREADABLE = "Some of your spaces couldn't be read on this computer, so there may be more than these.";
 /** Whether a row has a button for what is wrong with it, which starting it again or looking again isn't. */
 const helps = ({ fix }: SpaceRow): boolean => fix !== undefined && fix.action !== "start" && fix.action !== "check";
 /** The row says by itself that its space is connected or goes on connecting, or why it can't and has the button for that. */
@@ -59,15 +61,9 @@ const nameOf = ({ idpUrl, sub }: ComputerAccount): string => JSON.stringify([idp
 /** What a refresh of the accounts left open: whose lists it couldn't read, what is said where it failed as a whole, and which names are taken here. */
 interface LeftOpen { readonly whose: readonly string[]; readonly whole?: string; readonly taken: string }
 const NOTHING_OPEN: LeftOpen = { whose: [], taken: "" };
-/** One text for the different ways to write the same web address: scheme and host in lower case, without the default port and the slash at the end,
- *  and with the service's default path. An address with a user name, a password, a query or a fragment, or one that is not http or https, stays as
- *  it is written. */
-const plain = (address: string): string => {
-  try {
-    const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
-    return /^https?:$/.test(protocol) && !(username || password || search || hash) ? origin + (pathname.replace(/\/+$/, "") || "/api/auth") : address;
-  } catch { return address; }
-};
+
+/** The agent apps were set up once more, and still no agent can run. */
+export class AppRetryFailed extends DaemonRefusal { constructor() { super("OPERATION_FAILED", APP_RETRY_COPY.stillFailed); } }
 
 /** The person's spaces. Each row is changed by itself, so adding one never waits for another. */
 export class Spaces extends Store<SpacesState> {
@@ -118,13 +114,13 @@ export class Spaces extends Store<SpacesState> {
 
   private owes(account: ComputerAccount): boolean { return !isAway(account) && this.list(account).owed; }
 
-  /** What the page says about the list. That it has gaps is said by the list itself, so what the refresh couldn't do comes first. */
+  /** What the page says about the refresh and what it could read on this computer. */
   private tell(): void {
     const here = this.signIns();
     // What it couldn't do for somebody who signed out is over for good.
     if (here) this.leftOpen = here.length ? { ...this.leftOpen, whose: this.leftOpen.whose.filter(one => !one || here.some(idp => plain(idp) === plain(one))) } : NOTHING_OPEN;
     const { whose, whole, taken } = this.leftOpen;
-    const notice = [whose.length ? whole ?? unreadNotice(whose) : "", taken].filter(Boolean).join(" ") || (this.get().partial ? UNREADABLE : "");
+    const notice = [whose.length ? whole ?? unreadNotice(whose) : "", taken, this.get().partial ? ROW_COPY.spacesUnreadable : ""].filter(Boolean).join(" ");
     if (notice !== this.get().notice) this.set({ notice });
   }
 
@@ -222,7 +218,10 @@ export class Spaces extends Store<SpacesState> {
     for (const account of signedIn) if (isAway(account)) this.list(account).owed = true;
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
     // That a space didn't connect is over once its row says how it goes on.
-    for (const row of spaceRows(status, this.get().catalog)) if (speaks(row) && this.app.operations.of(spaceKey(row.space))?.turns === "on") this.app.operations.dismiss(spaceKey(row.space));
+    for (const row of spaceRows(status, this.get().catalog)) {
+      const operation = this.app.operations.of(spaceKey(row.space));
+      if (operation?.turns === "on" && !(operation.retriesApps && row.fix === APPS_FAILED) && speaks(row)) this.app.operations.dismiss(operation.key);
+    }
     this.closeQuestions();
   }
 
@@ -254,11 +253,10 @@ export class Spaces extends Store<SpacesState> {
   }
 
   /** Nobody saw how this ended, so the row stays in review until the service says how the space stands. `target` is what it was about when it
-   *  was sent. A sign-in that wasn't there yet was part of it. */
-  private unseen(kind: Attempt["kind"], { space, label, provider }: Pick<SpaceRow, "space" | "label" | "provider">, target: Target, cancelled = false): void {
+   *  was sent. A sign-in that wasn't there yet was part of it. Only a fresh status can settle it at once. */
+  private unseen(kind: Attempt["kind"], { space, label, provider }: Pick<SpaceRow, "space" | "label" | "provider">, target: Target, { cancelled, fresh = true }: { cancelled?: true; fresh?: boolean } = {}): void {
     this.attempt(space, { kind, label, target: { ...this.target({ space, provider }), ...target }, ...(cancelled ? { cancelled } : {}) });
-    // The last status is from before a Cancel, so only a newer one says how that ended.
-    if (!cancelled) this.settle(space);
+    if (fresh && !cancelled) this.settle(space);
   }
 
   /** Whether the row offers to take the space off this computer now. One that is on its way out finishes by itself, unless nobody saw how
@@ -307,12 +305,19 @@ export class Spaces extends Store<SpacesState> {
     this.question(space);
     let late = false;
     return this.app.operations.run(spaceKey(space), {
-      label: "Connecting…", failure: `${label} didn't connect`, turns: "on", again: error => void (uncertain(error) ? this.check(row) : this.add(row)),
+      label: "Connecting…", failure: `${label} didn't connect`, turns: "on",
+      // Trying again is about the space that is on the list by then. For one that has left it there is nothing to try.
+      again: error => {
+        const now = spaceRows(this.service.get().status ?? {}, this.get().catalog).find(now => now.space === space);
+        if (uncertain(error)) void this.check(row);
+        else if (now) void this.add(now);
+        else this.app.operations.dismiss(spaceKey(space));
+      },
     }, async handle => {
       const { signal } = handle, on = { sent: false };
       try {
         await this.service.up(signal);
-        await this.setUp(row, handle, on);
+        await this.setUpOnceItAnswers(row, target, handle, on);
         on.sent = true;
         // Only the service's status can say how the space stands now.
         await this.service.answer(signal).catch(error => { throw signal.aborted ? error : new DaemonRefusal("OPERATION_UNKNOWN", `${label} was set up, but the background service doesn't answer now, so Cotal can't tell how it stands.`); });
@@ -322,10 +327,12 @@ export class Spaces extends Store<SpacesState> {
         if (signal.aborted && !leftNothingOn(error) && (on.sent || uncertain(error))) { late = await this.cancelled(row, target); return; }
         const read = await this.service.read();
         if (uncertain(error)) {
-          this.unseen("add", row, target);
+          this.unseen("add", row, target, { fresh: read });
           // The service says already that the space is connected.
           if (read && !this.get().attempts[space]) return;
         } else {
+          const previous = this.get().attempts[space];
+          if (!signal.aborted && previous?.kind === "add" && matches(target, previous.target)) this.attempt(space);
           // It is on here, and its row says that it goes on by itself, or why it can't run and has the button for that. So nothing says it a
           // second time. A status from before proves none of that.
           const now = read ? this.stands(space) : undefined, here = now?.group === "using" && matches(this.target(now), target);
@@ -346,7 +353,7 @@ export class Spaces extends Store<SpacesState> {
    *  have turned it on in the dashboard. So they are asked. */
   private async cancelled(row: SpaceRow, target: Target): Promise<boolean> {
     const { space } = row;
-    this.unseen("add", row, target, true);
+    this.unseen("add", row, target, { cancelled: true });
     for (const end = Date.now() + LATE_MS; ;) {
       const read = await this.service.read(), now = read ? this.now(space) : undefined;
       if (now?.group === "using" && matches(this.target(now), target)) { this.attempt(space); this.note(space); return true; }
@@ -356,13 +363,40 @@ export class Spaces extends Store<SpacesState> {
     }
   }
 
-  private async setUp({ space, provider = COTAL_CLOUD_IDP }: SpaceRow, handle: Handle, on: { sent: boolean }): Promise<Answer> {
+  /** Setup asks the space whether this computer may connect before it switches anything on. Where no answer comes, what the person wanted still
+   *  stands, so it asks again until one does or until Cancel. `clicked` is what the row meant when they turned it on. */
+  private async setUpOnceItAnswers(row: SpaceRow, clicked: Target, handle: Handle, on: { sent: boolean; line?: string }): Promise<void> {
+    const { signal } = handle, listed = this.stands(row.space), meant = listed && this.target(listed);
+    // While the service started, the list may have given this short name to another space, or somebody else signed in there. Nobody asked for that.
+    if (!meant || !proves(meant, clicked)) throw new DaemonRefusal("OPERATION_FAILED", "Your spaces changed while Cotal was getting ready, so nothing was turned on. Look at the list, then try again.");
+    // A service that was stopped at the click says only now who is signed in. What is asked for and what is checked are the same account.
+    const { provider = COTAL_CLOUD_IDP } = meant;
+    // It goes on only for what the service says now: it answers, nobody is stopping it, it could read the accounts, and the space's own row
+    // names the account it belongs to and means the same space of the same person, who is signed in there.
+    const stands = async (): Promise<boolean> => {
+      if (!await this.service.read({ signal }) || this.service.turns() === "off") return false;
+      const now = this.stands(row.space);
+      return now?.provider !== undefined && same(this.target(now), meant) && (this.signIns() ?? []).some(idp => sameProvider(idp, now.provider));
+    };
+    for (let asked = 0; ; asked++) {
+      try { await this.setUp(row.space, provider, handle, on); return; }
+      catch (error) {
+        if (on.sent || signal.aborted || codeOf(error) !== "UNREACHABLE" || !await stands()) throw error;
+        on.line = NO_ANSWER;
+        handle.update({ line: NO_ANSWER });
+        await pause(ASK_AGAIN_MS[Math.min(asked, ASK_AGAIN_MS.length - 1)]!, signal);
+        if (!await stands()) throw error;
+      }
+    }
+  }
+
+  private async setUp(space: string, provider: string, handle: Handle, on: { sent: boolean; /** Says more than the step setup is in. */ line?: string }): Promise<Answer> {
     return this.approvals.inTurn(handle, () => this.approvals.during(provider, handle, (signal, show) => this.app.bridge.request({ op: "setup", space, idp: provider }, { signal, onEvent: frame => {
       show(frame);
       if (frame.event !== "setup-progress" || !frame.progress) return;
       // Setup says this right before it switches the space on.
       if (frame.progress.step === "connect") on.sent = true;
-      handle.update({ line: STEPS[frame.progress.step] });
+      handle.update({ line: on.sent ? undefined : on.line ?? STEPS[frame.progress.step] });
     } })));
   }
 
@@ -474,8 +508,12 @@ export class Spaces extends Store<SpacesState> {
 
   /** Start a space's agent host again. Once this start is seen, the space's own status says how it goes on. */
   start(row: SpaceRow): Promise<void> {
-    const { space, label } = row;
-    return this.app.operations.run(spaceKey(space), { label: "Connecting…", failure: `${label} didn't connect`, way: "leave", turns: "on", again: error => void (uncertain(error) ? this.check(row) : this.start(row)) }, async () => {
+    const { space, label } = row, retry = row.fix === APPS_FAILED;
+    return this.app.operations.run(spaceKey(space), {
+      label: retry ? APP_RETRY_COPY.running : "Connecting…", failure: retry ? APP_RETRY_COPY.failed : `${label} didn't connect`,
+      way: "leave", turns: "on", ...(retry ? { retriesApps: true as const } : {}),
+      again: error => void (uncertain(error) ? this.check(row) : this.start(this.now(space) ?? row)),
+    }, async () => {
       const host = () => managerOf(this.service.get().status, space), before = host();
       const answer = this.app.bridge.request({ op: "manager-start", space });
       answer.catch(() => undefined);
@@ -483,18 +521,23 @@ export class Spaces extends Store<SpacesState> {
         for (const end = Date.now() + START_SEEN_MS; Date.now() < end;) {
           await pause(500);
           const now = await this.service.read() ? host() : undefined;
-          // Only a start from after the button counts. A host that was already up or on its way proves nothing.
-          if (now && runs(now) && (!runs(before) || now.pid !== undefined && now.pid !== before?.pid)) return now;
+          if (now && startedSince(now, before)) return now;
         }
         return answer;
       };
-      const { state, reason, startupFailure } = await Promise.race([answer, seen()]);
+      // This retry can start the space before it has finished getting its apps ready.
+      const { state, reason, startupFailure } = retry ? await answer : await Promise.race([answer, seen()]);
       const status = await this.service.read() ? this.service.get().status : undefined;
+      const now = status && this.stands(space);
+      if (retry && state === "answering" && now?.fix === APPS_FAILED) {
+        if (startedSince(managerOf(status, space), before)) throw new AppRetryFailed();
+        // The same host still runs. It names a reason where a workflow in the space keeps it from starting again.
+        throw new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? APP_RETRY_COPY.waitsForWorkflow : "");
+      }
       if (runs({ state })) return;
       // As the service sees it now, without what runs in this window: it was turned off meanwhile or is on its way out, it is connected or goes on
       // by itself, or the row has a button of its own, as for most of what can be missing. What an earlier status said doesn't hide why it didn't
       // start.
-      const now = status && this.stands(space);
       if (status && now?.group !== "using" || now && (now.word !== "Needs you" || helps(now))) return;
       throw startupFailure === "sign-in-required" ? new DaemonRefusal("NOT_SIGNED_IN", "This computer is not signed in.") : new DaemonRefusal("OPERATION_FAILED", typeof reason === "string" ? reason : "");
     });
@@ -540,6 +583,8 @@ function savedSpaces(value: readonly unknown[]): AccountSpace[] {
 }
 
 const runs = (manager: { state?: unknown } | undefined): boolean => ["starting", "restarting", "answering"].includes(String(manager?.state));
+/** Only a start from after the button counts. A host that was already up or on its way proves nothing. */
+const startedSince = (now: ReturnType<typeof managerOf>, before: ReturnType<typeof managerOf>): boolean => runs(now) && (!runs(before) || now?.pid !== undefined && now.pid !== before?.pid);
 
 const STEPS: Record<string, string> = {
   install: "Getting the background service ready…", "sign-in": "Checking your sign-in…", discover: "Found your space.",

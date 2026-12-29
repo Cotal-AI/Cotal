@@ -92,8 +92,9 @@
  *  W66 RED: a pointer that is a symlink to a valid pointer is not followed: with 40 ended runs it reads as unreadable, so the
  *      check prunes nothing, the run it names included;
  *  W67 RED: a downloaded package whose file name starts with a dash reaches dpkg-deb and dpkg as ./<name>, never as an option;
- *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
- *      call: no version read, no lookup, no decision, nothing fetched;
+ *  W51 RED: `dnf` resolving to dnf-3 from a package older than 4.20 ends `failed unsupported` at check, changed no, before any dnf
+ *      call: one rpm query for that package's version, which the stand-in records as `version`, no lookup, no decision, nothing
+ *      fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
  * The unresolved pause. "U" is a genuine unresolved attempt: after P, an install the worker itself was stopped in during the install
  * command (the W9 stop), so last-install.json names U, U's run file is at running/install/maybe, and last-installed.json still
@@ -151,8 +152,8 @@
  * installs nothing, as before:
  *  W90 RED: deb, the administrator unit reinstalls the installed version once (APT simulates it only with --reinstall), its run
  *      ends installed, and both pointers name its run, which ends the pause;
- *  W91 RED: rpm, the administrator unit cannot reinstall the installed version, so it ends `refused unresolved` at check, installs
- *      nothing, and changes no record: the pause stays on;
+ *  W91: rpm, the administrator unit reinstalls the installed version and verifies the new RPM database entry. Both pointers
+ *      name its run, ending the pause;
  *  W92 RED: a plain install ends `refused unresolved` at check, installs nothing and changes no record;
  *  W93 RED: the timer's run with automatic installs on ends the same way;
  *  W94 control: the timer's run with automatic installs off is a check, as it is for a newer version: it ends `none` as before.
@@ -166,18 +167,16 @@
  *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
  * W80's state reached by a real worker rather than seeded. /usr/bin/mv is a wrapper (the worker's PATH is fixed, so it must be
  * there): it runs the real mv, moved to /usr/bin/mv.real, and logs each call. When the destination is runs/<INVOCATION_ID>.json
- * and that file now holds "state":"ended" and "outcome":"installed", it logs a match, and with WRAPPER_KILL_WORKER set it sends
- * SIGKILL to the worker (/run/worker.pid, as STANDIN_KILL_WORKER does) and logs the kill. R is the run installed under the
+ * and that file now holds "state":"ended" and "outcome":"installed", it logs a match. With WRAPPER_KILL_WORKER set it sends
+ * SIGKILL to the worker after the last-installed pointer is written and logs the kill. R is the run installed under the
  * wrapper, P the prior verified install. Predictions, as literals:
  *  W96 control: the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
  *      installed, stage install, changed yes; last-install.json and last-installed.json both name R. The wrapper logged at
  *      least one call, exactly one match naming R's run file, and no kill;
- *  W97 control: after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
- *      exits 137, with exactly one install; R's run file reads ended, installed, stage install, changed yes; last-install.json
- *      names R and last-installed.json still names P. The wrapper logged exactly one match and exactly one kill, both naming
- *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
+ *  W97: after P, the wrapper kills the worker after last-installed names R (R installs 0.208.0). The worker exits 137 with one
+ *      install; R's record remains running at install and both pointers name R. A plain install after it, offering 0.209.0, ends `refused
  *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
- *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
+ *      before, and the wrapper logged one kill and no match. The same cell runs W96's control in its own container.
  * The install lock, $STATE/lock, opened by root only. "nobody" is uid 65534; its open is `flock -n -s` on the lock, whose exit is 66
  * when the file cannot be opened. "The same file" is read with `-ef` against a hard link root makes to the lock before the run, in
  * the root-only folder /var/lib/cotal-lock-witness on the same filesystem, never by comparing inode numbers read apart. "The
@@ -302,6 +301,15 @@
  *  W129: `enable` stopped while it waits writes no run file; W2 is its control;
  *  W130: a check stopped by SIGTERM at stage check, held in its `apt-get update`, ends failed stopped at check, exit 143, with no
  *      download; control: the same check with no hold ends newer-available.
+ *  W131-W136: DNF4, where `dnf` resolves to dnf-3 from a package of 4.20 (Enterprise Linux 10). The stand-in answers with the words
+ *      DNF 4.20.0 printed on AlmaLinux 10, and has one answer for a locked, an excluded and a missing version, as DNF4 has:
+ *  W131 an install goes through once; RPM is asked for DNF's version and DNF itself is not, every call names the run's own folder
+ *      as its logdir, and the download goes into that folder without DNF's own signature check, which would import the key;
+ *  W132 a version lock on cotal ends `refused held` at check, fetching nothing;
+ *  W133 an exclude naming cotal ends the same way;
+ *  W134 control: a version lock on another package refuses nothing: the plain install installs once;
+ *  W135 a version that isn't offered with the locks and excludes set aside either is no hold: `failed metadata` at check;
+ *  W136 with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it, as in W91.
  * The deb install through apt-get, its lock wait and its Pre-Invoke hook (bin/smoke/linux-package-worker.predictions.md, which
  * gives each cell's lines as literals). STANDIN_LOCK (frontend or inner) and STANDIN_LOCK_FOR make the stand-in apt-get print the
  * lines apt prints when the dpkg lock stays held past its wait, or go on when it is released in time; nothing sleeps that long.
@@ -354,9 +362,11 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const HOOK = join(repo, "desktop/src-tauri/installers/linux-update/package-update-pre-invoke");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 149;
+const EXPECTED_CELLS = 155;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
+/** `dnf` as Enterprise Linux 10 has it. */
+const DNF4 = "ln -sfn dnf-3 /usr/bin/dnf";
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -533,11 +543,17 @@ case $name in
   rpm)
     case " $* " in
       *" -E "*) echo x86_64; exit 0 ;;
+      *" -qf --queryformat %{VERSION} "*"/dnf-3 ") printf 'version\n' >> /run/standin.events; printf '%s' "${"$"}{STANDIN_DNF4:-4.20.0}"; exit 0 ;;
+      *" -q "*'%{DBINSTANCE}'*) printf '%s %s\n' "$installed" "$(cat /run/standin-instance 2>/dev/null || echo 1)"; exit 0 ;;
       *" -q --queryformat "*" cotal ") printf '%s' "$installed"; exit 0 ;;
       *" -qp --obsoletes "*) exit 0 ;;
       *" -qp --queryformat "*) printf 'cotal %s x86_64' "$candidate"; exit 0 ;;
-      *" -F --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
-      *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
+      *" --test "*) [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && { echo 'error: Failed dependencies: libother >= 1.1 is needed by cotal' >&2; exit 1; }; exit 0 ;;
+      *" -F "*|*" --replacepkgs -U "*)
+        printf 'install\n' >> /run/standin.events
+        printf '%s\n' "$candidate" > /run/standin-installed
+        echo "$(( $(cat /run/standin-instance 2>/dev/null || echo 1) + 1 ))" > /run/standin-instance
+        exit 0 ;;
     esac ;;
   rpmkeys) exit 0 ;;
   systemctl)
@@ -571,15 +587,44 @@ case $name in
     fi
     [[ " $* " == *" is-active "* ]] && { printf '%s\n' "$unit_state"; [[ $unit_state == active || $unit_state == activating ]]; exit $?; } ;;
   dnf5|dnf-3)
-    # The version report the worker reads first: Fedora 45's DNF5 lines, or CentOS Stream 10's DNF4 lines for dnf-3.
+    # The version report the worker reads first: Fedora 45's DNF5 lines. DNF4 is never asked for one.
     # STANDIN_DNF_VERSION=bad makes dnf5 print a first line that is not a DNF5 version.
     # Each call's logdir and the folder it ran in, for W95. The worker passes logdir as one --setopt=logdir=<path> argument.
     logdir=''
     for arg in "$@"; do [[ $arg == --setopt=logdir=* ]] && logdir=${"$"}{arg#--setopt=logdir=}; done
     printf '%s\t%s\t%s\n' "$*" "${"$"}{logdir:-none}" "$PWD" >> /run/standin.dnf
+    if [[ $name == dnf-3 && " $* " != *" --version " ]]; then
+      printf 'dnf-call\n' >> /run/standin.events
+      operation=none folder=''
+      for arg in "$@"; do
+        case $arg in upgrade|reinstall) operation=$arg ;; --downloaddir=*) folder=${"$"}{arg#--downloaddir=} ;; esac
+      done
+      case " $* " in
+        *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
+        *" --downloadonly "*" $operation cotal-$candidate ")
+          [[ -d $folder && " $* " == *" --setopt=cotal-desktop.gpgcheck=0 "* ]] || { printf 'unrecognized\n' >> /run/standin.events; exit 1; }
+          : > "$folder/cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
+        *" --assumeno $operation cotal-$candidate ")
+          printf 'decision %s\n' "${"$"}{LC_ALL:-unset}" >> /run/standin.events
+          if [[ ${"$"}{LC_ALL:-} != C && ${"$"}{LC_ALL:-} != C.UTF-8 ]]; then echo 'Transaktionszusammenfassung'; exit 1; fi
+          # A lock counts only with its plugin switched on, and an exclude until excludes are set aside.
+          offered=1
+          [[ -n ${"$"}{STANDIN_DNF4_GONE:-} ]] && offered=0
+          [[ " $* " == *" --enableplugin=versionlock "* ]] && grep -qs '^cotal-' /etc/dnf/plugins/versionlock.list && offered=0
+          [[ " $* " != *" --setopt=disable_excludes=all "* ]] && grep -Eqs '^excludepkgs=(.*[ ,])?cotal([ ,].*)?$' /etc/dnf/dnf.conf && offered=0
+          if (( offered == 0 )); then
+            if [[ $operation == upgrade ]]; then echo "No match for argument: cotal-$candidate"; else echo "Installed package cotal-$candidate-1.x86_64 not available."; fi
+            echo "Error: No packages marked for $operation."; exit 1
+          fi
+          action=Upgrading; [[ $operation == upgrade ]] || action=Reinstalling
+          printf 'Dependencies resolved.\n Package        Arch            Version            Repository              Size\n%s:\n cotal          x86_64          %s-1          cotal-desktop           53 M\n\nTransaction Summary\n%s  1 Package\n\nTotal download size: 53 M\nOperation aborted.\n' "$action" "$candidate" "${"$"}{operation^}"
+          exit 1 ;;
+      esac
+      printf 'unrecognized\n' >> /run/standin.events; exit 1
+    fi
     if [[ " $* " == *" --version " ]]; then
       printf 'version\n' >> /run/standin.events
-      if [[ $name == dnf-3 ]]; then printf '4.20.0\n  Installed: dnf-0:4.20.0-29.el10.noarch at Mon Jan  1 00:00:00 2026\n  Built    : builder@centos.org at Mon Jan  1 00:00:00 2026\n'
+      if [[ $name == dnf-3 ]]; then exit 1
       elif [[ ${"$"}{STANDIN_DNF_VERSION:-} == bad ]]; then printf 'dnf5 version 4.20.0\ndnf5 plugin API version 2.0\nlibdnf5 version 4.20.0\n'
       else printf 'dnf5 version 5.4.6.0\ndnf5 plugin API version 2.0\nlibdnf5 version 5.4.6.0\n'; fi
       exit 0
@@ -588,7 +633,7 @@ case $name in
     case " $* " in
       *" repoquery "*) printf '%s' "$candidate"; exit 0 ;;
       *" download "*) : > "cotal-${"$"}{candidate}-1.x86_64.rpm"; printf 'download\n' >> /run/standin.events; exit 0 ;;
-      *" --assumeno upgrade cotal-"*)
+      *" --assumeno upgrade cotal-"*|*" --assumeno reinstall cotal-"*)
         # DNF5 5.2.17's measured answers (control v2) to the exact-target decision, chosen from the labelled fixture facts: a
         # lock or an exclude naming cotal, the same package already installed, or none. A non-C locale answers in another
         # language, as a translated DNF would, so a worker that does not force the C locale reads no known answer.
@@ -597,11 +642,13 @@ case $name in
         locked=0 excluded=0
         grep -qs '^cotal-' /etc/dnf/plugins/versionlock.list && locked=1
         grep -Eqs '^excludepkgs=(.*[ ,])?cotal([ ,].*)?$' /etc/dnf/dnf.conf && excluded=1
-        if [[ $installed == "$candidate" ]]; then echo 'Nothing to do.'; exit 0
+        if [[ $installed == "$candidate" && " $* " == *" upgrade "* ]]; then echo 'Nothing to do.'; exit 0
         elif (( excluded )); then echo 'Failed to resolve the transaction:'; echo 'only excluded packages'; exit 1
         elif (( locked )); then echo 'Failed to resolve the transaction:'; echo 'only packages excluded by versionlock'; exit 1
         else
-          printf 'Package                Arch    Version                Repository          Size\nUpgrading:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n Upgrading:          1 package\nOperation aborted by the user.\n' "$candidate" "$installed"
+          action=Upgrading
+          [[ " $* " != *" reinstall "* ]] || action=Reinstalling
+          printf 'Package                Arch    Version                Repository          Size\n%s:\n cotal                 x86_64  %s-1               cotal-desktop    1.0 KiB\n   replacing cotal     x86_64  %s-1               @System          1.0 KiB\n\nTransaction Summary:\n %s:          1 package\nOperation aborted by the user.\n' "$action" "$candidate" "$installed" "$action"
           exit 1
         fi ;;
     esac ;;
@@ -610,8 +657,7 @@ printf 'unrecognized\n' >> /run/standin.events
 exit 1
 `;
 
-/** /usr/bin/mv for W96 and W97: the real mv, then a log line per call, a match line for this run's ended installed record, and
- *  with WRAPPER_KILL_WORKER the worker's SIGKILL right after that rename. */
+/** /usr/bin/mv for W96 and W97: log the writes, and with WRAPPER_KILL_WORKER kill after publishing last-installed.json. */
 const MV_WRAPPER = String.raw`#!/bin/bash
 /usr/bin/mv.real "$@" || exit
 dest=${"$"}{@: -1}
@@ -623,7 +669,10 @@ fi
 if [[ -n ${"$"}{INVOCATION_ID:-} && $dest == /var/lib/cotal-package-update/runs/$INVOCATION_ID.json ]] &&
    grep -qF '"state":"ended"' "$dest" && grep -qF '"outcome":"installed"' "$dest"; then
   printf 'match %s\n' "$dest" >> /run/mv.log
-  if [[ -n ${"$"}{WRAPPER_KILL_WORKER:-} ]]; then printf 'kill %s\n' "$dest" >> /run/mv.log; kill -KILL "$(cat /run/worker.pid)"; fi
+fi
+if [[ -n ${"$"}{WRAPPER_KILL_WORKER:-} && $dest == /var/lib/cotal-package-update/last-installed.json ]]; then
+  printf 'kill %s\n' "$dest" >> /run/mv.log
+  kill -KILL "$(cat /run/worker.pid)"
 fi
 exit 0
 `;
@@ -766,6 +815,8 @@ function pauseWorkerCases(): void {
       `printf '%s\\n' ${pointer("a")} > ${STATE}/last-install.json`,
       `printf '%s\\n' ${pointer(shape === "same" ? "a" : "b")} > ${STATE}/last-installed.json`,
       "touch /run/standin.log && chmod 666 /run/standin.log /run/standin.events",
+      `install -d ${STATE}/runs`,
+      `printf '%s\n' '{"kind":"cotal-linux-package-update-run","schema":1,"run":"${"a".repeat(32)}","mode":"install","started":1,"state":"ended","stage":"install","outcome":"installed","code":null,"changed":"yes","installedBefore":"0.206.0","candidate":"0.207.0","installedAfter":"0.207.0","resolvedBy":null,"ended":2}' > ${STATE}/runs/${"a".repeat(32)}.json`,
     ];
     if (shape === "text") setup.push(`echo damaged > ${STATE}/last-install.json`);
     if (shape === "link") setup.push(`ln -sfn last-installed.json ${STATE}/last-install.json`);
@@ -862,7 +913,7 @@ const names = {
   w48: "under pressure from 40 newer ended runs, at least one eligible run is pruned",
   w49: "under that pressure, the run the pointers name and the current run survive",
   w50: "a German locale in the unit's environment does not change how DNF's decision is read",
-  w51: "a dnf that resolves to DNF4 (dnf-3) is unsupported before any lookup or decision",
+  w51: "a dnf that resolves to a DNF4 older than 4.20 is unsupported before any lookup or decision",
   w53: "APT: the newest signed version equal to the installed one is up to date",
   w54: "APT: a newest signed version older than the installed one fails metadata",
   w55: "APT: a newest signed version that APT's own candidate also names installs once",
@@ -902,13 +953,13 @@ const names = {
   w88: "with an unresolved earlier install whose unit is reloading, the administrator unit refuses and changes no record",
   w89: "a local non-root user can write, create or replace neither pointer nor any run file",
   w90: "deb: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
-  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit refuses unresolved",
+  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
   w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
   w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
-  w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
+  w97: "a worker killed after last-installed and before its ended record leaves the next install paused",
   w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers have their modes afterwards",
   w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 as the same file",
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
@@ -930,6 +981,12 @@ const names = {
   w128: "a run that recorded its own end is written ended exactly once",
   w129: "enable stopped while it waits writes no run file",
   w130: "a check stopped by SIGTERM at stage check records failed stopped at check",
+  w131: "DNF4: an install goes through once, from the run's own folder and without DNF's own signature check",
+  w132: "DNF4: a version lock on cotal is held, fetching nothing",
+  w133: "DNF4: an exclude naming cotal is held, fetching nothing",
+  w134: "DNF4: a version lock on another package refuses nothing",
+  w135: "DNF4: a version that isn't offered with the policy set aside either is no hold",
+  w136: "DNF4: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
   w107: "a deb install with no dpkg lock goes through apt-get, its lock wait and its hook, and ends installed",
@@ -1352,7 +1409,7 @@ try {
   }
   /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
   /** Unsupported at check with exactly `versionReads` version reads and no other dnf call: no lookup, no decision, nothing
-   *  fetched or installed. A dnf that is not named dnf5 is refused before its version is read; a dnf5 is read once. */
+   *  fetched or installed. */
   const unsupportedBeforeLookup = (box: Box, id: string, r: Run, versionReads: number): boolean =>
     r.status === 1 && count(r.events, "version") === versionReads && !r.events.includes("dnf-call")
       && !r.events.some(event => event.startsWith("decision ")) && count(r.events, "download") === 0 && count(r.events, "install") === 0
@@ -1380,13 +1437,40 @@ try {
     });
   }
   inBox(names.w51, box => {
-    if (shell(box, "ln -sfn dnf-3 /usr/bin/dnf").status !== 0) return "unreached";
+    if (shell(box, DNF4).status !== 0) return "unreached";
     const id = runId();
-    const r = work(box, "install", id);
-    line("install_rpm_dnf4", r);
+    const r = work(box, "install", id, { STANDIN_DNF4: "4.14.0" });
+    line("install_rpm_dnf4_older", r);
     if (r.status === null) return "unreached";
-    return unsupportedBeforeLookup(box, id, r, 0);
+    return unsupportedBeforeLookup(box, id, r, 1);
   }, "rpm");
+  for (const [name, setup, env, expect, label] of [
+    [names.w131, "true", {}, "installed", "install_dnf4"],
+    [names.w132, versionlock("cotal"), {}, "held", "install_dnf4_versionlock_cotal"],
+    [names.w133, "install -d /etc/dnf && printf '[main]\\nexcludepkgs=cotal\\n' > /etc/dnf/dnf.conf", {}, "held", "install_dnf4_exclude_cotal"],
+    [names.w134, versionlock("libother"), {}, "installed", "install_dnf4_versionlock_other"],
+    [names.w135, "true", { STANDIN_DNF4_GONE: "1" }, "gone", "install_dnf4_not_offered"],
+  ] as const) {
+    inBox(name, box => {
+      if (shell(box, `${DNF4} && ${setup}`).status !== 0) return "unreached";
+      const id = runId();
+      const r = work(box, "install", id, env);
+      line(label, r);
+      if (r.status === null) return "unreached";
+      const calls = docker(["exec", box.id, "cat", "/run/standin.dnf"]).stdout.split("\n").filter(entry => entry !== "").map(entry => entry.split("\t"));
+      const own = new Set(calls.map(([, logdir]) => logdir)).size === 1 && calls.every(([, logdir, cwd]) => logdir === cwd && /^\/tmp\/tmp\.[A-Za-z0-9]+$/.test(logdir ?? ""));
+      const asked = calls.filter(([args]) => / --version$/.test(args ?? "")).length;
+      const fetched = calls.filter(([args, logdir]) => args?.includes(" --setopt=cotal-desktop.gpgcheck=0 ") && args.includes(` --downloaddir=${logdir} `)).length;
+      console.log(`  COUNT ${label} calls=${calls.length} own_folder=${own ? 1 : 0} dnf_version_reads=${asked} rpm_version_reads=${count(r.events, "version")} own_downloads=${fetched} unrecognized=${count(r.events, "unrecognized")}`);
+      if (!own || asked !== 0 || count(r.events, "version") !== 1 || r.events.includes("unrecognized")) return false;
+      // The lookup, the decision before the download, the download, and the decision again before the install.
+      if (expect === "installed") return installedOnce(box, id, r) && calls.length === 4 && fetched === 1;
+      // The lookup, the decision, and the question with the locks and excludes set aside.
+      if (calls.length !== 3 || fetched !== 0) return false;
+      if (expect === "held") return r.status === 0 && refusedHeld(box, id, r);
+      return r.status === 1 && count(r.events, "download") === 0 && count(r.events, "install") === 0 && ended(runFile(box, id), "failed", "metadata", "check", "no");
+    }, "rpm");
+  }
   inBox(names.w52, box => {
     const id = runId();
     const r = work(box, "install", id, { STANDIN_DNF_VERSION: "bad" });
@@ -1778,8 +1862,9 @@ try {
     return shell(box, `printf '%s\\n' '${run}' > ${STATE}/runs/${u}.json && printf '%s\\n' '${pointer}' > ${STATE}/last-install.json`).status === 0 ? { p, u } : undefined;
   };
   // The newest signed version already installed: U left 0.208.0 on deb, P 0.207.0 on rpm and in the control.
-  const sameVersion = (name: string, label: string, format: "deb" | "rpm", mode: string, off: boolean, expect: "installed" | "refused" | "none"): void =>
+  const sameVersion = (name: string, label: string, format: "deb" | "rpm", mode: string, off: boolean, expect: "installed" | "refused" | "none", setup = "true"): void =>
     inBoxWhy(name, box => {
+      if (shell(box, setup).status !== 0) return "the container could not be set up";
       const prior = format === "deb" ? unresolvedU(box) : seededU(box);
       if (!prior) return NO_U;
       if (off) shell(box, `touch ${STATE}/automatic-off`);
@@ -1797,7 +1882,7 @@ try {
         : installs === 0 && downloads === 0 && unchanged
           && (expect === "refused" ? ended(runFile(box, id), "refused", "unresolved", "check", "no") : ended(runFile(box, id), "none", null, "check", "no"));
       const control = prepare(format);
-      if (!control) return "the control's container could not be prepared";
+      if (!control || shell(control, setup).status !== 0) return "the control's container could not be prepared";
       if (!provenP(control)) return NO_P;
       if (off) shell(control, `touch ${STATE}/automatic-off`);
       const c0 = eventsNow(control);
@@ -1810,7 +1895,8 @@ try {
       return result && controlNone;
     }, format);
   sameVersion(names.w90, "same_version_admin_deb", "deb", "admin-install", false, "installed");
-  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "refused");
+  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "installed");
+  sameVersion(names.w136, "same_version_admin_dnf4", "rpm", "admin-install", false, "installed", DNF4);
   sameVersion(names.w92, "same_version_install", "deb", "install", false, "refused");
   sameVersion(names.w93, "same_version_scheduled_on", "deb", "scheduled", false, "refused");
   sameVersion(names.w94, "same_version_scheduled_off", "deb", "scheduled", true, "none");
@@ -1908,14 +1994,15 @@ try {
     // The wrapper, a child of the worker, keeps the lock's descriptor until it exits; wait for the lock, as unresolvedU does.
     if (shell(box, `for i in $(seq 1 100); do flock -n ${STATE}/lock true && exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the install lock was not freed";
     const rInstalls = count(eventsNow(box), "install") - count(e0, "install");
-    const file = `${STATE}/runs/${r}.json`, log = mvLog(box);
-    const matches = mvCount(log, "match"), matchR = mvCount(log, "match", file), kills = mvCount(log, "kill"), killR = mvCount(log, "kill", file);
+    const pointer = `${STATE}/last-installed.json`, log = mvLog(box);
+    const matches = mvCount(log, "match"), kills = mvCount(log, "kill"), killPointer = mvCount(log, "kill", pointer);
     const lastCall = log.filter(entry => entry.startsWith("call ")).at(-1);
-    const installedR = ended(runFile(box, r), "installed", null, "install", "yes");
-    const lagging = pointerNames(json(box, `${STATE}/last-install.json`), r) && pointerNames(json(box, `${STATE}/last-installed.json`), p);
-    console.log(`  COUNT mv_wrapper_kill exit=${killed.status ?? "none"} installs=${rInstalls} installed=${installedR ? 1 : 0} last_install_names_run=${pointerNames(json(box, `${STATE}/last-install.json`), r) ? 1 : 0} last_installed_names_p=${pointerNames(json(box, `${STATE}/last-installed.json`), p) ? 1 : 0} matches=${matches} match_run=${matchR} kills=${kills} kill_run=${killR} last_call_is_run=${lastCall === `call ${file}` ? 1 : 0}`);
-    const reached = killed.status === 137 && rInstalls === 1 && installedR && lagging && matches === 1 && matchR === 1 && kills === 1 && killR === 1 &&
-      lastCall === `call ${file}`;
+    const record = runFile(box, r);
+    const running = record?.state === "running" && record.stage === "install" && record.changed === "maybe";
+    const matched = POINTERS.every(name => pointerNames(json(box, `${STATE}/${name}`), r));
+    console.log(`  COUNT mv_wrapper_kill exit=${killed.status ?? "none"} installs=${rInstalls} running=${running ? 1 : 0} matched=${matched ? 1 : 0} ended=${matches} kills=${kills}`);
+    const reached = killed.status === 137 && rInstalls === 1 && running && matched && matches === 0 && kills === 1 && killPointer === 1 &&
+      lastCall === `call ${pointer}`;
     if (!reached) return false;
     const before = records(box, r);
     const e1 = eventsNow(box);
@@ -1927,7 +2014,7 @@ try {
     const unchanged = records(box, r).every((text, i) => text === before[i]);
     const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
     const logAfter = mvLog(box);
-    const stillOnce = mvCount(logAfter, "match") === 1 && mvCount(logAfter, "kill") === 1;
+    const stillOnce = mvCount(logAfter, "match") === 0 && mvCount(logAfter, "kill") === 1;
     console.log(`  COUNT mv_wrapper_kill_then_install exit=${after.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0} match_kill_still_once=${stillOnce ? 1 : 0}`);
     if (!(terminal && installs === 0 && downloads === 0 && unchanged && stillOnce)) return false;
     // W96's control, in its own container: the same wrapper without the kill changes nothing.

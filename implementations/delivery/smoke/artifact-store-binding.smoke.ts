@@ -36,12 +36,12 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACT_STORE_KIND, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_CHUNK_COMMAND, artifactBucket, composeSpaceAuth,
-  confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, idFromCreds, isReachable,
+  confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, credsClaims, DEV_OWNER, endpointRegistrationBarrier, idFromCreds, isReachable,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, objectStoreStream,
-  provisionAgentDurables, putArtifact, registry, serverConfig, setupSpaceStreams, type ArtifactStore, type SecretStore,
+  provisionAgentDurables, putArtifact, readArtifactsServeDeadline, registry, serverConfig, setupSpaceStreams, withEndpointServeExecutorSession, type ArtifactStore, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_STORE_BINDING_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS,
+  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_STORE_BINDING_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_SERVE_CREDS_KIND,
   bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey,
   membershipRwCredsKey,
 } from "@cotal-ai/workspace";
@@ -50,7 +50,7 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/deliver
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 15;
+const EXPECTED_CELLS = 16;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -189,8 +189,18 @@ try {
     bound.result !== undefined && movedBeforeBootstrap > 0, { error: bound.error, movedBeforeBootstrap });
   check("the daemon logs the store it took, as bound for this space",
     bound.lines.some((l) => l.includes(`${ARTIFACTS_ENDPOINT}: artifact store "jetstream" (bound for this space)`)), bound.lines.filter((l) => l.includes("artifact store")));
-  const boundState = await bootstrapDaemonEndpoint({ auth, servers, space, store: boundStore, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  // This space was never registered. Its host gives it an end with the first registration, long after this suite is over.
+  const serveUntil = Math.floor(Date.now() / 1000) + 3_600;
+  const boundState = await bootstrapDaemonEndpoint({ auth, servers, space, store: boundStore, log: () => {}, serveUntil }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
   check("the bound daemon binds artifacts", Number.isSafeInteger(boundState.epoch) && boundState.epoch >= 0 && boundState.instanceId.length > 0, boundState);
+  const registered = { endpoint: ARTIFACTS_ENDPOINT, instanceId: boundState.instanceId };
+  const [storedEnd, issued] = await withEndpointServeExecutorSession({ auth, servers, space, tls: false }, registered, async ({ authKv }) => [
+    (await readArtifactsServeDeadline(authKv)).serveUntil,
+    (await endpointRegistrationBarrier(authKv, space, { ...registered, opId: mintLifecycleUid() }).enumerate()).map((row) => row.exp),
+  ] as const);
+  const firstEnd = credsClaims((await boundStore.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!).exp;
+  check("a space registered for the first time with an end has it stored, and the only credential it was ever given stops 5 seconds before it",
+    storedEnd === serveUntil && firstEnd === serveUntil - 5 && issued.join() === String(serveUntil - 5), { serveUntil, storedEnd, firstEnd, issued });
 
   // ---- 5. the reply boundaries, from the real handler ----
   const channel = "work.files";

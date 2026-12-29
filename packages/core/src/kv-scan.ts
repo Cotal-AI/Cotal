@@ -397,29 +397,33 @@ export async function walkKvEntries(kv: KV, filter: string): Promise<KvEntry[]> 
  *  matches, DEL and PURGE markers included. For a key family whose rows are never deleted, so a
  *  marker is corruption the caller must surface. */
 export async function walkKvLatest(kv: KV, filter: string): Promise<KvEntry[]> {
-  if (!(kv instanceof Bucket))
-    throw new Error(
-      `walkKvLatest needs the @nats-io/kv Bucket implementation to address its backing stream (got ${kv?.constructor?.name ?? typeof kv})`,
-    );
-  const bucket: Bucket = kv;
-  const subject = `${bucket.prefix}.${filter}`;
   const latest = new Map<string, KvEntry>();
   let seq = 1;
   for (;;) {
-    // The client types `next_by_subj` only on its Direct Get request; the STREAM.MSG.GET API takes
-    // the same `{seq, next_by_subj}` body (measured on nats-server 2.14.5: walks forward through a
-    // wildcard filter and answers "no message" past the last match), so the request is passed as
-    // the API's own shape rather than the narrower one the typing declares.
-    const req: NextMsgRequest = { seq, next_by_subj: subject };
-    const sm = await bucket.jsm.streams.getMessage(bucket.stream, req as unknown as MsgRequest);
-    // The client answers the stream's 10037 (nothing at or after `seq` matches) with `null`.
-    if (sm === null) break;
-    const e = bucket.smToEntry(sm);
+    const e = await nextKvEntry(kv, filter, seq);
+    if (e === null) break;
     const prior = latest.get(e.key);
     if (prior === undefined || e.revision >= prior.revision) latest.set(e.key, e);
-    seq = sm.seq + 1;
+    seq = e.revision + 1;
   }
   return [...latest.values()];
+}
+
+/** The oldest stored entry at or after revision `seq` that the filter matches, a marker included, or
+ *  `null` past the last one. One leader-served read, no consumer. */
+export async function nextKvEntry(kv: KV, filter: string, seq: number): Promise<KvEntry | null> {
+  if (!(kv instanceof Bucket))
+    throw new Error(
+      `nextKvEntry needs the @nats-io/kv Bucket implementation to address its backing stream (got ${kv?.constructor?.name ?? typeof kv})`,
+    );
+  // The client types `next_by_subj` only on its Direct Get request; the STREAM.MSG.GET API takes
+  // the same `{seq, next_by_subj}` body (measured on nats-server 2.14.5: walks forward through a
+  // wildcard filter and answers "no message" past the last match), so the request is passed as
+  // the API's own shape rather than the narrower one the typing declares.
+  const req: NextMsgRequest = { seq, next_by_subj: `${kv.prefix}.${filter}` };
+  const sm = await kv.jsm.streams.getMessage(kv.stream, req as unknown as MsgRequest);
+  // The client answers the stream's 10037 (nothing at or after `seq` matches) with `null`.
+  return sm === null ? null : kv.smToEntry(sm);
 }
 
 /** Messages per batched Direct Get page in {@link lastKvEntries}. */

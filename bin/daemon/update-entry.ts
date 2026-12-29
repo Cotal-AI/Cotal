@@ -1009,7 +1009,7 @@ const composed: Command = { ...command, async run(args) {
       if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
-      if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
+      if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { native: { code: "SEATS_ACTIVE" }, remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
       const afterConsent = await consentWorkflow(true);
       if (afterConsent) return deferForWorkflow(afterConsent, standaloneReconcile, deferActivation);
       for (const row of blockedAgents) await row.stop();

@@ -19,7 +19,7 @@ import {
 import { AppServerDriver } from "./app-server.js";
 import { findRollout } from "./agui-rollout.js";
 import { forkApprovedCodexBundle, takeApprovedCodexFork } from "./approved-fork.js";
-import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./codex-config.js";
+import { ASKING_THREAD, mcpOverrides, reasoningTurn, seatOverrides } from "./codex-config.js";
 import { codexProgram } from "./codex-program.js";
 import { guardWidening, startRefusal } from "./fixed-options.js";
 import { startCodexControlServer } from "./host-control-server.js";
@@ -189,7 +189,7 @@ export async function runCodexHost(): Promise<void> {
   const forkBundle = takeApprovedCodexFork();
   if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
   const codexBin = codexProgram(process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || "codex", process.env);
-  const baseOverrides = configOverrides(config.model, config.variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
+  const baseOverrides = seatOverrides(config, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined, codexHome);
   const launchPrompt = process.env.COTAL_CODEX_PROMPT?.trim();
   const tuiEnabled = envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true;
   const control = controlFromEnv();

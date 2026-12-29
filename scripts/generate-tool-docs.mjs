@@ -58,7 +58,7 @@ const ANNOTATIONS = {
       "Serves the version-exact docs bundled with this release (offline). The connector builds the docs and their search index when the tool is first called. `refresh: true` adds an opt-in pull from docs.cotal.ai that is version-gated, so it can never return docs for a different version.",
   },
   cotal_inbox: {
-    effect: "clears only the messages it returns (nothing at all when peek is true)",
+    effect: "clears only the messages it returns, nothing at all when `peek` is true, and with `discard` the old channel posts it counts",
     availability: "always",
     notes:
       "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent, automatic traffic remains connector-owned: without `peek`, the call returns and clears only buffered quiet ambient. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
@@ -99,7 +99,7 @@ const ANNOTATIONS = {
   cotal_tags: {
     effect: "reads or changes channel tags",
     availability: "requires the `tags` capability and a user-auth mesh that serves channel tags",
-    notes: "A Manager-started agent can list and edit tags when its chain of issued spawns ends at a signed-in session of the same owner and the agent and each link hold `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats and agents started by a workflow run cannot use it. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
+    notes: "A Manager-started agent can list and edit tags. Every start in its chain must be an issued spawn or a start by a workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats cannot use these commands. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
   },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
@@ -181,7 +181,7 @@ const ANNOTATIONS = {
   cotal_artifact_fetch: {
     effect: "saves a file in your workspace",
     availability:
-      "capability-gated: only for an agent that holds `artifacts` or `artifacts-read`, from its persona's `capabilities` or, when the persona names none, from the agent that started it, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
+      "capability-gated: only for an agent that holds `artifacts` or `artifacts-read`, from its persona's `capabilities` or, when the persona names none, from the agent or person that started it, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
     notes:
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. For a chat it is the Cotal home, `~/.cotal`. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },
@@ -295,7 +295,7 @@ for (const s of specs) {
   lines.push("");
   if (s.name === "cotal_inbox") {
     lines.push(
-      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried.",
+      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried, and `discard: \"history\"` clears the old channel posts it counts.",
     );
     lines.push("");
   }

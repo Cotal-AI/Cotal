@@ -31,7 +31,7 @@ import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
-import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
+import { MODEL_REFUSALS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs, SEAT_ENDINGS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { requirePrivateSeat } from './shared-store.js';
@@ -47,9 +47,11 @@ import { sessionStatePathFromEnv, sessionWasQuiesced } from "./session-continuat
  *  (`<bindir>/node_modules/opencode-ai/bin/opencode.exe`) isn't itself on PATH — resolve and spawn
  *  it directly, so there's no `cmd.exe` wrapper to orphan the server on kill. */
 function resolveOpencodeBin(): string {
-  const override = process.env.COTAL_OPENCODE_BIN?.trim() || process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
-  if (process.platform !== "win32") return located(override || "opencode");
-  if (override) return override;
+  const pinned = process.env.COTAL_OPENCODE_BIN?.trim(), found = process.env.COTAL_OPENCODE_RESOLVED_BIN?.trim();
+  if (process.platform !== "win32") return located(pinned || found || "opencode");
+  if (pinned) return pinned;
+  // A bare name is no file: Windows would look for it in the project folder first, so only a path ends the search here.
+  if (found && /[\\/]/.test(found)) return found;
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     for (const exe of [join(dir, "opencode.exe"), join(dir, "node_modules", "opencode-ai", "bin", "opencode.exe")]) {
@@ -90,6 +92,16 @@ const SECRET = process.env.OPENCODE_SERVER_PASSWORD || randomBytes(24).toString(
 /** Run by `/bin/sh -c` as `<script> cotal-serve <record> <command> <args...>`. A record it cannot
  *  write stops it before the command starts. */
 const RECORD_THEN_EXEC = `printf %s "$$" > "$1" && shift && exec "$@"`;
+
+/** The launcher's own line on a server that ended without being asked to. For an agent that was running it names the reason the plugin
+ *  gave, one of {@link SEAT_ENDINGS}, and repeats nothing else the server said. */
+function endedLine(ready: boolean, how: number | string | null, said: string, bootLog: string): string {
+  if (!ready) return `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${how}); boot log: ${bootLog}. ` +
+    "Read the boot log for the server's output.\n";
+  const lines = said.split("\n");
+  const why = SEAT_ENDINGS.find((reason) => lines.includes(`[cotal-connector] ${reason}`));
+  return `[cotal-connector] OpenCode ended after its Cotal session was ready (code ${how})${why ? `: ${why}` : ""}.\n`;
+}
 
 /** SIGTERM the child, then SIGKILL if it's still alive 3s later. Resolves once it's dead. A
  *  lingering serve keeps the agent's data dir (SQLite) open and wedges every later same-name spawn;
@@ -332,7 +344,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   });
   if (process.platform === "win32") writeFileSync(pidFile, String(serve.pid));
   serve.on("exit", () => rmSync(pidFile, { force: true }));
-  // A graceful stop can arrive anywhere in the two-minute boot below,
+  // A graceful stop can arrive anywhere in the boot below,
   // so its teardown is installed with the serve. The exit handlers below end this process.
   let tui: ChildProcess | undefined;
   let stopping = false;
@@ -347,20 +359,24 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     });
 
   // Scan the server's output for the plugin's session handshake, and keep it in the private boot log
-  // until the handshake; after it, nothing of it is kept or shown, in headless mode too. No line of it
+  // until the handshake; after it, nothing of it is written or shown, in headless mode too. No line of it
   // is repeated in a startup error: the native process writes both pipes, so any line could be its.
   let sessionId: string | undefined;
+  let said = ""; // the last of the server's stderr after the handshake, for endedLine alone
+  let refusedModel: ((model: string) => string) | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
-  const scanner = (): ((d: Buffer) => void) => {
+  const scanner = (stderr = false): ((d: Buffer) => void) => {
     const decoder = new StringDecoder("utf8");
     let partial = "";
     return (d) => {
+      if (sessionId && stderr) said = (said + d.toString("latin1")).slice(-4096);
       if (sessionId) return;
       bootLogOnly(d);
       const lines = (partial + decoder.write(d)).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) {
+        if (stderr) refusedModel ??= MODEL_REFUSALS.get(line.trimEnd());
         const session = /\[cotal-session\] (\S+)/.exec(line);
         if (session) {
           sessionId = session[1];
@@ -371,7 +387,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     };
   };
   serve.stdout?.on("data", scanner());
-  serve.stderr?.on("data", scanner());
+  serve.stderr?.on("data", scanner(true));
   // Set once the boot has failed, so the serve's own clean exit on our SIGTERM cannot turn that
   // failure into exit 0: this handler runs before the abort's own `process.exit(1)` (#3878). A serve
   // that ends on its own before the handshake is a failed launch too, even when it exits 0.
@@ -388,6 +404,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
         bootOutput("[cotal-connector] OpenCode could not clear the private credential store.\n");
       }
     }
+    const ended = bootFailed || stopping || viewerExit !== undefined ? "" : endedLine(Boolean(sessionId), code ?? signal, said, bootLog);
     if (attached) {
       // The TUI's own control server is the launcher's LAST live handle: a bare return here kept
       // that server listening forever and the launcher process alive after `serve` left (a sleep
@@ -396,14 +413,17 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       // `if (attached)` return above suppressed it: the serve it would tear down is already gone.
       void (viewerExit === undefined && viewer ? viewer.detach() : Promise.resolve(true)).finally(() => {
         viewer?.close();
+        bootOutput(ended);
         process.exit(cleanupFailed ? 1 : viewerExit ?? (code || (signal ? 1 : 0)));
       });
       return;
     }
-    if (!bootFailed && !stopping) bootOutput(
-      `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
-        "Read the boot log for the server's output.\n",
-    );
+    const model = process.env.COTAL_MODEL?.trim();
+    if (line === 1 && refusedModel && model && !stopping) {
+      bootOutput(`${refusedModel(model)}\n`);
+      process.exit(1);
+    }
+    bootOutput(ended);
     process.exit(bootFailed || cleanupFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });
 
@@ -415,11 +435,37 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // the loop on it forever (undici queues later requests behind it on the pooled connection).
   const auth = `Basic ${Buffer.from(`${USERNAME}:${SECRET}`).toString("base64")}`;
   const pokePath = line === 2 ? "/api/config" : "/session";
-  const bootDeadline = Date.now() + OPENCODE_BOOT_TIMEOUT_MS;
-  void (async () => {
-    while (Date.now() < bootDeadline && !sessionId && !bootFailed && !stopping) {
+  const bootTimeoutMs = opencodeBootTimeoutMs(line);
+  const startedAt = Date.now();
+  const bootDeadline = startedAt + bootTimeoutMs;
+  const normalDeadline = startedAt + opencodeBootTimeoutMs(2);
+  let healthyAt = 0;
+  const healthFreshMs = 10_000;
+  const probing = new AbortController();
+  const active = () => !sessionId && !bootFailed && !stopping && !probing.signal.aborted;
+  if (line === 1) void (async () => {
+    while (active()) {
       try {
-        await fetch(`${url}${pokePath}`, { headers: { authorization: auth }, signal: AbortSignal.timeout(1500) });
+        const reply = await fetch(`${url}/global/health`, {
+          headers: { authorization: auth }, redirect: "error",
+          signal: AbortSignal.any([probing.signal, AbortSignal.timeout(1500)]),
+        });
+        if (reply.ok) healthyAt = Date.now();
+        await reply.body?.cancel();
+      } catch { /* No recent health reply means no extension to the boot window. */ }
+      if (active()) await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  })();
+  if (line === 1) setTimeout(() => {
+    if (!sessionId && !bootFailed && !stopping) bootOutput(`${OPENCODE_SLOW_START_NOTICE}\n`);
+  }, 30_000).unref();
+  void (async () => {
+    while (Date.now() < bootDeadline && active()) {
+      try {
+        const reply = await fetch(`${url}${pokePath}`, {
+          headers: { authorization: auth }, signal: AbortSignal.any([probing.signal, AbortSignal.timeout(1500)]),
+        });
+        await reply.body?.cancel();
       } catch {
         /* not up yet (or a hung early request, aborted) — retry on a fresh connection */
       }
@@ -430,13 +476,22 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // Wait for the agent's session, then attach a foreground TUI to it.
   const id = await new Promise<string | undefined>((resolve) => {
     if (sessionId) return resolve(sessionId);
-    const timer = setTimeout(() => resolve(sessionId), Math.max(0, bootDeadline - Date.now()));
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      const now = Date.now();
+      const deadline = line === 1 && now >= normalDeadline ? Math.min(bootDeadline, Math.max(normalDeadline, healthyAt + healthFreshMs)) : normalDeadline;
+      const remaining = deadline - now;
+      if (remaining <= 0) { resolve(sessionId); return; }
+      timer = setTimeout(check, remaining);
+    };
+    check();
     onSession = (id) => { clearTimeout(timer); resolve(id); };
   });
+  probing.abort();
   if (!id) {
     bootFailed = true;
     bootOutput(
-      `[cotal-connector] OpenCode session not ready after ${OPENCODE_BOOT_TIMEOUT_MS / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
+      `[cotal-connector] OpenCode session not ready after ${Math.round((Date.now() - startedAt) / 1000)}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
     );
     await terminate(serve);
     return; // close drains both output pipes and exits with the recorded boot failure

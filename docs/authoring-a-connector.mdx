@@ -41,6 +41,10 @@ Set `supportsLaunchValidation: true` if `buildLaunch` can validate arguments wit
 When `opts.validateOnly` is true, run the same argument checks but create no launch files or session state.
 Return `{ command: "", args: [] }` after validation. The CLI uses this mode before provisioning
 and when previewing a direct launch. The returned spec is not executed.
+For preparation that can block the Manager, such as copying a transcript, provide an optional
+`buildManagedLaunch(opts)` that awaits the work outside the Manager's event loop. It takes the same
+input, honors `validateOnly`, and returns a `LaunchSpec` or a promise for it. Direct launchers still
+call `buildLaunch`.
 The resulting process must connect to the broker with the supplied identity and expose the mesh integration inside the agent application.
 Starting an ordinary application process alone does not join it to the mesh.
 
@@ -87,8 +91,8 @@ Declare only the features your connector implements:
 - Implement `launchUnavailable(opts)` to return a host-specific refusal, or `undefined` when the launch is supported.
   Take no action and write nothing. A defined `opts.cwd` means a supervised Manager launch.
   `buildLaunch` must refuse the same conditions even if the caller skips preflight.
-- Implement `launchObstacle()` when something on the computer can keep every agent of this type from starting, whatever the launch asks for.
-  The desktop app shows its `reason` before the person starts an agent. It asks only a connector that declares `setup`, once Cotal has set up its connectors. Name the `setting` only when the system itself said that it is in the way. Without it, the app shows the `reason` alone.
+- Implement `launchObstacle(found)` when something on the computer can keep agents of this type from starting with the options that Cotal uses by itself. It may answer with a promise. `found` names the programs that Cotal found.
+  The desktop app shows its `reason` before the person starts an agent. It asks only a connector that declares `setup`, once Cotal has set up its connectors. Name the `setting` only when the system itself said that it is in the way. Without it, the app shows the `reason` alone. A `command` for an administrator is shown only from Cotal's own connectors, and the app never runs it.
   It reads for the current account and changes nothing. No answer is no permission, so `launchUnavailable` and `buildLaunch` still decide.
 - Declare `install` so the desktop app can install what `requires` names for the person.
   It is data: the application's `title` and `maker`, and for each of `darwin`, `linux` and `win32` the maker's https installer `script`, the `shell` a POSIX script is piped to, documented `env` for a run without a terminal, the `binDir` it installs into (`~/…` with folder names made of letters, digits, `.`, `_` and `-`, or `%LOCALAPPDATA%\…`, `%APPDATA%\…`, `%USERPROFILE%\…`) and any executables it `needs` first.
@@ -146,6 +150,18 @@ Use the flag to reject options that would change the selected session or store o
 Do not accept the flag or source from a caller or persist them in launch state. If the connector declares `supportsLaunchValidation`, the manager checks launch options with `validateOnly` before provisioning the seat.
 A connector that can recover its own fork can return an opaque `resumeRecordSource`. The fork record uses that reference as its `source`. The Manager shows and preserves the reference in place of the original session ID. When it passes the reference back as `resume`, open only the retained copy and refuse if it is gone.
 For a live source, declare `supportsSnapshotFork` and serve `fork-source` on the per-launch authenticated local control socket. Report the exact runtime and native session with the export digest. Return bytes only for a matching digest, and never expose the digest or bytes on the mesh. The destination must check the snapshot and fork it independently. Keep `supportsResume` unset if the connector still refuses raw-ID resumes. Such a connector can still declare `sessions`: the Manager then lists its saved rows, and a launch receives a listed row only through its handle.
+
+To let a saved session move to another computer, implement `sessions.exportFile` and `sessions.readReceived`, and declare `supportsFileSnapshotFork`.
+`exportFile({ cwd, id, store, revision, fd, begin, signal })` writes the listed session byte for byte to `fd` and answers its size and SHA-256. Call `begin(size)` before the first byte. Reject when the session changed. Give each listed session its `size` in bytes. The target is told that size and refuses a file of another one. The size stays on the Manager's host until its person asks for it.
+`readReceived({ fd, size, signal })` reads a file that another computer sent. Reject one that is not a whole session of your harness, and never shorten it. Answer its session ID, a `revision` to check the file against at launch, and the folder it was recorded in.
+The launch then receives that open file as `resumeSource.snapshotFile`, with a `store` that starts with `received:`. Take the folder, permission mode, tools and settings from the launch, not from a line of the file.
+See [a saved session from another computer](control-discovery.mdx#session-transfer).
+
+A connector supporting the local file form declares `supportsFileSnapshotFork`. With `file: true`
+the seat offers the revision and byte count. With a matching revision and the Manager's local
+capture name it publishes the complete snapshot privately and returns the same proof, without
+inline bytes. The Manager passes the verified open descriptor as `resumeSource.snapshotFile` and
+closes it when the launch finishes. Older peers keep the bounded 2 MiB inline form.
 See [saved sessions before launch](control-discovery.mdx#harness-sessions).
 
 ## Keep launch files private [#private-launch-files]
@@ -228,6 +244,15 @@ reaches the child in `COTAL_CONTROL_SOCKET`. The key and version reach it in the
 (`controlKey` and `controlVersion`), never in command arguments. A connector's `buildLaunch` returns
 the endpoint as `LaunchSpec.control`, and the Manager keeps it in memory for its stop and session
 calls. The Hermes launcher mints its own endpoint for its sidecar and gateway and returns none.
+
+A connector that reports `retryAfterManagerRecovery: true` in its local `version` reply accepts
+`{"op":"retry-after-manager-recovery"}` on that same endpoint. The Manager sends this hint to its
+own local launches when its broker connection returns. The request carries no other fields and
+gives no access. The agent may then try once before its wait is over: its next broker connection, or
+a token renewal that got no answer at all. The waits before later tries stay as long as they were.
+The agent ignores the hint when it is stopped, when its run has ended, after a refused credential,
+and while the exchange has asked it to wait. A connector that does not report the operation keeps
+its own retry schedule.
 
 Off Windows each launch's socket sits in a directory of its own, `cotal-ctl-<id>` under the temp
 directory, where `<id>` is derived from the key. The launcher creates the directory with mode `0700`

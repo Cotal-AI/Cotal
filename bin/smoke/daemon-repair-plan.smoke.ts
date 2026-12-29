@@ -6,7 +6,7 @@ import { dirname, join, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { parseDesktopRequest } from "../daemon/desktop.js";
@@ -15,6 +15,7 @@ import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpace
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 import * as repairModule from "../daemon/repair.js";
+import { hardenPrivate } from "@cotal-ai/core";
 
 const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
@@ -299,8 +300,13 @@ await cell("W10: a row that was not checked says so and is not shown as fine", (
     assert.equal(row.outcome, "unchecked", name);
     assert.doesNotMatch(row.found, /^Checked/, name);
   }
-  const older = planFrom({ status: status({ version: "2.5.0" }), statusUnknown: false, service: { kind: "this" } }, VERSION).steps.find(item => item.step === "service-running")!;
+  const older = planFrom({ status: status({ version: "2.3.0" }), statusUnknown: false, service: { kind: "this" } }, VERSION).steps.find(item => item.step === "service-running")!;
   assert.equal(older.found, "The background service runs a different version than this app.");
+  assert.equal(older.outcome, "fix");
+  const newer = step({ status: status({ version: "999.0.0" }), statusUnknown: false, service: { kind: "this" } }, "service-running");
+  assert.equal(newer.outcome, "ok");
+  assert.equal(newer.change, undefined);
+  assert.equal(step({ status: status({ version: "nightly-7" }), statusUnknown: false, service: { kind: "this" } }, "service-running").outcome, "fix");
 });
 
 await cell("W7: every step that changes the service runs inside the admission gate; the agent-apps pickup takes it itself", async () => {
@@ -455,6 +461,70 @@ await cell("the app's request may carry the hand-over fact on the plan and the a
   for (const bad of [{ target: "2.4.0" }, { until: NOW }, { ...fact, path: "/x" }, { target: "../x", until: NOW }, { target: "2.4.0", until: -1 }, { target: "2.4.0", until: 1.5 }, "x"]) {
     assert.throws(() => parseDesktopRequest({ op: "repair-plan", handover: bad }), /invalid/);
   }
+});
+
+await cell("the finding about the Cotal home changes no digest, also in one account's plan, and a repair in part names it", async () => {
+  const home: RepairStep = { step: "cotal-home", outcome: "needs-you", found: "Cotal's folder needs repair: made up" };
+  const digest = "a".repeat(64), none = { spaces: new Set<string>() };
+  const moving = { pid: 1, birth: "1", version: VERSION, managers: [], receiptKey: "receipt" };
+  const plans = [
+    ...(["record", "source-edit", "lifetime", "service-removal", "service-install"] as const).map(kind => planFrom({ status: undefined, statusUnknown: false, service: { kind, digest } as RepairProbe["service"] }, VERSION)),
+    planFrom({ status: status(), statusUnknown: false, service: other(VERSION), retainedMove: moving }, VERSION),
+    planFrom({ status: undefined, statusUnknown: false, service: { kind: "this" } }, VERSION),
+  ];
+  for (const plan of plans) {
+    const found = repairModule.scopePlan({ ...plan, steps: [...plan.steps, home] }, none), without = repairModule.scopePlan(plan, none);
+    assert.deepEqual(found, without, plan.steps[0]!.step);
+  }
+  const plan = plans.at(-1)!, steps = [...plan.steps, home];
+  const result = repairModule.resultOf(await runSteps(steps, async () => "Started."), [...plan.steps.map(item => ({ ...item, outcome: "ok" as const })), home], false);
+  assert.equal(result.repaired, false);
+  assert.deepEqual(result.remaining, [home]);
+  assert.deepEqual(result.steps.at(-1), home, "what was done ends with the finding");
+});
+
+await cell("Windows Repair with --daemon-home checks the Cotal home", () => {
+  if (process.platform !== "win32") return;
+  const root = mkdtempSync(join(tmpdir(), "repair-cotal-home-"));
+  // Its name holds punctuation that plain output spells in another way.
+  const home = join(root, "home — one … two"), daemon = join(root, "daemon");
+  const entry = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+  // Windows PowerShell can't load its own modules from another PowerShell's folders.
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "psmodulepath")), COTAL_HOME: home,
+    XDG_CONFIG_HOME: join(root, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+  try {
+    for (const dir of [root, home, daemon]) { mkdirSync(dir, { recursive: true }); hardenPrivate(dir, "dir"); }
+    const grant = spawnSync(join(process.env.SystemRoot!, "System32", "icacls.exe"), [home, "/grant", "*S-1-5-32-545:(M)"], { encoding: "utf8", windowsHide: true, timeout: 10_000 });
+    assert.equal(grant.status, 0, grant.stderr);
+    const result = spawnSync(process.execPath, [entry, "daemon", "repair", "--daemon-home", daemon, "--json"], { env, cwd: root, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const finding = JSON.parse(result.stdout).result.steps.find((step: RepairStep) => step.step === "cotal-home");
+    assert.ok(finding, result.stdout);
+    assert.ok(finding.found.includes(home) && !finding.found.includes(daemon));
+    assert.match(finding.found, /SetSecurityDescriptorSddlForm/);
+    for (const command of ["status", "doctor"]) {
+      const run = (...args: string[]) => spawnSync(process.execPath, [entry, command, ...args], { env, cwd: root, encoding: "utf8", windowsHide: true, timeout: 60_000 });
+      const json = run("--json"), said = run();
+      assert.ok(JSON.parse(json.stdout).warnings.some((warning: { code: string }) => warning.code === "HOME_WRITE_PROTECTION"), `${command}: ${json.stdout}`);
+      assert.doesNotMatch(json.stderr, /needs repair/, `${command} --json keeps the warning in its answer`);
+      assert.match(said.stderr, /needs repair/, `${command} says it to a person`);
+    }
+    const repair = (...args: string[]) => spawnSync(process.execPath, [entry, "daemon", "repair", "--daemon-home", daemon, ...args], { env, cwd: root, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    const command = finding.found.split("\n")[1], printed = repair().stdout.split(/\r?\n/).map(line => line.trim()).filter(line => line.includes("SetSecurityDescriptorSddlForm"));
+    assert.deepEqual(printed, [command], "the command stands on one line of its own, letter for letter");
+    const ran = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`${printed[0]}\nif (-not $?) { exit 1 }`, "utf16le").toString("base64")], { env, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.ok(!JSON.parse(repair("--json").stdout).result.steps.some((step: RepairStep) => step.step === "cotal-home"), "and it repairs that folder");
+    // Nothing repairs a junction, so what to do belongs to the sentence and isn't offered as a command.
+    const real = join(root, "real");
+    renameSync(home, real);
+    symlinkSync(real, home, "junction");
+    const linked = JSON.parse(repair("--json").stdout).result.steps.find((step: RepairStep) => step.step === "cotal-home");
+    assert.equal(linked?.found, `Cotal's folder needs repair: the Cotal home ${home} is a link, junction or other reparse point; nothing was written. Choose a real Cotal folder that you own, then try again.`);
+    const told = repair().stdout.split(/\r?\n/).map(line => line.trim());
+    assert.match(told.join(" "), /Choose a real Cotal folder that you own, then try again\./);
+    assert.ok(!told.includes("Choose a real Cotal folder that you own, then try again."), "and it doesn't stand on a line of its own");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expired one", () => {

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { spacePresentation, spaceRowRefusal, type ComputerSpace, type Host, type SpaceView, type SurfaceWord as Word } from "../src/model.ts";
 import { HOLD_MS, holdSurface, observeSilence, SILENCE_MS, type Held, type Silence } from "../src/surface-hold.ts";
 import { connectingCopy, SURFACE_COPY } from "../src/surface-copy.ts";
+import { remainingComputers } from "../src/service-manage.ts";
 import { otherSpaceMessage, SPACE_ACCESS_UNCONFIRMED } from "../../bin/daemon/account-state.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -11,6 +12,16 @@ const source = (path: string) => readFileSync(new URL(path, import.meta.url), "u
 const WORDS: Word[] = ["Working", "Reconnecting", "Needs you"];
 const INTERNAL = ["Starting", "Updating", "Offline", "Can't connect", "Service stopped", "Repair needed", "Not set up", "Disk full", "Sign in required"];
 const BANNED = /\bbusy\b|waiting to update|will update when idle|cannot update because/i;
+
+test("the computer removal guidance uses plain words", () => {
+  for (const cloud of [undefined, "only", "some"] as const) {
+    for (const names of [undefined, ["Acme Research"], ["Acme Research", "Team space"]]) {
+      const said = remainingComputers({ names, cloud });
+      assert.ok(said, "a computer that may still be listed gets a sentence");
+      assert.doesNotMatch(said, /\b(manager|agent host|connector|daemon|harness|caller)\b/i);
+    }
+  }
+});
 const SPAWN_SCOPE = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 
 /** The service saw these agents run. No other sentence may say so. */

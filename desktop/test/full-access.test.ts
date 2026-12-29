@@ -1,9 +1,14 @@
 /** The choice about Full access in Settings. What gives more than there is needs its own question, one yes answers it, and nothing is ever
  *  sent a second time by itself. While something runs here or a question is open, nothing is read beside it. */
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { test } from "node:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { failureOf } from "../src/failures.ts";
+import { AppProvider } from "../src/lib/use-app.ts";
 import type { Frame } from "../src/model.ts";
+import { Settings } from "../src/pages/Settings.tsx";
 import { refused, settle, started, type Stage } from "./stage.ts";
 
 type Context = Parameters<typeof started>[0];
@@ -43,6 +48,51 @@ function stopsTooLate(it: Stage): void {
   const invoke = it.invoke.bind(it);
   it.invoke = async <T>(command: string, args?: Record<string, unknown>) => command === "cancel_request" ? true as T : invoke<T>(command, args);
 }
+
+for (const [action, choice, expected] of [
+  ["Reset to Not decided", stands("allowed", "a"), ["undecided"]],
+  ["Check again", { choice: "unreadable" }, []],
+] as const) for (const repeat of [false, true]) test(`${action}: ${repeat ? "held Enter" : "second Enter"} saves no extra choice`, async context => {
+  const it = await settings(context, choice);
+  const before = it.sent("full-access").length;
+  it.replies["full-access"] = undefined;
+  const { JSDOM } = createRequire(import.meta.url)("jsdom");
+  const { window } = new JSDOM("<div id='root'></div>");
+  const { document } = window as { document: Document };
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, globals);
+  const root = createRoot(document.getElementById("root")!);
+  try {
+    await act(async () => { root.render(createElement(AppProvider, { value: it.app }, createElement(Settings))); });
+    const row = document.querySelector('[data-row="Full access"]')!, button = row.querySelector<HTMLButtonElement>(`button[aria-label="${action}: Full access"]`)!;
+    button.focus();
+    // jsdom dispatches keys but does not provide the browser's Enter activation of buttons.
+    const enter = (repeat: boolean) => {
+      const target = document.activeElement!;
+      if (target.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", repeat, bubbles: true, cancelable: true })) && target instanceof window.HTMLButtonElement) {
+        (target as HTMLButtonElement).click();
+      }
+    };
+    await act(async () => { enter(false); await settle(); });
+    assert.ok(!button.isConnected, "the action made way for progress");
+    await act(async () => { enter(repeat); await settle(); });
+    assert.deepEqual(it.sent("full-access").slice(before).map(({ choice }) => choice), expected.length ? expected : [undefined]);
+    const saved = stands("undecided", "b", { saved: true });
+    it.replies["full-access"] = saved;
+    await act(async () => { it.asked.filter(item => item.body.op === "full-access").at(-1)!.answer(saved); await settle(); });
+    await act(async () => { enter(repeat); await settle(); });
+    assert.deepEqual(changes(it).map(({ choice }) => choice), expected);
+    assert.ok(row.contains(document.activeElement) && !document.activeElement?.matches("button"));
+  } finally {
+    await act(async () => { root.unmount(); });
+    window.close();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
 
 test("Settings reads the choice, and again when the person comes back to the window", async context => {
   const it = await settings(context), { fullAccess } = it.app;

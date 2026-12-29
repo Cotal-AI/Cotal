@@ -65,9 +65,9 @@ const closed = (server: Server): Promise<void> => new Promise((resolve) => serve
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A real control server whose handler records what reached it. */
-async function realServer(ep: ControlEndpoint, opts: ControlServerOpts = {}) {
+async function realServer(ep: ControlEndpoint, opts: ControlServerOpts = {}, agent = {} as MeshAgent) {
   const seen: unknown[] = [];
-  const server = startControlServer({} as MeshAgent, ep, async (_agent, ev) => (seen.push(ev), { systemMessage: "real server" }), opts);
+  const server = startControlServer(agent, ep, async (_agent, ev) => (seen.push(ev), { systemMessage: "real server" }), opts);
   await listening(server);
   return { server, seen };
 }
@@ -186,8 +186,19 @@ try {
     const session = await controlCall(ep, { op: "session" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 }).catch((e: Error) => e.message);
     check("the Manager's call path round-trips a proven op", session === JSON.stringify({ ok: false, error: "session not ready" }), session);
     const version = await controlCall(ep, { op: "version" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 }).catch((e: Error) => e.message);
-    check("a proven version op answers the connector version", version === JSON.stringify({ ok: true, version: DOCS_VERSION }), version);
+    check("a connector without the retry method reports its version and no support",
+      version === JSON.stringify({ ok: true, version: DOCS_VERSION, retryAfterManagerRecovery: false }), version);
     check("the version op is a control op and never reaches the hook handler", seen.length === 1, seen);
+    await closed(server);
+  }
+
+  {
+    const ep = controlEndpoint("ctlx", "retry-version", artifacts);
+    const agent = { retryAfterManagerRecovery: () => true } as MeshAgent;
+    const { server } = await realServer(ep, {}, agent);
+    const version = await controlCall(ep, { op: "version" }, { timeoutMs: 2000, maxReplyBytes: 16 * 1024 });
+    check("a connector with the retry method reports its version and support",
+      version === JSON.stringify({ ok: true, version: DOCS_VERSION, retryAfterManagerRecovery: true }), version);
     await closed(server);
   }
 

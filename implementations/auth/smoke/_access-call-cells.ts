@@ -224,7 +224,7 @@ const MINT_SPACE = "f2space";
 const REQUEST_ROW = /^[a-z0-9]+\.[a-z0-9]+\.ep(?:\.v1)?\.(?:one|all|inst)\./;
 
 /** The profiles that hold an endpoint request row once minted: the ones a call forbid can lower into. Read from the rows, not from the guard. */
-const CALLER_RAIL_PROFILES = ["channel-purger", "control-caller-admin", "control-caller-privileged", "deployer", "environment-bootstrap", "environment-manager-executor", "manager-caller", "retirement-requester", "run-mediator", "teardown"];
+const CALLER_RAIL_PROFILES = ["channel-purger", "control-caller-admin", "control-caller-privileged", "deployer", "environment-bootstrap", "environment-manager-executor", "file-sharer", "manager-caller", "retirement-requester", "run-mediator", "session-transfer", "teardown"];
 
 /** The forbid that names the first request row of a mint: its endpoint, its instance (any, for a class row) and its command. */
 function forbidOver(rows: readonly string[]): NonNullable<MintOpts["callForbids"]>[number] | undefined {

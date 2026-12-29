@@ -19,7 +19,7 @@ import {
   nextFallbackDelay,
   type FallbackState,
 } from "./queue-fallback.js";
-import { type MeshAgent, type AguiEmitterHolder, type AgentTurn, CommandRefused, formatInjection, type InboxItem, type Merged } from "@cotal-ai/connector-core";
+import { type MeshAgent, type AguiEmitterHolder, type AgentTurn, CommandRefused, formatInjection, formatUnheld, type InboxItem, type Merged } from "@cotal-ai/connector-core";
 import { type PositionedJcodeJournalRecord } from "./agui-map.js";
 import type { JcodeDeltaStream } from "./stream-deltas.js";
 import {
@@ -28,7 +28,7 @@ import {
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
-import { formatUnheld, heldBySession, noteGiven, promptable, steerable, uncheckedReturn, unserved } from "./held-messages.js";
+import { heldBySession, noteGiven, promptable, steerable, uncheckedReturn, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
@@ -132,7 +132,7 @@ export interface HostTurnDeps {
   shutdown: (code?: number, signal?: "SIGINT" | "SIGTERM" | "SIGHUP") => Promise<void>;
   ERROR_RETRY_INITIAL_MS: number;
   ERROR_RETRY_GIVE_UP: number;
-  relayTurnCondition: (condition: PresenceCondition | null) => void;
+  relayTurnCondition: (condition: PresenceCondition | null, error?: string) => void;
   BRIDGE_RECOVERY_RETRY_MS: number;
   sleep: (ms: number) => Promise<void>;
   hasDriveWork: () => boolean;
@@ -416,7 +416,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       }
       hostState.consecutiveFailures++;
       const condition = jcodeTurnCondition(error);
-      if (condition) relayTurnCondition(condition);
+      if (condition) relayTurnCondition(condition, (error as Error).message);
       writeJcodeDiagnostic(
         `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
       );
