@@ -1,4 +1,4 @@
-import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, pickupOf, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type PickupWait, type ServiceOwner, type SignInAgent, type SignOutResult } from "../agent-apps-model";
+import { appManagementMessages, appManagementRefusals, appStatus, chatsState, DOWNLOADS, finishedMessage, installerLine, orderedApps, otherCopyMessage, parseApps, serviceOwnerOf, signInUrl, type AgentApp, type AppManagement, type AppStatus, type Done, type ServiceOwner, type SignInAgent, type SignOutResult } from "../agent-apps-model";
 import { uncertain, type Answer } from "../lib/bridge";
 import type { Handle, Operation, Start } from "../lib/operations";
 import { Store } from "../lib/store";
@@ -14,8 +14,6 @@ export interface AppsState {
   readonly error?: unknown;
   readonly management?: AppManagement;
   readonly owner?: ServiceOwner;
-  /** Why the service can't use the newest apps yet. Only the service's own next word on it changes this. */
-  readonly wait?: PickupWait;
   /** What just finished, said on its own row for as long as the app stays what it was then. */
   readonly done: Readonly<Record<string, Done & { readonly standing: string }>>;
   /** The page a sign-in waits on, to open again. */
@@ -42,7 +40,7 @@ const standing = (app: AgentApp, done: Done): string => JSON.stringify([app.pack
 
 /** The service was starting or stopping, or this computer took too long to say. */
 const CHECKING_MS = 3_000;
-/** Between two tries for what didn't work by itself: the first list, and letting the service find new apps. */
+/** Between two tries for the first list. */
 const AGAIN_MS = 30_000;
 export const appKey = (name: string): string => `app:${name}`;
 const without = <T>(all: Readonly<Record<string, T>>, key: string): Readonly<Record<string, T>> => { const { [key]: _, ...rest } = all; return rest; };
@@ -53,28 +51,21 @@ const looksOnly = (error: unknown): boolean => uncertain(error) || error instanc
 export class Apps extends Store<AppsState> {
   /** Which spaces an app's chats can go to now. */
   spaces: (app: AgentApp) => ChatSpaces = () => ({ list: [], matters: false });
-  /** Every question gets a number, so what an older one says never takes the place of a newer answer: to the list, about finding new apps,
-   *  about who runs the service, and about one app. */
+  /** Every question gets a number, so what an older one says never takes the place of a newer answer: to the list, about who runs the
+   *  service, and about one app. */
   private asked = 0;
   private listed = 0;
-  private answered = 0;
   private owned = 0;
   private readonly changed = new Map<string, number>();
   private readAt = -Infinity;
   /** What was last tried on an app, and which Codex update waited to be verified by then. */
   private readonly tried = new Map<string, { change: Change; pending: string }>();
   private again: ReturnType<typeof setTimeout> | undefined;
-  private later: ReturnType<typeof setTimeout> | undefined;
-  private pickedUpAt = -Infinity;
-  /** The service is this app's again since it last said that it can't use every app. */
-  private returned = false;
-  /** How many agents run here, while the service says so. */
-  private agents: number | undefined;
   private opening: Promise<void> | undefined;
   /** Who was signed in to each sign-in service when the service last named somebody there. */
   private readonly people = new Map<string, ReadonlySet<string>>();
   private signInGeneration = 0;
-  constructor(private readonly app: Context, service: Service) {
+  constructor(private readonly app: Context, private readonly service: Service) {
     super({ done: {}, pages: {}, replace: {}, choose: {}, signedOut: {} });
     service.subscribe(() => {
       const { phase, status } = service.get();
@@ -103,13 +94,11 @@ export class Apps extends Store<AppsState> {
     if (keep.length !== Object.keys(done).length) this.set({ done: Object.fromEntries(keep) });
   }
 
-  /** Read the list quietly, for the page and after each change. `pickUp` lets the service find new apps too, and it may restart for that.
-   *  While the list says that it is checking, it is read again by itself. */
-  async load(pickUp = false, signal?: AbortSignal): Promise<void> {
+  /** Read the list quietly, for the page and after each change. While it says that it is checking, it is read again by itself. */
+  async load(signal?: AbortSignal): Promise<void> {
     const mine = ++this.asked;
-    let read = false;
     try {
-      const result = await this.app.bridge.request({ op: "agent-apps", ...(pickUp ? { refresh: true } : {}) }, { signal });
+      const result = await this.app.bridge.request({ op: "agent-apps" }, { signal });
       const management = result.management as AppManagement;
       if (management !== "local" && management !== "service" && !(typeof management === "string" && Object.hasOwn(appManagementMessages, management))) throw new DaemonRefusal("OPERATION_FAILED", "The background service returned an unsupported list.");
       const apps = parseApps(result);
@@ -118,35 +107,18 @@ export class Apps extends Store<AppsState> {
         this.listed = mine;
         this.readAt = Date.now();
         this.set({ error: undefined });
-        const { management: was, wait, apps: before = [] } = this.get();
-        if (mine > this.owned) {
-          if (management === "service" && was !== "service" && wait) this.returned = true;
-          this.manage(management, serviceOwnerOf(result.serviceOwner), mine);
-        }
+        const { apps: before = [] } = this.get();
+        if (mine > this.owned) this.manage(management, serviceOwnerOf(result.serviceOwner), mine);
         // A change that answered since then knows its own app better than this list, also where the list doesn't have the app at all.
         const newer = new Map(before.filter(({ name }) => (this.changed.get(name) ?? 0) > mine).map(app => [app.name, app]));
         this.take([...apps.filter(({ name }) => !newer.has(name)), ...newer.values()]);
       }
-      this.hear(result, mine);
-      read = true;
-    } finally { this.next(read); }
+    } finally { this.next(); }
   }
 
-  /** Who runs the service. What another copy's service can find is not for this app to follow, whatever an older answer still says of it. */
   private manage(management: AppManagement, owner: ServiceOwner | undefined, mine = ++this.asked): void {
     this.owned = mine;
-    if (management === "other-copy") this.answered = mine;
-    this.set({ management, owner, ...(management === "other-copy" ? { wait: undefined } : {}) });
-  }
-
-  /** What the service says about finding the apps. An answer that doesn't speak of it says nothing about it. */
-  private hear({ serviceRefresh }: Answer, mine: number): void {
-    const said = pickupOf(serviceRefresh);
-    if (!said || mine < this.answered) return;
-    this.answered = mine;
-    // A service that has looked again since an app was changed knows that app.
-    const found = Object.entries(this.get().done).map(([name, value]) => [name, (this.changed.get(name) ?? mine) < mine ? { ...value, found: true } : value] as const);
-    this.set({ wait: said.wait, ...(said.wait ? {} : { done: Object.fromEntries(found) }) });
+    this.set({ management, owner });
   }
 
   /** What was said about an app, and what failed for it, goes with the app it was about. */
@@ -182,46 +154,24 @@ export class Apps extends Store<AppsState> {
     return offered === last.change;
   }
 
-  /** What follows an answer by itself. After a read that brought none the list is only read again, before the service may find new apps. */
-  private next(read = true): void {
+  /** The first list, and one that says that it is checking, are read again by themselves. */
+  private next(): void {
     clearTimeout(this.again);
-    const { apps, management, wait } = this.get(), checking = apps !== undefined && management === "checking";
-    if (!apps || checking || !read && wait) this.again = setTimeout(() => void this.open(), checking ? CHECKING_MS : AGAIN_MS);
-    if (read) this.pickUp(); else clearTimeout(this.later);
+    const { apps, management } = this.get(), checking = apps !== undefined && management === "checking";
+    if (!apps || checking) this.again = setTimeout(() => void this.open(), checking ? CHECKING_MS : AGAIN_MS);
   }
 
-  /** Let the service find the new apps as soon as nothing is in the way: no agent runs that would lose its service, neither an app nor the
-   *  service is being changed, nobody is looking, and nobody is unsure how a change ended. */
-  private pickUp(): void {
-    clearTimeout(this.later);
-    const { wait, management } = this.get(), runs = this.rows().filter(({ state }) => state !== "failed");
-    if (!wait || management !== "service" || this.unsure()) return;
-    if (runs.length) {
-      // A repair reads the list right before its own end.
-      const repair = runs.find(({ key }) => key === "fix");
-      if (repair) void this.app.operations.over([repair.id]).then(() => this.pickUp());
-      return;
-    }
-    if (wait === "agents-running" ? this.agents !== 0 : wait === "unconfirmed" && !this.returned) return;
-    const left = this.pickedUpAt + AGAIN_MS - Date.now();
-    if (left > 0) { this.later = setTimeout(() => this.pickUp(), left); return; }
-    this.pickedUpAt = Date.now();
-    this.returned = false;
-    void this.load(true).catch(() => undefined);
-  }
+  /** Agent hosts look for new apps whenever the service is asked how it is, so a space that had none works from then on. */
+  private tell(): void { if (this.get().management === "service") void this.service.read({ background: true }); }
 
-  /** How many agents run, or nothing while the service doesn't say. */
-  observe(agents: number | undefined): void {
-    if (agents === this.agents) return;
-    this.agents = agents;
-    if (agents) this.pickedUpAt = -Infinity;
-    this.pickUp();
+  /** Whether every agent host that answers says that it can start this app. */
+  private usable({ name }: AgentApp): boolean {
+    const hosts = this.service.get().status?.managers;
+    return Array.isArray(hosts) && hosts.every(({ state, connectors }) => state !== "answering" || Array.isArray(connectors) && connectors.some(one => one?.agent === name && one.state === "available"));
   }
 
   private rows(): Operation[] { return Object.values(this.app.operations.get().all).filter(({ key }) => ["apps", "service", "fix"].includes(key) || key.startsWith("app:")); }
   private changing(): boolean { return this.rows().some(({ key, state }) => key !== "apps" && state !== "failed"); }
-  /** Nobody saw how something ended. Until the person has looked, nothing here changes anything by itself. */
-  private unsure(): boolean { return this.rows().some(({ unseen }) => unseen === true); }
 
   /** Read the list for the page. One that is already on its way will do, and a list that is already there stays when a read fails. */
   open(): Promise<void> {
@@ -233,45 +183,36 @@ export class Apps extends Store<AppsState> {
     if (!this.changing() && (seen || Date.now() - this.readAt > AGAIN_MS)) void this.open();
   }
 
-  /** The person wants a fresh look at every app, so what had failed by then gives way to it. It lets the service find new apps too, but not
-   *  while nobody saw how something ended: then this button only looks, to its end. The button on the row of `one` app leaves what failed
-   *  for the others where it is, unless the new list doesn't offer them what had failed any more. */
+  /** The person wants a fresh look at every app, so what had failed by then gives way to it. It changes nothing. The button on the row of `one`
+   *  app leaves what failed for the others where it is, unless the new list doesn't offer them what had failed any more. */
   async check(one?: string): Promise<void> {
-    const looks = this.unsure(), before = this.rows().filter(({ key, state }) => (one === undefined ? key.startsWith("app:") : key === appKey(one)) && state === "failed");
-    let asked = false;
-    await this.app.operations.run("apps", { label: "Checking your agent apps…", failure: "Your agent apps couldn't be checked", again: () => void this.check(one), ...(looks ? { look: true as const } : {}) }, async ({ signal }) => {
-      await this.load(!looks, signal);
+    const before = this.rows().filter(({ key, state }) => (one === undefined ? key.startsWith("app:") : key === appKey(one)) && state === "failed");
+    await this.app.operations.run("apps", { label: "Checking your agent apps…", failure: "Your agent apps couldn't be checked", again: () => void this.check(one), look: true }, async ({ signal }) => {
+      await this.load(signal);
       for (const { key, id } of before) if (this.app.operations.of(key)?.id === id) this.app.operations.dismiss(key);
-      asked = !looks;
     });
-    if (asked) this.next();
+    this.tell();
   }
 
   /** The same for one app, whose last change ended in a way that only a look can settle. It changes nothing. */
   private recheck({ name, title }: AgentApp): Promise<void> {
     return this.app.operations.run(appKey(name), { label: `Checking ${title}…`, failure: `${title} couldn't be checked`, look: true }, async ({ signal }) => {
-      await this.load(false, signal);
+      await this.load(signal);
       this.clear(name);
     });
   }
 
   /** What stands above the list when this copy can't change the apps by itself. */
   notice(): string | undefined {
-    const { management, owner, wait } = this.get();
+    const { management, owner } = this.get();
     if (management === "other-copy" && owner) return otherCopyMessage(owner);
-    if (management !== "service") return management && management !== "local" ? appManagementMessages[management] : undefined;
-    switch (wait) {
-      case "agents-running": return "Your spaces can use the new apps once the running agents finish.";
-      case "apps-changing": return "Your spaces can use the new apps once Cotal is done with the other agent apps.";
-      case "unconfirmed": return "Cotal couldn't confirm that your spaces can use the new apps. Choose Check again.";
-      default: return undefined;
-    }
+    return management && management !== "service" && management !== "local" ? appManagementMessages[management] : undefined;
   }
 
   /** What just finished for an app, as it stands now. */
   finished(app: AgentApp): string | undefined {
-    const { done: { [app.name]: done }, management, owner, wait } = this.get();
-    return done && finishedMessage(app, done, { ...(management ? { management } : {}), ...(owner ? { owner } : {}), ...(wait ? { wait } : {}) });
+    const { done: { [app.name]: done }, management, owner } = this.get();
+    return done && finishedMessage(app, done, { ...(management ? { management } : {}), ...(owner ? { owner } : {}), usable: this.usable(app) });
   }
 
   private of(name: string): AgentApp | undefined { return this.get().apps?.find(app => app.name === name); }
@@ -283,16 +224,15 @@ export class Apps extends Store<AppsState> {
     if (operations.busy(appKey(name))) return;
     this.clear(name);
     this.tried.set(name, { change, pending: this.of(name)?.pendingCodexUpdate ?? "" });
-    this.pickedUpAt = -Infinity;
     const signInGeneration = this.signInGeneration;
-    let over = false, goesOn = false;
+    let over = false;
     const again = (error: unknown) => looksOnly(error) ? void this.recheck(app) : redo(this.of(name) ?? app);
     await operations.run(appKey(name), { ...start, again }, async handle => {
       const done = await work(handle);
-      if (done === GOES_ON) { over = goesOn = true; return; }
+      if (done === GOES_ON) { over = true; return; }
       // What was asked for is done by now, so Cancel only ends this look. An install answers with the app it found. A setup says only that
       // it ran.
-      try { await this.load(false, handle.signal); }
+      try { await this.load(handle.signal); }
       catch { if (done.did === "chats") throw new DaemonRefusal("OPERATION_UNKNOWN", `The setup ran, but Cotal couldn't read how ${title} stands now.`); }
       over = true;
       const row = this.of(name);
@@ -307,9 +247,8 @@ export class Apps extends Store<AppsState> {
       this.set({ done: { ...this.get().done, [name]: { ...done, standing: standing(row, done) } } });
       operations.say(this.finished(row)!);
     });
-    // What follows at once is a change of its own, and the service would restart in the middle of it.
     if (!over) void this.load().catch(() => undefined);
-    else if (!goesOn) this.next();
+    this.tell();
   }
 
   async install(app: AgentApp, replace?: true): Promise<void> {
@@ -324,7 +263,6 @@ export class Apps extends Store<AppsState> {
       catch (error) {
         if (!(error instanceof DaemonRefusal) || error.native !== "CODEX_REPLACE_REQUIRED") { if (replace && older !== undefined) keep(older); throw error; }
         keep(String(error.detail?.folder ?? ""));
-        next.step = () => this.next();
         return GOES_ON;
       }
       const row = this.row(result), foreign = serviceOwnerOf(result.serviceOwner);
@@ -337,8 +275,7 @@ export class Apps extends Store<AppsState> {
       // Its sign-in is a step of its own, with its own way out and its own way to try again. An update asked for no sign-in, and where
       // another copy runs the service the person first reads what that means.
       if (row?.state === "signed-out" && !replace && !foreign) {
-        const said = pickupOf(result.serviceRefresh), found = said !== undefined && !said.wait;
-        next.step = () => this.signIn(row, { ...path, found });
+        next.step = () => this.signIn(row, path);
         return GOES_ON;
       }
       return { did: replace ? "updated" : "installed", ...path };
@@ -347,7 +284,7 @@ export class Apps extends Store<AppsState> {
   }
 
   /** `installed` is what the install that this sign-in follows left to say. */
-  signIn(app: AgentApp, installed: Pick<Done, "pathAdded" | "found"> = {}): Promise<void> {
+  signIn(app: AgentApp, installed: Pick<Done, "pathAdded"> = {}): Promise<void> {
     return this.to(app, "sign-in", { label: `Signing in to ${app.title}…`, failure: `You're not signed in to ${app.title}` }, now => void this.signIn(now, installed), async handle => {
       handle.update({ line: "Finish signing in in your browser." });
       try {
@@ -451,7 +388,6 @@ export class Apps extends Store<AppsState> {
   /** Take in the row an operation answered with. */
   private row(result: Answer): AgentApp | undefined {
     const mine = ++this.asked;
-    this.hear(result, mine);
     if (!result.app) return undefined;
     const [row] = parseApps({ apps: [result.app] });
     this.changed.set(row!.name, mine);
