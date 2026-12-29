@@ -76,6 +76,8 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
  *  receipt it never says that nothing was sent when that is not known. */
 export async function sendFrom({ agent, config }: FileSender, open: () => Promise<OpenFile>, target: FileTarget, { text, name, mediaType }: FileMessage, tools: FileToolNames, signal?: AbortSignal): Promise<ToolResult> {
   const { channel, to } = target, endpoint = artifactsCaller(agent, config.space);
+  // An agent fills these in, so both or neither can arrive in spite of the type. A file for one peer must not go to a channel.
+  if ((channel === undefined) === (to === undefined)) return err(`${tools.send}: give exactly one of channel and to; nothing was sent`);
   let upload: Awaited<ReturnType<typeof putArtifact>>;
   let file: OpenFile | undefined;
   try {
@@ -138,9 +140,10 @@ export async function endShare({ agent, config }: FileSender, share: { digest: s
 
 const answer = ({ text, isError }: ToolResult): FileAnswer => ({ content: [{ type: "text", text }], ...(isError ? { isError } : {}) });
 
-/** Send a file for a host's own tool, as the connection's agent. `file` is read twice, first for its digest. What it
- *  throws is not shown, because it can name a private address. `signal` ends the send while the file is read. A
- *  message that is going out by then is not taken back, and the answer says what is known of it. */
+/** Send a file for a host's own tool, as the connection's agent. `file` is read at least twice, first for its digest,
+ *  and again if the upload has to be repeated. What it throws is not shown, because it can name a private address.
+ *  `signal` ends the send while the file is read. A message that is going out by then is not taken back, and the
+ *  answer says what is known of it. */
 export async function sendFile(from: FileSender, file: ArtifactSource, target: FileTarget, message: FileMessage, tools: FileToolNames, signal?: AbortSignal): Promise<FileAnswer> {
   const read = async (offset: number, length: number): Promise<Uint8Array> => {
     if (signal?.aborted) throw new Error("the call was stopped while the file was read");

@@ -35,7 +35,7 @@ import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, EpEnvelopeError, mayFetchArtifacts, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, hardenPrivate,
 } from "@cotal-ai/core";
-import { artifactsCaller, endShare, sendFrom, type OpenFile } from "./file-send.js";
+import { artifactsCaller, endShare, sendFrom, type FileTarget, type OpenFile } from "./file-send.js";
 import { LIVE_RIGHT_ASK_TOOL } from "./session-capabilities.js";
 import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
@@ -302,13 +302,12 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
     },
     async run(agent, config, { channel, to, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs, call) {
-      if ((channel === undefined) === (to === undefined)) return err("cotal_artifact_send: give exactly one of channel and to; nothing was sent");
       const launch = env ?? process.env;
       const workspace = folders ? workspaceRoot({ COTAL_WORKSPACE_ROOT: folders.send }) : workspaceRoot(launch);
       const seat = folders ? undefined : absolute(launch.COTAL_SEAT_CWD);
       if (workspace === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
       return sendFrom({ agent, config }, () => openWorkspaceFile({ workspace, seat, home: folders?.save }, path),
-        channel === undefined ? { to: to! } : { channel }, { text, name, mediaType }, { send: "cotal_artifact_send", unshare: "cotal_artifact_unshare", ask: LIVE_RIGHT_ASK_TOOL }, call?.signal);
+        { channel, to } as FileTarget, { text, name, mediaType }, { send: "cotal_artifact_send", unshare: "cotal_artifact_unshare", ask: LIVE_RIGHT_ASK_TOOL }, call?.signal);
     },
   };
 }

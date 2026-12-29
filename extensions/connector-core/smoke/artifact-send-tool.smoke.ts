@@ -502,7 +502,7 @@ async function hostedService(chat: MeshAgent, reader: MeshAgent, readerRoot: str
   const own: readonly GatewayHostTool[] = [
     {
       name: "files_send", title: "Send a file", description: "Send a file.", annotations: { readOnlyHint: false }, meta: { "app/fileParams": ["file"] }, schema: {},
-      run: (from, { channel, to, how }, { signal }) => sendFile(from, { size: bytes.length, read: read[String(how)]! }, (to === undefined ? { channel } : { to }) as FileTarget,
+      run: (from, { channel, to, how }, { signal }) => sendFile(from, { size: bytes.length, read: read[String(how)]! }, { channel, to } as FileTarget,
         { name: "picture.png", mediaType: "image/png", text: "A picture." }, { send: "files_send", unshare: "files_unshare", ...(how === "asking" ? { ask: "cotal_ask_right" } : {}) }, AbortSignal.any([signal, stop.signal])),
     },
     { name: "files_unshare", title: "End a share", description: "End a share.", annotations: { readOnlyHint: false }, schema: {}, run: (from, share) => endFileShare(from, share as { digest: string; ref: string }, "files_unshare") },
@@ -525,7 +525,19 @@ async function hostedService(chat: MeshAgent, reader: MeshAgent, readerRoot: str
         && await same({ channel: hostedChannel, digest }), { posted, post });
 
     for (let i = 0; i < 50 && chat.resolvePeer("reader") === undefined; i++) await new Promise((r) => setTimeout(r, 100));
+    const refused = async (target: Record<string, unknown>) => {
+      const earlier = puts, { text, isError } = await service.call("files_send", "hosted", { ...target, how: "whole" });
+      return { text, uploads: puts - earlier, posts: (await posts()).length, right: isError && text.startsWith("files_send: give exactly one of channel and to; nothing was sent") };
+    };
+    const both = await refused({ channel: hostedChannel, to: "reader" }), neither = await refused({});
     const given = await service.call("files_send", "hosted", { to: "reader", how: "whole" }), ref = /\(ref ([0-9a-f]{32}),/.exec(given.text)?.[1] ?? "";
+    // Messages to one peer arrive in order, so one from the two refused calls would be read before this one.
+    const inbox = toolFor(reader, { COTAL_WORKSPACE_ROOT: readerRoot }, "cotal_inbox");
+    let mail = "";
+    for (let i = 0; i < 50 && !mail.includes(ref); i++) { mail += (await inbox({})).text; await new Promise((r) => setTimeout(r, 100)); }
+    const files = mail.split(`${digest} ref `).length - 1;
+    for (const [what, r] of [["a channel and a peer together", both], ["neither a channel nor a peer", neither]] as const)
+      check(`${what}: the send is refused as for Cotal's own tool, and nothing is uploaded, posted or sent to the peer`, r.right && r.uploads === 0 && r.posts === 1 && files === 1, { r, files, mail });
     const opened = await same({ digest, ref }), ended = await service.call("files_unshare", "hosted", { digest, ref }), after = await fetch({ digest, ref });
     check("they go to one peer under a ref, and the service's own tool ends that share",
       !given.isError && opened && !ended.isError && ended.text.startsWith(`Ended the share of ${digest} (ref ${ref}).`) && after.isError === true && /nothing is shared with you under that ref/.test(after.text), { given, opened, ended, after });
