@@ -52,7 +52,7 @@ function ThisComputer() {
       {presence.loaded && (
         <Row name="Open at login" title="Open at login" operation={login}
           actions={<Switch id="autostart" label="Open Cotal at login" on={presence.loginEnabled} onChange={on => void app.presence.setLogin(on)} />}>
-          {`Shows Cotal in your ${platform === "darwin" ? "menu bar" : "system tray"} after you sign in.`}
+          {`Shows Cotal in your ${platform === "darwin" ? "menu bar" : "system tray"} after you sign in to this computer.`}
           {presence.loginError && <span role="alert" className="block">{presence.loginError}</span>}
         </Row>
       )}
@@ -195,7 +195,7 @@ function AppUpdates() {
 
 /** What each choice means here. A file that can't be opened has no record, so nobody can be asked about it. */
 const FULL_ACCESS = {
-  undecided: ["Not decided", "Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start, yours included, needs your yes here first."],
+  undecided: ["Not decided", "Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start with Full access, yours included, needs your yes here first."],
   allowed: ["Allowed", "Everyone who may start agents on this computer can start Claude Code with Full access. After a reset, agents and workflows that Cotal started on this computer still can."],
   never: ["Never", "Nobody can start Claude Code with Full access."],
   unreadable: ["The saved choice can't be read", "Nobody can start Claude Code with Full access until you choose again."],
