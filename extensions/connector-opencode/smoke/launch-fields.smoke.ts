@@ -3,7 +3,10 @@
  * config it renders into `OPENCODE_CONFIG_CONTENT`, the only place OpenCode learns its permission
  * rules.
  *
- * `askPermissions` swaps the launch's allow-everything rules for T3 Code's approval-required ones:
+ * Without `askPermissions` a launch writes no rule for any tool, only the mark the plugin finds the
+ * person's rules by (`smoke:opencode-permission-rules` grades what it does with them).
+ *
+ * `askPermissions` writes T3 Code's approval-required rules instead:
  * every tool asks, except the ones T3 always allows and the agent's own `cotal_*` tools, and reading
  * an `.env` file asks. OpenCode applies the last rule that matches, so the catch-all must come first.
  *
@@ -14,6 +17,7 @@
  */
 import { LAUNCH_MATERIAL_ENV, discardLaunchMaterial, readLaunchMaterial } from "@cotal-ai/core";
 import { opencodeConnector } from "../src/extension.js";
+import { RULES_END } from "../src/permission-rules.js";
 
 let pass = 0;
 let fail = 0;
@@ -41,8 +45,10 @@ const refusalFor = (extra: Record<string, unknown>): string | null => {
   }
 };
 
-check("control:a launch without askPermissions allows every tool", config({}).permission === "allow", config({}).permission);
-check("control:askPermissions false allows every tool", config({ askPermissions: false }).permission === "allow");
+const mark = JSON.stringify({ [RULES_END]: "allow" });
+check("control:a launch without askPermissions writes no rule for a tool, so none of the person's loses to it",
+  JSON.stringify(config({}).permission) === mark, config({}).permission);
+check("control:askPermissions false is the same", JSON.stringify(config({ askPermissions: false }).permission) === mark);
 check("supports:the connector declares askPermissions, so the Manager passes it on",
   opencodeConnector.supportsAskPermissions === true, opencodeConnector.supportsAskPermissions);
 

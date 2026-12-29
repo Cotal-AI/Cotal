@@ -12,6 +12,7 @@
 import { CommandRefused } from "@cotal-ai/connector-core";
 import type { SetModelOutput } from "@cotal-ai/core";
 import { OpenCodeHttpError } from "./opencode2-http.js";
+import { signedOutSentence } from "./startup.js";
 
 type Api = <T>(path: string, init?: RequestInit, timeoutMs?: number) => Promise<T>;
 interface ModelRef { providerID: string; modelID: string }
@@ -39,11 +40,15 @@ async function listOf(api: Api, path: string, read: (reply: unknown) => unknown)
   return list;
 }
 
-/** The variants 1.x lists for the model at `GET /provider`, or undefined when no provider lists it. */
-async function variants1(api: Api, ref: ModelRef): Promise<string[] | undefined> {
+/** The variants 1.x lists for the model at `GET /provider`, or undefined when no provider lists it. That list holds the models of every
+ *  provider that OpenCode knows. The running server can use only those at `GET /config/providers`, so a model of another one refuses the
+ *  switch. A sign-in that was saved after the server started doesn't add one: the server reads the sign-ins at its start (1.19.6). */
+async function variants1(api: Api, id: string, ref: ModelRef): Promise<string[] | undefined> {
   const all = await listOf(api, "/provider", (r) => (r as { all?: unknown } | undefined)?.all);
   const models = (all as { id?: unknown; models?: Record<string, { variants?: Record<string, unknown> }> }[]).find((p) => p.id === ref.providerID)?.models;
   if (!models || !Object.hasOwn(models, ref.modelID)) return undefined;
+  const usable = await listOf(api, "/config/providers", (r) => (r as { providers?: unknown } | undefined)?.providers);
+  if (!(usable as { id?: unknown }[]).some((p) => p.id === ref.providerID)) throw new CommandRefused("failed-precondition", signedOutSentence(id));
   return Object.keys(models[ref.modelID]?.variants ?? {});
 }
 
@@ -86,7 +91,7 @@ export function opencode1ModelChoice(api: Api, launch: { model?: string; variant
       const id = model ?? chosen?.id ?? launch.model;
       if (id === undefined) throw new CommandRefused("failed-precondition", "this agent runs the model OpenCode chose at launch, which the connector is not told, so name a model");
       const ref = refOf(id);
-      const variants = offered(id, model !== undefined, await variants1(api, ref), variant);
+      const variants = offered(id, model !== undefined, await variants1(api, id, ref), variant);
       chosen = { id, ref, ...(variant !== undefined ? { variant } : {}) };
       // A prompt that names no variant runs the `cotal` agent's own variant when it names the agent's
       // own model, so the answer names that variant.

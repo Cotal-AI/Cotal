@@ -962,6 +962,7 @@ mod configured {
         }
         let activity = app.state::<Activity>();
         let replacement = activity.replace()?;
+        crate::app::end_waiting_bridge(&app);
         #[cfg(target_os = "windows")]
         let mut reason_code = None;
         #[cfg(not(target_os = "windows"))]

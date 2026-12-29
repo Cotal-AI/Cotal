@@ -14,8 +14,9 @@ export interface AgentApp {
   desktopApp?: string;
   /** Why Cotal can't tell whether that copy is there: what of the desktop app's folder can't be read. */
   unread?: string;
-  /** What keeps its agents from starting on this computer. With `setting` that is certain, and without it nobody could tell. */
-  obstacle?: { reason: string; setting?: "windows-developer-mode" };
+  /** What keeps its agents from starting on this computer. With `setting` or `command` that is certain, and otherwise the reason alone tells.
+   *  An administrator can run `command` to take it away and `undo` to have it back. */
+  obstacle?: { reason: string; setting?: "windows-developer-mode"; command?: { run: string; effect: string; undo: string } };
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   signOut?: true;
   update?: true;
@@ -115,8 +116,8 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   // That Cotal can't tell is worth a line only beside that button.
   const chats = chatsState(app), own = chats && chats !== "unknown" ? { note: OWN_CHATS[chats] } : {};
   const more: Pick<AppStatus, "note" | "action"> = app.chats?.setup === true && chats && chats !== "set-up" ? { note: OWN_CHATS[chats], action: { kind: "chats", label: "Set up chats" } } : own;
-  // The one setting the row can lead to is a page of Windows. Anything else is told by its reason alone.
-  const known = platform === "win32" && app.obstacle?.setting === "windows-developer-mode";
+  // The one setting the row can lead to is a page of Windows, and a command is shown to be copied. Anything else is told by its reason alone.
+  const known = platform === "win32" && app.obstacle?.setting === "windows-developer-mode" || app.obstacle?.command !== undefined;
   const obstacle = app.obstacle && !known ? { reason: app.obstacle.reason } : app.obstacle, stands = { ...copy, ...(obstacle ? { obstacle } : {}) };
   switch (app.state) {
     // A sign-in that its agents can't use, or that nobody could check for them, isn't ready.

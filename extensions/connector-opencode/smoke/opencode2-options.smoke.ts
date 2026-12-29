@@ -5,7 +5,7 @@
  *
  * Covered: the launch installs `cotal` and `cotal-plan` when it pins anything, with the plan agent a
  * copy of the cotal agent (model, variant, launch options) plus its instruction and edit and bash
- * denied, also when the launch's own permission allows everything, and sets COTAL_OPENCODE_MODES; a
+ * denied, also when the launch's own options allow everything, and sets COTAL_OPENCODE_MODES; a
  * launch that pins nothing installs neither and serves no mode. `options` lists `mode`, default or
  * plan, applying from the next turn. `set-option mode plan` POSTs the `cotal-plan` agent once and the
  * read then shows plan; default POSTs `cotal`. A mode outside default and plan is `bad-request` and an
@@ -33,14 +33,14 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 {
   const pinned = opencodeConnector.buildLaunch({ space: "s", name: "cody", events: false, model: "opencode/m3", variant: "high", launchOptions: { temperature: 0.2 } } as never);
   for (const a of pinned.artifacts ?? []) rmSync(a, { recursive: true, force: true });
-  const cfg = JSON.parse(pinned.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as { agent?: Record<string, Record<string, unknown>>; default_agent?: string; permission?: unknown };
+  const cfg = JSON.parse(pinned.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as { agent?: Record<string, Record<string, unknown>>; default_agent?: string };
   const cotal = cfg.agent?.cotal, plan = cfg.agent?.[MODE_AGENTS.plan];
   check("a launch that pins a model installs cotal and cotal-plan, with cotal the default, and marks the seat as serving the mode",
     cfg.default_agent === "cotal" && cotal !== undefined && plan !== undefined && pinned.env?.COTAL_OPENCODE_MODES === "1", { agents: Object.keys(cfg.agent ?? {}), env: pinned.env?.COTAL_OPENCODE_MODES });
   check("cotal-plan carries the cotal agent's model, variant and launch options",
     plan?.model === "opencode/m3" && plan?.variant === "high" && plan?.temperature === 0.2 && plan?.mode === "primary", plan);
-  check("cotal-plan adds the plan instruction and denies edit and bash, though the launch allows everything",
-    plan?.prompt === PLAN_PROMPT && same(plan?.permission, { edit: "deny", bash: "deny" }) && cfg.permission === "allow", { plan, permission: cfg.permission });
+  check("cotal-plan adds the plan instruction and denies edit and bash",
+    plan?.prompt === PLAN_PROMPT && same(plan?.permission, { edit: "deny", bash: "deny" }), plan);
   check("cotal itself keeps no plan instruction and no deny", cotal?.prompt === undefined && cotal?.permission === undefined, cotal);
   const allowAll = opencodeConnector.buildLaunch({ space: "s", name: "cody", events: false, model: "opencode/m3", launchOptions: { permission: "allow" } } as never);
   for (const a of allowAll.artifacts ?? []) rmSync(a, { recursive: true, force: true });

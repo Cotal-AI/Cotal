@@ -24,6 +24,8 @@ mod request_slots;
 #[cfg(any(test, feature = "desktop"))]
 mod running_requests;
 #[cfg(any(test, feature = "desktop"))]
+mod waiting_bridge;
+#[cfg(any(test, feature = "desktop"))]
 mod update_view;
 pub mod linux_package;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
