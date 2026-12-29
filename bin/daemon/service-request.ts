@@ -9,7 +9,7 @@ import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { pause, unlessStopped } from "./cancelled.js";
 import { missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import type { createHostedManagers } from "./manager.js";
-import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { clearWithdrawal } from "./manager-withdrawal.js";
 import { reviewAgentRows } from "./logout-computer.js";
 import type { DaemonRequest, HostedManager, ReviewedServiceDisconnect, ServiceConnectionResult, ServiceDisconnectReview } from "./protocol.js";
 import type { createServiceConnections } from "./service.js";
@@ -88,7 +88,7 @@ export function startInTurn<T>({ space, id }: { readonly space: string; readonly
   });
   // The space can be turned off before this one is admitted. Then it starts nothing either.
   if (managers.status(space).nextTryAt !== undefined) return unlessCancelled(async () => await managers.startWaiting(space) ?? managers.status(space));
-  return reconciler.queue.start(begun => unlessCancelled(() => { clearCompletedLocalWithdrawal(home, space); return managers.start(space, begun, at); }));
+  return reconciler.queue.start(begun => unlessCancelled(() => { clearWithdrawal(home, space); return managers.start(space, begun, at); }));
 }
 
 export async function serviceRequest(request: Request, { home, services, managers, account, reconciler, observeDiskFull }: Dependencies): Promise<ServiceConnectionResult> {

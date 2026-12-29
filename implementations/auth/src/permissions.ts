@@ -24,6 +24,11 @@ export const ENDPOINT_CALLER_EXP = "__cotalEndpointCallerExp";
 export const ENDPOINT_CALLER_RECHECK = "__cotalEndpointCallerRecheck";
 export const PLUGIN_CHANNEL_RECHECK = "__cotalPluginChannelRecheck";
 export const PERMISSION_FINALIZE = "__cotalPermissionFinalize";
+export const MEDIATED_CHANNEL_ADMISSION = "__cotalMediatedChannels";
+export const NATIVE_GRANTED_GENERATION = "__cotalNativeGeneration";
+export const MEDIATED_CHANNEL_RECHECK = "__cotalMediatedChannelRecheck";
+export const MEDIATED_MANAGER_ADMISSION = "__cotalMediatedManagerIngress";
+export const MEDIATED_ARTIFACT_ADMISSION = "__cotalMediatedArtifactIngress";
 export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabilities: NonNullable<MintOpts["endpointCapabilities"]>; expiresAt?: number; recheck?: () => Promise<void> }>;
 type PluginChannelState = PluginChannelSpaceSnapshot["state"];
 
@@ -101,6 +106,12 @@ export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" |
    *  parent's containment bypass does not imply this grant (SPEC 13.15). */
   parentHasRun?: boolean;
   grantOccurrence?: ParentAdmissionEvidence;
+  /** Issuer-selected alternative profile; the callout records the minted connection's mode. */
+  mediatedChannels?: true;
+  mediatedChannelPost?: true;
+  mediatedManagerIngress?: true;
+  mediatedArtifactIngress?: true;
+  recheckMediatedChannels?: () => Promise<void>;
 };
 
 /** What the actor's row grants now, after a check that it still holds all that the bearer claims. */
@@ -177,6 +188,22 @@ export function calloutPermissions(
   issueListing?: ListingIssuer,
   resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
+  return makeCalloutPermissions(resolveAcl, { authorizeManagerCaller, verifySession, issueUserCaller,
+    resolveEndpointCaller, issueListing, resolvePluginChannelState });
+}
+
+type AgentPermissionHooks = {
+  issueUserCaller?: UserCallerIssuer;
+  resolveEndpointCaller?: EndpointCallerResolver;
+  issueListing?: ListingIssuer;
+  resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>;
+};
+
+function makeCalloutPermissions(resolveAcl: AclResolver, hooks: AgentPermissionHooks & {
+  authorizeManagerCaller?: (owner: string, instanceId: string) => Promise<void>;
+  verifySession?: SessionVerifier;
+}) {
+  const { authorizeManagerCaller, verifySession, issueUserCaller, issueListing, resolvePluginChannelState } = hooks;
   const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
     const seeActivation: SeeActivation = "not-activated", permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
       corePermissionsFor(profile, space, principal, pluginChannelsEnabled ? { ...opts, pluginChannelsEnabled } : opts);
@@ -272,8 +299,8 @@ export function calloutPermissions(
         return authorizeManagerCaller(t.owner, instanceId).then(() =>
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
             && issueUserCaller ? (resolvePluginChannelState ? deferredRows(issueUserCaller({ t, connId, defer: true,
-              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
-              : issueUserCaller({ t, connId, ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
+                ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
+                : issueUserCaller({ t, connId, ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
             : issueListing ? (resolvePluginChannelState ? deferredRows(issueListing({ t, connId, seeActivation: "not-activated", defer: true,
               mint: (listing) => mint(listing ? { listing } : {}) }))
               : issueListing({ t, connId, seeActivation: "not-activated", mint: (listing) => mint(listing ? { listing } : {}) })) : mint());
@@ -283,37 +310,54 @@ export function calloutPermissions(
         return mintPermissionsFor("deployer", t.space, viewPrincipal, { controlTier: "privileged", pluginChannelsEnabled, seeActivation });
       return permissionsFor(t.act.view, t.space, viewPrincipal, {});
     }
-    // The ledger row's lifecycleUid rides the PRINCIPAL: core's agent arm mints the lifecycle-keyed
-    // dm/dlv/chathist grant names from it (SPEC 13.1) and refuses to mint without one.
-    const { scope: _rowScope, kind, parentHasRun: _parentHasRun, ...aclOpts } = acl;
-    // On a user mesh a `role:<r>` scope token is what the ledger walk lets this agent hand on. The
-    // agent itself binds only its row's own role queue, so the token mints no task-queue row here.
-    const minted = caps.filter((token) => capabilityRole(token) === undefined);
-    // The principal-route rows key on the row's kind, never a scope token (SPEC 13.21): a parent can
-    // hand its scope tokens to the agents it spawns, and it cannot hand them its row kind. A
-    // principal found in no ledger row space, such as a chat session, carries no kind and gets none.
-    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding, listingEndpointCalls?: true) => mintPermissionsFor(
-      "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
-      { ...aclOpts, capabilities: minted, endpointCapabilities, ...(listing ? { listing } : {}), ...(kind !== undefined ? { ledgerKind: kind } : {}),
-        ...(listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
-        ...(listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
-        ...(listingEndpointCalls === true ? { listingEndpointCalls } : {}),
-        ...(pluginChannelsEnabled ? { pluginChannelsEnabled } : {}), seeActivation },
-    );
-    function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
-      if (!issueListing) return mint(endpointCapabilities);
-      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: listing => mint(endpointCapabilities, listing),
-        mintEndpointCalls: kind && endpointCapabilities?.length ? listing => mint(endpointCapabilities, listing, true) : undefined });
-      return resolvePluginChannelState ? deferredRows(answer) : answer;
-    }
-    if (!resolveEndpointCaller) return issue();
-    return resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
-      ...(await issue(capabilities)), ...(expiresAt === undefined ? {} : { [ENDPOINT_CALLER_EXP]: expiresAt }),
-      ...(recheck === undefined ? {} : { [ENDPOINT_CALLER_RECHECK]: recheck }),
-    }));
+    return projectAgent(t, principal, acl, caps, pluginChannelsEnabled, hooks);
   };
   return resolvePluginChannelState
-    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState,
+    ? (t: ValidatedUserToken, connId: string, readerId: string) => routedPermissions(resolvePluginChannelState,
       enabled => project(t, connId, readerId, enabled), t.space)
-    : (t, connId, readerId) => project(t, connId, readerId);
+    : (t: ValidatedUserToken, connId: string, readerId: string) => project(t, connId, readerId);
+}
+
+function projectAgent(t: ValidatedUserToken, principal: MintPrincipal, acl: ResolvedAcl, caps: string[], pluginChannelsEnabled: boolean,
+  { issueUserCaller, resolveEndpointCaller, issueListing, resolvePluginChannelState }: AgentPermissionHooks) {
+  const { connId } = principal;
+  const seeActivation: SeeActivation = "not-activated";
+  const { scope: _rowScope, kind, parentHasRun: _parentHasRun, grantOccurrence, mediatedChannels, mediatedChannelPost,
+    mediatedManagerIngress, mediatedArtifactIngress, recheckMediatedChannels, ...aclOpts } = acl;
+  // `role:<r>` is delegable scope. This agent binds only its own role queue.
+  const minted = caps.filter((token) => capabilityRole(token) === undefined);
+  const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], binding?: { listing?: ListingBinding; issued?: IssuedBinding }, listingEndpointCalls?: true) => mintPermissionsFor(
+    "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
+    { ...aclOpts, capabilities: minted, endpointCapabilities, ...binding, ...(kind !== undefined ? { ledgerKind: kind } : {}),
+      ...(mediatedChannels === true ? { mediatedChannels, ...(mediatedChannelPost === true ? { mediatedChannelPost } : {}) } : {}),
+      ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
+      ...(mediatedArtifactIngress === true ? { mediatedArtifactIngress } : {}),
+      ...(binding?.listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
+      ...(binding?.listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
+      ...(listingEndpointCalls === true ? { listingEndpointCalls } : {}),
+      ...(pluginChannelsEnabled ? { pluginChannelsEnabled } : {}), seeActivation },
+  );
+  // The listing generation describes the complete set of rows, including endpoint caller rights.
+  function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
+    if (mediatedManagerIngress === true || mediatedArtifactIngress === true) {
+      if (kind !== "managed-agent" || mediatedChannels !== true || !issueUserCaller || !grantOccurrence)
+        throw new Error("Dedicated ingress requires an issued managed-agent grant occurrence.");
+      const answer = issueUserCaller({ t, connId, grantOccurrence, defer: resolvePluginChannelState !== undefined,
+        mint: issued => mint(endpointCapabilities, { issued }) });
+      return resolvePluginChannelState ? deferredRows(answer) : answer;
+    }
+    if (!issueListing) return mint(endpointCapabilities);
+    const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined,
+      mint: listing => mint(endpointCapabilities, listing ? { listing } : undefined),
+      mintEndpointCalls: kind && endpointCapabilities?.length ? listing => mint(endpointCapabilities, { listing }, true) : undefined });
+    return resolvePluginChannelState ? deferredRows(answer) : answer;
+  }
+  const result = !resolveEndpointCaller ? issue() : resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
+    ...(await issue(capabilities)), ...(expiresAt === undefined ? {} : { [ENDPOINT_CALLER_EXP]: expiresAt }),
+    ...(recheck === undefined ? {} : { [ENDPOINT_CALLER_RECHECK]: recheck }),
+  }));
+  return mediatedChannels === true ? Promise.resolve(result).then(rows => ({ ...rows, [MEDIATED_CHANNEL_ADMISSION]: true,
+    [MEDIATED_CHANNEL_RECHECK]: recheckMediatedChannels,
+    ...(mediatedManagerIngress === true ? { [MEDIATED_MANAGER_ADMISSION]: true } : {}),
+    ...(mediatedArtifactIngress === true ? { [MEDIATED_ARTIFACT_ADMISSION]: true } : {}) })) : result;
 }

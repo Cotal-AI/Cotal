@@ -36,7 +36,7 @@ import {
   type Merged,
   type StreamSeed,
 } from "@cotal-ai/connector-core";
-import { reportedCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
+import { reportedCondition, statusCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import { createCodeMode, type NestedCall, type StartedCall } from "./agui-nested.js";
 import { codexToolView } from "./tool-views.js";
 
@@ -97,16 +97,8 @@ function codexErrorKind(info: unknown): { source?: string; status?: unknown } {
   return kind === undefined ? {} : { source: kind, status: fields?.httpStatusCode ?? fields?.http_status_code };
 }
 
-/** The code an HTTP status stands for. It decides before the error's kind: Codex reports a refused
- *  sign-in as `httpConnectionFailed` with 401. */
-function statusCondition(status: unknown): PresenceConditionCode | undefined {
-  if (typeof status !== "number" || status < 400 || status > 599) return undefined;
-  if (status === 401) return "auth";
-  if (status === 429) return "rate_limit";
-  return status >= 500 ? "server" : "request";
-}
-
-/** Map the failed-turn record Codex emits: its native codexErrorInfo names the source. */
+/** Map the failed-turn record Codex emits: its native codexErrorInfo names the source. The HTTP status
+ *  decides before the kind: Codex reports a refused sign-in as `httpConnectionFailed` with 401. */
 export function codexCondition(error: unknown, since = Date.now()): PresenceCondition | undefined {
   if (error === null || error === undefined) return undefined;
   const record = asRecord(error);

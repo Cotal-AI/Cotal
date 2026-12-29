@@ -49,7 +49,7 @@ export interface IndexEntry {
 }
 
 /** Called immediately before one publish; throws to stop it. */
-type Guard = () => void;
+type Guard = () => void | Promise<void>;
 
 /** What one write may ask for. */
 interface WriteOptions {
@@ -261,7 +261,8 @@ export class IndexRows {
     const h = headers();
     if (marker) h.set("KV-Operation", "DEL");
     try {
-      guard();
+      const checked = guard();
+      if (checked) await checked;
       const ack = await js.publish(`$KV.${name}.${key}`, row === undefined ? new Uint8Array(0) : seal.seal(at, key, last! + 1, row), {
         headers: h,
         ...(row === undefined && tail.markersExpire ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),

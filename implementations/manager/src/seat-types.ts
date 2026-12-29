@@ -232,6 +232,7 @@ export interface ManagedAgent {
    *  or the manager's own id for roster/pre-spawn. Non-forgeable — set by `handle()`. The spawner
    *  ledger (P4b) keys own-children despawn + reap-on-parent-exit off this. */
   spawner: string;
+  spawnerLifecycleUid?: string;
   authorityParent?: string;
   startedAt: number;
   handle: AgentHandle;
@@ -310,6 +311,8 @@ export type SpawnOutcome =
 /** Runtime hooks the spawn-as-action serve path injects into {@link Manager.startAgent}.
  *  Roster boot and the blocking callers pass none (unchanged behavior). */
 export interface SpawnHooks {
+  /** Fresh authorization for a mediated start, immediately before its first effect. */
+  beforeEffect?: () => Promise<void>;
   /** Fires synchronously AFTER the incarnation identity (nkey + lifecycleUid) is minted but BEFORE
    *  any provision/side-effect — the accept seam: it binds the goal and replies the acceptance. A
    *  THROW here aborts the spawn before provisioning (the existing catch returns the failure and the

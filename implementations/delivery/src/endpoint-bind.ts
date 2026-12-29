@@ -61,6 +61,7 @@ export interface DaemonServedEndpoint {
    *  before each write. */
   stage?: (stillOurs: (step: string) => void) => Promise<StagedStores>;
   defs: (scope: ServeScope) => EpCommandDef[];
+  dedicated?: { credential: () => Promise<string>; defs: (scope: ServeScope) => EpCommandDef[] };
   /** The connections the handlers hold, labelled for the native inventory. */
   nativeConnections?: () => { label: string; binding: NativeConnectionBinding }[];
   /** The serving generation background work (the sweep) writes under, or `undefined` before the first
@@ -141,6 +142,7 @@ interface Served {
   nc: NatsConnection;
   /** The connection its requests come on, in the request account. */
   requests: NatsConnection;
+  dedicated?: NatsConnection;
   handle: EpServeHandle;
   native: { binding(): NativeConnectionBinding };
   state: ServeState;
@@ -315,6 +317,25 @@ export function assertRequestReaderClaims(requestCreds: string, grant: EpServeGr
     throw new EpEnvelopeError("permission-denied", `the ${grant.endpoint} request credential does not read exactly this instance's requests in the space's request account; nothing binds`);
 }
 
+function assertDedicatedReaderClaims(creds: string, nativeCreds: string, grant: EpServeGrant, commands: EpCommandDef[]): void {
+  const { nats } = credsClaims(creds);
+  const expected = requestReaderRows(grant.space, { endpoint: grant.endpoint, instanceId: grant.instanceId,
+    commands: commands.map(def => `live-${def.command}`), classOnly: true }).sort();
+  const allowed = [...(nats?.sub?.allow ?? [])].sort();
+  if (accountFromCreds(creds) !== accountFromCreds(nativeCreds) || allowed.join("\n") !== expected.join("\n") ||
+      nats?.sub?.deny?.length || nats?.pub?.allow?.length || nats?.pub?.deny?.join() !== ">" || (nats && Object.hasOwn(nats, "resp")))
+    throw new EpEnvelopeError("permission-denied", "the dedicated request credential must hold only the exact ingress subscriptions");
+}
+
+async function openDedicatedReader(options: DaemonServedEndpoint["dedicated"], scope: ServeScope, grant: EpServeGrant,
+  nativeCreds: string, dial: (creds: string, what: string) => Promise<NatsConnection>) {
+  const commands = options?.defs(scope);
+  if (!options || !commands?.length) return undefined;
+  const creds = await options.credential();
+  assertDedicatedReaderClaims(creds, nativeCreds, grant, commands);
+  return { nc: await dial(creds, "dedicated"), commands };
+}
+
 /** The binder for one delivery-served endpoint: holds last-good, binds candidates, answers `serveState`. */
 export class DaemonEndpointBinder {
   private nextGeneration = 0;
@@ -433,8 +454,9 @@ export class DaemonEndpointBinder {
     // Stage the store candidates and prove them before anything dials the serve candidate. Nothing that
     // serves now is touched until the whole set is confirmed.
     const staged = await this.opts.endpoint.stage?.(stillOurs);
-    let nc: NatsConnection | undefined, requests: NatsConnection | undefined;
+    let nc: NatsConnection | undefined, requests: NatsConnection | undefined, dedicated: NatsConnection | undefined;
     let handle: EpServeHandle | undefined;
+    let installed = false;
     // The generation exists, and is live, before the candidate can take a request: a quiesce from here
     // on ends it.
     const generation = ++this.nextGeneration;
@@ -458,6 +480,13 @@ export class DaemonEndpointBinder {
       const fault = requestAccountBrokerFault(opened.info?.version);
       if (fault !== undefined) throw new EpEnvelopeError("failed-precondition", fault);
       stillOurs("while the request connection dialed");
+      const live = await openDedicatedReader(this.opts.endpoint.dedicated, scope, grant, args.requestCreds, dial);
+      dedicated = live?.nc;
+      stillOurs("while the dedicated request connection dialed");
+      const liveCommands = live?.commands.map(def => ({ ...def, handler: (ctx: Parameters<EpCommandDef["handler"]>[0]) => {
+        if (!installed) throw new EpEnvelopeError("unavailable", "the dedicated file reader is not installed yet", undefined, "not-executed");
+        return def.handler(ctx);
+      } }));
       // A request the candidate takes before `bound()` settles is served by the same handlers, against
       // the last-good store connections until the commit below; its reply row was proven by the claims
       // check above.
@@ -465,6 +494,7 @@ export class DaemonEndpointBinder {
       handle = serveEndpoint(nc, this.opts.space, grant, this.opts.endpoint.defs(scope), { public: true }, {
         replyGate: this.replyGate(generation),
         requests: { nc: opened, dataAccount, onStated: () => { proof.reached = true; }, onRefused: (command, reason) => this.onRefused(command, reason) },
+        ...(live && liveCommands ? { dedicated: { nc: live.nc, commands: liveCommands } } : {}),
       });
       await handle.bound();
       await this.opts.hold?.("bound");
@@ -475,7 +505,7 @@ export class DaemonEndpointBinder {
     } catch (error) {
       this.live.delete(generation);
       try { await handle?.stop(); } catch { /* the connections close below */ }
-      for (const open of [requests, nc]) if (open) try { await drainAndClose(open); } catch { /* already gone */ }
+      for (const open of [dedicated, requests, nc]) if (open) try { await drainAndClose(open); } catch { /* already gone */ }
       try { await staged?.discard(); } catch { /* best effort: the staged set never served */ }
       this.opts.log(`! ${endpoint}: the candidate did not bind (${(error as Error).message}); ${this.served ? "the last-good serve and store connections stay, and serve while their credentials hold" : "the endpoint stays unbound"}`);
       throw error;
@@ -489,20 +519,22 @@ export class DaemonEndpointBinder {
     // retirement of what served before is under way from here, so a quiesce or a close that comes at any
     // point after it ends this generation too and waits for the one before it.
     const retireStores = staged?.install(scope);
+    installed = true;
     const previous = this.served;
-    const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, proof };
+    const bound: Served = { generation, nc, requests, dedicated, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, proof };
     this.served = bound;
     bound.expiryTimer = setTimeout(() => this.end(bound, "its serving deadline passed"), Math.max(0, expiresAt * 1000 - Date.now()));
     bound.expiryTimer.unref();
     void this.retire(previous, retireStores);
     // It takes both connections to serve: without the one no request arrives, without the other no reply leaves.
-    for (const [what, open] of [["serve", nc], ["request", requests]] as const)
-      void open.closed().then((e) => this.end(bound, `its ${what} connection is closed for good${e instanceof Error ? ` (${e.message})` : ""}`));
+    for (const [what, open] of [["serve", nc], ["request", requests], ["dedicated request", dedicated]] as const)
+      if (open) void open.closed().then((e) => this.end(bound, `its ${what} connection is closed for good${e instanceof Error ? ` (${e.message})` : ""}`));
     setTimeout(() => { if (!proof.reached) this.end(bound, `no request of the space reached it within ${REACH_MS / 1000} seconds of its bind`); }, REACH_MS).unref();
     this.unbound = "";
     this.lastRefusal = undefined;
     // Answered once the bind before it takes no more requests. A call that one still runs may take longer.
     await previous?.requests.closed();
+    await previous?.dedicated?.closed();
     await this.opts.hold?.("retiring");
     // A quiesce or a lost connection during those awaits ended this generation: what it bound is not serving now.
     if (this.served !== bound)
@@ -520,6 +552,7 @@ export class DaemonEndpointBinder {
     const done = (async () => {
       if (served) {
         clearTimeout(served.expiryTimer);
+        if (served.dedicated) try { await drainAndClose(served.dedicated, 5_000); } catch { /* already gone */ }
         try { await drainAndClose(served.requests, 5_000); } catch { /* already gone */ }
         try { await served.handle.stop(); } catch { /* its connection closes below */ }
         this.live.delete(served.generation);
@@ -544,6 +577,7 @@ export class DaemonEndpointBinder {
     this.served = undefined;
     this.live.delete(served.generation);
     void served.requests.close().catch(() => {});
+    void served.dedicated?.close().catch(() => {});
     this.unbound = `${this.opts.endpoint.endpoint}: ${why}; it is served again after the next registration or renewal that succeeds`;
     this.opts.log(`! ${this.unbound}`);
     void this.retire(served);

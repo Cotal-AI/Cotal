@@ -671,6 +671,7 @@ async function spawnWokenProcess(
         : controlPath ? { control: controlPath } : undefined,
     userOwner: idObj.mode === "user" ? idObj.owner : undefined,
     spawner: wakeEntry.spawner,
+    spawnerLifecycleUid: wakeEntry.spawnerLifecycleUid,
     authorityParent: wakeEntry.authorityParent,
     startedAt: Date.now(),
     lastStoppedAt: record.stopped?.at ?? record.lastStoppedAt,

@@ -15,6 +15,7 @@ import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE
 import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
 import { readStored } from "./pull-window.js";
+import { readDeliveryWindow } from "./delivery-history.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
 type ReplayFilter = { channel: string; subject: string; frontier: number; since: number };
@@ -170,8 +171,6 @@ export class EndpointHistory {
    *  waiting for one (see {@link acquireHistoryReader}). */
   private readonly historyReaderSlots = new Map<string, HistoryReaderSlots>();
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly deps: EndpointHistoryDeps, private readonly parts: Pick<EndpointParts, "consumers" | "controlPlane">) {}
-
-
   /** Fetch recent messages from a channel's JetStream backlog. `signal` cancels the active pull and
    *  reclaims its ephemeral consumer before the promise rejects. Returns `HistoryMessage[]`
    *  (#1413): every field present on a row was checked by the drain before the row was
@@ -206,6 +205,28 @@ export class EndpointHistory {
       undefined,
       opts?.signal,
     )).map((r) => r.msg);
+  }
+
+  /** Delivery-side retained window. Keep broker sequences so the caller can acknowledge its cursor. */
+  async retainedChannelAfter(channel: string, after: number, limit: number): Promise<{
+    entries: { sequence: number; message: HistoryMessage }[]; cursor: number; complete: boolean;
+  }> {
+    const subject = chatSubject(this.identity.space, "*", "*", channel);
+    const stream = chatStream(this.identity.space);
+    const nc = this.conn.nc;
+    if (!nc) throw new Error(this.deps.notLiveMsg());
+    const signal = AbortSignal.timeout(4_000);
+    const jsm = this.conn.jsm ?? await jetstreamManager(nc);
+    const reader = await this.acquireHistoryReader(nc, jsm, stream, signal);
+    try {
+      const frontier = await this.lastMatchingSeq(reader, [subject], signal);
+      if (after >= frontier) return { entries: [], cursor: after, complete: true };
+      const consumer = await this.openHistoryReader(reader, {
+        filter_subjects: [subject], deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: after + 1,
+      });
+      try { return await readDeliveryWindow(consumer, subject, frontier, after, limit, signal, this.deps.decodeHistory); }
+      finally { await this.closeHistoryReader(reader); }
+    } finally { this.releaseHistoryReader(reader); }
   }
 
 
@@ -1454,16 +1475,8 @@ export class EndpointHistory {
     return { replay: effectiveReplay(cfg, defaults), windowMs: effectiveReplayWindowMs(cfg, defaults) };
   }
 
-  /** Whether the chat stream's limits may have removed posts on `subject` after `sinceSeq`, read from
-   *  the stream's own config rather than a compiled default. Throws when it cannot read, so no caller
-   *  takes an unread stream for a complete one. It reports possible loss, never proof: a removed
-   *  sequence does not record its subject, so the stream cannot say which channel lost it.
-   *
-   *  Either rule is enough. The stream's oldest retained post is past the watermark, so every post up
-   *  to it is gone, from this channel or another. Or a sender on the channel is at the stream's
-   *  per-sender limit and the channel's oldest retained post is past the watermark, so that sender's
-   *  eviction may have reached into the window; a sender at exactly the limit may have lost nothing.
-   *  A hole behind a retained older post, as a channel-filtered purge leaves, sets neither. */
+  /** Detect possible retention loss by the stream frontier or a sender at its retention cap.
+   *  A removed sequence does not identify its subject, so neither condition proves channel loss. */
   private async chatMayHaveLost(subject: string, sinceSeq: number): Promise<boolean> {
     if (!this.conn.jsm) throw new Error(this.deps.notLiveMsg());
     const info = await this.conn.jsm.streams.info(chatStream(this.identity.space), { subjects_filter: subject });

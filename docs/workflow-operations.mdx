@@ -203,6 +203,10 @@ through its managed-agent enrollment. A spawn may be placed on the manager that 
 no other instance. [User-auth run start](design/user-auth-run-start.md)
 records the path.
 
+When a hosted Manager enables current-grant checks, a hand-made agent credential without a saved
+grant cannot start a run. Ask the space operator for a grant and sign in again, or use a managed
+agent started by the Manager. Operator instruments keep their separate workflow authority.
+
 Run admission accepts canonical space names such as `cotal_cloud` and `u_example-name`
 without rewriting them. Endpoint names keep their separate DNS-label grammar.
 
@@ -223,7 +227,13 @@ admitted, and gets its own event plane only when that credential could post on t
 handed on. A run started by an operator instrument, or by a caller holding admin, is exempt, as that
 caller's own spawns are. On a participant manager of a user-auth mesh, the issuing host records the
 starter's ledger grant with the admission and enrolls each helper the run spawns under the starter.
-The helper must fall within both that recorded grant and the starter's current one.
+The helper must fall within both that recorded grant and the starter's current one. Removing the
+starter's grant prevents new helpers. The workflow can continue and renew its own credential.
+To stop it, find its run ID with `cotal run ps` on its hosting Manager and cancel or revoke the run.
+
+A workflow can use `turn`, `inspect` and `despawn` on seats of the same owner on another Manager.
+The answering Manager still checks the owner and target, and the workflow's credential must cover
+the request. Taking `run` from the starter does not withdraw the workflow's own authority.
 
 The manager endpoint serves `run-cancel` with `{ runId, reason }`. Call it through an issued
 credential on a handle pinned to the manager instance, retaining the Describe-derived epoch bind.

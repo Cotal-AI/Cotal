@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { reportedCondition, type CommandEntry, type CommandTarget, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
+import { claudeFailure } from "./failure-condition.js";
 import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
@@ -31,8 +32,10 @@ type Turn = {
   interrupted: boolean;
   ack: { resolve(): void; reject(error: Error): void };
   timer?: NodeJS.Timeout;
-  /** Claude Code's own words for a turn that failed. */
-  failure?: string;
+  /** Claude Code's name for a refused model call, on the answer it writes in the call's place. */
+  refusal?: unknown;
+  /** Why the turn failed, or why Claude Code is trying a call again. */
+  condition?: ReturnType<typeof reportedCondition>;
   stopped?: () => void;
 };
 
@@ -248,8 +251,11 @@ export class StructuredSeat implements CommandDispatcher {
     }
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
-    if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
-    if (frame.is_error === true) target.failure = reportedCondition("failed", { status: frame.api_error_status }).message;
+    if (frame.type !== "result") {
+      this.progress(target, frame);
+      target.event?.frame(frame, this.agent.config.reasoningEvents === true);
+      return;
+    }
     if (target.compact && frame.local_command !== "compact") return;
     if (typeof frame.uuid === "string") {
       if (this.terminals.has(frame.uuid)) return;
@@ -258,7 +264,26 @@ export class StructuredSeat implements CommandDispatcher {
     }
     target.terminal = true;
     if (target.interrupted) target.stopped?.();
-    else this.finish(target, frame.subtype === "success" && frame.is_error !== true ? "success" : "failed");
+    else if (frame.subtype === "success" && frame.is_error !== true) this.finish(target, "success");
+    else {
+      this.explain(target, claudeFailure(target.refusal, frame.api_error_status));
+      this.finish(target, "failed");
+    }
+  }
+
+  /** A model call the provider refused, from the frames Claude Code writes while the turn runs: each
+   *  time it tries again, and the answer that ends the trying. */
+  private progress(target: Turn, frame: Frame): void {
+    if (frame.type === "system" && frame.subtype === "api_retry") this.explain(target, reportedCondition("retrying", { source: frame.error, status: frame.error_status }));
+    else if (frame.type === "assistant" && frame.error !== undefined) target.refusal = frame.error;
+    else if (target.condition && (frame.type === "assistant" || frame.type === "stream_event")) this.explain(target, undefined);
+  }
+
+  /** Presence keeps conditions and statuses in the order they were written, so one written before the
+   *  turn's end is there when the seat reads `idle`. */
+  private explain(target: Turn, condition: Turn["condition"]): void {
+    target.condition = condition;
+    void this.agent.setCondition(condition ?? null).catch(() => {});
   }
 
   close(): void {
@@ -333,8 +358,9 @@ export class StructuredSeat implements CommandDispatcher {
       this.nativeChanged();
     }
     if (!this.dead) {
+      if (target.condition && outcome !== "failed") this.explain(target, undefined);
       // A turn that did not end well yields its run turns blocked with the reason, not done.
-      const why = outcome === "success" ? undefined : outcome === "interrupted" ? "The turn was stopped." : target.failure ?? "Claude Code ended the turn with an error.";
+      const why = outcome === "success" ? undefined : outcome === "interrupted" ? "The turn was stopped." : target.condition?.message ?? "Claude Code ended the turn with an error.";
       this.ending = true;
       void this.agent.setStatus("idle", undefined, why).catch(() => {}).finally(() => { this.ending = false; this.kick(); });
     }
