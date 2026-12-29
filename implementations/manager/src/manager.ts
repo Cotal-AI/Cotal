@@ -310,6 +310,9 @@ export interface ManagerStopOptions {
   withAgents?: boolean;
   /** Quit on this computer without retiring broker-side authority. */
   local?: boolean;
+  /** This computer withdraws from the space, so no next manager here adopts a released seat. Every running agent is stopped and
+   *  deprovisioned, as it is where a seat cannot outlive the manager. A sleeping agent stays as it is. */
+  withdrawn?: boolean;
 }
 
 /** Public identity selected by this manager before constructing its endpoint. Not a grant. */
@@ -640,7 +643,7 @@ export class Manager {
   /** The one stop this manager runs, with the agent policy it was asked for. A stop takes seats out
    *  of `agents` before they have exited, so a second teardown would find none and report success
    *  while the first still waits on a live seat. */
-  private stopTask?: { withAgents: boolean; local: boolean; done: Promise<void> };
+  private stopTask?: { withAgents: boolean; local: boolean; withdrawn: boolean; done: Promise<void> };
   /** Retirements holding one of the {@link RETIREMENT_CONCURRENCY} slots. */
   private retirementsRunning = 0;
   /** Retirements waiting for a slot, oldest first. */
@@ -1246,12 +1249,13 @@ export class Manager {
   stop(options: ManagerStopOptions = {}): Promise<void> {
     const withAgents = options.withAgents === true;
     const local = options.local === true;
-    this.stopTask ??= { withAgents, local, done: this.stopOnce(withAgents, local) };
-    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local) return this.stopTask.done;
-    return Promise.reject(new Error(this.stopTask.local !== local ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
+    const withdrawn = options.withdrawn === true;
+    this.stopTask ??= { withAgents, local, withdrawn, done: this.stopOnce(withAgents, local, withdrawn) };
+    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local && this.stopTask.withdrawn === withdrawn) return this.stopTask.done;
+    return Promise.reject(new Error(this.stopTask.local !== local || this.stopTask.withdrawn !== withdrawn ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
   }
 
-  private async stopOnce(withAgents: boolean, local: boolean): Promise<void> {
+  private async stopOnce(withAgents: boolean, local: boolean, withdrawn: boolean): Promise<void> {
     this.leaseStopping = true;
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
@@ -1293,9 +1297,9 @@ export class Manager {
           // An in-process seat cannot be detached from the process that is exiting, and a released
           // seat that already exited cannot come back, so the default stop stops and deprovisions
           // both as `withAgents` does instead of orphaning their footprints.
-          const detached = await this.preservationComponent.releaseManagedAgents();
-          releaseFailures = detached.failures;
-          await this.teardownManagedAgents(detached.stop);
+          const detached = withdrawn ? undefined : await this.preservationComponent.releaseManagedAgents();
+          releaseFailures = detached?.failures ?? [];
+          await this.teardownManagedAgents(detached?.stop);
         }
       } else {
         await this.sleepComponent.stopKeepersForShutdown(false);

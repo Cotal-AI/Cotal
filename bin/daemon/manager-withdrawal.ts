@@ -79,7 +79,15 @@ export function writeManagerWithdrawal(home: string, space: string, target: Mana
   writeSecretFileAtomic(withdrawalFile(daemonManagerIntentFile(space, home)), JSON.stringify({ body, mac }));
 }
 
-export function clearCompletedLocalWithdrawal(home: string, space: string): void {
+/** Why this launch of the space's Manager stops for good: its removal is recorded and has not finished. */
+export function withdrawalFor(home: string, space: string, target: ManagerInvocation): "space" | "local" | undefined {
   const row = readManagerWithdrawal(home, space);
-  if (row?.local && row.completed) rmSync(withdrawalFile(daemonManagerIntentFile(space, home)), { force: true });
+  if (row && !row.completed && matchesManagerInvocation(row, target)) return row.local ? "local" : "space";
+}
+
+/** The space is on again, so no later stop of its Manager is a removal. `unfinishedOnly` keeps a finished local one, which holds off
+ *  every start that nobody asked for. */
+export function clearWithdrawal(home: string, space: string, unfinishedOnly = false): void {
+  if (unfinishedOnly && readManagerWithdrawal(home, space)?.completed !== false) return;
+  rmSync(withdrawalFile(daemonManagerIntentFile(space, home)), { force: true });
 }
