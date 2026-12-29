@@ -744,13 +744,14 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   `session.execution.failed` type (`provider.auth`, ...). `condition.message` is a fixed sentence
   for the code, with the HTTP status when OpenCode reports one. OpenCode's own message stays in its
   session and in its log, `log/opencode.log` in OpenCode's data folder, for as long as that folder
-  exists: a managed agent's own data folder is removed when the agent is stopped or retired. Only kinds
-  that name one category get a specific code: `ProviderAuthError` and `provider.auth` are `auth`,
+  exists: a managed agent's own data folder is removed when the agent is stopped or retired. A kind
+  that names one category decides the code: `ProviderAuthError` and `provider.auth` are `auth`,
   `MessageOutputLengthError` is `context`, `provider.rate-limit` is `rate_limit`,
   `provider.budget-limit` and `provider.model-budget-limit` are `budget`, `provider.invalid-request`
   is `request`, `provider.no-route` and `provider.unknown` are `model`, and `provider.internal` is
-  `server`. Every other failure is `failed`. A turn you stopped sets none, and the next turn's start
-  clears it.
+  `server`. For any other kind, such as `APIError`, the HTTP status decides: 401 is `auth`, 402 is
+  `billing`, 429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. Without a status it
+  is `failed`. A turn you stopped sets none, and the next turn's start clears it.
 - **Failed turns publish run errors.** OpenCode reports a turn that
   died (an upstream API error, a provider auth failure, or an output-length stop) on its own
   `session.error` event, and that turn ends its run with `RUN_ERROR` carrying the fixed message
