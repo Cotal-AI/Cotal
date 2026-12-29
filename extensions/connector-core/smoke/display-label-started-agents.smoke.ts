@@ -45,7 +45,7 @@ const channels = ["labels.person", "labels.control", "labels.started", "labels.l
   "labels.withdrawn", "labels.ancestor", "labels.successor", "labels.lists", "labels.unreadchild", "labels.unreadparent", "labels.runedge", "labels.spawnedge",
   "labels.foreground", "labels.supplied", "labels.chat", "labels.ownrevoke", "labels.adminstarter", "labels.listperson", "labels.listown",
   "labels.malentry", "labels.malgrammar", "labels.malrole", "labels.malchild", "labels.malpair",
-  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolwithdrawn", "labels.toolclosed",
+  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolrights", "labels.toolwithdrawn", "labels.toolclosed",
   "labels.readtags", "labels.readheld", "labels.unreadlistchild", "labels.unreadlistparent", "labels.batchfirst", "labels.batchsecond",
   "labels.hiddenvisible", "labels.hiddenexisting", "labels.adminsecond", "labels.midtagsecond", "labels.midreadsecond",
   "labels.cutownx", "labels.cutowny", "labels.cutchainx", "labels.cutchainy", "labels.restorex", "labels.restorey",
@@ -124,6 +124,7 @@ async function openConnector(config: AgentConfig) {
       endpoint: "auth", command: "label-add", args: { channel, tag }, timeoutMs: 4000,
     } }),
     listTools: () => client.listTools(),
+    orientation: () => client.callTool({ name: "cotal_orientation", arguments: {} }),
     listTags: (channels: string[]) => client.callTool({ name: "cotal_tags", arguments: { action: "list", channels } }),
     editTag: (action: EditAction, channel: string, value: string) => client.callTool({
       name: "cotal_tags", arguments: { action, channel, tag: value },
@@ -807,6 +808,28 @@ async function toolOffered(channel: string) {
   assert.ok(withoutTags.tools.some(tool => tool.name === "cotal_invoke"), "the session without tags still lists its tools");
   assert.ok(!withoutTags.tools.some(tool => tool.name === "cotal_tags"));
   return "the connector offers cotal_tags only to the child with tags";
+}
+
+// No delivery service runs here, so a session's question about its current rights ends without an answer.
+async function toolWithoutRights(channel: string) {
+  const actor = "tag_rights_child";
+  const { seat, starter, row } = await hostedPair("tag_rights_parent", actor, channel);
+  const without = await startChild(starter, "tag_rights_without", [channel], []);
+  for (const { orientation } of [seat, without.seat]) {
+    const deadline = Date.now() + 20_000;
+    while (!showReply(await orientation()).includes("capabilities: current grant unavailable")) {
+      if (Date.now() > deadline) throw new NotReached("current rights unavailable", "the session never reported its current grant as unavailable");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  const [withTags, withoutTags] = await Promise.all([seat.listTools(), without.seat.listTools()]);
+  assert.ok(withTags.tools.some(tool => tool.name === "cotal_tags"), "the child with tags must keep cotal_tags");
+  assert.ok(withoutTags.tools.some(tool => tool.name === "cotal_invoke"), "the session without tags still lists its tools");
+  assert.ok(!withoutTags.tools.some(tool => tool.name === "cotal_tags"));
+  const reply = await seat.editTag("add", channel, tag);
+  assert.deepEqual(reply, { content: [{ type: "text", text: `Saved the tag change for ${tag} on #${channel} (label version 1).` }] });
+  await assertStored({ caller: { owner, actor, uid: row.lifecycleUid } }, channel, 1, "add", tag, [tag]);
+  return "the child with tags keeps cotal_tags and Auth stores its edit; the child without tags is not offered it";
 }
 
 async function toolEdits(channel: string) {
@@ -1509,6 +1532,7 @@ try {
   await cell("REFUSAL a parent that holds tags but not the channel read cannot hand it on", () => missingRead("labels.read"));
   await cell("TODAY the generic invoke tool cannot reach a label command", () => genericInvoke("labels.invoke"));
   await cell("MCP offers the tags tool to a started child with tags and not to one without", () => toolOffered("labels.tool"));
+  await cell("MCP keeps the tags tool of a started child while its current rights cannot be read", () => toolWithoutRights("labels.toolrights"));
   await cell("MCP tag edits are stored with the started child's audit", () => toolEdits("labels.tool"));
   await cell("MCP receives the label service's refusal after the starter loses tags", () => toolWithdrawn("labels.toolwithdrawn"));
   await cell("MCP reports failed discovery after Auth closes", () => toolWithoutAuth("labels.toolclosed"));
@@ -1520,5 +1544,5 @@ try {
 console.log(`STARTED AGENT DISPLAY LABELS: ${JSON.stringify(counts)}; ${checked} stored-record comparisons`);
 emitSentinel({ passed: counts.PASS, failed: counts.FAIL + counts.NOT_REACHED });
 if (counts.FAIL || counts.NOT_REACHED) process.exitCode = 1;
-assert.deepEqual(counts, { PASS: 47, FAIL: 0, NOT_REACHED: 0 });
-assert.equal(checked, 100);
+assert.deepEqual(counts, { PASS: 48, FAIL: 0, NOT_REACHED: 0 });
+assert.equal(checked, 101);
