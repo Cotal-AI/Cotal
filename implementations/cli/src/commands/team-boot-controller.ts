@@ -18,7 +18,7 @@ import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFil
 import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
 import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
-import { findFreshTeamInputs, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
+import { findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
 import { assertManagerLogin, assertUserStackTransport, preflightUserStack, userLoginState } from "./stack-user-auth.js";
@@ -101,11 +101,11 @@ function teamSources(file: string): Record<string, string> {
 }
 
 /** The checks before a team that an earlier boot of this stack started is started again. Another signed-in person is
- *  refused. The operator says yes when a file changed since, or when the earlier boot left no record to compare. The team
- *  starts from the files as they are now, with the grant of the person who boots it now, in every case. False when the
- *  operator declines. */
+ *  refused. The operator says yes when a file changed since, when the earlier boot left no record to compare, or when its
+ *  agents ran where a stop can leave them running. The team starts from the files as they are now, with the grant of the
+ *  person who boots it now, in every case. False when the operator declines. */
 async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<boolean> {
-  const before = findFreshTeamInputs(plan.root, earlierBoot)?.sources, target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
+  const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
   const open: string[] = [];
   if (!before) open.push("the last boot of this team left no record of the files it read");
   else {
@@ -119,9 +119,10 @@ async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBoo
     if (owner === undefined) open.push(`the last boot left no readable record of who started it, and the team will run as ${login.login?.name ? `${login.login.name} (${login.owner})` : login.owner}`);
     else if (owner !== login.owner) throw new CommandFailure("refused", "CONFLICT", "another person booted this team before; nothing was started", { target, remedy: "sign in as that person with `cotal login`, or boot the file as a new space in another folder prepared with `cotal space create <space>`" });
   }
+  if (tabs) open.push(tabs);
   if (!open.length || request.yes) return true;
   const why = open.join("; ");
-  if (!canPrompt() || request.presentation === "json") throw new ConfirmationRequired(`${why}; nothing was started`, { target, remedy: `check the files, then retry with ${request.retry()} and --yes` });
+  if (!canPrompt() || request.presentation === "json") throw new ConfirmationRequired(`${why}; nothing was started`, { target, remedy: `${tabs ? "close those tabs and check the files" : "check the files"}, then retry with ${request.retry()} and --yes` });
   return await prompts.confirm({ message: `${oneLine(why[0]!.toUpperCase() + why.slice(1))}. Start the team as its files say now?`, initialValue: false }) === true;
 }
 
@@ -233,7 +234,7 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
     const evidence = summaryEvidence(journal);
     let summaryRecorded = false;
     // Without this record the next boot of this stack asks before it starts the team.
-    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources }); } catch { /* The boot stands. */ }
+    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name) }); } catch { /* The boot stands. */ }
     try {
       writeFreshTeamSummary(plan.root, {
         schemaVersion: 1, kind: "fresh-team-summary", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode,

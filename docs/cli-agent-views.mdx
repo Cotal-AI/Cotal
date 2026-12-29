@@ -472,10 +472,17 @@ A plain `cotal down` ends the agents that run inside the Manager, as the built-i
 them. After one that left an agent running or left one asleep, or whose Manager was killed or
 already gone, `team boot` refuses with `LIFECYCLE_BLOCKED`, because the agents could start twice. So
 it does after a stop by an earlier version, which kept no record of it. Its Next names `cotal up` in
-the root, which starts that stack again, and then `cotal down --with-agents`, which ends the agents.
-It also offers `cotal team show <id> --space <space>` for each recorded boot so you can inspect it
-without changing your saved space selection. A boot whose outcome was not recorded as settled
+the root, which starts that stack again, and then `cotal down --with-agents`. The second command ends
+the agents that the restarted Manager took back. It takes back agents of the `tmux` runtime when
+`cotal up` has `--runtime tmux`, which the Next then names.
+The Next also offers `cotal team show <id> --space <space>` for each recorded boot so you can inspect
+it without changing your saved space selection. A boot whose outcome was not recorded as settled
 refuses in the same way.
+
+An agent in cmux, Orca or Herdr runs in a tab of its own. A restarted Manager cannot take such an
+agent back or close its tab. It takes the agent's access away, and the program can stay open in the
+folder, also after `cotal down --with-agents`. Close these tabs yourself. `team boot` names the
+agents, and asks each time before it starts such a team again. `--yes` answers it.
 
 The broker requires its kernel-exit receipt. Auth and delivery use their settled process
 stop and released custody; that is not proof of credential, lease or authority retirement. A generic

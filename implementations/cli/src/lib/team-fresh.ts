@@ -51,12 +51,14 @@ export function freshTeamAttemptSettled(attempt: FreshTeamAttempt, summary: Fres
 
 const attemptFile = (dir: string, id: string) => join(dir, `team-boot-attempt-${id}.json`);
 
-/** The files one boot read, for the next boot of the same stack to compare. It is a record of its own, under that boot's
- *  ID, because an earlier version refuses an attempt or a summary that has a field it does not know. */
+/** The files one boot read, for the next boot of the same stack to compare, and where its agents ran. It is a record of its
+ *  own, under that boot's ID, because an earlier version refuses an attempt or a summary that has a field it does not know. */
 const Inputs = z.strictObject({
   schemaVersion: z.literal(1), kind: z.literal("fresh-team-inputs"), deploymentId: z.string().regex(ID),
   /** The SHA-256 of the team file and of each persona file it names, by path. */
   sources: z.record(z.string(), z.string()),
+  runtime: z.string().min(1),
+  agents: z.array(z.string().min(1)),
 });
 export type FreshTeamInputs = z.infer<typeof Inputs>;
 const inputsFile = (dir: string, id: string) => join(dir, `team-boot-inputs-${id}.json`);
@@ -81,6 +83,15 @@ export function findFreshTeamInputs(root: string, id: string): FreshTeamInputs |
   } catch { return undefined; }
 }
 
+/** Which tabs to close before the team of an earlier boot starts again, or undefined when a stop ends its agents. Only the
+ *  `pty` and `tmux` runtimes let a Manager end an agent that an earlier Manager started. In any other one it takes the
+ *  agent's sign-in away and leaves the program open in its tab, so no later stop shows that the program ended. */
+export function teamTabsToClose(inputs: FreshTeamInputs | undefined): string | undefined {
+  if (!inputs) return "if this team's agents run in cmux, Orca or Herdr, they can keep running in their own tabs after a stop, so close those tabs first";
+  if (inputs.runtime === "pty" || inputs.runtime === "tmux" || !inputs.agents.length) return undefined;
+  return `this team's agents run in ${inputs.runtime} and can keep running in their own tabs after a stop, so close those tabs first: ${inputs.agents.join(", ")}`;
+}
+
 /** The last whole-stack stop that ended every agent its manager had. It is a record of its own, because an earlier version
  *  refuses a stack journal that has a field it does not know. */
 const Stop = z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("fresh-team-stop"), operation: z.string().min(1) });
@@ -95,10 +106,10 @@ export function recordFreshTeamStop(root: string, space: string, operation: stri
   writeSecretFileAtomic(join(realDirNoSymlink(root, ".cotal")!, STOP_FILE), JSON.stringify(Stop.parse({ schemaVersion: 1, kind: "fresh-team-stop", operation }), null, 2) + "\n");
 }
 
-/** Whether a completed stop ended every agent: it was asked to, or its record says so. Without a readable record of this
- *  same stop, as after one by an earlier version, the answer is no. */
-export function freshTeamAgentsEnded(root: string, stop: { id: string; withAgents: boolean }): boolean {
-  if (stop.withAgents) return true;
+/** Whether the record of this same completed stop says that it ended every agent its manager had. A stop that was asked to
+ *  end them counts no more than another: its manager may not have found one. Without a readable record, as after a stop by
+ *  an earlier version, the answer is no. */
+export function freshTeamAgentsEnded(root: string, stop: { id: string }): boolean {
   try {
     const dir = realDirNoSymlink(root, ".cotal");
     if (!dir) return false;

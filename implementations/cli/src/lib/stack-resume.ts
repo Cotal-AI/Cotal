@@ -11,11 +11,12 @@ import {
   AUTH_PIDFILE, CommandFailure, DELIVERY_PIDFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, canonicalLocalProcessPath, canonicalRoot,
   readLocalRecordSource, stopReservationPath,
 } from "@cotal-ai/workspace";
+import { shellWord } from "./endpoint-errors.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 import { observeServiceProcess, serviceInstances, serviceInstanceStore } from "./service-instances.js";
 import { assertNoServiceUnitAttempts, removableServiceInstances } from "./service-process.js";
 import { serviceSupervisorStore } from "./service-supervision.js";
-import { freshTeamAgentsEnded, freshTeamAttemptSettled, listFreshTeamAttempts, listFreshTeamSummaries } from "./team-fresh.js";
+import { findFreshTeamInputs, freshTeamAgentsEnded, freshTeamAttemptSettled, listFreshTeamAttempts, listFreshTeamSummaries, teamTabsToClose } from "./team-fresh.js";
 import { readStackJournal, stackMaintenanceFence, stackRoleApplies, STACK_ADAPTER, STACK_DEFINITION, type StackJournal, type StackRole } from "./stack-journal.js";
 
 /** What a member's stop is proved by. `kernel-exit`: the broker's exact-exit receipt. `process-exit`:
@@ -64,9 +65,13 @@ function earlierTeamBoot(root: string, space: string, journal: StackJournal, man
     refuse("LIFECYCLE_BLOCKED", "this root records an earlier team boot whose outcome is not settled or not readable; its team was not started again", detail, inspect);
   const last = earlier.at(-1);
   if (!last) return undefined;
-  if (!freshTeamAgentsEnded(root, journal.operation))
+  if (!freshTeamAgentsEnded(root, journal.operation)) {
+    const inputs = findFreshTeamInputs(root, last.deploymentId), tabs = teamTabsToClose(inputs);
+    // A Manager takes back the agents of another runtime only when it is started with that runtime.
+    const up = `cotal up${inputs && inputs.runtime !== "pty" ? ` --runtime ${shellWord(inputs.runtime)}` : ""}`;
     refuse("LIFECYCLE_BLOCKED", "this root records an earlier team boot, and nothing shows that the last stop ended that team's agents; a second boot could start them twice", detail,
-      `start this stack again with \`cotal up\` in ${root}. To start the team from its file instead, run \`cotal down --with-agents\` after that, then this boot again. Or ${inspect}`);
+      `${tabs ? `${tabs}. Then ` : ""}start this stack again with \`${up}\` in ${root}. To start the team from its file instead, run \`cotal down --with-agents\` after that, then this boot again. Or ${inspect}`);
+  }
   if (last.manifestPath !== manifestPath)
     refuse("CONFLICT", `this stack's last team boot read ${last.manifestPath}; its stopped stack starts again only from that file`, { ...detail, recorded: last.manifestPath, requested: manifestPath },
       `boot that file, or boot this one as a new space in another folder prepared with \`cotal space create <space>\`. Or ${inspect}`);
