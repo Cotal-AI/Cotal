@@ -31,6 +31,8 @@ try{
    ["1.0.0", "waiting for agents to stop", undefined],
    ["2.0.0", "staged pre-install check refused: PRIVATE", "the new installation failed its pre-install check"],
    ["2.0.0", "update snapshot refused: PRIVATE", "Cotal could not save its recovery snapshot"],
+   ["2.0.0", "Automatic update timed out; retrying automatically", "stopped: it took too long"],
+   ["2.0.0", "Automatic update timed out; updater stopped", "stopped: it took too long"],
    ["1.9.0", "waiting for agents to stop", undefined],
    ["2.0.0", "updated to 2.0.0", undefined],
  ] as const;
