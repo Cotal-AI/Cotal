@@ -1,5 +1,22 @@
 # cotal-ai
 
+## 0.249.1
+
+### Patch Changes
+
+- Updated dependencies [b1acd26]
+  - @cotal-ai/connector-core@0.249.1
+  - @cotal-ai/manager@0.249.1
+  - @cotal-ai/auth@0.249.1
+  - @cotal-ai/cli@0.249.1
+  - @cotal-ai/delivery@0.249.1
+  - @cotal-ai/registry@0.249.1
+  - @cotal-ai/runtime@0.249.1
+  - @cotal-ai/core@0.249.1
+  - @cotal-ai/owner-session@0.249.1
+  - @cotal-ai/seat@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
 ## 0.249.0
 
 ### Minor Changes
