@@ -4,7 +4,6 @@ import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { isAbsolute } from "node:path";
 import { nativeHeaders } from "./native-rows2.js";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
-import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import { forkApprovedOpenCodeSession, takeApprovedForkSource } from "./approved-fork2.js";
 import { continuationTargetFromEnv, lookupSession, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
@@ -61,7 +60,7 @@ function readLaunch() {
  *  without restoring the material file or passing its secrets back through the environment. */
 export function opencode2Launch(serverUrl: string): Launch {
   const uid = process.env.COTAL_LIFECYCLE_UID?.trim();
-  if (!uid || !qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION)) return readLaunch();
+  if (!uid) return readLaunch();
   const key = JSON.stringify([serverUrl, uid, process.env.COTAL_SPACE, process.env.COTAL_NAME,
     process.env.COTAL_ID, process.env.COTAL_AGENT_FILE]);
   const retained = custody[custodyKey];
