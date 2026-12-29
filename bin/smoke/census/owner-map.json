@@ -2181,6 +2181,7 @@
   "tool:cotal_send": "current:send",
   "tool:cotal_send.channel": "current:send",
   "tool:cotal_send.mentions": "current:send",
+  "tool:cotal_send.replyTo": "current:send --channel --reply-to",
   "tool:cotal_send.text": "current:send",
   "tool:cotal_spawn": "current:spawn --detach",
   "tool:cotal_spawn.agent": "current:spawn --detach --agent",
