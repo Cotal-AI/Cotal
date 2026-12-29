@@ -92,6 +92,16 @@ Code seat's wake refuses and the seat stays asleep. The connector checks the con
 before Claude opens it, as the operating-system account that runs the seat. Every process of that
 account is trusted: the check does not isolate seats that share an account.
 
+A client offering **Stop** for a running seat can call the targeted `stop-keep-chat` command when the Manager lists it.
+It ends the named lifecycle through the same terminal path as `despawn` and confirms the process
+exited before replying. When the connector can identify the Claude Code conversation in the seat's
+launch store, the Manager retains the ended seat record and can return `savedChat: { title, handle }` to its
+owner. Pass the handle as `resume` in a new `spawn` on the same Manager, with the same caller and
+working directory, within two minutes. The new start forks the saved chat and is a separate action.
+The reply carries no native session ID or path. A user-auth Manager offers handles only to the owner it
+is registered for. An already sleeping seat can be woken with `wake` or retired with `despawn`.
+If Stop's outcome is unknown, check the seat before asking for another operation; do not replay Stop.
+
 A Hermes wake reopens the profile that holds all of its chats. If the recorded profile cannot be
 reopened, the seat stays asleep.
 

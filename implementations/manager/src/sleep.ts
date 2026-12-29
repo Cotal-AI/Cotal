@@ -294,8 +294,8 @@ export class ManagerSleep {
     return this.unconfirmedSleepStops.get(agent) === agent.handle;
   }
 
-  orderDespawn(name: string, run: () => ControlReply | Promise<ControlReply>): ControlReply | Promise<ControlReply> {
-    return this.seatLocks.has(name) || this.asleep.has(name) ? this.serializeSeat(name, async () => run()) : run();
+  orderDespawn(name: string, run: () => ControlReply | Promise<ControlReply>, serialize = false): ControlReply | Promise<ControlReply> {
+    return serialize || this.seatLocks.has(name) || this.asleep.has(name) ? this.serializeSeat(name, async () => run()) : run();
   }
 
   constructor(

@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay } from "./released-adoption-retry.js";
-import { checkV2SeatRecordLaunch, readOwnedPrivateFile, readReleasedSeatReference, readSeatRecord, seatRecordPath } from "./resume.js";
+import { checkV2SeatRecordLaunch, readOwnedPrivateFile, readReleasedSeatReference, readSeatRecord, releasedSeatReference, seatRecordPath } from "./resume.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import { exitProof } from "./runtime/index.js";
 
@@ -28,6 +28,9 @@ const pendingRetirement = z.strictObject({
   lifecycleUid: z.string().regex(/^[a-z0-9]{26,32}$/),
   /** Whether the agent's process was proved to have ended. Until then the file and the seat record stay. */
   exited: z.boolean(),
+  provedReleasedSeat: releasedSeatReference.optional(),
+}).refine((record) => !record.provedReleasedSeat || (record.exited && record.provedReleasedSeat.lifecycleUid === record.lifecycleUid), {
+  path: ["provedReleasedSeat"], message: "requires proved exit of this lifecycle",
 });
 type PendingRetirement = z.infer<typeof pendingRetirement>;
 
@@ -84,10 +87,14 @@ export class PendingRetirements {
    *  only its user's intent retires it. The Manager goes on with one it could not write down, and each retry writes again. */
   record(target: TeardownTarget, exited: boolean, handle?: AgentHandle): boolean {
     const principal = parsePrincipalKey(target.id);
-    if (!principal || !this.state.userMode || !target.userOwner || target.delegated || target.delegatedHandle) return true;
+    if (!principal || !this.state.userMode || !target.userOwner || target.delegated || target.delegatedHandle) {
+      if (target.provedReleasedSeat) throw new Error(`cannot journal the proved released custody of ${target.name} in this Manager`);
+      return true;
+    }
     const record = {
       version: "cotal-pending-retirement/v1" as const, space: this.config.space, instanceId: this.state.managerInstanceId!, account: this.account,
       name: target.name, ...principal, lifecycleUid: target.lifecycleUid, exited,
+      provedReleasedSeat: target.provedReleasedSeat,
     };
     const mayGo = this.save(this.add(record, target, Date.now() + RELEASED_RETRY_STEPS_MS[0], handle));
     this.schedule();
@@ -122,6 +129,7 @@ export class PendingRetirements {
 
   has(lifecycleUid: string): boolean { return this.entries.has(lifecycleUid); }
   holdOf(lifecycleUid: string): RetirementHold | undefined { return this.entries.get(lifecycleUid)?.hold; }
+  targetOf(lifecycleUid: string): TeardownTarget | undefined { return this.entries.get(lifecycleUid)?.target; }
 
   /** The hold on a name, unless another agent has that name on this computer. */
   held(name: string): RetirementHold | undefined {
@@ -210,8 +218,8 @@ export class PendingRetirements {
   }
 
   private resume(record: PendingRetirement): void {
-    const { name, owner, actor, lifecycleUid } = record;
-    this.add(record, { id: principalKey(owner, actor).key, name, lifecycleUid, userOwner: owner }, 0);
+    const { name, owner, actor, lifecycleUid, provedReleasedSeat } = record;
+    this.add(record, { id: principalKey(owner, actor).key, name, lifecycleUid, userOwner: owner, provedReleasedSeat }, 0);
     console.error(`• ${name}: the retirement of an agent stopped earlier (lifecycle ${lifecycleUid}) goes on${record.exited ? "" : "; its process was not proved to have ended"}`);
   }
 

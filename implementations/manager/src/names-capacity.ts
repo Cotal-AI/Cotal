@@ -170,7 +170,8 @@ export class NamesCapacity {
    *  reserves/manages/retires it OR a roster-live occupant already holds it. Pass a pre-built
    *  {@link liveRosterNames} set when checking many names in one allocation. */
   nameInUse(name: string, live: Set<string> = this.liveRosterNames()): boolean {
-    return this.deps.hasAgent(name) || this.deps.hasAsleep(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || live.has(name);
+    return this.deps.hasAgent(name) || this.deps.hasAsleep(name) || this.reserved.has(name) ||
+      this.deps.hasRetirementHold(name) || this.parts.seatStop.hasFailedExplicitStop(name) || live.has(name);
   }
 
   hasAsleep(name: string): boolean {
@@ -208,22 +209,57 @@ export class NamesCapacity {
    *  emergency-kill stays unthrottled) and NEVER the reserved-rollback path (no cold-start paid). */
   freeSlot(a: ManagedAgent, floor: boolean, cause: FreeSlotCause, acceptedBeforeFence = false): void {
     if (this.deps.agentFor(a.name) !== a) return; // already freed (exit raced despawn, etc.)
+    this.detachSlot(a, cause);
+    this.removeSessionState(a);
+    const target = this.parts.seatStop.teardownTarget(a);
+    const tearsDown = !a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence);
+    this.releaseSlotRecords(a, target, tearsDown, false);
+    this.accountForFreedSlot(a, floor, cause);
+    this.retireFreedSlot(a, target, tearsDown);
+  }
+
+  /** A proved Stop can resume its own cleanup without putting the exited seat back in the live slots. */
+  provedSlotRetirement(a: ManagedAgent, floor: boolean, cause: FreeSlotCause): (() => void) | undefined {
+    if (this.deps.agentFor(a.name) !== a) return undefined;
+    const tearsDown = !a.suppressCleanup;
+    const target = this.parts.seatStop.teardownTarget(a);
+    // Retirement must not send another signal to a handed-off handle after exit proof.
+    delete target.delegatedHandle;
+    const steps = [
+      () => this.detachSlot(a, cause),
+      () => this.releaseSlotRecords(a, target, tearsDown, true),
+      () => this.accountForFreedSlot(a, floor, cause),
+      () => this.retireFreedSlot(a, target, tearsDown),
+      // Hand off lifecycle retirement even if cleaning up this local scratch file fails.
+      () => this.removeSessionState(a),
+    ];
+    let next = 0;
+    return () => {
+      while (next < steps.length) {
+        steps[next]!();
+        next++;
+      }
+    };
+  }
+
+  private detachSlot(a: ManagedAgent, cause: FreeSlotCause): void {
     // The terminalizing latch also covers exit/reap paths that never rode stopHandle.
     this.deps.logSeatReaped(a, cause);
     a.terminalizing = true;
     this.deps.removeAgent(a.name);
     this.deps.recordContinuityAtStop(a, "stop");
+  }
+
+  private removeSessionState(a: ManagedAgent): void {
     if (a.restart?.sessionStatePath) rmSync(a.restart.sessionStatePath, { force: true });
-    // The departed agent's own custody reference rides the teardown: the exit that freed this slot
-    // is usually the seat ending, but a stop that could not prove the process gone leaves one the
-    // terminal must still address before it frees the alias.
-    const target = this.parts.seatStop.teardownTarget(a);
-    const tearsDown = !a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence);
+  }
+
+  private releaseSlotRecords(a: ManagedAgent, target: TeardownTarget, tearsDown: boolean, exitProved: boolean): void {
     // The retirement is written down before the seat's record goes, and then it is what the next manager
     // finds. Where none is written down, a released seat's record is that manager's only pointer to it, so
     // it stays until the retirement is confirmed. Dropping it here let a refused retirement leave the
     // lifecycle active with nothing left for that manager to adopt.
-    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, saysExited(a.handle), a.handle);
+    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, exitProved || saysExited(a.handle), a.handle);
     if (mayGo && !this.deps.releasedSeatPending(a)) this.deps.dropSeatRecord(a);
     if (a.seatHome) {
       try {
@@ -233,6 +269,9 @@ export class NamesCapacity {
         console.error(`could not remove the private seat home ${a.seatHome}: ${rejectionText(error)}`);
       }
     }
+  }
+
+  private accountForFreedSlot(a: ManagedAgent, floor: boolean, cause: FreeSlotCause): void {
     // End any live §13.6 attach session bound to THIS incarnation with the reason its cause names.
     // Fires once per agent on every free path (despawn / self-stop / reap / exit) via the `agents`
     // guard above; a no-op when no plane or no live session for the target.
@@ -242,6 +281,9 @@ export class NamesCapacity {
     // and no successor may answer for it; the terminal is still the deadline's, not a new reason.
     this.deps.failSeatTurns(a.name, a.lifecycleUid);
     if (floor && Date.now() - a.startedAt < MIN_LIFETIME) this.cooling.push(a.startedAt + MIN_LIFETIME);
+  }
+
+  private retireFreedSlot(a: ManagedAgent, target: TeardownTarget, tearsDown: boolean): void {
     // On a USER mesh the name is RESERVED PENDING RETIREMENT - despawn started this
     // lifecycle's FULL teardown (footprint + standing-authority revoke + the auth-side retirement),
     // and the alias frees only when all of it completes (not the retirement alone). The detached

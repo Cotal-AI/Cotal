@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 75 through a real broker, the shipped auth service, the delivery daemon and two
+// The Manager contract through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -23,9 +23,10 @@ import * as auth from "../../auth/dist/index.js";
 //    the value it names.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
 const { createServer } = await import("node:http");
+const { createServer: createControlServer } = await import("node:net");
 const { createRequire } = await import("node:module");
 const { createHash } = await import("node:crypto");
-const { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
+const { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
 const { join, resolve } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor } = core;
@@ -34,6 +35,11 @@ const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject 
 const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
+const { controlEndpoint } = await import("@cotal-ai/connector-core");
+const { serverExchange } = await import("@cotal-ai/core/control-exchange");
+const { resumeAgentSchema } = await import("@cotal-ai/workspace");
+const { savedChatAtStop } = await import("../src/control-session.js");
+const { readSeatRecord } = await import("../src/resume.js");
 const { claudeSavedSessionFixture } = await import("./_claude-saved-session-fixture.js");
 const { hermesSavedSessionFixture } = await import("./_hermes-saved-session-fixture.js");
 const { piSavedSessionFixture } = await import("./_pi-saved-session-fixture.js");
@@ -76,6 +82,7 @@ const piFork = "pi_saved_fork";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "capturer.md"), "---\nname: capturer\nagent: sessions-approved\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "saved_stop.md"), "---\nname: saved_stop\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
 // ---- the fixture harness: a store of saved sessions, and a launch that records what it was given --
 type Saved = { id: string; title: string; updatedAt: string; cwd: string; revision: string };
@@ -106,6 +113,9 @@ const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: proc
   COTAL_OWNER: o.userAuth!.owner, COTAL_ACTOR: o.userAuth!.actor, COTAL_SENTINEL_CREDS: o.userAuth!.sentinelCredsPath,
   COTAL_BEARER_CMD: JSON.stringify(o.userAuth!.bearerCmd), COTAL_NATIVE_SINK: sink, COTAL_NATIVE_READY: ready,
 } });
+const stoppedSession = "fixture-stopped-chat";
+const stoppedStore = createHash("sha256").update(store).digest("hex");
+writeFileSync(transcript(stoppedSession), '{"type":"user","text":"Keep this chat after Stop"}\n');
 const retainedRef = "fixture-retained-fork";
 const probe: import("@cotal-ai/core").Connector = {
   kind: "connector", name: "sessions-probe", requires: ["node"], supportsResume: true,
@@ -242,6 +252,12 @@ try {
     ["an admin view", commands("manager-caller", ["spawn", "admin"])],
     ["a standing spawn-capable agent credential", commands("agent", ["spawn", "run", "admin"])],
   ] as const) cell(`mint: ${label} holds no harness-sessions row`, sessionRows(rows as string[]).length === 0, sessionRows(rows as string[]));
+  const stopRows = (rows: string[]) => rows.filter((row) => row.includes(".stop-keep-chat."));
+  const adminStops = stopRows(commands("manager-caller", ["admin"], "managed-agent"));
+  cell("mint: only interactive views get owner-mode Stop; admin gets any-mode Stop",
+    stopRows(commands("manager-caller", [], "interactive")).some(row => row.includes(`.inst.manager.${iid}.stop-keep-chat.owner.${owner}.`)) &&
+    stopRows(commands("manager-caller", ["spawn"], "managed-agent")).length === 0 &&
+    adminStops.length === 1 && adminStops[0]!.includes(".stop-keep-chat.any."));
 
   // ---- the wire ------------------------------------------------------------------------------------
   const exchange = async (idpToken: string, actor: string, instanceId: string) => {
@@ -268,8 +284,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 75 under manager.sessions.read",
-    managerClusterDocument().revision === 75 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 76 under manager.sessions.read",
+    managerClusterDocument().revision === 76 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -407,6 +423,119 @@ try {
     await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor, lifecycleUid: seat.data.lifecycleUid } }).catch(() => undefined);
     await until(async () => (await call(launcher, "inspect", { name: actor })).kind !== "answered");
   };
+
+  const foreignAdmin = { owner: otherOwner, actor: "launcher", uid: mintLifecycleUid() };
+  const spawnStopSeat = async (actor: string) => {
+    const spawned = await call(launcher, "spawn", { name: "saved_stop", identity: actor, agent: "claude", runtime: "pty", cwd, events: false }, 30000);
+    assert.ok(spawned.kind === "answered", JSON.stringify(spawned));
+    const live = participant!.manager["agents"].get(actor);
+    assert.ok(live && live.agent === "claude" && live.handle.kind === "pty" && live.control && !live.seatHome && !live.handedOff && !live.delegated,
+      "the exact lifecycle is an eligible local Claude seat");
+    const chat = await savedChatAtStop(live.control, live.launch.cwd);
+    assert.deepEqual(chat, { sessionId: stoppedSession, store: stoppedStore }, "the seat answers the exact saved-chat control query");
+    const entry = participant!.manager["resumeEntryOf"](live, undefined, stoppedSession);
+    delete entry.launch.sessionId;
+    delete entry.launch.sessionStatePath;
+    const checked = resumeAgentSchema.safeParse(entry);
+    assert.ok(checked.success, checked.success ? "" : checked.error.issues.map(issue => issue.path.join(".")).join(", "));
+    return { owner, actor, lifecycleUid: live.lifecycleUid };
+  };
+  const remote = participant.remote;
+  const authorizeAdmin = remote.authorizeAdmin;
+  // Use the scripted PTY even when the optional native Claude checks are enabled later in this suite.
+  const nativeConnector = nativeClaude ? registry.resolve<import("@cotal-ai/core").Connector>("connector", "claude") : undefined;
+  const controlArtifacts: string[] = [];
+  const stopControl = controlEndpoint(a.space, "saved-stop-fixture", controlArtifacts);
+  const stopConnector: import("@cotal-ai/core").Connector = {
+    kind: "connector", name: "claude", requires: ["node"],
+    sessions: { list: async () => ({ supported: true, store: stoppedStore, sessions: [] }),
+      stoppedRevision: async ({ cwd: dir, id, store: selected }) =>
+        dir === cwd && id === stoppedSession && selected === stoppedStore ? sha(transcript(id)) : undefined },
+    buildLaunch: o => ({ ...childLaunch(o), control: stopControl }),
+  };
+  if (nativeConnector) registry.unregister("connector", "claude");
+  registry.register(stopConnector);
+  // Give this caller the cross-owner operator decision while the real Manager still gates the verb and lifecycle.
+  remote.authorizeAdmin = async (caller) => caller.owner === foreignAdmin.owner && caller.actor === foreignAdmin.actor &&
+    caller.lifecycleUid === foreignAdmin.uid || await authorizeAdmin(caller);
+  const stopServer = createControlServer(socket => {
+    socket.on("error", () => {});
+    serverExchange(socket, stopControl, ({ request, seal }) => {
+      const { op, directory } = JSON.parse(request);
+      const reply = op === "saved-chat" && directory === cwd ? { ok: true, sessionId: stoppedSession, store: stoppedStore } : { ok: false };
+      socket.end(seal(JSON.stringify(reply)).line);
+    });
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      stopServer.once("error", reject);
+      stopServer.listen(stopControl.path, () => {
+        stopServer.off("error", reject);
+        resolve();
+      });
+    });
+    const ownerSeat = await spawnStopSeat("owner_stop_control");
+    const ownerTarget = { mode: "owner", ...ownerSeat } as const;
+    const olderSurface = { ...launcher.service, commands: new Map(launcher.service.commands) };
+    assert.ok(olderSurface.commands.delete("stop-keep-chat"));
+    assert.ok(olderSurface.commands.has("sleep") && olderSurface.commands.has("despawn"));
+    const { nc: ownerConnection } = launcher;
+    const publish = ownerConnection.publish;
+    const published: string[] = [];
+    ownerConnection.publish = (subject, data, options) => {
+      published.push(subject);
+      return publish.call(ownerConnection, subject, data, options);
+    };
+    const unsupported = await invokeCommand(ownerConnection, a.space, olderSurface, "stop-keep-chat", {}, { deadlineMs: 30000, target: ownerTarget })
+      .then(() => false, (error: unknown) => error instanceof core.EpEnvelopeError && error.code === "not-found" && error.outcome === "not-executed")
+      .finally(() => { ownerConnection.publish = publish; });
+    const untouched = participant.manager["agents"].get(ownerSeat.actor);
+    cell("an older Manager surface refuses explicit Stop without substituting sleep or despawn", unsupported && published.length === 0 &&
+      !!untouched && untouched.lifecycleUid === ownerSeat.lifecycleUid && untouched.handle.status() === "running" &&
+      readSeatRecord(root, a.space, ownerSeat.actor)?.state !== "ended", { unsupported, published: published.length });
+
+    const sessions = participant.manager["seatLaunch"].harnessSessions;
+    const clock = sessions["host"];
+    const realNow = clock.now;
+    let now = Date.now();
+    clock.now = () => now;
+    try {
+      const ownStop = await invokeCommand(launcher.nc, a.space, launcher.service, "stop-keep-chat", {}, { deadlineMs: 30000, target: ownerTarget });
+      const offer = ownStop.reply.ok ? (ownStop.reply.data as { stopped?: boolean; savedChat?: { handle: string } }) : undefined;
+      cell("the owner can Stop an eligible seat and receive a saved-chat offer", offer?.stopped === true &&
+        /^ncs1_[A-Za-z0-9_-]+$/.test(offer.savedChat?.handle ?? ""), ownStop.reply);
+      const handle = offer?.savedChat?.handle;
+      assert.ok(handle, "the expiry check requires a Stop-issued handle");
+      const resume = { caller: launcher.issued, connector: stopConnector, cwd, requestId: "same-stop-resume" };
+      now += 119_999;
+      const valid = await sessions.resolve(handle, resume);
+      now++;
+      const expired = await sessions.resolve(handle, resume);
+      cell("a Stop-issued handle expires at 120 seconds even for its bound request", "sessionId" in valid &&
+        valid.sessionId === stoppedSession && "refusal" in expired && /expired/.test(expired.refusal));
+    } finally { clock.now = realNow; }
+
+    const foreignSeat = await spawnStopSeat("owner_stop_target");
+    const creds = await mintCreds(a.auth, newIdentity(), "manager-caller", {
+      principal: { owner: foreignAdmin.owner, actor: foreignAdmin.actor }, lifecycleUid: foreignAdmin.uid,
+      managerInstanceId: iid, capabilities: ["admin"],
+    });
+    const nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds, tls: false }) });
+    callers.push(nc);
+    const svc = await resolveService(nc, a.space, "manager", foreignAdmin, { instanceId: iid, commands: ["stop-keep-chat"] });
+    const result = await invokeCommand(nc, a.space, svc, "stop-keep-chat", {}, { deadlineMs: 30000,
+      target: { mode: "any", ...foreignSeat } });
+    const ended = readSeatRecord(root, a.space, foreignSeat.actor);
+    cell("an operator can Stop another owner's lifecycle without receiving a saved-chat offer", result.reply.ok &&
+      (result.reply.data as { stopped?: boolean }).stopped === true && !Object.hasOwn(result.reply.data as object, "savedChat") &&
+      ended?.state === "ended" && ended.agent.identity.lifecycleUid === foreignSeat.lifecycleUid, { reply: result.reply, record: ended?.state });
+  } finally {
+    if (stopServer.listening) await new Promise<void>(resolve => stopServer.close(() => resolve()));
+    for (const dir of controlArtifacts) rmSync(dir, { recursive: true, force: true });
+    remote.authorizeAdmin = authorizeAdmin;
+    registry.unregister("connector", "claude");
+    if (nativeConnector) registry.register(nativeConnector);
+  }
   const fresh = async (dir = project): Promise<any[]> => {
     const r = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: dir });
     return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
@@ -533,15 +662,15 @@ try {
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the listed input and output contracts changed; new commands are additive",
-    drifted.length === 0 && added.join(",") === "add-skill-package,agent-apps,agent-skills,change-agent-skills,chat-receive,chat-send,harness-sessions,set-limits,skill-packages,sleep,wake", { drifted, added });
+    drifted.length === 0 && added.join(",") === "add-skill-package,agent-apps,agent-skills,change-agent-skills,chat-receive,chat-send,harness-sessions,set-limits,skill-packages,sleep,stop-keep-chat,wake", { drifted, added });
   const shippedR67 = {
     ps: "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1",
     inspect: "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153",
   } as const;
   const psDigest = current.get("ps")?.outputDigest;
   const inspectDigest = current.get("inspect")?.outputDigest;
-  cell("revision 75 retains the closed ps and inspect row output changes from revision 67",
-    managerClusterDocument().revision === 75 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
+  cell("revision 76 retains the closed ps and inspect row output changes from revision 67",
+    managerClusterDocument().revision === 76 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
       psDigest !== shippedR67.ps && inspectDigest !== shippedR67.inspect,
     { revision: managerClusterDocument().revision, shippedR67, current: { ps: psDigest, inspect: inspectDigest } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
