@@ -50,8 +50,9 @@ const buildPackage = (name: string, marker = "first", extensions?: unknown) => {
   };
 };
 
-async function uploadCases(view: SkillsView) {
+async function uploadCases(id: string) {
   const { files, ...pkg } = buildPackage("wire-example");
+  let view = await fixture.view("skills", id);
   const send = (part = files) => view.ask("add-skill-package", { ...pkg, files: part });
   assert.deepEqual(successful(await send([files[0]!])), { state: "partial", have: 1 });
   assert.deepEqual(successful(await send([files[0]!])), { state: "partial", have: 1 });
@@ -62,6 +63,8 @@ async function uploadCases(view: SkillsView) {
   assert.deepEqual(successful(await send([files[1]!])), { state: "partial", have: 2 });
   assert.deepEqual(successful(await send([files[2]!])), { state: "stored", have: 3 });
   assert.deepEqual(successful(await send([files[0]!])), { state: "stored", have: 3 });
+  await view.nc.close();
+  view = await fixture.view("skills", id);
   refused(await view.ask("add-skill-package", buildPackage("wire-example", "changed")), "already-exists");
   const invalid = buildPackage("invalid");
   invalid.files[1]!.data = Buffer.from(`---\nname: invalid\ndescription: demo\nallowed-tools: Bash\n---\n`).toString("base64");
@@ -76,6 +79,8 @@ async function uploadCases(view: SkillsView) {
       { kind: "ai.cotal.manager.skill-package-refused", problems: [{ path: "plugin.json", problem: "This file does not meet the skill package format." }] },
     ]);
   }
+  await view.nc.close();
+  view = await fixture.view("skills", id);
   for (const [i, name] of ["unfinished-one", "unfinished-two", "unfinished-three"].entries()) {
     const pending = buildPackage(name);
     pending.files.splice(1);
@@ -87,11 +92,13 @@ async function uploadCases(view: SkillsView) {
   console.log("uploads: three parts, same and changed repeats, bad paths, unsafe fields, version conflict and unfinished limit");
 }
 
-async function releasedUploadSlot(view: SkillsView, outcome: "stored" | "already-exists") {
+async function releasedUploadSlot(id: string, outcome: "stored" | "already-exists") {
   const pkg = buildPackage(`finished-${outcome}`);
+  let view = await fixture.view("skills", id);
   const send = (upload: ReturnType<typeof buildPackage>, files = upload.files.slice(0, 1)) =>
     view.ask("add-skill-package", { ...upload, files });
   assert.deepEqual(successful(await send(pkg)), { state: "partial", have: 1 });
+  await view.nc.close();
   const stage = join(home.root, "import");
   const local = outcome === "stored" ? pkg : buildPackage(pkg.name, "different content");
   for (const { path, data } of local.files) {
@@ -101,6 +108,7 @@ async function releasedUploadSlot(view: SkillsView, outcome: "stored" | "already
   }
   try { addPackage(stage); }
   finally { rmSync(stage, { recursive: true }); }
+  view = await fixture.view("skills", id);
   const answer = await send(pkg, pkg.files.slice(1));
   if (outcome === "stored") assert.deepEqual(successful(answer), { state: "stored", have: 3 });
   else refused(answer, "already-exists");
@@ -118,7 +126,7 @@ async function keptUpload(view: SkillsView) {
   assert.deepEqual(successful(await view.ask("add-skill-package", { ...mine, files: mine.files.slice(1) })), { state: "stored", have: 3 });
 }
 
-async function pageCases(view: SkillsView, another: SkillsView) {
+async function pageCases(askSkills: SkillsView["ask"], id: string) {
   const stage = join(home.root, "import");
   for (let i = 0; i < 50; i++) {
     const pkg = buildPackage(`page-${i}`);
@@ -130,19 +138,20 @@ async function pageCases(view: SkillsView, another: SkillsView) {
     addPackage(stage);
     rmSync(stage, { recursive: true });
   }
-  const first = successful(await view.ask("skill-packages"));
+  const first = successful(await askSkills("skill-packages"));
   assert.equal(first.packages.length, 50);
   assert.equal(typeof first.nextCursor, "string");
-  const second = successful(await view.ask("skill-packages", { cursor: first.nextCursor }));
+  const second = successful(await askSkills("skill-packages", { cursor: first.nextCursor }));
   assert.equal(second.nextCursor, undefined);
   assert.deepEqual([...first.packages, ...second.packages].map(({ name, version }: { name: string; version: string }) => `${name}@${version}`).sort(),
     libraryPackages().map(({ package: { name, version } }) => `${name}@${version}`).sort());
+  const another = await fixture.view("other_client", id);
   refused(await another.ask("skill-packages", { cursor: first.nextCursor }), "bad-request");
   console.log("catalog: pages are complete and the cursor is bound to the caller");
 }
 
 /** A row whose whole scope is `agent-skills` reaches the skill commands of one Manager and nothing else. */
-async function skillsOnlyCases(owner: SkillsView, id: string, target: SkillTarget) {
+async function skillsOnlyCases(askSkills: SkillsView["ask"], id: string, target: SkillTarget) {
   fixture.grant("wider", [...scopes, "spawn"]);
   const wider = await fixture.view("wider", id);
   const rows = successful(await wider.ask("ps", null)).items ?? [];
@@ -151,7 +160,7 @@ async function skillsOnlyCases(owner: SkillsView, id: string, target: SkillTarge
   for (const [command, args, seat] of [
     ["ps", null, undefined], ["inspect", { name: target.actor }, undefined], ["status", null, undefined], ["models", {}, undefined],
     ["despawn", {}, target], ["sleep", {}, target], ["interrupt", null, target],
-  ] as const) refused(await owner.ask(command, args, seat), "permission-denied");
+  ] as const) refused(await askSkills(command, args, seat), "permission-denied");
   const signIn = async (actor: string) => {
     const response = await fetch(`${fixture.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ actor, idpToken: await fixture.idpToken() }) });
@@ -176,6 +185,12 @@ const scopes = ["agent-skills"];
 try {
   const manager = await fixture.supervise(["--import", clockFile]);
   const id = manager.id;
+  // Keep the 25-second caller out of CLI work and other steps between requests.
+  const askSkills: SkillsView["ask"] = async (...args) => {
+    const view = await fixture.view("skills", id);
+    try { return await view.ask(...args); }
+    finally { await view.nc.close(); }
+  };
   fixture.grant("skills", scopes);
   fixture.grant("administrator", ["admin", "spawn", "run"]);
   fixture.grant("member", scopes, true);
@@ -184,11 +199,9 @@ try {
     env: home.env, cwd: fixture.participant, space, managerInstanceId: id, echo: false, seatBearerUrl: undefined });
   await seat.spawn();
   const target = await workerTarget(fixture, id);
-  const owner = await fixture.view("skills", id);
-  const admin = await fixture.view("administrator", id);
+  await skillsOnlyCases(askSkills, id, target);
   const { actorToken } = agentLifecycleSecretFilePaths(fixture.participant, space, target.actor, target.lifecycleUid);
   const agent = await fixture.view(target.actor, id, false, { owner: fixture.owner, actorToken: readFileSync(actorToken, "utf8").trim() });
-  await skillsOnlyCases(owner, id, target);
   const before = readSelection(fixture, target);
   const pkg = buildPackage("authority-check");
   const operations = (seatTarget: SkillTarget) => [
@@ -196,7 +209,9 @@ try {
     ["agent-skills", {}, seatTarget], ["change-agent-skills", { from: 0, change: { limits: [{ text: "proof" }] } }, seatTarget],
   ] as const;
   for (const [op, args, t] of operations(target)) {
+    const admin = await fixture.view("administrator", id);
     refused(await admin.ask(op, args, t), "permission-denied");
+    await admin.nc.close();
     refused(await agent.ask(op, args, t), "permission-denied");
   }
   const memberRoot = join(home.root, "member-workspace");
@@ -207,6 +222,7 @@ try {
   const memberOwn = await fixture.view("member", member.state.instanceId, true);
   assert.equal(successful(await memberOwn.ask("skill-packages")).changes, "on");
   for (const [command, args, t] of operations(target)) {
+    const owner = await fixture.view("skills", id);
     for (const [view, other] of [[owner, memberOwn], [memberOwn, owner]] as const) {
       const foreign = { ...view.service, pinnedInstanceId: other.service.responder.instanceId, responder: other.service.responder };
       const error = await invokeCommand(view.nc, space, foreign, command, args, { target: t && { ...t, owner: view.caller.owner }, deadlineMs: 5_000 })
@@ -214,6 +230,7 @@ try {
       assert.equal(error?.code, "permission-denied", JSON.stringify(error));
       assert.equal(error?.outcome, "not-executed", JSON.stringify(error));
     }
+    await owner.nc.close();
   }
   for (const [op, args, t] of operations(target)) {
     const revoked = await fixture.view("skills", id);
@@ -226,20 +243,19 @@ try {
   }
   assert.equal(readSelection(fixture, target), before);
   console.log("authority: owner and second owner on their own Manager; agent, administrator, wrong owner and live scope revocation refused");
-  let live = await fixture.view("skills", id);
-  const catalog = successful(await live.ask("skill-packages"));
+  const catalog = successful(await askSkills("skill-packages"));
   assert.ok(catalog.packages.some(({ name }: { name: string }) => name === "general-skills"));
   assert.ok(catalog.packages.some(({ name }: { name: string }) => name === "coding-skills"));
-  const change = (from: number, patch: Record<string, unknown>, t = target) => live.ask("change-agent-skills", { from, change: patch }, t);
-  assert.equal(successful(await live.ask("agent-skills", {}, target)).selection.revision, 0);
+  const change = (from: number, patch: Record<string, unknown>, t = target) => askSkills("change-agent-skills", { from, change: patch }, t);
+  assert.equal(successful(await askSkills("agent-skills", {}, target)).selection.revision, 0);
   const uploaded = buildPackage("consent-check");
-  const submit = (items: typeof uploaded.files) => live.ask("add-skill-package", { ...uploaded, files: items });
+  const submit = (items: typeof uploaded.files) => askSkills("add-skill-package", { ...uploaded, files: items });
   assert.equal(successful(await submit(uploaded.files.slice(0, 1))).state, "partial");
   await fixture.command(["host", "skills", "deny"]);
   refused(await submit(uploaded.files.slice(1)), "failed-precondition", "switched-off");
   refused(await change(0, { limits: [{ text: "Blocked" }] }), "failed-precondition", "switched-off");
   writeFileSync(skillsConsentPath(), "broken");
-  assert.equal(successful(await live.ask("skill-packages")).changes, "off");
+  assert.equal(successful(await askSkills("skill-packages")).changes, "off");
   await fixture.command(["host", "skills", "allow"]);
   const personal = join(userCotalDir(), "daemon");
   assert.notEqual(join(personal, "skills-from-cloud.json"), skillsConsentPath());
@@ -252,30 +268,37 @@ try {
   rmSync(personal, { recursive: true });
   assert.equal(successful(await submit(uploaded.files.slice(1))).state, "stored");
   const packageRace = buildPackage("package-race");
+  // Signing in also calls the IdP, so arm each gate only after its caller is ready.
+  const packageWriter = await fixture.view("skills", id);
   const packageGate = fixture.pauseIdp(2);
-  const pendingWrite = live.ask("add-skill-package", packageRace);
+  const pendingWrite = packageWriter.ask("add-skill-package", packageRace);
   try { await Promise.race([packageGate.arrived, pendingWrite.then((reply) => { throw new Error(JSON.stringify(reply)); })]); await fixture.command(["host", "skills", "deny"]); }
   finally { packageGate.release(); }
   refused(await pendingWrite, "failed-precondition", "switched-off");
+  await packageWriter.nc.close();
   assert.ok(!libraryPackages().some(({ package: { name } }) => name === packageRace.name));
   await fixture.command(["host", "skills", "allow"]);
   const pin = { package: uploaded.name, version: uploaded.version, checksum: uploaded.checksum };
+  const selectionWriter = await fixture.view("skills", id);
   const pause = fixture.pauseIdp(3);
-  const waiting = change(0, { add: [pin] });
+  const waiting = selectionWriter.ask("change-agent-skills", { from: 0, change: { add: [pin] } }, target);
   try { await Promise.race([pause.arrived, waiting.then((reply) => { throw new Error(JSON.stringify(reply)); })]); await fixture.command(["host", "skills", "deny"]); }
   finally { pause.release(); }
   refused(await waiting, "failed-precondition", "switched-off");
+  await selectionWriter.nc.close();
   assert.equal(readSelection(fixture, target), before);
   await fixture.command(["host", "skills", "allow"]);
   assert.equal(successful(await change(0, { add: [pin] })).selection.revision, 1);
+  const replyCaller = await fixture.view("skills", id);
   const replyGate = fixture.pauseIdp(4);
-  const written = change(1, { limits: [{ text: "Keep it short" }] });
+  const written = replyCaller.ask("change-agent-skills", { from: 1, change: { limits: [{ text: "Keep it short" }] } }, target);
   try { await Promise.race([replyGate.arrived, written.then((reply) => { throw new Error(JSON.stringify(reply)); })]); fixture.changeScope("skills", []); }
   finally { replyGate.release(); }
   const withheld = refused(await written, "permission-denied", undefined, "executed");
   assert.equal(withheld.details, undefined);
   fixture.changeScope("skills", scopes);
-  assert.equal(successful(await live.ask("agent-skills", {}, target)).selection.revision, 2);
+  await replyCaller.nc.close();
+  assert.equal(successful(await askSkills("agent-skills", {}, target)).selection.revision, 2);
   assert.equal(refused(await change(1, { add: [pin] }), "failed-precondition", "revision").details?.[0]?.revision, 2);
   refused(await change(3, { remove: [{ package: pin.package }] }), "failed-precondition", "revision");
   refused(await change(2, { add: [{ ...pin, checksum: `sha256:${"a".repeat(64)}` }] }), "failed-precondition", "package");
@@ -283,48 +306,45 @@ try {
   assert.equal(successful(await change(1, { remove: [{ package: pin.package }] })).selection.revision, 3);
   assert.equal(successful(await change(3, { remove: [{ package: pin.package }] })).selection.revision, 3);
   console.log("consent and revision: between parts, immediately before write, damaged setting, denied addition and stale subtraction");
-  // A sign-in is short, so the next group of cases signs in again.
-  live = await fixture.view("skills", id);
   const dir = fixture.dir(target.lifecycleUid);
   writeFileSync(join(dir, "report.json"), JSON.stringify({ format: "cotal-skill-report/v1", revision: 3, applied: 3, state: "failed",
     reason: "PRIVATE_HARNESS", harness: "PRIVATE_HARNESS", checkedAt: Date.now(), skills: [
       { name: pin.package, from: "other", path: "/PRIVATE_FILE" }, { name: "unknown-private", from: "unknown" },
     ] }), { mode: 0o600 });
-  const report = successful(await live.ask("agent-skills", {}, target)).report;
+  const report = successful(await askSkills("agent-skills", {}, target)).report;
   assert.deepEqual(report.skills, [{ name: pin.package, from: "other" }]);
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE_|format|unknown-private/);
   const saved = readSelection(fixture, target);
   writeFileSync(join(dir, "selection.json"), "broken");
-  refused(await live.ask("agent-skills", {}, target), "internal");
+  refused(await askSkills("agent-skills", {}, target), "internal");
   refused(await change(3, { remove: [{ package: pin.package }] }), "internal");
   assert.equal(readSelection(fixture, target), "broken");
   writeFileSync(join(dir, "selection.json"), saved);
   const stale = { ...target, lifecycleUid: mintLifecycleUid() };
-  refused(await live.ask("agent-skills", {}, stale), "expired");
+  refused(await askSkills("agent-skills", {}, stale), "expired");
   await seat.stop();
-  refused(await live.ask("agent-skills", {}, target), "expired");
+  refused(await askSkills("agent-skills", {}, target), "expired");
   await until(() => /upgrade_fixture:.*(?:retirement completed|lifecycle .* retired)/.test(manager.log()) ? true : undefined, "retirement completed");
   await seat.spawn();
   const successor = await workerTarget(fixture, id);
   assert.notEqual(successor.lifecycleUid, target.lifecycleUid);
   refused(await change(3, { remove: [{ package: pin.package }] }, target), "expired");
-  assert.equal(successful(await live.ask("agent-skills", {}, successor)).selection.revision, 0);
+  assert.equal(successful(await askSkills("agent-skills", {}, successor)).selection.revision, 0);
   await seat.stop();
   console.log("selection: damaged list, closed report, retired lifecycle and same-name replacement");
   await fixture.command(["host", "skills", "allow"]);
-  await releasedUploadSlot(await fixture.view("skills", id), "stored");
-  await releasedUploadSlot(await fixture.view("skills", id), "already-exists");
+  await releasedUploadSlot(id, "stored");
+  await releasedUploadSlot(id, "already-exists");
   await keptUpload(await fixture.view("skills", id));
   console.log("uploads: stored and already-exists both free the caller's slot");
-  const uploader = await fixture.view("skills", id);
-  await uploadCases(uploader);
+  await uploadCases(id);
   writeFileSync(clockSignal, "elapsed");
   await until(() => manager.log().includes("upload clock: ten minutes elapsed") ? true : undefined, "ten-minute upload expiry");
   const expiredUpload = buildPackage("unfinished-one");
-  assert.deepEqual(successful(await uploader.ask("add-skill-package", { ...expiredUpload, files: expiredUpload.files.slice(1) })), { state: "partial", have: 2 });
+  assert.deepEqual(successful(await askSkills("add-skill-package", { ...expiredUpload, files: expiredUpload.files.slice(1) })), { state: "partial", have: 2 });
   console.log("uploads: old parts expired after ten minutes");
   fixture.grant("other_client", scopes);
-  await pageCases(await fixture.view("skills", id), await fixture.view("other_client", id));
+  await pageCases(askSkills, id);
   assert.ok(!libraryPackages().some(({ package: { name } }) => name === pkg.name));
   console.log("remote-skills: passed");
 } finally {
