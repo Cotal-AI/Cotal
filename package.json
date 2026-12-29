@@ -1266,6 +1266,8 @@
     "smoke:channel-tag-request-join": "tsx implementations/auth/smoke/channel-tag-request-join.smoke.ts",
     "smoke:channel-tag-entry": "tsx implementations/auth/smoke/channel-tag-entry.smoke.ts",
     "smoke:channel-tag-decision": "tsx implementations/auth/smoke/channel-tag-decision.smoke.ts",
+    "smoke:policy-store": "tsx implementations/auth/smoke/policy-store.smoke.ts",
+    "smoke:policy-change-documents": "tsx implementations/auth/smoke/policy-change-documents.smoke.ts",
     "smoke:channel-tag-log-checkpoint": "tsx implementations/auth/smoke/channel-tag-log-checkpoint.smoke.ts",
     "smoke:channel-tag-audit-archive": "tsx implementations/auth/smoke/channel-tag-audit-archive.smoke.ts",
     "smoke:retirement-barrier:auth": "tsx implementations/auth/smoke/retirement-barrier.smoke.ts",

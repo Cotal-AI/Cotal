@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.247.0
+
+### Patch Changes
+
+- 5c77b4c: A Claude Code agent without a terminal, the default on Windows, no longer goes offline when a message reaches it while Claude Code runs a turn of its own for more than eight seconds, such as after a background command ended. The message is answered after that turn.
+- c5faf10: Cotal can remove a standalone Codex installation it installed, and can remove Claude Code on Windows. The app's sign-in, settings, and chats stay.
+
 ## 0.246.0
 
 ### Patch Changes
