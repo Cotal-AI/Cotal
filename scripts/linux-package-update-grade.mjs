@@ -183,7 +183,7 @@ export const seatFrameFiles = {
     'provision-permissions.js', 'provision-resources.js', 'provision-server-config.js', 'provision-service-permissions.js',
     'provision.js', 'pull-window.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
     'registry.js', 'remote-endpoint-deregister.js', 'remote-manager-authority.js', 'remote-service-authority.js',
-    'renewal-overlap.js', 'renewal.js', 'request-account.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
+    'renewal-overlap.js', 'renewal.js', 'replace-file.js', 'request-account.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
     'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
     'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
     'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',

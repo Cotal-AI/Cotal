@@ -142,6 +142,16 @@ try {
   process.env.COTAL_NO_UPDATE_CHECK = "1";
   assert.equal(updater.status().automatic, false, "macOS environment opt-out disables scheduling");
   delete process.env.COTAL_NO_UPDATE_CHECK;
+  writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 1, result: "failed once", next: Date.now() + 3600_000 }));
+  assert.equal(typeof updater.status().nextAttempt, "string", "automatic updates on: the status names the next attempt");
+  const recovery = join(home, "update-recovery.json");
+  writeFileSync(recovery, "{", { mode: 0o600 });
+  const damaged = updater.status();
+  assert.deepEqual([damaged.automatic, damaged.nextAttempt, damaged.windowsPause], [false, undefined, undefined], "a damaged recovery record is not a Windows pause and names no next attempt");
+  rmSync(recovery);
+  writeUpdateChoices({ auto: false });
+  assert.equal(updater.status().nextAttempt, undefined, "automatic updates off: the status names no next attempt");
+  writeUpdateChoices({ auto: true });
   const { renderUpdateLaunchAgent, startLaunchUpdate, readLaunchUpdateResult, cleanLaunchUpdate, launchUpdatePid, launchUpdateDisposition, launchUpdateFailureCount } = await import("../daemon/update-launchd.js");
   assert.equal(readLaunchUpdateResult(), undefined);
   writeFileSync(join(home, "update-launchd-result.json"), JSON.stringify({ pid: -1, start: "bad", done: true }), { mode: 0o600 });
