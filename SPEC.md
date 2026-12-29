@@ -9663,8 +9663,9 @@ also when the share is refused, and from then on the share made for the target's
 them at its next cleanup after that share was given up, or after the name that holds them was retired
 (§13.23, Lifetime). That needs no running Manager. A host that is down retires the names when it is back.
 An upload that never became a file opens for nobody. The service ends it at that cleanup too and removes
-its chunks as those of every ended upload, in the reference within about an hour. Backups and older
-versions that the store's operator keeps are outside this rule.
+its chunks as those of every ended upload, in the reference a little over an hour later. That hour
+starts again when the service does. Backups and older versions that the store's operator keeps are
+outside this rule.
 
 **What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
 folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the

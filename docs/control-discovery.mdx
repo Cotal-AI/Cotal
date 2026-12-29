@@ -365,7 +365,8 @@ side with `{"transfer":"<transfer>","end":true}`.
 A transfer lasts at most two hours. When it ends, the target removes its copy, and the file service
 removes the stored file at its next cleanup, within minutes. If a Manager stops in the middle and does
 not come back, the space's host ends the transfer after two hours at the latest, and the file goes then.
-What a cut upload of more than 256 MiB left opens for nobody and goes within about an hour.
+What a cut upload of more than 256 MiB left opens for nobody and goes a little over an hour later, or
+later still if the file service was started again in that time.
 A Manager that restarts ends its transfers. Start again from the list then.
 
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
