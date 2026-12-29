@@ -4,7 +4,10 @@
 
 `uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.
 When another file service held the space in between, the file service asks it before it goes on with an upload and before it commits one.
-A store of your own that has `uploads` no longer compiles without it. In plain JavaScript the file service refuses to go on with such an upload. A store without `uploads` needs no change.
+
+`putBlock` now also gets `endsAt`, when the upload ends at the latest. Keep it with each block, and return it from the new `endsAt(digest, uploadId)`. The clean-up removes what a cut upload left once that time is over. A block can still land after its upload was removed, so `list` also has to name an upload that has lost its first block. It need not do so in every answer.
+
+A store of your own that has `uploads` no longer compiles without the two functions. In plain JavaScript the file service refuses to go on with an upload it cannot check, and the clean-up fails for the uploads that nobody holds. A store without `uploads` needs no change.
 
 ## Files in a space that `cotal up` starts
 

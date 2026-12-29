@@ -310,7 +310,7 @@ export class ArtifactVerbs {
   private async writeBlock(s: StagedUpload, block: StreamedBlock, guard: ArtifactStoreGuard): Promise<void> {
     const { uploads } = this.stores("put-chunk").objects;
     if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
-    await uploads.putBlock(s.digest, s.id, block.index, block.bytes, guard);
+    await uploads.putBlock(s.digest, s.id, block.index, block.bytes, guard, s.endsAt);
   }
 
   /** Whether the store still has block `index` of a streamed upload. No answer refuses, and leaves the upload as it is. */
@@ -384,7 +384,7 @@ export class ArtifactVerbs {
           : await objects.uploads!.keep({ ...record, size: s.size, blocks: s.streamed.written }, s.id, fence.leaseWrite);
         await index.writePossession(digest, caller, { size: meta.size, name: s.name, mediaType: s.mediaType, committedAt: this.now(), reservationId }, fence.guard);
       }).catch((e: unknown) => {
-        // An error before the first write, such as a read of the index stream that got no answer, left nothing behind, so the upload stays.
+        // Any other error before the first write left nothing behind, whatever failed (the index stream, the store, a lock), so the upload stays.
         if (fence.wrote() || e instanceof EpEnvelopeError) throw e;
         throw notExecuted("unavailable", `put-commit: the commit failed before anything was written (${(e as Error).message}); retry`);
       });

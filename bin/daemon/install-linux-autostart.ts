@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { writeSecretFile } from "@cotal-ai/core";
 import { codeSpan, CommandFailure } from "@cotal-ai/workspace";
@@ -93,8 +93,10 @@ function personStopFile(paths: Pick<DaemonPaths, "state">): string {
   return join(paths.state, "service-stopped-by-you");
 }
 
+/** The marker counts as absent only when that was really read. A service the person may have stopped isn't started without them. */
 export function personStopped(paths: Pick<DaemonPaths, "state">): boolean {
-  return existsSync(personStopFile(paths));
+  try { return lstatSync(personStopFile(paths), { throwIfNoEntry: false }) !== undefined; }
+  catch { return true; }
 }
 
 export function markPersonStop(paths: Pick<DaemonPaths, "state">): void {

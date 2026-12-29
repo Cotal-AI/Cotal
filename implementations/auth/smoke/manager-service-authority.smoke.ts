@@ -421,7 +421,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   grantActor(dir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
   const auth = await createSpaceAuth(space);
   const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
-  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array }>();
+  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array; created: Date }>();
   let gateReadError: Error | undefined;
   const kv = {
     get: async (key: string) => {
@@ -431,7 +431,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
     put: async (key: string, value: Uint8Array, { previousSeq }: { previousSeq: number }) => {
       assert.equal(previousSeq, 0);
       assert.equal(rows.has(key), false);
-      rows.set(key, { operation: "PUT", revision: 1, value });
+      rows.set(key, { operation: "PUT", revision: 1, value, created: new Date() });
       return 1;
     },
   } as ManagerIssuanceDeps["authKv"];
@@ -467,7 +467,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
 
   const coords = { processEpoch: retirement.serveEpoch, registrationRevision: 3 };
   const putGate = (principal: string, state: EpGateState["state"] = "open") => rows.set(key, {
-    operation: "PUT", revision: 3,
+    operation: "PUT", revision: 3, created: new Date(),
     value: new TextEncoder().encode(JSON.stringify({
       state, principal, generation: 1, nameAuthorityRevision: 1, ...coords,
       ...(state === "open" ? {} : { op: { opId: mintLifecycleUid(), kind: state === "frozen" ? "registration" : "retirement" } }),

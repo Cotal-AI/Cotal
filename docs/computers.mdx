@@ -64,6 +64,8 @@ Signing out also works when the account's server is gone or doesn't confirm it. 
 
 In Cloud, **Computers** reports status for the space you selected. A computer on your account may not be enabled in that space.
 
+If two copies of Cotal run on one machine, for example under two user accounts, each is a computer of its own there. To let your account show them together, each copy reports two codes: one for the machine and one for its current start. They are made from the system's machine ID and your account, so they don't reveal the ID, and nobody without access to the computer can match them with another account's. They grant nothing.
+
 Agent app installation and maintenance run as the account that enrolled the background service.
 They do not request administrator access or install an app for other operating-system accounts.
 Cotal offers Update or Remove only when the installed connector declares the maker's procedure for

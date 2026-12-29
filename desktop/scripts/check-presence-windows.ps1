@@ -55,6 +55,32 @@ public static class PresenceWindow {
     }, IntPtr.Zero);
     return rows.ToArray();
   }
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumWindowProc callback, IntPtr data);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")] static extern IntPtr SendWithLimit(IntPtr h, uint msg, IntPtr w, StringBuilder text, uint flags, uint ms, out IntPtr result);
+  // The programs that Windows Installer's prompt asks to close. UI Automation reads its list as empty, so ask the
+  // list itself, with a time limit. With carryOn, choose "Do not close applications" and press OK.
+  public static string[] InstallerPrompt(int[] installers, bool carryOn) {
+    const int list = 1013, keepOpen = 1015, ok = 3001;
+    const uint getText = 0x189, count = 0x18B, click = 0xF5;
+    var named = new List<string>();
+    EnumWindows((top, data) => {
+      uint pid; GetWindowThreadProcessId(top, out pid);
+      if (Array.IndexOf(installers, (int)pid) < 0 || !IsWindowVisible(top)) return true;
+      var controls = new Dictionary<int, IntPtr>();
+      EnumChildWindows(top, (h, inner) => { controls[GetDlgCtrlID(h)] = h; return true; }, IntPtr.Zero);
+      if (!controls.ContainsKey(list) || !controls.ContainsKey(keepOpen) || !controls.ContainsKey(ok)) return true;
+      IntPtr rows;
+      if (SendWithLimit(controls[list], count, IntPtr.Zero, null, 2, 2000, out rows) == IntPtr.Zero) return true;
+      for (int i = 0; i < rows.ToInt64() && i < 100; i++) {
+        var row = new StringBuilder(1024); IntPtr length;
+        named.Add(SendWithLimit(controls[list], getText, (IntPtr)i, row, 2, 2000, out length) == IntPtr.Zero ? "unreadable" : row.ToString());
+      }
+      if (carryOn) { PostMessage(controls[keepOpen], click, IntPtr.Zero, IntPtr.Zero); PostMessage(controls[ok], click, IntPtr.Zero, IntPtr.Zero); }
+      return true;
+    }, IntPtr.Zero);
+    return named.ToArray();
+  }
 }
 '@
 function Screenshot($name) {
@@ -286,7 +312,19 @@ foreach ($kind in $(if ($LoginScopeOnly) { @('nsis') } else { @('nsis', 'msi') }
         foreach ($window in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
           if ($installers -notcontains $window.Current.ProcessId) { continue }
           $text = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }) -join ' '
-          if ($text -match 'should be closed before continuing|unable to automatically close') { $prompt = $text; break }
+          if ($text -match 'should be closed before continuing|unable to automatically close') {
+            # GitHub's hosted machines run a helper of their own, provjobd.exe and a number, which now and then has
+            # one of the program files open at this moment. No person's computer has it, so leave it open, as a person
+            # can, and go on. Every other program in the prompt, and a list that can't be read, is what this check is for.
+            $named = @([PresenceWindow]::InstallerPrompt([int[]]$installers, $false))
+            if ($named.Count -gt 0 -and @($named | Where-Object { $_ -notmatch '^provjobd\.exe\d+$' }).Count -eq 0) {
+              Write-Warning "Windows Installer asked to close only the hosted machine's own $($named -join ', '). It stays open and the uninstall goes on."
+              "asked to close: $($named -join ', ')" | Add-Content (Join-Path $out 'msi-uninstall-machine-helper.txt')
+              [PresenceWindow]::InstallerPrompt([int[]]$installers, $true) | Out-Null
+              Start-Sleep 2
+            } else { $prompt = "$(if ($named.Count) { $named -join ', ' } else { 'no program named' }). $text" }
+            break
+          }
         }
       }
       if ($prompt) {

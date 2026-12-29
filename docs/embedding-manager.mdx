@@ -462,7 +462,7 @@ as its authority to spawn. An explicit `spawn` adds owner-mode grants.
 
 A cut changes only the named lifecycle. Cut affected descendants deepest first, including their
 trusted-history ACLs, then cut their starter. A descendant can otherwise retain access on a live
-broker connection, and with plugin channels off the channel resolver does not walk its parents.
+broker connection: its starters are checked again only at its next connect or sign-in renewal.
 Eviction and connection replacement are separate host operations.
 
 If an interrupted write leaves the occurrence unconfirmed, authorization reads refuse that grant
