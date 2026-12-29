@@ -599,6 +599,10 @@ export interface AuthProvider extends Extension {
    * command prints `retry-after <seconds>` on stdout instead and exits non-zero, and the endpoint runs
    * it again when those seconds have passed, not before. */
   readonly agentBearerCommand: string;
+  /** The exchange of {@link agentBearerCommand} for a token that its holder keeps in memory: one fresh bearer from a
+   *  pinned public exchange. A Manager signs in with it as its side of a session's transfer (SPEC 13.22). An error
+   *  carries `retryAfterSeconds` when the exchange names a wait. A provider without it takes part in no transfer. */
+  exchangeAgentToken?(opts: { exchangeUrl: string; space: string; owner: string; actor: string; actorToken: string }): Promise<string>;
 }
 
 /** The current agent authority the user-auth issuer read before minting one bearer. This is issuer

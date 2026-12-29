@@ -5,8 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
 import { claudeLocalStore, claudeProjectGap, ClaudeProjectRefused, isClaudeSessionId, launchFolderRule, openClaudeProject, withClaudeForkRecord, type ClaudeLocalStore } from "./saved-session-record.js";
+import type { ApprovedFile } from "./saved-session-fork.js";
 import { copyClaudeSavedTranscript } from "./saved-transcript-copy.js";
-import { assertClaudeTranscriptSize, ClaudeTranscriptSizeError, writeTranscriptBytes } from "./transcript-file.js";
+import { runClaudeTranscriptChild } from "./saved-copy-child.js";
+import { newClaudeCopyTemp, reapClaudeCopyTemps } from "./saved-copy-temps.js";
+import { ClaudeTranscriptSizeError, writeTranscriptBytes } from "./transcript-file.js";
 
 const RETAINED_REF = /^cfr1_[A-Za-z0-9_-]{24}$/;
 const MARKER_FILE = /^\.cotal-cfr1_[A-Za-z0-9_-]{24}\.json$/;
@@ -60,6 +63,7 @@ function withProject<T>(opts: LaunchOpts, env: NodeJS.ProcessEnv,
   const store = claudeLocalStore(cwd, env);
   if (!store?.initialized) throw new Error("missing Claude project store");
   const fd = openClaudeProject(store.project);
+  let pending = false;
   try {
     const gap = claudeProjectGap(fd, launchFolderRule(opts.folderWriterGap));
     if (gap !== undefined) throw new ClaudeProjectRefused(gap);
@@ -71,8 +75,13 @@ function withProject<T>(opts: LaunchOpts, env: NodeJS.ProcessEnv,
         throw new Error("Claude project changed");
     };
     assertCurrent();
-    return run(store, pinned, assertCurrent);
-  } finally { closeSync(fd); }
+    const result = run(store, pinned, assertCurrent);
+    if (result instanceof Promise) {
+      pending = true;
+      return result.finally(() => closeSync(fd)) as T;
+    }
+    return result;
+  } finally { if (!pending) closeSync(fd); }
 }
 
 /** Ask the pinned Agent SDK to mint the native fork on disk without a turn. The helper sees one
@@ -95,7 +104,7 @@ function materializeInIsolation<T>(reader: string, cwd: string, source: string, 
 }
 
 export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv, reader: string,
-  snapshot?: string | { fd: number; size: number; revision: string }): { path: string; ref: string } {
+  snapshot?: string | ApprovedFile): { path: string; ref: string } {
   try {
     if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
     const cwd = opts.cwd, source = opts.resume;
@@ -105,44 +114,82 @@ export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv,
     if (snapshot !== undefined) return withProject(opts, env, (store, pinned, assertCurrent) => {
       const id = randomUUID(), bytes = BigInt(snapshot.size);
       try {
-        const disk = statfsSync(pinned, { bigint: true });
-        if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
+        assertRoom(pinned, bytes);
         return publishFork(store, pinned, seat, id, (output) =>
-          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision), assertCurrent);
-      } catch (error) {
-        if (["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) throw noRoom(bytes);
-        throw error;
-      }
+          copyClaudeSavedTranscript(snapshot.fd, bytes, output, cwd, source, id, snapshot.revision, undefined, snapshot.recordedCwd), assertCurrent);
+      } catch (error) { throw outOfRoom(error) ? noRoom(bytes) : error; }
     });
-    return withProject(opts, env, (store, pinned, assertCurrent) => retainLocalFork({ store, pinned, seat, cwd, source, assertCurrent }, opts.resumeSource));
+    return withProject(opts, env, (store, pinned, assertCurrent) => retainLocalFork({ store, pinned, seat, cwd, source, assertCurrent }, opts.resumeSource,
+      (input, size, output, id) => copyClaudeSavedTranscript(input, size, output, cwd, source, id, undefined, {})));
   } catch (error) {
-    if (error instanceof ClaudeProjectRefused || error instanceof ClaudeTranscriptSizeError) throw error;
-    throw new Error("Claude could not retain the approved saved-session fork; list the saved sessions again.");
+    throw forkRefusal(error);
   }
 }
 
+/** Fork in a child process, which has no time limit and leaves the Manager free: a saved session of this computer, or
+ *  the one `received` from another computer. */
+export async function retainClaudeLocalForkInChild(opts: LaunchOpts, env: NodeJS.ProcessEnv, received?: ApprovedFile): Promise<{ path: string; ref: string }> {
+  try {
+    if (!opts.cwd || !isClaudeSessionId(opts.resume)) throw new Error("missing Claude source");
+    const cwd = opts.cwd, source = opts.resume, seat = seatPin(opts);
+    if (received) return await withProject(opts, env, async (store, pinned, assertCurrent) => {
+      const { fd, revision, recordedCwd } = received, id = randomUUID(), bytes = BigInt(received.size);
+      try {
+        reapClaudeCopyTemps(pinned);
+        assertRoom(pinned, bytes);
+        return await publishFork(store, pinned, seat, id, (output) =>
+          runClaudeTranscriptChild(fd, bytes, cwd, source, { output, destination: id, revision, recordedCwd }), assertCurrent);
+      } catch (error) { throw outOfRoom(error) ? noRoom(bytes) : error; }
+    });
+    return await withProject(opts, env, (store, pinned, assertCurrent) =>
+      retainLocalFork({ store, pinned, seat, cwd, source, assertCurrent }, opts.resumeSource,
+        (input, size, output, destination) => runClaudeTranscriptChild(input, size, cwd, source, { output, destination })));
+  } catch (error) { throw forkRefusal(error, received !== undefined); }
+}
+
+function forkRefusal(error: unknown, received = false): Error {
+  if (error instanceof ClaudeProjectRefused || error instanceof ClaudeTranscriptSizeError) return error;
+  if (received) return new Error("Claude could not start from the received session; move the session again.");
+  return new Error("Claude could not retain the approved saved-session fork; list the saved sessions again.");
+}
+
+type RetainedFork = { path: string; ref: string };
+type FileWork = void | Promise<void>;
+
 function retainLocalFork(context: { store: ClaudeLocalStore; pinned: string; seat: string; cwd: string; source: string; assertCurrent: () => void },
-  approved: LaunchOpts["resumeSource"]): { path: string; ref: string } {
+  approved: LaunchOpts["resumeSource"], copy: (input: number, size: bigint, output: number, id: string) => Promise<void>): Promise<RetainedFork>;
+function retainLocalFork(context: { store: ClaudeLocalStore; pinned: string; seat: string; cwd: string; source: string; assertCurrent: () => void },
+  approved: LaunchOpts["resumeSource"], copy: (input: number, size: bigint, output: number, id: string) => void): RetainedFork;
+function retainLocalFork(context: { store: ClaudeLocalStore; pinned: string; seat: string; cwd: string; source: string; assertCurrent: () => void },
+  approved: LaunchOpts["resumeSource"], copy: (input: number, size: bigint, output: number, id: string) => FileWork): RetainedFork | Promise<RetainedFork> {
   const { store, pinned, seat, cwd, source, assertCurrent } = context;
   if (!approved || approved.store !== store.identity || approved.cwd !== cwd) throw new Error("source store changed");
   const id = randomUUID();
+  reapClaudeCopyTemps(pinned);
   let bytes = 0n;
-  try {
-    return publishFork(store, pinned, seat, id, (output) =>
-      withClaudeForkRecord(store, pinned, cwd, source, approved.revision, (input, entry) => {
-        bytes = entry.size;
-        assertClaudeTranscriptSize(bytes);
-        const disk = statfsSync(pinned, { bigint: true });
-        if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
-        copyClaudeSavedTranscript(input, bytes, output, cwd, source, id);
-      }), assertCurrent);
-  } catch (error) {
-    if (["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "")) {
+  const refuse = (error: unknown): never => {
+    if (outOfRoom(error)) {
       if (bytes === 0n) bytes = lstatSync(join(pinned, `${source}.jsonl`), { bigint: true }).size;
       throw noRoom(bytes);
     }
     throw error;
-  }
+  };
+  try {
+    const result = publishFork(store, pinned, seat, id, (output) =>
+      withClaudeForkRecord(store, pinned, cwd, source, approved.revision, (input, entry) => {
+        bytes = entry.size;
+        assertRoom(pinned, bytes);
+        return copy(input, bytes, output, id);
+      }), assertCurrent);
+    return result instanceof Promise ? result.catch(refuse) : result;
+  } catch (error) { return refuse(error); }
+}
+
+const outOfRoom = (error: unknown): boolean => ["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException)?.code ?? "");
+
+function assertRoom(folder: string, bytes: bigint): void {
+  const disk = statfsSync(folder, { bigint: true });
+  if (disk.bavail * disk.bsize < bytes) throw noRoom(bytes);
 }
 
 function noRoom(bytes: bigint): ClaudeTranscriptSizeError {
@@ -151,18 +198,20 @@ function noRoom(bytes: bigint): ClaudeTranscriptSizeError {
 
 /** Publish only a complete private file, and never replace another launch's destination. */
 function publishFork(store: ClaudeLocalStore, pinned: string, seat: string, id: string, write: (fd: number) => void,
-  assertCurrent: () => void): { path: string; ref: string } {
+  assertCurrent: () => void): RetainedFork;
+function publishFork(store: ClaudeLocalStore, pinned: string, seat: string, id: string, write: (fd: number) => FileWork,
+  assertCurrent: () => void): RetainedFork | Promise<RetainedFork>;
+function publishFork(store: ClaudeLocalStore, pinned: string, seat: string, id: string, write: (fd: number) => FileWork,
+  assertCurrent: () => void): RetainedFork | Promise<RetainedFork> {
   const ref = `cfr1_${randomBytes(18).toString("base64url")}`;
   const name = `${id}.jsonl`, destination = join(pinned, name), record = join(pinned, markerName(ref));
-  const temp = join(pinned, `${markerName(ref)}.tmp`);
+  const temp = join(pinned, newClaudeCopyTemp(ref));
   const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   let linked = false, marked = false;
   let pin: string | undefined;
-  try {
-    pin = copyPin(fstatSync(fd, { bigint: true }));
-    write(fd);
-    fsyncSync(fd);
+  const publish = () => {
     assertCurrent();
+    if (copyPin(lstatSync(temp, { bigint: true })) !== pin) throw new Error("the staged Claude fork changed");
     linkSync(temp, destination);
     linked = true;
     unlinkSync(temp);
@@ -170,16 +219,32 @@ function publishFork(store: ClaudeLocalStore, pinned: string, seat: string, id: 
     marked = true;
     assertCurrent();
     return { path: join(store.project, name), ref };
-  } catch (error) {
+  };
+  const refuse = (error: unknown): never => {
     try { if (marked) unlinkSync(record); }
     finally {
       const current = linked ? lstatSync(destination, { bigint: true, throwIfNoEntry: false }) : undefined;
       if (current && copyPin(current) === pin) unlinkSync(destination);
     }
     throw error;
-  } finally {
+  };
+  const cleanup = () => {
     try { closeSync(fd); }
     finally { rmSync(temp, { force: true }); }
+  };
+  let pending = false;
+  try {
+    pin = copyPin(fstatSync(fd, { bigint: true }));
+    const written = write(fd);
+    if (written instanceof Promise) {
+      pending = true;
+      return written.then(publish).catch(refuse).finally(cleanup);
+    }
+    fsyncSync(fd);
+    return publish();
+  } catch (error) { return refuse(error); }
+  finally {
+    if (!pending) cleanup();
   }
 }
 

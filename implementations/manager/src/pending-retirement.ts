@@ -46,6 +46,8 @@ interface Entry {
   confirmed?: boolean;
   /** The file does not say yet what `record` says. */
   unsaved?: boolean;
+  /** It begins later, or when the next Manager reads its file. */
+  later?: boolean;
   /** What was already said about this retirement, so a repeat stays silent. */
   said: Set<string>;
 }
@@ -92,6 +94,24 @@ export class PendingRetirements {
     return mayGo;
   }
 
+  /** Write down the retirement of a session transfer's name (SPEC 13.22) while the name is still used. It begins at `at`,
+   *  with {@link begin}, or when a Manager that starts later reads it. */
+  recordAt(target: TeardownTarget, at: number): void {
+    this.record(target, true);
+    const entry = this.entries.get(target.lifecycleUid);
+    if (!entry) return;
+    Object.assign(entry, { retryAt: at, later: true });
+    this.schedule();
+  }
+
+  /** Begin a retirement that {@link recordAt} wrote down. */
+  begin(lifecycleUid: string): void {
+    const entry = this.entries.get(lifecycleUid);
+    if (!entry?.later) return;
+    Object.assign(entry, { retryAt: 0, later: false });
+    this.schedule();
+  }
+
   private add(record: PendingRetirement, target: TeardownTarget, retryAt: number, handle?: AgentHandle): Entry {
     const { owner, actor, lifecycleUid } = record;
     const entry: Entry = { record, target, handle, retryAt, failures: 0, said: new Set(),
@@ -114,10 +134,10 @@ export class PendingRetirements {
   }
 
   /** How many retirements keep the Manager from stopping: those of `retiring`, each one whose file does not say yet what
-   *  is known, and each other one until the service has answered. One that waits only for its process does not, since the
-   *  next Manager finds its file. One that is done and whose file is still there does. */
+   *  is known, and each other one until the service has answered. One that waits only for its process or for its time does not,
+   *  since the next Manager finds its file. One that is done and whose file is still there does. */
   count(retiring: ReadonlyMap<string, RetirementHold>): number {
-    const waits = ({ confirmed, record, unsaved }: Entry) => confirmed && !record.exited && !unsaved;
+    const waits = ({ confirmed, record, unsaved, later }: Entry) => (later || (confirmed && !record.exited)) && !unsaved;
     const owed = new Set([...this.entries.values()].filter((entry) => !waits(entry) && (entry.confirmed || entry.unsaved || !entry.answered)).map(({ target }) => target.lifecycleUid));
     for (const { target: { lifecycleUid } } of retiring.values()) {
       const entry = this.entries.get(lifecycleUid);
@@ -242,6 +262,7 @@ export class PendingRetirements {
 
   private async attempt(entry: Entry): Promise<void> {
     entry.retryAt = Infinity; // one attempt at a time
+    entry.later = false;
     const release = this.deps.beginLifecycle();
     try {
       if (release && !entry.record.exited && entry.handle) await exitProof(entry.handle)?.then(() => this.deps.exited(entry.target), () => {});

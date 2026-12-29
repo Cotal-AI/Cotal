@@ -1099,10 +1099,9 @@ a steer on either is refused.
 model's context window, and the session's cost in US dollars as `/cost` totals it. Before the first
 response it reports the cost alone.
 
-`set-model` switches the model and effort of every main turn that starts after it, through the mod.
-The mod hooks `turn.step` and sends each of the main loop's model requests on the switched model and
-effort. Claude Code's own `/model` and `/effort` save the person's settings for every new session,
-so they stay refused, and the switch lives in the session alone. Before the mod takes a switch, the
+`set-model` switches the model and effort from the next main model request, including during a turn.
+The switch survives a reload of the mod in the same session. The mod refuses to run Claude Code's
+own `/model` and `/effort` remotely because they save the person's settings for new sessions. Before the mod takes a switch, the
 seat reads the models `claude` lists for its login, as a launcher's catalog does, and refuses a model
 it does not list, or an effort it does not list for that model, with `not-found`. A list that does
 not read is `failed-precondition`. A switch that names no effort leaves the effort the seat
@@ -1115,10 +1114,9 @@ A switch leaves these on the launch model:
 - Claude Code's own view of the session: its status line, `/model`, and the context window `usage`
   reports.
 - Subagents, which keep the model Claude Code picks for them.
-- A reload of the plugin's mod in the running session, which starts it with no switch.
 
 A `/model` the person runs at the seat ends the switch, and an `/effort` ends its effort, from the
-next turn, so the seat runs what Claude Code shows them. The seat's card keeps showing the switch,
+next main request, so the seat runs what Claude Code shows them. The seat's card keeps showing the switch,
 since Claude tells the connector of neither. A Manager that restarts the seat launches it on the
 switched model and effort, so Claude Code's own view shows them too.
 
@@ -1543,9 +1541,9 @@ it when the group is the user's own private group and the folder has no extended
 rule holds for a launch that reopens a managed seat's own conversation, and that launch also requires a
 transcript writable only by the user. For a session picked from the list, the connector checks the
 approved directory, store and revision, then streams the full transcript to a private fork before
-any model turn. If the source changed before copying, list it again. The copy needs free disk space
-and supports transcripts up to 1 GiB, with up to 64 MiB per transcript record. Larger copies are
-refused with the size limit.
+any model turn. A child process copies and verifies the transcript so the Manager can keep answering.
+If the source changed before copying, list it again. The fork needs space for a full copy on the
+project drive. Each transcript record may be up to 64 MiB.
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
 copy is refused without forking the original again.
 The picker reads a later Claude Code release's store the way it reads 2.1.332's. If a release keeps its

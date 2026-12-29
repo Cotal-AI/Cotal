@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync, typ
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { FolderWriterCheck } from "@cotal-ai/core";
+import { ClaudeTranscriptSizeError, claudeListingLines } from "./transcript-file.js";
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const PREFIX_BYTES = 64 * 1024;
@@ -123,12 +124,23 @@ export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLoc
  * to identify this session and cwd. Hash the stat identity so a replacement or same-mtime edit
  * invalidates a listing without exposing native paths. */
 export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<string | undefined> {
-  return (await withClaudeRecord(store, cwd, sessionId, async (file) => {
-    const buffer = Buffer.allocUnsafe(PREFIX_BYTES);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    const prefix = buffer.toString("utf8", 0, bytesRead);
-    return exactClaudeRows(prefix.slice(0, prefix.lastIndexOf("\n") + 1).split("\n"), cwd, sessionId, false) ? true : undefined;
-  }))?.revision;
+  return (await claudeRecordListed(store, cwd, sessionId))?.revision;
+}
+
+/** The record's revision, and its size at that revision. */
+export async function claudeRecordListed(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<{ revision: string; size: number } | undefined> {
+  const record = await withClaudeRecord(store, cwd, sessionId, async (file, size) => {
+    try {
+      for await (const line of claudeListingLines(file, size)) {
+        const scope = claudeRowScope(line ? JSON.parse(line) : undefined, cwd, sessionId, false);
+        if (scope !== undefined) return scope ? Number(size) : undefined;
+      }
+    } catch (error) {
+      if (!(error instanceof ClaudeTranscriptSizeError) && !(error instanceof TypeError)) throw error;
+    }
+    return undefined;
+  });
+  return record && { revision: record.revision, size: record.value };
 }
 
 /** Use only the exact regular file and reject an append or replacement during the read. */
@@ -238,13 +250,21 @@ export function withClaudeForkRecord<T>(store: ClaudeLocalStore, pinnedProject: 
   const stamp = fileIdentity(entry);
   if (recordRevision(store, cwd, sessionId, stamp) !== revision) throw new Error("Claude source revision changed");
   const fd = openSync(path, openRecordFlags);
-  try {
-    if (fileIdentity(fstatSync(fd, { bigint: true })) !== stamp) throw new Error("Claude source changed");
-    const value = read(fd, entry);
+  const finish = (value: T): T => {
     if (fileIdentity(fstatSync(fd, { bigint: true })) !== stamp || fileIdentity(lstatSync(path, { bigint: true })) !== stamp)
       throw new Error("Claude source changed during copy");
     return value;
+  };
+  let pending = false;
+  try {
+    if (fileIdentity(fstatSync(fd, { bigint: true })) !== stamp) throw new Error("Claude source changed");
+    const value = read(fd, entry);
+    if (value instanceof Promise) {
+      pending = true;
+      return value.then(finish).finally(() => closeSync(fd)) as T;
+    }
+    return finish(value);
   } finally {
-    closeSync(fd);
+    if (!pending) closeSync(fd);
   }
 }

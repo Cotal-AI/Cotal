@@ -181,7 +181,7 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
     claimUid: async () => { throw new Error("no attested commit in the fixture"); },
     takeObservedSpawnRequest: async () => false, readRunStarterAdmission: async () => { throw new Error("no run in the fixture"); },
     deprovisionManagedFootprint: async () => {}, onConnection: undefined,
-    managedRetirement: { retireManagedLifecycle: unexpectedRetirement, prepareManagedAgentRetirement: unexpectedRetirement },
+    managedRetirement: { retireManagedLifecycle: unexpectedRetirement, prepareManagedAgentRetirement: unexpectedRetirement, retireEndedSessionTransfers: unexpectedRetirement },
     serializedForAlias: async (_dir, _owner, _actor, fn) => fn(),
   });
   const ask = (actor: string, grant: string) => {

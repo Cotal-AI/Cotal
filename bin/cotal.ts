@@ -567,12 +567,13 @@ function savedAutomaticUpdates(home: string): boolean {
 }
 
 /** failures 2 is the cap the automatic update already honours, so the same version is not installed
- *  again by itself. The record keeps every field it had, except a wait for agents, which this outcome ends. */
+ *  again by itself. The fallback supersedes any deferred wait or check refusal. */
 function recordFallback(failed: string, previous: string | undefined, reason: string): void {
   const home = cotalHomeDirectory(), path = join(home, "update-attempt.json");
   const now = Date.now();
   const existing = readJsonOrEmpty(path);
   delete existing.deferred;
+  delete existing.checkRefusal;
   const automatic = savedAutomaticUpdates(home);
   const back = `Cotal ${failed} did not start, so Cotal went back to ${previous}. `;
   const result = previous === undefined ? `Cotal ${failed} did not start, and Cotal could not go back: ${reason}.`

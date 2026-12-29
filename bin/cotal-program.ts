@@ -2,6 +2,7 @@
 /** The generation-local Node preflight and CLI entry. Reached through the built-ins bootstrap. */
 import { dirname, isAbsolute } from "node:path";
 import { setFlagsFromString } from "node:v8";
+import { useProgramCache } from "./compile-cache.js";
 import { ensureSupportedNode } from "./cotal.js";
 
 // The updater probes this form. Leave usage and invalid-home diagnostics to the dispatcher.
@@ -23,6 +24,8 @@ async function runVersionFlag(): Promise<boolean> {
 ensureSupportedNode();
 setFlagsFromString("--no-maglev");
 setFlagsFromString("--no-concurrent-sparkplug");
+// After the flags, because the compiled code belongs to them, and before everything that is loaded below.
+useProgramCache();
 const emitWarning = process.emitWarning.bind(process) as (...args: unknown[]) => void;
 process.emitWarning = ((warning: unknown, ...rest: unknown[]) => {
   if (warning !== "The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set.") emitWarning(warning, ...rest);

@@ -13,7 +13,10 @@
  * - 2.x: `session.execution.failed` carries `error: { type, message }`, with `type` from OpenCode's
  *   `provider.*` family (measured on 2.2.5: a provider 401 is `provider.auth`, "Missing API key").
  */
-import { reportedCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
+import { reportedCondition, type PresenceConditionCode } from "@cotal-ai/core";
+
+/** Why a turn failed: its condition, whose sentence is also what a workflow turn reports. */
+export type TurnFailure = ReturnType<typeof reportedCondition>;
 
 const OPENCODE1_CONDITIONS: Record<string, PresenceConditionCode> = {
   ProviderAuthError: "auth",
@@ -31,20 +34,20 @@ const OPENCODE2_CONDITIONS: Record<string, PresenceConditionCode> = {
   "provider.internal": "server",
 };
 
-function condition(map: Record<string, PresenceConditionCode>, source: unknown, status: unknown): PresenceCondition {
+function condition(map: Record<string, PresenceConditionCode>, source: unknown, status: unknown): TurnFailure {
   const kind = typeof source === "string" && source ? source : undefined;
   return reportedCondition(kind === undefined ? "failed" : (map[kind] ?? "failed"), { source: kind, status });
 }
 
 /** OpenCode 1.x `session.error` payload → condition. Shape-tolerant: a payload with no name is
  *  still a failed turn, one that cannot say its kind. */
-export function opencode1FailureCondition(error: unknown): PresenceCondition {
+export function opencode1FailureCondition(error: unknown): TurnFailure {
   const e = (typeof error === "object" && error !== null ? error : {}) as { name?: unknown; data?: { statusCode?: unknown } };
   return condition(OPENCODE1_CONDITIONS, e.name, e.data?.statusCode);
 }
 
 /** OpenCode 2.x `session.execution.failed` data → condition. */
-export function opencode2FailureCondition(data: Record<string, unknown> | undefined): PresenceCondition {
+export function opencode2FailureCondition(data: Record<string, unknown> | undefined): TurnFailure {
   const e = (typeof data?.error === "object" && data.error !== null ? data.error : {}) as { type?: unknown; status?: unknown };
   return condition(OPENCODE2_CONDITIONS, e.type, e.status);
 }

@@ -20,7 +20,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { resolveOnPath, trustProject } from "@cotal-ai/workspace";
+import { resolveOnPath, trustProject, windowsAgentPath } from "@cotal-ai/workspace";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import type { ApplicationPathRead } from "../src/connector-inventory.js";
@@ -86,6 +86,19 @@ const routes: Array<[string, (m: Manager, runtime: Runtime) => Launch]> = [
 ];
 
 try {
+  {
+    const installed = "C:\\Users\\owner\\AppData\\Local\\Cotal";
+    const manager = { installed, node: `${installed}\\daemon\\mr\\0123456789abcdef01234567` };
+    const accountNode = "C:\\Tools\\Node";
+    const system = "C:\\Windows\\System32";
+    const realpath = (dir: string) => dir === "C:\\CotalAlias" ? installed : dir;
+    check("a seat without an account Node gets the Manager's copy, and the app's folder in no spelling",
+      windowsAgentPath(`${installed};${system};C:\\CotalAlias;"${installed.toUpperCase()}\\"`, manager, realpath) === `${system};${manager.node}`);
+    check("the account's Node stays before the Manager's copy, also when the service listed both Cotal folders first",
+      windowsAgentPath(`${installed};${manager.node};${system};${accountNode}`, manager, realpath) === `${system};${accountNode};${manager.node}`);
+    check("a path without the app's folder, and a Manager the service doesn't host, change nothing",
+      windowsAgentPath(`${system};${accountNode}`, manager, realpath) === `${system};${accountNode}` && windowsAgentPath(`${installed};${system}`, undefined, realpath) === `${installed};${system}`);
+  }
   program(account, "proof-app");
   for (const [label, route] of routes) {
     const { manager, runtime, spawned, read } = await managerReading([{ path: account }]);
@@ -93,6 +106,16 @@ try {
     await route(manager, runtime)(manager, spec({ PATH: service, HOME: join(root, "home") }));
     check(`${label === "a fresh launch" ? "R1" : "R2"}: ${label} after the application PATH was read gets the service entries, then the account's`,
       JSON.stringify(pathOf(spawned[0])) === JSON.stringify([service, account]), { path: pathOf(spawned[0]) });
+  }
+
+  for (const key of ["Path", "PATH"]) {
+    const { manager, runtime, spawned, read } = await managerReading([{ path: account }]);
+    await read();
+    await routes[0]![1](manager, runtime)(manager, { ...spec({ [key]: service }), ...(key === "Path" ? { headless: true as const } : {}) });
+    const env = spawned[0]?.env ?? {};
+    check(`the ${key} seat gets the refreshed path under its existing key`,
+      env[key] === [service, account].join(delimiter) && Object.keys(env).filter(name => name.toLowerCase() === "path").join() === key,
+      { env });
   }
 
   {
@@ -175,7 +198,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 10;
+const EXPECTED_CHECKS = 15;
 if (passed() + failed() !== EXPECTED_CHECKS) check(`ran ${passed() + failed()} of ${EXPECTED_CHECKS} checks`, false);
 console.log(`seat-launch-path.smoke: ${passed()} passed, ${failed()} failed`);
 finish();

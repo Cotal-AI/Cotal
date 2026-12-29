@@ -72,7 +72,7 @@ export function windowsFolderPermissions() {
       if (!checked) return;
       return {
         key: checked.key, found: checked.found,
-        change: `${checked.found} Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there, except where a file has its own entry. Cotal does not check what is already in the folder. Fix the folder's permissions?`,
+        change: `${checked.found} Afterwards only this account, Windows itself and administrators will have access to this folder and what inherits its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal does not check what is already in the folder. Fix the folder's permissions?`,
         finish: <T extends { step: string; outcome: string; found: string }>(review: string, step: T, stale: () => Error, signal: AbortSignal) =>
           finish(path, checked.key, review, step, stale, signal),
       };

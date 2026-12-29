@@ -587,6 +587,60 @@ if (process.argv[2] === "child-renewal") {
       const last = await ending;
       check("a conversation that is connecting right then is ended once it lets go of its record", waited && last.includes('"serverRevoked":true') &&
         !last.includes(label) && !record(connecting) && !record(beside) && actors.every(actor => footprint(actor) === "terminal") && !await granted(actors[0]!), last);
+      // One that holds its record past the whole sign-out finds the mark before it counts as connected.
+      const signIn = () => { saveIdpSession(home, idpUrl, login); authority.availability.humanSession = true; };
+      const late = "recovery-session-4", lateName = "signed_out_late", markOf = (requestId: string) => `${recordDir(late)}.${requestId}.signed-out`;
+      const provision = () => new Promise<{ ok: boolean; pending?: true; requestId?: string; error?: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, "app-identity", "provision", "--space", space, "--name", lateName, "--session", late, "--events"], { cwd: root, env: childEnv, stdio: ["ignore", "pipe", "inherit"] });
+        let out = "";
+        child.stdout.on("data", (text) => { out += text; });
+        child.once("error", reject);
+        child.once("close", () => { try { resolve(JSON.parse(out)); } catch (error) { reject(error); } });
+      });
+      signIn();
+      const asking = await provision(), approved = asking.requestId!;
+      assert(asking.pending, JSON.stringify(asking));
+      authority.decide(approved, { approve: EMPTY });
+      let letGo!: () => void;
+      authority.availability.heldIssue = new Promise<void>(resolve => { letGo = resolve; });
+      const sent = counts.posts, connectingLate = provision();
+      await until(() => counts.posts > sent, "the approved request wasn't sent");
+      const over = await signOut();
+      const beforeReady = { said: over.includes('"serverRevoked":true') && over.includes(lateName), marked: existsSync(markOf(approved)), record: marked(late) };
+      signIn();
+      letGo();
+      delete authority.availability.heldIssue;
+      const refusedLate = await connectingLate, lateActor = actorOf(late)!;
+      check("a chat that was still connecting when the sign-out ended doesn't connect, also with the account signed in again",
+        beforeReady.said && beforeReady.marked && beforeReady.record === undefined && !refusedLate.ok && refusedLate.error?.includes("signed out while this conversation was connecting") &&
+        record(late)?.state === "creating" && marked(late) === true && !existsSync(markOf(approved)) && await granted(lateActor), { beforeReady, refusedLate });
+      const askingAgain = await provision();
+      check("it is ended first and asks for a new approval", askingAgain.pending && askingAgain.requestId !== approved && footprint(lateActor) === "terminal" && !await granted(lateActor), askingAgain);
+      writeFileSync(markOf(approved), "", { mode: 0o600 });
+      authority.decide(askingAgain.requestId!, { approve: EMPTY });
+      const connectedLate = await provision();
+      check("the mark of the old request says nothing about the new approval", connectedLate.ok && record(late)?.state === "ready" && marked(late) === undefined && actorOf(late) !== lateActor, connectedLate.error);
+      // One saved before its account was recorded is marked too.
+      const unknown = "recovery-session-5", unknownName = "signed_out_unknown", fourth = await gateway([unknown]);
+      assert((await fourth.connect(unknownName, unknown)).id);
+      await stopped(fourth.child);
+      const unknownFile = join(recordDir(unknown), "identity.json"), { proof: _unknownProof, accountKey: _account, ...older } = JSON.parse(readFileSync(unknownFile, "utf8")), unknownActor = actorOf(unknown)!;
+      writeFileSync(unknownFile, JSON.stringify({ ...older, tokenHashOnly: true }), { mode: 0o600 });
+      await signOutIdpSession({ dir: home, idp: idpUrl, local: false, finishHere: AbortSignal.abort() });
+      const unknownMarked = marked(unknown) === true && record(unknown)?.state === "ready" && await granted(unknownActor);
+      signIn();
+      const fifth = await gateway([unknown]), unknownAsked = await fifth.call("cotal_connect", { name: unknownName, context: unknown });
+      check("a conversation whose account wasn't recorded is marked as well, and needs a new approval", unknownMarked && pendingOf(unknownAsked.text) && footprint(unknownActor) === "terminal", unknownAsked.text);
+      await stopped(fifth.child);
+      // The first pass gets no answer in its time. The second has time of its own.
+      const slow = "recovery-session-6", slowName = "signed_out_slow", sixth = await gateway([slow]);
+      assert((await sixth.connect(slowName, slow)).id);
+      await stopped(sixth.child);
+      const slowActor = actorOf(slow)!;
+      retirement.slow = 1;
+      const slowReceipt = await signOut();
+      check("a space that didn't answer in the first pass is asked again with new time", retirement.slow === 0 && slowReceipt.includes('"serverRevoked":true') && !slowReceipt.includes(slowName) &&
+        !record(slow) && footprint(slowActor) === "terminal", slowReceipt);
       restartChecks += checks;
       continue;
     }

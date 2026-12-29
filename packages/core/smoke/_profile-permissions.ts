@@ -9,7 +9,7 @@
  * `endpoint-serve` is unconstructible through `permissionsFor` by design (its rows are emitted only by
  * `mintCreds` behind the §13.1 issuance fence), so it is built through the row builder the mint calls.
  */
-import { permissionsFor, epServeGrantRows, DEV_OWNER, type Profile } from "@cotal-ai/core";
+import { permissionsFor, epServeGrantRows, sessionTransferActor, DEV_OWNER, type Profile } from "@cotal-ai/core";
 
 export const SWEEP_SPACE = "epssweep";
 export const SWEEP_ENDPOINT = "manager";
@@ -91,6 +91,8 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   deployer: via("deployer"),
   "agent-caller": via("agent-caller"),
   "file-sharer": via("file-sharer"),
+  "session-transfer": () => (["in", "out"] as const).map((side) => ({ name: `session-transfer/${side}`, recorded: false,
+    permissions: permissionsFor("session-transfer", SPACE, { ...pr, actor: sessionTransferActor("0".repeat(32), side) }, {}) })),
   "endpoint-serve": () => {
     const g = epServeGrantRows(SPACE, { endpoint: EP, instanceId: IID, epoch: EPOCH, ephemeralCommands: ["ps", "attach"] });
     return [{ name: "endpoint-serve", recorded: false, permissions: { pub: { allow: g.pub }, sub: { allow: g.sub } } }];

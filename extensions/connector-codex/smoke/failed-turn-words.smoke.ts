@@ -11,6 +11,7 @@ import { MeshAgent, takeShowable, type InboxItem } from "@cotal-ai/connector-cor
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { AppServerRpcError } from "../src/app-server.js";
 import type { CodexSupervisorSurface } from "../src/host-surface.js";
+import { hostPresence } from "../src/host-presence.js";
 import { CodexTurnLoop, type TurnLoopDeps } from "../src/host-turn-loop.js";
 
 if (process.platform === "win32") skipSuite("managed Codex agents are POSIX-only");
@@ -260,6 +261,31 @@ for (const cycle of [["20"], ["20", "40"]]) {
   successor.turns.push(...s.turns);
   await successor.dm("task", 2);
   check("the worker of an update that takes over looks into the thread too", successor.prompts.length === 1 && successor.prompts[0]!.includes(GO_ON) && !holds(successor.prompts[0], "task"), successor.prompts);
+}
+{
+  // What the shared presence code reads as the end of a turn, and as why it failed.
+  const s = seat();
+  const writes: unknown[] = [];
+  const mesh = { connected: true, setStatus: async (...write: unknown[]) => { writes.push(write); } };
+  const { safeStatus } = hostPresence(mesh as unknown as MeshAgent);
+  const loop = new CodexTurnLoop({ agent: s.agent, surface: { driver: { busy: false }, isStopping: () => false, isReady: () => true, log: () => {}, onLatchCleared: () => {} } as unknown as CodexSupervisorSurface, safeStatus, safeCondition: async () => {} });
+  const failed = ["idle", undefined, "The model provider refused the request (400)."];
+  loop.completeTurn("failed", true, failed[2]);
+  await sleep(30);
+  check("a failed turn's idle says why it failed", JSON.stringify(writes) === JSON.stringify([failed]), writes);
+  loop.completeTurn("failed", false, failed[2]);
+  await sleep(30);
+  check("so does the idle of a turn the loop did not start", JSON.stringify(writes) === JSON.stringify([failed, failed]), writes);
+  loop.completeTurn("completed", true);
+  await sleep(30);
+  check("a completed turn's idle names no failure", JSON.stringify(writes.at(-1)) === JSON.stringify(["idle", undefined, undefined]), writes);
+  mesh.connected = false;
+  loop.completeTurn("failed", true, failed[2]);
+  await sleep(30);
+  mesh.connected = true;
+  await sleep(700);
+  check("a failed turn that ended while the mesh was away still says why", writes.length === 4 && JSON.stringify(writes[3]) === JSON.stringify(failed), writes);
+  loop.clearErrorRetry();
 }
 finish();
 process.exit(process.exitCode ?? 0);

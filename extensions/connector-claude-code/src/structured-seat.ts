@@ -33,6 +33,14 @@ type Turn = {
   stopped?: () => void;
 };
 
+/** Whether this frame says that Claude Code took the message. It reports the message as `started` at once.
+ *  The copy of the message that it writes too comes only when the model's first answer begins, which can
+ *  take minutes. */
+function took(frame: Frame, uuid: string): boolean {
+  return frame.type === "command_lifecycle" ? frame.command_uuid === uuid && frame.state === "started"
+    : frame.type === "user" && frame.uuid === uuid && frame.isReplay === true;
+}
+
 /** Exactly one native foreground turn, including the interval between stop ack and terminal. */
 export class StructuredSeat implements CommandDispatcher {
   readonly targets: ReadonlySet<CommandTarget> = new Set(["command"]);
@@ -226,7 +234,12 @@ export class StructuredSeat implements CommandDispatcher {
       target.compact.manual = true;
       return;
     }
-    if (frame.type === "user" && frame.uuid === target.uuid && frame.isReplay === true && !target.acknowledged) {
+    // Claude Code has the message, and starts it when a turn that it runs of its own ends.
+    if (frame.type === "command_lifecycle" && frame.command_uuid === target.uuid && frame.state === "queued") {
+      clearTimeout(target.timer);
+      return;
+    }
+    if (!target.acknowledged && took(frame, target.uuid)) {
       this.accept(target);
       return;
     }

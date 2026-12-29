@@ -49,18 +49,22 @@ import {
   eventChannel,
   isDerivedOwner,
   isLinkOperationId,
+  isSessionTransferGrant,
   mintLifecycleUid,
   mkSecretDir,
   parseActorLedgerSource,
   parsePrincipalKey,
   patternInAllow,
   sameManagedGrantCustody,
+  sessionTransferOf,
+  SESSION_TRANSFER_MAX_MS,
   TAGS_CAPABILITY,
   writeSecretFile,
   writeSecretFileAtomic,
   type IssuedSourceRef,
   type ManagedGrantCustody,
   type RunDelegation,
+  type SessionTransferSide,
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
 import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, recordGrantOccurrence } from "./managed-parent-admission.js";
@@ -152,6 +156,10 @@ export interface ActorRow {
   /** Permanent agent and link operation coordinates on a version 2 managed grant. */
   agentUid?: string;
   linkOperationId?: string;
+  /** Set by the enrollment that gave this name out for one side of a saved session's transfer (SPEC 13.22), and by
+   *  nothing else. The name's rights, its end and its cleanup follow this record. A name of that form without it is an
+   *  agent's from before such names were reserved. */
+  sessionTransfer?: { transfer: string; side: SessionTransferSide };
   /** ISO timestamp of the grant (audit). */
   grantedAt: string;
 }
@@ -315,6 +323,22 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
     }
   }
   return out;
+}
+
+/** The managed rows that record a session transfer (SPEC 13.22) whose time is over. The file's name is read first, so a
+ *  large ledger costs one directory read. A row that can't be read is left for the next look. */
+export function endedSessionTransfers(dir: string, now = Date.now()): { owner: string; actor: string; lifecycleUid: string }[] {
+  const d = assertRowSpaceDirectory(dir, "managed-agent");
+  if (!d) return [];
+  let names: string[];
+  try { names = readdirSync(d); } catch (e) { throw grantReadFailure(e); }
+  return names.flatMap((file) => {
+    const [owner, actor] = file.replace(/\.json$/, "").split(".");
+    if (owner === undefined || actor === undefined || sessionTransferOf(actor) === undefined) return [];
+    let row: ActorRow | undefined;
+    try { row = findManagedActor(dir, owner, actor); } catch { return []; }
+    return row?.lifecycleUid !== undefined && !sessionTransferStands(row, now) ? [{ owner, actor, lifecycleUid: row.lifecycleUid }] : [];
+  });
 }
 
 /** Find one row in ONE space, reading only that row's file. Undefined = not granted there. A
@@ -511,6 +535,7 @@ function assertStoredGrant(dir: string, kind: ActorKind, row: Pick<ActorRow, "ow
 function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
   assertRowInputs(row);
   assertNotChatAlias(dir, row.owner, row.actor, "grantActor");
+  if (sessionTransferOf(row.actor) !== undefined) throw new Error(`grantActor: "${row.actor}" is a name of a session transfer, which only the space's host gives out; pick another actor name`);
   if (Object.hasOwn(row, "startChain")) throw new Error("grantActor: an interactive grant cannot carry a startChain");
   if (row.tokenHash !== undefined)
     throw new Error("grantActor: an interactive grant cannot carry an agent token hash - managed-agent rows are written by the spawn path only");
@@ -710,13 +735,14 @@ type ManagedGrantInput = Omit<ActorGrantInput, "custody"> & { tokenHash: string;
  *  with the secret hash and custody REQUIRED — and never shadowing an interactive row. Takes the
  *  managed-grant lock for this one write; a caller that must decide on a read first uses
  *  {@link withManagedGrantTransaction} instead. A strict reduction pinned to the current row and
- *  lifecycle uses the take-away-only writer. Pinned rights-only edits that add and remove
- *  rights are refused. Adding an explicit `spawn` under `admin` or `run` rechecks
- *  admission because `spawn` uses distinct owner-mode grants. */
+ *  lifecycle uses the take-away-only writer. An ordinary edit that adds and removes rights
+ *  checks the whole proposed row against the starter before writing. Adding an explicit `spawn`
+ *  under `admin` or `run` rechecks admission because `spawn` uses distinct owner-mode grants. */
 export function grantManagedActor(dir: string, row: ManagedGrantInput, pluginChannelsEnabled = false, expected?: ActorRow | null): ActorRow {
   return withManagedGrantTransaction(dir, (tx) => {
     if (expected && row.lifecycleUid && row.lifecycleUid === expected.lifecycleUid && row.parent === expected.parent) {
       const current = expectedManagedGrant(dir, { ...row, lifecycleUid: row.lifecycleUid }, expected);
+      if (current.eventPayloads === false && row.eventPayloads === undefined) row = { ...row, eventPayloads: false };
       const cut = pinnedGrantCut(current, row, pluginChannelsEnabled);
       if (cut) return writeManagedRestriction(dir, current, cut);
     } else assertStoredGrant(dir, "managed-agent", row, expected);
@@ -745,15 +771,7 @@ function pinnedGrantCut(current: ActorRow, input: ManagedGrantInput, pluginChann
   if (next.eventPayloads !== undefined && next.eventPayloads !== false)
     throw new EpEnvelopeError("bad-request", "An event payload restriction must be false.");
   if (next.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
-  if (!grantCutWithin(current, next, pluginChannelsEnabled)) {
-    // Admin and run can delegate spawn, but adding the word adds distinct owner-mode rows.
-    if (next.scope.includes("spawn") && !current.scope.includes("spawn") &&
-        (current.scope.includes("admin") || current.scope.includes("run")) &&
-        grantCutWithin({ ...current, scope: [...current.scope, "spawn"] }, next, pluginChannelsEnabled)) return undefined;
-    if (!grantCutWithin(next, current, pluginChannelsEnabled))
-      throw new EpEnvelopeError("permission-denied", "A managed grant edit cannot add and remove rights at the same time.");
-    return undefined;
-  }
+  if (!grantCutWithin(current, next, pluginChannelsEnabled)) return undefined;
   // Mode-dependent cuts still go through admission; enabling split rails can change their reach.
   if (grantCutWithin(next, current, pluginChannelsEnabled) || !grantCutWithin(current, next)) return undefined;
   assertManagedRestriction(current, next);
@@ -781,6 +799,10 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   assertRowInputs(row);
   if (row.scope.includes("agent-skills")) throw new Error("The agent-skills scope is only for a signed-in person.");
   assertNotChatAlias(dir, row.owner, row.actor, "grantManagedActor");
+  const transfer = sessionTransferOf(row.actor), recorded = row.sessionTransfer;
+  if (transfer?.transfer !== recorded?.transfer || transfer?.side !== recorded?.side ||
+      (transfer !== undefined && (row.custody?.kind !== "remote-manager" || !isSessionTransferGrant(transfer.side, row))))
+    throw new Error(`grantManagedActor: "${row.actor}" is a name of a session transfer, which only the space's host gives out; pick another name`);
   if (!/^[0-9a-f]{64}$/.test(row.tokenHash))
     throw new Error("grantManagedActor: tokenHash must be a sha256 hex digest");
   // Custody is checked at runtime as well as by type: an untyped caller must not write a managed
@@ -1196,6 +1218,7 @@ export function ledgerAclResolver(dir: string, links: LinkReader): AclResolver {
           allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish],
         } } } : {}),
       kind: row.kind,
+      ...(row.sessionTransfer !== undefined ? { sessionTransfer: row.sessionTransfer } : {}),
       ...(row.kind === "managed-agent" ? { parentHasRun } : {}),
     };
   };
@@ -1251,6 +1274,12 @@ export function managedActorLedgerDir(dir: string): string {
  *  expiry, so revocation (row deletion) bites a live connection within this window even before
  *  live eviction lands. There is no upstream IdP proof to cap to; this constant is that cap. */
 export const AGENT_BEARER_TTL_SEC = 300;
+
+/** Whether the host still gives a session transfer's name a new credential (SPEC 13.22). The last one ends before the
+ *  longest a transfer lasts, counted from the host's own record. True for every row that records no transfer. */
+export function sessionTransferStands(row: Pick<ActorRow, "sessionTransfer" | "grantedAt">, now = Date.now()): boolean {
+  return row.sessionTransfer === undefined || now < Date.parse(row.grantedAt) + SESSION_TRANSFER_MAX_MS - AGENT_BEARER_TTL_SEC * 1000;
+}
 
 /** Generate a fresh per-agent exchange secret (returned to the spawner ONCE) + its ledger hash. */
 export function newActorToken(): { actorToken: string; tokenHash: string } {
@@ -1336,6 +1365,7 @@ export function ledgerAuthorizeAgentExchange(
     // The leader read yields. Recheck the secret and current row afterwards rather than mint from a stale row.
     return routing().then(({ enabled }) => ledgerAuthorizeAgentExchange(dir, owner, actor, actorToken, enabled));
   }
+  if (!sessionTransferStands(row)) throw new Error("the session transfer this name was given out for has ended");
   assertWithinSpawnerGrant(dir, row, "exchange", routing);
   return {
     owner: row.owner,

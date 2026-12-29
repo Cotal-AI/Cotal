@@ -145,7 +145,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       }
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, updateStopReason("the running Manager check", e), e);
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, updateStopReason("the running Manager check", e), e, "the running Manager check");
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);
@@ -162,7 +162,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
 
   try { await rt.preflightReplacement?.(); }
   catch (error) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "installed daemon preflight refused", error);
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStop(current, "installed daemon preflight refused", error, "installed daemon preflight");
     failUpdate(rt, "installed daemon preflight", c.red(`✗ installed daemon preflight: ${refusal(error)}`));
     return false;
   }

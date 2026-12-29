@@ -21,6 +21,14 @@ test("the list is refused unless every row has a known shape", () => {
     assert.throws(() => parseApps({ apps } as Record<string, unknown>), /unsupported/);
 });
 
+test("no removal is offered for OpenCode, whose uninstaller can leave its program behind", () => {
+  const offers = { update: true, remove: true, removeAfterUpdate: true } as const, version = "2.1.2";
+  const given = [app("opencode", "installed", { ...offers, version }), app("codex", "installed", offers), app("opencode", "installed", { ...offers, package: "cotal-connector-other" })];
+  const [ours, codex, other] = parseApps({ apps: given });
+  assert.deepEqual(ours, app("opencode", "installed", { update: true, version }));
+  assert.deepEqual([codex, other], given.slice(1), "every other row keeps what the service offers");
+});
+
 test("sign-in pages are only https addresses the CLI printed", () => {
   assert.equal(signInUrl("https://claude.ai/oauth/authorize?code=true&state=abc"), "https://claude.ai/oauth/authorize?code=true&state=abc");
   assert.equal(signInUrl("If the browser didn't open, visit: https://auth.openai.com/x \"quoted\""), "https://auth.openai.com/x");
@@ -37,7 +45,7 @@ test("what finished is worked out from what is known now", () => {
   const service = { management: "service" } as const, pi = app("pi", "installed", { title: "Pi" }), codex = app("codex", "signed-in", { title: "Codex" }), hermes = app("hermes", "installed", { title: "Hermes" });
   const cases: [Parameters<typeof finishedMessage>, string][] = [
     [[pi, { did: "installed" }, service], "Pi is installed."],
-    [[codex, { did: "installed", pathAdded: "your user PATH" }, service], "Codex is installed. Cotal added its folder to PATH in your user PATH."],
+    [[codex, { did: "installed", pathAdded: "your user PATH" }, service], "Codex is installed. Cotal added its folder to your user PATH."],
     [[pi, { did: "installed" }, { ...service, wait: "agents-running" }], "Pi is installed. Your spaces can use it once the running agents finish."],
     [[pi, { did: "installed" }, { ...service, wait: "unconfirmed" }], "Pi is installed. Cotal couldn't confirm that the background service can use it. Choose Check again."],
     [[pi, { did: "installed" }, { ...service, wait: "apps-changing" }], "Pi is installed. Your spaces can use it once Cotal is done with the other agent apps."],
@@ -45,7 +53,7 @@ test("what finished is worked out from what is known now", () => {
     [[hermes, { did: "installed" }, { ...service, wait: "agents-running" }], "uv is installed. The background service can’t pick it up while agents are running."],
     [[codex, { did: "updated" }, service], "Codex is updated."],
     [[codex, { did: "signed in" }, service], "Codex is signed in."],
-    [[codex, { did: "signed in", pathAdded: "your user PATH" }, { management: "local" }], "Codex is ready. Cotal added its folder to PATH in your user PATH."],
+    [[codex, { did: "signed in", pathAdded: "your user PATH" }, { management: "local" }], "Codex is ready. Cotal added its folder to your user PATH."],
     [[codex, { did: "signed in", found: true }, service], "Codex is ready."],
     [[codex, { did: "signed in", found: true }, { management: "other-copy", owner: { kind: "cli" } }], "Codex is signed in."],
     [[codex, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in. Your spaces can use it once the running agents finish."],
@@ -53,7 +61,7 @@ test("what finished is worked out from what is known now", () => {
     // Something is in the way of its agents, for sure or maybe, so nothing is promised.
     ...[{ reason: "x", setting: "windows-developer-mode" as const }, { reason: "x" }].flatMap(obstacle => [
       [[{ ...codex, obstacle }, { did: "signed in" }, { management: "local" }], "Codex is signed in."],
-      [[{ ...codex, obstacle }, { did: "signed in", found: true, pathAdded: "your user PATH" }, service], "Codex is signed in. Cotal added its folder to PATH in your user PATH."],
+      [[{ ...codex, obstacle }, { did: "signed in", found: true, pathAdded: "your user PATH" }, service], "Codex is signed in. Cotal added its folder to your user PATH."],
       [[{ ...codex, obstacle }, { did: "signed in" }, { ...service, wait: "agents-running" }], "Codex is signed in."],
       [[{ ...codex, obstacle }, { did: "chats" }, service], "Codex is set up for your chats."],
     ] as [Parameters<typeof finishedMessage>, string][]),
@@ -105,7 +113,7 @@ test("a row says when Cotal uses the desktop app's copy, and when it can't tell 
 
 test("an app whose agents can't start on this system offers nothing, installed or not", () => {
   const jcode = app("jcode", "missing", { title: "Jcode", unmanaged: "never" }), hermes = app("hermes", "missing", { title: "Hermes", unmanaged: "terminal" });
-  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows."], [hermes, "On Windows, Cotal can't start Hermes agents. Start them yourself in a terminal."]] as [AgentApp, string][])
+  for (const [row, text] of [[jcode, "Cotal can't run Jcode agents on Windows. The other apps in this list don't need it."], [{ ...jcode, state: "installed", version: "1.11.7" }, "Cotal can't run Jcode agents on Windows. The other apps in this list don't need it."], [hermes, "On Windows, Cotal can't start Hermes agents. Start them yourself in a terminal."]] as [AgentApp, string][])
     assert.deepEqual(appStatus(row, "win32"), { tone: "off", text });
   assert.equal(appStatus({ ...jcode, unmanaged: undefined }, "win32").action?.kind, "install", "control");
   assert.equal(suggestedApp([jcode, hermes]), undefined, "and it is never the one to begin with");

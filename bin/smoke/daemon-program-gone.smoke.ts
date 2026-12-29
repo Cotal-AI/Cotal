@@ -133,11 +133,25 @@ await cell("a package folder that is there without its program is broken, not re
 await cell("a package that npm is replacing is not removed: its old folder stands beside the empty place until npm is done", () => {
   take(); mkdirSync(modules, { recursive: true });
   assert.equal(packageRemoved(program), "gone");
-  const retired = join(modules, ".cotal-ai-Ab12Cd34");
-  mkdirSync(retired);
+  const retired = join(modules, ".cotal-ai-Ab12Cd34"), its = join(retired, "package.json"), old = join(retired, "dist", "cotal.js");
+  mkdirSync(join(retired, "dist"), { recursive: true }); writeFileSync(its, "{}"); writeFileSync(old, "x");
   assert.equal(packageRemoved(program), "unread");
+  rmSync(its);
+  assert.equal(packageRemoved(program), "unread", "its program alone may still come back");
+  rmSync(old); writeFileSync(its, "{}");
+  assert.equal(packageRemoved(program), "unread", "and so may its package.json");
   rmSync(retired, { recursive: true });
   assert.equal(packageRemoved(program), "gone", "control: without it the package is removed");
+});
+
+await cell("a package that npm removed while its service ran is removed, although npm left the files that were open", () => {
+  take(); mkdirSync(modules, { recursive: true });
+  const left = join(modules, ".cotal-ai-Ab12Cd34"), open = join(left, "node_modules", "@cotal-ai", "workspace", "build", "Release", "win32-x64");
+  mkdirSync(open, { recursive: true }); writeFileSync(join(open, "creation.node"), "x");
+  assert.equal(packageRemoved(program), "gone");
+  lay();
+  assert.equal(packageRemoved(program), "there", "and npm can put the package back beside it");
+  take(); rmSync(left, { recursive: true });
 });
 
 await cell("a broken but present program is there, so the question stays", () => {
@@ -275,9 +289,11 @@ await cell("the plan names agents that stop, and an inventory that can't be read
 });
 
 await cell("the sentence after a move names what was done, that the choices stayed and the way back, and a move of another kind keeps its words", () => {
-  const said = movedSaid(true, "1 space was kept.");
+  const said = movedSaid(true, 1);
   assert.equal(said, "The copy of Cotal that ran the background service was removed, so this app runs it now. 1 space was kept. Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings.");
-  assert.equal(movedSaid(false, "1 space was kept."), "This app now runs the background service. 1 space was kept.", "as before");
+  assert.equal(movedSaid(false, 1), "This app now runs the background service. 1 space was kept.", "as before");
+  assert.equal(movedSaid(false, 2, " acme is held."), "This app now runs the background service. 2 spaces were kept. acme is held.");
+  assert.equal(movedSaid(true, 0), said.replace("1 space was kept.", "Your spaces were kept."), "a service that didn't answer named none, and none is lost");
 });
 
 rmSync(root, { recursive: true, force: true });

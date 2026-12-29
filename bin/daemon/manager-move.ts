@@ -13,6 +13,7 @@ import type { HostedManager } from "./protocol.js";
 import { ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { createCustodiedMover, readBlockingCustodiedSleepers } from "./manager-move-custodied.js";
+import { clearMoveNote, pruneMoveNote } from "./manager-move-note.js";
 
 export const MOVE_QUIET_MS = 60_000;
 const MOVE_RETRY_MS = 300_000;
@@ -141,12 +142,6 @@ export async function awaitMove(l: Live, ms = MOVE_WAIT_MS): Promise<boolean> {
   finally { clearTimeout(timer); }
 }
 
-/** Why a kept Manager is not moving, as its `next` line, shown only while that same Manager still answers. */
-export function moveNote(l: Live): { next?: string } {
-  const note = l.moveBlock;
-  return note && note.pid === l.child?.pid && l.view.state === "answering" ? { next: note.next } : {};
-}
-
 export type MoverDeps = {
   now?: () => number;
   version: string;
@@ -193,11 +188,13 @@ export function createIdleMover(d: MoverDeps) {
   const clock = d.now ?? Date.now;
   const custodied = createCustodiedMover(d, clock, quietPeriod);
   return async (l: Live, child: ManagerChild, current: () => boolean): Promise<void> => {
+    if (l.child !== child) return;
     const space = l.view.space, instance = l.view.instanceId;
     const rows = l.agents?.state === "read" ? l.agents.agents : undefined;
-    if (!d.enabled || !(child instanceof ManagerUnit) || child.version === d.version || !instance || l.view.state !== "answering" || l.starting || !rows) {
+    const candidate = d.enabled && child instanceof ManagerUnit && child.version !== d.version && !!instance;
+    pruneMoveNote(l, d.notify, clock(), candidate ? undefined : "none");
+    if (!candidate || l.view.state !== "answering" || l.starting || !rows) {
       l.quiet = undefined;
-      l.moveBlock = undefined;
       return;
     }
     if (rows.length > 0 || (readSleepers(d.root(space), space) === "some" && readBlockingCustodiedSleepers(d.root(space), space) === "none")) {
@@ -208,15 +205,18 @@ export function createIdleMover(d: MoverDeps) {
     const seen: { work?: HostedGenerationWork } = {};
     const inspect = async () => (seen.work = await d.generationCall(child, randomUUID(), "inspect"));
     const idle = await hostsNothing({ status: () => d.probe(l, instance), inspect, sleepers });
+    if (l.child !== child) return;
     if (!idle && seen.work?.workflowsActive === true && seen.work.seats === 0) {
       await custodied(l, child, current);
       return;
     }
-    if (!idle) l.moveBlock = undefined;
     const now = clock();
+    // A non-idle result does not tell us whether a custodied move is still possible.
+    pruneMoveNote(l, d.notify, now, !idle && l.moveBlock?.kind !== "custodied" ? "none" : undefined);
     if (l.quietAt !== undefined && now - l.quietAt > QUIET_GAP_MS) l.quiet = undefined;
     l.quietAt = now;
     if (!current() || !(l.quiet ??= quietPeriod()).observe(idle, now) || now < (l.moveRetryAt ?? 0)) return;
+    clearMoveNote(l, d.notify);
     l.quiet = undefined;
     const attempt = randomUUID();
     // Only a mover that closed the fence releases it. Until then the Manager's flags belong to whoever set them.
@@ -258,9 +258,11 @@ export function createIdleMover(d: MoverDeps) {
         },
         abort,
       });
-      l.moveBlock = result.state === "kept" && result.blocked
-        ? { pid: child.pid, next: `The Manager was not moved to the installed version. ${d.reason(result.reason)} The background service checks again in ${MOVE_RETRY_MS / 60_000} minutes.` } : undefined;
       l.moveRetryAt = result.state === "kept" ? clock() + MOVE_RETRY_MS : undefined;
+      if (result.state === "kept" && result.blocked && l.child === child && l.moveRetryAt !== undefined) {
+        l.moveBlock = { child, kind: "idle", until: l.moveRetryAt,
+          next: `The Manager was not moved to the installed version. ${d.reason(result.reason)} The background service checks again in ${MOVE_RETRY_MS / 60_000} minutes.` };
+      }
     } catch (error) {
       l.moveRetryAt = clock() + MOVE_RETRY_MS;
       if (l.child === child) { await abort(); void d.refresh(space).catch(() => {}); }

@@ -1,8 +1,8 @@
 import { dirname, join } from "node:path";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, type DaemonRequest, type DaemonResponse, type DaemonStatus, type ServiceConnectionResult } from "./protocol.js";
 
-export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7];
-export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7];
+export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8];
+export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3, 4, 5, 6, 7, 8];
 export const MANAGER_START_ADMISSION_PROTOCOL = 2;
 export const LOGOUT_REVIEW_PROTOCOL = 3;
 export const SERVICE_DISCONNECT_REVIEW_PROTOCOL = 4;
@@ -10,8 +10,13 @@ export const REQUEST_DISCONNECT_PROTOCOL = 5;
 export const ACCOUNT_DISCONNECT_PROTOCOL = 6;
 /** An older worker turns the space off, whatever else has happened to it. */
 export const TAKE_BACK_PROTOCOL = 7;
+export const DAMAGED_SIGN_IN_PROTOCOL = 8;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "daemon-retain-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" | "daemon-handoff" | "ack" }>;
+
+/** A sign-in and a look at a sign-out end with the request that asked for them. A sign-out that stops agents is told to its end. */
+export const endsWithItsRequest = (request: { readonly op: string }): boolean =>
+  request.op === "agent-app-sign-in" || request.op === "agent-app-sign-out" && "check" in request;
 
 export interface WorkerConnection {
   readonly write: (frame: DaemonResponse) => Promise<void>;
@@ -73,6 +78,7 @@ export function negotiateDaemonWorkerProtocol(owner: readonly number[], worker: 
 export const workerSocketPath = (socket: string) => join(dirname(socket), "worker.sock");
 
 export function workerRequestMutates(request: WorkerRequest): boolean {
+  if (request.op === "agent-app-sign-out" && "check" in request) return false;
   switch (request.op) {
     case "agent-app-versions":
     case "agent-apps":
