@@ -740,7 +740,7 @@ export class SeatStart {
       const err = lifecycleBlocked("failed-precondition",
         `the name "${identityName}" is reserved pending retirement: its previous agent's despawn started that lifecycle's teardown (footprint + standing-authority revoke + auth-side retirement), and the name frees only when all of it completes${held.lastError !== undefined ? ` (last attempt: ${held.lastError})` : ""}. NEXT: wait a moment and retry this spawn (retrying re-drives the whole teardown), or pick another name.`,
         { blockedOp: "retirement", opId: held.opId, remedy: "retry" });
-      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details };
+      return { ok: false, error: renderLifecycleBlocked(err.message, err), details: err.details, data: { heldName: identityName } };
     }
     // A manifest `continuity: exact` agent reopens the session this manager last bound to its
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact

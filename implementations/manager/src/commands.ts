@@ -52,6 +52,7 @@ import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { endpointDeregisterAction } from "./operator-deregister.js";
 import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./launch.js";
+import { startOwnAgents, type OwnStart } from "./own-starts.js";
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
@@ -957,66 +958,31 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     publishServiceStartup(serviceStartupPath(service.context), { phase: "manager-serving", ...service.context });
     disposeObserver = armManagerServiceObserver(mgr, service);
   }
-  // Declarative boot: bring up each rostered agent through the same spawn path as a detached spawn.
-  // A failed entry is logged but non-fatal — healthy agents stay up and the operator can
-  // fix the roster without the supervisor crash-looping.
-  for (const entry of roster) {
-    const reply = await mgr.startAgent(entry);
-    // Log the spawned IDENTITY (the persona's name:), which can differ from entry.name (the file ref).
-    const spawned = (reply.data as { name?: string } | undefined)?.name ?? entry.name;
-    if (reply.ok) console.log(c.green(`✓ started ${c.bold(spawned)}`) + c.dim(` (${entry.agent})`));
-    else console.error(c.red(`✗ ${entry.name}: ${reply.error}`));
-  }
-  // Pre-spawn teammates the manager owns (e.g. the demo's david/sven), so they're despawnable.
-  // Stagger them: wait for each to register presence before launching the next, so several heavy
-  // Claude cold-starts don't boot simultaneously and spike memory. The last one needs no wait.
-  if (v.spawn) {
-    const names = v.spawn.split(",").map((s) => s.trim()).filter(Boolean);
-    for (let i = 0; i < names.length; i++) {
-      const ref = names[i];
-      const reply = await mgr.startByName(ref);
-      if (!reply.ok) {
-        console.error(c.red(`✗ couldn't spawn ${ref}: ${reply.error ?? "unknown error"}`));
-        continue;
-      }
-      // The peer joins under its persona's name: (the spawned identity), which may differ from the
-      // ref filename — wait on (and log) THAT, or staggering blocks the full timeout on a name that
-      // never appears (e.g. ref review-critic → identity socrates).
-      const spawned = (reply.data as { name?: string } | undefined)?.name ?? ref;
-      console.log(c.green(`✓ spawned ${spawned}`));
-      if (i < names.length - 1) {
-        const joined = await mgr.waitForPresence(spawned);
-        console.log(c.dim(joined ? `  ${spawned} joined; starting next` : `  ${spawned} still starting; continuing`));
-      }
-    }
-  }
-  // Declarative manifest boot (`cotal up -f` / `spawn -f`): materialize each resolved agent's
-  // transient persona, then spawn it with its resolved ACLs/identity. Staggered like `--spawn` so
-  // heavy cold-starts don't pile up. A failed entry is logged, non-fatal — healthy agents stay up.
-  if (launchSpec) {
-    const root = managerRoot;
-    for (let i = 0; i < launchSpec.agents.length; i++) {
-      const la = launchSpec.agents[i];
-      let configPath: string;
-      try {
-        configPath = materializePersona(root, launchSpec.runId, la);
-      } catch (e) {
-        console.error(c.red(`✗ ${la.name}: ${rejectionText(e)}`));
-        continue;
-      }
-      const reply = await mgr.startAgent(launchAgentToStartOpts(la, configPath, launchSpec.owner, launchSpec.runId));
-      if (!reply.ok) {
-        console.error(c.red(`✗ ${la.name}: ${reply.error}`));
-        continue;
-      }
-      const spawned = (reply.data as { name?: string } | undefined)?.name ?? la.name;
-      console.log(c.green(`✓ launched ${spawned}`) + c.dim(` (${la.agent})`));
-      if (i < launchSpec.agents.length - 1) {
-        const joined = await mgr.waitForPresence(spawned);
-        console.log(c.dim(joined ? `  ${spawned} joined; starting next` : `  ${spawned} still starting; continuing`));
-      }
-    }
-  }
+  // Every agent the Manager starts by itself goes through the same spawn path as a detached spawn. A failed entry is
+  // logged but non-fatal, so healthy agents stay up and the operator can fix it without the supervisor crash-looping.
+  await startOwnAgents([
+    ...roster.map((entry): OwnStart => ({
+      ref: entry.name, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
+      started: (name) => c.green(`✓ started ${c.bold(name)}`) + c.dim(` (${entry.agent})`), refused: (error) => `${entry.name}: ${error}`,
+    })),
+    // Pre-spawn teammates the manager owns (e.g. the demo's david/sven), so they're despawnable.
+    ...(v.spawn ? v.spawn.split(",").map((s) => s.trim()).filter(Boolean) : []).map((ref): OwnStart => ({
+      ref, stagger: true, start: (identity) => identity === undefined ? mgr.startByName(ref) : mgr.startAgent({ name: ref, identity }),
+      started: (name) => c.green(`✓ spawned ${name}`), refused: (error) => `couldn't spawn ${ref}: ${error ?? "unknown error"}`,
+    })),
+    // Declarative manifest boot (`cotal up -f` / `spawn -f`): materialize each resolved agent's
+    // transient persona, then spawn it with its resolved ACLs/identity. Its declared name is never numbered.
+    ...(launchSpec?.agents ?? []).map((la): OwnStart => ({
+      ref: la.name, stagger: true,
+      start: async () => {
+        let configPath: string;
+        try { configPath = materializePersona(managerRoot, launchSpec!.runId, la); }
+        catch (e) { return { ok: false, error: rejectionText(e) }; }
+        return mgr.startAgent(launchAgentToStartOpts(la, configPath, launchSpec!.owner, launchSpec!.runId));
+      },
+      started: (name) => c.green(`✓ launched ${name}`) + c.dim(` (${la.agent})`), refused: (error) => `${la.name}: ${error}`,
+    })),
+  ], (name) => mgr.waitForPresence(name));
   await new Promise<void>(() => {});
 }
 
