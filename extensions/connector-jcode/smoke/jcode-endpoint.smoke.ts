@@ -975,6 +975,26 @@ for (const started of [false, true]) {
   await tick();
 }
 
+for (const finishes of [true, false]) {
+  // A seat that stops ends its terminal first, for up to two seconds, with the connection still open.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("runs while the seat stops");
+  void s.drive();
+  await tick();
+  s.stop();
+  if (finishes) s.client.sent[0]?.finish();
+  else s.client.sent[0]?.cut();
+  await tick(50);
+  if (finishes) {
+    check("a turn that finishes while the seat stops has answered its message", s.waiting().length === 0, s.waiting());
+    check("and ends as done", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["idle"]), s.statuses);
+  } else {
+    check("a turn whose connection closes while the seat stops leaves its message", s.waiting().join() === "runs while the seat stops", s.waiting());
+    check("and says that it failed", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
+  }
+}
+
 for (const has of [true, false]) {
   // A terminal that is left running finds the new server and takes the session from the connector.
   const replacement = new FakeClient();

@@ -291,7 +291,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   // 95 seconds while a swallowed run stayed open, which recreates the starvation #1233 is about.
   // An object is not a thenable, so it crosses both async boundaries as a value and runPrompt
   // awaits the turn outside the gate.
-  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number }> => {
+  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; done(): boolean; ownSend: number }> => {
     const { turnIds } = prompt;
     // Read before this send exists: while a lapsed send is still open, an acknowledgement may
     // be that send's, and it cannot prove the Harness took these run turns.
@@ -301,7 +301,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (hostState.stopping || !agent.claimTurns(turnIds))
       throw new Error("the once task ended, or the seat began stopping, while its send waited at the dispatch gate; nothing was sent");
     const ownSend = ++hostState.plainSends;
-    const dispatched = startRun(turnClient, hostState, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
+    const { turn: dispatched, done } = startRun(turnClient, hostState, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
     // raced below; the handle returned from this gate is what actually reports it.
     dispatched.catch(() => {});
@@ -353,7 +353,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // request, so the debt clears itself on the ordinary path. It is not a timeout standing in
     // for a proof.
     if (!acknowledgedHere) oweAcceptanceDebt(dispatched);
-    return { dispatched, ownSend };
+    return { dispatched, done, ownSend };
   };
 
   /** Run one prompt as a host-owned turn. The caller holds `driving`, and the turn's end releases it. */
@@ -378,15 +378,15 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // retry it.
       hostState.pendingKickoff = undefined;
       hostState.hostRun = true;
-      const { dispatched: runTurn, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
+      const { dispatched: runTurn, done, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
       ownSend = sent;
       await runTurn;
       if (!replaced()) closeEventRun();
       await events?.settled();
-      // The SDK's event iterator returns normally when its socket closes. That is not a successful
-      // turn: the model may never have received the injection, so preserving the inbox batch is the
-      // only safe outcome. The reconnect path redrives it after it reattaches the owned session.
-      if (hostState.stopping || hostState.reconnecting || hostState.client !== turnClient)
+      // The SDK's event iterator returns normally when its socket closes. That is not a successful turn: the model may
+      // never have received the injection, so the inbox batch stays, and the reconnect path redrives it. A seat that
+      // stops keeps its connection while its terminal ends, so a turn can still finish then.
+      if ((hostState.stopping && !done()) || hostState.reconnecting || hostState.client !== turnClient)
         throw new Error("Jcode Harness connection closed during the turn; leaving the inbox batch unacknowledged");
       prompt.accepted?.();
       // A directed DM can be accepted into Jcode's persistent soft-interrupt queue while this run is
