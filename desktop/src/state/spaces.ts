@@ -9,7 +9,7 @@ import { ADD_QUESTION, APP_RETRY_COPY, MOVE_QUESTION, REMOVAL_QUESTION, ROW_COPY
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
 import type { Fixes } from "./fixes";
-import type { Service } from "./service";
+import { instanceOf, type Service } from "./service";
 
 /** What the person is asked on a space's row before it changes. The yes counts for what the question showed and nothing else. */
 export type SpaceQuestion =
@@ -74,6 +74,8 @@ export class Spaces extends Store<SpacesState> {
   /** The accounts were asked for their lists, by the window or by the person. */
   private begun = false;
   private leftOpen = NOTHING_OPEN;
+  /** The run of the service that the last refresh failed under. */
+  private failedUnder: string | undefined;
   /** How it stands with the list of each account that is signed in. A sign-out ends the record, so an answer to what was asked before that counts
    *  for nobody. `owed`: nobody has asked since the account's host was last away. `given`: it gave its list the last time. */
   private readonly lists = new Map<string, { owed: boolean; given: boolean }>();
@@ -112,6 +114,14 @@ export class Spaces extends Store<SpacesState> {
     return list;
   }
 
+  /** Whether another run of the service answers since the last refresh failed. The failure says nothing about that one, so it is asked once. */
+  private replaced(): boolean {
+    const { phase, status } = this.service.get();
+    if (this.failedUnder === undefined || phase !== "ready" || instanceOf(status) === this.failedUnder) return false;
+    this.failedUnder = undefined;
+    return true;
+  }
+
   private owes(account: ComputerAccount): boolean { return !isAway(account) && this.list(account).owed; }
 
   /** What the page says about the refresh and what it could read on this computer. */
@@ -143,7 +153,7 @@ export class Spaces extends Store<SpacesState> {
   /** Read the saved lists, or with `refresh` ask the accounts for them first. A failure is said on the page and changes nothing. */
   async load(refresh: boolean, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
-    const n = ++this.asked, accounts = refresh ? this.signedIn() : [], whose = refresh ? this.signIns() : undefined, lists = accounts.map(account => Object.assign(this.list(account), { owed: isAway(account) }));
+    const n = ++this.asked, run = instanceOf(this.service.get().status), accounts = refresh ? this.signedIn() : [], whose = refresh ? this.signIns() : undefined, lists = accounts.map(account => Object.assign(this.list(account), { owed: isAway(account) }));
     const answered = (given: boolean) => { for (const list of lists) list.given = given; };
     if (refresh) {
       this.begun = true;
@@ -159,6 +169,7 @@ export class Spaces extends Store<SpacesState> {
       const read = savedSpaces(result.spaces), partial = Number(result.unreadable) > 0, before = this.get();
       if (refresh) {
         answered(everyAccountAnswered(result));
+        this.failedUnder = undefined;
         this.leftOpen = { whose: unreadLists(result), taken: collisionNotice(result) };
       }
       this.set({
@@ -183,8 +194,10 @@ export class Spaces extends Store<SpacesState> {
       this.leftOpen = { whose: whose?.length ? whose : [""], taken: "",
         whole: `${unseen ? "Cotal stopped waiting before the refresh ended." : "Your spaces couldn't be refreshed."} The list may be out of date.` };
       this.tell();
+      if (!signal?.aborted) this.failedUnder = run;
       // It may have saved a newer list before it ended.
       if (unseen) await this.load(false);
+      if (this.replaced()) await this.load(true, signal);
     } finally { if (refresh) this.set({ asking: this.get().asking - 1 }); }
   }
 
@@ -215,7 +228,8 @@ export class Spaces extends Store<SpacesState> {
     this.tell();
     const signedIn = this.signedIn(), names = signedIn.map(nameOf);
     for (const name of this.lists.keys()) if (!names.includes(name)) this.lists.delete(name);
-    for (const account of signedIn) if (isAway(account)) this.list(account).owed = true;
+    const again = this.replaced();
+    for (const account of signedIn) if (again || isAway(account)) this.list(account).owed = true;
     for (const space of Object.keys(this.get().attempts)) this.settle(space);
     // That a space didn't connect is over once its row says how it goes on.
     for (const row of spaceRows(status, this.get().catalog)) {
