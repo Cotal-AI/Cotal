@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, chownSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
-import { protectedResolvedDirectory, win32ProcessBinding } from "@cotal-ai/workspace";
+import { assertSystemdSourceDirectory, createSystemdPrivateHome } from "@cotal-ai/cli/service-systemd-files";
+import { isCommandFailure, protectedResolvedDirectory, win32ProcessBinding } from "@cotal-ai/workspace";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { hardenPrivate } from "@cotal-ai/core";
 
@@ -165,7 +166,6 @@ require('node:module').syncBuiltinESMExports();\n`);
     const closed = once(bridge, "close");
     bridge.stdin.end(`${JSON.stringify({ op: "repair-apply", digest: folder(privateGroup).digest, consent: ["fix-file-access"] })}\n`);
     try {
-      const { existsSync } = await import("node:fs");
       for (const deadline = Date.now() + 10_000; !existsSync(marker);) {
         assert.ok(Date.now() < deadline, "bridge did not reach the lock");
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -244,9 +244,46 @@ require('node:module').syncBuiltinESMExports();\n`);
   check("a confined app names them the same way", named(plan({ ...native, SNAP: "/snap/cotal" }))?.found === named(two)?.found);
   assert.equal(spawnSync("/bin/sh", ["-c", command!]).status, 0);
   check("the command works as it is printed", mode(systemd) === 0o755 && mode(config) === 0o755 && !folder(plan(native)) && !named(plan(native)));
+
+  // `mkdir -p` under umask 0002, as on Ubuntu: both folders can be written by this account's own group. Nothing above them is closed.
+  const own = join(units, "cotal-service", `cotal-${"a".repeat(64)}`);
+  const answer = (way: () => void) => {
+    try { way(); return "passes"; }
+    catch (error) { if (!isCommandFailure(error)) throw error; return `${error.code}: ${error.remedy}`; }
+  };
+  const look = () => answer(() => assertSystemdSourceDirectory(units)), write = () => answer(() => createSystemdPrivateHome(units, own));
+  const refuses = (what: string, command: string, open = units) => {
+    const looked = look(), wrote = write(), found = named(plan(native))?.found ?? folder(plan(native))?.found;
+    check(`${what}: the look before a set-up refuses the service's folder with the command`, looked === `PERMISSION_DENIED: ${command}`, looked);
+    check(`${what}: the write refuses it too and makes nothing`, wrote === looked && !existsSync(dirname(own)), wrote);
+    check(`${what}: the app names it`, found?.startsWith(`${open} gives `) === true, found);
+  };
+  for (const path of [systemd, units]) chmodSync(path, 0o775);
+  const path = process.env.PATH, all = native.PATH;
+  process.env.PATH = native.PATH = tools;
+  refuses("a group whose members can't be read", `chmod g-w ${units} ${systemd}`);
+  process.env.PATH = path; native.PATH = all;
+  check("the look before a set-up takes a folder that only this account's own group can change", look() === "passes", look());
+  check("the app says nothing about it", !folder(plan(native)) && !named(plan(native)));
+  const wrote = write();
+  check("the write takes it too, and Cotal's own two folders in it are closed", wrote === "passes" && mode(own) === 0o700 && mode(dirname(own)) === 0o700, wrote);
+  chmodSync(dirname(own), 0o750); rmdirSync(own);
+  check("a folder of Cotal's own that others can open is refused", write().startsWith("PERMISSION_DENIED") && !existsSync(own));
+  rmdirSync(dirname(own));
+  chmodSync(units, 0o777);
+  refuses("everybody", `chmod go-w ${units}`);
   chmodSync(units, 0o775);
-  check("a group that can write the service's folder is named as that", named(plan(native))?.found.startsWith(`${units} gives the people in its group write access. Cotal can't start its background service until`) === true);
-  chmodSync(units, 0o755);
+  if (shared !== undefined) {
+    chownSync(units, uid, shared);
+    refuses("a shared group", `chmod g-w ${units}`);
+    chownSync(units, uid, gid);
+  } else console.log("SKIP shared group at the service's folder: account has no supplementary group");
+  const listed = spawnSync("setfacl", ["-m", "u:0:rx", units], { encoding: "utf8", timeout: 5_000 });
+  if (listed.status === 0) {
+    assert.equal(mode(units), 0o775);
+    refuses("an access list", `chmod g-w ${units}`);
+  } else console.log("SKIP access list at the service's folder: setfacl did not set one");
+  for (const path of [systemd, units]) chmodSync(path, 0o755);
   renameSync(systemd, `${systemd}-real`); symlinkSync(`${systemd}-real`, systemd);
   const linked = plan(native);
   check("a link on the way to the service's file is named, and no command is made up for it", !folder(linked) && linked.steps.length === 1

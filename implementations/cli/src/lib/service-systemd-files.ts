@@ -4,10 +4,12 @@ import { dirname, isAbsolute, relative, sep } from "node:path";
 import { ensureDirNoSymlink, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { CommandFailure, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
 
+/** Who else may write an ordinary folder is the shared rule's to say: it accepts group write only for this account's own private group,
+ *  or below a folder that nobody else can enter. Cotal's own folders (`privateState`) are closed for everybody else. */
 function ownedDirectory(path: string, privateState = false): void {
-  const privateAncestor = protectedLocalDirectory(path);
+  protectedLocalDirectory(path);
   const stat = lstatSync(path);
-  if (process.getuid === undefined || !stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & (privateState ? 0o077 : privateAncestor ? 0o002 : 0o022)) !== 0) throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} is not a folder of this account that only it can change; no unit file was published`, { target: { path } });
+  if (process.getuid === undefined || !stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & (privateState ? 0o077 : 0o002)) !== 0) throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} is not a folder of this account that only it can change; no unit file was published`, { target: { path } });
 }
 
 /** Check the unit directory without creating it. Missing descendants are allowed only beneath
