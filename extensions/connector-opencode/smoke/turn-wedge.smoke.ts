@@ -10,12 +10,15 @@
  *   2. that turn completes (session.idle);
  *   3. quiet channel traffic remains pull-only across native prompts and is consumed by cotal_inbox;
  *   4. repeated cotal_inbox pulls do not repeat the quiet item;
- *   5. a directed DM that auto-drives and errors is retried after a bounded delay;
+ *   5. a directed DM that auto-drives and errors is retried after a bounded delay, and not repeated
+ *      when the session holds it;
  *   5a. a focus @mention wake is re-armed after its turn fails, and NOT re-driven after a user
  *       interrupt of that wake's turn (#715);
  *   6. a HUMAN turn still clears busy, then a second normal channel message MUST drive a turn
  *      (prompt_async #2) — the original wedge fix still holds;
  *   7. a user interrupt consumes the surfaced peer batch instead of redriving it;
+ *   7a. OpenCode closing the project ends neither the seat nor its messages: no prompt goes out until
+ *      the plugin is loaded again, and a turn cut with the project is retried;
  *   8. sustained failure exercises the error-retry backoff itself: the delay doubles, one timer
  *      exists at a time, a 30s ceiling holds, recovery resets the delay, and a stop landing while
  *      a retry is pending submits nothing.
@@ -32,6 +35,7 @@ import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parseP
 import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { connect as rawConnect } from "@nats-io/transport-node";
 import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { AgentProject } from "../src/agent-project.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await freePort();
@@ -53,6 +57,9 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 
 // A fake OpenCode HTTP server: hand the plugin a session id and record every turn it drives.
 const prompts: { id: string; body: unknown; at: number }[] = [];
+// The texts of the user messages the session keeps, a failed turn's among them, and whether it can be read.
+const session1 = { kept: [] as string[], readable: true, statusReads: 0 };
+const GO_ON = "is already in this conversation, so it is not repeated. Go on where it stopped.";
 const oc = createHttpServer((req, res) => {
   if (req.headers.authorization !== auth) {
     res.writeHead(401).end();
@@ -68,9 +75,16 @@ const oc = createHttpServer((req, res) => {
     }
     if (req.method === "POST" && req.url === `/session/${SID}/prompt_async`) {
       prompts.push({ id: SID, body: raw ? JSON.parse(raw) : undefined, at: Date.now() });
+      session1.kept.push(promptText(prompts.at(-1)));
       res.writeHead(204).end();
       return;
     }
+    if (req.method === "GET" && req.url === `/session/${SID}/message` && session1.readable) {
+      res.writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify(session1.kept.map((text, i) => ({ info: { id: `msg_${i}`, role: "user" }, parts: [{ type: "text", text }] }))));
+      return;
+    }
+    if (req.url === "/session/status") session1.statusReads++;
     res.writeHead(404).end();
   });
 });
@@ -222,7 +236,8 @@ try {
   await sleep(200);
   check("directed error retry is not immediate", prompts.length === 3, prompts);
   await waitForPrompts(4);
-  check("directed DM retries after session.error", prompts.length === 4 && promptText(prompts[3]).includes("retry dm"), prompts);
+  check("a directed DM whose turn failed is driven again, and not repeated",
+    prompts.length === 4 && promptText(prompts[3]).includes(GO_ON) && !promptText(prompts[3]).includes("retry dm"), prompts);
   await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
 
   // A focus @mention wake is re-armed when the turn fails after the submission landed (#715).
@@ -509,9 +524,135 @@ try {
   await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
   await sleep(300);
 
+  // What the next prompt says of a message whose turn failed. A person who types before the retry carries it.
+  const failedDm = async (text: string): Promise<number> => {
+    const n = prompts.length;
+    await pub.unicast(ottoId, text);
+    await waitForPrompts(n + 1);
+    await errorOnce();
+    return n + 1;
+  };
+  let sent = await failedDm("dm the user types over");
+  const typedOver = { parts: [{ type: "text", text: "typed after the failure" }] };
+  await chatMessage(hooks)({ sessionID: SID }, typedOver);
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
+  await sleep(2_500);
+  check("a prompt typed after a failed turn says to go on ahead of its text, and settles the message",
+    typedOver.parts[0]!.text.includes(GO_ON) && !typedOver.parts[0]!.text.includes("dm the user types over")
+      && typedOver.parts[0]!.text.endsWith("\n\ntyped after the failure") && prompts.length === sent, { typedOver, drove: prompts.length - sent });
+  sent = await failedDm("dm the session lost");
+  session1.kept.length = 0;
+  await waitForPrompts(sent + 1);
+  check("a message the session does not hold is sent again in full", promptText(prompts[sent]).includes("dm the session lost") && !promptText(prompts[sent]).includes("earlier turn"), promptText(prompts[sent]));
+  await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
+  session1.readable = false;
+  sent = await failedDm("dm nobody can look up");
+  await sleep(1_800);
+  const whileUnread = prompts.length;
+  session1.readable = true;
+  await waitForPrompts(sent + 1);
+  check("while the session cannot be read nothing is sent, and the next retry reads it again",
+    whileUnread === sent && prompts.length === sent + 1 && promptText(prompts[sent]).includes(GO_ON), { whileUnread, sent, last: promptText(prompts.at(-1)) });
+  await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
+  await sleep(300);
+
+  // OpenCode closes a project while its server runs on, and loads the plugin again for the next request that needs it.
+  // The order of the events is the one OpenCode 1.19.6 has: the abort of a cut turn, its idle, then the close, and for a
+  // turn that ran a tool one more idle after the plugin was loaded again.
+  const seats = () => pub.getRoster().filter((p) => p.card.name === "Otto" && p.status !== "offline").map((p) => p.card.id);
+  const seatRow = () => pub.getRoster().find((p) => p.card.name === "Otto" && p.status !== "offline");
+  const idle = () => fire(hooks!, { type: "session.idle", properties: { sessionID: SID } });
+  const closeProject = async (of: Hooks): Promise<unknown[]> => {
+    const exit = process.exit, exits: unknown[] = [];
+    process.exit = ((code: unknown) => void exits.push(code)) as unknown as typeof process.exit;
+    try { await of.dispose!(); await sleep(300); } finally { process.exit = exit; }
+    return exits;
+  };
+  let base = prompts.length;
+  const seat = seats(), exits = await closeProject(hooks);
+  check("a closed project does not end the agent", exits.length === 0 && seat.length === 1 && seats().join() === seat.join(), { exits, seat, now: seats() });
+  await pub.unicast(ottoId, "dm for the closed project");
+  await sleep(700);
+  check("while the project is closed no prompt goes out, and OpenCode is asked to open it", prompts.length === base && session1.statusReads > 0, { sent: prompts.length - base, reads: session1.statusReads });
+  hooks = await bootPlugin();
+  await waitForPrompts(base + 1);
+  check("once the plugin is loaded again the waiting message is sent", prompts.length === base + 1 && promptText(prompts[base]).includes("dm for the closed project"), prompts.slice(base));
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  void fire(hooks, { type: "session.error", properties: { sessionID: SID, error: { name: "MessageAbortedError", data: { message: "Aborted" } } } });
+  void idle();
+  await sleep(10);
+  await closeProject(hooks);
+  const { since: cutSince, ...cut } = seatRow()?.condition ?? { since: undefined };
+  check("a turn cut with the project reads as failed, with the connector's own sentence and no name OpenCode never gave",
+    JSON.stringify(cut) === JSON.stringify({ code: "failed", message: "OpenCode closed the project during this turn." }) && typeof cutSince === "number", seatRow()?.condition);
+  hooks = await bootPlugin();
+  await idle();
+  await waitForPrompts(base + 2);
+  check("a turn cut with the project goes on afterwards, and its message is not repeated", prompts.length === base + 2 && promptText(prompts[base + 1]).includes(GO_ON) && !promptText(prompts[base + 1]).includes("dm for the closed project"), prompts.slice(base + 1));
+  await idle();
+  await errorOnce();
+  await waitForPrompts(base + 3);
+  check("the cut turn's late idle does not settle the turn after it", prompts.length === base + 3 && promptText(prompts[base + 2]).includes(GO_ON), prompts.slice(base + 2));
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  await idle();
+  base = prompts.length;
+  const otherExits = await closeProject(await bootPlugin("/another/project"));
+  await pub.unicast(ottoId, "dm after another project closed");
+  await waitForPrompts(base + 1);
+  check("closing another project of the same server changes nothing", otherExits.length === 0 && prompts.length === base + 1 && promptText(prompts[base]).includes("dm after another project closed"), { otherExits, sent: prompts.length - base });
+  await idle();
+  // OpenCode reports a stop from its terminal as the same abort, and a turn can start before the seat has waited for the close.
+  base = prompts.length;
+  await pub.unicast(ottoId, "dm whose turn is stopped");
+  await waitForPrompts(base + 1);
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  const stopped = fire(hooks, { type: "session.error", properties: { sessionID: SID, error: { name: "MessageAbortedError", data: { message: "Aborted" } } } });
+  void idle();
+  await sleep(100);
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  await stopped;
+  await pub.unicast(ottoId, "dm during the next turn");
+  await sleep(1_500);
+  check("a turn that starts right after a stop runs on: the seat reads working and nothing is sent into it", prompts.length === base + 1 && seatRow()?.status === "working", { sent: prompts.length - base, status: seatRow()?.status });
+  await idle();
+  await waitForPrompts(base + 2);
+  check("the stopped turn's message counts as dismissed, and the waiting one goes out after the new turn", prompts.length === base + 2 && promptText(prompts[base + 1]).includes("dm during the next turn") && !promptText(prompts[base + 1]).includes(GO_ON), prompts.slice(base + 1));
+  await idle();
+  // During the wait before a retry OpenCode 1.19.6 reports a cut turn and a stopped one with their idle alone.
+  for (const closes of [true, false]) {
+    base = prompts.length;
+    await pub.unicast(ottoId, `dm the provider refuses, ${closes ? "cut" : "stopped"}`);
+    await waitForPrompts(base + 1);
+    for (const status of [{ type: "busy" }, { type: "retry", attempt: 1, message: "refused", next: Date.now() + 60_000 }])
+      await fire(hooks, { type: "session.status", properties: { sessionID: SID, status } });
+    void idle();
+    await sleep(15);
+    if (closes) {
+      await closeProject(hooks);
+      hooks = await bootPlugin();
+      await waitForPrompts(base + 2);
+      check("a turn cut while OpenCode waits for its next try goes on afterwards", prompts.length === base + 2 && promptText(prompts[base + 1]).includes(GO_ON), prompts.slice(base + 1));
+      await idle();
+    } else {
+      await sleep(2_500);
+      check("a turn stopped in that wait is not taken up again", prompts.length === base + 1 && seatRow()?.status === "idle", { sent: prompts.length - base, status: seatRow()?.status });
+    }
+  }
+  const gone = async (knock: () => Promise<unknown>, stopping = false): Promise<number> => {
+    let ends = 0;
+    const project = new AgentProject({ stopping: () => stopping, closed: () => {}, knock, opened: () => {}, gone: () => { ends++; } }, { knockMs: 5, goneMs: 60 });
+    await project.load({}, "/work").dispose!();
+    await sleep(250);
+    return ends;
+  };
+  const ends = [await gone(async () => ({})), await gone(async () => { throw new Error("no answer yet"); }), await gone(async () => ({}), true)];
+  check("a project that is open again without the plugin ends the agent once; one still opening, or a stop, does not", ends.join() === "1,0,0", ends);
+  await sleep(300);
+
   // Stop: a retry is now pending (delay back at 2s after this failure). A cooperative stop landing
   // while it is pending must cancel the timer and submit nothing — two guards hold this: the timer
-  // clear in dispose's teardown (`clearErrorRetry` in `quiesce`) and the `stopping` refusal in
+  // clear in the teardown (`clearErrorRetry` in `quiesce`) and the `stopping` refusal in
   // `drive`, so no single-site mutant reds this cell; it is asserted here rather than proved by
   // mutation.
   await errorOnce();
@@ -578,6 +719,11 @@ try {
       }
       if (req.method === "GET" && req.url === "/api/plugin") {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: pluginListing }));
+        return;
+      }
+      if (req.method === "GET" && req.url === `/api/session/${SID2}/message?limit=200&order=desc`) {
+        const data = prompts2.map((p, i) => ({ id: `msg_${i}`, type: "user", text: p.body.text, time: { created: i } })).reverse();
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data, cursor: { next: null } }));
         return;
       }
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
@@ -895,6 +1041,30 @@ try {
     );
     ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 15 }, data: { sessionID: SID2 } });
     ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 16 }, data: { sessionID: SID2 } });
+    await sleep(300);
+
+    // A failed execution leaves its message in the session. What drives next says to go on instead of repeating it.
+    await focusTool?.execute({ attention: "open" });
+    const beforeFailure = prompts2.length;
+    await pub2.unicast(otto2Id!, "fails via 2.x");
+    for (let i = 0; i < 30 && prompts2.length === beforeFailure; i++) await sleep(100);
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 17 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: 18 }, data: { sessionID: SID2, error: { type: "unknown", message: "stand-in failure" } } });
+    await sleep(300);
+    await pub2.unicast(otto2Id!, "after the failure via 2.x");
+    for (let i = 0; i < 30 && prompts2.length === beforeFailure + 1; i++) await sleep(100);
+    const goesOn = String(prompts2.at(-1)?.body.text);
+    check("2.x: the prompt after a failed turn says to go on, and carries only the new message in full",
+      prompts2.length === beforeFailure + 2 && goesOn.includes(GO_ON) && !goesOn.includes("fails via 2.x") && goesOn.includes("after the failure via 2.x"), prompts2.slice(beforeFailure));
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 19 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.failed", durable: { aggregateID: SID2, seq: 20 }, data: { sessionID: SID2, error: { type: "unknown", message: "stand-in failure" } } });
+    await sleep(300);
+    const typed2 = { sessionID: SID2, prompt: { text: "typed after a failure" } };
+    await prompt2(typed2);
+    check("2.x: so does a prompt the owner types", typed2.prompt.text.includes("The 2 messages it was about are already in this conversation")
+      && !typed2.prompt.text.includes("via 2.x") && typed2.prompt.text.endsWith("\n\ntyped after a failure"), typed2);
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 21 }, data: { sessionID: SID2 } });
+    ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 22 }, data: { sessionID: SID2 } });
     await sleep(300);
 
     const names1x = cotalToolSpecs(configFromEnv(), "opencode").map((s) => s.name).sort();

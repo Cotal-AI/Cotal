@@ -1065,12 +1065,9 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
   const owner = readLifetimeRecord(paths.lock);
   const priorOwner = startOnly ? undefined : owner;
   let phase = "prepare";
-  let pauseAttempted = false;
-  let stopCommitted = false;
-  let startAttempted = false;
+  let pauseAttempted = false, stopCommitted = false, startAttempted = false, foundOn = false;
   const progress = (detail: string) => { phase = detail; report?.(detail); };
-  const startedAt = Date.now();
-  const heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
+  const startedAt = Date.now(), heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   let startGate: number | undefined;
   const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit);
@@ -1078,6 +1075,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
     let version = expectedVersion;
     if (socket && (!startOnly || (owner?.start && before?.pid === owner.pid && before.start === owner.start && processBirth(owner.pid) === owner.start))) {
     if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed while opening its endpoint");
+    phase = "read-status";
     const initial = await request("status");
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
@@ -1086,6 +1084,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
       return plan;
     }
+    phase = "prepare";
     version ??= initial.version;
     await request("daemon-stop");
     progress("pausing the owned scheduled task and confirming native instances stopped");
@@ -1137,7 +1136,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
         if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume, () => { startAttempted = true; }, restoreRegistration && !native.present);
+        else task.start(receipt, resume, enabled => { startAttempted = true; foundOn = enabled && !personStopped(paths); }, restoreRegistration && !native.present);
       } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }
@@ -1167,7 +1166,8 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
   } catch (error) {
-    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase);
+    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase, () => foundOn && !personStopped(paths) && task.inspect(receipt).enabled === true);
+    if (phase === "read-status" && error instanceof CommandFailure && error.native) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal couldn't read the background service's status, so nothing was restarted.", { native: { code: "RESTART_FAILED" }, cause: error });
     let recovery = "ownership is ambiguous; the task was not enabled";
     try {
       if (!pauseAttempted) throw new Error("no task pause was attempted");

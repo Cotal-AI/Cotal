@@ -26,8 +26,9 @@ import { observeGate, registryStores, type LifecycleRegistry } from "./lifecycle
 import { recordConnection } from "./connection-records.js";
 import { recordSessionConnection } from "./session-connections.js";
 import { makeNativeIssuanceRecorder, type NativeIssuance, type NativeIssuanceRecorder } from "./native-issuance.js";
+import { isMediatedChannelProfile, liveChannelProfileIsMediated, selectLiveChannelProfile, type LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
 import type { NativeServiceCalloutAuthority } from "./native-service-callout.js";
-import { calloutPermissions, type DeferredPermissions, type EndpointCallerResolver, type ListingIssuer, type UserCallerIssuer } from "./permissions.js";
+import { calloutPermissions, NATIVE_GRANTED_GENERATION, type DeferredPermissions, type EndpointCallerResolver, type ListingIssuer, type UserCallerIssuer } from "./permissions.js";
 import { effectiveEndpointCaller } from "./service-caller-effective.js";
 import { verifySessionRedemption } from "./session-redemption.js";
 import type { ServiceKeys } from "./store.js";
@@ -147,6 +148,7 @@ interface CalloutAuthorityDeps {
   recordsJsm: JetStreamManager;
   /** Present only when the service host bootstrapped its caller payload. */
   checkCallerPayload?: () => Promise<void>;
+  admitRequests?: true;
   /** Throws once this process must authorize nothing more: a fenced plane, a stopping replica. */
   refuse: () => void;
 }
@@ -185,7 +187,10 @@ async function deferredIssue(issuer: HeldIssuerSession,
 /** The connection record of one admission. It is written before the issuance fence, as the natkey row is: a revoke that lands after the fence finds the record. */
 async function recordAdmission(registry: LifecycleRegistry, space: string, i: NativeIssuance): Promise<void> {
   if (!i.connection) throw new Error("connection record requires the broker's coordinates for this connection");
-  await recordConnection(registryStores(registry).authKv, { space, token: i.token, connection: i.connection, exp: i.exp });
+  await recordConnection(registryStores(registry).authKv, { space, token: i.token, connection: i.connection, exp: i.exp,
+    ...(i.mediatedChannels === true ? { mediatedChannels: true } : {}), ...(i.mediatedManagerIngress === true ? { mediatedManagerIngress: true } : {}),
+    ...(i.mediatedArtifactIngress === true ? { mediatedArtifactIngress: true } : {}),
+    ...(i.generation !== undefined ? { generation: i.generation } : {}) });
 }
 
 function authorizeCalloutConnect(deps: CalloutAuthorityDeps, links: LinkReader): (t: ValidatedUserToken) => Promise<void> {
@@ -271,7 +276,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
           const generation = mintGeneration(t.exp);
           const perms = mint({ generation, acceptedToken, listing: true });
           const ref = { space, owner, actor, uid, generation };
-          return { permissions: perms, commit: async () => {
+          return { permissions: { ...perms, [NATIVE_GRANTED_GENERATION]: generation }, commit: async () => {
             const prepared = await session.store.stage({
               version: 1, ref, sources: [actorLedgerSource(space, owner, actor, uid)], permissions: importNativeSubjectPermissions(perms), expiresAt: t.exp,
             });
@@ -295,13 +300,13 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         const listed = mint({ generation: ref.generation, acceptedToken, listing: true });
         try {
           await session.store.confirm(ref, importNativeSubjectPermissions(listed));
-          return { permissions: listed, commit: async () => {} };
+          return { permissions: { ...listed, [NATIVE_GRANTED_GENERATION]: ref.generation }, commit: async () => {} };
         } catch (e) {
           if (!(e instanceof EpEnvelopeError && e.code === "failed-precondition")) throw e;
         }
         const perms = mint({ generation: ref.generation, acceptedToken });
         await session.store.confirm(ref, importNativeSubjectPermissions(perms));
-        return { permissions: perms, commit: async () => {} };
+        return { permissions: { ...perms, [NATIVE_GRANTED_GENERATION]: ref.generation }, commit: async () => {} };
       };
       if (defer) return deferredIssue(issuer, prepare);
       return issuer.run(async (session) => {
@@ -310,7 +315,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         return prepared.permissions;
       });
     },
-    issueListing: async ({ t, connId, mint, seeActivation, defer }) => {
+    issueListing: async ({ t, connId, mint, mintEndpointCalls, seeActivation, defer }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor, uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"),
         source = actorLedgerSource(space, owner, actor, uid);
@@ -318,6 +323,9 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         t.act.view === "channel-purger";
       const credid = labelCaller && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
       const root = credid === undefined ? undefined : { space, bucket: epAuthBucket(space), key: credRowKey(uid, credid) };
+      const endpointCred = deps.admitRequests === true && mintEndpointCalls ? t.act.credentialId : undefined;
+      const extension = endpointCred && mintEndpointCalls ? { mint: mintEndpointCalls,
+        sources: [source, { space, bucket: epAuthBucket(space), key: credRowKey(uid, endpointCred) }] } : undefined;
       const beforeRelease = credid === undefined ? undefined : async () => {
         refuse();
         if ((await observeGate(registry, uid))?.row.state !== "open")
@@ -331,7 +339,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
           space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp, seeActivation,
           // Path A uses core's release seam: check, activation CAS, then the accepted-row write.
           beforeRelease: async () => { await beforeRelease?.(); await beforeCommit(); },
-        }, mint);
+        }, mint, extension);
         return prepared;
       };
       if (defer) return deferredIssue(issuer, prepare);
@@ -357,6 +365,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
 export function serveCallout(nc: CalloutConnection, args: {
   space: string;
   eventPayloadsWithheld?: boolean;
+  liveChannelAdmission?: LiveChannelAdmissionPolicy;
   /** The provider state dir holding the actor ledger. */
   dir: string;
   callout: Pick<CalloutAuth, "xkey" | "account">;
@@ -391,8 +400,21 @@ export function serveCallout(nc: CalloutConnection, args: {
       async (token, enabled) => {
         const acl = await (enabled ? resolveRoutedAcl : resolveAcl)(token);
         if (enabled && acl.kind === undefined)
-          assertChatListsContained(readChatParentRow(dir, token.owner), { read: acl.allowSubscribe ?? [], post: acl.allowPublish ?? [] }, true);
-        return args.eventPayloadsWithheld === true ? { ...acl, eventPayloads: false } : acl;
+          assertChatListsContained(readChatParentRow(dir, token.owner), {
+            read: [...(acl.allowSubscribe ?? []), ...(acl.literalSubscribe ?? [])], post: acl.allowPublish ?? [],
+          }, true);
+        const target = { space, owner: token.owner, actor: token.act.actor, lifecycleUid: assertLifecycleToken(token.act.lifecycleUid ?? "") };
+        // These views mint only their scoped Manager, session, or DM-reader rows, never native channels.
+        const scopedView = token.act.view === "manager-caller" || token.act.view === "session-caller" || token.act.view === "dm-reader";
+        const mediated = !scopedView && acl.kind !== "interactive" && (args.liveChannelAdmission !== undefined || isMediatedChannelProfile(dir, target)) &&
+          await selectLiveChannelProfile(dir, target, token.act.view === undefined ? args.liveChannelAdmission : undefined) === "mediated";
+        return { ...acl, ...(args.eventPayloadsWithheld === true ? { eventPayloads: false } : {}),
+          ...(mediated ? { mediatedChannels: true, ...(args.liveChannelAdmission?.post === true ? { mediatedChannelPost: true } : {}),
+             ...(acl.kind === "managed-agent" && args.liveChannelAdmission?.managerIngress === true ? { mediatedManagerIngress: true } : {}),
+             ...(acl.kind === "managed-agent" && args.liveChannelAdmission?.artifactIngress === true ? { mediatedArtifactIngress: true } : {}),
+            recheckMediatedChannels: async () => {
+              if (!await liveChannelProfileIsMediated(dir, target, args.liveChannelAdmission)) throw new Error("The mediated channel profile changed before release.");
+            } } : {}) };
       },
       hooks.authorizeManagerCaller, hooks.verifySession, hooks.issueUserCaller, hooks.resolveEndpointCaller, hooks.issueListing, hooks.resolvePluginChannelState,
     ),

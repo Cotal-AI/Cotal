@@ -54,6 +54,7 @@ import {
   type RemoteRunAttemptResult,
   type RunAdmission,
   type RetainedAgentAuthority,
+  sessionTransferOf,
 } from "@cotal-ai/core";
 import { claimIdentityRecord, identityOf, spaceKey } from "@cotal-ai/workspace";
 import type { RunHostingContext } from "./run-hosting.js";
@@ -395,9 +396,9 @@ export function remoteManagerAuthorityRequest(
   state: RemoteManagerIdentityState,
   actor: string,
   operation: RemoteManagerAuthorityRequest["operation"],
-  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader" | "serveEpoch" | "keeper"> = {},
+  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader" | "serveEpoch" | "keeper" | "managerCapabilityAuthorizationVersion"> = {},
 ): RemoteManagerAuthorityRequest {
-  const { registrationProof, contractArtifacts, session, retirement, transferReader, serveEpoch, keeper } = coordinates;
+  const { registrationProof, contractArtifacts, session, retirement, transferReader, serveEpoch, keeper, managerCapabilityAuthorizationVersion } = coordinates;
   const requestId = `${operation}${mintLifecycleUid()}`;
   return {
     v: 1,
@@ -415,6 +416,7 @@ export function remoteManagerAuthorityRequest(
     ...(transferReader ? { transferReader } : {}),
     ...(serveEpoch !== undefined ? { serveEpoch } : {}),
     ...(keeper ? { keeper } : {}),
+    ...(operation === "activate" && managerCapabilityAuthorizationVersion === 1 ? { managerCapabilityAuthorizationVersion } : {}),
     identities: publicIdentities(state),
   };
 }
@@ -830,9 +832,14 @@ export function remoteManagedAgentEnrollmentMaterial(
   const materialKeys = ["owner", "actor", "lifecycleUid", "sentinelCreds", "subscribe", "allowSubscribe", "allowPublish", "agentBearerExchangeUrl"];
   if (!m || typeof m !== "object" || Array.isArray(m))
     throw new Error("managed agent enrollment material returned a non-closed result");
-  const { rootExpiresAt, ...rest } = m;
+  const { rootExpiresAt, receiver, ...rest } = m;
   exactKeys(rest, materialKeys, "managed agent enrollment material");
   parseOptionalRootExpiresAt(rootExpiresAt, "managed agent enrollment material");
+  // The receiver the host recorded comes with the source's name of a session transfer and with no other (SPEC 13.22).
+  const source = sessionTransferOf(request.target.actor)?.side === "out";
+  if (source ? !receiver : receiver !== undefined)
+    throw new Error(`managed agent enrollment returned ${source ? "no" : "a"} session transfer receiver for "${request.target.actor}"`);
+  if (receiver !== undefined) exactKeys(receiver, ["transfer", "owner", "instanceId", "lifecycleUid"], "session transfer receiver");
   // The envelope owner and the material owner are the SAME authority. A result that disagreed with
   // itself would let one field name the audited owner and the other the owner actually granted.
   if (m.owner !== result.owner)

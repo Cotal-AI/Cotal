@@ -13,7 +13,9 @@ export type AccessTarget = { path: string; kind: "file" | "folder"; from: string
 export type ReviewedDisconnect = { agents: readonly string[] | null; custody?: string };
 /** The run of the service that a yes is for, or "none" where none had answered. The service itself compares it before anything stops. */
 export type AskedRun = { readonly version: string; readonly pid: number; readonly startedAt: string } | "none";
-export type Request = { op: string; acceptsPending?: true; replace?: true; candidate?: string; holder?: string; space?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; run?: AskedRun; choice?: "never" | "undecided"; record?: string; handover?: { target: string; until: number } };
+export type Request = { op: string; acceptsPending?: true; replace?: true; candidate?: string; holder?: string; space?: string; idp?: string; provider?: string; stopAgents?: boolean; reviewed?: ReviewedLogout | ReviewedDisconnect; targets?: readonly AccessTarget[]; localOnly?: boolean; deleteDamagedSession?: string; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; run?: AskedRun; choice?: "never" | "undecided"; record?: string; handover?: { target: string; until: number }; check?: true; stop?: readonly { space: string; lifecycleUid: string }[] };
+/** An installed app is changed by name; the window never supplies a path or command. */
+export type AppMaintenanceRequest = Request & { op: "agent-app-update" | "agent-app-remove"; name: string };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -172,27 +174,60 @@ export function canonicalProvider(value: string): string {
   return url.origin + (path || "/api/auth");
 }
 
+/** An address that begins with its server. A URL parser also takes "https:/name" and "/name", and makes "https" or "name" the server. */
+const WITH_SCHEME = /^[a-z][a-z\d+.-]*:\/\/[^/\\?#]/i;
+const SERVER_FIRST = /^(?!https?:)(?:\[[\da-f:.]+\]|[^\s:/\\?#[\]]+)(?::\d+)?(?:[/?#]|$)/i;
+
+/** The sign-in address for what a person types: a server with or without https://, or any of its pages as the browser shows it. An address
+ *  that ends in "/auth" is the sign-in address itself. */
+export function typedProvider(value: string): string {
+  const text = value.trim();
+  if (!text) throw new Error("Enter a web address, such as cotal.example.com.");
+  let url: URL;
+  try { url = new URL(SERVER_FIRST.test(text) ? `https://${text}` : WITH_SCHEME.test(text) ? text : ""); }
+  catch { throw new Error("That isn't a web address. It should look like cotal.example.com."); }
+  url.search = url.hash = "";
+  if (!/\/auth\/*$/.test(url.pathname)) url.pathname = "/";
+  try { return canonicalProvider(url.href); }
+  catch { throw new Error("Use an address that starts with https:// and has no name or password in it."); }
+}
+
+/** The shortest text that a person can type under **Add account** to come back to this server. Cotal Cloud is offered there by itself. */
+export const addressToType = (provider: string): string | undefined => isCotalCloudIdp(provider) ? undefined : [new URL(provider).host, new URL(provider).origin, provider].find(text => {
+  try { return sameProvider(typedProvider(text), provider); } catch { return false; }
+});
+
 export function sameProvider(left: string | undefined, right: string | undefined): boolean {
   if (!left || !right) return false;
   try { return canonicalProvider(left) === canonicalProvider(right); } catch { return false; }
 }
+
+/** One text for the different ways to write the same web address: scheme and host in lower case, without the default port and the slash at the end,
+ *  and with the service's default path. An address with a user name, a password, a query or a fragment, or one that is not http or https, stays as
+ *  it is written. */
+export const plain = (address: string): string => {
+  try {
+    const { protocol, origin, pathname, username, password, search, hash } = new URL(address);
+    return /^https?:$/.test(protocol) && !(username || password || search || hash) ? origin + (pathname.replace(/\/+$/, "") || "/api/auth") : address;
+  } catch { return address; }
+};
+/** The sign-in service behind an address. Cotal Cloud has two addresses for one. */
+export const signInService = (address: string): string => { const written = plain(address); return isCotalCloudIdp(written) ? COTAL_CLOUD_IDP : written; };
 
 /** What a person calls the place they sign in to. */
 export const hostOf = (provider: string): string => isCotalCloudIdp(provider) ? "Cotal Cloud" : new URL(provider).host;
 /** The same for what may be no address, which has none. */
 const placeOf = (provider: unknown): string => { try { return typeof provider === "string" ? hostOf(provider) : ""; } catch { return ""; } };
 
-export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string }; spaces: ComputerSpace[] }
+export interface ComputerAccount { idpUrl?: string; sub?: string; machineId?: string; label?: string; mode: string; hostSupport: string; message?: string; cloud?: { state: string; notice?: string }; desiredRevision?: number; spaces: ComputerSpace[] }
 
 /** The service tries to reach the account's host again. */
 export const isAway = ({ cloud }: Pick<ComputerAccount, "cloud">): boolean => cloud?.state === "retrying";
 
 /** The name the settings account line shows beside the host. A missing or whitespace-only label is not
- *  one, so the line uses the subject. Both blank leaves the host by itself. */
-export function shownAccountLabel(label: string | undefined, sub: string | undefined): string | undefined {
-  if (label && label.trim()) return label;
-  if (sub && sub.trim()) return sub;
-  return undefined;
+ *  one, and leaves the host by itself. */
+export function shownAccountLabel(label: string | undefined): string | undefined {
+  return label?.trim() ? label : undefined;
 }
 
 /** The account's host knows its computers and has a page for them. */
@@ -218,7 +253,17 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
 }
 
-export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string): string {
+/** What a sign-out left open: where the account's server or a space didn't confirm it, and conversations nobody saw the end of. A server that
+ *  didn't confirm it leaves the list of accounts, so `address` is what brings it back. With `unfinished`, something is left on this computer. */
+export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string, label: (space: string) => string = space => space, { address, unfinished = false }: { address?: string; unfinished?: boolean } = {}): string {
+  const away = result.serverRevoked === false && provider !== undefined;
+  const names = Array.isArray(result.unconfirmedSpaces) ? result.unconfirmedSpaces.map(space => label(String(space))) : [];
+  const spaces = names.length
+    ? ` The space${names.length === 1 ? "" : "s"} ${new Intl.ListFormat("en", { type: "conjunction" }).format(names)} didn't confirm it${away ? " either" : ""}, so ${names.length === 1 ? "it" : "they"} may still list this computer.`
+    : "";
+  const unconfirmed = away || unfinished
+    ? `You're signed out on this computer.${away ? ` ${provider} didn't confirm it, so this sign-in may stay valid there until it expires.` : ""}${spaces}${unfinished ? " Cotal still has to clean up after some of your spaces." : ""}`
+    : spaces && `You're signed out.${spaces}`;
   const count = result.unconfirmedConversationCount;
   const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;
   const knownCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
@@ -232,7 +277,8 @@ export function conversationLogoutNotice(result: Record<string, unknown>, provid
   const unavailable = result.conversationCheck === "unavailable"
     ? "Cotal couldn't check all saved conversations, so some may still be able to use their spaces."
     : "";
-  return [left, unavailable].filter(Boolean).join(" ");
+  const again = away && address ? `To sign in there again, choose Add account in Settings and enter ${address}.` : "";
+  return [unconfirmed, left, unavailable, again].filter(Boolean).join(" ");
 }
 
 function cleanDetailText(text: string): string {
@@ -418,7 +464,7 @@ export function moveFailure(error: unknown, previous?: string): unknown {
 export function approvalUrl(value: unknown): string {
   if (typeof value !== "string") throw new Error("No approval URL was provided.");
   const url = new URL(value);
-  if (url.username || url.password || (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)))) throw new Error("The approval page must use HTTPS or a loopback address.");
+  if (url.username || url.password || (url.protocol !== "https:" && !(url.protocol === "http:" && /^(?:127(?:\.\d{1,3}){3}|\[::1\])$/.test(url.hostname)))) throw new Error("The approval page must use HTTPS or a loopback address.");
   return url.href;
 }
 

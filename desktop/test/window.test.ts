@@ -1,6 +1,7 @@
 /** Opening the app, and what reaches the window from outside it. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { applicationName } from "../src/agents.ts";
 import { takeStep } from "../src/next-step.ts";
 import type { NextStep } from "../src/failures.ts";
 import { account, agent, CLOUD, connected, host, listed, nothingSetUp, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Stage } from "./stage.ts";
@@ -443,6 +444,12 @@ test("the agents on the page are the ones that are known, however much of the li
   assert.deepEqual(shown(), [[], [], []]);
   await it.say(working({ account: account([connected("acme", { desired: false })]), agents: [seats("acme", agent("writer"))] }));
   assert.deepEqual(shown(), [[], [], []], "a space that is being removed takes its agents along");
+  const unsure = (name = "claude-code") => it.app.agents.review(applicationName(name)).unreadable;
+  assert.deepEqual([unsure(), unsure("codex")], [["acme"], []], "but a sign-out of their app can't be confirmed while one of them runs there");
+  await it.say(working({ account: account([connected("acme", { desired: false })]), agents: [{ space: "acme", state: "unreadable" }] }));
+  assert.deepEqual([shown()[1], unsure()], [[], ["acme"]], "or while nobody can say so");
+  await it.say(working({ account: account([connected("acme", { desired: false })]), agents: [seats("acme", agent("writer", { state: "exited" }))] }));
+  assert.deepEqual(unsure(), [], "and it can once they have ended");
 });
 
 test("agents stay on the page while nobody can say how they are, and nothing is offered for them", async context => {

@@ -89,8 +89,8 @@ Omit `--variant` if you want the default. The model list isn't a launch guarante
 
 If OpenCode stops listing the model after the launch, the agent's next turn ends with Model unavailable and the agent shows a model condition.
 
-Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
-On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
+Cotal waits two minutes for the agent's Cotal session. On OpenCode 1 it waits up to 400 seconds, because the first agent on a computer waits while OpenCode installs its own dependencies. You can stop the agent while it starts.
+OpenCode 1 checks a launch that names only a model in the agent's own session. Choosing a variant or listing models can still start a separate catalog lookup.
 Each launch keeps its server boot output in `<workspace>/.cotal/opencode-boot/<name>.<token>.log`, including failed launches.
 If OpenCode exits during startup, the launch failure names the retained boot log and the connector's last message. OpenCode's own output goes only to that private boot log, because it can repeat an MCP server's settings.
 If startup fails, read that log on the execution host, correct any setup error, then launch again.
@@ -130,6 +130,7 @@ On OpenCode 2.x, finish or pause your chats and close OpenCode and its servers b
 Reopen your chat and ask it to connect to Cotal. On a signed-in space, open the link, check the space and permissions, then approve or deny the request. A local space without user sign-in doesn't use the approval page.
 
 Each OpenCode session is its own connection, with its own name and approval. The plugin takes the session from OpenCode itself, never from a tool argument. A message for a connected chat adds a labelled Cotal notice to that session, which joins a running turn or starts one. The chat reads the message with `cotal_inbox`. Activity is shared on the chat's event channel from the moment you approve, never earlier.
+With it, the roster shows the chat as `working` during a turn and `idle` afterwards. A turn that OpenCode reports as failed adds the kind of failure, such as `auth` for a refused key, until the next turn starts.
 A managed launch uses its own connector. Updating Cotal never enables personal chats on its own.
 
 On a signed-in space, only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. On an open mesh no caller is authenticated. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
@@ -146,7 +147,7 @@ See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for ho
 - On 2.4.3 and 2.5.1, the owner can rename the seat's session and enable, disable, reconnect, or remove configured MCP servers in the seat's running OpenCode server. MCP changes are temporary; OpenCode reloads its configured servers on restart.
 - After connector 0.192.0, OpenCode 1.x and 2.x support continuing or reopening a recorded session and pausing and resuming mesh delivery. Sleeping or waking the seat's process also requires a manager with sleep and wake support. The checkpoint lives under `<workspace>/.cotal/opencode-sessions/`. On 1.x a `/new` cutover updates it. Continuing or reopening does not run the boot prompt again.
 - `connectors.opencode.mcpServers` is unsupported. Agents inherit the operator's MCP servers through the config merge, without a Cotal filter for selecting a subset.
-- Spawned agents use `permission: "allow"` unless the launch sets `askPermissions`. Without it, tool calls do not wait for human approval.
+- Agents Cotal starts run tools without waiting for approval, unless the launch sets `askPermissions`. A `deny` rule in your OpenCode config or the project's holds, and an `ask` rule there counts as `allow`. An `ask` for a single agent, or in `launchOptions.permission`, still asks. See [Permissions](opencode-connector-reference.mdx#permissions).
 - OpenCode 2.x has no `/new` session handoff.
 
 ## Skill stacks [#skill-stacks]
@@ -162,5 +163,6 @@ not edited. See [Skill stacks](agent-files.mdx#skill-stacks).
 - Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.
 - OpenCode runs tools without asking by default. In **Ask** mode, most tools prompt, including reads of `.env` files other than `.env.example`. You can answer in Cotal or the OpenCode terminal. The first reply wins.
 - **Allow always** lasts for the session on 1.x. On 2.x it saves a rule for the project, so use **Allow once** if you don't want that rule to persist.
-- OpenCode can take up to two minutes to start. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
+- OpenCode can take minutes to start. Cotal waits two minutes for it, and up to 400 seconds on 1.x. If startup fails, open the `<name>.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
 - On 1.x, `/new` resets the context and keeps the Cotal identity. On 2.x, Cotal stays with the session it launched rather than following `/new`. Launch another agent if you want a separate Cotal conversation.
+- On Linux, OpenCode 2 needs a file watcher to start, and an agent with its terminal view keeps about three. Linux gives each user a fixed number, and the kernel's default is 128. When none is left, the start ends with "Linux has no file watcher left for OpenCode on this computer." Stop agents you no longer need, or raise the limit with `sudo sysctl fs.inotify.max_user_instances=1024`. To keep the new limit after a restart of the computer, write `fs.inotify.max_user_instances=1024` to a file in `/etc/sysctl.d/`.

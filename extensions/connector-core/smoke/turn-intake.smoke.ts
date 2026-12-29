@@ -280,6 +280,18 @@ const row = (goalId: string, context: string, acceptedAt = Date.now()): PendingT
     return !state.yields.some((y) => y.goalId === "g3b");
   })(), JSON.stringify(state.yields));
 
+  // A failed turn is an ending, also for a seat that then waits to try its messages again.
+  for (const [goalId, status] of [["g3f", "idle"], ["g3w", "waiting"]] as const) {
+    state.pending = [row(goalId, "refused by the provider")];
+    await poll();
+    a.commitSurfacedTurns([goalId]);
+    await a.setStatus("working");
+    await a.setStatus(status, undefined, "The model provider refused the sign-in (401).");
+    await tick();
+    check(`a failed turn that ends ${status} yields blocked with the reason`,
+      state.yields.some((y) => y.goalId === goalId && y.status === "blocked" && y.note === "The model provider refused the sign-in (401)."), JSON.stringify(state.yields));
+  }
+
   // A SESSION RESTART IS NOT AN ENDING. Claude Code fires `SessionStart` on compact, clear and
   // resume, and an auto-compaction lands in the middle of a long turn: routed through `setStatus`
   // the seat published `done` for work the model was still doing, and the run moved on.
@@ -1725,7 +1737,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 83;
+const EXPECTED_CELLS = 85;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

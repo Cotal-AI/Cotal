@@ -143,6 +143,11 @@ export function fmtItem(i: InboxItem): string {
   return formatItem(i, excerpt ? `${excerpt} ` : "");
 }
 
+/** A message as the agent's own turn carries it. A peek clears nothing, so a message it showed comes again by design. */
+export function injectedItem(item: InboxItem): InboxItem {
+  return item.peeked ? { ...item, text: `(cotal_inbox has shown you this one already) ${item.text}` } : item;
+}
+
 /** Full delivery metadata lets an inline recipient select the same reply as an inbox reader.
  * JSON escaping preserves opaque IDs without allowing them to create another attribution row. */
 export function fmtDeliveryItem(i: InboxItem): string {

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { encodeAuditRecord, readAuditArchive, type TagAuditRecord } from "../src/channel-tag-audit-archive.js";
 import { enterChannelTagWrite, type EntryAuthority } from "../src/channel-tag-entry.js";
 import { appendRequestLog, checkpointRequestLog, openRequestLog, readRequestLog } from "../src/channel-tag-log-broker.js";
+import { policyHeadDocuments } from "../src/channel-tag-policy-head.js";
 import type { RequestLogCut } from "../src/channel-tag-log-proof.js";
 import { decodeCheckpoint, transitionHeader, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { removableRows } from "../src/channel-tag-log-write.js";
@@ -13,6 +14,7 @@ import type { StoredTagTerminal } from "../src/channel-tag-terminal.js";
 import { decide, decisionModule, fixture, fixtureAudit, limitsFor, person, pin, policyModule, reply, revision, silent, type Creator, type Fixture,
   type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { changedReply } from "./_channel-tag-log-checkpoint-cells.js";
+import { openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { assignment, bob, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
@@ -214,7 +216,7 @@ async function outOfOrder(broker: HostedAuthFixture, account: HostedAuthAccount)
 
 async function promisedPlaces(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const charge = 16_384 + Buffer.byteLength(`$KV.cotal_tag_operations_${account.space}.entry.v1`) + 34;
-  for (const limits of [{ maxRetainedMessages: 14 }, { maxRetainedMessages: 64, maxHeadBytes: 16_384, maxRetainedBytes: 14 * charge }]) {
+  for (const limits of [{ maxRetainedMessages: 15 }, { maxRetainedMessages: 64, maxHeadBytes: 16_384, maxRetainedBytes: 15 * charge }]) {
     for (const by of [100, 99]) {
       const { asked, gate } = closingGate(), f = await fixture(broker, account, { capacity: 8, ...limits, evidence: { gate6: gate } });
       try {
@@ -640,6 +642,56 @@ async function overtakenRemoval(broker: HostedAuthFixture, account: HostedAuthAc
   } finally { await f.close(); }
 }
 
+async function policyCutBetweenCopiesAndRemoval(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, naming("k1", "k2", "k3"), { capacity: 2 });
+  try {
+    const world = await openPolicyTestWorld(f, account);
+    const initial = await firstAudit(f, account), saves = [await saveTag(f, "k1", operationAt(1000, 1)), await saveTag(f, "k2", operationAt(1000, 2))];
+    await moveTime(f, 200);
+    const cut = await preparePolicyCut(world, 1950), copies = watchSends(f, "copy"), sends = watchSends(f, "checkpoint"), cuts = watchCuts(f);
+    let cutAnswer: Awaited<ReturnType<typeof cut>> | undefined, afterCut: Read | undefined, held = false;
+    f.placementAuthority.beforeAccept = async request => {
+      if (request.kind !== "checkpoint" || held) return;
+      held = true;
+      cutAnswer = await cut(world.observer);
+      afterCut = await f.read();
+    };
+    let next: Creator;
+    try { next = await f.register(person, await currentRevision(f), "k3", operationAt(1200, 3)); }
+    finally {
+      f.placementAuthority.beforeAccept = undefined;
+      sends.restore(); copies.restore();
+    }
+    assert.equal(cutAnswer?.status, "landed", "the cut commits through writePolicyHead while removal waits for acceptance");
+    assert(afterCut);
+    assert.equal(cuts.length, 2, "the removal asks for a checkpoint twice");
+    assert.equal(sends.count(), 1, "the witness refuses the first removal before it is sent, and the second one lands");
+    assert.equal(copies.count(), 2, "the next try takes both copies over and copies neither twice");
+    const final = await f.read(), policy = await world.observer.policy.readDocuments(cutAnswer?.status === "landed" ? policyHeadDocuments(cutAnswer.head) : []);
+    assert(policy.status === "read");
+    assert.equal(final.position, afterCut.position + 2, "the removal checkpoint and registration follow the cut without a gap in log positions");
+    assert.equal(final.head.floor, 1101);
+    assert.deepEqual(final.head.audit, copied(account, initial, saves).audit);
+    assert.deepEqual(attemptsIn(final.head), [next.attempt]);
+    assert.deepEqual({ ...final.head, floor: afterCut.head.floor, audit: afterCut.head.audit, registrations: afterCut.head.registrations }, afterCut.head,
+      "everything but floor, audit and registrations stays as the cut left it");
+    assert.deepEqual(await archive(f), copied(account, initial, saves).entries);
+    assert(Object.keys(policy.documents).length >= 1, "the cut's documents still read after removal");
+
+    await moveTime(f, 200);
+    const third = await saveTag(f, "k3", operationAt(1400, 4));
+    await moveTime(f, 200);
+    const fourth = await f.register(person, await currentRevision(f), "k1", operationAt(1600, 5));
+    assert.deepEqual(attemptsIn((await f.read()).head), [fourth.attempt], "one later removal takes the later save and the older open registration");
+    const first = saves[0], second = saves[1]; assert(first && second);
+    const records = await archive(f), subjects = records.map(record => Number(record.subject.split(".").at(-1)));
+    assert.equal(third.audit.seq, second.audit.seq + 2, "the cut takes the audit number between the second and third saves");
+    assert.deepEqual(subjects, [first.audit.seq, second.audit.seq, third.audit.seq], "archive audit numbers keep the policy cut's gap");
+    const state = (await f.manager.streams.info(f.auditStream)).state;
+    assert.deepEqual([state.first_seq, state.last_seq, state.messages], [1, 3, 3], "archive positions have no gap");
+  } finally { await f.close(); }
+}
+
 type ArchiveInfo = { created: string; config: { metadata: Record<string, string> }; state: { messages: number; last_seq: number } };
 
 /** STAND-IN: the broker lets nobody change or remove a copy, so the writer's connection answers as if somebody had. */
@@ -802,7 +854,7 @@ async function fullMessage(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(asked, [], "nothing may leave yet");
     const { messages } = (await f.manager.streams.info(f.stream)).state;
     assert(attempts.length > 1 && attempts.length < capacity, "the capacity has room");
-    assert(messages + 1 + 4 * (attempts.length + 1) + 3 <= maxRetainedMessages, "the log has room");
+    assert(messages + 1 + 4 * (attempts.length + 1) + 4 <= maxRetainedMessages, "the log has room");
     await moveTime(f, 100);
     const before = await f.read(), cuts = watchCuts(f);
     assert.equal(removableRows(await historyOf(f)).length, attempts.length, "all of them could leave");
@@ -876,5 +928,6 @@ export function auditArchiveCells(broker: HostedAuthFixture, account: HostedAuth
     ["an open marker keeps its next position from a removal", () => openMarker(broker, account)],
     ["a head that fills one message has room again after a removal", () => fullMessage(broker, account)],
     ["the archive continues from nine records to ten", () => tenthRecord(broker, account)],
+    ["a policy cut between copies and removal is retained without duplicate archive records", () => policyCutBetweenCopiesAndRemoval(broker, account)],
   ] as const;
 }

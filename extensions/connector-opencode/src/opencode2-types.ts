@@ -8,6 +8,8 @@
  * everything OpenCode 2.x may hand it.
  */
 
+import type { PermissionRule } from "./permission-rules.js";
+
 /** One event off `ctx.event.subscribe`. HTTP exposes the public location without `workspaceID`. */
 export interface OpenCode2Event {
   id?: string;
@@ -86,6 +88,11 @@ interface OpenCode2ToolHooks {
   transform(fn: (ed: OpenCode2ToolEditor) => void | Promise<void>): Promise<void>;
 }
 
+/** The agents OpenCode is building, with the rules each one has so far. */
+export interface OpenCode2AgentEditor {
+  list(): readonly { id: string; mode: string; hidden: boolean; permissions: PermissionRule[] }[];
+}
+
 /** The session calls the personal mode makes (`personal2.ts`), as the plugin context's `SessionContext` names them. */
 export interface OpenCode2SessionCalls {
   get(input: { sessionID: string }): Promise<{ id?: string; location?: { directory?: string } }>;
@@ -101,6 +108,8 @@ export interface OpenCode2Context {
   /** The options the person's config gives this plugin's entry. */
   options?: unknown;
   tool: OpenCode2ToolHooks;
+  /** Runs an edit each time OpenCode builds the agents. In every release from 2.0.24 on. */
+  agent?: { transform?(fn: (ed: OpenCode2AgentEditor) => void): Promise<unknown> };
   event: { subscribe: OpenCode2EventSubscribe };
   /** The location OpenCode made this context for. OpenCode's plugin context types it as required and its plugin host builds it for every context, so a real host always hands one over. The adapter declares both fields optional and reads only the directory and the workspace: OpenCode's `Location.Info` names them `directory` and `workspaceID`, and leaves `workspaceID` out for a location with no workspace. A context is taken over only when it names the seat's directory and no workspace, so a context with no directory, or the same directory under a workspace, is another location and that setup returns nothing. */
   location?: { directory?: string; workspaceID?: string };

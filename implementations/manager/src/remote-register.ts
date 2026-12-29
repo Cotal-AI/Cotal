@@ -14,7 +14,6 @@ import {
   EpEnvelopeError,
   fetchContractArtifact,
   foreignSlotHeldFrom,
-  GovernanceSlotCasLost,
   principalKey,
   provisionEndpointGateOpen,
   publishContractArtifact,
@@ -28,6 +27,7 @@ import {
   type EpServeGrant,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
+import { CONTENTION_MS, registerAfterContention } from "./registration-contention.js";
 import { logCredentialHistory, registrationProgress, watchFamilyRead } from "./registration-progress.js";
 import { managerFamilyCopyFile } from "./family-copy-file.js";
 
@@ -37,21 +37,6 @@ function brokerDialFailed(error: unknown, server: string): boolean {
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
   return /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/.test(code ?? "") ||
     (error instanceof ConnectionError && (/^wss?:\/\//i.test(server.trim()) || error.message === "error connecting - node provided an undefined error"));
-}
-
-async function registerAfterContention<T>(register: () => Promise<T>, deadline: number): Promise<T> {
-  for (let retries = 0; ; retries++) {
-    try {
-      return await register();
-    } catch (error) {
-      // A fresh attempt re-reads the governance head and validates the registration under its gate.
-      if (!(error instanceof GovernanceSlotCasLost) && foreignSlotHeldFrom(error)?.condition !== "in-flight") throw error;
-      const wait = Math.random() * Math.min(15_000, 250 * 2 ** retries);
-      if (Date.now() + wait >= deadline) throw error;
-      await delay(wait);
-      if (Date.now() >= deadline) throw error;
-    }
-  }
 }
 
 /** After this long, a batch of contract reads that times out is not asked again, and a connection that was left is not dialed
@@ -244,8 +229,8 @@ export async function registerRemoteManagerAuthority(args: {
       });
       let registered: Awaited<ReturnType<typeof register>>;
       try {
-        contentionDeadline ??= Date.now() + 15_000;
-        registered = await registerAfterContention(register, Math.min(contentionDeadline, (expiry ?? Infinity) * 1000));
+        contentionDeadline ??= Date.now() + CONTENTION_MS;
+        registered = await registerAfterContention(register, contentionDeadline);
       } catch (error) {
         // Only a holder still at the slot stamp needs guarded host reconciliation.
         const held = foreignSlotHeldFrom(error);

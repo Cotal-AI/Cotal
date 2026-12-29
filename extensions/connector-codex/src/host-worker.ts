@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { processRuntime, type PresenceCondition } from "@cotal-ai/core";
+import { processRuntime, reportedCondition, type PresenceCondition } from "@cotal-ai/core";
 import {
   connectorVersion,
   eventPlaneArmed,
@@ -167,14 +167,15 @@ function bindDriverListeners(
     events.flushEvents();
     surface.feed(`— turn ${status}`);
     if (status === "failed" && condition) void presence.safeCondition(condition);
-    turnLoop.completeTurn(status, owned);
+    turnLoop.completeTurn(status, owned, status === "failed" ? condition?.message ?? reportedCondition("failed").message : undefined);
   };
   const onItemStarted = (item: ThreadItem) => {
     agent.noteActivity();
     events.started(item);
+    // The feed is this terminal's. Presence is the whole space's, so it names the kind of work alone.
     if (item.type === "commandExecution" && typeof item.command === "string") {
       surface.feed(`$ ${item.command}`);
-      void presence.safeStatus("working", item.command.slice(0, 120));
+      void presence.safeStatus("working", "shell command");
     } else if (item.type === "mcpToolCall") {
       surface.feed(`⚒ ${item.tool ?? "?"}`);
       void presence.safeStatus("working", String(item.tool ?? ""));
@@ -280,15 +281,10 @@ function createWorkerHandle(d: WorkerHandleDeps): CodexWorkerHandle {
     onAppServerClosed(): void {
       recovery.held = surface.isPermissionRecoveryHeld?.() === true;
       recovery.refresh?.();
-      turnLoop.resetForCrash();
+      turnLoop.resetForCrash(recovery.held ? "permission recovery required" : undefined);
       events.abandonForCrash();
-      if (recovery.held) {
-        void (async () => {
-          await presence.safeStatus("waiting", "permission recovery required");
-          await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
-            message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
-        })();
-      } else void presence.safeStatus("waiting", "restarting codex");
+      if (recovery.held) void presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+        message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
     },
     async onAppServerRestarted(_threadId: string, gen: number): Promise<void> {
       await presence.safeStatus("idle");

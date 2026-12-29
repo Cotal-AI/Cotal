@@ -1,5 +1,45 @@
 # @cotal-ai/linear
 
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+No changes in this release.
+
+## 0.249.0
+
+No changes in this release.
+
+## 0.248.0
+
+No changes in this release.
+
+## 0.247.0
+
+No changes in this release.
+
+## 0.246.0
+
+No changes in this release.
+
+## 0.245.0
+
+No changes in this release.
+
+## 0.244.0
+
+No changes in this release.
+
+## 0.243.1
+
+No changes in this release.
+
+## 0.243.0
+
+No changes in this release.
+
 ## 0.242.0
 
 No changes in this release.

@@ -54,6 +54,9 @@ export interface InboxItem {
   mentionsMe: boolean;
   /** True iff this is backfilled history (a "catching up" block on join), not a live message. */
   historical: boolean;
+  /** Set on an old channel post: it carries {@link MessageMeta.backlog} and is `historical`. So the sender's own time can keep a stored
+   *  post current, and it can't make one old. */
+  backlog?: true;
   text: string;
   /** Text parts only when the full rendering also contains structured parts or artifact handles. */
   previewText?: string;
@@ -72,6 +75,8 @@ export interface InboxItem {
   /** The broker's count on the copy this session first handed to its host, 0 for a live copy. Below
    *  {@link deliveryCount}, that handoff was never confirmed and the broker delivered it again. */
   handedOverAt?: number;
+  /** A peek showed this message in full, so the agent knows it although nothing cleared it. */
+  peeked?: true;
   /** Set on a DM from the space's delivery daemon about one of this session's own role requests
    *  (`anycast`, SPEC §8.1) or about a channel post whose mention the daemon could not deliver
    *  (`mention`, SPEC §8): its sender was checked against the delivery lease holder. A notice asks

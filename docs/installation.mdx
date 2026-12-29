@@ -169,9 +169,11 @@ npm.cmd install -g --prefix . cotal-ai@latest
 Add that folder to your user PATH before the old prefix, then [check the installation](#check-the-installation).
 Use the same prefix for later manual npm installs and removals of this copy.
 
-If you have the Cotal app, it already supplies `cotal` and updates it with the app. On Windows and Linux, a global npm install refuses to add a second copy. On Linux, an npm copy that is already there can still be updated. The refusal comes from Cotal's install scripts, which npm 12 skips by default.
+If you have the Cotal app, it already supplies `cotal` and updates it with the app. On Windows and Linux, a global npm install refuses to add a second copy. On Linux, an npm copy that is already there can still be updated. The refusal comes from Cotal's install scripts, which npm 12 skips by default, so npm 12 adds the second copy.
 On Windows, if you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
 If the background service still runs from the npm installation, the launchers stay where they are.
+
+On Linux, with the app and an npm copy side by side, `cotal` typed in a terminal runs the app's command when the app is at least as new as the npm copy's selected version, the background service does not use the npm copy, and Node is 22.15 or newer. Cotal keeps the npm copy when it cannot identify the service, including when a foreground daemon has a lock but no service record. If the app is older, the npm copy says so on the terminal. After the hand-over, `cotal update --self` updates the app, and plain `cotal update` reconciles connectors and extensions with the app's version. To update the npm copy, run `npm install -g cotal-ai@latest`. On a terminal, `cotal --version` says whether the Cotal app or another copy answered. The hand-over does not apply to the copy of the shell installer, to a program the background service, a manager or an agent starts, or to a command with `--daemon-home`.
 
 ### Switch from a shell installation
 
@@ -188,7 +190,7 @@ Use the original launcher's absolute path to manage its installation and daemon.
 GitHub releases publish x64 Linux desktop packages as `.deb` (`Cotal_<version>_amd64.deb`) and `.rpm` (`Cotal-<version>-1.x86_64.rpm`).
 Both packages require WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) and the Ayatana AppIndicator tray library (`libayatana-appindicator3.so.1`).
 
-From 0.224.7, you download the package only once on systems with APT or DNF5. Installing it also turns on a daily update from Cotal's signed package repository. [Automatic installs](cli-installation.mdx#update) can be turned off in Settings. On other systems, install each new version the same way as the first.
+From 0.224.7, you download the package only once on systems with APT or DNF5. The newest package also updates itself on Enterprise Linux 10, which has DNF4. Installing it also turns on a daily update from Cotal's signed package repository. [Automatic installs](cli-installation.mdx#update) can be turned off in Settings. On other systems, install each new version the same way as the first.
 
 Tested on (`<dir>` is the folder holding the downloaded package):
 

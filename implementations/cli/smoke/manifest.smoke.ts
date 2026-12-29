@@ -1,14 +1,17 @@
 /**
- * Pure-function smoke for the mesh-manifest pipeline (no NATS, no fs) — run with: pnpm -r test
+ * Smoke for the mesh-manifest pipeline (no NATS; one cell writes a ledger to a temporary folder) — run with: pnpm -r test
  * Asserts the deterministic parse → schema → normalize/invert → semantic rules in src/lib/manifest.
  */
 import assert from "node:assert/strict";
-import { resolve, dirname } from "node:path";
-import type { AgentDef } from "@cotal-ai/core";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve, dirname } from "node:path";
+import { cotalAuthProvider, grantActor, grantManagedActor, newActorToken, revokeManagedActor } from "@cotal-ai/auth";
+import { mintLifecycleUid, type AgentDef, type AuthProvider } from "@cotal-ai/core";
 import { resolveManifest } from "../src/lib/manifest/resolve.js";
 import { ManifestError } from "../src/lib/manifest/errors.js";
 import { prepareAgent } from "../src/lib/manifest/prepare.js";
-import { buildLaunchSpec, hashAgent, preflightConnectors } from "../src/lib/manifest/apply.js";
+import { buildLaunchSpec, hashAgent, preflightConnectors, teamFilePermission } from "../src/lib/manifest/apply.js";
 import { preparePersonas } from "../src/lib/manifest/preflight.js";
 import { registry } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
@@ -402,6 +405,51 @@ for (const personaPermissions of ["include", "reject"] as const)
   fails(source(""), "cwd");
   fails(source("bad\0path"), "cwd");
   fails(`${HEAD}agents:\n  worker: { model: opus, cwd: 42 }\nchannels: {}\n`, "cwd");
+}
+
+// An agent for which nobody names capabilities takes the file permission of the person who starts the team.
+{
+  const granted = (a: Partial<ResolvedAgent>, p: Partial<AgentDef> | undefined, files?: string) => {
+    const prepared = prepareAgent(agent(a), p && persona(p), declared).prepared, full = { manifest: ok(spaced("team")), agents: [prepared], warnings: [] };
+    const [bare, entry] = [buildLaunchSpec(full, "files").agents[0]!, buildLaunchSpec(full, "files", undefined, files).agents[0]!];
+    assert.equal(entry.hash, bare.hash, "the permission makes no running agent stale");
+    const shows = (auth?: false | "user") => renderTopology({ ...full, manifest: { ...full.manifest, broker: { ...full.manifest.broker, ...(auth === undefined ? {} : { auth }) } } }).includes("your own file permission, if you hold one");
+    assert.deepEqual([shows(), shows("user"), shows(false)], [prepared.starterFiles, prepared.starterFiles, false], "an open mesh has no file permission to show");
+    return entry.capabilities;
+  };
+  for (const files of ["artifacts", "artifacts-read"]) {
+    assert.deepEqual(granted({}, undefined, files), [files]);
+    assert.deepEqual(granted({}, {}, files), [files]);
+    assert.deepEqual(granted({ personaPermissions: "include" }, { capabilities: ["spawn"], fileAccess: "starter" }, files), ["spawn", files]);
+    assert.equal(granted({ personaPermissions: "reject" }, { capabilities: ["spawn"], fileAccess: "starter" }, files), undefined); // a permission of the persona, rejected
+    assert.equal(granted({ personaPermissions: "include" }, { capabilities: [], fileAccess: "starter" }, files), undefined); // an empty list always wins
+    assert.deepEqual(granted({ capabilities: ["spawn"] }, {}, files), ["spawn"]); // a list stands as it is
+    assert.equal(granted({ capabilities: [] }, {}, files), undefined); // the opt-out in the team file
+    assert.equal(granted({ capabilities: [] }, { fileAccess: "starter" }, files), undefined);
+    for (const personaPermissions of ["include", "reject"] as const) assert.equal(granted({ personaPermissions }, { capabilities: [] }, files), undefined); // and in the persona
+    assert.equal(granted({ personaPermissions: "reject" }, { capabilities: ["spawn"] }, files), undefined); // a narrower list, not handed on
+  }
+  assert.equal(granted({}, undefined), undefined); // a person without the permission hands on none
+  const asked: unknown[] = [];
+  const person = (grant: () => ReturnType<AuthProvider["actorGrant"]>) =>
+    teamFilePermission("user", { provider: { actorGrant: (o) => { asked.push(o); return grant(); } }, dir: "/state", owner: "u_person" });
+  const holds = (...scope: string[]) => person(async () => ({ kind: "interactive", scope, allowSubscribe: [], allowPublish: [] }));
+  assert.deepEqual([await holds("spawn", "artifacts"), await holds("artifacts-read"), await holds("admin", "artifacts-read"), await holds("spawn", "run", "admin")], ["artifacts", "artifacts-read", "artifacts-read", undefined]);
+  assert.deepEqual(asked[0], { dir: "/state", owner: "u_person", actor: "cli" });
+  assert.equal(await person(async () => undefined), undefined);
+  assert.equal(await person(() => Promise.reject(new Error("the ledger cannot be read"))), undefined);
+  // The real ledger: a managed agent named `cli` is not the person, and its files are not theirs to hand on.
+  const ledger = mkdtempSync(join(tmpdir(), "cotal-team-files-")), owner = "u_smokeownersmokeownersmokeo";
+  try {
+    const own = () => teamFilePermission("user", { provider: cotalAuthProvider, dir: ledger, owner });
+    grantManagedActor(ledger, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["artifacts"], allowSubscribe: [], allowPublish: [], tokenHash: newActorToken().tokenHash, custody: { kind: "foreground" } });
+    assert.deepEqual((await cotalAuthProvider.actorGrant({ dir: ledger, owner, actor: "cli" }))?.scope, ["artifacts"]);
+    assert.equal(await own(), undefined);
+    revokeManagedActor(ledger, owner, "cli");
+    grantActor(ledger, { owner, actor: "cli", scope: ["artifacts"], allowSubscribe: [], allowPublish: [] });
+    assert.equal(await own(), "artifacts");
+  } finally { rmSync(ledger, { recursive: true, force: true }); }
+  assert.deepEqual([await teamFilePermission("auth"), await teamFilePermission("open"), await teamFilePermission("user")], ["artifacts", undefined, undefined]);
 }
 
 // Matching a ledger name remains a deploy no-op even when the peer is asleep.

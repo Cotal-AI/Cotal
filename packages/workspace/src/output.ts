@@ -239,7 +239,8 @@ export function recordOperationWarning(warning: OutputWarning, { echo = true }: 
   (scope.warnings ??= []).push(warning);
   if (scope.quiet || !echo) return;
   // Wrapped to the terminal like the report it precedes, each continuation line under the text.
-  const lines = wrapWords(warning.message, terminalWidth(process.stderr) - 2);
+  const [message, ...instructions] = warning.message.split("\n");
+  const lines = [...wrapWords(message!, terminalWidth(process.stderr) - 2), ...instructions];
   process.stderr.write(`${lines.map((line, i) => `${i === 0 ? "!" : " "} ${line}`).join("\n")}\n`);
 }
 

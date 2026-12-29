@@ -5,7 +5,7 @@ import { createAccount } from "@nats-io/nkeys";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { Requester } from "../src/channel-tag-entry.js";
-import { agent, agentLink, decide, fixture, memberKey, operationId, person, pin, policy, policyModule, reply, revision, silent,
+import { agent, agentLink, decide, fixture, memberKey, nextRevision, operationId, person, pin, policy, policyModule, previousRevision, reply, revision, silent,
   type Creator, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { g2Cells } from "./channel-tag-decision-gates.js";
 import { g4Cells } from "./channel-tag-decision-withdrawal.js";
@@ -77,10 +77,10 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   await f.editFixtureHead((head) => ({ ...head, policy: editedPolicy }));
   const moved = await f.read();
   const movedPin = await pin(f);
-  assert.equal(movedPin?.revision, "9007199254740994");
+  assert.equal(movedPin?.revision, nextRevision);
   assert.deepEqual(movedPin?.policy, editedPolicy);
   assertAfter(moved, await f.read(), original, {});
-  await f.editFixtureHead((head) => ({ ...head, policy: { ...editedPolicy, revision: "9007199254740992" } }));
+  await f.editFixtureHead((head) => ({ ...head, policy: { ...editedPolicy, revision: previousRevision } }));
   await assert.rejects(() => pin(f), /ChannelTagStoreUnavailable.*rolled back/);
   await f.editFixtureHead((head) => ({ ...head, policy: { ...editedPolicy, revision: "07" } }));
   const revisionUnknown = await pin(f), second = await f.read();

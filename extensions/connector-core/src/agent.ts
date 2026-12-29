@@ -35,7 +35,7 @@ import {
 import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
-import { AgentManagerCalls, invokeUserManager, type ManagerReply } from "./manager-call.js";
+import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
 import { openAgentEndpoint, type AgentEndpoint } from "./agent-endpoint.js";
 import { AutoNaming } from "./agent-naming.js";
 import { takeFirstCommand } from "./first-command.js";
@@ -53,8 +53,9 @@ import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js"
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
-import { receiveThrough, type LogicPort } from "./agent-port.js";
+import { receiveThrough, type LogicPort, type ManagerReply } from "./agent-port.js";
 import { holdLogicPort } from "./agent-port-held.js";
+import { canSessionAsk, sessionLiveRights, trackSessionCapabilities } from "./session-capabilities.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
@@ -65,7 +66,7 @@ import {
   MAX_ENDPOINT_NOTICES,
   missingInboxIssue,
   notConnectedText,
-  pauseAnswerCandidate, retryAfterManagerRecovery,
+  pauseAnswerCandidate, wakesAfterManagerRecovery,
   sleep,
   waitForStop,
   type ConnectionState,
@@ -82,7 +83,6 @@ export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark
 // Attention modes + per-channel overrides are defined in core (they're published in presence now);
 // re-exported so connector consumers keep importing them from `@cotal-ai/connector-core`.
 export type { AttentionMode, ChannelMode };
-
 /**
  * A thin, mesh-native agent: a {@link CotalEndpoint} plus a buffered inbox and
  * name-based peer resolution. This is the shared core behind the MCP server
@@ -180,7 +180,8 @@ export class MeshAgent extends EventEmitter {
   constructor(config: AgentConfig, env?: NodeJS.ProcessEnv, options: MeshAgentOptions = {}) {
     super();
     this.config = config;
-    this.options = options;
+    const mediatedArtifacts = options.mediatedArtifacts ?? config.mediatedArtifacts;
+    this.options = mediatedArtifacts || config.mediatedManagerIngress ? { ...options, mediatedChannels: true, mediatedArtifacts } : options;
     this.launchEnv = env === undefined ? undefined : { ...env };
     this.managerCalls = new AgentManagerCalls(
       () => this.config,
@@ -213,6 +214,9 @@ export class MeshAgent extends EventEmitter {
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
       readChannelRoutingProjection: true,
       channels: [...config.subscribe], // boot intent; endpoint joins and leaves edit the live set
+      mediatedChannels: this.options.mediatedChannels,
+      mediatedArtifacts,
+      issuedUserAuthority: mediatedArtifacts ?? config.mediatedManagerIngress,
       allowSubscribe: config.allowSubscribe,
       allowPublish: config.allowPublish,
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
@@ -254,7 +258,8 @@ export class MeshAgent extends EventEmitter {
         meta: buildMeta(config, !options.withholdProcessCwd, options.eventsArmed, config.autoName === true && options.naming !== undefined),
       },
     });
-    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
+    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep,
+      ownLiveRights: () => sessionLiveRights(this), canAskLiveRight: () => canSessionAsk(this), liveRightAskTransport: config.liveRightAskTransport });
     holdLogicPort(this, this.logicPort = this.owner.port());
     receiveThrough(this.logicPort, { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     if (config.autoName && options.naming)
@@ -289,16 +294,15 @@ export class MeshAgent extends EventEmitter {
         if (this.pendingWake() > 0) this.requestWake();
       },
     });
+    this.watchEndpointConnection();
+  }
+
+  private watchEndpointConnection(): void {
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
-    // A warning is a condition the endpoint is already surviving. Log it through the same bounded
-    // operator sink, but never turn it into connectionIssue: readiness is still true.
+    trackSessionCapabilities(this, this.ep, () => this.managerCalls.clear());
     this.ep.on("warning", (e: Error) => this.handleEndpointWarning(e));
     this.ep.on("stored-copies-full", (full: { limit: number }) => { this._storedCopiesFull++; this._storedCopiesLimit = full.limit; });
-    // Two guards, and the comments sit out here so neither anchors a mutation on prose. An
-    // in-flight initial bind or rebuild can finish after stop() cleared local state, and shutdown is
-    // terminal for this MeshAgent, so a late endpoint edge must not resurrect transport. Separately,
-    // nats.js and clean shutdown can both confirm the same edge; a duplicate carries no state change
-    // and must not wake consumers or let an old confirmation look like a new outage.
+    // Neither a late bind after stop nor a duplicate edge may wake consumers.
     this.ep.on("transport", (e: TransportState) => {
       if (this._stopping) return;
       if (this._transportConnected === e.connected) return;
@@ -425,7 +429,7 @@ export class MeshAgent extends EventEmitter {
 
   get quiesced(): boolean { return this.quiesceGate.quiesced; }
 
-  retryAfterManagerRecovery(): boolean { return retryAfterManagerRecovery(this, this.settledTurns.values()); }
+  retryAfterManagerRecovery(): boolean { return wakesAfterManagerRecovery(this, this.settledTurns.values()) && this.ep.retryAfterManagerRecovery(); }
 
   /** Raise the sleep quiesce gate: hold incoming deliveries unacked and block presence writes. */
   quiesce(): void {
@@ -644,7 +648,7 @@ export class MeshAgent extends EventEmitter {
       warn: (msg) => this.log(msg), onNamed: () => this.naming?.end(),
       showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
       policed: this.config.modelPolicy, authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
-      mcpConsent: this.options.mcpConsent ?? "off", dispatcher: this.options.commands,
+      mcpConsent: this.options.mcpConsent ?? "off", mcpLookAgain: this.config.mcpLookAgain, dispatcher: this.options.commands,
       onQueued: () => { if (!this.quiesced) this.emit("command"); }, first: takeFirstCommand(), asleep: () => this.quiesced, watchChanges: (changing) => { this.turns.ownerChanging = changing; },
       onOptionPendingChanged: (pending) => this.emit("option-pending", pending),
     };
@@ -850,14 +854,14 @@ export class MeshAgent extends EventEmitter {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
-    waitMs?: number,
+    waitMs?: number, peek?: boolean,
   ): Promise<InboxItem[]> {
     if (this.quiesced) return [];
-    return this.inboxState.takeChosen(scope, choose, waitMs);
+    return this.inboxState.takeChosen(scope, choose, waitMs, peek);
   }
 
   /** How many role requests are held because their take is pending or could not be decided, and why. */

@@ -1,5 +1,5 @@
 import { agentInventory } from "./agents";
-import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
+import { appsNeeded, launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
 export type LinuxUpdatePolicy = "on" | "off" | "unknown";
 export type LinuxUpdateSchedule = "scheduled" | "not-scheduled" | "unread";
@@ -35,8 +35,8 @@ export interface AppUpdate {
   reasonCode?: "status-timeout" | "agents-running";
   moveRequired?: boolean;
   policy?: LinuxUpdatePolicy;
-  /** Linux: the package worker pauses installs until an administrator's install, because an earlier result is unresolved. */
-  unresolved?: true;
+  /** Linux: whether the package worker pauses installs, independently of the last run's result. */
+  installPause?: "clear" | "running" | "paused" | "unknown";
 }
 
 const LINUX_PHASES = new Set<string>([
@@ -71,7 +71,7 @@ const LINUX_UNSUPPORTED_SENTENCES: Record<string, string> = {
   "no-systemd": "Cotal needs systemd and its systemctl tool to update itself, but couldn’t find both on this computer. To update, install the newest Cotal package.",
   "no-polkit": "Cotal needs polkit to update itself, and didn’t find it on this computer. An administrator can install it.",
   "no-apt": "Cotal needs APT to update itself, and didn’t find it on this computer. An administrator can install it.",
-  "no-dnf": "Cotal needs DNF to update itself, and didn’t find it on this computer. An administrator can install it.",
+  "no-dnf": "Cotal needs DNF 4.20 or newer to update itself, and this computer doesn’t have it. To update, install the newest Cotal package.",
   "unknown-format": "Cotal couldn’t tell how it was installed, so it can’t update itself. Install the newest Cotal package for this system.",
 };
 const LINUX_UNSUPPORTED_REASONS = new Set<string>(Object.keys(LINUX_UNSUPPORTED_SENTENCES));
@@ -141,7 +141,7 @@ const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
 /** Validates a native update view at the ingest boundary before any consumer reads it. */
 export function parseAppUpdate(value: unknown, platform: string): AppUpdate | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { phase, version, reason, checkedAt, downloaded, total, moveRequired, policy, reasonCode, unresolved } = value as Record<string, unknown>;
+  const { phase, version, reason, checkedAt, downloaded, total, moveRequired, policy, reasonCode, installPause } = value as Record<string, unknown>;
   if (typeof phase !== "string") return undefined;
   if (version !== undefined && typeof version !== "string") return undefined;
   if (reason !== undefined && typeof reason !== "string") return undefined;
@@ -153,7 +153,7 @@ export function parseAppUpdate(value: unknown, platform: string): AppUpdate | un
   if (platform === "linux") {
     if (!LINUX_PHASES.has(phase)) return undefined;
     if (policy !== undefined && (typeof policy !== "string" || !LINUX_POLICIES.has(policy))) return undefined;
-    if (unresolved !== undefined && (unresolved !== true || phase !== "unconfirmed")) return undefined;
+    if (installPause !== undefined && installPause !== "clear" && installPause !== "running" && installPause !== "paused" && installPause !== "unknown") return undefined;
     if ((phase === "available" || phase === "ready") && !version) return undefined;
     // The package worker can be running before the check has selected a candidate.
     if (phase === "installing" && version === "") return undefined;
@@ -167,7 +167,7 @@ export function parseAppUpdate(value: unknown, platform: string): AppUpdate | un
     if (reason !== undefined) parsed.reason = reason;
     if (moveRequired !== undefined) parsed.moveRequired = moveRequired;
     if (policy !== undefined) parsed.policy = policy as LinuxUpdatePolicy;
-    if (unresolved === true) parsed.unresolved = true;
+    if (installPause !== undefined) parsed.installPause = installPause;
     return parsed;
   }
 
@@ -208,14 +208,11 @@ export function linuxRequestMessage(word: unknown, action: "install" | "switch" 
   return LINUX_REQUEST_UNCONFIRMED[action];
 }
 
-/**
- * The one way out of paused installs: an administrator's install, offered while the result is unresolved, and while the app
- * cannot read the updater's record. From an unreadable record the app can say neither paused nor not paused; the updater reads the
- * record itself, so its administrator install either ends the pause or is the same install Update sends while automatic installs
- * are off. Update installs only from an available update, so without this nothing could install from that state.
- */
+/** An administrator can ask the worker to recover a pause, an unreadable run result, or an unconfirmed run with an unknown pause answer. */
 export function linuxResolveAction(state: AppUpdate): { label: string; mode: "admin-install" } | undefined {
-  const offered = (state.phase === "unconfirmed" && state.unresolved) || (state.phase === "failed" && state.reason === "unreadable-result");
+  const offered = state.installPause === "paused"
+    || state.phase === "failed" && state.reason === "unreadable-result"
+    || state.phase === "unconfirmed" && state.installPause === "unknown";
   return offered ? { label: "Install as administrator", mode: "admin-install" } : undefined;
 }
 
@@ -322,6 +319,11 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
+/** Whether the desktop update button downloads the release or starts installing it. */
+export function updateNeedsDownload(app: AppUpdate, receipt: AppUpdateReceipt | undefined): boolean {
+  return app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt);
+}
+
 const stoppedPartwaySentence = (target: string): string =>
   `Cotal ${target} stopped partway through installing, so its background service is off. Install again finishes the update.`;
 
@@ -380,6 +382,10 @@ const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking long
 
 const UNCONFIRMED = "Cotal couldn't confirm the new version is running.";
 
+const CHANGING = new Set<unknown>(["preparing", "switching", "worker-restarting"]);
+/** The service says that it changes over to the installed version by itself just now. */
+export const changesOver = (status: Record<string, unknown> | undefined): boolean => CHANGING.has((status?.generation as { state?: unknown } | undefined)?.state);
+
 /** Only an explicit phase describes activation. Neither a diagnostic nor an inventory proves continuity. */
 export function activationSummary(status: Record<string, unknown> | undefined, receipt?: AppUpdateReceipt): string | undefined {
   const generation = status?.generation as { state?: unknown } | undefined;
@@ -397,6 +403,9 @@ export function activationSummary(status: Record<string, unknown> | undefined, r
   }
 }
 
+/** The agent host of a space runs again. That no agent app is ready on this computer is no step of the update: the space's own row says it. */
+const runsAgain = (manager: unknown): boolean => launchReady(manager) || appsNeeded(manager)?.word === "Needs you";
+
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed" || continuityLoss(receipt)) return;
   const activation = activationSummary(status, receipt);
@@ -413,7 +422,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   });
   if (failed) return { text: `Couldn't start ${failed}.`, failed: true };
   const unreachable = (space: string) => rows.some(row => row.space === space && networkState(row.observed));
-  const ready = (space: string) => unreachable(space) || managers.some(manager => manager.space === space && launchReady(manager));
+  const ready = (space: string) => unreachable(space) || managers.some(manager => manager.space === space && runsAgain(manager));
   const next = names.find(space => !ready(space));
   if (next) {
     const steps = names.filter(space => !unreachable(space));
@@ -423,7 +432,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   const inventory = agentInventory(status);
   const inUse = (space: string) => names.length === 0 || names.includes(space);
   const outageExplains = (space: string) => unreachable(space) && inventory.starting.includes(space);
-  if (!inventory.available || inventory.unreadable.some(space => inUse(space) && !outageExplains(space)) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
+  if (!inventory.available || inventory.unreadable.some(space => inUse(space) && !outageExplains(space)) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(runsAgain))) return { text: "Checking agent apps…" };
 }
 
 /** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests
@@ -460,7 +469,7 @@ function linuxPhaseSummary(state: AppUpdate): string {
     case "installing": return state.version === undefined ? "Checking for updates…" : `Installing Cotal ${state.version}…`;
     case "ready": return `Cotal ${state.version} is installed.`;
     case "unsupported": return (state.reason && LINUX_UNSUPPORTED_SENTENCES[state.reason]) || "Cotal couldn’t check the updater.";
-    case "unconfirmed": return state.unresolved ? LINUX_PAUSED[state.policy ?? "unknown"] : LINUX_UNCONFIRMED_FINISH;
+    case "unconfirmed": return LINUX_UNCONFIRMED_FINISH;
     case "setup-incomplete": return "Cotal’s updater isn’t set up.";
     case "setup-unreadable": return "Cotal couldn’t check the updater.";
     case "failed": return (state.reason && LINUX_FAILURE_SENTENCES[state.reason]) || "Cotal couldn’t check the updater.";
@@ -470,7 +479,13 @@ function linuxPhaseSummary(state: AppUpdate): string {
 
 /** Only native manifest results supply a candidate. Registry availability cannot authorize installation. */
 export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference, platform?: string): string {
-  if (platform === "linux") return linuxPhaseSummary(state);
+  if (platform === "linux") {
+    if (state.installPause === "paused") return LINUX_PAUSED[state.policy ?? "unknown"];
+    const text = linuxPhaseSummary(state);
+    if (state.installPause === "unknown") return `${text} Cotal couldn’t read whether installs are paused.`;
+    if (state.installPause === "running" && state.phase !== "installing") return LINUX_UNCONFIRMED_FINISH;
+    return text;
+  }
   const summary = appUpdateResult(state, automatic);
   return automatic === "unreadable" && !["checking", "downloading", "download-failed", "installing", "unconfigured"].includes(state.phase)
     ? `${summary} Could not read the automatic update preference.`

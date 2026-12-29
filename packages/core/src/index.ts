@@ -67,6 +67,7 @@ export {
   type EpLedgerAuthority, type EpServeHandle, type EpPrincipalServeContext, type EpPrincipalCommandDef,
   type DescribeView, type DescribeAuthorization, type DescribeAnswer,
 } from "./endpoint-serve.js";
+export { assertServiceRequestAdmitted } from "./service-request-admission.js";
 export { hasStoredOrigin } from "./endpoint-provenance.js";
 export * from "./endpoint-describe-observation.js";
 export * from "./endpoint-verbs.js";
@@ -74,6 +75,7 @@ export * from "./endpoint-invoke.js";
 export * from "./endpoint-work.js";
 export * from "./run-journal.js";
 export * from "./endpoint-action.js";
+export * from "./broker-away.js";
 export * from "./endpoint-goaleff.js";
 export * from "./endpoint-epname.js";
 export * from "./endpoint-effects.js";
@@ -94,7 +96,7 @@ export * from "./safe-pattern.js";
 export * from "./resolve.js";
 export * from "./presence-ages.js";
 export * from "./process-runtime.js";
-export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, sleepingDmNotice } from "./presence-text.js";
+export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, reportedCondition, sleepingDmNotice, statusCondition } from "./presence-text.js";
 export * from "./one-line.js";
 export * from "./cleanup.js";
 export * from "./connection-cleanup.js";
@@ -106,6 +108,15 @@ export * from "./secret-store.js";
 export * from "./provision.js";
 export * from "./account-claims.js";
 export * from "./request-account.js";
+export type { LiveChannelAdmission, LiveChannelAuthority, LiveChannelAction, LiveChannelDecision,
+  LiveRightsAdmission, LiveRightsCallerAuthority, LiveRightsTarget, LiveRightsWireAuthority } from "./live-channel-authority.js";
+export { authorizeLiveChannel, liveChannelName, requireLiveChannelRight, resolveLiveRightsRequest } from "./live-channel-authority.js";
+export { LIVE_CHANNEL_ENDPOINT, MEDIATED_POST_MAX_PAYLOAD, liveChannelContracts, type LiveChannelJoin, type LiveChannelPage } from "./live-channel-contract.js";
+export { askLiveRight, canAskLiveRight, checkLiveChannelPost, joinLiveChannel, leaveLiveChannel, readLiveChannelHistory, readLiveChannelPage, readOwnLiveRights } from "./live-channel-client.js";
+export { assertMediatedPostContent, MEDIATED_POST_LIFECYCLE_HEADER, mediatedPostMessage } from "./mediated-channel-post.js";
+export { isFromSubjectSender } from "./endpoint-messages.js";
+export { LIVE_RIGHTS_ASK_COMMAND, MAX_LIVE_RIGHTS_WAIT_MS,
+  type LiveCapability, type LiveRight, type LiveRightsAskStatus, type LiveRightsWireAsk, type LiveRightsWireQuery, type LiveRightsWireView } from "./live-rights-wire.js";
 export * from "./space-auth.js";
 export * from "./streams.js";
 export * from "./anycast-requests.js";
@@ -124,6 +135,7 @@ export * from "./agent-selection.js";
 export * from "./skill-package.js";
 export * from "./launch.js";
 export * from "./fs-safe.js";
+export * from "./replace-file.js";
 // Explicit, NOT `export *`, and deliberately so: a star export would put the test-only seam
 // `__setPublishLinkForTest` on this package's public root, where any dependent could swap the
 // publish primitive of the code that writes secrets. Everything a consumer legitimately needs is
@@ -167,6 +179,7 @@ export * from "./conversation-selection.js";
 export * from "./conversation-approval.js";
 export * from "./manager-caller.js";
 export * from "./remote-manager-authority.js";
+export * from "./remote-manager-capability-authorization.js";
 export * from "./remote-service-authority.js";
 export * from "./endpoint-capability-policy.js";
 export * from "./delegated-recovery.js";
@@ -177,6 +190,8 @@ export * from "./artifacts-contract.js";
 export * from "./artifact-store.js";
 export { type ArtifactSource } from "./artifact-source.js";
 export * from "./artifacts-client.js";
+export * from "./file-sharer.js";
+export * from "./session-transfer.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
 export * from "./tool-view.js";
@@ -221,7 +236,7 @@ export {
   pluginChannelFilter,
   pluginChannelStream,
 } from "./plugin-channel-route.js";
-export { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
+export { SPAWN_VIEW_READS, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 export { ChannelRegistryReadRefusedError, PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 export { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 export {

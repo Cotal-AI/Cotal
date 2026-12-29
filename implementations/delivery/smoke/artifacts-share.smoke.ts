@@ -7,6 +7,8 @@
  *  - The caller's ref and the digest name one share: asked again it answers the same, for another recipient or
  *    from another agent that holds the file it is a conflict, and an ended one stays ended. A lost answer makes no
  *    second share, and a caller that does not hold the file learns nothing of a ref.
+ *  - The digest alone opens the share that lapses last of those that open for the caller, and names its ref. Whatever
+ *    the reason that none does, the answer is one refusal, and a digest with too many records says so.
  *  - Nothing is shared with a lifecycle that does not run, or by a caller that does not hold the file.
  *  - Either end can end it. It outlives the lifecycle that made it, and nothing passes to a successor of either.
  *  - It keeps the bytes as long as it stands, and a value the daemon did not write opens nothing.
@@ -14,6 +16,8 @@
  *  - The handlers themselves, held where a running daemon cannot be: a share that waited is judged when its turn
  *    comes, and an attachment or share whose daemon stopped before its last step is no unconfirmed upload to the
  *    sweep, however late that one runs.
+ *  - The two names of a saved session's transfer (SPEC 13.22) hold a file only while their lifecycles run. What they
+ *    held goes with the next sweep, and nothing that anybody else holds does.
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -23,10 +27,10 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  aclBucket, confirmAttach, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
-  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
+  aclBucket, aclRetired, confirmAttach, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_READ_CAPABILITY, ARTIFACTS_SHARE_COMMAND,
+  artifactAttachBucket, artifactPossessBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EP_UNANSWERED, EP_UNDECLARED_ARG, EpEnvelopeError, fenceAcl, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
-  setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
+  setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type ArtifactsFetchBeginOutput, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
   giveArtifact,
 } from "@cotal-ai/core";
 import {
@@ -40,11 +44,12 @@ import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { ArtifactIndex, type AttachmentRow } from "../src/artifact-index.js";
+import type { IndexRows } from "../src/artifact-index-rows.js";
 import type { ChatEntryForConfirm } from "../src/artifact-chat-read.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestPrincipalFilter, digestSharesFilter, directPointerKey, isShareHold, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestPrincipalFilter, digestSharesFilter, directPointerKey, directUploadKey, isShareHold, principalDigestKey, sharePlace } from "../src/artifact-keys.js";
 import { ownerUsage } from "../src/artifact-usage.js";
-import { sweepOnce, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
-import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
+import { sweepOnce, transferOver, type SweepDeps, UNCONFIRMED_COMMIT_EVENT, UNDECIDED_COMMIT_EVENT } from "../src/artifact-sweep.js";
+import { ArtifactVerbs, DigestLocks, type VerbDeps } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { ArtifactObjects } from "../src/stores/jetstream-store.js";
@@ -54,7 +59,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 119;
+const EXPECTED_CELLS = 156;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -70,6 +75,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error & { code?: string; outcome?: string }) => `${e.code ?? ""} ${e.outcome ?? ""} ${e.message}`);
 const closed = (command: string) => `not-found not-executed ${command}: nothing is shared with you under that ref`;
+const CLOSED_ALONE = "not-found not-executed fetch-begin: nothing is shared with you under that digest";
 const HOUR = 60 * 60 * 1000;
 // The broker states a publisher by its principal, whose owner has to be a well-formed owner token (SPEC 3).
 const [ANN, BEN, OLD] = ["ann", "ben", "old"].map((name) => `u_${name.padEnd(26, "a")}`) as [string, string, string];
@@ -100,7 +106,7 @@ const dial = async (creds: string): Promise<NatsConnection> => {
   return nc;
 };
 
-async function run(kind: Kind): Promise<void> {
+async function run(kind: Kind) {
   const cell = (name: string, ok: boolean, detail?: unknown) => check(`${kind}: ${name}`, ok, detail);
   const space = spaces[kind], account = accounts[kind], auth = composeSpaceAuth(broker, account);
   const provisionerId = newIdentity();
@@ -144,8 +150,8 @@ async function run(kind: Kind): Promise<void> {
     const body = `${jwt.split(".")[0]}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}`;
     return creds.replace(jwt, `${body}.${Buffer.from(nativeNkeySigner(bytes(auth.account.signingSeed)).sign(bytes(body))).toString("base64url")}`);
   };
-  const agentOf = async (owner: string, actor: string, minted = (creds: string) => creds, capability = ARTIFACTS_CAPABILITY): Promise<Agent> => {
-    const lifecycleUid = mintLifecycleUid(), principal = { owner, actor };
+  const agentOf = async (owner: string, actor: string, minted = (creds: string) => creds, capability = ARTIFACTS_CAPABILITY, lifecycleUid = mintLifecycleUid()): Promise<Agent> => {
+    const principal = { owner, actor };
     await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid }, { subscribe: [], allowSubscribe: [channel] });
     const id = newIdentity();
     const creds = minted(await mintCreds(auth, id, "agent", { principal, lifecycleUid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [capability] }));
@@ -169,6 +175,8 @@ async function run(kind: Kind): Promise<void> {
   };
   const share = async (a: Agent, args: ArtifactsShareInput) => ({ ref: args.ref, ...await raw<ArtifactsShareOutput>(a.ep, ARTIFACTS_SHARE_COMMAND, { ...args }) });
   const opens = async (a: Agent, digest: string, ref: string) => sha((await fetchArtifact(a.ep, digest, { ref })).bytes) === digest;
+  /** Fetch the file by its digest alone: "ok", or the refusal. */
+  const alone = (a: Agent, digest: string) => refusal(fetchArtifact(a.ep, digest, undefined).then((r) => { if (sha(r.bytes) !== digest || r.name !== "plan.bin") throw new Error("another file"); }));
   const op = (digest: string, to: Agent): ArtifactsShareInput => ({ ref: randomBytes(16).toString("hex"), digest, to: to.who });
 
   let ann = await agentOf(ANN, "one"), ben = await agentOf(BEN, "one");
@@ -192,8 +200,8 @@ async function run(kind: Kind): Promise<void> {
   const post = async (ref?: string) => (await ann.ep.multicastWithAck("a file", { channel, parts: [{ kind: "artifact", name: "plan.bin", mediaType: "x/plan", digest: other, size: 20, ...(ref === undefined ? {} : { ref }) }] })).seq;
   const withRef = await refusal(confirmAttach(ann.ep, { digest: other, channel, seq: await post(made.ref) })), plain = await refusal(confirmAttach(ann.ep, { digest: other, channel, seq: await post() }));
   cell("a part with a ref in a channel attaches nothing there, and the same part without one does", withRef.startsWith("permission-denied") && plain === "ok", { withRef, plain });
-  const both = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ref: made.ref, channel })), neither = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest }));
-  cell("a fetch names a channel or a ref, never both or neither", both.startsWith("bad-request") && neither.startsWith("bad-request"), { both, neither });
+  const both = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ref: made.ref, channel })), neither = await refusal(raw(ben.ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, offset: 0 }));
+  cell("a fetch never names both a channel and a ref, and a chunk is not asked for with neither", both.startsWith("bad-request") && neither.startsWith("bad-request"), { both, neither });
 
   {
     const reader = await agentOf(BEN, "reader", undefined, ARTIFACTS_READ_CAPABILITY), given = await shareArtifact(ann.ep, { digest, to: reader.who });
@@ -290,6 +298,28 @@ async function run(kind: Kind): Promise<void> {
       await opens(old, digest, s.ref) && Object.values(tries).every((t) => /permission/i.test(t)), tries);
   }
 
+  // ---- a digest alone ----
+  {
+    const file = await put(ann, randomBytes(140_000)), s = await share(ann, op(file, ben));
+    const begin = (args: Record<string, unknown>) => raw<ArtifactsFetchBeginOutput>(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, args).catch((e: Error) => ({ refused: e.message, ref: undefined }));
+    const opened = [await alone(ben, file), await alone(ann, file)], found = await begin({ digest: file }), named = await begin({ digest: file, ref: s.ref });
+    cell("the digest alone opens the file for the agent it was shared with and for the one that shared it; the answer names the ref, and the answer to a fetch with a ref does not",
+      opened.join() === "ok,ok" && found.ref === s.ref && !("ref" in named), { opened, found, named });
+    const reader = await agentOf(BEN, "alone", undefined, ARTIFACTS_READ_CAPABILITY);
+    await share(ann, op(file, reader));
+    const readerOpens = await alone(reader, file);
+    cell("an agent that holds only artifacts-read opens a file shared with it by the digest alone", readerOpens === "ok", readerOpens);
+    const posted = await put(ann, randomBytes(21));
+    await confirmAttach(ann.ep, { digest: posted, channel, seq: (await ann.ep.multicastWithAck("a file", { channel, parts: [{ kind: "artifact", name: "plan.bin", mediaType: "x/plan", digest: posted, size: 21 }] })).seq });
+    const inChannel = await refusal(fetchArtifact(ben.ep, posted, channel)), begun = await begin({ digest: file });
+    await unshareArtifact(ann.ep, { digest: file, ref: s.ref });
+    const chunk = await refusal(raw(ben.ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest: file, ref: begun.ref, offset: 0, accept: ["link"] }));
+    cell("a share that ends after the digest found it gives no chunk", begun.ref === s.ref && chunk === closed("fetch-chunk"), { begun, chunk });
+    const none = { stranger: await alone(eve, file), noFile: await alone(ben, sha(randomBytes(11))), onlyInAChannel: await alone(ben, posted), ended: await alone(ben, file) };
+    cell("another agent of the same owner, a file nobody stored, a file that is only attached in a channel the caller reads, and a share that has ended get one and the same refusal",
+      inChannel === "ok" && Object.values(none).every((r) => r === CLOSED_ALONE), { inChannel, none });
+  }
+
   // ---- a restart, and a value the daemon did not write ----
   const kept = op(digest, ben), before = await share(ann, kept);
   await start();
@@ -301,6 +331,8 @@ async function run(kind: Kind): Promise<void> {
   await shares.put(keyOf("ab".repeat(16), lone), row.value);
   const copied = await refusal(fetchArtifact(ben.ep, lone, { ref: "ab".repeat(16) }));
   await shares.put(row.key, row.value);
+  const loneAlone = await alone(ben, lone);
+  cell("a share's row copied under another ref, or written again in its place, is no share to the digest alone either", loneAlone === CLOSED_ALONE, loneAlone);
   const replaced = await refusal(fetchArtifact(ben.ep, lone, { ref: over.ref })), retried = await refusal(share(ann, hit)), notHeld = await refusal(share(eve, hit));
   cell("a share's row copied under another ref, or written again in its place, opens nothing, and its ref is refused to a caller that holds the file; another caller is told what it always is",
     notHeld === notHolder.free &&
@@ -310,7 +342,10 @@ async function run(kind: Kind): Promise<void> {
   const oldAnn = ann, oldBen = ben;
   ann = await replace(oldAnn);
   const afterSharer = { reads: await opens(ben, digest, before.ref), successorReads: await refusal(fetchArtifact(ann.ep, digest, { ref: before.ref })), successorEnds: await refusal(unshareArtifact(ann.ep, { digest, ref: before.ref })) };
+  const standsAlone = await alone(ben, digest);
   ben = await replace(oldBen);
+  const successors = [await alone(ann, digest), await alone(ben, digest)];
+  cell("the digest alone opens the file after the sharer is gone, and opens nothing for a new start of either agent", standsAlone === "ok" && successors.every((r) => r === CLOSED_ALONE), { standsAlone, successors });
   const afterReader = { successorReads: await refusal(fetchArtifact(ben.ep, digest, { ref: before.ref })), successorEnds: await refusal(unshareArtifact(ben.ep, { digest, ref: before.ref })), old: await refusal(fetchArtifact(oldBen.ep, digest, { ref: before.ref })) };
   cell("a share outlives the lifecycle that made it, and a new start of either agent can neither open nor end it",
     afterSharer.reads && afterSharer.successorReads === closed("fetch-begin") && afterSharer.successorEnds === closed("unshare") && afterReader.successorReads === closed("fetch-begin") && afterReader.successorEnds === closed("unshare") && afterReader.old.startsWith("permission-denied"), { afterSharer, afterReader });
@@ -318,29 +353,33 @@ async function run(kind: Kind): Promise<void> {
   // ---- the stores, opened here as the daemon has them ----
   const direct = kind === "a direct store";
   const sweepKv = await servedIndex(sweeper, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE);
-  let objects: ArtifactStoreSpace, directPass: ((now: number, locks: Pick<DigestLocks, "ifFree">) => ReturnType<typeof directSweep>) | undefined;
+  let objects: ArtifactStoreSpace, directPass: SweepDeps["direct"];
   if (direct) {
     const index = new DirectIndex(await servedIndex(data, space, store, referenceConfigId(settings)));
     const o = new DirectObjects(referenceDirectStore.open(space, { material: snapshotMaterialReader(await readDirectMaterialSnapshot(store, space, referenceDirectStore)) }), referenceDirectStore);
     await o.prove();
     o.bindIndex(index);
     objects = o;
-    directPass = (now, locks) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks, fence: () => {}, now, log: () => {} });
+    directPass = (now, locks, over) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks, fence: () => {}, now, log: () => {}, over });
   } else objects = new ArtifactObjects(data, space, sweeper);
-  const unconfirmed: string[] = [], events: string[] = [];
-  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks(), hold?: (point: string, digest: string) => Promise<void>) => sweepOnce({ ...(hold ? { hold } : {}), space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const unconfirmed: string[] = [], events: string[] = [], unread: string[] = [];
+  // Whether a lifecycle was retired, read as the daemon reads it, unless a cell lets the read fail.
+  let answers = true;
+  const holderOver = transferOver({ lifecycleRetired: (p, uid) => answers ? aclRetired(acls, p, uid) : Promise.reject(new Error("no answer")) }, (line) => unread.push(line));
+  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks(), hold?: (point: string, digest: string) => Promise<void>) => sweepOnce({ ...(hold ? { hold } : {}), over: holderOver, space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const dataKv = await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE), index = new ArtifactIndex(dataKv);
   const at: Partial<Record<string, () => Promise<void>>> = {};
   let running: string | undefined = ben.who.lifecycleUid, chat: ChatEntryForConfirm | undefined, ahead = 0;
   const reached = async (point: string) => { const run = at[point]; delete at[point]; await run?.(); };
-  const verbs = new ArtifactVerbs({
-    space, stores: () => ({ index, objects }), locks: new DigestLocks(),
+  const deps: VerbDeps = {
+    space, stores: () => ({ index, objects }), scan: () => sweepKv.attach, locks: new DigestLocks(),
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => chat,
     liveLifecycle: async () => { await reached("recipient-read"); return running; }, now: () => Date.now() + ahead,
     hold: reached,
-  });
+  };
+  const verbs = new ArtifactVerbs(deps);
   const scope = { generation: 0, fence: { check: () => {} } } as unknown as ServeScope;
   const as = (a: Agent) => ({ owner: a.who.owner, actor: a.who.actor, uid: a.who.lifecycleUid });
   const ctx = (a: Agent, args: object) => ({ identity: {}, subject: { caller: as(a) }, request: { args }, replyFits: () => true }) as unknown as EpServeContext;
@@ -506,6 +545,51 @@ async function run(kind: Kind): Promise<void> {
     at["fetch-read"] = async () => { await objects.removeRecord(again, () => {}); await objects.removeBytes(again, () => {}); await put(ann, file); };
     const anew = await refusal(verbs.fetchChunk(scope)(ctx(ben, { digest: again, ref: second.ref, offset: 0 })));
     cell("when the bytes go while a chunk is read, a share gives its one refusal, also when the same file is stored again by then", gone === closed("fetch-chunk") && anew === gone, { gone, anew });
+  }
+
+  // ---- which share a digest alone opens ----
+  {
+    const finds = (who: Agent, d: string, by = verbs) => by.fetchBegin(scope)(ctx(who, { digest: d })).then((r) => r.ref, (e: EpEnvelopeError) => `${e.code} ${e.outcome} ${e.message}`);
+    const gives = async (d: string, ref = randomBytes(16).toString("hex"), by = verbs) => { await by.share(scope)(ctx(ann, { ...op(d, ben), ref })); return ref; };
+    /** The rows as the daemon scans them, with something else done around the scan. */
+    const scanned = (around: (rows: () => ReturnType<IndexRows["live"]>) => ReturnType<IndexRows["live"]>) =>
+      new ArtifactVerbs({ ...deps, scan: () => ({ live: (...a: Parameters<IndexRows["live"]>) => around(() => sweepKv.attach.live(...a)) }) as unknown as IndexRows });
+    const d = await put(ann, randomBytes(60)), sooner = await gives(d);
+    ahead = HOUR;
+    const later = await gives(d);
+    ahead = 0;
+    const both = await finds(ben, d), at = attachmentKey(sharePlace(later), d), row = (await sweepKv.attach.one(at))!.json<AttachmentRow>();
+    await sweepKv.attach.put(at, { ...row, ...(direct ? { objectEpoch: "another-object" } : { commitId: "another-object" }) }, { guard: () => {} });
+    const fits = await finds(ben, d);
+    await unshareArtifact(ann.ep, { digest: d, ref: sooner });
+    const neither = await finds(ben, d);
+    cell("of two shares the digest alone opens the one that lapses last; when that one was made for another stored object it opens the other, and without the other none",
+      both === later && fits === sooner && neither === CLOSED_ALONE, { sooner, later, both, fits, neither });
+
+    const old = await put(ann, randomBytes(62)), its = await gives(old), stands = await finds(ben, old);
+    ahead = ARTIFACT_ATTACHMENT_TTL_MS + HOUR;
+    const lapsed = await finds(ben, old);
+    ahead = 0;
+    cell("a share that lapsed opens nothing by the digest while its record still stands", stands === its && lapsed === CLOSED_ALONE, { its, stands, lapsed });
+
+    const moment = Date.now(), still = new ArtifactVerbs({ ...deps, now: () => moment }), equal = await put(ann, randomBytes(63));
+    for (const c of ["c", "a", "b"]) await gives(equal, c.repeat(32), still);
+    const lowest = [await finds(ben, equal, still), await finds(ben, equal, still)];
+    cell("of shares that lapse at the same time it is the one with the lowest ref, each time", lowest.every((r) => r === "a".repeat(32)), lowest);
+
+    const moving = await put(ann, randomBytes(64)), next = await gives(moving);
+    ahead = HOUR;
+    const last = await gives(moving);
+    ahead = 0;
+    const passed = await finds(ben, moving, scanned(async (rows) => { const all = await rows(); await unshareArtifact(ann.ep, { digest: moving, ref: last }); return all; }));
+    cell("a share that ends while the server looks is passed over for the next one", passed === next, { next, last, passed });
+
+    let now = 0, most = 0;
+    const counted = scanned(async (rows) => { most = Math.max(most, ++now); await wait(40); try { return await rows(); } finally { now--; } });
+    const four = await Promise.all([1, 2, 3, 4].map(() => finds(ben, moving, counted))), forOne = most;
+    most = 0;
+    await Promise.all([finds(ben, moving, counted), finds(ann, moving, counted)]);
+    cell("the server looks for one caller once at a time, and for two callers at once", four.every((r) => r === next) && forOne === 1 && most === 2, { four, forOne, forTwo: most });
   }
 
   // ---- what keeps the bytes ----
@@ -777,9 +861,9 @@ async function run(kind: Kind): Promise<void> {
         const untilAnswered = async () => { between = (await sweepKv.attach.one(key))?.operation; decided(); await answer; };
         // The direct store's pass reads the attachments first, and the file's index rows right before it removes the file.
         // Once the file is attached, that read breaks off, and the sweep with it.
-        if (pass !== undefined) directPass = (now, locks) => {
+        if (pass !== undefined) directPass = (now, locks, over) => {
           sweepKv.attach.scan = async (filter, how) => { if (filter === digestIndexFilter(d)) { sweepKv.attach.scan = scanRows; await untilAnswered(); throw new Error("the scan broke off"); } return scanRows(filter, how); };
-          return pass(now, locks);
+          return pass(now, locks, over);
         };
         sweeping = sweep(lapsed, undefined, async (point, file) => { if (point === "reclaim-decided" && file === d) await untilAnswered(); }).finally(decided);
       });
@@ -828,6 +912,82 @@ async function run(kind: Kind): Promise<void> {
       first === "ok" && old === "expired" && removed && again === "ok" && after.join() === "attached,PUT,true", { first, old, removed, again, after });
   }
 
+  // ---- the two names of a saved session's transfer, which hold nothing once they have ended ----
+  {
+    const end = (a: Agent) => deleteAcl(acls, principalKey(a.who.owner, a.who.actor).key, a.who.lifecycleUid);
+    const names = async () => {
+      const id = randomBytes(16).toString("hex");
+      return { out: await agentOf(ANN, `transfer_${id}_out`), in: await agentOf(ANN, `transfer_${id}_in`, undefined, ARTIFACTS_READ_CAPABILITY) };
+    };
+    const there = async (...digests: string[]) => (await Promise.all(digests.map(async (d) => await objects.stat(d) !== undefined))).join();
+    const holds = async (d: string, a: Agent) => await index.readReservation(d, as(a)) !== undefined;
+
+    // Stored and never shared, beside the same bytes of another agent and the file of an agent that has ended too.
+    const one = await names(), twin = randomBytes(82), leaver = await agentOf(ANN, "leaver");
+    const alone = await put(one.out, randomBytes(81)), both = await put(one.out, twin), left = await put(leaver, randomBytes(83));
+    await put(eve, twin);
+    await end(leaver);
+    await sweep(0);
+    const running = await there(alone, both, left);
+    answers = false;
+    await end(one.out);
+    await sweep(0);
+    const unanswered = [await there(alone, both, left), await holds(alone, one.out), unread.length > 0];
+    answers = true;
+    await sweep(0);
+    const ended = await there(alone, both, left);
+    cell("what a transfer's name stored and never shared goes with the first sweep after that name has ended, and says once that nothing used it; the same bytes that another agent stored stay, and so does the file of an ordinary agent that has ended",
+      running === "true,true,true" && ended === "false,true,true" && !(await holds(alone, one.out)) && !(await holds(both, one.out)) && await holds(both, eve) && await holds(left, leaver)
+        && events.filter((e) => e.includes(alone)).length === 1 && events.find((e) => e.includes(alone))!.includes(UNCONFIRMED_COMMIT_EVENT), { running, ended, events: events.filter((e) => e.includes(alone)) });
+    cell("while it can't be read whether the name has ended, everything stays, and the log says so", JSON.stringify(unanswered) === '["true,true,true",true,true]', { unanswered, unread });
+
+    // A row that says something else, and one that is only fenced: neither lifecycle was retired.
+    const odd = await names(), fenced = await names(), oddFile = await put(odd.out, randomBytes(84)), fencedFile = await put(fenced.out, randomBytes(85));
+    await acls.put(`${principalKey(odd.out.who.owner, odd.out.who.actor).key}.${odd.out.who.lifecycleUid}`, "not a row");
+    await fenceAcl(acls, principalKey(fenced.out.who.owner, fenced.out.who.actor).key, fenced.out.who.lifecycleUid);
+    await sweep(0);
+    const undecided = await there(oddFile, fencedFile);
+    await end(fenced.out);
+    await sweep(0);
+    cell("a name whose row can't be read, or that is only being retired, keeps what it stored; once it is retired that goes", undecided === "true,true" && await there(oddFile, fencedFile) === "true,false", { undecided, then: await there(oddFile, fencedFile) });
+
+    // The receiver ends first, so the share is refused.
+    const two = await names(), late = randomBytes(86);
+    await end(two.in);
+    const refusedShare = await refusal(giveArtifact(two.out.ep, late, { name: "chat", mediaType: "x/chat" }, two.in.who));
+    await sweep(0);
+    const stillThere = await there(sha(late));
+    await end(two.out);
+    await sweep(0);
+    cell("the same when the share was refused because the receiver had ended", refusedShare.startsWith("failed-precondition executed") && stillThere === "true" && await there(sha(late)) === "false", { refusedShare, stillThere });
+
+    // Shared, and then nobody is left who could end the share. The daemon starts again in between.
+    const three = await names(), given = await put(three.out, randomBytes(87)), gift = await share(three.out, op(given, three.in));
+    const goner = await agentOf(BEN, "goner"), ordinary = await put(ann, randomBytes(88)), ordinaryShare = await share(ann, op(ordinary, goner));
+    await end(three.out);
+    await end(goner);
+    await sweep(0);
+    const outEnded = [await there(given, ordinary), await opens(three.in, given, gift.ref)];
+    await start();
+    await end(three.in);
+    await sweep(0);
+    const row = await index.readShare(sharePlace(gift.ref), given);
+    cell("a share made for a transfer's name stands when the sharer has ended and goes, with the bytes, once the receiver has; an ordinary share stays when its recipient has ended",
+      JSON.stringify(outEnded) === '["true,true",true]' && await there(given, ordinary) === "false,true" && typeof row === "object" && row.state === "expired" && await opens(ann, ordinary, ordinaryShare.ref)
+        && (await refusal(fetchArtifact(three.in.ep, given, { ref: gift.ref }))).startsWith("permission-denied"), { outEnded, row });
+
+    if (direct) {
+      // An upload that is never finished.
+      const cut = await names(), begin = async (a: Agent) => (await raw<{ uploadId: string }>(a.ep, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "chat", mediaType: "x/chat", size: 90, digest: sha(randomBytes(90)), accept: ["link"] })).uploadId;
+      const mine = await begin(cut.out), hers = await begin(eve), state = async (id: string) => (await sweepKv.reserve.one(directUploadKey(id)))?.json<{ state: string }>().state;
+      await sweep(0);
+      const open = [await state(mine), await state(hers)];
+      await end(cut.out);
+      await sweep(0);
+      cell("an upload that a transfer's name never finished ends with the name, and nobody else's does", open.join() === "open,open" && [await state(mine), await state(hers)].join() === "failed,open", { open, then: [await state(mine), await state(hers)] });
+    }
+  }
+
   // ---- what shares leave behind once they are over; last, since it sweeps every row of the space ----
   {
     const d = await put(ann, randomBytes(70)), short = await servedIndex(sweeper, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE, 1500);
@@ -844,13 +1004,35 @@ async function run(kind: Kind): Promise<void> {
     cell("20 shares of one file leave their ended records for two weeks more, and after that nothing stays in the index bucket",
       standing === 40 && ended === 20 && marked.length === 40 && marked.every((o) => o === "DEL") && nothing.length === 0, { standing, ended, marked: marked.length, nothing });
   }
+  // After every sweep of this suite, since these records stay.
+  {
+    const many = await put(ann, randomBytes(65)), mine = await share(ann, op(many, ben));
+    const fill = (n: number) => Promise.all(Array.from({ length: n }, () => shares.put(keyOf(randomBytes(16).toString("hex"), many), "not a share")));
+    await fill(999);
+    const full = await alone(ben, many);
+    await fill(1);
+    const over = [await alone(ben, many), await alone(eve, many)];
+    cell("a digest with 1,000 records is looked through, and one with more is not: the answer asks for the ref, which opens the file as before",
+      full === "ok" && over.every((r) => r === "unavailable not-executed fetch-begin: that file was shared too often to look yours up by its digest; ask again with the file's ref") && await opens(ben, many, mine.ref), { full, over });
+  }
+  return { agentOf, put, share, op, alone };
 }
 
 try {
   let up = false;
   for (let i = 0; i < 50 && !up; i++) { up = await isReachable(servers); if (!up) await wait(200); }
   if (!up) throw new Error(`nats-server did not come up on ${port}`);
-  for (const kind of Object.keys(spaces) as Kind[]) await run(kind);
+  const [one, other] = [await run("the default store"), await run("a direct store")];
+  // The same agent with the same lifecycle in both spaces, which both hold the file.
+  const uid = mintLifecycleUid(), both = randomBytes(66);
+  const there = async (s: typeof one) => ({ ...s, sharer: await s.agentOf(ANN, "spaces"), agent: await s.agentOf(BEN, "spaces", undefined, ARTIFACTS_CAPABILITY, uid) });
+  const [a, b] = [await there(one), await there(other)], digest = await a.put(a.sharer, both);
+  await b.put(b.sharer, both);
+  for (const [kind, here, away] of [["the default store", a, b], ["a direct store", b, a]] as const) {
+    const s = await here.share(here.sharer, here.op(digest, here.agent)), found = [await here.alone(here.agent, digest), await away.alone(away.agent, digest)];
+    await unshareArtifact(here.sharer.ep, { digest, ref: s.ref });
+    check(`${kind}: the digest alone opens a file in the space it is shared in, and opens nothing for the same agent in another space that holds the file too`, found.join() === `ok,${CLOSED_ALONE}`, found);
+  }
 } catch (e) {
   check("the suite ran to completion", false, (e as Error).stack ?? JSON.stringify(e));
 } finally {

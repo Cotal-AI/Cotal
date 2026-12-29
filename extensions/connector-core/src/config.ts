@@ -1,7 +1,9 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, hasPinnedBaselineTurnPendingRoute, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
+import { MCP_LOOK_AGAIN_ENV } from "./mcp-consent.js";
 import { readMaterial } from "./session-env.js";
+import { brokerLiveRightAsk } from "./live-rights-client.js";
 import { seatGuidance } from "./skill-sync.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
@@ -36,6 +38,8 @@ export interface AgentConfig {
   acceptedToken?: string;
   /** Manager selected by the launcher. User-mode control calls request authority for this instance. */
   managerInstanceId?: string;
+  /** What to read again before an MCP server from Cloud is added, as the Manager named it at launch. */
+  mcpLookAgain?: string;
   /** The loaded static credential carries the launcher-pinned baseline self routes. Absent and false
    *  keep class-only credentials on their existing route. */
   staticManagerInstancePinned?: boolean;
@@ -80,6 +84,18 @@ export interface AgentConfig {
    *  so the gate is permissive there. Same file the manager minted creds from, so the tool gate
    *  mirrors the wire grant exactly. */
   capabilities?: string[];
+  /** The current connection can ask for one right. Only the live service discovery sets this. */
+  liveRightsAsk?: boolean;
+  /** Set by the host for a connection admitted to the dedicated file ingress. */
+  mediatedArtifacts?: true;
+  /** Supplied by a host only for a connection whose issuer enables requests. Never read from env. */
+  liveRightAskTransport?: import("./live-rights-client.js").LiveRightAskTransport;
+  /** The host admits file and manager calls through live request ingress on this connection. */
+  mediatedCapabilityIngress?: true;
+  /** The issued profile admitting dedicated Manager starts on the session's connection. */
+  mediatedManagerIngress?: true;
+  /** Credential scope for Manager tools that have no dedicated live request route. */
+  standingManagerCapabilities?: readonly string[];
   /** The endpoint commands this session was handed at launch. A launcher always writes
    *  `COTAL_ENDPOINTS`, `[]` included; only a session started with no such variable reads the agent
    *  file's `endpoints:`. Launch metadata, not a reading of the credential: `cotal_endpoints` lists
@@ -359,22 +375,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     throw new Error(`COTAL config: COTAL_ID ${declaredId} != creds identity ${credsId} - they must be the same nkey`);
   // USER-MODE identity: all-or-nothing — a partial set means a broken launcher, and connecting
   // with half an identity (or silently falling back to open) is exactly the U10 hazard.
-  const userVars = material?.userAuth
-    ? {
-        owner: material.userAuth.owner,
-        actor: material.userAuth.actor,
-        sentinel: material.userAuth.sentinelCredsPath,
-        bearerCmd: JSON.stringify(material.userAuth.bearerCmd),
-      }
-    : {
-        owner: env.COTAL_OWNER?.trim(),
-        actor: env.COTAL_ACTOR?.trim(),
-        sentinel: env.COTAL_SENTINEL_CREDS?.trim(),
-        bearerCmd: env.COTAL_BEARER_CMD?.trim(),
-      };
-  const userSet = Object.values(userVars).filter(Boolean).length;
-  if (userSet > 0 && userSet < 4)
-    throw new Error("COTAL config: user-mode launch needs ALL of COTAL_OWNER, COTAL_ACTOR, COTAL_SENTINEL_CREDS, COTAL_BEARER_CMD — a partial set is a broken launcher, not a mode");
+  const { userVars, userSet } = launchUserVars(material, env);
   if (userSet && credsPath)
     throw new Error("COTAL config: COTAL_CREDS (static auth) and COTAL_OWNER/... (user-mode auth) are mutually exclusive");
   // FAIL-FAST at parse (SPEC 13.1): an AUTHED mesh agent (static creds OR user-mode) is a
@@ -434,9 +435,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     backfillFloor,
     acceptedToken,
     managerInstanceId,
+    ...(env[MCP_LOOK_AGAIN_ENV] ? { mcpLookAgain: env[MCP_LOOK_AGAIN_ENV] } : {}),
     ...(staticManagerInstancePinned ? { staticManagerInstancePinned: true } : {}),
     creds: boundedCreds ? async () => readFileSync(credsPath!, "utf8") : initialCreds,
     userAuth,
+    ...(material?.userAuth?.mediatedManagerIngress ? { mediatedManagerIngress: true, mediatedCapabilityIngress: true, liveRightAskTransport: brokerLiveRightAsk } : {}),
+    ...(material?.userAuth?.mediatedArtifacts ? { mediatedArtifacts: true } : {}),
     name,
     ...(displayName !== undefined && displayName !== name ? { displayName } : {}),
     ...(envFlag(env, "COTAL_AUTO_NAME") === true && displayName === undefined ? { autoName: true } : {}),
@@ -471,6 +475,25 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     feedbackKey: env.COTAL_FEEDBACK_KEY?.trim() || undefined,
     feedbackUrl: env.COTAL_FEEDBACK_URL?.trim() || undefined,
   };
+}
+
+function launchUserVars(material: ReturnType<typeof readMaterial>, env: NodeJS.ProcessEnv) {
+  const userAuth = material?.userAuth;
+  const userVars = userAuth ? {
+    owner: userAuth.owner,
+    actor: userAuth.actor,
+    sentinel: userAuth.sentinelCredsPath,
+    bearerCmd: JSON.stringify(userAuth.bearerCmd),
+  } : {
+    owner: env.COTAL_OWNER?.trim(),
+    actor: env.COTAL_ACTOR?.trim(),
+    sentinel: env.COTAL_SENTINEL_CREDS?.trim(),
+    bearerCmd: env.COTAL_BEARER_CMD?.trim(),
+  };
+  const userSet = Object.values(userVars).filter(Boolean).length;
+  if (userSet > 0 && userSet < 4)
+    throw new Error("COTAL config: user-mode launch needs ALL of COTAL_OWNER, COTAL_ACTOR, COTAL_SENTINEL_CREDS, COTAL_BEARER_CMD — a partial set is a broken launcher, not a mode");
+  return { userVars, userSet };
 }
 
 /** Whether this session arms its event plane. The launch flag is optional, but a registration that

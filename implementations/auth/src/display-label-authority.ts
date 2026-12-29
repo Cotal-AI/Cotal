@@ -103,14 +103,13 @@ export function currentDisplayLabelGrant(space: string, dir: string, caller: Iss
   return { principalKind: "person" as const, allowSubscribe, canRead: (name: string) => channelInAllow(allowSubscribe, name, enabled) };
 }
 
-/** Prove the same-owner issued-spawn chain and its tags once, then check names against the grants and ceilings it read. */
+/** Prove the recorded same-owner start chain and its tags once, then check names against the grants and ceilings it read. */
 function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, enabled: boolean) {
   const refusal = () => new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
   return withManagedGrantTransaction(dir, tx => {
     const read: typeof tx.read = (owner, actor) => {
       const found = tx.read(owner, actor);
       if (found) assertGrantRowAsRead(found);
-      if (found?.originalDelegation && found.originalDelegation.occurrence.kind !== "issued-spawn") throw refusal();
       return found;
     };
     const row = read(caller.owner, caller.actor);

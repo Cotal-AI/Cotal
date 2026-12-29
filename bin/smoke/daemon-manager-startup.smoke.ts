@@ -11,7 +11,7 @@ import { globalConfigDir } from "@cotal-ai/core";
 import { recordMesh, removeMeshes, spaceSegment } from "@cotal-ai/workspace";
 import { IdpLoginCancelled, saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
-import { clearCompletedLocalWithdrawal, daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
+import { clearWithdrawal, daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
 import { createServer, type AddressInfo } from "node:net";
 import { privateUserHome } from "@cotal-ai/smoke-kit";
 import { DAEMON_PROTOCOL_VERSION, daemonPathsFor } from "../daemon/endpoint.js";
@@ -269,7 +269,7 @@ try {
       setTimeout(() => rmSync(${JSON.stringify(unfinished)}), 2_000);`);
     const again = () => { writeFileSync(unfinished, "{}"); rmSync(launched, { force: true }); };
     const slow = createInstalledManagers(home, version), space = "startup-proof";
-    const turnedOff = async () => { await slow.disconnect(space, { local: true }); clearCompletedLocalWithdrawal(home, space); };
+    const turnedOff = async () => { await slow.disconnect(space, { local: true }); clearWithdrawal(home, space); };
     const shown = async (wanted: () => boolean) => { for (const end = Date.now() + 30_000; Date.now() < end && !wanted();) await pause(25); assert.ok(wanted(), JSON.stringify(slow.status(space))); };
     try {
       for (const [before, prepare] of [

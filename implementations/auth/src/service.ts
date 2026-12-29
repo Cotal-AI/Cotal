@@ -3,12 +3,14 @@ import type { ExchangePolicy } from "./service-exchange-routes.js";
 export type { ExchangePolicy } from "./service-exchange-routes.js";
 import { handleInteractiveLifecycleRetirement, handleManagedLifecycleRetirement, handleManagedLifecycleActivation, handleVerifyManagedAgentEnrollment, handleManagerInstances, handleManagerServiceAuthority, handleLocalRetainedExpiry } from "./service-manager-routes.js";
 import { LOCAL_RETAINED_EXPIRY_PATH, LOCAL_RETAINED_STATUS_PATH } from "./retained-manager-validation.js";
-import { recordIssuedParentAdmission } from "./managed-parent-admission.js";
-import { isIssuedCaller, parseEpSubject } from "@cotal-ai/core";
 export { dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "./service-manager-routes.js";
 import { send, sendRequestError } from "./service-http.js";
 import { registryStores } from "./lifecycle-registry.js";
 import { makeToolResultConsentRecorder } from "./tool-result-consent.js";
+import { serviceLiveRights, type LiveRightsChannelPolicy } from "./service-live-rights.js";
+import { handleLiveRightsReview } from "./service-live-rights-review.js";
+import { assertLiveChannelAdmissionPolicy, assertMediatedProfilesServed, liveChannelProfileIsMediated, type LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
+import { claimManagerIngressNonce, makeLiveManagerAdmission, type LiveManagerAdmissionSource } from "./live-manager-admission.js";
 /**
  * The AUTH SERVICE daemon — the one server-side process a user-auth space runs alongside its broker
  * (the delivery-daemon pattern: spawned detached by `cotal up`, pid-filed per space, torn down by
@@ -84,9 +86,10 @@ import { ConnectLimiter } from "./connect-limit.js";
 import { type IdpBridge } from "./idp.js";
 import { pinnedJwksResolver, type UserTokenIssuer } from "./issuer.js";
 import { bootstrapServiceCallerPayload, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
-import { observedRunRequest, type ObservedRunRequest } from "./manager-authority.js";
-import { type ManagerCluster } from "./manager-contract.js";
-import { authorityBarrierGrants, authorityWriterGrants, openAuthorityClient, openSupervisedConnectReader, remoteManagerIssuerGrants, registrationExecutorGrants, servedRunRequestSubjects, servedRunCancelRequestSubject, servedSpawnRequestSubjects, serviceCalloutWriterGrants, serviceHostDiscoveryGrants, type AuthorityClient } from "./authority-client.js";
+import { observeHostedRunRequests, observeHostedSpawnRequests } from "./service-manager-observations.js";
+import { remoteManagerSurface, type ManagerCluster } from "./manager-contract.js";
+import { authorizeManagerCapability, type HostedManagerCapabilityAuthority } from "./manager-capability-authorization.js";
+import { authorityBarrierGrants, authorityWriterGrants, openAuthorityClient, openSupervisedConnectReader, remoteManagerIssuerGrants, registrationExecutorGrants, servedRunCancelRequestSubject, serviceCalloutWriterGrants, serviceHostDiscoveryGrants, type AuthorityClient } from "./authority-client.js";
 import { createNativeServiceCalloutAuthority, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import { openChatSessionAuthority } from "./chat-session-authority.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
@@ -101,6 +104,7 @@ import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { handleServiceManagement } from "./service-management.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
 import { SERVICE_ENDPOINT_AUTHORITY_PATH, SERVICE_ENDPOINT_HOST_PATH, type ServiceAuthorityDoor } from "./service-endpoint-authority.js";
+import { serviceRequestAdmission } from "./service-request-admission.js";
 import { openAuthLedgerScannerCandidate } from "./ledger-scanner.js";
 import { openRecordsScannerCandidate } from "./records-scanner.js";
 import { acquirePlaneClaim, makeDeliveryAdminPlaneOracle, scannerDeathCopy, standingLossCopy, planeClaimRefusal, type PlaneClaimHold, type PlaneLivenessOracle } from "./plane-claim.js";
@@ -135,12 +139,12 @@ export type { AuthAuthorityPlane } from "./service-plane-types.js";
 export { composeUserBundle, finalizeUserBundleEndpoint } from "./user-bundle.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import { managerIssuanceAuthority } from "./service-manager-issuance.js";
+import { hostedRunCallerAuthority } from "./run-caller-record.js";
 export { authorizeRemoteManagerRetirement } from "./service-manager-issuance.js";
 import { managedAgentAuthority } from "./service-managed-agents.js";
 import { managerRunAuthority } from "./service-manager-runs.js";
 import { handleChatSession, handleEndpointDeregister, handleServiceEndpointAuthority, handleServiceEndpointHost, handleToolResultConsent, handleToolResultHumanProof, publishCanonicalVoidClosure } from "./service-routes.js";
 export { handleToolResultHumanProof, handleToolResultConsent, type ToolResultHumanProofCtx } from "./service-routes.js";
-
 
 /** JWKS max-age seconds — the cache contract's knob. Exported so a rotation tool can compute the
  *  retire floor (max-age + max bearer TTL) from it. */
@@ -189,7 +193,6 @@ export const TOOL_RESULT_CONSENT_PATH = "/tool-result-consent/issue";
 const PUBLIC_MAX_IN_FLIGHT = 64; // global concurrent-admission cap on the public listener
 export const PUBLIC_DEADLINE_MS = 10_000; // hard wall-clock deadline per public request
 export const HOST_FENCE_POLL_MS = 1_000; // how often awaitHostFence re-reads the host gate
-const OBSERVED_RUN_REQUEST_WINDOW_MS = 5 * 60_000; // how long an observed served run request can still be forwarded
 
 /** Enrollment and retirement preparation of one managed agent run one at a time, so neither acts on
  *  a grant the other is still writing or releasing. The chain lives at module level, keyed by the
@@ -232,6 +235,11 @@ export interface ManagerInstanceCatalog {
 /** Trusted composition policy for unpinned interactive manager-caller requests. No request or CLI
  *  flag sets it. The local-primary policy refuses an unavailable local Manager without substitution. */
 export interface AuthServiceRuntimeOptions {
+  /** Enable live rights with the space's trusted channel policy reader. */
+  liveRightsChannelPolicy?: LiveRightsChannelPolicy;
+  liveChannelAdmission?: LiveChannelAdmissionPolicy;
+  /** An attributed reader separate from native Manager subjects. */
+  liveManagerAdmissionSource?: LiveManagerAdmissionSource;
   /** Trusted space restriction applied to every native payload publish grant. */
   eventPayloadsWithheld?: boolean;
   interactiveManagerSelection?: "local-primary";
@@ -253,6 +261,16 @@ export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServic
   const selection = options.interactiveManagerSelection;
   if (options.eventPayloadsWithheld !== undefined && typeof options.eventPayloadsWithheld !== "boolean")
     throw new Error("eventPayloadsWithheld must be a boolean when present");
+  if (options.liveRightsChannelPolicy !== undefined && typeof options.liveRightsChannelPolicy !== "function")
+    throw new Error("Live rights requires a trusted channel policy reader.");
+  assertLiveChannelAdmissionPolicy(options.liveChannelAdmission);
+  if (options.liveChannelAdmission !== undefined && options.liveRightsChannelPolicy === undefined)
+    throw new Error("Mediated channel admission requires a live rights channel policy reader.");
+  if (options.liveManagerAdmissionSource !== undefined && (!options.liveRightsChannelPolicy ||
+      typeof options.liveManagerAdmissionSource?.read !== "function" || typeof options.liveManagerAdmissionSource?.serverIdFor !== "function"))
+    throw new Error("Dedicated manager admission requires a live rights policy and an attributed request reader.");
+  if (options.liveChannelAdmission?.managerIngress === true && !options.liveManagerAdmissionSource)
+    throw new Error("Dedicated manager request rows require an attributed issuer request reader.");
   if (selection !== undefined && selection !== "local-primary")
     throw new Error('interactiveManagerSelection must be "local-primary" when present');
   return selection;
@@ -260,6 +278,7 @@ export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServic
 
 /** Inputs to the sealed authority-plane composition. */
 export interface OpenAuthAuthorityPlaneOptions extends AuthServiceRuntimeOptions {
+  managerCapabilityAuthority?: HostedManagerCapabilityAuthority;
   server: string;
   space: string;
   /** The provider state dir — the file-ledger connect arm reads it fresh per connect. */
@@ -309,14 +328,16 @@ export interface OpenAuthAuthorityPlaneOptions extends AuthServiceRuntimeOptions
    *  hold, account and actor ledger. `startup` is required and only `normal` is supported; a restore
    *  or a missing startup refuses the whole open. Absent: no engine, no discovery connection and no
    *  admission write. `callerPayload` explicitly enables actual standalone-broker payload bootstrap
-   *  from fresh host-only VARZ observer credentials; omission never enables positive caller issuance. */
-  serviceEndpoints?: { startup: NonNullable<ServiceHostOperationsOptions["startup"]>; callerPayload?: ServiceCallerPayloadBootstrap };
+   *  from fresh host-only VARZ observer credentials; omission never enables positive caller issuance.
+   *  `admitRequests` enables only the private loopback admission arm and its listing-rail copies. */
+  serviceEndpoints?: { startup: NonNullable<ServiceHostOperationsOptions["startup"]>; callerPayload?: ServiceCallerPayloadBootstrap; admitRequests?: true };
   /** SMOKE-ONLY service host hooks: the discovery registry with a kill switch for its connection,
-   *  and each effect after it opens and before the engine uses it. Production compositions never
+   *  each effect before the engine uses it, and the admission policy/actor read counters. Production compositions never
    *  set this. */
   probeServiceHost?: {
     discovery?: (d: { registry: LifecycleRegistry; kill: () => Promise<void> }) => void | Promise<void>;
     effect?: (effect: ServiceHostEffect, scope: ServiceHostEffectScope) => void | Promise<void>;
+    admitLedgerRead?: (kind: "actor" | "policy") => void;
   };
 }
 
@@ -454,6 +475,7 @@ function retainedLifecycleHeadReader(
 /** The body of the plane opener, which owns the unwind of a failed construction. */
 async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], teardown: { started: boolean }, onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
   const interactiveManagerSelection = runtimeSelection(opts);
+  await assertMediatedProfilesServed(opts.dir, opts.space, opts.liveChannelAdmission, opts.liveRightsChannelPolicy);
   if (opts.registry !== undefined && opts.registryStore === undefined)
     throw new Error("auth-service: registry requires an explicitly assigned secret store");
   if (opts.registry === undefined && opts.registryCredentialTtlSeconds !== undefined)
@@ -782,6 +804,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     }));
   }
   const recordsJsm = await jetstreamManager(remoteIssuer.nc);
+  const hostedRunCallers = hostedRunCallerAuthority(opts.dir, space, recordsJsm);
   const stopSessionSweep = startSessionConnectionSweep({
     jsm: recordsJsm, kv: registryStores(registry).authKv, space, secret: dataAccount.signingSeed,
     releaseWindowMs: (opts.sessionCalloutTimeoutMs ?? 2000) + 1000,
@@ -910,22 +933,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       if (!error) cancelObservations.observe(message.subject, message.data);
     },
   });
-  const observedRunRequests = new Map<string, { expires: number; request: ObservedRunRequest }>();
-  for (const subject of servedRunRequestSubjects(space))
-    remoteIssuer.nc.subscribe(subject, {
-      callback: (_err, msg) => {
-        const now = Date.now();
-        for (const [seen, { expires }] of observedRunRequests) {
-          if (expires > now) break;
-          observedRunRequests.delete(seen);
-        }
-        const request = observedRunRequest(msg.subject, msg.data);
-        if (request === undefined) return;
-        // Re-inserting keeps the table in expiry order, which the prune above stops on.
-        observedRunRequests.delete(msg.subject);
-        observedRunRequests.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS, request });
-      },
-    });
+  const takeObservedRunRequest = observeHostedRunRequests(remoteIssuer.nc, space);
   // The served spawn requests a hosted enrollment may name (SPEC 13.6). A spawn request's subject
   // carries its caller and a per-call nonce, so it enrolls one helper: the first enrollment that
   // names it takes it for its helper and token digest, and only a retry of that enrollment, naming
@@ -934,7 +942,19 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // A run's starter, read from its admission; a revoked run enrolls no helper.
   const readRunStarterAdmission = async (runId: string) => {
     const view = await readRunAdmission(recordsJsm, space, "manager", runId);
-    if (view.revoked !== undefined) throw new EpEnvelopeError("permission-denied", `run ${runId} was revoked; a revoked run enrolls no helper`);
+    if (view.revoked !== undefined) throw new EpEnvelopeError("permission-denied", `run ${runId} was revoked; a revoked run enrolls no helper`, undefined, "not-executed");
+    const { owner, actor, uid } = view.admission.caller;
+    if (isDerivedOwner(owner) && view.admission.delegation !== undefined) {
+      try {
+        const head = await readLifecycleHeadForOperation(barrierReg, owner, actor);
+        const row = findActorUnified(opts.dir, owner, actor);
+        if (head?.mapping.state !== "active" || head.mapping.lifecycleUid !== uid || row?.lifecycleUid !== uid)
+          throw new EpEnvelopeError("permission-denied", `run ${runId}'s starter lifecycle is no longer active; no helper was enrolled`, undefined, "not-executed");
+      } catch (error) {
+        if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw error;
+        throw notExecuted(error, "unavailable");
+      }
+    }
     return view.admission;
   };
   // What a run's starter holds in the ledger when the run is admitted: the most its spawns hand on.
@@ -944,14 +964,6 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     if (!isDerivedOwner(owner)) return undefined;
     const row = findActorUnified(opts.dir, owner, actor);
     return row && { scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] };
-  };
-  const takeObservedRunRequest = async (subject: string): Promise<ObservedRunRequest | undefined> => {
-    // The broker queued the request to this connection before the manager could read it, and a
-    // flush returns only after this connection has read everything its server queued before it.
-    await remoteIssuer.nc.flush();
-    const observed = observedRunRequests.get(subject);
-    observedRunRequests.delete(subject);
-    return observed !== undefined && observed.expires > Date.now() ? observed.request : undefined;
   };
   // A managed lifecycle's broker footprint, released under a deprovisioner pinned to that uid, so
   // no call here can reach a same-name successor's durables. The caller names the grant's concrete
@@ -1031,8 +1043,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     now: Date.now,
     log,
   });
-  // One bounded chat sweep pass per interval. A failed pass is logged and the next one retries; it
-  // never fences the plane, because every chat authority decision re-reads its own records.
+  // Bounded chat and transfer sweeps retry on the next interval; authority decisions read their own records.
   const chatSweepMs = opts.chatSweepMs ?? 60_000;
   if (!Number.isSafeInteger(chatSweepMs) || chatSweepMs < 100 || chatSweepMs > 3_600_000)
     throw new Error(`chatSweepMs must be an integer between 100 and 3600000 (got ${chatSweepMs})`);
@@ -1041,9 +1052,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const scheduleChatSweep = (): void => {
     if (closing || fatalReason !== undefined) return;
     chatSweepTimer = setTimeout(() => {
-      chatSweepFlight = chat.sweepPass().catch((e: unknown) => {
-        if (!closing) log(`auth-plane: chat sweep pass failed: ${e instanceof Error ? e.message : String(e)}`);
-      }).then(scheduleChatSweep);
+      const failed = (what: string) => (e: unknown): void => { if (!closing) log(`auth-plane: ${what}: ${e instanceof Error ? e.message : String(e)}`); };
+      chatSweepFlight = Promise.all([
+        chat.sweepPass().catch(failed("chat sweep pass failed")),
+        managedRetirement.retireEndedSessionTransfers().catch(failed("cleanup of ended session transfers failed")),
+      ]).then(scheduleChatSweep);
     }, chatSweepMs);
   };
   const stopChatSweep = async (): Promise<void> => { clearTimeout(chatSweepTimer); await chatSweepFlight; };
@@ -1056,12 +1069,19 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   const callout = calloutAuthority({
     space, issuer, dir: opts.dir, dataAccount, registry, reader: () => reader.current(), chat, gate: gateReads, recordsJsm,
     ...(verifyCallerPayload !== undefined ? { checkCallerPayload } : {}),
+    ...(opts.serviceEndpoints?.admitRequests === true ? { admitRequests: true } : {}),
     refuse: refuseIfFenced,
   });
   // A standing connection lost while the plane was still opening fails the open: the catch unwinds it.
   if (fatalReason !== undefined) throw new EpEnvelopeError("unavailable", fatalReason);
+  const liveRights = opts.liveRightsChannelPolicy ? serviceLiveRights({ dir: opts.dir, space, registry: barrierReg,
+    channelPolicy: opts.liveRightsChannelPolicy, reader: () => reader.current(), assertServing: refuseIfFenced,
+    ...(opts.liveManagerAdmissionSource ? { claimManagerNonce: (target, nonce) => claimManagerIngressNonce(authKv, space, target, nonce) } : {}),
+    channelAdmission: target => liveChannelProfileIsMediated(opts.dir, target, opts.liveChannelAdmission) }) : undefined;
+  const liveAdmission = liveRights && opts.liveManagerAdmissionSource ? makeLiveManagerAdmission(space, dataAccount.pub, opts.liveManagerAdmissionSource, liveRights, authKv) : undefined;
   return {
     ...callout,
+    ...(liveRights ? { liveRights } : {}),
     openChatSession: async (args) => {
       refuseIfFenced();
       return chat.admit(args);
@@ -1124,9 +1144,17 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
         managerInstance: `auth-service:${space}`,
       });
     },
-    ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive }),
-    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, claimUid: (uid, audit) => tryReserveUid(registry, uid, audit), takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
-    ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection }),
+    ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive, ...hostedRunCallers }),
+    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, claimUid: (uid, audit) => tryReserveUid(registry, uid, audit), takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, liveAdmission, resolvePluginChannelState: callout.resolvePluginChannelState }),
+    ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection, liveAdmission, ...hostedRunCallers }),
+    ...(opts.managerCapabilityAuthority ? { authorizeManagerCapability: ({ request, ...holder }) => authorizeManagerCapability({
+      space, dir: opts.dir, accountPublicKey: dataAccount.pub, proofSecret: dataAccount.signingSeed, observeManagerGate: observeLegacyManagerGate,
+      withIssued: work => issuer.run(session => work(session.store)), assertServing: refuseIfFenced, read: opts.managerCapabilityAuthority!.read,
+      policyFor: async (owner, instanceId, observed, command) => {
+        const surface = remoteManagerSurface(await registeredManagerCluster(owner, instanceId, observed));
+        return Object.hasOwn(surface, command) ? opts.managerCapabilityAuthority!.policyFor(command) : undefined;
+      },
+    }, holder, request) } : {}),
     observeManagerInstance: async (instanceId) => {
       refuseIfFenced();
       const gate = await observeManagerGate(instanceId);
@@ -1157,11 +1185,14 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     },
     fenced,
     ...(serviceHost !== undefined ? { serviceEndpointHost: serviceHost.handle } : {}),
+    ...(serviceHost && opts.serviceEndpoints?.admitRequests === true ? { admitServiceRequest: serviceRequestAdmission({
+      registry, reader: () => reader.current(), engine: serviceHost, issuer, dir: opts.dir, assertOpen: refuseIfFenced,
+      ...(opts.probeServiceHost?.admitLedgerRead ? { onRead: opts.probeServiceHost.admitLedgerRead } : {}),
+    }) } : {}),
     close: async () => {
-      // Clean-close order (SPEC 13.13): the rail stops answering first, then scan-capable
-      // clients down, then `held → released` (never released while either scanner can still
-      // act), then the barrier that wrote it. An unreachable release keeps the barrier alive
-      // for a later close retry; successful scanner teardown is not run a second time.
+      // Clean-close order (SPEC 13.13): stop answering, close scan-capable clients, release the
+      // claim, then close the barrier. If release is unreachable, keep the barrier for retry
+      // and reuse the completed scanner teardown.
       closing = true;
       // Before the first await: no service host call enters once close has begun.
       serviceHost?.refuse();
@@ -1269,6 +1300,7 @@ async function resumeOpenOperations(reg: LifecycleRegistry, evictPrincipal: Evic
 type HumanHolder = Extract<ManagerAuthorityHolder, { scope: string[] }>;
 
 export interface HandlerCtx {
+  liveRights?: AuthAuthorityPlane["liveRights"];
   deregisterEndpoint: AuthAuthorityPlane["deregisterEndpoint"];
   /** The callout's connect limits, which the exchange checks before it mints. */
   connectLimiter: ConnectLimiter;
@@ -1295,6 +1327,7 @@ export interface HandlerCtx {
   prepareManagedAgentRetirement: AuthAuthorityPlane["prepareManagedAgentRetirement"];
   scanManagerGoalIndex: (args: HumanHolder & { request: import("@cotal-ai/core").RemoteManagerGoalIndexScanRequest }) => ReturnType<AuthAuthorityPlane["scanManagerGoalIndex"]>;
   authorizeManagerAdmin: (args: HumanHolder & { request: RemoteManagerAdminAuthorizationRequest }) => ReturnType<AuthAuthorityPlane["authorizeManagerAdmin"]>;
+  authorizeManagerCapability?: AuthAuthorityPlane["authorizeManagerCapability"];
   authorizeManagerSkills: AuthAuthorityPlane["authorizeManagerSkills"];
   authorizeManagerParticipation?: (args: HumanHolder & { request: import("@cotal-ai/core").RemoteManagerParticipationAuthorizationRequest }) => ReturnType<AuthAuthorityPlane["authorizeManagerParticipation"]>;
   admitManagerRun: (args: HumanHolder & { request: unknown }) => ReturnType<AuthAuthorityPlane["admitManagerRun"]>;
@@ -1365,6 +1398,8 @@ const ROUTES = new Map<string, RouteHandler>([
   [VERIFY_ENROLLMENT_PATH, handleVerifyManagedAgentEnrollment],
   [TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultHumanProof],
   [TOOL_RESULT_CONSENT_PATH, handleToolResultConsent],
+  ["/live-rights/review", (req, res, ctx) => handleLiveRightsReview(req, res, ctx, "review")],
+  ["/live-rights/edit", (req, res, ctx) => handleLiveRightsReview(req, res, ctx, "edit")],
   [CHAT_SESSION_PATHS.open, (req, res, ctx) => handleChatSession(req, res, ctx, LOOPBACK_POLICY, "open")],
   [CHAT_SESSION_PATHS.bearer, (req, res, ctx) => handleChatSession(req, res, ctx, LOOPBACK_POLICY, "bearer")],
   [CHAT_SESSION_PATHS.retire, (req, res, ctx) => handleChatSession(req, res, ctx, LOOPBACK_POLICY, "retire")],
@@ -1379,32 +1414,6 @@ export async function handle(req: IncomingMessage, res: ServerResponse, ctx: Han
   } catch (e) {
     sendRequestError(res, e);
   }
-}
-
-function observeHostedSpawnRequests(nc: AuthorityClient["nc"], dir: string, space: string) {
-  const observed = new Map<string, { expires: number; takenBy?: { actor: string; tokenHash: string } }>();
-  for (const subject of servedSpawnRequestSubjects(space)) {
-    nc.subscribe(subject, { callback: (_error, msg) => {
-      const now = Date.now();
-      for (const [seen, { expires }] of observed) {
-        if (expires > now) break;
-        observed.delete(seen);
-      }
-      // Re-observing a subject keeps its original window and taker.
-      if (observed.has(msg.subject)) return;
-      const parsed = parseEpSubject(msg.subject);
-      if (parsed?.plane === "request" && isIssuedCaller(parsed.caller))
-        recordIssuedParentAdmission(dir, space, "spawn", msg.subject, parsed.caller);
-      observed.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS });
-    } });
-  }
-  return async (subject: string, enrollment: { actor: string; tokenHash: string }): Promise<boolean> => {
-    await nc.flush();
-    const request = observed.get(subject);
-    if (request === undefined || request.expires <= Date.now()) return false;
-    request.takenBy ??= { actor: enrollment.actor, tokenHash: enrollment.tokenHash };
-    return request.takenBy.actor === enrollment.actor && request.takenBy.tokenHash === enrollment.tokenHash;
-  };
 }
 
 /** Build the PUBLIC listener's request handler: its own closed route table (/health, /jwks,

@@ -16,10 +16,10 @@ import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
 import { watchCleanupScope } from "./endpoint-reply-waits.js";
-import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, isPublishPermissionDenied, kvWatchConsumer } from "./endpoint-dial.js";
+import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, decodeBearerScope, describeStatusError, expiryAwareErrorEvent, isAuthRejection, isPublishPermissionDenied, kvWatchConsumer } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs } from "./identity.js";
-import { type IssuedSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
+import { connectionAcceptedToken, type IssuedSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
 import { isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { type NativeConnectionBinding, nativeBindingAfter, nativeConnectionBinding, watchNativeConnection } from "./native-connection.js";
 import { nextHeartbeat } from "./presence-heartbeat.js";
@@ -91,6 +91,7 @@ export class EndpointConnection {
   private readonly admittedProjection = new WeakMap<NatsConnection, NativeConnectionBinding & { permissions?: IssuedSubjectPermissions }>();
   /** The rights the presented credential states: no `permissions` when it states none, `undefined` when they cannot be read. */
   private readonly presentedPermissions = new WeakMap<NatsConnection, () => PresentedCredential["rights"]>();
+  private readonly presentedScope = new WeakMap<NatsConnection, () => readonly string[] | undefined>();
   /** What the last admitted credential says about channels. No `access` means that it states no rights, or
    *  with `unreadable` that they could not be read. */
   private lastChannelAccess?: { access?: AcceptedChannelAccess; unreadable?: true; current: () => boolean };
@@ -298,6 +299,7 @@ export class EndpointConnection {
     // library closes that attempt, and the reestablish loop's capped backoff re-enters here — where
     // the source re-fetch above is what recovers a renewable endpoint.
     let presented: PresentedCredential = {};
+    let scope: readonly string[] | undefined;
     this.conn.nc = await dialerFor(this.identity.servers)({
       servers: this.identity.servers,
       // Keep native failures without eagerly capturing a request-origin stack on every operation.
@@ -328,12 +330,14 @@ export class EndpointConnection {
       // instead. Anonymous access stays reachable the only way it should be: by passing no creds.
       ...authOpts({ token: this.identity.token, user: this.identity.user, pass: this.identity.pass, creds: this.cred.currentCreds !== undefined || this.identity.credsSource ? () => this.parts.credentials.presentCreds() : undefined, bearer: this.identity.userMode ? () => this.parts.credentials.presentBearer() : undefined, sentinelCreds: this.identity.sentinelCreds, tls: this.identity.tls,
         onCreds: (creds) => { presented = readPresentedCredential(creds); },
+        onBearer: (bearer) => { scope = decodeBearerScope(bearer); },
       }),
     });
     // SPEC §13.12: the control surface requires nats-server >= 2.12; this runs on every
     // fresh connection, including the reconnects the library performs on its own here.
     this.conn.watchDeletePermissions.set(this.conn.nc, () => presented.watchDelete);
     this.presentedPermissions.set(this.conn.nc, () => presented.rights);
+    this.presentedScope.set(this.conn.nc, () => scope);
     this.conn.ownedConnections.add(this.conn.nc);
     const owned = this.conn.nc;
     void owned.closed().then(() => this.conn.ownedConnections.delete(owned));
@@ -364,13 +368,7 @@ export class EndpointConnection {
     // connection's own per-key grant. What comes back must name this incarnation, and a fresh
     // connection re-reads it: the generation is bound to the credential the transport presented,
     // never to a file that may have been replaced under it.
-    if (this.identity.acceptedToken !== undefined) {
-      const ref = await readAcceptedRow(this.conn.nc, this.identity.space, this.identity.acceptedToken);
-      const uid = this.requireLifecycleUid("an issued endpoint");
-      if (ref.owner !== this.identity.owner || ref.actor !== this.identity.actor || ref.uid !== uid)
-        throw new Error(`the accepted row names ${ref.owner}.${ref.actor} (uid ${ref.uid}), not this endpoint ${this.identity.owner}.${this.identity.actor} (uid ${uid}); refusing to ride a foreign issuance (SPEC 13.15)`);
-      this.conn.issuedGeneration = ref.generation;
-    }
+    await this.readIssuedGeneration(this.conn.nc);
 
     await this.identity.beforeBind?.();
     if (this.lifecycle.stopped) return;
@@ -744,6 +742,7 @@ export class EndpointConnection {
         if (s.type === "reconnect") {
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
           try {
+            if (this.identity.issuedUserAuthority) await this.readIssuedGeneration(nc);
             if (!(await this.validatePluginChannelProjection(nc))) continue;
             if (!(await this.parts.deliveryPlane.validateDaemonPluginRoute(nc))) continue;
           } catch (error) {
@@ -774,6 +773,7 @@ export class EndpointConnection {
           this.parts.principalServe.rebindPrincipalServes(true);
           this.parts.reconnection.resetRetryDelay();
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
+          this.publishBearerScope(nc);
           for (const follower of this.delivery.activeGoalFollowers) {
             follower.reconnected(nc);
           }
@@ -814,6 +814,22 @@ export class EndpointConnection {
     // through a real pending dial, a stopped endpoint announced a live transport it never had.
     if (this.lifecycle.stopped) return;
     this.emit("transport", { connected: true, server: nc.getServer() } satisfies TransportState);
+    this.publishBearerScope(nc);
+  }
+
+  private publishBearerScope(nc: NatsConnection): void {
+    const scope = this.presentedScope.get(nc)?.();
+    if (this.conn.nc === nc && !this.lifecycle.stopped && scope !== undefined) this.emit("bearer-scope", scope);
+  }
+
+  private async readIssuedGeneration(nc: NatsConnection): Promise<void> {
+    const token = this.identity.issuedUserAuthority ? connectionAcceptedToken(this.identity.connId) : this.identity.acceptedToken;
+    if (token === undefined) return;
+    const ref = await readAcceptedRow(nc, this.identity.space, token);
+    const uid = this.requireLifecycleUid("an issued endpoint");
+    if (ref.owner !== this.identity.owner || ref.actor !== this.identity.actor || ref.uid !== uid)
+      throw new Error(`the accepted row names ${ref.owner}.${ref.actor} (uid ${ref.uid}), not this endpoint ${this.identity.owner}.${this.identity.actor} (uid ${uid}); refusing to ride a foreign issuance (SPEC 13.15)`);
+    if (this.conn.nc === nc && !this.lifecycle.stopped) this.conn.issuedGeneration = ref.generation;
   }
 
   /** Wrap `nc.request` to record each publish denial nats.js rejects one of this connection's requests

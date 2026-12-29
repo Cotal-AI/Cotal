@@ -8,6 +8,7 @@ import type { ManagedAgent, StartAgentOpts } from "./seat-types.js";
 import type { TerminalInput } from "./terminal-input.js";
 import { listStaticSlotObservations, observeStaticSlot, renderStaticSlotObservation, STATIC_SLOT_READ_FAILED_DETAIL, StaticSlotReadError } from "./static-lifecycle.js";
 import type { TranscriptReceiveInput } from "./transcript-receive.js";
+import type { ChatReceiveInput, ChatSendInput } from "./session-transfer-contract.js";
 import { measureManagerVitals } from "./vitals.js";
 import { listHarnessCommands } from "./harness-commands.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -17,6 +18,14 @@ import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.
 import { ManagerSkills } from "./manager-skills.js";
 import { sleepResult } from "./sleep-dispatch.js";
 import { launchCredentialRefusal } from "./starter-channel-access.js";
+import { checkManagerGrants } from "./current-grant.js";
+import { liveManagerEffectCheck } from "./live-ingress.js";
+
+// Convert a control failure into the structured error the serve boundary publishes.
+function unwrap(r: ControlReply): unknown {
+  if (!r.ok) throw new EpEnvelopeError((r.code ?? "failed-precondition") as EpErrorCode, r.error ?? "the operation failed", r.details, r.outcome);
+  return r.data;
+}
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -30,6 +39,7 @@ export interface CommandDispatchDeps {
   occupancy: () => ReturnType<Manager["occupancy"]>;
   participants: () => Manager["participants"];
   resumeRequired: () => Manager["resumeRequired"];
+  resolveTarget: Manager["resolveServeTarget"];
   runHosting: () => Manager["runHosting"];
   transcripts: () => Manager["transcripts"];
   attachAuthorized: (...args: Parameters<Manager["attachAuthorized"]>) => ReturnType<Manager["attachAuthorized"]>;
@@ -92,6 +102,7 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     occupancy: () => m["occupancy"](),
     participants: () => m["participants"],
     resumeRequired: () => m["resumeRequired"],
+    resolveTarget: (target) => m["resolveServeTarget"](target),
     runHosting: () => m["runHosting"],
     transcripts: () => m["transcripts"],
     attachAuthorized: (...args) => m["attachAuthorized"](...args),
@@ -360,15 +371,13 @@ export class CommandDispatch {
    *  admin tier allowed operator cross-owner redefine; (2) launch is owner-equality-only, above.
    *  Both are least-privilege reductions, never widenings. */
   managerServiceDefs(): EpCommandDef[] {
+    const spawnAdmin = new WeakMap<EpServeContext, boolean>();
+    return this.applyCurrentGrants(this.managerHandlers(spawnAdmin), spawnAdmin);
+  }
+
+  private managerHandlers(spawnAdmin: WeakMap<EpServeContext, boolean>): ReturnType<typeof managerCommandDefs> {
     const args = (ctx: EpServeContext): Record<string, unknown> => (ctx.request.args ?? {}) as Record<string, unknown>;
     const callerOf = (ctx: EpServeContext): string => principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
-    // A ctl-core failure reply becomes the §13.3 structured error the serve boundary publishes.
-    // The data half of a failure reply (e.g. a degraded resume result) rides the error MESSAGE
-    // only — the action model gives failures a typed channel.
-    const unwrap = (r: ControlReply): unknown => {
-      if (!r.ok) throw new EpEnvelopeError((r.code ?? "failed-precondition") as EpErrorCode, r.error ?? "the operation failed", r.details, r.outcome);
-      return r.data;
-    };
     // The admin-family serve gate: every `manager.admin`-class
     // command re-checks operator reach AT SERVE TIME - static: true (the mint boundary already
     // gates the rows to instruments); user mesh: the caller's CURRENT ledger scope must still
@@ -480,6 +489,7 @@ export class CommandDispatch {
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
       harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
+      ...this.sessionTransferHandlers(),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -492,7 +502,12 @@ export class CommandDispatch {
       // follows owner-domain reach on a user mesh. Resolve the caller's admin tier once for
       // the residual cross-owner case; opStart decides before connector resolution or grant
       // mutation. Static meshes resolve true and nothing changes.
-      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, async () => this.serveSpawnGoal(ctx, async (h) => this.opStart(spawnArgs(ctx), callerOf(ctx), await this.launchAdmin(ctx.subject.caller), h, ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx))))),
+      spawn: (ctx) => this.loggedSpawnRefusal(ctx, () => this.serveGated(ctx, () => this.serveSpawnGoal(ctx, async (hooks) => {
+        const check = liveManagerEffectCheck(ctx);
+        const admin = check && !this.userMode ? false : spawnAdmin.get(ctx) ?? await this.launchAdmin(ctx.subject.caller);
+        return this.opStart(spawnArgs(ctx), callerOf(ctx), admin, check ? { ...hooks, beforeEffect: check } : hooks,
+          ctx.subject.route, ctx.subject.caller, servedRequestSubject(this.config.space, ctx));
+      }))),
       despawn: (ctx) => this.serveGated(ctx, async () => {
         const a = targetAgent(ctx);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
@@ -630,6 +645,23 @@ export class CommandDispatch {
     });
   }
 
+  private applyCurrentGrants(defs: ReturnType<typeof managerCommandDefs>, spawnAdmin: WeakMap<EpServeContext, boolean>): EpCommandDef[] {
+    return checkManagerGrants(defs, this.state.readCurrentGrant, spawnAdmin, this.deps.resolveTarget, this.remoteAuthority ? {
+      hasRunEnrollment: (caller) => this.runHosting?.runAdmission(caller) !== undefined,
+      hostsRunAnswerCaller: (caller) => {
+        const key = principalKey(caller.owner, caller.actor).key;
+        return [...this.agents.values()].some(agent => agent.lifecycleUid === caller.uid &&
+          this.managedPrincipal(agent) === key);
+      },
+    } : undefined, this.config.liveManagerAuthority !== undefined, ctx => {
+      const { caller, target } = ctx.subject;
+      if (target?.mode !== "owner" || !ctx.request.target) return false;
+      const helper = this.findManagedByTarget(ctx.request.target);
+      const principal = principalKey(caller.owner, caller.actor).key;
+      return helper?.spawner === principal && helper.spawnerLifecycleUid === caller.uid;
+    });
+  }
+
   private serveSleepWake(ctx: EpServeContext, command: "sleep" | "wake"): Promise<unknown> {
     return this.serveGated(ctx, async () => {
       if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
@@ -679,6 +711,19 @@ export class CommandDispatch {
       throw new EpEnvelopeError("permission-denied", "Only the owner can read applications on this Manager instance.", undefined, "not-executed");
     try { return await this.config.readAgentApps(this.config.space, subject.instanceId); }
     catch { throw new EpEnvelopeError("unavailable", "The computer service could not confirm application versions."); }
+  }
+
+  /** `chat-receive` and `chat-send`. NONE serves no host. */
+  private sessionTransferHandlers() {
+    const transfers = (): ManagerParts["seatLaunch"]["sessionTransfers"] => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      return this.parts.seatLaunch.sessionTransfers;
+    };
+    const asked = <T>(ctx: EpServeContext) => [(ctx.request.args ?? {}) as unknown as T, ctx.subject.caller, servedRequestSubject(this.config.space, ctx)] as const;
+    return {
+      chatReceive: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().receive(...asked<ChatReceiveInput>(ctx))),
+      chatSend: (ctx: EpServeContext) => this.serveGated(ctx, () => transfers().send(...asked<ChatSendInput>(ctx))),
+    };
   }
 
   /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */

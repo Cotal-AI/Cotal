@@ -34,15 +34,10 @@ import {
   type ResolvedService,
 } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
+import type { ManagerReply } from "./agent-port.js";
 import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
 import { invokeWithStaticManagerRoute, staticSelfManagerInstance } from "./static-manager-route.js";
-
-/** What a manager command answered. `unsentArg` names an argument that this process refused itself, with nothing
- *  sent, because the manager's contract does not declare it. A refusal the manager returned never sets it.
- *  `fileNotice` says, on a spawn that started or may still be starting, that the spawner's file permission was not
- *  handed on in full. */
-export type ManagerReply = ControlReply & { instanceId?: string; outcome?: "executed" | "not-executed" | "unknown"; unsentArg?: string; fileNotice?: string };
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
 type UserAuth = NonNullable<AgentConfig["userAuth"]>;
@@ -228,7 +223,12 @@ export class AgentManagerCalls {
     try {
       const input = clean && Object.keys(clean).length ? clean : undefined;
       const user = this.config.userAuth;
-      if (user) {
+      if (this.config.mediatedManagerIngress && (command === "spawn" || command === "run-start")) {
+        r = await this.ep.invokeLiveManager(command, input ?? {}, {
+          deadlineMs: opts.deadlineMs, managerInstanceId: opts.instanceId ?? this.config.managerInstanceId,
+        });
+        if (command === "spawn" && r.reply.ok) return acceptedLiveSpawn(r);
+      } else if (user) {
         const managerInstanceId = opts.instanceId ?? this.config.managerInstanceId;
         const credential = this.managerCredential(managerInstanceId);
         if (!credential)
@@ -287,7 +287,7 @@ export class AgentManagerCalls {
       dropBearer?.();
       if (e instanceof EpEnvelopeError) {
         const submitted = command === "spawn" && e.outcome === "unknown"
-          ? e.details?.find(d => d.kind === EP_UNANSWERED && d.endpoint === BASELINE_LIFECYCLE_ENDPOINT && d.command === command && typeof d.requestId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(d.requestId))
+          ? e.details?.find(d => d.kind === EP_UNANSWERED && d.endpoint === BASELINE_LIFECYCLE_ENDPOINT && (d.command === command || d.command === "live-spawn") && typeof d.requestId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(d.requestId))
           : undefined;
         if (submitted) return {
           ...controlReplyFromThrown(e, `${e.code}: ${e.message}`),
@@ -336,6 +336,12 @@ export class AgentManagerCalls {
     if (order < 0) return `${head}. The manager runs Cotal ${manager}, so this connector is the older side: run \`cotal update --self\` here and start a new session`;
     return `${head}. The manager also reports Cotal ${manager}, so one side is another build of that version: reinstall that side`;
   }
+}
+
+/** Dedicated start grants submission, but does not grant subscriptions to follow a spawn goal. */
+function acceptedLiveSpawn(result: EpAttributedReply): ControlReply & { instanceId?: string } {
+  return { ok: false, code: "uncertain", outcome: "unknown", data: result.reply.data,
+    details: [{ kind: "live-spawn-accepted" }], instanceId: result.responder?.instanceId };
 }
 
 /** Credentials whose manager-call view the broker refused an accepted row for. Successful legacy

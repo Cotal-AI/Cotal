@@ -19,15 +19,18 @@ import { ProjectedCallRefusal } from "./registry-call-coverage.js";
 import type { GoalResultFact } from "./endpoint-action.js";
 import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTargetUnmapped, EP_BIND_REFUSED, type EpBindRefusedDetail } from "./endpoint-envelope.js";
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
-import type { EpCaller, IssuedCaller } from "./endpoint-subjects.js";
+import { isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
+import { ARTIFACTS_COMMANDS, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT } from "./artifacts-contract.js";
 import { REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND, type RegistryEndpointsInput, type RegistryEndpointsOutput } from "./registry-contract.js";
 import { listRegistryEndpoints, registryListingCaller } from "./registry-client.js";
-import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
+import type { EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
-import { assertDeadline } from "./endpoint-call.js";
+import { assertDeadline, epCall, type EpArgsFit } from "./endpoint-call.js";
 import { prepareDisplayLabelCall, type SessionDisplayLabelCommand, type SessionDisplayLabelReply } from "./display-label-client.js";
+import { callLiveManager, type LiveManagerStart } from "./live-manager-client.js";
+import { nativeConnectionBinding } from "./native-connection.js";
 
 /** True for an `unavailable` answer that says the command never ran (nobody was listening). */
 function notExecutedUnavailable(e: unknown): boolean {
@@ -287,6 +290,44 @@ export class EndpointControlPlane {
     return this.serviceCaller();
   }
 
+  async invokeLiveArtifact(command: string, args: Record<string, unknown>, opts: { fitArgs?: EpArgsFit; signal?: AbortSignal } = {}): Promise<EpAttributedReply> {
+    const { nc, assertCurrent } = this.liveIngressConnection("file operation");
+    const caller = this.serviceCaller();
+    if (!isIssuedCaller(caller) || !ARTIFACTS_COMMANDS.includes(command))
+      throw new EpEnvelopeError("unimplemented", "the dedicated file ingress cannot address this command or caller", undefined, "not-executed");
+    const service = await resolveService(nc, this.identity.space, ARTIFACTS_ENDPOINT, caller, { deadlineMs: 5_000, commands: [command], signal: opts.signal });
+    assertCurrent();
+    const { instanceId, epoch } = service.responder;
+    return withServiceReplyTracking(nc, () => epCall(nc, this.identity.space, { mode: "one" }, {
+      endpoint: ARTIFACTS_ENDPOINT, command: `live-${command}`, contract: ARTIFACTS_CONTRACTS[command]!, caller, args,
+      bind: { instanceId, epoch },
+    }, { ...opts, deadlineMs: 10_000, currentEpoch: iid => iid === instanceId ? epoch : -1, currencyReference: "bind" }));
+  }
+
+  invokeLiveManager(command: LiveManagerStart, args: Record<string, unknown>, opts: Parameters<typeof callLiveManager>[5]): Promise<EpAttributedReply> {
+    const { nc, assertCurrent } = this.liveIngressConnection("start");
+    return callLiveManager(nc, this.identity.space, this.serviceCaller(), command, args, opts, assertCurrent);
+  }
+
+  private liveIngressConnection(operation: string) {
+    const nc = this.conn.nc;
+    const binding = () => {
+      try {
+        return nc && this.conn.nc === nc && this.conn.nativeBound && !this.lifecycle.stopped &&
+          this.conn.retiringConnection?.nc !== nc && !this.lifecycle.rebuildPromise && nativeConnectionBinding(nc, `live ${operation}`);
+      }
+      catch { return undefined; }
+    };
+    const wire = binding();
+    const assertCurrent = () => {
+      const current = binding();
+      if (!wire || !current || wire.cid !== current.cid || wire.serverId !== current.serverId)
+        throw new EpEnvelopeError("unavailable", `The live ${operation} connection is unavailable.`, undefined, "not-executed");
+    };
+    assertCurrent();
+    return { nc: nc!, assertCurrent };
+  }
+
   /** This endpoint's v0.4 caller triple (§13.2) — the identity its minted ep-rail rows pin. The
    *  owner/actor principal is mode-correct by construction (static: DEV_OWNER + the connection
    *  identity; user mode: the bearer's callout-derived pair), and the lifecycle UID is the
@@ -294,7 +335,7 @@ export class EndpointControlPlane {
    *  lifecycle-proof refuses a divergent uid before any publish). */
   private serviceCaller(): EpCaller {
     const triple = { owner: this.identity.owner, actor: this.identity.actor, uid: this.requireLifecycleUid("invokeService") };
-    if (this.identity.acceptedToken === undefined) return triple;
+    if (this.identity.acceptedToken === undefined && this.identity.issuedUserAuthority !== true) return triple;
     if (this.conn.issuedGeneration === undefined) throw new Error("invokeService: the issued generation is not yet discovered on this connection");
     return { ...triple, generation: this.conn.issuedGeneration } as IssuedCaller;
   }
@@ -390,13 +431,13 @@ export class EndpointControlPlane {
    *  handle and any command-specific invocation handles. `instanceId` selects one instance without
    *  reading or populating either class cache, as a pinned invoke does. The caller's existing
    *  credential must permit that route. */
-  async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string } = {}): Promise<ResolvedService> {
+  async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string; reportNoResponders?: boolean } = {}): Promise<ResolvedService> {
     if (!this.conn.nc) throw new Error(this.notLiveMsg());
     if (opts.refresh) this.clearResolvedService(endpoint);
     const cached = opts.instanceId === undefined ? this.resolvedServices.get(endpoint) : undefined;
     if (cached) return cached;
     const svc = await resolveService(this.conn.nc, this.identity.space, endpoint, this.serviceCaller(), {
-      deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, listing: this.listingCoordinates(),
+      deadlineMs: opts.deadlineMs ?? 10_000, signal: opts.signal, reportNoResponders: opts.reportNoResponders, listing: this.listingCoordinates(),
       presentedPublish: this.conn.watchDeletePermissions.get(this.conn.nc)?.(),
       ...(opts.instanceId !== undefined ? { instanceId: opts.instanceId } : {}),
     });
@@ -538,7 +579,7 @@ export class EndpointControlPlane {
     endpoint: string,
     command: string,
     args?: Record<string, unknown>,
-    opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string } = {},
+    opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
   ): Promise<EpAttributedReply> {
     const deadline = Date.now() + (opts.deadlineMs ?? CONNECTION_RECOVERY_MS);
     const rebuilding = this.lifecycle.rebuildPromise;
@@ -568,7 +609,7 @@ export class EndpointControlPlane {
           failure = again;
         }
       }
-      if (!(failure instanceof EpEnvelopeError) || failure instanceof RegistryDiscoveryError || failure instanceof ProjectedCallRefusal || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
+      if (opts.repairPermission === false || !(failure instanceof EpEnvelopeError) || failure instanceof RegistryDiscoveryError || failure instanceof ProjectedCallRefusal || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
         || deadline <= Date.now()) throw failure;
       const refusal: EpEnvelopeError = failure;
       opts.signal?.throwIfAborted();

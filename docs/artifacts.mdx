@@ -15,16 +15,26 @@ contract is [SPEC §13.23](../SPEC.md#1323-the-artifacts-endpoint).
 
 ## Turning it on
 
-The reference serves `artifacts` from the [delivery daemon](delivery-daemon.mdx), only when asked:
+The reference serves `artifacts` from the [delivery daemon](delivery-daemon.mdx). `cotal up` turns it on for
+every authenticated space that it starts. To start a space without it:
 
 ```bash
-cotal up --serve artifacts
+cotal up --serve none
 ```
 
+The choice is recorded in the space's folder, so later starts keep it, also after `cotal down`.
+`cotal up --serve artifacts` turns files on again. A running delivery daemon keeps what it was started
+with, so run `cotal down` first. An open mesh has no delivery daemon and serves no files.
+
 `up` registers the endpoint once the daemon answers and reports success only after the daemon proves
-it bound. The choice is recorded, so a bare `cotal up`, a repair, a resume and a restart of a dead
-daemon keep serving it. An open mesh has no delivery daemon and refuses the flag. See
-[`--serve`](cli-startup.mdx) for every case.
+it bound. If you did not choose and the space cannot serve files, `up` starts it without them and says why:
+`space "<name>" runs without files: <reason>`. The next start tries again, except a resume, which keeps what the space had. If you chose `--serve artifacts`,
+the same case is an error. See [`--serve`](cli-startup-reference.mdx) for every case.
+
+A repeated `up` does not end uploads or downloads while the running daemon serves files and answers. It leaves
+the endpoint as it is, and renews its credential once that is past half its life. If the renewal fails, `up`
+says so and the daemon keeps serving on the credential it has. If the daemon does not answer, or serves with
+another credential than the stored one, `up` registers the endpoint again, and that ends running transfers.
 
 When the endpoint is registered again, as at every daemon restart, every serving credential issued
 before is revoked at the broker before the new one is issued: its connection is closed and it cannot
@@ -49,7 +59,7 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
 
 - **A broker that is already running** on the default account resolver does not know the new account.
   `cotal up --serve artifacts` then refuses to serve files and says so; everything else keeps running.
-  Run `cotal down`, then `cotal up --serve artifacts`. This is needed once for each space, also after an
+  Run `cotal down`, then `cotal up`. This is needed once for each space, also after an
   update from a release that did not have the account.
 - **A broker on the full account resolver** (`cotal up --account-resolver full`) takes the account while it
   runs. The broker has to be one standalone server, and the root has to hold the system signing seed.
@@ -67,7 +77,9 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   channel message names a file with a `ref`, that release attaches it once the sender confirms it. Do not
   change the space's store while the earlier release runs: it leaves the rows of shares and of an
   interrupted cleanup behind. Once the new
-  store has rows too, later store changes are refused until `cotal clean store` has run.
+  store has rows too, later store changes are refused until `cotal clean store` has run. A release that takes at
+  most 256 MiB per file cannot open a file that went to the store as it arrived, and says that it expired. It
+  keeps the file as long as any other, so the file opens again after the next update.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
@@ -75,13 +87,37 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   server, the store holds the membership observer credential, and the trust or the store holds the system
   signing seed. The space's own account may import no other service.
 
-An agent calls the endpoint only when its credential carries a capability token for it. `artifacts`
+On the native route an agent calls the endpoint only when its credential carries a capability token for it. `artifacts`
 covers every command. `artifacts-read` covers opening a file (`fetch-begin` and `fetch-chunk`) and
 no other command. Grant one in the agent's persona `capabilities` or at spawn. A helper whose persona
 names no `capabilities` gets the token of the agent that spawns it ([agent files](agent-files.mdx#files-by-default)). An agent without a token is refused by the broker before any request reaches the daemon.
 Which files an agent can open depends on what it can read, with either token.
+
+On a connection admitted to the dedicated live route, the file service checks the agent's current
+right, including the limits set by its owner and starters. An exact share participant can end a
+share on that route even after losing its file right. Channel files also require current read
+access to open or list, and current post access to attach or pin.
+Hosts opt in at callout admission (`artifactIngress`) and supply Delivery with the live authority
+and an exact request reader (`liveArtifacts`). Clients use `mediatedArtifacts` on the admitted
+connection. An earlier service has no responder for these calls.
 Where the endpoint is not served, `cotal_artifact_send`, `cotal_artifact_fetch` and the artifact
 functions of `@cotal-ai/core` end after ten seconds with `no file service answered in this space`.
+
+In a local user-auth space, changing the saved file grant leaves the connection open. The file service
+checks for `artifacts` at upload begin and commit, and when listing, attaching or pinning a file.
+It checks for either `artifacts` or `artifacts-read` at download begin and on each chunk. An upload
+already begun on the native route can still stage its declared bytes. A refused broker-store commit
+discards the staged upload and releases its charge. On the dedicated live route, removal also stops
+the next upload or download chunk.
+
+A direct store uses a single upload link instead of `put-chunk`. An issued upload link can start a
+request for up to 300 seconds, a download link for 30 seconds, or up to 300 on a store that can't
+end it sooner. A download link covers at most 8 MiB. Bytes sent using an upload link after removal
+stay in staging and are cleaned up. The service checks the right after copying the bytes and before
+writing the publishing intent. A removal before that write prevents publication and the sweep
+removes the unused copy. Once the intent is written, the service can finish the commit without the
+caller, including through its recovery sweep. Retrying after losing the right is refused even if the
+commit was already recorded.
 
 ## Sending a file to a channel
 
@@ -103,15 +139,21 @@ are not sent, except attachments the chat fetched.
 It is three steps, and the bytes are visible to nobody until the last one.
 
 1. **Put.** The agent uploads the bytes. The daemon hashes them and refuses unless they match the
-   digest the agent declared. Each upload has a size limit, and an agent may stage only a few at a
-   time; an upload counts until its commit finishes. Uploading the same bytes again, in any number of
+   digest the agent declared. An agent may stage only a few uploads at a time; an upload counts until its
+   commit finishes. How large one can be depends on the store, see
+   [Limits in this release](#limits-in-this-release). Uploading the same bytes again, in any number of
    pieces, never changes bytes already stored.
 2. **Post.** The agent posts a message on a channel with an `artifact` part naming the digest. The
    broker acknowledges the post with its sequence in the channel's stream.
 3. **Confirm.** The agent asks the daemon to attach the digest to the channel, naming that sequence.
    The daemon reads that one post and attaches the digest only when the post is the agent's own, on
-   that channel, references that digest, and the agent uploaded those bytes. Every other case gets the
-   same refusal, which says nothing about why.
+   that channel, references that digest, and the agent uploaded those bytes. On the live route it
+   also verifies the post came through the attributed delivery service for that lifecycle, and returns `permission-denied`
+   if the current right is missing. If the right was removed after posting, the message remains but
+   that confirmation does not make the file available.
+
+If the standing channel ACL does not allow a post, a live file sender asks Delivery for the current
+post right on that channel before uploading. A refusal or an unavailable decision stops the upload.
 
 In `@cotal-ai/core`, `putArtifact`, `multicastWithAck` and `confirmAttach` are those three steps.
 
@@ -126,7 +168,14 @@ Give `cotal_artifact_send` a peer in `to` instead of a channel. The tool uploads
 that agent as it runs now, and sends it a direct message with the digest and a `ref`. The agent passes both to
 [`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch). Only that agent and the sender can open the file.
 The sender needs the `artifacts` capability. The recipient needs `artifacts` or `artifacts-read`; with
-`artifacts-read` it opens the file and cannot end the share. The `ref` opens nothing for anyone else.
+`artifacts-read` it opens the file. Ending the share requires `artifacts` on the native route; the
+dedicated live route allows an exact share participant to end it even after losing its file right.
+The `ref` opens nothing for anyone else.
+
+An agent on a version before 0.241.0 is shown the file's digest and no `ref`. After its update, give
+`cotal_artifact_fetch` the digest alone. That opens the file while the share stands and the agent is still the one
+it was sent to: an update, a reconnect or a wake keeps that, and a new start of the agent does not.
+
 When the agent is offline or asleep, the reply says that delivery of the message is not confirmed, as for any
 [direct message](connector-runtime-reference.mdx#send-receipts).
 
@@ -135,8 +184,9 @@ Cotal ships do. With a store adapter that does not, the file is uploaded and the
 `failed-precondition`. Sending to a channel works with every store.
 
 A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
-the sender takes the file back, or the recipient gives it up, for which the recipient needs `artifacts` too. It
-does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store
+the sender takes the file back, or the recipient gives it up. Either participant can end it without a current
+file right through the dedicated live route. On the native route, the credential needs the `artifacts` request row.
+Ending a share does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store
 that sends the bytes by link, a link the recipient already has is not revoked: it may open its part until it runs
 out or the file is removed. The message stays, with the file's name, type, size and digest.
 
@@ -182,8 +232,9 @@ async function exportReport({ subject: { caller } }: EpServeContext) {
 }
 ```
 
-`files` is a connected endpoint of the service on a credential of its own that holds the `artifacts` capability.
-The credential that serves the endpoint cannot send files. `bytes` may be an open file (`ArtifactSource`), so a
+`files` is a connected endpoint of the service on a credential of its own. The credential that serves the endpoint
+cannot send files. A host that holds the space's signing key gives it [one that can only store and share
+files](#a-credential-that-only-shares-files). `bytes` may be an open file (`ArtifactSource`), so a
 large one is never held in memory. The answer holds the part and none of the file, so its size does not matter to
 the answer's limit.
 
@@ -199,7 +250,46 @@ open it.
   to state the outcome of the whole command itself.
 - After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error. A handler that
   lets it through answers `unknown`, with the digest and the `ref` in the error's details. The caller can end the
-  share with them only when its credential covers `unshare`: `artifacts` does, `artifacts-read` does not.
+  share with them through the dedicated live route or with a native credential that covers `unshare`.
+
+### A credential that only shares files
+
+`openFileSharer` makes a credential that can store a file, share it with one agent and end that share. The broker
+refuses it everything else: it opens and lists no file, sends and reads no message, sees no roster and calls no
+other endpoint.
+
+```ts
+import { closeFileSharer, CotalEndpoint, DEV_OWNER, mintLifecycleUid, newIdentity, openFileSharer } from "@cotal-ai/core";
+
+const sharer = { auth, servers, tls: true, actor: "reports", lifecycleUid: mintLifecycleUid() };
+const identity = newIdentity();
+const files = new CotalEndpoint({
+  space: auth.space, servers, tls: true, lifecycleUid: sharer.lifecycleUid,
+  creds: () => openFileSharer(sharer, identity),
+  card: { id: identity.id, owner: DEV_OWNER, actor: sharer.actor, name: "reports", kind: "endpoint" },
+  channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+});
+await files.start();
+```
+
+- The credential is valid for one hour. As the endpoint's `creds` source, `openFileSharer` renews it in time, and
+  an upload under way goes on.
+- `closeFileSharer(sharer)` ends the access and returns once the broker confirmed it. The file service refuses the
+  next command, also on a credential that has not expired. A command that began before may still finish. Files that
+  were shared stay with their recipients until the share ends.
+- A closed lifecycle never opens again: `openFileSharer` throws `FileSharerRefused` with the code `closed`. To start
+  again, take a new `lifecycleUid`.
+- Save the `actor` and the `lifecycleUid` before the first open. After a crash, `fileSharerState` answers `open`,
+  `closed` or `never-opened` for them, and `closeFileSharer` works in all three. A close can be repeated. On a
+  clustered broker the answer of `fileSharerState` can be a moment old.
+- All three functions throw `FileSharerRefused` with the code `not-a-file-sharer` for the lifecycle of an agent, and
+  leave its rights as they were.
+- It runs under the owner `local`, which no sign-in gives. So no person, agent or chat of a signed-in space can have
+  its name. On a mesh without sign-in, choose a name that no agent has.
+- Give each lifecycle an `actor` of its own, for example one that contains the `lifecycleUid`. While one name has two
+  open lifecycles, the file service refuses both, and a restored backup can bring back one that you closed.
+- After a restore, wait one hour from the moment the broker was stopped for it before you share files again. Every
+  credential from before has ended by then. This assumes that the clocks of your host and the broker agree.
 
 ## Reading
 
@@ -236,13 +326,20 @@ the daemon found at that moment. Bytes are removed once nothing attaches or shar
 them and no upload is pending, and an upload after that is a new upload: the earlier one gives no right
 to attach.
 
+An upload that was cut before it finished opens for nobody. The daemon writes a large one to the store as
+it arrives, and removes what came at the latest once the upload's own time is over: an hour from its start
+and one second for every 256 KiB of its size. A part that reaches the store only after that goes within
+about four days, or later when the daemon was down in that time. While the store holds or saves the same
+file from another upload, those parts can stay as long as that file does.
+
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.
 
 ## Storage limits
 
 A space can limit how many bytes of files it stores: for the whole space, for each owner, or for one
-owner by name. Without a limit, only the size of one upload and the number of staged uploads are bounded.
+owner by name. Without a limit, only an agent's staged uploads are bounded, and on a direct store the
+size of one upload.
 
 An owner's files are counted once each, whichever of its agents uploaded them. A file that two owners
 uploaded counts for both. An upload counts from the moment it begins until it ends, and its commit is not
@@ -355,9 +452,12 @@ the space.
   arrived, and after that that the link has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
-- **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
-  anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
-  are never written to a message, a history row or a log.
+- **Links.** A download link works for at most 30 seconds on a store that can end it then, an upload link
+  for at most 5 minutes, and each is good for one key or one range. A link is a bearer: anyone who holds it
+  can use it until it expires, also after the reader was revoked, and a transfer that began in time runs to
+  its end. A store whose package can't end a link after 30 seconds keeps up to 5 minutes for downloads too,
+  and the daemon's log says so. Links appear only in the endpoint's replies. They are never written to a
+  message, a history row or a log.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
   client that does not take links cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.
@@ -433,9 +533,15 @@ index that only lost its generation marker needs neither: the daemon puts the ma
 
 - On a direct store, a link already handed out keeps working until it expires, even after the reader
   loses access. The store also sees each uploader's and reader's network address.
-- The default store takes files of up to 256 MiB, because the daemon holds an upload in memory until its
-  commit. On a direct store, an upload is one request, and the store says how large one can be. A direct
-  store that says nothing takes 256 MiB.
+- The default store sets no limit on one file. The daemon holds at most 256 MiB of uploads in memory until their
+  commits, for all agents together. An upload that does not fit goes to the store as it arrives. The files take their size on the
+  broker's disk, which also holds the messages. A [storage limit](#storage-limits) holds down what people
+  upload, but it reserves no disk space: it counts the sizes of files, and neither the messages nor what an
+  ended upload left behind until the daemon removes it. Cotal creates its streams with one replica. If you
+  give the file store more, the extra copy that a repeated large upload leaves stays on the disk until the
+  file itself is removed.
+- On a direct store, an upload is one request, and the store says how large one can be. A direct store that
+  says nothing takes 256 MiB.
 - A reference posted on a second channel for bytes already attached on another channel, and never
   confirmed there, is not logged. Readers on that channel are refused with nothing logged.
 - Pinning has no quota.

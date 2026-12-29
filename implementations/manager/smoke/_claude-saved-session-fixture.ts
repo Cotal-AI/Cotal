@@ -121,8 +121,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
       model, profile, source, sourceToken, forkToken, freshToken, close,
       installHandoffProbe(connector: Connector): () => void {
         const build = connector.buildLaunch;
-        connector.buildLaunch = (opts) => {
-          const spec = build.call(connector, opts);
+        const managed = connector.buildManagedLaunch;
+        const atHandoff = (opts: Parameters<Connector["buildLaunch"]>[0], spec: ReturnType<Connector["buildLaunch"]>) => {
           if (moveAtHandoff && opts.resumeFromHandle && !opts.validateOnly) {
             moveAtHandoff = false;
             const current = readFileSync(sourcePath, "utf8");
@@ -135,7 +135,12 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
           }
           return spec;
         };
-        return () => { connector.buildLaunch = build; };
+        connector.buildLaunch = (opts) => atHandoff(opts, build.call(connector, opts));
+        if (managed) connector.buildManagedLaunch = async (opts) => atHandoff(opts, await managed.call(connector, opts));
+        return () => {
+          connector.buildLaunch = build;
+          connector.buildManagedLaunch = managed;
+        };
       },
       replaceAfterBuild() { moveAtHandoff = true; },
       handoffReplaced: () => sourceAtHandoff !== before,

@@ -27,7 +27,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import {
   CotalEndpoint, createEndpointStreams, createSpaceAuth, ensureAuthorityStores, epAuthBucket, epgateKey, isReachable, listLifecycleMemberChannels,
-  managedRetirementOpId, membersBucket, mintCreds, mintLifecycleUid, newIdentity, principalKey, remoteManagerActors, serverConfig, setupSpaceStreams, standaloneConnectOpts, type EvictionResult,
+  eventChannel, managedRetirementOpId, membersBucket, mintCreds, mintLifecycleUid, newIdentity, principalKey, remoteManagerActors, serverConfig, setupSpaceStreams, standaloneConnectOpts, type EvictionResult,
 } from "@cotal-ai/core";
 import { deriveOwnerToken, newActorToken, openAuthAuthorityPlane, remoteManagerCurrentRegistrationProof } from "../src/index.js";
 import { openAuthorityClient } from "../src/authority-client.js";
@@ -35,7 +35,7 @@ import { chatHolderHash } from "../src/chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "../src/chat-parent-pin.js";
 import { readChatSessionRow } from "../src/chat-session-row.js";
 import { openChatAuthorityStore } from "../src/chat-session-store.js";
-import { grantActor } from "../src/ledger.js";
+import { findManagedActor, grantActor } from "../src/ledger.js";
 import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import type { EvictPrincipal } from "../src/credential-ledger.js";
@@ -98,11 +98,16 @@ try {
   // The signed-in human's own interactive row, which every chat session hangs off, and its lifecycle.
   const parentUid = mintLifecycleUid();
   // It is also the spawner B's managed agent is enrolled under.
-  grantActor(dir, { owner: OWNER, actor: CHAT_PARENT_ACTOR, scope: ["spawn", "supervise"], allowSubscribe: READ, allowPublish: [], lifecycleUid: parentUid });
+  const foreignEvent = eventChannel({ owner: `u_${"z".repeat(26)}`, actor: "speaker" });
+  grantActor(dir, { owner: OWNER, actor: CHAT_PARENT_ACTOR, scope: ["spawn", "supervise"], allowSubscribe: [...READ, "events.>"], allowPublish: [], lifecycleUid: parentUid });
   const registry = await openLifecycleRegistry(writer.nc, space);
   await ensureRootCredential(registry, { owner: OWNER, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid, managerInstance: "smoke" });
   const holderProof = randomUUID();
-  const admitted = await plane.openChatSession({ owner: OWNER, holderHash: chatHolderHash(holderProof), read: READ, post: [], ttlSec: 600 });
+  const admitted = await plane.openChatSession({ owner: OWNER, holderHash: chatHolderHash(holderProof), read: [...READ, foreignEvent], post: [], ttlSec: 600 });
+  const chatRow = readChatSessionRow(dir, OWNER, admitted.actor);
+  check("a signed-in chat with a foreign event read records its interactive starter and creates no managed grant",
+    chatRow?.form === "row" && chatRow.row.parentPin.actor === CHAT_PARENT_ACTOR && chatRow.row.parentPin.lifecycleUid === parentUid &&
+    chatRow.row.allowSubscribe.includes(foreignEvent) && findManagedActor(dir, OWNER, admitted.actor) === undefined);
   const chatPrincipal = principalKey(OWNER, admitted.actor).key;
   for (const channel of JOINED) await daemon.durableJoinFor(chatPrincipal, channel, admitted.lifecycleUid, { aclFence: true });
   const joined = (await listLifecycleMemberChannels(members, chatPrincipal, admitted.lifecycleUid)).sort();

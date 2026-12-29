@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { assertOutputValid, clearChannel, DISPLAY_LABEL_CONTRACTS, isReachable, isStreamNotFound, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { assertOutputValid, clearChannel, clearDisplayLabels, DISPLAY_LABEL_CONTRACTS, isReachable, isStreamNotFound, mintLifecycleUid, openDisplayLabelBucket, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary,
@@ -146,29 +146,37 @@ async function race({ cell, hook, open }: Fixture, labels: Store, first: EpCalle
 
 async function purgeFences({ nc, open }: Fixture, labels: Store, servers: string) {
   const otherSpace = await open("other-space");
-  for (const [channel, initialVersion] of [["purge-labeled", 1], ["purge-never-labeled", 0]] as const) {
-    const t = target(channel);
-    if (initialVersion) assert.deepEqual(await labels.execute(a, t, add("old")), result("stored", 1, ["old"]));
-    assert.deepEqual(await otherSpace.execute(b, t, add("separate")), result("stored", 1, ["separate"]));
-    const gap = hold();
-    const original = nc.request;
-    nc.request = async (subject, data, opts) => {
-      if (subject === `$KV.${BUCKET}.channel.${channel}`) await gap.pause();
-      return original.call(nc, subject, data, opts);
-    };
-    const pending = labels.execute(a, t, add("stale"));
-    try {
-      await gap.expect(pending);
-      await clearChannel({ servers, space: SPACE, channel });
-    } finally { nc.request = original; gap.release(); }
-    const old = await pending;
-    const after = await labels.read(channel);
-    suite.check(`${channel}: purge fences an already admitted broker write`, old.kind === "conflict" &&
-      typeof after !== "string" && after.version === initialVersion + 1 && after.generation === initialVersion + 1 && after.labels.length === 0, { old, after });
-    const separate = await otherSpace.read(channel);
-    suite.check(`${channel}: purge leaves the same name in another space alone`,
-      typeof separate !== "string" && separate.version === 1 && isDeepStrictEqual(separate.labels, ["separate"]), separate);
-  }
+  const purger = await connect({ servers, reconnect: false });
+  const purges = [
+    ["purge-labeled", 1, (channel: string) => clearChannel({ servers, space: SPACE, channel })],
+    // The label step of the Auth service's purge. A purge without that service writes no row for this name.
+    ["purge-never-labeled", 0, async (channel: string) => clearDisplayLabels(await openDisplayLabelBucket(purger, SPACE, true), SPACE, channel, false)],
+  ] as const;
+  try {
+    for (const [channel, initialVersion, purge] of purges) {
+      const t = target(channel);
+      if (initialVersion) assert.deepEqual(await labels.execute(a, t, add("old")), result("stored", 1, ["old"]));
+      assert.deepEqual(await otherSpace.execute(b, t, add("separate")), result("stored", 1, ["separate"]));
+      const gap = hold();
+      const original = nc.request;
+      nc.request = async (subject, data, opts) => {
+        if (subject === `$KV.${BUCKET}.channel.${channel}`) await gap.pause();
+        return original.call(nc, subject, data, opts);
+      };
+      const pending = labels.execute(a, t, add("stale"));
+      try {
+        await gap.expect(pending);
+        await purge(channel);
+      } finally { nc.request = original; gap.release(); }
+      const old = await pending;
+      const after = await labels.read(channel);
+      suite.check(`${channel}: purge fences an already admitted broker write`, old.kind === "conflict" &&
+        typeof after !== "string" && after.version === initialVersion + 1 && after.generation === initialVersion + 1 && after.labels.length === 0, { old, after });
+      const separate = await otherSpace.read(channel);
+      suite.check(`${channel}: purge leaves the same name in another space alone`,
+        typeof separate !== "string" && separate.version === 1 && isDeepStrictEqual(separate.labels, ["separate"]), separate);
+    }
+  } finally { await purger.close(); }
 }
 
 function purgeReplyShape() {

@@ -368,6 +368,7 @@ export class AgentInbox {
     // retain their classification through the dedupe above. DMs and role requests are unchanged.
     const historical = meta.historical || (meta.kind === "channel" && delivery.durable && Date.now() - m.ts > CHANNEL_CATCHUP_AGE_MS);
     const item = this.toInboxItem(m, meta.kind, historical);
+    if (meta.backlog && historical) item.backlog = true;
     if (notice) item.notice = notice;
     // A notice asks for nothing and answers nothing. A role request awaiting its take is recorded
     // as asked of us only once it is taken, since a refused take drops it unseen.
@@ -712,6 +713,7 @@ export class AgentInbox {
       replyTo: m.replyTo,
       ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
+      ...(this.peekedIds.has(m.id) ? { peeked: true as const } : {}),
     };
   }
 
@@ -747,11 +749,13 @@ export class AgentInbox {
    *  items that may be shown now, in the order chosen. A take is a claim that this session's agent is
    *  about to see the request, which ends its sender's chance to cancel it, so call this just before
    *  showing and choose only what will be shown. A request whose take is refused or not yet decided
-   *  is left out. Never throws. */
+   *  is left out. A `peek` shows without handing over: nothing confirms it, so a later copy says nothing
+   *  of a failed handoff. Never throws. */
   async takeChosen(
     scope: InboxScope,
     choose: (preview: InboxItem[]) => readonly InboxItem[],
     waitMs = TAKE_WAIT_MS,
+    peek = false,
   ): Promise<InboxItem[]> {
     const chosen = choose(this.inboxPreview(scope));
     const keys = new Set(chosen.map((i) => i.recvKey));
@@ -768,12 +772,15 @@ export class AgentInbox {
     for (const p of asked) p.awaited = (p.awaited ?? 1) - 1;
     const showable = new Map(this.peekInbox(scope).map((i) => [i.recvKey, i]));
     const shown = chosen.flatMap((i) => showable.get(i.recvKey) ?? []);
-    for (const i of shown) handOver(i);
+    if (!peek) for (const i of shown) handOver(i);
     return shown;
   }
 
   /** A peek showed these messages in full. The ones shown last are kept longest. */
   notePeeked(ids: readonly string[]): void {
+    // The copy waiting here can be a later one than the peek showed: it came while the peek waited for a take.
+    const shown = new Set(ids);
+    for (const { item } of [...this.inbox, ...this.gated]) if (item.id !== "" && shown.has(item.id)) item.peeked = true;
     for (const id of ids) if (id !== "") { this.peekedIds.delete(id); this.peekedIds.add(id); }
     while (this.peekedIds.size > MAX_CORRELATIONS) this.peekedIds.delete(this.peekedIds.keys().next().value!);
   }

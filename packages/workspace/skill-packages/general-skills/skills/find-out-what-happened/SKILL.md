@@ -35,10 +35,11 @@ description: "Find out what really happened when an action has no clear result o
    what continues meanwhile. For a technical limit, name the resource and the measured value. Write
    again when something changes.
 6. **Keep an unanswered question open.** Write it into the record as its own point: the question, who
-   answers it, when you asked and when you look again. If there is no answer by then, ask once more, and
-   use another way to reach the person or someone who can. "On hold" alone is not enough, because it does
-   not show that an answer is missing. Silence is neither a yes nor a no: only an answer closes the
-   point.
+   answers it, the time of each request and when you look again. If there is no answer by then, ask once
+   more, and use another way to reach the person or someone who can. Ask the same person a third time only
+   if something important for the answer has changed. Otherwise keep looking at set times. "On hold"
+   alone is not enough, because it does not show that an answer is missing. Silence is neither a yes nor
+   a no: only an answer closes the point.
 
 **Do not** report something as ready when it is not, go around a missing permission, or treat a
 deliberate hold as optional.

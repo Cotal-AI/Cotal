@@ -29,9 +29,11 @@ import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { managerFamilyCopyFile } from "./family-copy-file.js";
+import { CONTENTION_MS, registerAfterContention } from "./registration-contention.js";
 import { logCredentialHistory } from "./registration-progress.js";
 import { hintLocalSeats } from "./seat-retry-hint.js";
 import type { ManagedAgent } from "./seat-types.js";
+import { serveLiveManagerIngress } from "./live-ingress.js";
 
 /** The serve connection's ping, the same as every agent connection's (CotalEndpoint's default), so a
  *  Manager and its agents judge one outage alike: every 10 s, stale after 2 unanswered. */
@@ -121,11 +123,12 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
 /** What a caller that already registered hands over: the identities, grants and credentials the
  *  serve connection stands on, so this plane dials rather than registers. */
 type RemoteAuthority = Pick<NonNullable<ManagerOptions["remoteAuthority"]>,
-  "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing" | "sessionSigner">;
+  "owner" | "accountPublicKey" | "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing" | "sessionSigner">;
 
 /** Registers and recovers the manager control service and its dedicated session authority. */
 export class ServePlane {
   private retryHintGeneration = 0;
+  private readonly nativeHandles = new WeakMap<NatsConnection, { handle: EpServeHandle }>();
 
   /** Install one proved replacement. A routine credential rotation is not a recovery edge. */
   replaceServeConnection(state: ServiceServe, replacement: Pick<ServiceServe, "nc" | "handle">): void {
@@ -226,7 +229,7 @@ export class ServePlane {
       // command names; the trusted per-caller `view(caller)` scoping joins the user-mode
       // registration follow-up (where actorScope is the trusted source). Every ordinary handler
       // runs the SHARED admission chokepoint ({@link serveGated}).
-      handle = this.serveOnConnection(nc, state.grant);
+      handle = await this.bindServe(nc, state.grant);
       // A subscribed replacement must be visible to the broker before the old rails retire.
       if (deadline === undefined) await nc.flush();
       else await this.deps.withTimeout(nc.flush(), this.deps.remoteStandingTimeLeft(deadline),
@@ -243,11 +246,32 @@ export class ServePlane {
     return { nc, handle };
   }
 
-  private serveOnConnection(nc: NatsConnection, grant: EpServeGrant): EpServeHandle {
-    return serveEndpoint(nc, this.config.space, grant, this.deps.managerServiceDefs(), { public: true }, {
+  private serveOnConnection(nc: NatsConnection, grant: EpServeGrant, defs = this.deps.managerServiceDefs()): EpServeHandle {
+    return serveEndpoint(nc, this.config.space, grant, defs, { public: true }, {
       resolveTarget: (t) => this.deps.resolveTarget(t),
       omitClassCommands: this.deps.omitClassCommands(),
     });
+  }
+
+  private async bindServe(nc: NatsConnection, grant: EpServeGrant): Promise<EpServeHandle> {
+    const defs = this.deps.managerServiceDefs();
+    const native = { handle: this.serveOnConnection(nc, grant, defs) };
+    const authority = this.config.liveManagerAuthority;
+    if (!authority?.commands.length || this.config.execution === "none") return native.handle;
+    if (this.remoteAuthority && (authority.callerOwner !== this.remoteAuthority.owner || authority.dataAccount !== this.remoteAuthority.accountPublicKey ||
+        typeof authority.observeRequest !== "function")) {
+      await native.handle.stop();
+      throw new Error("the dedicated authority must match this Manager's registered owner and account and provide an issuer observation");
+    }
+    let live: EpServeHandle;
+    try { live = await serveLiveManagerIngress(nc, grant, defs, authority); }
+    catch (error) { await native.handle.stop(); throw error; }
+    this.nativeHandles.set(nc, native);
+    void nc.closed().then(() => live.stop()).catch(() => undefined);
+    return {
+      bound: async () => { await Promise.all([native.handle.bound(), live.bound()]); },
+      stop: async () => { await Promise.all([native.handle.stop(), live.stop()]); },
+    };
   }
 
   /** Update the class spawn rails when application availability crosses zero, without redialing. */
@@ -255,11 +279,12 @@ export class ServePlane {
     const serving = this.serviceServe;
     if (!serving || this.leaseStopping || serving.nc.isClosed()) return;
     const replacement = this.serveOnConnection(serving.nc, serving.grant);
+    const native = this.nativeHandles.get(serving.nc) ?? serving;
     // Reusing the incarnation queues keeps overlap single-delivery. Do not await the old
     // handlers here: the status or launch that changed availability can be one of them.
-    let draining: Promise<void> | undefined = serving.handle.stop();
+    let draining: Promise<void> | undefined = native.handle.stop();
     void draining.finally(() => { draining = undefined; });
-    serving.handle = { stop: async () => { await Promise.all([replacement.stop(), draining]); }, bound: () => replacement.bound() };
+    native.handle = { stop: async () => { await Promise.all([replacement.stop(), draining]); }, bound: () => replacement.bound() };
   }
 
   /** #2073: re-mint the SAME `endpoint-serve` identity through the SAME scoped one-shot executor and
@@ -428,6 +453,7 @@ export class ServePlane {
     // One registration operation for this boot. Fresh executors may replace a dead connection, but
     // they must resume THIS freeze rather than minting a new op that discards Phase-2 progress.
     const registrationOpId = mintLifecycleUid();
+    let contentionDeadline: number | undefined;
     const executorExpired = (e: unknown): boolean => /closed connection/i.test(rejectionText(e));
     const retryExpiredExecutor = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
       for (;;) {
@@ -480,7 +506,9 @@ export class ServePlane {
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
-      const { grant } = await registerServingInstance(recordsKv, {
+      // Another Manager of this space can be registering at the same moment, as after a restart of the computer.
+      contentionDeadline ??= Date.now() + CONTENTION_MS;
+      const { grant } = await registerAfterContention(() => registerServingInstance(recordsKv, {
         space: this.config.space, spec, instanceId: iid, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact,
         // #1393: when a FOREIGN instance holds the endpoint governance slot, let core tell an
         // in-flight registration from one abandoned by a predecessor that died between its
@@ -490,7 +518,7 @@ export class ServePlane {
         observeHolderGeneration: (holderInstanceId) =>
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
         status: { connectors: [...this.connectorStatuses], [SERVICE_SESSION_ANCHORS_FIELD]: firstAnchors },
-      });
+      }), contentionDeadline);
       const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
       // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the
       // gate keeps an empty `epcred` family; the serve connection below stays bare.

@@ -10,9 +10,9 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactSendMs,
+  ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS, ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactSendMs,
   EpEnvelopeError, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactStoreDirect, type ArtifactStoreDirectAt,
-  type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
+  type ArtifactStoreGuard, type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
 import type { Caller, WriteGuard } from "./artifact-index.js";
 import { DirectIndex, outranks, type DirectPossession, type DirectReservation, type PointerRow, type Read, type UploadRow } from "./artifact-direct-index.js";
@@ -87,7 +87,7 @@ export interface DirectDeps {
 }
 
 /** Where a test may hold the direct path. */
-export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy" | "after-pointer" | "after-stamp" | "after-reservation" | "after-rows" | "before-receipt";
+export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy" | "after-intent" | "after-pointer" | "after-stamp" | "after-reservation" | "after-rows" | "before-receipt";
 
 export const newGeneration = (): string => randomBytes(8).toString("hex");
 
@@ -139,9 +139,12 @@ export function directPutChecks(args: { accept?: string[] }, measures: boolean):
 /** `put-begin` on a direct store, after the caller fence, size bounds, `admits`, {@link directPutChecks} and the
  *  storage limit. */
 export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { name: string; mediaType: string; size: number; digest: string; accept?: string[] },
-  guard: WriteGuard, reply: (what: string) => void, fits: (v: unknown) => boolean): Promise<ArtifactsPutBeginOutput> {
+  guard: WriteGuard, reply: (what: string) => void, fits: (v: unknown) => boolean,
+  { checkAccess, notAfter }: { checkAccess?: () => Promise<void>; notAfter?: number } = {}): Promise<ArtifactsPutBeginOutput> {
   // Here and no earlier: the daily proof can fail while the upload waits for the storage limit.
   if (deps.proofFailed()) throw notExecuted("unavailable", `put-begin: ${DIRECT.proofFailed}`);
+  if (notAfter !== undefined && deps.objects.direct.supportsUploadLinkDeadline !== true)
+    throw notExecuted("failed-precondition", "put-begin: the store cannot sign a bounded upload link");
   const uploadId = randomBytes(16).toString("hex");
   // The bound check and the charge in one synchronous step: concurrent begins cannot pass it together.
   const over = deps.charges.charge(uploadId, caller, args.size, deps.now());
@@ -155,15 +158,21 @@ export async function directPutBegin(deps: DirectDeps, caller: Caller, args: { n
     const ttl = Math.min(deps.objects.direct.linkTtlSeconds, ARTIFACT_LINK_MAX_TTL_SECONDS);
     const row: UploadRow = {
       state: "open", digest: args.digest, owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size,
-      name: args.name, mediaType: args.mediaType, linkExpiresAt: now + ttl * 1000 + SIGNING_MS, deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
+      name: args.name, mediaType: args.mediaType, linkExpiresAt: Math.min(now + ttl * 1000 + SIGNING_MS, (notAfter ?? Infinity) * 1000),
+      deadline: now + ARTIFACT_STAGE_TTL_MS + artifactSendMs(args.size),
       configId: deps.objects.direct.configId, generation: generation!,
     };
-    const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
+    const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (what) => {
+      const checked = checkAccess ? checkAccess().then(() => guard(what)) : guard(what);
+      if (checked) return checked.then(() => { rowSent = true; });
+      rowSent = true;
+    }, "the upload row");
     if (created === undefined) throw notExecuted("unavailable", "put-begin: the upload id was taken; retry");
     deps.charges.settle(uploadId);
+    reply("signing the upload link");
     let upload;
     try {
-      upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size);
+      upload = await deps.objects.direct.at(generation!).uploadLink(uploadId, args.digest, args.size, notAfter === undefined ? undefined : { notAfter });
       if (!(Date.parse(upload.expiresAt) <= row.linkExpiresAt)) throw new Error("the link ends later than its row says");
     } catch { await dropUpload(deps, uploadId, guard); throw unknown("unavailable", "put-begin: the store could not sign an upload link; retry"); }
     const out: ArtifactsPutBeginOutput = { uploadId, upload };
@@ -194,9 +203,9 @@ async function dropUpload(deps: Pick<DirectDeps, "index" | "charges" | "now">, u
 }
 
 /** Fail an upload and clear what it left. */
-async function failUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard): Promise<void> {
+async function failUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, lease?: ArtifactStoreGuard): Promise<void> {
   await failRow(deps, uploadId, guard, true);
-  await clearUpload(deps, uploadId, guard);
+  await clearUpload(deps, uploadId, guard, undefined, lease);
 }
 
 export const endedRow = (row: UploadRow): boolean => row.state === "committed" || row.state === "failed";
@@ -226,18 +235,22 @@ export async function removed(remove: () => Promise<void>, refusal: (e: Error) =
  *  says `left` from its end until both are settled. That long it is charged, and a later sweep, by whichever daemon,
  *  tries again. Each is asked for whatever came of the other. `standing` judges the copy. With no pointer only the
  *  sweep can, so it passes its own. Returns `done` once nothing is left to do. */
-export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<Removed> {
+export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard,
+  standing = (row: UploadRow) => copyByPointer(deps, uploadId, row), lease?: ArtifactStoreGuard): Promise<Removed> {
   if (deps.clearsLater) return "done";
   try {
     const r = await deps.index.upload(uploadId);
     if (r.value === undefined || !endedRow(r.value)) return "done";
     const { left, ...row } = r.value;
     if (left) {
+      // Another daemon can end the row before failRow writes, so cleanup may be the first effect.
+      if (lease) await guard("clearing the ended upload");
       deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
       const at = deps.objects.direct.at(row.generation);
-      const stage = await removed(() => stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      const storeGuard = lease ?? guard;
+      const stage = await removed(() => stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, storeGuard) : at.emptyStaged(uploadId, storeGuard));
       const made = row.verified === undefined ? "kept" : await standing(row);
-      const copy = made === "stray" ? await removed(() => at.removeDurable(row.digest, uploadId, guard)) : made === "kept" ? "done" : "refused";
+      const copy = made === "stray" ? await removed(() => at.removeDurable(row.digest, uploadId, storeGuard)) : made === "kept" ? "done" : "refused";
       if (stage === "late" || copy === "late") return "late";
       if (stage === "refused" || copy === "refused") return "refused";
       if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return "refused";
@@ -254,7 +267,7 @@ async function copyByPointer(deps: Pick<DirectDeps, "index">, uploadId: string, 
 
 /** `put-commit` on a direct store. `lock` is the in-process digest lock. */
 export async function directPutCommit(deps: DirectDeps, caller: Caller, uploadId: string, guard: WriteGuard,
-  lock: <T>(digest: string, work: () => Promise<T>) => Promise<T>): Promise<ArtifactsPutCommitOutput> {
+  lock: <T>(digest: string, work: () => Promise<T>) => Promise<T>, live?: { checkIntent(): Promise<void>; lease: ArtifactStoreGuard }): Promise<ArtifactsPutCommitOutput> {
   const first = await deps.index.upload(uploadId);
   const row0 = first.value;
   if (row0 === undefined || row0.owner !== caller.owner || row0.actor !== caller.actor || row0.uid !== caller.uid)
@@ -263,12 +276,17 @@ export async function directPutCommit(deps: DirectDeps, caller: Caller, uploadId
   if (generation !== row0.generation || row0.configId !== deps.objects.direct.configId) throw notExecuted("failed-precondition", DIRECT.storeChanged);
   if (row0.state === "committed") return row0.receipt!;
   if (row0.state === "failed") throw notExecuted("failed-precondition", DIRECT.noLonger);
-  return lock(row0.digest, () => commitUnderLock(deps, caller, uploadId, guard));
+  return lock(row0.digest, () => commitUnderLock(deps, caller, uploadId, guard, live));
 }
 
-async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: string, guard: WriteGuard): Promise<ArtifactsPutCommitOutput> {
+async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: string, guard: WriteGuard,
+  live?: { checkIntent(): Promise<void>; lease: ArtifactStoreGuard }): Promise<ArtifactsPutCommitOutput> {
   let wrote = false;
-  const g: WriteGuard = (w) => { guard(w); wrote = true; };
+  const g: WriteGuard = (what) => {
+    const checked = guard(what);
+    if (checked) return checked.then(() => { wrote = true; });
+    wrote = true;
+  };
   const after = (code: Code, message: string) => (wrote ? unknown(code, message) : notExecuted(code, message));
   for (let step = 0; step < 16; step++) {
     const r = await deps.index.upload(uploadId);
@@ -279,16 +297,16 @@ async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: strin
     if (row.state === "committed") return row.receipt!;
     if (row.state === "failed") throw after("failed-precondition", DIRECT.noLonger);
     if (row.state === "open") {
-      const next = await openStep(deps, at, uploadId, r as Extract<Read<UploadRow>, { revision: number }>, now, g);
+      const next = await openStep(deps, at, uploadId, r as Extract<Read<UploadRow>, { revision: number }>, now, g, live?.lease);
       if (next !== "continue") throw next.wrote || wrote ? unknown(next.code, next.message) : notExecuted(next.code, next.message);
       continue;
     }
     if (row.state === "finalizing") {
       if (now >= row.deadline + RECOVERY_WINDOW_MS) throw after("unavailable", DIRECT.unfinished);
-      const copied = await copyStep(deps, at, uploadId, row, g);
+      const copied = await copyStep(at, uploadId, row, g, live?.lease);
       await deps.hold?.("after-copy");
       if (copied !== "ok") {
-        if (copied === "bad") { await failUpload(deps, uploadId, g); throw unknown("failed-precondition", DIRECT.copyBad); }
+        if (copied === "bad") { await failUpload(deps, uploadId, g, live?.lease); throw unknown("failed-precondition", DIRECT.copyBad); }
         throw after("unavailable", DIRECT.noAnswer);
       }
       const ptr = await deps.index.pointer(row.digest);
@@ -300,11 +318,21 @@ async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: strin
       if (owned !== row.generation) throw after("failed-precondition", DIRECT.storeChanged);
       // The intent. Its revision orders this publication among every other: publication step 3 reads
       // it from the still-unstamped row and stamps it with the epoch, once.
-      await deps.index.writeUpload(uploadId, r, { ...row, state: "publishing", publishingSince: at2 }, g, "the publishing intent");
+      const intentGuard: WriteGuard = live ? async what => { await live.checkIntent(); await g(what); } : g;
+      const intent = await deps.index.writeUpload(uploadId, r, { ...row, state: "publishing", publishingSince: at2 }, intentGuard, "the publishing intent").catch(async (error: unknown) => {
+        if (live && error instanceof EpEnvelopeError && error.code === "permission-denied") {
+          // End only the finalizing revision we checked. An intent confirmed by another attempt stands.
+          await deps.index.writeUpload(uploadId, r, { ...row, state: "failed", endedAt: deps.now(), left: true }, live.lease,
+            "ending the refused upload").catch(() => undefined);
+        }
+        throw error;
+      });
+      if (intent !== undefined) await deps.hold?.("after-intent");
       continue;
     }
     // publishing
-    const outcome = await publish(deps, caller, uploadId, g);
+    // The durable intent already authorized publication. A caller revocation cannot undo it.
+    const outcome = await publish(deps, caller, uploadId, live?.lease ?? g);
     if (outcome.kind === "committed") return outcome.receipt;
     if (outcome.kind === "aborted") throw unknown("unavailable", DIRECT.removed);
     throw after("unavailable", outcome.message);
@@ -315,20 +343,21 @@ async function commitUnderLock(deps: DirectDeps, caller: Caller, uploadId: strin
 type StepRefusal = { code: Code; message: string; wrote: boolean };
 
 /** `open`: HEAD is the arbiter. Verified bytes mark the digest pending and move to `finalizing`. */
-async function openStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: string, r: { value: UploadRow; revision: number }, now: number, guard: WriteGuard): Promise<"continue" | StepRefusal> {
+async function openStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: string, r: { value: UploadRow; revision: number }, now: number,
+  guard: WriteGuard, lease?: ArtifactStoreGuard): Promise<"continue" | StepRefusal> {
   const row = r.value;
-  if (now >= row.deadline) { await failUpload(deps, uploadId, guard); return { code: "failed-precondition", message: DIRECT.noLonger, wrote: true }; }
+  if (now >= row.deadline) { await failUpload(deps, uploadId, guard, lease); return { code: "failed-precondition", message: DIRECT.noLonger, wrote: true }; }
   let staged: ArtifactStoredObject | "absent";
   try { staged = await at.staged(uploadId); }
   catch { return { code: "unavailable", message: DIRECT.noAnswer, wrote: false }; }
   if (staged === "absent") {
     if (now < landsBy(row)) return { code: "failed-precondition", message: DIRECT.notArrived, wrote: false };
-    await failUpload(deps, uploadId, guard);
+    await failUpload(deps, uploadId, guard, lease);
     return { code: "failed-precondition", message: DIRECT.linkExpired, wrote: true };
   }
   const bad = sha256Ok(staged, row.digest, row.size);
   if (bad !== undefined) {
-    await failUpload(deps, uploadId, guard);
+    await failUpload(deps, uploadId, guard, lease);
     return { code: "failed-precondition", message: `${bad}; nothing was committed`, wrote: true };
   }
   // No capacity check here: the upload's size passed the per-artifact cap at begin, and its staging
@@ -341,11 +370,13 @@ async function openStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: s
 }
 
 /** `finalizing`: the exact durable copy, verified by HEAD. "bad" means it does not verify. */
-async function copyStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: string, row: UploadRow, guard: WriteGuard): Promise<"ok" | "bad" | "ambiguous"> {
+async function copyStep(at: ArtifactStoreDirectAt, uploadId: string, row: UploadRow, guard: WriteGuard,
+  lease?: ArtifactStoreGuard): Promise<"ok" | "bad" | "ambiguous"> {
   try {
     let d = await at.durable(row.digest, uploadId);
     if (d === "absent") {
-      await at.copy(uploadId, row.digest, row.verified!.etag, guard);
+      if (lease) await guard("the durable copy");
+      await at.copy(uploadId, row.digest, row.verified!.etag, lease ?? guard);
       d = await at.durable(row.digest, uploadId);
     }
     if (d === "absent") return "ambiguous";
@@ -470,16 +501,32 @@ async function abort(deps: ClearDeps, caller: Caller, uploadId: string, guard: W
   return { kind: "aborted" };
 }
 
-/** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's. */
+/** Whether a download link of this store ends after {@link ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS}. One that does not tell its
+ *  time signs for as long as it is set to: where this computer's clock is behind, a link that short would be over
+ *  before it is used. */
+export const endsDownloadLinks = (direct: ArtifactStoreDirect): boolean => direct.supportsRangeLinkDeadline === true && direct.now !== undefined;
+
+/** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's.
+ *  `notAfter` is when the serving credential ends. */
 export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRecord & { uploadId: string; generation: string }, args: { offset: number; accept?: string[] },
-  reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined) {
+  reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined, notAfter?: number) {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkFetch);
   if (args.offset > record.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${record.size}-byte artifact`);
   if (args.offset === record.size) { reply("the chunk reply"); return { data: "", complete: true }; }
   if (deps.proofFailed()) throw notExecuted("unavailable", `fetch-chunk: ${DIRECT.proofFailed}`);
   if (fits === undefined) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no link is sent");
   const length = Math.min(ARTIFACT_RANGE_MAX, record.size - args.offset);
-  const link = await deps.objects.direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length);
+  if (notAfter !== undefined && deps.objects.direct.supportsRangeLinkDeadline !== true)
+    throw notExecuted("failed-precondition", "fetch-chunk: the store cannot sign a bounded download link");
+  reply("signing the chunk link");
+  const { direct } = deps.objects, over = endsDownloadLinks(direct) ? Math.floor(direct.now!() / 1000) + ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS : undefined;
+  const end = over === undefined ? notAfter : Math.min(over, notAfter ?? Infinity);
+  let link;
+  try {
+    link = await direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length, end === undefined ? undefined : { notAfter: end });
+  } catch { throw notExecuted("unavailable", "fetch-chunk: the store could not sign a download link; retry"); }
+  if (end !== undefined && !(Date.parse(link.expiresAt) <= end * 1000))
+    throw notExecuted("unavailable", "fetch-chunk: the signed link lasts longer than it may");
   const out = { link, length, complete: args.offset + length >= record.size };
   if (!fits(out)) throw notExecuted("failed-precondition", `fetch-chunk: ${DIRECT.linkTooBig}`);
   reply("the chunk reply");

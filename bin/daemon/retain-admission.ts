@@ -72,6 +72,7 @@ const activities: Record<ParsedDaemonRequest["op"], string | null> = {
   "managers-prepare-restart": "preparing to restart agent hosts", "managers-abort-restart": "releasing a restart hold",
   "agent-app-install": "installing an agent app", "agent-app-update": "updating an agent app",
   "agent-app-remove": "removing an agent app", "agent-app-sign-in": "signing in to an agent app",
+  "agent-app-sign-out": "checking or signing out of an agent app",
   "agent-app-setup": "setting up an agent app", "agent-stop": "stopping an agent",
   "agent-app-sign-in-cancel": "cancelling an agent app sign-in", "login-cancel": "cancelling sign-in",
   "manager-status": "checking an agent host", "agent-terminal": "opening an agent terminal",
@@ -81,6 +82,7 @@ const activities: Record<ParsedDaemonRequest["op"], string | null> = {
 export function retainedStopActivity(request: ParsedDaemonRequest): string | null {
   if (request.op === "spaces" && request.refresh) return "refreshing the account's spaces";
   if (request.op === "agent-apps" && request.refresh) return "refreshing agent apps";
+  if (request.op === "agent-app-sign-out" && "check" in request) return null;
   if (request.op === "name" && request.name === undefined) return null;
   return activities[request.op];
 }

@@ -1,4 +1,4 @@
-import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateStillClosing, updateStoppedPartway, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
+import { appliedUpdateProgress, appOnlyUpdate, continuityLoss, handoverFact, hasReadableEmptyInventory, linuxRequestMessage, linuxResolveAction, occupiedUpdateReceipt, parseAppUpdate, parseLinuxUpdatePolicy, updateNeedsDownload, updateStoppedPartway, withServiceRecord, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type LinuxUpdatePolicy, type LinuxUpdateSchedule, type ServiceRecord } from "../app-update";
 import type { Handover } from "../fixes-model";
 import type { Handle, Operation } from "../lib/operations";
 import { pause } from "../lib/pause";
@@ -43,12 +43,19 @@ export interface UpdatesState {
   /** What opening the installer led to. */
   readonly opened?: string;
   readonly dismissed?: string;
+  /** How the last update ended, in the words that the person put away. */
+  readonly read?: string;
   /** What a restart ends, asked before it goes ahead. */
   readonly asking?: readonly Ending[];
 }
 
 /** Something that runs in this window and that the restart cancels, once the person has seen it named: this run of it and no other. */
 export type Ending = Pick<Operation, "id" | "key" | "label">;
+
+/** Linux: a request that the system updater did not confirm, and what it showed before. `look`: nobody asked for it. */
+interface Doubt { action: "install" | "switch" | "check"; look: boolean; was?: AppUpdate }
+/** What the updater says about an update, without the time of its last check. */
+const stand = (app?: AppUpdate): string => JSON.stringify(app && [app.phase, app.version, app.reason, app.installPause]);
 
 /** One outcome, handed over once. `startup` was there when the app opened; a `late` one is shown and never acted on. */
 interface Outcome { attempt?: string; taken: "startup" | "late"; result: AppUpdateReceipt | null | { unreadable: true } }
@@ -84,6 +91,8 @@ export class Updates extends Store<UpdatesState> {
   private declined: string | undefined;
   private lookedForService = false;
   private asked = false;
+  /** The request behind `unconfirmed`. What the updater says later can settle it. */
+  private doubt: Doubt | undefined;
   private misses = 0;
   private bare: string | undefined;
   private shown: string | undefined;
@@ -138,16 +147,24 @@ export class Updates extends Store<UpdatesState> {
     if (this.asked) return;
     this.asked = true;
     try {
+      const unknownResult = this.get().result === "unknown";
       const outcome = await this.ask();
       if (outcome) await this.present(outcome);
       this.settle();
-      if (outcome?.taken === "late") this.ended();
+      // A late Linux receipt invalidates the last check, as does the first proof of installation after an unknown result.
+      if (this.linux && outcome && (outcome.taken === "late" || unknownResult && this.get().receipt?.phase === "installed")) this.nextCheck = 0;
+      if (outcome?.taken !== "late") return;
+      this.ended();
     } finally { this.asked = false; }
   }
 
   /** The button where Cotal couldn't read how the last update ended. It only reads. */
-  again(): Promise<void> {
-    return this.app.operations.run(KEY, { label: "Checking the update result…", failure: "Cotal couldn't read the update result", way: "leave" }, () => this.learn());
+  async again(): Promise<void> {
+    const read = await this.app.operations.run(KEY, { label: "Checking the update result…", failure: "Cotal couldn't read the update result", way: "leave" }, async () => {
+      await this.learn();
+      return true;
+    });
+    if (read && this.linux && Date.now() >= this.nextCheck) await this.background();
   }
 
   private async ask(): Promise<Outcome | undefined> {
@@ -171,11 +188,12 @@ export class Updates extends Store<UpdatesState> {
 
   private missed(): void { if (++this.misses >= 3 && this.get().result !== "unreadable") this.set({ result: "unknown" }); }
 
-  private async present({ attempt, result }: Outcome): Promise<void> {
+  private async present({ attempt, taken, result }: Outcome): Promise<void> {
     if (attempt !== undefined) { this.shown = attempt; save("sessionStorage", SHOWN, attempt); }
-    if (result && "unreadable" in result) return this.set({ result: "unreadable", receipt: undefined });
+    if (result && "unreadable" in result) return this.set({ result: "unreadable", receipt: undefined, read: undefined });
     const receipt = withServiceRecord(result ?? undefined, await this.app.native.invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
-    this.set({ receipt, result: undefined, finished: false, slow: false, ...(updateStoppedPartway(receipt) ? { stopped: receipt } : {}) });
+    if (taken === "late" && this.doubt?.action === "install") this.settled();
+    this.set({ receipt, read: undefined, result: undefined, finished: false, slow: false, ...(updateStoppedPartway(receipt) ? { stopped: receipt } : {}) });
     if (receipt?.phase === "failed") this.nextApply = Date.now() + APPLY_MS;
     this.settle();
   }
@@ -210,6 +228,10 @@ export class Updates extends Store<UpdatesState> {
     }
     if (!this.linux) { this.set({ app }); return app; }
     if (switches !== this.switches) app.policy = this.get().policy;
+    const { doubt } = this;
+    // An answer that got lost is over once the updater shows what it was about: a newer check, or how the update stands by now.
+    if (doubt?.action === "check" && (app.checkedAt ?? 0) > (doubt.was?.checkedAt ?? 0)
+      || doubt?.action === "install" && stand(app) !== stand(doubt.was) && !(app.phase === "installing" && !app.version)) this.settled();
     this.set({ app, ...(app.policy ? { policy: app.policy, auto: app.policy === "on" ? true : app.policy === "off" ? false : "unreadable" } : {}) });
     return app;
   }
@@ -218,8 +240,10 @@ export class Updates extends Store<UpdatesState> {
   pushed(raw: unknown): void {
     const app = this.accept(raw);
     if (!app) return;
-    if (this.linux) this.set({ unconfirmed: undefined, ...(app.phase === "ready" || app.phase === "current" ? { tried: false } : {}) });
-    else if (app.phase === "downloading" || app.phase === "installing") this.set({ receipt: undefined });
+    if (this.linux) {
+      this.settled();
+      if (app.phase === "ready" || app.phase === "current") this.set({ tried: false });
+    } else if (app.phase === "downloading" || app.phase === "installing") this.set({ receipt: undefined });
     if (app.phase === "downloading" && this.unasked && !this.app.operations.busy(KEY)) void this.show(this.unasked);
   }
 
@@ -238,6 +262,8 @@ export class Updates extends Store<UpdatesState> {
     this.set({ opened: undefined, asking: undefined });
     const looked = await this.app.operations.run(KEY, { label: "Checking for updates…", failure: "Cotal couldn't check for updates", way: "leave" }, async () => {
       let accepted = false;
+      // Linux: only the first answer says whether the system updates this copy, and a refused request is told by that.
+      if (this.linux && !this.get().app) await this.look(false).catch(() => undefined);
       if (this.system) await this.ofSystem("check", async () => { accepted = await this.look(true); });
       else accepted = await this.look(true);
       if (accepted) { this.app.operations.dismiss("move"); this.set({ tried: false }); }
@@ -253,7 +279,11 @@ export class Updates extends Store<UpdatesState> {
     // An update that timed out waits its ten minutes, also when a check finds it again meanwhile.
     const waits = this.timedOut();
     try { await this.look(false); }
-    catch (error) { this.set(this.system ? { unconfirmed: linuxRequestMessage(error, "check") } : { failed: words(error) }); return; }
+    catch (error) {
+      if (!this.system) this.set({ failed: words(error) });
+      else if (!this.doubt || this.doubt.look) this.unsure(error, "check", true);
+      return;
+    }
     await this.readPolicy();
     const { app, receipt } = this.get();
     if (app?.phase === "available" || app?.phase === "ready" || this.freed()) await this.automatic(waits || app?.phase === "ready" || receipt?.phase === "failed");
@@ -275,11 +305,14 @@ export class Updates extends Store<UpdatesState> {
       const switches = this.switches;
       const app = this.accept(await this.app.native.invoke("app_update_check", { manual }), switches);
       if (!app) return false;
+      if (manual || this.doubt?.look) this.settled();
       this.set({ failed: undefined });
       if (app.phase === "unconfigured") {
         next = UNCONFIGURED_MS;
         if (manual || !this.linux) { await this.readRelease(); next = this.get().release?.failure ? CHECK_AGAIN_MS : CHECK_MS; }
       } else if (["current", "available", "ready"].includes(app.phase)) next = CHECK_MS;
+      // A Linux check in progress has no candidate yet. Read its result on the next progress tick.
+      else if (this.linux && app.phase === "installing" && app.version === undefined) next = 0;
       const { receipt } = this.get();
       if (app.phase === "current" && receipt && (receipt.phase === "failed" || !this.linux && receipt.target !== this.app.facts.get().version)) this.set({ receipt: undefined });
       return true;
@@ -310,6 +343,7 @@ export class Updates extends Store<UpdatesState> {
     if (this.system) {
       const parsed = parseLinuxUpdatePolicy(answer);
       if (!parsed) throw new Error("request-unconfirmed");
+      if (parsed.policy !== "unknown" && this.doubt?.action === "switch") this.settled();
       return this.set({ ...parsed, notify: parsed.notify, auto: parsed.policy === "on" ? true : parsed.policy === "off" ? false : "unreadable" });
     }
     if (typeof answer.auto !== "boolean" && answer.auto !== "unknown") throw new Error("The automatic update preference is unavailable.");
@@ -400,7 +434,7 @@ export class Updates extends Store<UpdatesState> {
     const { app, receipt } = this.get();
     if (!app?.version || app.moveRequired) return Promise.resolve();
     if (this.linux) return app.phase === "available" ? this.installLinux() : Promise.resolve();
-    if (app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt)) return this.download(app.version);
+    if (updateNeedsDownload(app, receipt)) return this.download(app.version);
     return this.restart();
   }
 
@@ -468,7 +502,7 @@ export class Updates extends Store<UpdatesState> {
   keep(): void { this.set({ asking: undefined }); }
 
   private async apply(handle: Handle): Promise<void> {
-    this.set({ receipt: undefined, failed: undefined });
+    this.set({ receipt: undefined, failed: undefined, read: undefined });
     this.applying = true;
     this.agentWait = undefined;
     const release = this.app.facts.get().platform === "win32" ? await this.app.bridge.quiet() : undefined;
@@ -495,9 +529,9 @@ export class Updates extends Store<UpdatesState> {
 
   private installLinux(): Promise<void> {
     const { app, policy, auto } = this.get();
-    this.set({ tried: true });
+    this.set({ tried: true, read: undefined });
     if ((app?.policy ?? policy) === "unknown" || !(app?.policy ?? policy) && auto === "unreadable") {
-      this.set({ unconfirmed: linuxRequestMessage("request-unconfirmed", "switch") });
+      this.unsure("request-unconfirmed", "switch");
       return Promise.resolve();
     }
     return this.app.operations.run(KEY, { label: `Installing Cotal ${app!.version}…`, failure: "Cotal wasn't updated", way: "leave" }, () => this.ofSystem("install", () => this.askSystem("app_update_apply", { explicit: true })));
@@ -507,7 +541,7 @@ export class Updates extends Store<UpdatesState> {
   resolve(): Promise<void> {
     const { app } = this.get();
     if (!app || !linuxResolveAction(app)) return Promise.resolve();
-    this.set({ tried: true });
+    this.set({ tried: true, read: undefined });
     return this.app.operations.run(KEY, { label: "Waiting for an administrator…", failure: "Cotal wasn't updated", way: "leave" }, () => this.ofSystem("install", () => this.askSystem("app_update_resolve")));
   }
 
@@ -518,12 +552,20 @@ export class Updates extends Store<UpdatesState> {
 
   /** A request to the Linux system updater. One it doesn't confirm is said on the row, and what it knows is read again. */
   private async ofSystem(action: "install" | "switch" | "check", work: () => Promise<void>): Promise<void> {
-    try { await work(); this.set({ unconfirmed: undefined }); }
+    const was = this.get().app;
+    try { await work(); this.settled(); }
     catch (error) {
-      this.set({ unconfirmed: linuxRequestMessage(error, action) });
+      this.unsure(error, action, false, was);
       if (action === "install" && !words(error).startsWith("unsupported:")) await this.askSystem("app_update_check", { manual: false }).catch(() => undefined);
     }
   }
+
+  private unsure(error: unknown, action: Doubt["action"], look = false, was = this.get().app): void {
+    this.doubt = { action, look, was };
+    this.set({ unconfirmed: linuxRequestMessage(error, action) });
+  }
+
+  private settled(): void { this.doubt = undefined; this.set({ unconfirmed: undefined }); }
 
   /** Open the installer for this computer in the browser, or the release page when there is no sure file. */
   openInstaller(): Promise<void> {
@@ -542,6 +584,9 @@ export class Updates extends Store<UpdatesState> {
       this.set({ opened });
     });
   }
+
+  /** Put away how the last update ended. A new outcome is shown again, also in the same words. */
+  putAway(text: string): void { this.set({ read: text }); }
 
   dismiss(): void {
     const version = this.offered();

@@ -868,7 +868,7 @@ let openInventory: ManagerResumeAgent;
 // The Claude desktop app replaces its own copy of Claude Code when it updates. Where no `claude` is installed, agents run that copy, so
 // each seat of a batch runs the one that is there when it launches, not the one that was there at preflight.
 {
-  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
+  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
   const home = join(root, "claude-app-home"), store = join(process.platform === "win32" ? join(home, "Claude-Data")
     : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(home, "Claude"), "claude-code");
   const copy = (version: string): string => {
@@ -882,7 +882,7 @@ let openInventory: ManagerResumeAgent;
   const claude: Connector = { kind: "connector", name: "claude", requires: ["claude"], buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "none", args: [] }) };
   registry.register(claude);
   try {
-    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
+    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, APPDATA: join(home, "Roaming"), XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
     const first = copy("2.1.340"), ran: string[] = [];
     let second = "";
     const manager = managerWith((name, spec) => {
@@ -2069,6 +2069,23 @@ let openInventory: ManagerResumeAgent;
   check("user resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor("userworker"), capturedLaunch?.lifecycleUid);
   check("user bearer command is reconstructed from provider command", capturedLaunch?.userAuth?.bearerCmd.includes("agent-bearer") === true, capturedLaunch?.userAuth?.bearerCmd);
 
+  const currentGrantManager = managerWith((name) => fakeHandle(name));
+  (currentGrantManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
+  afterRetainedValidation = () => {
+    afterRetainedValidation = undefined;
+    retainedAuthority = { ...retainedAuthority, scope: ["artifacts"] };
+  };
+  const currentGrant = await currentGrantManager.resumePreserved(inventoryOf(entry));
+  check("user resume launches with the grant read after preflight", currentGrant.ok && isDeepStrictEqual(capturedLaunch?.capabilities, ["artifacts"]), currentGrant);
+  retainedAuthority = { ...retainedAuthority, scope: [] };
+
+  const narrowedManager = managerWith((name) => fakeHandle(name));
+  (narrowedManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
+  const narrowed = await narrowedManager.resumePreserved(inventoryOf({ ...entry, launch: { ...entry.launch, capabilities: ["artifacts"] } }));
+  check("user resume does not restore a capability from the inventory", narrowed.ok && isDeepStrictEqual(capturedLaunch?.capabilities, []), narrowed);
+
   // A retained inventory must pin the WHOLE secret family as ONE unit — {actorToken, sentinel,
   // health} all the lifecycle triple OR all the legacy triple. Two negatives, both must refuse
   // BEFORE any spawn (a rejected resume records nothing, so teardown never deletes a foreign file):
@@ -2927,6 +2944,38 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
         existsSync(marker) && readFileSync(marker, "utf8") === "preserved cut\n" && existsSync(join(directory, "checkpoint.json")) &&
           !existsSync(`${parent}.incoming`) && !readdirSync(destRoot).some((entry) => entry.startsWith("parent-seat.superseded.")) &&
           loadSeatWriterGeneration(workspace, "restore-space", "seat") === undefined);
+    }
+
+    {
+      const workspace = join(destRoot, "folder-workspace");
+      const control = join(workspace, ".cotal");
+      const marker = join(control, "maintenance-marker");
+      const attempt = "folder-cut";
+      const directory = join(seatCheckpointDir(workspace, attempt), "seat");
+      mkdirSync(control, { recursive: true });
+      writeFileSync(marker, "preserved cut\n");
+      const config = launchConfigOf(control);
+      const checkpoint = captureSeatCheckpoint(directory, { name: "seat" }, {
+        cwd: workspace, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
+        workspaceRoot: workspace, profile: { configSha256: config.configSha256 }, connector: undefined,
+      });
+      check("a workspace without a Git repository seals a folder-only checkpoint",
+        "kind" in checkpoint.repository && checkpoint.repository.kind === "none", checkpoint.repository);
+      const record = join(directory, "checkpoint.json");
+      const recordedBytes = readFileSync(record, "utf8");
+
+      let restoreError: unknown;
+      try {
+        admitAndRestoreSeatCheckpoints(workspace, "restore-space", attempt, {},
+          retainedSeatInventory("restore-space", workspace, uid, config));
+      } catch (error) { restoreError = error; }
+      const writer = loadSeatWriterGeneration(workspace, "restore-space", "seat");
+      check("a folder-only checkpoint at the workspace root restores and claims custody",
+        restoreError === undefined && writer?.generation === 1 && writer.lifecycleUid === uid, restoreError ?? writer);
+      check("a folder-only restore keeps the existing control files in place without moving the workspace",
+        existsSync(marker) && readFileSync(marker, "utf8") === "preserved cut\n" &&
+          existsSync(record) && readFileSync(record, "utf8") === recordedBytes &&
+          !existsSync(`${workspace}.incoming`) && !readdirSync(destRoot).some((entry) => entry.startsWith("folder-workspace.superseded.")));
     }
 
     // THE INCARNATION MISMATCH, through the shipped resume helper rather than a copy of its logic.

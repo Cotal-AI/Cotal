@@ -28,7 +28,7 @@ const PULL_INBOX_DESCRIPTION =
 
 /** Build the Hermes tool descriptors for a given agent config (rendered from the shared specs). */
 export function hermesToolDescriptors(config: AgentConfig): HermesToolDescriptor[] {
-  return cotalToolSpecs(config, "hermes").map((spec) => {
+  return cotalToolSpecs(config, "hermes", undefined, undefined, undefined, undefined, true).map((spec) => {
     const parameters = z.toJSONSchema(spec.schema) as Record<string, unknown>;
     return { name: spec.name, description: spec.name === "cotal_inbox" ? PULL_INBOX_DESCRIPTION : spec.description, parameters };
   });

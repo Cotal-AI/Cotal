@@ -248,7 +248,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         "To start a saved persona instead, pass its name and no persona; cotal_personas lists them. Pass persona.save: true, or use cotal_persona, only for a persona worth reusing. " +
         'Example: `{name: "reviewer", join: ["review.login-page"], persona: {description: "Reviews login changes for the app lead. Send sign-in bugs here.", prompt: "You review the login page change and report each finding with its file and line.", allowSubscribe: ["review.login-page"], allowPublish: ["review.login-page"]}, prompt: "Read the brief on #review.login-page, post your findings there.", once: true}` ' +
         "The new agent can read and post wherever its persona allows. A persona you pass here, or an operator's persona, that names no channels gets your read and post grants and no more; one you save with cotal_persona gets only the channels it lists. Give a helper only the channels its job needs. " +
-        "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities, with one exception: when the persona names no capabilities, the helper gets your file permission, so that it can send and open files as you can. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. " +
+        "On a mesh that checks grants, a spawn that asks for more than you hold is refused. It gets one of your capabilities only if its persona lists it in capabilities, with one exception: when the persona names no capabilities, or has fileAccess: starter beside its list, the helper gets your file permission, so that it can send and open files as you can. To let it call an endpoint command you can call, list it in persona.endpoints, such as [{endpoint: \"com.example.orders\", commands: [\"list\"]}]. A per-user auth mesh refuses endpoints in a persona, because the operator grants endpoint access there, so ask the user if the job needs it. " +
         (canListEndpoints
           ? "cotal_orientation shows what you hold, and cotal_endpoints the endpoint commands you can call. "
           : "Your orientation card shows what you hold. The operator can confirm any endpoint access the helper needs. ") +
@@ -390,6 +390,10 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           if (partial) return partial;
           if (pending) {
             const goalId = d?.goalId;
+            if (reply.details?.some(detail => detail.kind === "live-spawn-accepted")) {
+              const message = `${lead}: the Manager accepted the start${goalId ? ` as goal "${goalId}"` : ""}. This connection cannot follow its readiness; watch the roster before retrying.${files}`;
+              return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
+            }
             const message = `${lead}${pin} (id ${d?.actor}, manager ${d?.executor?.lifecycleUid}): accepted${goalId ? ` as goal "${goalId}"` : ""}, but its readiness outcome is not known yet. It may still be starting. An identical retry by this caller while it is starting returns this same goal, not another seat. Watch cotal_roster for ${shownSpawnName(actual, seatId)} or inspect it before deciding what to do.${files}`;
             return { text: message, structured: { status: "starting", name: actual, goalId, id: seatId, manager: reply.instanceId, message } };
           }

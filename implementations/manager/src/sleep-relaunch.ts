@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { buildExecutionLaunch } from "./execution-connector.js";
 import { removeRetainedControlRecord, writeRetainedControlRecord } from "./control-custody.js";
 import {
   SpawnRefused,
@@ -43,10 +44,11 @@ import type { RetainedAccess } from "./retained-access.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
+import { otherPerson } from "./other-person.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
-import { readRetainedSource } from "./retained-source.js";
+import { readRetainedSource, type RetainedSource } from "./retained-source.js";
 import { inspectSleepSessionFile } from "./sleep-session-file.js";
 import { USER_SLEEP_WAKE_BY_MARGIN_MS } from "./presence-keeper.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -277,7 +279,7 @@ export async function preValidateWakeAuthority(
     try {
       if (record.stopped) await m["preservedResumeComponent"].assertStoppedStaticAuthority(record.agent);
       const updated = await renewSleepingStaticCredIfNeeded(m, config, state, name, record);
-      await m["validateRetainedAuthority"](updated.agent, updated.stopped ? "keep-stopped" : "relaunch");
+      await m["validateRetainedAuthority"](updated.agent, updated.stopped ? "keep-stopped" : "wake");
       return { ok: true, record: updated };
     } catch (error) {
       return { ok: false, reply: wakeDidNotStart(name, hideWakeFile(error, record.sleep.sessionFile), record.sleep.sessionId) };
@@ -286,7 +288,7 @@ export async function preValidateWakeAuthority(
   if (record.agent.identity.mode === "user") {
     try {
       const checkExpiry = record.stopped !== undefined && record.sleep.wakeBy === undefined;
-      const { rootExpiresAt } = await m["validateRetainedAuthority"](record.agent, checkExpiry ? "keep-stopped" : "relaunch");
+      const { rootExpiresAt } = await m["validateRetainedAuthority"](record.agent, checkExpiry ? "keep-stopped" : "wake");
       if (checkExpiry) {
         if (rootExpiresAt === undefined || !Number.isSafeInteger(rootExpiresAt) || rootExpiresAt <= 0)
           return { ok: false, reply: wakeDidNotStart(name, "its current credential expiry could not be verified; try again or remove the agent") };
@@ -406,13 +408,15 @@ export async function relaunchSleepingSeat(
   const match = wakeConversation(record, recovered);
   if (!match) return wakeDidNotStart(name, "could not verify whether its saved conversation is still there");
   const { conversation, owned, sessionFile } = match;
+  const source = readRetainedSource(deps.config.workspaceRoot, deps.config.space, record.agent, true);
+  if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
   let tempDir: string | undefined;
   let wakeEntry: ManagerResumeAgent;
   try {
     const root = ensureDirNoSymlink(deps.config.workspaceRoot, ".cotal", "run", "sleep-wake", deps.config.space);
     tempDir = mkdtempSync(join(root, `${record.agent.identity.lifecycleUid}-`));
     const tempPersonaPath = join(tempDir, "persona.md");
-    const baseText = readFileSync(origSource.configPath, "utf8");
+    const baseText = source.inlineSnapshot ?? readFileSync(origSource.configPath, "utf8");
     const notice = renderWakeNotice(sleepInfo.at, wokeAt, conversation === "fresh" ? sleepInfo.sessionId : undefined, record.stopped);
     writeFileSync(tempPersonaPath, `${baseText.trimEnd()}${notice}`, { mode: 0o600 });
     const tempSha = sha256File(tempPersonaPath);
@@ -436,7 +440,7 @@ export async function relaunchSleepingSeat(
   }
 
   try {
-    const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, owned);
+    const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, owned, source);
     if (!reply.ok) {
       // Only a proved exit permits a fresh-conversation retry for connectors that support it.
       if (reply.code === "OPERATION_FAILED" && conversation === "same" && sessionFile !== undefined && !deps.m["agents"].has(name)) {
@@ -485,6 +489,7 @@ async function resolveWakeLaunchSpec(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
+  source: RetainedSource,
 ) {
   const connector = await deps.m["resolveConnector"](wakeEntry.launch.connector);
   if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
@@ -496,8 +501,6 @@ async function resolveWakeLaunchSpec(
   await deps.parts.connectorInventory.refreshConnectors(connector.name, true);
   const harness = deps.parts.harnessResolution.launchHarness(connector);
   if ("refusal" in harness) return { ok: false as const, error: harness.refusal };
-  const source = readRetainedSource(deps.config.workspaceRoot, deps.config.space, record.agent);
-  if ("refusal" in source) return { ok: false as const, error: source.refusal };
   const { launchOptions, skillChoice, exact } = source;
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
   if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
@@ -506,7 +509,7 @@ async function resolveWakeLaunchSpec(
     ?? deps.m["eventsRefusal"](connector, wakeEntry.launch.events);
   if (modeRefusal) return { ok: false as const, error: modeRefusal };
   const authority = await deps.m["validateRetainedAuthority"](record.agent,
-    record.stopped && record.agent.identity.mode === "static" ? "keep-stopped" : "relaunch");
+    record.stopped && record.agent.identity.mode === "static" ? "keep-stopped" : "wake");
   const config = loadCotalConfig(deps.config.workspaceRoot, isTrustedProject);
   const retainedSession = wakeEntry.launch.sessionId;
   const launchOpts: LaunchOpts & RetainedAccess = {
@@ -526,6 +529,7 @@ async function resolveWakeLaunchSpec(
     modes: wakeEntry.launch.modes,
     skills: prepareSeatSkills({ workspaceRoot: deps.config.workspaceRoot, lifecycleUid: wakeEntry.identity.lifecycleUid, agent: wakeEntry.name, space: wakeEntry.space, choice: skillChoice }),
     launchOptions,
+    claudeSeatMode: wakeEntry.launch.seatMode,
     reopenSession: retainedSession,
     ...authority.access,
     endpoints: copyPersonaEndpoints(wakeEntry.launch.endpoints) ?? [],
@@ -538,9 +542,9 @@ async function resolveWakeLaunchSpec(
     ...deps.m["hostLaunchFields"](config, wakeEntry.launch.connector, wakeEntry.launch.shareTools, harness),
   };
   // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-  const consent = decideLaunchConsent(launchOpts);
+  const consent = decideLaunchConsent(launchOpts, otherPerson(deps.config.remoteAuthority));
   consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller });
-  const spec = await connector.buildLaunch(consent.opts);
+  const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: wakeEntry.launch.cwd });
   return { ok: true as const, connector, runtime, launchOpts: { ...consent.opts, ...authority.access }, consentEnv: consent.env, spec, retainedSession, config };
 }
 
@@ -548,14 +552,16 @@ async function prepareWakeStart(
   deps: WokenLaunchDeps,
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
+  source: RetainedSource,
 ) {
   let spec: LaunchSpec | undefined;
   let custody: RuntimeReference | undefined;
   const seat = { name: wakeEntry.name, id: seatIdOf(record), lifecycleUid: wakeEntry.identity.lifecycleUid };
   try {
-    const built = await resolveWakeLaunchSpec(deps, record, wakeEntry);
+    const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, source);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, hideWakeFile(built.error, record.sleep.sessionFile), record.sleep.sessionId);
     spec = built.spec;
+    deps.m["seatCustody"].assertPlacementAllowed();
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...built.consentEnv };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
     const joinedAfter = deps.m["ep"].getRoster()
@@ -606,9 +612,10 @@ async function spawnWokenProcess(
   record: AsleepSeatRecord,
   wakeEntry: ManagerResumeAgent,
   origSource: ManagerResumeAgent["launch"]["source"],
-  ownedFailureText = false,
+  ownedFailureText: boolean,
+  source: RetainedSource,
 ): Promise<{ ok: true } | WakeRelaunchFailure> {
-  const prepared = await prepareWakeStart(deps, record, wakeEntry);
+  const prepared = await prepareWakeStart(deps, record, wakeEntry, source);
   if (!prepared.ok) return prepared;
   const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody } = prepared;
   let handle;
@@ -667,6 +674,7 @@ async function spawnWokenProcess(
         : controlPath ? { control: controlPath } : undefined,
     userOwner: idObj.mode === "user" ? idObj.owner : undefined,
     spawner: wakeEntry.spawner,
+    spawnerLifecycleUid: wakeEntry.spawnerLifecycleUid,
     authorityParent: wakeEntry.authorityParent,
     startedAt: Date.now(),
     lastStoppedAt: record.stopped?.at ?? record.lastStoppedAt,
@@ -694,6 +702,7 @@ async function spawnWokenProcess(
       ...(record.agent.launch.resumed ? { resumed: record.agent.launch.resumed } : {}),
       sessionId: retainedSession,
       seatMode: wakeEntry.launch.seatMode,
+      unresolvedLaunchOptionKeys: wakeEntry.launch.unresolvedLaunchOptionKeys,
     },
     ...(record.supervise || spec.sessionStatePath
       ? {

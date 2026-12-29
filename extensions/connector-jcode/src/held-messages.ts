@@ -2,13 +2,9 @@
  * What happens to a message whose turn failed. Jcode keeps a message it took in the session's history, also when
  * the provider then fails every call, so sending the batch again gives the model one more copy per failed turn.
  */
-import { fmtDeliveryItem, formatInjection, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
+import { heldAmong, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
-
-/** How a prompt opens this message: at the start of a line, with its sender and its message id. A peer's text
- *  cannot pass for one, because every further line of a body is indented. */
-const opening = (item: InboxItem): string => `\n${fmtDeliveryItem({ ...item, text: "", deliveryCount: undefined })}`;
 
 /** The automatic deliveries among `items` the live session has not accepted yet. `surfacedIds` is the accepted ledger,
  *  so subtracting it is what makes "unserved" mean unserved rather than merely queued. */
@@ -33,9 +29,17 @@ export function promptable(hostState: Pick<HostTurnState, "givenKeys" | "reserve
   return items.filter((item) => !hostState.reservedIds.has(item.recvKey) && (held.has(item.recvKey) || !given(hostState, item)));
 }
 
-/** Whether one of them came back after {@link heldBySession} looked, so that {@link promptable} left it out. */
-export function uncheckedReturn(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, items: readonly InboxItem[], held: ReadonlySet<string>): boolean {
-  return items.some((item) => !hostState.reservedIds.has(item.recvKey) && !held.has(item.recvKey) && given(hostState, item));
+/** Take what the prompt being prepared may carry. The answer says whether a message waits for another look: one that
+ *  came after the choice, or one that a turn of the terminal took in and failed on meanwhile. */
+export async function takeForPrompt(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, agent: Pick<MeshAgent, "inboxPreview" | "takeChosen">, held: ReadonlySet<string>): Promise<() => boolean> {
+  let chosen = new Set<string>();
+  await agent.takeChosen("automatic", (preview) => {
+    const items = promptable(hostState, preview, held);
+    chosen = new Set(items.map((item) => item.recvKey));
+    return items;
+  });
+  return () => agent.inboxPreview("automatic").some((item) => !hostState.reservedIds.has(item.recvKey)
+    && (!chosen.has(item.recvKey) || (given(hostState, item) && !held.has(item.recvKey))));
 }
 
 /** A turn ends without a commit: note the messages the session was given in it. They stay owed, and the session may
@@ -46,15 +50,16 @@ export function noteGiven(hostState: Pick<HostTurnState, "givenKeys" | "surfaced
 }
 
 /** The receive keys of the waiting messages that a failed turn was given and the session's own history holds. One it
- *  does not hold is an ordinary message again. Undefined when the history cannot be read: a message sent then could
- *  be a second copy, so nothing is sent. That is one more failed try, and the next one reads again. Takes nothing. */
+ *  does not hold is an ordinary message again. One whose handover is still under way may be written there later, so it
+ *  is not asked about yet. Undefined when the history cannot be read: a message sent then could be a second copy, so
+ *  nothing is sent. That is one more failed try, and the next one reads again. Takes nothing. */
 export async function heldBySession(hostState: HostTurnState, agent: MeshAgent): Promise<ReadonlySet<string> | undefined> {
   const { client, sessionId, givenKeys } = hostState;
-  const owed = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => given(hostState, item)) : [];
+  const owed = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => given(hostState, item) && !hostState.reservedIds.has(item.recvKey)) : [];
   if (!owed.length || !client || !sessionId) return new Set();
   try {
-    const said = (await client.getHistory(sessionId)).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => `\n${m.content}`);
-    const held = new Set(owed.filter((item) => said.some((text) => text.includes(opening(item)))).map((item) => item.recvKey));
+    const said = (await client.getHistory(sessionId)).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => m.content);
+    const held = heldAmong(owed, said);
     for (const { recvKey } of owed) if (!held.has(recvKey)) givenKeys.delete(recvKey);
     return held;
   } catch (error) {
@@ -62,16 +67,4 @@ export async function heldBySession(hostState: HostTurnState, agent: MeshAgent):
     writeJcodeDiagnostic(`[cotal-jcode] could not read the session's history after a failed turn, so nothing is sent (${hostState.consecutiveFailures} tries failed in a row): ${(error as Error).message}\n`);
     return undefined;
   }
-}
-
-/** The inbox part of a prompt: the messages the session does not hold yet, and for those it does the word to go on. */
-export function formatUnheld(items: InboxItem[], held: ReadonlySet<string>): string | undefined {
-  const fresh = items.filter((item) => !held.has(item.recvKey));
-  const kept = items.length - fresh.length;
-  const injection = formatInjection(fresh);
-  if (!kept) return injection;
-  const goOn = "📨 Cotal — an earlier turn stopped on an error before it was finished. " +
-    (kept === 1 ? "The message it was about is already in this conversation, so it is not repeated. " : `The ${kept} messages it was about are already in this conversation, so they are not repeated. `) +
-    "Go on where it stopped.";
-  return injection ? `${goOn}\n\n${injection}` : goOn;
 }

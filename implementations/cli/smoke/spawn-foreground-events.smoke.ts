@@ -439,6 +439,7 @@ try {
     mkdirSync(work);
     symlinkSync(work, link, "junction");
     const receipt = join(root, "child-cwd.txt");
+    let checked: LaunchOpts | undefined;
     const cwdProbe: Connector = {
       ...liveProbe,
       name: "fg-probe-cwd",
@@ -450,12 +451,16 @@ try {
           env: {},
         };
       },
+      preflightLaunch: async (o: LaunchOpts): Promise<void> => { checked = o; },
     };
     registry.register(cwdProbe);
     const r = await openRun(["--agent", "fg-probe-cwd", "--cwd", link]);
     const childCwd = existsSync(receipt) ? readFileSync(receipt, "utf8") : undefined;
     check("foreground --cwd runs the child in the canonical directory without a managed connector cwd",
       childCwd === realpathSync(work) && r.opts !== undefined && r.opts.cwd === undefined, { childCwd, ...r });
+    check("the check before the launch gets the name and ids the agent was built with",
+      checked?.id !== undefined && checked.name === r.opts?.name && checked.id === r.opts?.id && checked.lifecycleUid === r.opts?.lifecycleUid,
+      { checked: checked && [checked.name, checked.id, checked.lifecycleUid] });
   }
 
   for (const field of ["role: two words", "launchOptions: null"]) {
@@ -611,7 +616,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.platform === "win32" ? 44 : process.platform === "linux" ? 56 : 54;
+const EXPECTED = process.platform === "win32" ? 45 : process.platform === "linux" ? 57 : 55;
 check(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`SUITE COMPLETE: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

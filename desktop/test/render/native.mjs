@@ -96,6 +96,7 @@ export function playNative(scene) {
     if (refused) return { v: 1, event: "result", ok: false, error: refused };
     const reply = scene.replies?.[op] ?? requests[op]?.(body);
     if (reply === undefined) throw new Error(`The scene has no answer for ${op}.`);
+    if ((op === "agent-app-update" || op === "agent-app-remove") && reply.app) scene.apps = scene.apps.map(app => app.name === reply.app.name ? reply.app : app);
     return { v: 1, event: "result", ok: true, result: reply };
   }
 

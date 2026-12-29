@@ -2,7 +2,7 @@
  * Record builders for the access lowering cells. Plain records only: the cells feed them to
  * `evaluateAccess` and to the channel row compile, and compare what each says.
  */
-import { DEV_OWNER, mintAcceptedToken, mintGeneration, permissionsFor, type MintOpts, type MintPrincipal, type Profile } from "@cotal-ai/core";
+import { DEV_OWNER, mintAcceptedToken, mintGeneration, permissionsFor, sessionTransferActor, type MintOpts, type MintPrincipal, type Profile } from "@cotal-ai/core";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInput, AccessObject, AccessPerson,
   AccessPrincipal, AccessQuery, AccessRule, AccessSelector, AccessTarget, ChannelRows, ChannelRowsInput,
@@ -276,6 +276,8 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   "control-caller-admin": mintOf("control-caller-admin"),
   deployer: mintOf("deployer"),
   "agent-caller": mintOf("agent-caller"),
+  "file-sharer": mintOf("file-sharer"),
+  "session-transfer": mintOf("session-transfer", {}, { ...F2_PRINCIPAL, actor: sessionTransferActor("0".repeat(32), "out") }),
   "endpoint-serve": mintOf("endpoint-serve"),
   "goal-writer": mintOf("goal-writer", { goalWriter: { endpoint: "manager" } }),
   "session-caller": mintOf("session-caller", { sessionCaller: { endpoint: "manager", sessionId: F2_SESSION, epoch: 7 } }),

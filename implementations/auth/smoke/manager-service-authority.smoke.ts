@@ -421,7 +421,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   grantActor(dir, { owner, actor, scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
   const auth = await createSpaceAuth(space);
   const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
-  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array }>();
+  const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array; created: Date }>();
   let gateReadError: Error | undefined;
   const kv = {
     get: async (key: string) => {
@@ -431,7 +431,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
     put: async (key: string, value: Uint8Array, { previousSeq }: { previousSeq: number }) => {
       assert.equal(previousSeq, 0);
       assert.equal(rows.has(key), false);
-      rows.set(key, { operation: "PUT", revision: 1, value });
+      rows.set(key, { operation: "PUT", revision: 1, value, created: new Date() });
       return 1;
     },
   } as ManagerIssuanceDeps["authKv"];
@@ -446,7 +446,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
       assert.equal(canSign, true, "refused requests must not reach signing");
       return auth;
     },
-    composedSourceIsLive: unreachable, onConnection: undefined,
+    composedSourceIsLive: unreachable, readRunCredentialAdmission: unreachable, recordRunCaller: unreachable, onConnection: undefined,
   });
   const dispatchCtx = {
     space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,
@@ -467,7 +467,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
 
   const coords = { processEpoch: retirement.serveEpoch, registrationRevision: 3 };
   const putGate = (principal: string, state: EpGateState["state"] = "open") => rows.set(key, {
-    operation: "PUT", revision: 3,
+    operation: "PUT", revision: 3, created: new Date(),
     value: new TextEncoder().encode(JSON.stringify({
       state, principal, generation: 1, nameAuthorityRevision: 1, ...coords,
       ...(state === "open" ? {} : { op: { opId: mintLifecycleUid(), kind: state === "frozen" ? "registration" : "retirement" } }),
@@ -483,14 +483,19 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
       session: { ...operationRequests.session.session!, exp: Math.floor(Date.now() / 1000) + 60 } },
   };
   for (const [operation, candidate] of Object.entries(calls)) {
+    if (operation === "transferReader") continue; // Its successful issuance is exercised on a broker.
     await cell(`${operation} issues only the expected credentials to the registered holder`, async () => {
       assert.deepEqual(Object.keys((await call(candidate)).credentials), expectedRequiredByOperation[candidate.operation]);
     });
   }
 
   // Only the stored binding changes. The broker-free fixture disables signing for all refusal cells.
-  putGate(remoteManagerServePrincipal("u_bbbbbbbbbbbbbbbbbbbbbbbbbb", instanceId));
   canSign = false;
+  await cell("transfer reader checks the registration proof before preparing the store", async () => {
+    await assert.rejects(() => call({ ...calls.transferReader, registrationProof: `sha256:${"0".repeat(64)}` }), (error) =>
+      error instanceof EpEnvelopeError && error.code === "permission-denied" && /proof does not match/.test(error.message));
+  });
+  putGate(remoteManagerServePrincipal("u_bbbbbbbbbbbbbbbbbbbbbbbbbb", instanceId));
   for (const [operation, candidate] of Object.entries(calls)) {
     await cell(`${operation} refuses a caller who does not hold the gate with permission-denied`, async () => {
       await assert.rejects(() => call(candidate), (error) =>

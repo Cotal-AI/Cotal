@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
@@ -74,7 +74,14 @@ function save(dir: string, record: SavedIdentity): void {
   // Windows requires write access to flush a file. Directory handles stay read-only on POSIX.
   syncFile(file, "r+");
   if (process.platform !== "win32") syncFile(dir);
+  if (record.signOutCleanup) rmSync(signedOutMark(dir, record), { force: true });
 }
+
+/** What a sign-out leaves beside a record that a connecting chat holds. It names the request, so it never counts for a later approval. */
+const signedOutMark = (dir: string, record: Pick<SavedIdentity, "requestId">): string => `${dir}.${record.requestId}.signed-out`;
+
+/** One that can't be looked for is an error, never "not signed out". */
+const markedSignedOut = (dir: string, record: SavedIdentity): boolean => lstatSync(signedOutMark(dir, record), { throwIfNoEntry: false }) !== undefined;
 
 function privateDir(dir: string): void {
   const st = lstatSync(dir);
@@ -110,6 +117,7 @@ function read(dir: string): SavedIdentity {
     throw new Error("conversation selection versions are invalid; the saved record was retained");
   const pending = record.remote?.approval?.pending;
   if (pending !== undefined) checkConversationApprovalPending(pending, new URL(record.remote!.url).origin);
+  if (markedSignedOut(dir, record)) record.signOutCleanup = true;
   return record;
 }
 
@@ -313,7 +321,7 @@ export async function provisionUserApp(
  *  grant is unknown. */
 function refuseBaselineOverSavedRecord(session: string, space: string): void {
   const root = identityRoot();
-  const settled = (record: SavedIdentity): boolean => record.state === "retiring" ||
+  const settled = (record: SavedIdentity): boolean => ending(record) ||
     (record.state === "creating" && !!record.remote && (!record.remote.material || (record.selection === undefined && record.suggested === undefined && record.selectionVersions === undefined)));
   const held = !existsSync(root) ? [] : readdirSync(root).filter((entry) => {
     const dir = join(root, entry);
@@ -337,10 +345,13 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
       throw new Error(record.space === space ? "this native conversation still has a live inbox consumer; no identity was reissued"
         : "this native conversation still has a live consumer on another space; disconnect it before choosing another");
     if (record.space === space) continue;
-    if (!hasIssuedApproval(record)) retire.push(dir);
+    if (!hasIssuedApproval(record) && !await endsAtSignIn(record)) retire.push(dir);
   }
   for (const dir of retire) await retireUserApp(dir);
 }
+
+/** A sign-out left it, and its account isn't known or isn't signed in here now. It doesn't connect again, so it holds up nothing meanwhile. */
+const endsAtSignIn = async (r: SavedIdentity): Promise<boolean> => r.signOutCleanup === true && !!r.remote && (!r.accountKey || await account()?.key(r.remote.idpUrl) !== r.accountKey);
 
 async function provisionOnSpace(
   target: MeshTarget, name: string, session: string, events: boolean, selection?: ConversationSelection, watch = false, suggest = false,
@@ -401,7 +412,7 @@ async function provisionRequest(
   const saved = selected.record;
   const registered = target;
   if (saved?.remote && saved.session === session) {
-    if ((saved.accountKey && saved.state !== "retiring") || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
+    if ((saved.accountKey && !ending(saved)) || (saved.proof && matchesResumeBinding(saved, saved.proof))) await requireResumeLogin(saved);
     if (hasIssuedApproval(saved)) target = await resumeRegistration(saved, target);
   }
   const infra = target.userAuth?.remote === true ? undefined : await getSpaceAuth(workspaceSecretStore(target.root), target.space);
@@ -428,12 +439,14 @@ async function provisionRequest(
   let { reason, resumed } = chain;
   const { replaces, heldName } = chain;
   // A reconnect first finishes the previous explicit departure.
-  if (existsSync(join(dir, RECORD)) && read(dir).state === "retiring") {
+  if (existsSync(join(dir, RECORD)) && ending(read(dir))) {
     try { await retireUserApp(dir); }
     catch (error) {
       const message = `this conversation's previous identity is still retiring: ${(error as Error).message}. Connect again to retry it`;
       throw error instanceof ConversationRequestError ? new ConversationRequestError(message, error.retryable) : new Error(message);
     }
+    // The ended one may have replaced an approval that is gone. The next one is saved under the conversation's own name, where it is looked for.
+    if (!replaces) dir = join(root, primaryKey(target.space, session));
   }
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
@@ -447,7 +460,7 @@ async function provisionRequest(
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
       if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
         throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
-      if (record.state === "retiring") throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
+      if (ending(record)) throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
         throw new Error("this native conversation still has a live inbox consumer; no identity was reissued");
       record.consumer = { pid: process.ppid, start: processStartToken(process.ppid) };
@@ -484,7 +497,7 @@ async function provisionRequest(
       const response = await requestForRecord(provider, record)({ url: authority.url, idpUrl: record.remote.idpUrl, method: "POST", body: creationBody(record) });
       const outcome = creationOutcome(record, authority, response, "creation", heldName, only);
       if ("refused" in outcome) {
-        discard(dir);
+        discard(dir, record);
         throw new ConversationRefusal(outcome.decision, outcome.refused);
       }
       if ("pending" in outcome) {
@@ -506,6 +519,12 @@ async function provisionRequest(
       const grant = conversationGrant(local, record.selection);
       await withProvisioner({ space: target.space, servers: target.server, auth: infra! }, "app-provisioner", (provisioner) =>
         provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }));
+    }
+    // A sign-out may have come by while this chat held its record. The approval was that sign-in's, so it ends with it.
+    if (record.remote && markedSignedOut(dir, record)) {
+      record.signOutCleanup = true;
+      save(dir, record);
+      throw new Error(`This computer signed out while this conversation was connecting, so nothing was connected.${accountSignInHint(record.remote.idpUrl)} Then connect again to ask for a new approval.`);
     }
     if (watch && record.remote) {
       save(dir, record);
@@ -558,9 +577,7 @@ async function prepareSavedIdentity(dir: string, expected: {
 }, authority: ConversationAuthority | undefined): Promise<SavedPreparation> {
   if (!existsSync(join(dir, RECORD))) return {};
   const previous = read(dir);
-  if (previous.state === "retiring") {
-    return {};
-  }
+  if (ending(previous)) return {};
   const selectionChanged = canonicalJson(previous.selection ?? null) !== canonicalJson(expected.selection ?? null);
   const changed = previous.label !== expected.name || selectionChanged;
   if (previous.proof) {
@@ -625,7 +642,7 @@ async function prepareReadyApproval(dir: string, previous: SavedIdentity, author
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const current = read(dir);
-    if (current.state !== "ready" || current.requestId !== previous.requestId) return {};
+    if (current.state !== "ready" || ending(current) || current.requestId !== previous.requestId) return {};
     if (authority?.approval && matchesSavedAuthority(current, authority)) {
       checkedSavedMaterial(current, authority, "retire");
       if (mismatch) return replacementApproval("This request differs from the saved approval.");
@@ -709,7 +726,9 @@ function* savedSessionRecords(session: string | undefined, retiring = false): It
     if ((!isUserAppDir(dir) && !setAside) || !existsSync(join(dir, RECORD))) continue;
     let record: SavedIdentity;
     try { record = read(dir); } catch { continue; }
-    if (record.session === session && (setAside ? matchesUnconfirmed(entry, record) :
+    // An older version could save a request in the folder of an ended one that had replaced another. Only a disconnect takes it there, to end it.
+    const misplaced = retiring && !record.replaces;
+    if (record.session === session && (setAside ? matchesUnconfirmed(entry, record) : misplaced ||
         entry === (record.replaces ? replacementKey(record, record.replaces) : primaryKey(record.space, session))) &&
         (retiring || !record.proof || matchesResumeBinding(record, record.proof))) yield { dir, record };
   }
@@ -774,10 +793,11 @@ async function resumeSavedIdentity(record: SavedIdentity, discovered: Conversati
 }
 
 /** Remove a creation record the authority refused before writing anything. */
-function discard(dir: string): void {
+function discard(dir: string, record: SavedIdentity): void {
   if (readdirSync(dir).some((name) => name !== RECORD)) throw new Error("conversation identity directory contains unrecognized files; recovery state was retained");
   unlinkSync(join(dir, RECORD));
   rmdirSync(dir);
+  rmSync(signedOutMark(dir, record), { force: true });
   if (process.platform !== "win32") syncFile(identityRoot());
 }
 
@@ -860,14 +880,16 @@ export const conversationSignOut: ConversationSignOut = {
     if (!existsSync(root)) return [];
     privateDir(root);
     const failures: UnconfirmedConversation[] = [];
-    for (const entry of readdirSync(root)) {
+    const entries = readdirSync(root).filter(entry => (/^[a-f0-9]{64}$/.test(entry) || isUnconfirmedDirectory(entry)) && existsSync(join(root, entry, RECORD)));
+    const wanted = (entry: string) => (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
+      && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && ending(r)));
+    // All of them are marked before the first space is asked, so one that isn't reached in time ends later and doesn't connect again.
+    await Promise.all(entries.map(entry => markSignedOut(join(root, entry), wanted(entry), signal).catch(() => { /* Reported below. */ })));
+    for (const entry of entries) {
       const dir = join(root, entry);
-      const setAside = isUnconfirmedDirectory(entry);
-      if ((!/^[a-f0-9]{64}$/.test(entry) && !setAside) || !existsSync(join(dir, RECORD))) continue;
       let failure: UnconfirmedConversation = {};
       try {
-        const matches = (r: SavedIdentity) => matchesSignOut(entry, r, idp, accountKey)
-          && (!pendingOnly || Boolean(accountKey && r.accountKey === accountKey && (r.signOutCleanup === true || r.state === "retiring")));
+        const matches = wanted(entry);
         const record = read(dir);
         if (!matches(record)) continue;
         onProgress?.();
@@ -919,7 +941,10 @@ function matchesUnconfirmed(entry: string, record: SavedIdentity): boolean {
   return record.state === "retiring" && (entry === prefix || (entry.startsWith(prefix) && /^-[a-f0-9]{16}$/.test(entry.slice(prefix.length))));
 }
 
-const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !!r.remote?.material;
+/** The person left it or signed out, so it ends first and never connects again. */
+const ending = (r: SavedIdentity): boolean => r.state === "retiring" || r.signOutCleanup === true;
+
+const hasIssuedApproval = (r: SavedIdentity): boolean => r.state === "ready" && !ending(r) && !!r.remote?.material;
 
 /** Clean up dead consumers in this mesh. Issued approvals stay saved unless retirement is
  *  underway. A live or unknown consumer keeps its identity and is never locked. */
@@ -946,6 +971,31 @@ function setAside(dir: string, record: SavedIdentity, suffix = ""): void {
   save(dir, record);
   renameSync(dir, join(identityRoot(), `unconfirmed-${record.requestId}${suffix}`));
   if (process.platform !== "win32") syncFile(identityRoot());
+}
+
+/** How long a sign-out waits for a chat that is connecting right then and so holds its record. */
+const CONNECTING_MS = 5_000;
+
+async function markSignedOut(dir: string, when: (record: SavedIdentity) => boolean, signal?: AbortSignal): Promise<void> {
+  const unmarked = (record: SavedIdentity): boolean => !record.signOutCleanup && when(record);
+  if (!unmarked(read(dir))) return;
+  let lock: ReturnType<typeof acquireLock> | undefined;
+  for (const end = Date.now() + CONNECTING_MS; !lock;) {
+    try { lock = acquireLock(`${dir}.lock`, { waitMs: 0 }); }
+    catch (error) {
+      // The chat that holds it looks for this mark before it counts as connected, also after nobody waits for it any more.
+      const held = read(dir);
+      if (unmarked(held)) writeSecretFileAtomic(signedOutMark(dir, held), "");
+      if (signal?.aborted || Date.now() >= end) throw error;
+      await wait(100);
+    }
+  }
+  try {
+    const record = read(dir);
+    if (!when(record)) return;
+    record.signOutCleanup = true;
+    save(dir, record);
+  } finally { lock.release(); }
 }
 
 /** `when` is decided under the record's lock, so a consumer that reissued it in between keeps it. */
@@ -1046,7 +1096,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           const outcome = creationOutcome(record, authority, replay, "recovery");
           // Refused, or still pending: the authority issued nothing, so there is nothing to retire.
           if (!("material" in outcome)) {
-            discard(dir);
+            discard(dir, record);
             return;
           }
           material = outcome.material;
@@ -1082,11 +1132,11 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
       await deprovisionAgent({ servers: target.server, space: target.space, tls: target.tlsRequired, targetId: principalKey(local.owner, local.actor).key,
         lifecycleUid: local.lifecycleUid, creds });
     }
-    removeSavedIdentity(dir);
+    removeSavedIdentity(dir, record);
   } finally { lock.release(); }
 }
 
-function removeSavedIdentity(dir: string): void {
+function removeSavedIdentity(dir: string, record: SavedIdentity): void {
   const files = ["actor.token", "sentinel.creds", RECORD];
   if (readdirSync(dir).some((name) => !files.includes(name)))
     throw new Error("conversation identity directory contains unrecognized files; recovery state was retained");
@@ -1095,5 +1145,6 @@ function removeSavedIdentity(dir: string): void {
     if (existsSync(path)) unlinkSync(path);
   }
   rmdirSync(dir);
+  rmSync(signedOutMark(dir, record), { force: true });
   if (process.platform !== "win32") syncFile(dirname(dir));
 }

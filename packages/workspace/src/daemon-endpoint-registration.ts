@@ -16,21 +16,22 @@
  */
 import { createHash } from "node:crypto";
 import {
-  authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext,
+  ARTIFACTS_ENDPOINT, authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext, removeExpiredArtifactsRows,
   DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
+  ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS, initializeArtifactsServeDeadline, markArtifactsDeadlineGate, readArtifactsServeDeadline, STANDING_RENEWABLE_TTL_SEC,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
-  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, retireRequestReaders,
-  type EpServeLedgerRow, type RequestAccountAuth, type SecretStore,
+  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, idFromCreds, retireRequestReader, retireRequestReaders,
+  type ArtifactsServeDeadline, type EpServeLedgerRow, type RequestAccountAuth, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
   type ServiceNameAuthority, type SpaceAuth,
 } from "@cotal-ai/core";
-import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
+import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor, withScopedEndpoint } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, updateAccountClaims, type BrokerRevocationTarget } from "./broker-revocation.js";
+import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, singleUseKeyRelease, updateAccountClaims, type BrokerRevocationTarget } from "./broker-revocation.js";
 import { requestAccountFor, saveRequestAccount } from "./request-account.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
-import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
+import { daemonEndpointKey, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
 /** Spaces whose missing broker-revocation step this process has already reported. */
 const warnedWithoutStep = new Set<string>();
@@ -49,6 +50,8 @@ export interface DaemonEndpointTarget {
   servers: string;
   space: string;
   tls?: boolean;
+  /** Optional requested lifetime in seconds. A stored artifacts deadline can only shorten it. */
+  lifetimeSeconds?: number;
   /** The persisted instance id: the same id on every start, so a restart is a takeover. */
   instanceId: string;
   /** The persisted serve identity: the gate's principal on every start. Its public key is the principal's
@@ -77,10 +80,18 @@ function nameAuthority(endpoint: string): ServiceNameAuthority {
   return { authorize: (name, owner) => ({ authorized: name === endpoint && owner === DEV_OWNER, revision: 0 }) };
 }
 
+/** The serving deadline a host sets with a mint. A number may come without `expectedRevision`: it then replaces the deadline that
+ *  the mint itself reads, and never an earlier one. Clearing the deadline needs the revision that the host read. A write of
+ *  another host in between is refused either way. */
+export type ArtifactsDeadlineChange = { serveUntil: ArtifactsServeDeadline; expectedRevision: number } | { serveUntil: number; expectedRevision?: undefined };
+
 /** Register and mint the serve credential behind the fence (a takeover on restart). Returns the grant at
- *  the committed epoch and the minted serve credential. */
-export async function registerDaemonEndpoint(t: DaemonEndpointTarget, contract: DaemonEndpointContract): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
-  return withDaemonEndpointSession(t, contract, "register");
+ *  the committed epoch and the minted serve credential. With `change` the first credential already ends at that
+ *  deadline, and a registration is possible whose stored deadline has passed. */
+export async function registerDaemonEndpoint(t: DaemonEndpointTarget, contract: DaemonEndpointContract,
+  change?: ArtifactsDeadlineChange): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+  if (change) await assertDeadlineChange(t, contract, change);
+  return withDaemonEndpointSession(t, contract, "register", change);
 }
 
 /** Re-mint the serve credential for the SAME registration at the CURRENT epoch (renewal): no barrier, no
@@ -89,15 +100,64 @@ export async function remintDaemonEndpointServe(t: DaemonEndpointTarget, contrac
   return withDaemonEndpointSession(t, contract, "remint");
 }
 
-async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, mode: "register" | "remint"): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+/** Host-only policy change and mint. Requires the space data-account signer, not a serving or
+ *  renewal-only credential. Stop older registering processes before first activation: the
+ *  compatibility marker denies old software at this gate, not at an unrelated new instance. */
+export async function remintDaemonEndpointServeWithDeadline(t: DaemonEndpointTarget, contract: DaemonEndpointContract,
+  input: ArtifactsDeadlineChange): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
+  await assertDeadlineChange(t, contract, input);
+  return withDaemonEndpointSession(t, contract, "remint", input);
+}
+
+/** Refuse a deadline that cannot be set, or that the delivery lane could not keep for the links it signs. */
+async function assertDeadlineChange(t: DaemonEndpointTarget, contract: DaemonEndpointContract, input: ArtifactsDeadlineChange): Promise<void> {
+  if (contract.endpoint !== "artifacts") throw new Error("a serving deadline is supported only for artifacts");
+  if (!input || (input.serveUntil !== "none" && (!Number.isSafeInteger(input.serveUntil) || input.serveUntil - ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS <= Math.floor(Date.now() / 1000))))
+    throw new Error(`the artifacts deadline must be a whole Unix second more than ${ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS} seconds from now, or explicit none; no deadline moved`);
+  if (input.expectedRevision !== undefined && (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0))
+    throw new Error("the artifacts deadline's expected revision must be a whole number from 0; no deadline moved");
+  if (input.serveUntil === "none" && input.expectedRevision === undefined)
+    throw new Error("clearing the artifacts deadline requires the revision that was read; no deadline moved");
+  if (input.serveUntil !== "none") {
+    const proof = await withScopedEndpoint({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls },
+      "endpoint-evictor", "artifacts-deadline-probe", ep => ep.requestDeliveryAdmin("serveState", { endpoint: "artifacts" }, 5_000))
+      .catch((e: Error) => ({ ok: false as const, error: e.message }));
+    if (!proof.ok) throw new Error(`the delivery lane did not say whether it can end signed artifact links: ${proof.error}; no deadline moved`);
+    const bounded = (proof.data as { signedLinkDeadlines?: unknown } | undefined)?.signedLinkDeadlines;
+    if (bounded === false) throw new Error("the store this space serves from cannot end a signed artifact link at a set time; no deadline moved");
+    if (bounded !== true) throw new Error("the delivery lane needs a Cotal version with signed artifact link deadlines; no deadline moved");
+  }
+}
+
+async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: DaemonEndpointContract, mode: "register" | "remint",
+  change?: ArtifactsDeadlineChange): Promise<{ grant: EpServeGrant; creds: string; fingerprint: string }> {
   const { endpoint, cluster } = contract;
   const store = new Map<string, unknown>([[cluster.rootDigest, cluster.document], [cluster.closureDigest, cluster.manifest]]);
   const readClusterArtifact = (digest: string): unknown => store.get(digest);
   const authority = nameAuthority(endpoint);
   const principal = principalKey(DEV_OWNER, t.serveIdentity.id).key;
   const opId = mintLifecycleUid();
-  return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId }, async ({ recordsKv, authKv, nc }) => {
-    const fence = serveIssuanceGateKv(authKv, t.space, { endpoint, instanceId: t.instanceId });
+  const ttl = t.lifetimeSeconds ?? STANDING_RENEWABLE_TTL_SEC;
+  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > STANDING_RENEWABLE_TTL_SEC)
+    throw new Error("daemon serve lifetime must be a whole number of seconds from 1 through 86400");
+  return withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId,
+    ...(change ? { changeArtifactsDeadline: true } : {}) }, async ({ recordsKv, authKv, nc }) => {
+    let policy = endpoint === "artifacts" ? await readArtifactsServeDeadline(authKv) : undefined;
+    const existing = serveIssuanceGateKv(authKv, t.space, { endpoint, instanceId: t.instanceId });
+    const prior = await existing.observe();
+    if (endpoint === "artifacts" && mode === "register" && prior === null && policy?.revision === 0) {
+      policy = await withEndpointServeExecutorSession(sessionArgs(t), { endpoint, instanceId: t.instanceId, changeArtifactsDeadline: true },
+        ({ authKv }) => initializeArtifactsServeDeadline(authKv, change?.serveUntil ?? "none"));
+    }
+    if (change?.expectedRevision !== undefined && change.expectedRevision !== policy?.revision) throw new Error("artifacts serving deadline revision changed");
+    if (typeof policy?.serveUntil === "number" && typeof change?.serveUntil === "number" && change.serveUntil < policy.serveUntil)
+      throw new Error("cannot shorten a stored deadline over credentials or links already issued");
+    const deadline = change?.serveUntil ?? policy?.serveUntil;
+    const now = Math.floor(Date.now() / 1000);
+    const expiresAt = Math.min(now + ttl, typeof deadline === "number" ? deadline - ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS : Infinity);
+    if (expiresAt <= now) throw new Error("artifacts serving deadline has passed or is too close to mint");
+    const fence = serveIssuanceGateKv(authKv, t.space, { endpoint, instanceId: t.instanceId,
+      ...(policy ? { artifactsDeadline: { ...policy, replacement: change?.serveUntil } } : {}) });
     const readProcessEpoch = async (): Promise<number> => {
       const gate = await fence.observe();
       if (gate === null) throw new Error(`no issuance gate for ${endpoint}/${t.instanceId} after its registration`);
@@ -108,7 +168,6 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
       const ctx = await contractStoreContext(nc, t.space);
       for (const value of [...contract.artifactValues(), cluster.document, cluster.manifest])
         await publishContractArtifact(ctx, contractArtifactCanonicalBytes(value));
-      const prior = await fence.observe();
       if (prior === null)
         await provisionEndpointGateOpen(authKv, { endpoint, instanceId: t.instanceId, principal });
       else if (prior.state === "frozen")
@@ -134,18 +193,36 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
         throw new Error(`${endpoint}/${t.instanceId}: the issuance gate names ${gate.principal}, not the persisted serve principal; nothing is re-minted`);
       processEpoch = gate.processEpoch;
     }
+    if (typeof deadline === "number") await markArtifactsDeadlineGate(authKv, t.instanceId);
     const grant = await authorizeServeGrant(recordsKv, {
       space: t.space, endpoint, instanceId: t.instanceId, epoch: processEpoch, holder: { owner: DEV_OWNER }, authority, readClusterArtifact, readProcessEpoch,
     });
     // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
     // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
     const key = newIdentity();
-    const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+    if (expiresAt <= Math.floor(Date.now() / 1000)) throw new Error("daemon serving window elapsed before mint");
+    const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant,
+      principal: { owner: DEV_OWNER, actor: t.serveIdentity.id }, expiresAt });
     // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
     const exp = credsClaims(creds).exp;
     if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);
+    if (endpoint === ARTIFACTS_ENDPOINT) await removeExpiredRows(t, authKv);
     return { grant, creds, fingerprint: credentialFingerprint(creds) };
   });
+}
+
+/** Remove what earlier mints of the artifacts endpoint left and nothing needs any more (SPEC 13.1). Without a store nothing
+ *  goes, since the key records that say so are in it. The new credential is already recorded, so a failure here is reported
+ *  and left to the next mint. */
+async function removeExpiredRows(t: DaemonEndpointTarget, authKv: GateKv): Promise<void> {
+  const { store, space, auth } = t;
+  if (!store) return;
+  let release: ((key: string) => Promise<boolean>) | undefined;
+  try {
+    await removeExpiredArtifactsRows(authKv, t.instanceId, async (key) => (release ??= await singleUseKeyRelease({ space, store, auth }))(key));
+  } catch (e) {
+    t.log(`⚠ ${ARTIFACTS_ENDPOINT}: expired credential rows of space "${space}" were not removed: ${(e as Error).message}. The next credential tries again.`);
+  }
 }
 
 type ClaimTarget = Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">;
@@ -164,14 +241,19 @@ async function claimTarget(t: ClaimTarget, store: SecretStore): Promise<BrokerRe
  *  A broker takes a pushed account only when it resolves accounts from its directory, or knows the account
  *  already. Otherwise it learns of it at its next start, for which the account is saved here, and this refuses.
  *  It refuses too when the broker did not confirm that the earlier readers ended. */
-export async function renewRequestAccount(t: ClaimTarget, store: SecretStore): Promise<RequestAccountAuth> {
+export async function renewRequestAccount(t: ClaimTarget, store: SecretStore, endpoint?: string): Promise<RequestAccountAuth> {
   const restart = `the broker does not know the request account of space "${t.space}"; it is saved now, so the broker loads it at its next start: \`cotal down\`, then \`cotal up\` with the same --serve`;
   let requests: RequestAccountAuth | undefined;
   try {
     await updateAccountClaims(await claimTarget(t, store), async (current) => {
-      const made = await requestAccountFor(store, current);
+      const made = await requestAccountFor(store, current, endpoint);
       while ((decodeNatsJwt<{ iat?: number }>(made.requests.account.jwt).iat ?? 0) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 100));
-      requests = await retireRequestReaders(current, made.requests, Math.floor(Date.now() / 1000));
+      const previousKey = endpoint === undefined ? undefined : daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_REQUEST_CREDS_KIND);
+      const previous = previousKey === undefined ? undefined : await store.get(previousKey);
+      const now = Math.floor(Date.now() / 1000);
+      requests = endpoint === undefined || made.requests.endpoints.length === 1
+        ? await retireRequestReaders(current, made.requests, now)
+        : previous === undefined ? made.requests : await retireRequestReader(current, made.requests, idFromCreds(previous), now);
       await saveRequestAccount(store, requests);
       return { jwt: made.jwt, first: [{ pub: requests.account.pub, jwt: requests.account.jwt }] };
     });

@@ -6,12 +6,14 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   ApprovalRequired, createCodexPersonalHost, DOCS_VERSION, eventPlaneStopped, GATEWAY_CONNECTING, inProcessGatewayTools,
-  type CodexPersonalHostOptions, type GatewayHost,
+  type CodexPersonalHostOptions, type GatewayHost, type MeshAgent,
 } from "@cotal-ai/connector-core";
 import type { TSchema } from "typebox";
 import { z } from "zod";
+import { stopped, type PiSessionEntry } from "./agui-map.js";
 import { PiSessionSource } from "./agui-source.js";
 import { PiEvents } from "./events.js";
+import { piPackages } from "./pi-packages.js";
 
 const SETUP = "Run `cotal setup --harness pi`, then reopen Pi.";
 const STALE = "This Cotal extension no longer serves the active Pi session.";
@@ -46,7 +48,8 @@ function installedCommand(dir: string): { argv: string[]; release: string } {
       if (!stat.isDirectory() || !trusted(stat, uid)) throw new Error(SETUP);
     }
     const entry = lstatSync(join(dir, "index.js"));
-    if (!entry.isFile() || !trusted(entry, uid)) throw new Error(SETUP);
+    const program = lstatSync(join(dir, "cotal.mjs"), { throwIfNoEntry: false });
+    if (![entry, program ?? entry].every((file) => file.isFile() && trusted(file, uid))) throw new Error(SETUP);
     const { argv } = JSON.parse(readSetting(join(dir, "cli.json"), uid)) as { argv?: unknown };
     if (!Array.isArray(argv) || argv.length < 2 || !argv.every((arg) => typeof arg === "string" && arg.length > 0 && !arg.includes("\0")) ||
         !isAbsolute(argv[0]) || !isAbsolute(argv.at(-1))) throw new Error(SETUP);
@@ -95,10 +98,16 @@ function configuredEntry(url: string): string | undefined {
   return path;
 }
 
+/** Whether the turn these messages belong to ended in an error rather than a reply or a person's stop. */
+function turnFailed(messages: readonly unknown[]): boolean {
+  const last = (messages as NonNullable<PiSessionEntry["message"]>[]).findLast((message) => message?.role === "assistant");
+  return last?.stopReason === "error" && !stopped(last);
+}
+
 export async function registerPiPersonal(pi: ExtensionAPI, url: string): Promise<void> {
   const entry = configuredEntry(url);
   if (!entry) return;
-  const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
+  const { getAgentDir } = await piPackages().codingAgent();
   const dir = resolve(getAgentDir(), "extensions", "cotal");
   const expected = join(dir, "index.js");
   if (entry !== expected) {
@@ -117,6 +126,7 @@ class PiPersonal {
   private readonly call = new AsyncLocalStorage<Call>();
   private host?: ReturnType<typeof createCodexPersonalHost>;
   private events?: PiEvents;
+  private agent?: MeshAgent;
   private starting?: { events: PiEvents; ready: Promise<void> };
   private held?: string;
   private closingConnection = false;
@@ -224,6 +234,9 @@ class PiPersonal {
         try {
           const connection = await host.open(account, name, context, selection, approval, space);
           this.held = call.opened = connection.id;
+          this.agent = connection.agent;
+          // The call that connects is part of a turn, which ends like any other.
+          this.show(call.context, "working");
           this.approvals.clear();
           const starting = this.starting;
           await starting?.ready;
@@ -256,6 +269,7 @@ class PiPersonal {
   private async closeHeld(account: string, id: string): Promise<boolean> {
     if (!this.host || id !== this.held) return false;
     this.closingConnection = true;
+    this.agent = undefined;
     try {
       const closed = await this.host.close(account, id);
       if (closed) this.held = undefined;
@@ -281,6 +295,15 @@ class PiPersonal {
     if (this.lifetime.signal.aborted || !this.events || this.closingConnection) return undefined;
     try { this.route(context); return this.events; }
     catch { return undefined; }
+  }
+
+  /** The chat's turn in its presence. Pi's error text stays out: the whole space reads presence. */
+  private show(context: ExtensionContext, status: "working" | "idle", failed = false): void {
+    const { agent } = this;
+    if (!agent || this.lifetime.signal.aborted) return;
+    try { this.route(context); } catch { return; }
+    if (failed) void agent.setCondition({ code: "failed", source: "error", since: Date.now() }).catch(() => {});
+    void agent.setStatus(status).catch(() => {});
   }
 
   register(pi: ExtensionAPI): void {
@@ -342,6 +365,10 @@ class PiPersonal {
       if (event.toolName !== "cotal_disconnect") this.writer(context)?.flush(this.binding!.id, this.binding!.path);
     });
     pi.on("turn_end", (_event, context) => this.writer(context)?.flush(this.binding!.id, this.binding!.path));
-    pi.on("agent_end", (_event, context) => this.writer(context)?.finishTurn(this.binding!.id, this.binding!.path));
+    pi.on("agent_start", (_event, context) => this.show(context, "working"));
+    pi.on("agent_end", (event, context) => {
+      this.show(context, "idle", turnFailed(event.messages));
+      return this.writer(context)?.finishTurn(this.binding!.id, this.binding!.path);
+    });
   }
 }

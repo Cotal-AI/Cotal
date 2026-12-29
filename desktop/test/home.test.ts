@@ -1,7 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { failureOf } from "../src/failures.ts";
+import { agentKey } from "../src/state/agents.ts";
 import { ROW_COPY, sidebarWord, surfaceOf } from "../src/surface-copy.ts";
-import { account, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, host, listed, nothingSetUp, programRemoved, refused, seats, serviceRemoved, settle, silent, stage, started, stoppedByYou, working, type Stage } from "./stage.ts";
+
+test("Home hides a failed action only when a readable list has a running same-space successor", async context => {
+  const it = await started(context, working({ agents: [seats("acme", agent("writer"))] }));
+  const original = it.app.agents.inventory()!.agents[0]!;
+  const successor = agent("writer", { lifecycleUid: "writer-new" });
+  it.replies["agent-terminal"] = refused("OPERATION_FAILED", { message: "The terminal did not open." });
+  await it.app.agents.terminal(original);
+  assert.equal(it.state(agentKey(original)), "failed");
+  for (const [label, rows, expected] of [
+    ["readable with same-space successor", [seats("acme", successor)], ["writer-new"]],
+    ["readable with explicitly ended predecessor", [seats("acme", agent("writer", { state: "exited" }), successor)], ["writer-new"]],
+    ["readable without successor", [seats("acme")], ["uid-writer"]],
+    ["same name in another space", [seats("acme"), seats("other", successor)], ["writer-new", "uid-writer"]],
+    ["unreadable", [{ space: "acme", state: "unreadable" }], ["uid-writer"]],
+  ] as const) {
+    it.status = working({ agents: rows });
+    await it.app.service.read();
+    const { agents, kept } = it.app.agents.inventory()!;
+    assert.deepEqual([...agents, ...kept].map(row => row.lifecycleUid), expected, label);
+  }
+});
 
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
@@ -32,6 +55,7 @@ test("each state of this computer has one word, one sentence and at most one but
     ["the saved accounts can't be read", working({ account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [] }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
     ["they can't be read, and the account from before asks for a sign-in", working({ account: account([connected("acme", { observed: "unreachable" })], { mode: "sign-in-required", unread: UNREAD }), managers: hostFor(connected("acme", { observed: "unreachable" })) }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
     ["they can't be read, and the space from before works", working({ account: account([connected("acme")], { mode: "sign-in-required", unread: UNREAD }) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
+    ["they can't be read, and a retry notice is from before", working({ account: account([connected("acme")], { unread: UNREAD, cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Cotal asks again by itself." } }) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
     ["something to put right", working({ recovery: { state: "needed" } }), ["Needs you", "The background service needs you", undefined, undefined]],
     ["no internet", spaces(offline("acme")), ["Reconnecting", "No internet connection", undefined, undefined]],
     ["the space can't be reached", spaces(connected("acme", { observed: "unreachable" })), ["Reconnecting", "Can't reach your space", "dashboard", "Open dashboard"]],
@@ -57,6 +81,72 @@ test("each state of this computer has one word, one sentence and at most one but
   }
 });
 
+test("Home carries the account host retry notice once status has it", async context => {
+  const notice = "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself.";
+  const cloud = { state: "retrying", notice };
+  for (const [name, status] of [
+    ["no space is on", working({ account: account([], { cloud }), managers: [] })],
+    ["a space keeps working", working({ account: account([connected("acme")], { cloud }), managers: [host("acme")] })],
+  ] as const) await context.test(name, async each => {
+    const it = await started(each, status);
+    const { word, cause, description } = it.app.home.get().surface;
+    assert.deepEqual([word, cause, description], ["Reconnecting", "account-retrying", notice]);
+  });
+});
+
+test("an account host notice appears when status first carries it", async context => {
+  const notice = "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself.";
+  const before = working({ account: account([connected("acme")]), managers: [host("acme")] });
+  const retrying = working({ account: account([connected("acme")], { cloud: { state: "retrying", notice } }), managers: [host("acme")] });
+  const it = await started(context, before);
+  assert.equal(it.app.home.get().surface.word, "Working");
+  await it.say(retrying);
+  assert.equal(it.app.home.get().surface.cause, "account-retrying", "the daemon already held the notice back for its quiet minute");
+});
+
+test("the account host retry keeps the dashboard while a space works", async context => {
+  const notice = "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself.";
+  const retrying = working({ account: account([connected("acme")], { hostSupport: "unknown", cloud: { state: "retrying", notice } }), managers: [host("acme")] });
+  const it = await started(context, retrying);
+  assert.deepEqual(it.app.home.get().surface.action, { step: "dashboard", label: "Open dashboard" });
+});
+
+test("an account host retry in a collapsed session is carried", async context => {
+  const notice = "Can't reach cotal.example.com. Cotal asks again by itself.";
+  const first = account([], { machineId: "6f1f1f8c-3cf7-4ad5-9111-c74d3f59d39a" });
+  const session = { idpUrl: "https://cotal.example.com/api/auth", mode: "account", cloud: { state: "retrying", notice } };
+  const it = await started(context, working({ account: { ...first, accounts: [first], sessions: [{ idpUrl: first.idpUrl, mode: "account" }, session] }, managers: [] }));
+  assert.deepEqual([it.app.home.get().surface.cause, it.app.home.get().surface.description], ["account-retrying", notice]);
+  for (const malformed of [{}, [null]]) {
+    it.status = working({ account: { ...first, accounts: [first], sessions: malformed }, managers: [] });
+    await it.app.service.read();
+    assert.equal(it.app.home.get().surface.cause, "account-only");
+  }
+});
+
+test("a blank account host notice does not hide a usable one", async context => {
+  const notice = "Can't reach cotal.example.com. Cotal asks again by itself.";
+  const blank = account([], { cloud: { state: "retrying", notice: "   " } });
+  const valid = account([], { idpUrl: "https://cotal.example.com/api/auth", cloud: { state: "retrying", notice } });
+  const it = await started(context, working({ account: { ...blank, accounts: [blank] }, managers: [] }));
+  assert.equal(it.app.home.get().surface.cause, "account-only");
+  await it.say(working({ account: { ...blank, accounts: [blank, valid] }, managers: [] }));
+  assert.deepEqual([it.app.home.get().surface.cause, it.app.home.get().surface.description], ["account-retrying", notice]);
+});
+
+test("the quiet minute before an account host notice keeps the surface", async context => {
+  const it = await started(context, working({ account: account([], { cloud: { state: "retrying" } }), managers: [] }));
+  assert.equal(it.app.home.get().surface.cause, "account-only");
+});
+
+test("a space's own retry stays ahead of the account host retry", async context => {
+  const notice = "Can't reach Cotal Cloud. Cotal asks again by itself.";
+  const it = await started(context, working({ account: account([connected("acme", { observed: "unreachable" })], { cloud: { state: "retrying", notice } }), managers: hostFor(connected("acme", { observed: "unreachable" })) }));
+  const { cause, description } = it.app.home.get().surface;
+  assert.equal(cause, "unreachable");
+  assert.notEqual(description, notice);
+});
+
 test("Home names the file with the saved accounts that can't be read", async context => {
   const it = await started(context, working({ account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [] }));
   assert.equal(it.app.home.get().surface.description, UNREAD);
@@ -77,6 +167,46 @@ test("the headline calls the spaces connected only where all of them are", async
   assert.deepEqual(said(), ["apps-failed", false, "acme"]);
   const { fix } = it.app.home.get().rows.find(item => item.space === "acme")!;
   assert.deepEqual([fix?.action, fix?.label], ["start", "Try again"], "the space's agent host sets its apps up when it starts");
+});
+
+test("Home mentions unreadable saved spaces alongside an account whose refresh failed", async context => {
+  const it = await started(context, working(), given => {
+    given.replies.spaces = { spaces: [listed("acme")], refresh: "failed", failedProviders: [CLOUD], unreadable: 1 };
+  });
+  assert.equal(it.app.spaces.get().notice, "Your spaces from Cotal Cloud couldn't be refreshed. The list may be out of date. Some of your spaces couldn't be read on this computer, so there may be more than these.");
+});
+
+/** An agent host whose one agent app couldn't be set up. Each start has a process of its own. */
+const broken = (pid: number) => host("acme", { pid, connectors: [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }] });
+test("Home explains the agent app retry while it runs and when the apps still aren't ready", async context => {
+  const it = await started(context, working({ managers: [broken(1)] }));
+  const { home, spaces, operations } = it.app;
+  const row = () => home.get().rows.find(row => row.space === "acme")!;
+  assert.equal(row().fix?.label, "Try again");
+  it.replies["manager-start"] = undefined;
+  const retry = spaces.fix(row());
+  await settle();
+  const during = [home.get().surface.title, operations.of("space:acme")?.label, home.get().surface.openRow];
+  it.status = working({ managers: [broken(2)] });
+  it.last("manager-start").answer(broken(2));
+  await retry;
+  assert.deepEqual([during, home.get().surface.title], [["Trying to get your agent apps ready", "Setting up agent apps…", "acme"], "Your agent apps still aren't ready"]);
+  await it.say(working());
+  assert.deepEqual([home.get().surface.title, it.state("space:acme")], ["This computer is connected", undefined]);
+});
+
+for (const [name, answer, title, text] of [
+  ["it was refused", refused("OPERATION_FAILED", { message: "The agent host is ending." }), "Your agent apps still aren't ready", "The agent host is ending."],
+  ["nobody saw how it ended", refused("OPERATION_UNKNOWN", { message: "Cotal stopped waiting." }), "This may not have finished", "Cotal stopped waiting."],
+  ["a workflow put it off", { ...broken(1), reason: "The new Cotal version is waiting for workflow run r1 in space acme to finish." }, "Your agent apps still aren't ready", "A workflow is running in this space, so Cotal hasn't set up the agent apps again. Try again when the workflow has finished."],
+] as const) test(`Home doesn't say that the agent apps were set up again where they weren't: ${name}`, async context => {
+  const it = await started(context, working({ managers: [broken(1)] })), { home, spaces, operations } = it.app;
+  it.replies["manager-start"] = answer;
+  await spaces.fix(home.get().rows.find(row => row.space === "acme")!);
+  const { state, error, failure } = operations.of("space:acme")!, shown = failureOf(error, failure);
+  assert.deepEqual([state, shown.title, shown.text], ["failed", title, text]);
+  const { cause, title: head, description } = home.get().surface;
+  assert.deepEqual([cause, head, description], ["apps-failed", surfaceOf("apps-failed").title, surfaceOf("apps-failed").description]);
 });
 
 test("a computer that was used before is told that only its service is missing", async context => {
@@ -237,6 +367,19 @@ test("Home says that a space connects from the moment the person turns the first
     const it = await open(each, working());
     await turnOn(it, "lab");
     assert.deepEqual([it.state("space:lab"), says(it)], ["running", ["Working", "This computer is connected"]]);
+  });
+  await context.test("an account retry does not hide the start", async each => {
+    const cloud = { state: "retrying", notice: "Can't reach Cotal Cloud. Cotal asks again by itself." };
+    const it = await open(each, working({ account: account([], { cloud }), managers: [], agents: [] }));
+    await turnOn(it);
+    assert.deepEqual([it.state("space:acme"), says(it)], ["running", connecting]);
+  });
+  await context.test("signing out still needs the person", async each => {
+    const it = await open(each);
+    await turnOn(it);
+    await it.say(working({ account: account([], { mode: "signed-out" }), managers: [], agents: [] }));
+    assert.deepEqual(says(it), ["Needs you", "You signed out"]);
+    assert.equal(it.app.home.get().surface.action?.step, "sign-in");
   });
   await context.test("the service is gone for a moment while no space is on", async each => {
     const it = await open(each);
@@ -420,10 +563,10 @@ test("a space that stops with the service asks for nothing while the person rest
 });
 
 test("the sidebar says how the computer is where a plain word for it exists", async context => {
-  const plain = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not connected", "signed-out": "Signed out" } as const;
+  const plain = { checking: "Checking", starting: "Connecting", "service-stopping": "Stopping", stopped: "Stopped", "not-set-up": "Not set up", "signed-out": "Signed out" } as const;
   for (const [cause, word] of Object.entries(plain)) assert.equal(sidebarWord(surfaceOf(cause as keyof typeof plain)), word);
   assert.deepEqual((["connected", "unreachable", "sign-in", "needs-fix"] as const).map(cause => sidebarWord(surfaceOf(cause))), ["Working", "Reconnecting", "Needs you", "Needs you"]);
   const it = await started(context, nothingSetUp());
-  assert.equal(sidebarWord(it.app.home.get().surface), "Not connected", "a computer that nobody has connected yet");
+  assert.equal(sidebarWord(it.app.home.get().surface), "Not signed in", "a computer that nobody has connected yet");
   assert.deepEqual(it.called("set_connection_state").at(-1), { connected: false, label: "Needs you" }, "the tray knows only its three words");
 });
