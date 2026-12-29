@@ -479,6 +479,9 @@ try {
   check("the running boot preview names the auth mode without claiming a completed stop", runningPreview.status === 0 &&
     /Auth mode request:\s+static auth\n/.test(runningPreview.stdout) && !runningPreview.out.includes(priorBootNotice), runningPreview.out);
   const stopped = cotal(b, "down", "--yes");
+  // This stop recorded that the team's agents ended, which lets the same file start the team again. An earlier version
+  // writes no such record, and without it the team is not started again: the checks below read that refusal.
+  rmSync(join(b, ".cotal", "team-boot-stopped.json"));
   const applyStoppedBoot = cotal(b, "team", "remove", bootId, "--space", SPACE_B, "--yes", "--json");
   check("the fresh boot refusal and remedy are unchanged after the separate whole-stack stop",
     stopped.status === 0 && /Controller stack stopped/.test(stopped.stdout) && applyStoppedBoot.status === 2 &&
@@ -493,7 +496,7 @@ try {
     changedReceipt?.result?.effectAttempted === false && changedReceipt.warnings?.some((warning) =>
       warning.code === "LIFECYCLE_BLOCKED" && warning.target.space === SPACE_B && warning.target.root === realpathSync(b) &&
       warning.message.includes(priorBootNotice)) === true, changedPreview.out);
-  // A stop without --with-agents may leave the team's agents running, so the team is not booted again.
+  // Without that record the team's agents may still run, so the team is not booted again.
   // The refusal names the earlier boot's ID and space, and cotal up, which starts that stack again.
   const again = cotal(b, "team", "boot", "boot.yaml", "--json");
   const againRefusal = envelope(again.stdout);
