@@ -1,0 +1,42 @@
+name: An update of the app while cotal commands run (trial)
+on:
+  push:
+    branches: [lane/probe-released-beside-commands]
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+  NEXT_VERSION: '0.249.1'
+jobs:
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { case: short, want: installed, next: released }
+          - { case: short, want: installed, next: released, again: 2 }
+          - { case: long, want: refused, next: released }
+    name: '${{ matrix.case }} beside ${{ matrix.next }} ${{ matrix.again }}'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with: { node-version: '24' }
+      - name: The released versions
+        shell: bash
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          set -euo pipefail
+          T="${RUNNER_TEMP//\\//}"
+          for v in 0.248.0:a9a3d2c2f63e02f151baa5ba9d1bfe2f209c0d78e0586f054094c7ecf9ecd0be 0.249.1:7cfdd1a4ab19b33da0c6ecb7858730ba425feae9ef8de657026b99f8ae756358; do
+            f="Cotal_${v%%:*}_x64-setup.exe"; gh release download "v${v%%:*}" --repo Cotal-AI/Cotal --pattern "$f" --dir "$T"; echo "${v##*:}  $T/$f" | sha256sum -c
+          done
+      - name: The trial
+        timeout-minutes: 20
+        shell: pwsh
+        env: { CASE: '${{ matrix.case }}', WANT: '${{ matrix.want }}' }
+        run: |
+          $env:OLD = "$env:RUNNER_TEMP\Cotal_0.248.0_x64-setup.exe"; $env:NEXT = "$env:RUNNER_TEMP\Cotal_0.249.1_x64-setup.exe"
+          node probe/short.mjs
