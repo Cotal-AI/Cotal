@@ -2,6 +2,7 @@ import { homeCotalDir } from "@cotal-ai/workspace";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
+import { keepProgramCache } from "./program-cache.js";
 import { automaticUpdateOutsideDaemon } from "./update-scope.js";
 import { readWorkerTicket, serveWorkerProcess } from "./worker-process.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -19,6 +20,8 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
       updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); },
     }, home ?? homeCotalDir(), ticket, {
       start(worker, activate, observeDiskFull, verifyOwner) {
+        // The owner can be of an older version than this worker, so each version makes its own.
+        if (home === undefined) void keepProgramCache(log);
         let owned: boolean | "pending" = "pending";
         void verifyOwner().then(value => { owned = value; }, () => { owned = false; });
         const workflowWait = async () => {
