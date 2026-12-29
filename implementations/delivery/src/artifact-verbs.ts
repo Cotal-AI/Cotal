@@ -360,6 +360,10 @@ export class ArtifactVerbs {
           ? await objects.put(record, stagedBlocks(s), fence.guard)
           : await objects.uploads!.keep({ ...record, size: s.size, blocks: s.streamed.written }, s.id, fence.guard);
         await index.writePossession(digest, caller, { size: meta.size, name: s.name, mediaType: s.mediaType, committedAt: this.now(), reservationId }, fence.guard);
+      }).catch((e: unknown) => {
+        // An error before the first write, such as a read of the index stream that got no answer, left nothing behind, so the upload stays.
+        if (fence.wrote() || e instanceof EpEnvelopeError) throw e;
+        throw notExecuted("unavailable", `put-commit: the commit failed before anything was written (${(e as Error).message}); retry`);
       });
       return { digest, size: s.size };
     }, (e) => e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed");
