@@ -82,7 +82,9 @@ const CODEX_INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
   "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
   "also shows the queued automatic messages without clearing anything; they still arrive " +
-  "at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo.";
+  "at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo. " +
+  "In a turn that a person started, a read without peek also returns the queued automatic messages " +
+  "and clears the ones it returned.";
 
 function toMcpContent(r: ToolResult) {
   const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
@@ -101,8 +103,9 @@ function unboundThreadResult(thread: string | undefined): ToolResult {
   };
 }
 
-/** Build a delegating tool surface backed by a single {@link MeshAgent}. */
-export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): McpToolDelegate {
+/** Build a delegating tool surface backed by a single {@link MeshAgent}. `personsTurn` says whether a turn runs
+ *  that the connector did not start. */
+export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig, personsTurn = (): boolean => false): McpToolDelegate {
   const visible = () => cotalToolSpecs(currentToolConfig(agent, config), "codex");
   const byName = new Map(cotalToolSpecs({ ...config, liveRightsAsk: true }, "codex", undefined, undefined, undefined, undefined, true).map((spec) => [spec.name, spec]));
   const tools = () => visible().map((spec): DelegatedToolSpec =>
@@ -120,7 +123,8 @@ export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): Mc
     async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
       const spec = byName.get(name);
       if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
-      const input = name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args;
+      // The connector hands nothing into a person's turn, so there the agent takes what waits by reading it.
+      const input = name === "cotal_inbox" ? { ...args, scope: personsTurn() ? undefined : "pull-only" } : args;
       return await spec.run(agent, config, input);
     },
   };

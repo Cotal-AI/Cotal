@@ -420,7 +420,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
         runtimeId: () => processRuntime(config.lifecycleUid).id,
       })
     : undefined;
-  const mcpDelegate = buildCodexMcpDelegate(agent, config);
+  const mcpDelegate = buildCodexMcpDelegate(agent, config, () => turnLoop.personsTurn);
 
   return createWorkerHandle({ surface, handoff, config, driver, checkpoint, agent, prompts, presence,
     turnLoop, events, sentRuns, control, forkSource, mcpDelegate, detachDriver, recovery });

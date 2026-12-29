@@ -306,6 +306,9 @@ export class CodexTurnLoop {
     if (directed || this.agent.attention === "open") void this.drive();
   }
 
+  /** Whether a turn runs that the connector did not start, such as one typed in Codex. */
+  get personsTurn(): boolean { return this.surface.driver.busy && !this.driving && !this.awaitingTurnEnd; }
+
   bumpBoundaryGen(): void { this.boundaryGen++; }
   resume(): void { void this.drive(this.pendingPullHint); }
   surfacedIds(): readonly string[] { return this.surfaced; }
