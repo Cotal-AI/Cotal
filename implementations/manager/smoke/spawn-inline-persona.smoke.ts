@@ -1121,7 +1121,7 @@ try {
     // `cotal up -f` refuses in a folder that holds a controller stack, so the advice there names another way.
     writeFileSync(stackJournalPath(root), "{}", { mode: 0o600 }); const inStack = await teamed(began, report); rmSync(stackJournalPath(root));
     check("the Manager's log names a way to go on that this folder allows",
-      /`cotal up -f`/.test(rejoined[1]) && !/cotal spawn/.test(rejoined[1]) && /`cotal spawn` with a persona file/.test(inStack[1]) && !/up -f/.test(inStack[1]) && inStack[0] === "spawn", { rejoined, inStack });
+      /`cotal up -f`/.test(rejoined[1]) && !/team boot/.test(rejoined[1]) && /`cotal down` and `cotal team boot`/.test(inStack[1]) && !/up -f/.test(inStack[1]) && inStack[0] === "spawn", { rejoined, inStack });
     // A live removal names an agent, never a person. One on the person's own grant is written here as its record would look.
     const { writeLiveRightsLedger } = await import("../../auth/src/live-rights-records.js"), { captureGrantOccurrence } = await import("../../auth/src/managed-parent-admission.js");
     const cutFrom = holds(["spawn", "artifacts"]).lifecycleUid!, baseOccurrence = captureGrantOccurrence(ledger, { owner, actor: "cli", uid: cutFrom })!.grantOccurrence;

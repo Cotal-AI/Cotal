@@ -803,10 +803,10 @@ export class SeatLaunch {
     let now: { held?: string; grant?: string };
     try { now = owner === undefined ? {} : await this.readFileCapability({ owner, actor: CLI_USER_ACTOR }, channelMode); }
     catch (e) { return without(`it starts without the file permission it had from the person who started the team: their grant could not be read (${rejectionText(e)}). A later restart reads it again`); }
-    // In a folder that holds a controller stack, as after `cotal team boot`, `cotal up -f` and a second boot both refuse.
+    // In a folder that holds a controller stack, as after `cotal team boot`, `cotal up -f` refuses.
     if (now.grant !== filesFromStarter)
       return without(`it starts without the file permission it had from the person who started the team: the grant they started it with has ended or was replaced. ${existsSync(stackJournalPath(this.config.workspaceRoot))
-        ? "This folder's stack cannot start the team again. `cotal spawn` with a persona file starts a single agent with what they hold now"
+        ? "Start the team again with `cotal down` and `cotal team boot` with its file to hand on what they hold now"
         : "Start the team again with `cotal down` and `cotal up -f` to hand on what they hold now"}`);
     if (now.held === undefined) return without("it starts without the file permission it had from the person who started the team: they hold none now");
     if (now.held === given || now.held === ARTIFACTS_CAPABILITY) return { capabilities };
