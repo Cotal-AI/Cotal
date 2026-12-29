@@ -1,6 +1,6 @@
 import { runningAgentNamesInSpaces } from "../agents";
 import { failureOf } from "../failures";
-import { Bridge, uncertain } from "../lib/bridge";
+import { Bridge, codeOf, uncertain } from "../lib/bridge";
 import type { Native } from "../lib/native";
 import { Operations, type Page } from "../lib/operations";
 import { Store } from "../lib/store";
@@ -74,6 +74,7 @@ export class App implements Context {
   /** What the service had said when the open question was asked, or "none" where none answered. Unset while that isn't known. */
   private askedAbout: Status | "none" | undefined;
   private failedService: unknown;
+  private denied: unknown;
   private lookedOnce = false;
   /** What the service last said runs here. */
   private listed: string | undefined;
@@ -488,12 +489,15 @@ export class App implements Context {
     if (this.operations.running().some(operation => operation.key === "fix")) return;
     const { phase, error, overdue, status } = this.service.get(), operation = this.operations.of("service");
     const failed = operation?.state === "failed" ? operation.error : undefined;
+    // A folder on this computer kept something from being done. What the row can't say, the look names.
+    const denied = Object.values(this.operations.get().all).find(({ state, error }) => state === "failed" && codeOf(error) === "PERMISSION_DENIED")?.error;
     const connectors = refusedConnectors(status).join();
     const now = phase === "problem" ? error instanceof Error ? error.message : String(error) : overdue && !notRunning(error) ? "overdue" : phase !== "ready" ? undefined
       : status?.recovery != null ? "recovery" : connectors ? `connectors: ${connectors}` : this.apps.get().management === "other-copy" ? "other-copy" : "";
-    const fresh = now !== undefined && now !== this.trouble && (now !== "" || !this.lookedOnce || this.trouble !== undefined || this.fixes.of() !== undefined) || failed !== undefined && failed !== this.failedService;
+    const fresh = now !== undefined && now !== this.trouble && (now !== "" || !this.lookedOnce || this.trouble !== undefined || this.fixes.of() !== undefined) || failed !== undefined && failed !== this.failedService || denied !== undefined && denied !== this.denied;
     this.trouble = now;
     this.failedService = failed;
+    this.denied = denied;
     if (phase === "ready") this.lookedOnce = true;
     if (fresh) void this.fixes.watch();
   }

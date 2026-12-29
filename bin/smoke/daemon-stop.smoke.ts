@@ -206,7 +206,8 @@ if (process.platform === "linux") {
     check(`a changed service file still refuses the stop while others can change ${where}`, run("stop", ["--yes"]).status === 2 && natives(open) === "", natives(open));
     writeFileSync(unitPath, unitBytes);
     const refused = run("start");
-    check(`a start is refused while others can change ${where}`, refused.status === 2 && natives(open) === "", { doc: refused.doc, natives: natives(open) });
+    check(`a start is refused while others can change ${where}, and says which one with the command that fixes it`, refused.status === 2 && natives(open) === ""
+      && refused.doc?.error?.message?.includes(`${folder} is writable by every local account`) === true && refused.doc.error.remedy === `chmod go-w ${folder}`, { doc: refused.doc, natives: natives(open) });
     rmSync(marker, { force: true });
     const terminal = run("stop", ["--yes"]);
     check(`the terminal's stop goes ahead while others can change ${where}`, terminal.status === 0 && terminal.doc?.result?.state === "stopped" && terminal.doc.result.autostart === "off" && natives(open) === "disable stop" && existsSync(marker), { doc: terminal.doc, natives: natives(open) });

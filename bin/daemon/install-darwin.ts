@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { ensureDirNoSymlink, realDirNoSymlink } from "@cotal-ai/core";
 import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
-import { assertSystemdSource, assertSystemdSourceFile, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
+import { assertSystemdSourceDirectory, assertSystemdSourceFile, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 import { programState } from "./program-state.js";
 import { leftoverChanged, removing, stopIncomplete } from "./install-native-run.js";
@@ -226,7 +226,8 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
     // bootout at another job.
     const label = launchAgentLabel(receipt.daemonHome);
     if (receipt.unit !== label || receipt.unitPath !== join(libraryOf(uid()), "LaunchAgents", `${label}.plist`)) throw new CommandFailure("refused", "CONFLICT", `the recorded job ${receipt.unit} is not this daemon's LaunchAgent; nothing was removed`);
-    try { (stopping ? assertSystemdSourceFile : assertSystemdSource)(receipt.unitPath, receipt.unitSha256); }
+    if (!stopping) assertSystemdSourceDirectory(dirname(receipt.unitPath));
+    try { assertSystemdSourceFile(receipt.unitPath, receipt.unitSha256); }
     catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the plist this daemon installed; nothing was removed`); }
     const isLoaded = loaded(uid(), label);
     if (isLoaded) {

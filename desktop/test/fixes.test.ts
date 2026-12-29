@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, host, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
+import { account, CLOUD, connected, host, isRead, nothingSetUp, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const FOLDER = "/home/operator/.config";
@@ -265,6 +265,25 @@ test("when the service is in trouble the window looks once by itself and changes
   assert.deepEqual(it.sent("repair-apply"), []);
 });
 
+test("a sign-in that a folder on this computer keeps from working shows that folder on Home, with its button", async context => {
+  const found = `${FOLDER} gives everybody on this computer write access. That isn't a Cotal folder. Cotal can't start its background service or agent apps while others can change it.`;
+  const it = await started(context, nothingSetUp(), it => {
+    it.commands.app_platform = () => "linux";
+    it.replies.about = { ...it.replies.about as object, platform: "linux" };
+    it.replies["repair-plan"] = plan(step({ step: "folder-permissions", consent: "fix-file-access", digest: "b".repeat(64), found, change: `${found} Remove their write access?` }));
+  });
+  const signIn = async (code: string) => { it.replies.install = refused(code); await it.app.accounts.signIn(CLOUD); await settle(); return [it.state(`account:${CLOUD}`), it.sent("repair-plan").length]; };
+  assert.deepEqual(await signIn("DISK_FULL"), ["failed", 0], "another reason has its own words");
+  assert.deepEqual(await signIn("PERMISSION_DENIED"), ["failed", 1]);
+  await it.app.service.read();
+  await settle();
+  assert.equal(it.sent("repair-plan").length, 1, "the same refusal is looked into once");
+  const fix = it.app.fixes.of()!;
+  assert.deepEqual([fix.found, fix.button?.label, cardOnHome(fix, { working: false, connectors: false })], [[found], "Fix folder permissions", true]);
+  assert.deepEqual(await signIn("PERMISSION_DENIED"), ["failed", 2], "and a new one again");
+  assert.deepEqual(it.sent("repair-apply"), []);
+});
+
 test("the button sends the plan it was read from, shows its progress, and looks again", async context => {
   const it = await started(context, refused("LOCK_HELD"), it => { it.replies["repair-plan"] = plan(step({ consent: "start-stopped" })); });
   it.replies["repair-apply"] = undefined;
@@ -486,7 +505,9 @@ test("trouble that comes up while a fix runs is looked into once that is over", 
 
 test("Home leaves out what one of its rows says already, and nothing else", () => {
   const takeover = step({ step: "service-owner", consent: "takeover", owner: { kind: "cli" } }), connectors = step({ step: "connectors", found: "Agent apps aren't connected." });
-  const said = (steps: PlanStep[], working = true, connectors = false) => !cardOnHome({ plan: plan(...steps), asking: false }, { working, connectors });
+  const said = (steps: PlanStep[], working = true, connectors = false, signIn = false) => !cardOnHome({ plan: plan(...steps), asking: false }, { working, connectors, signIn });
+  const absent = step({ step: "service-owner", found: "The background service is not set up.", change: "Set up the background service." }), folder = step({ step: "folder-permissions", consent: "fix-file-access" });
+  assert.deepEqual([said([absent], false, false, true), said([absent], false), said([folder, absent], false, false, true)], [true, false, false], "the first sign-in sets it up");
   assert.deepEqual([said([takeover, step({ outcome: "ok" })]), said([takeover], false), said([{ ...takeover, resumesMove: true }])], [true, false, false], "another copy's service is no trouble while it works");
   assert.deepEqual([said([lost("acme")]), said([lost("acme"), step({ step: "sign-out-cleanup" })]), said([connectors]), said([connectors], true, true), said([step({ consent: "start-stopped" })], false), said([step({ consent: "start-stopped" }), connectors], false)], [true, false, false, true, true, false]);
   const wait = { plan: plan(step({ outcome: "unchecked" })), asking: false, waits: true } as const;

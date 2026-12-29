@@ -16,7 +16,7 @@ export function FixQuestion({ fix, space }: { fix: Fix; space?: string }) {
 }
 
 /** Whether that card stands on Home under this headline. */
-export const standsOnHome = (fix: Fix | undefined, { word, action }: HomeSurface): boolean => fix !== undefined && cardOnHome(fix, { working: word === "Working", connectors: action?.step === "connectors" });
+export const standsOnHome = (fix: Fix | undefined, { word, action }: HomeSurface): boolean => fix !== undefined && cardOnHome(fix, { working: word === "Working", connectors: action?.step === "connectors", signIn: action?.step === "sign-in" });
 
 /** What Cotal found wrong with its service on this computer, and the button that puts it right. With `trouble`, on Home, it leaves out
  *  what the page says already. */

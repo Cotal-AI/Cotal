@@ -503,8 +503,9 @@ function directoryChainGaps(path: string, what: string, policy?: ProtectedPathPo
   return { gaps: gaps.reverse(), privateAncestor, privateSubtree };
 }
 
-/** The one definite, mode-only gap in an already pinned physical directory chain. */
-export function directoryWriteRepair(path: string, descriptors: ReadonlyMap<string, number>): { path: string; remove: number; group?: string } | undefined {
+/** The one folder on the way to `paths` whose write access for others can be taken away so that all of them pass, or nothing when
+ *  more than one folder stands in the way or one needs another change. `descriptors` holds every folder of each path, opened. */
+export function directoryWriteRepair(paths: readonly string[], descriptors: ReadonlyMap<string, number>): { path: string; remove: number; group?: string } | undefined {
   const uid = process.geteuid?.();
   if (process.platform !== "linux" || !uid || uid !== process.getuid?.()) return;
   const policy: ProtectedPathPolicy = {
@@ -512,9 +513,9 @@ export function directoryWriteRepair(path: string, descriptors: ReadonlyMap<stri
     privateGroupGap: gid => privateGroupGap(systemAccounts, uid, gid),
     extendedAcl: entry => systemAcl({ fd: descriptors.get(entry)! }),
   };
-  const { gaps } = directoryChainGaps(path, "the connector config folder", policy, descriptors);
-  if (gaps.length !== 1) return;
-  const gap = gaps[0]!;
+  const gaps = new Map(paths.flatMap(path => directoryChainGaps(path, "the folder", policy, descriptors).gaps).map(gap => [gap.path, gap]));
+  const [gap] = gaps.values();
+  if (!gap || gaps.size !== 1) return;
   const fd = descriptors.get(gap.path)!;
   if (!gap.owned || gap.reason.includes(PROOF_UNAVAILABLE) || !["o-w", "g-w", "go-w"].includes(gap.fix) || systemAcl({ fd }) !== "") return;
   const { gid, mode } = fstatSync(fd);

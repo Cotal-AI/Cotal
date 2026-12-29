@@ -205,5 +205,51 @@ require('node:module').syncBuiltinESMExports();\n`);
   check("a concurrent permission change asks to check again, without another write", mode(config) === 0o757 &&
     changedAgain.result?.remaining === undefined && changedAgain.result?.repaired === false && changedAgain.result?.steps?.[0]?.changed?.includes("chmod 0777") && readFileSync(writes, "utf8") === "write\n");
   check("a check-again result still consumes the approval", apply(folder(recheck).digest).error?.native?.code === "PLAN_CHANGED");
+
+  // systemd reads the service from a folder of its own, beside the one with Cotal's settings.
+  const tools = join(root, "tools"), systemd = join(parent, "systemd"), units = join(systemd, "user");
+  dir(tools);
+  writeFileSync(join(tools, "systemctl"), `#!/bin/sh\ncase "$*" in *show-environment*) printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' '${home}' '${parent}';; *) exit 1;; esac\n`, { mode: 0o700 });
+  const native = { PATH: `${tools}:${process.env.PATH}` };
+  const press = (digest: string) => raw({ op: "repair-apply", digest, consent: ["fix-file-access"] }, native);
+  const named = (p: ReturnType<typeof plan>) => p?.steps?.find((step: { step: string }) => step.step === "cotal-home");
+  const lead = (path: string) => `${path} gives everybody on this computer write access. That isn't a Cotal folder. Cotal can't start`;
+  for (const path of [root, home, parent]) chmodSync(path, 0o711);
+  chmodSync(config, 0o700);
+  check("without an open folder nothing is said about one", !folder(plan(native)) && !named(plan(native)));
+  const elsewhere = join(root, "elsewhere");
+  dir(elsewhere);
+  writeFileSync(join(elsewhere, "systemctl"), `#!/bin/sh\ncase "$*" in *show-environment*) printf 'XDG_CONFIG_HOME=/srv/another-place\\n';; *) exit 1;; esac\n`, { mode: 0o700 });
+  chmodSync(config, 0o777);
+  const outside = plan({ PATH: `${elsewhere}:${process.env.PATH}` });
+  check("a service folder outside the home folder leaves the button for Cotal's settings", folder(outside)?.found === `${config} gives everybody on this computer write access. This is Cotal's configuration folder. Cotal can't start agent apps while others can change it.`, outside);
+  chmodSync(config, 0o700);
+  mkdirSync(systemd); chmodSync(systemd, 0o777);
+  const service = plan(native);
+  check("the folder systemd reads the service from has the button too, also before the last part of it exists", folder(service)?.found === `${lead(systemd)} its background service while others can change it.`, service);
+  check("while it is open the plan holds nothing else", service.steps.length === 1 && service.digest !== folder(service).digest, service);
+  check("the ordinary repair takes neither digest for a change of the service", press(service.digest).error?.native?.code === "PLAN_CHANGED" && mode(systemd) === 0o777);
+  const fixed = press(folder(service).digest).result;
+  check("one press takes the write access away, and what is left to do comes after it", mode(systemd) === 0o755 && fixed?.steps?.[0]?.changed?.includes(`chmod 0777 ${systemd}`) === true
+    && fixed.remaining?.some((step: { step: string }) => step.step === "service-owner"), fixed);
+  rmdirSync(systemd); renameSync(config, `${config}-old`); chmodSync(parent, 0o777);
+  const both = plan(native);
+  check("one folder above both is named with both, also when neither exists yet", folder(both)?.found === `${lead(parent)} its background service or agent apps while others can change it.` && both.steps.length === 1, both);
+  check("and one press is enough for both", press(folder(both).digest).result?.steps?.[0]?.failed === undefined && mode(parent) === 0o755 && !folder(plan(native)) && !named(plan(native)));
+  chmodSync(parent, 0o711); renameSync(`${config}-old`, config);
+  mkdirSync(units, { recursive: true }); chmodSync(systemd, 0o777); chmodSync(units, 0o755); chmodSync(config, 0o777);
+  const two = plan(native), [words, command] = (named(two)?.found ?? "").split("\n");
+  check("two folders have no button, and both are named with the command", !folder(two) && two.steps.length === 1 && command === `chmod go-w ${systemd} ${config}`
+    && words === `${systemd} gives everybody on this computer write access. ${config} gives everybody on this computer write access. Cotal can't start its background service or agent apps until that is changed. Run in a terminal:`, two);
+  check("a confined app names them the same way", named(plan({ ...native, SNAP: "/snap/cotal" }))?.found === named(two)?.found);
+  assert.equal(spawnSync("/bin/sh", ["-c", command!]).status, 0);
+  check("the command works as it is printed", mode(systemd) === 0o755 && mode(config) === 0o755 && !folder(plan(native)) && !named(plan(native)));
+  chmodSync(units, 0o775);
+  check("a group that can write the service's folder is named as that", named(plan(native))?.found.startsWith(`${units} gives the people in its group write access. Cotal can't start its background service until`) === true);
+  chmodSync(units, 0o755);
+  renameSync(systemd, `${systemd}-real`); symlinkSync(`${systemd}-real`, systemd);
+  const linked = plan(native);
+  check("a link on the way to the service's file is named, and no command is made up for it", !folder(linked) && linked.steps.length === 1
+    && named(linked)?.found === `${systemd} is a link, and Cotal needs a real folder there. Cotal can't start its background service until that is changed.`, linked);
 } finally { rmSync(root, { recursive: true, force: true }); }
 finish();

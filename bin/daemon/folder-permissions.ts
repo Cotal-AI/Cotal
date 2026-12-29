@@ -3,9 +3,10 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readF
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { globalConfigDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { CommandFailure, directoryWriteRepair, protectedLocalDirectory, readLocalRecordSource, shellPath, windowsFolderPermissions, windowsFolderReviewFile } from "@cotal-ai/workspace";
+import { CommandFailure, directoryWriteRepair, isCommandFailure, protectedLocalDirectory, protectedResolvedDirectory, readLocalRecordSource, shellPath, windowsFolderPermissions, windowsFolderReviewFile } from "@cotal-ai/workspace";
 import { withPrivateRepairLock } from "./agent-app-admission.js";
-import { checkDir, linuxDaemonRuntimeChoice } from "./endpoint.js";
+import { checkDir, daemonUserServiceEnv, linuxDaemonRuntimeChoice } from "./endpoint.js";
+import { assertSystemdSourceDirectory, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 
 const STEP = "folder-permissions";
 const CONSENT = "fix-file-access";
@@ -34,21 +35,46 @@ function reviewFile(): string {
   return join(runtime, "cotal-folder-permissions.json");
 }
 
-function checkedFolder() {
-  const home = homedir(), config = globalConfigDir();
-  const rel = relative(home, config);
-  if (!isAbsolute(home) || resolve(home) !== home || resolve(config) !== config || rel === ".." || rel.startsWith("../") || isAbsolute(rel) || config.length > 4096 || /[\p{C}\uFFFD]/u.test(config)) return;
+/** The folders that others must not be able to change: the one with Cotal's settings, for agent apps, and the one systemd reads the
+ *  background service from. */
+interface Folders { readonly config: string; readonly unit?: string }
+function foldersInUse(): Folders {
+  const config = globalConfigDir();
+  try { return { config, unit: systemdUserUnitDirectory(daemonUserServiceEnv()) }; }
+  catch { return { config }; } // The user manager doesn't answer, and its folder isn't guessed.
+}
+
+/** What can't start, in the words of a sentence. */
+const blocked = (service: boolean, apps: boolean) => service && apps ? "its background service or agent apps" : service ? "its background service" : "agent apps";
+
+function checkedFolder({ config, unit }: Folders) {
+  const home = homedir();
+  const usable = (end: string) => {
+    const rel = relative(home, end);
+    return resolve(end) === end && rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel) && end.length <= 4096 && !/[\p{C}\uFFFD]/u.test(end);
+  };
+  if (!isAbsolute(home) || resolve(home) !== home || !usable(config)) return;
+  // systemd's folder may lie outside the home folder. Then the button covers only Cotal's settings.
+  const service = unit !== undefined && usable(unit) ? unit : undefined, ends = service === undefined ? [config] : [config, service];
   const descriptors = new Map<string, number>();
   const close = () => { for (const fd of [...descriptors.values()].reverse()) closeSync(fd); };
-  try {
-    let current = "/", fd = openSync(current, OPEN_PHYSICAL_DIRECTORY);
-    descriptors.set(current, fd);
-    for (const part of config.slice(1).split("/")) {
-      fd = openSync(`/proc/self/fd/${fd}/${part}`, OPEN_PHYSICAL_DIRECTORY);
-      current = join(current, part);
-      descriptors.set(current, fd);
+  /** Open every folder on the way to `end`, up to the last one that exists. */
+  const open = (end: string): string => {
+    let current = "/";
+    for (const part of end.slice(1).split("/")) {
+      const next = join(current, part);
+      if (!descriptors.has(next)) {
+        try { descriptors.set(next, openSync(`/proc/self/fd/${descriptors.get(current)!}/${part}`, OPEN_PHYSICAL_DIRECTORY)); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") break; throw error; }
+      }
+      current = next;
     }
-    const gap = directoryWriteRepair(config, descriptors);
+    return current;
+  };
+  try {
+    descriptors.set("/", openSync("/", OPEN_PHYSICAL_DIRECTORY));
+    const found = ends.map(open);
+    const gap = directoryWriteRepair(found, descriptors);
     if (!gap || (gap.path !== home && !gap.path.startsWith(`${home}/`))) { close(); return; }
     const target = descriptors.get(gap.path)!;
     const homeMount = mount(descriptors.get(home)!);
@@ -58,7 +84,8 @@ function checkedFolder() {
     const chain = [...descriptors].map(([path, fd]) => ({ path, identity: directoryIdentity(fstatSync(fd, { bigint: true })).slice(0, path === gap.path ? 6 : 5), mount: mount(fd) }));
     const mode = fstatSync(target).mode & 0o7777;
     const key = hash([chain, gap, mode]);
-    return { ...gap, config, target, mode, key, chain, close };
+    const holds = (end?: string) => end === gap.path || end?.startsWith(`${gap.path}/`) === true;
+    return { ...gap, config, found, service: holds(service), apps: holds(config), target, mode, key, chain, close };
   } catch { close(); return; }
 }
 
@@ -78,20 +105,52 @@ function oldReview(file: string): { digest: string; key: string; until: number }
   } catch { /* No locally issued review is available. */ }
 }
 
+/** Without a button: what stands in the way of a start, named by the checks that refuse it, with the command where one puts it right. */
+function refusedFolders({ config, unit }: Folders) {
+  const refused = (check: () => unknown): string[] => {
+    try { check(); return []; }
+    catch (error) {
+      if (!isCommandFailure(error) || error.code !== "PERMISSION_DENIED") return [];
+      const { path, paths } = (error.target ?? {}) as { path?: string; paths?: string[] };
+      return paths ?? (path === undefined ? [] : [path]);
+    }
+  };
+  const service = unit === undefined ? [] : refused(() => assertSystemdSourceDirectory(unit));
+  const apps = refused(() => protectedResolvedDirectory(config, "the connector config folder"));
+  const mine: string[] = [];
+  const said = [...new Set([...service, ...apps])].map(path => {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) return `${path} is a link, and Cotal needs a real folder there.`;
+    if ((stat.mode & 0o022) === 0) return `${path} belongs to another account.`;
+    if (stat.uid === process.getuid!()) mine.push(path);
+    return `${path} gives ${stat.mode & 0o002 ? "everybody on this computer" : "the people in its group"} write access.`;
+  });
+  if (!said.length) return;
+  const command = mine.length === said.length ? ` Run in a terminal:\nchmod go-w ${mine.map(shellPath).join(" ")}` : "";
+  const step = { step: "cotal-home", outcome: "needs-you", found: `${said.join(" ")} Cotal can't start ${blocked(service.length > 0, apps.length > 0)} until that is changed.${command}` };
+  return { steps: [step], alone: alone(service.length > 0, step) } as const;
+}
+
+/** While others can change the folder of the service's file, Cotal changes nothing about the service. So that comes first, in a plan
+ *  of its own, whose digest this is. */
+const alone = (service: boolean, step: unknown) => service ? hash(step) : undefined;
+
 type FolderRequest = { op: "repair-plan" | "repair-apply"; digest?: string; consent?: readonly string[]; space?: string; handover?: unknown };
 
 /** Only the local desktop bridge can issue or consume this review. */
 export async function desktopFolderPermissions(req: FolderRequest, signal: AbortSignal) {
   const apply = req.op === "repair-apply";
   const windows = process.platform === "win32";
+  const folders = process.platform === "linux" ? foldersInUse() : undefined;
+  const named = () => apply || !folders || req.space || req.handover ? undefined : refusedFolders(folders);
   let file: string;
   try {
-    if (!windows && !supported()) return;
+    if (!windows && !supported()) return named();
     file = reviewFile();
-  } catch { return; }
+  } catch { return named(); }
   if (apply && oldReview(file)?.digest !== req.digest) return;
   if (req.space || req.handover) { if (apply) throw stale(); return; }
-  if (!apply && !(windows ? windowsFolderPermissions() : hasFolderGap())) return;
+  if (!apply && !(windows ? windowsFolderPermissions() : hasFolderGap(folders!))) return named();
   return withPrivateRepairLock(`${file}.lock`, async () => {
     if (reviewFile() !== file) throw stale();
     const issued = oldReview(file);
@@ -103,19 +162,19 @@ export async function desktopFolderPermissions(req: FolderRequest, signal: Abort
       if (!checked) { if (apply) throw stale(); return; }
       const { found, change, key } = checked;
       const step = { step: STEP, outcome: "fix", consent: CONSENT, found, change };
-      if (!apply) return issueReview(file, issued, key, step);
+      if (!apply) return { ...issueReview(file, issued, key, step), alone: undefined };
       if (key !== issued!.key) throw stale();
       return checked.finish(file, step, stale, signal);
     }
-    const checked = checkedFolder();
-    if (!checked) { if (apply) throw stale(); return; }
+    const checked = checkedFolder(folders!);
+    if (!checked) { if (apply) throw stale(); return named(); }
     try {
       const who = checked.group ? `people in the group ${checked.group}` : "everybody on this computer";
-      const found = `${checked.path} gives ${who} write access. ${checked.path === checked.config ? "This is Cotal's configuration folder." : "That isn't a Cotal folder."} Cotal can't start agent apps while others can change it.`;
+      const found = `${checked.path} gives ${who} write access. ${checked.path === checked.config ? "This is Cotal's configuration folder." : "That isn't a Cotal folder."} Cotal can't start ${blocked(checked.service, checked.apps)} while others can change it.`;
       const step = { step: STEP, outcome: "fix", consent: CONSENT, found, change: `${found} Remove their write access?` };
-      if (!apply) return issueReview(file, issued, checked.key, step);
+      if (!apply) return { ...issueReview(file, issued, checked.key, step), alone: alone(checked.service, step) };
       if (checked.key !== issued!.key) throw stale();
-      return finishFolder(checked, file, step);
+      return finishFolder(checked, folders!, file, step);
     } finally { checked.close(); }
   }, signal);
 }
@@ -126,14 +185,14 @@ function issueReview<T>(file: string, issued: ReturnType<typeof oldReview>, key:
   return { digest, steps: [step] } as const;
 }
 
-function hasFolderGap(): boolean {
-  const folder = checkedFolder();
+function hasFolderGap(folders: Folders): boolean {
+  const folder = checkedFolder(folders);
   folder?.close();
   return folder !== undefined;
 }
 
-function finishFolder(checked: NonNullable<ReturnType<typeof checkedFolder>>, review: string, step: { step: string; outcome: string; found: string }) {
-  const fresh = checkedFolder();
+function finishFolder(checked: NonNullable<ReturnType<typeof checkedFolder>>, folders: Folders, review: string, step: { step: string; outcome: string; found: string }) {
+  const fresh = checkedFolder(folders);
   if (!fresh) throw stale();
   try {
     if (fresh.key !== checked.key || !sameFolderChain(fresh)) throw stale();
@@ -147,7 +206,7 @@ function finishFolder(checked: NonNullable<ReturnType<typeof checkedFolder>>, re
       target.identity[4] = String((parseInt(target.identity[4]!, 10) & ~0o7777) | mode);
       target.identity.length = 5;
       if (!sameFolderChain(fresh)) throw new Error();
-      protectedLocalDirectory(checked.config);
+      for (const folder of checked.found) protectedLocalDirectory(folder);
       if (!sameFolderChain(fresh)) throw new Error();
       return { steps: [{ ...step, changed }], repaired: true };
     } catch {
