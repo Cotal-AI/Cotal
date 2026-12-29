@@ -340,6 +340,21 @@ export async function recordSingleUseKey(store: SecretStore, space: string, key:
   await store.put(singleUseKeyKey(space, key), JSON.stringify({ v: 1, exp }));
 }
 
+/** What a host asks for a key before it removes the key's ledger row, the only index to the key's record (SPEC 13.1). It
+ *  drops the record and says `true`, or says `false` while the newest saved claim still revokes the key and the record is
+ *  there to prune that entry. Refuses where no claim of the space can be read. */
+export async function singleUseKeyRelease(t: Pick<BrokerRevocationTarget, "space" | "store" | "auth">): Promise<(key: string) => Promise<boolean>> {
+  const jwt = (t.store.identity?.kind === "fs" ? await getSpaceAuth(t.store, t.space) : t.auth)?.account.jwt;
+  if (!jwt) throw new Error(`the account claim of space "${t.space}" is not readable here`);
+  const revoked = accountRevocations(jwt);
+  return async (key) => {
+    if (!isUserNkey(key)) throw new Error("singleUseKeyRelease: a user key is required");
+    if (revoked[key] !== undefined && await t.store.get(singleUseKeyKey(t.space, key)) !== undefined) return false;
+    await t.store.delete(singleUseKeyKey(t.space, key));
+    return true;
+  };
+}
+
 /** A recorded single-use key's expiry, or `undefined` when none is recorded. A record that does not read refuses. */
 async function singleUseKeyExpiry(store: SecretStore, space: string, key: string): Promise<number | undefined> {
   const raw = await store.get(singleUseKeyKey(space, key));
