@@ -1,5 +1,5 @@
-/** A test runtime like those of cmux, Orca and Herdr: each agent runs in a terminal of its own, here a tmux session, and its
- *  handle carries no reference, so a restarted Manager can't reach it. `team-boot-again-live.smoke.ts` installs it. */
+/** A test runtime of someone else's: each agent runs in a terminal of its own, here a tmux session, and its handle carries
+ *  no reference, so a restarted Manager can't reach it. `team-boot-again-live.smoke.ts` installs it. */
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";

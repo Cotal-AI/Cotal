@@ -11,7 +11,6 @@ import {
   AUTH_PIDFILE, CommandFailure, DELIVERY_PIDFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, canonicalLocalProcessPath, canonicalRoot,
   readLocalRecordSource, stopReservationPath,
 } from "@cotal-ai/workspace";
-import { shellWord } from "./endpoint-errors.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 import { observeServiceProcess, serviceInstances, serviceInstanceStore } from "./service-instances.js";
 import { assertNoServiceUnitAttempts, removableServiceInstances } from "./service-process.js";
@@ -66,11 +65,9 @@ function earlierTeamBoot(root: string, space: string, journal: StackJournal, man
   const last = earlier.at(-1);
   if (!last) return undefined;
   if (!freshTeamAgentsEnded(root, journal.operation)) {
-    const inputs = findFreshTeamInputs(root, last.deploymentId), tabs = teamTabsToClose(inputs);
-    // A Manager takes back the agents of another runtime only when it is started with that runtime.
-    const up = `cotal up${inputs && inputs.runtime !== "pty" ? ` --runtime ${shellWord(inputs.runtime)}` : ""}`;
+    const tabs = teamTabsToClose(findFreshTeamInputs(root, last.deploymentId));
     refuse("LIFECYCLE_BLOCKED", "this root records an earlier team boot, and nothing shows that the last stop ended that team's agents; a second boot could start them twice", detail,
-      `${tabs ? `${tabs}. Then ` : ""}start this stack again with \`${up}\` in ${root}. To start the team from its file instead, run \`cotal down --with-agents\` after that, then this boot again. Or ${inspect}`);
+      `${tabs ? `${tabs}. Then ` : ""}start this stack again with \`cotal up\` in ${root}. To start the team from its file instead, run \`cotal down --with-agents\` after that, then this boot again. Or ${inspect}`);
   }
   if (last.manifestPath !== manifestPath)
     refuse("CONFLICT", `this stack's last team boot read ${last.manifestPath}; its stopped stack starts again only from that file`, { ...detail, recorded: last.manifestPath, requested: manifestPath },

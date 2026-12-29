@@ -59,6 +59,8 @@ const Inputs = z.strictObject({
   sources: z.record(z.string(), z.string()),
   runtime: z.string().min(1),
   agents: z.array(z.string().min(1)),
+  /** Whether a restarted Manager can take these agents back and end them. An earlier version recorded nothing about it. */
+  takenBack: z.boolean().optional(),
 });
 export type FreshTeamInputs = z.infer<typeof Inputs>;
 const inputsFile = (dir: string, id: string) => join(dir, `team-boot-inputs-${id}.json`);
@@ -83,12 +85,18 @@ export function findFreshTeamInputs(root: string, id: string): FreshTeamInputs |
   } catch { return undefined; }
 }
 
-/** Which tabs to close before the team of an earlier boot starts again, or undefined when a stop ends its agents. Only the
- *  `pty` and `tmux` runtimes let a Manager end an agent that an earlier Manager started. In any other one it takes the
- *  agent's sign-in away and leaves the program open in its tab, so no later stop shows that the program ended. */
+/** Whether a Manager can end an agent that an earlier Manager started in `runtime`: its seat record then names the seat's
+ *  own process. The runtimes that open a tab in another program record none on Windows, nor does a runtime we don't know. */
+export const agentsTakenBack = (runtime: string): boolean =>
+  runtime === "pty" || runtime === "tmux" || (process.platform !== "win32" && ["cmux", "orca", "herdr"].includes(runtime));
+
+/** Which tabs to close before the team of an earlier boot starts again, or undefined when a stop ends its agents. Where a
+ *  restarted Manager can't take an agent back, it takes the agent's sign-in away and leaves the program open in its tab, so
+ *  no later stop shows that the program ended. */
 export function teamTabsToClose(inputs: FreshTeamInputs | undefined): string | undefined {
   if (!inputs) return "if this team's agents run in cmux, Orca or Herdr, they can keep running in their own tabs after a stop, so close those tabs first";
-  if (inputs.runtime === "pty" || inputs.runtime === "tmux" || !inputs.agents.length) return undefined;
+  if (inputs.takenBack ?? (inputs.runtime === "pty" || inputs.runtime === "tmux")) return undefined;
+  if (!inputs.agents.length) return undefined;
   return `this team's agents run in ${inputs.runtime} and can keep running in their own tabs after a stop, so close those tabs first: ${inputs.agents.join(", ")}`;
 }
 

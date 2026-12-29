@@ -970,7 +970,7 @@ export class Manager {
    *  for every later seat of that kind. The manager's own runtime is never replaced. An unknown or
    *  unreachable runtime throws, and pooled control refuses a custodial one by the same rule the
    *  constructor applied to the manager's own. */
-  protected runtimeFor(kind: string | undefined): ExecutionRuntime {
+  protected runtimeFor(kind: string | undefined, recorded = false): ExecutionRuntime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const asked = kind?.trim();
     if (!asked) return this.runtime;
@@ -979,12 +979,15 @@ export class Manager {
     if (asked === this.runtime.kind) return this.runtime;
     const cached = this.runtimes.get(asked);
     if (cached) return cached;
-    const runtime = createRuntime(asked, `cotal-${this.config.space}`);
+    const runtime = createRuntime(asked, `cotal-${this.config.space}`, undefined, recorded);
     if (this.config.pooled && isCustodialRuntime(runtime))
       throw new Error(`pooled control refuses custodial runtime "${runtime.kind}" before starting agents`);
     this.runtimes.set(runtime.kind, runtime);
     return runtime;
   }
+
+  /** The backend of a recorded seat. This manager may run on another one, so its extension is loaded first, and its program may be closed. */
+  protected async recordedRuntime(kind: string): Promise<ExecutionRuntime> { await this.loadSeatRuntime(kind); return this.runtimeFor(kind, true); }
 
   /** What a default process stop does with this manager's seats. `release` drops manager-local
    *  custody and leaves every seat running. `stop` means this runtime keeps its PTYs inside the

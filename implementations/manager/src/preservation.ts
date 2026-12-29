@@ -141,12 +141,12 @@ export interface PreservationDeps {
   logSeatReaped: (...args: Parameters<Manager["logSeatReaped"]>) => ReturnType<Manager["logSeatReaped"]>;
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
+  recordedRuntime: (...args: Parameters<Manager["recordedRuntime"]>) => ReturnType<Manager["recordedRuntime"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   resumeEntry: (...args: Parameters<Manager["resumeEntry"]>) => ReturnType<Manager["resumeEntry"]>;
   resumeEntryOf: (...args: Parameters<Manager["resumeEntryOf"]>) => ReturnType<Manager["resumeEntryOf"]>;
   /** {@link resumesRefusedFullAccess}. */
   resumesRefusedFullAccess: (entries: readonly ManagerResumeAgent[]) => Promise<ReadonlyMap<string, string>>;
-  runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   serveBound: () => boolean;
   shredUserSecrets: (...args: Parameters<Manager["shredUserSecrets"]>) => ReturnType<Manager["shredUserSecrets"]>;
   /** {@link ManagedStaticLifecycle.startupRecovery}. */
@@ -195,11 +195,11 @@ export function preservationDeps(m: Manager): PreservationDeps {
     logSeatReaped: (...args) => m["logSeatReaped"](...args),
     onAgentExit: (...args) => m["onAgentExit"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
+    recordedRuntime: (...args) => m["recordedRuntime"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     resumeEntry: (...args) => m["resumeEntry"](...args),
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
     resumesRefusedFullAccess: (entries) => resumesRefusedFullAccess(m, entries),
-    runtimeFor: (...args) => m["runtimeFor"](...args),
     serveBound: () => m.serveBound(),
     shredUserSecrets: (...args) => m["shredUserSecrets"](...args),
     startupRecovery: () => m["staticLifecycle"].startupRecovery,
@@ -285,7 +285,6 @@ export class Preservation {
   private renewDaemonCreds(...args: Parameters<Manager["renewDaemonCreds"]>): ReturnType<Manager["renewDaemonCreds"]> { return this.deps.renewDaemonCreds(...args); }
   private resumeEntry(...args: Parameters<Manager["resumeEntry"]>): ReturnType<Manager["resumeEntry"]> { return this.deps.resumeEntry(...args); }
   private resumeEntryOf(...args: Parameters<Manager["resumeEntryOf"]>): ReturnType<Manager["resumeEntryOf"]> { return this.deps.resumeEntryOf(...args); }
-  private runtimeFor(...args: Parameters<Manager["runtimeFor"]>): ReturnType<Manager["runtimeFor"]> { return this.deps.runtimeFor(...args); }
   private stopHandle(...args: Parameters<Manager["stopHandle"]>): ReturnType<Manager["stopHandle"]> { return this.deps.stopHandle(...args); }
   private validateRetainedAuthority(...args: Parameters<Manager["validateRetainedAuthority"]>): ReturnType<Manager["validateRetainedAuthority"]> { return this.deps.validateRetainedAuthority(...args); }
   private watchExit(...args: Parameters<Manager["watchExit"]>): ReturnType<Manager["watchExit"]> { return this.deps.watchExit(...args); }
@@ -1037,7 +1036,7 @@ export class Preservation {
     const held = this.agents.get(name);
     // A newer agent of the same name does not keep a refused one running.
     if (held && !(refused && held.lifecycleUid !== identity.lifecycleUid)) return "done";
-    const runtime = this.runtimeFor(reference.kind);
+    const runtime = await this.deps.recordedRuntime(reference.kind);
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
     let handle: AgentHandle;
     try {

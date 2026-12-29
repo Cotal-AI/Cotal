@@ -11,7 +11,7 @@
 import * as herdr from "./src/driver.js";
 import { HerdrRuntime, herdrRuntimeProvider, privateLauncher } from "./src/runtime.js";
 import { registry } from "@cotal-ai/core";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +22,7 @@ const PEER = `${SESSION}-peer`;
 
 /** Every session this run may have created, recorded at declaration so teardown never has to
  *  re-derive or pattern-match its targets. */
-const OWNED_SESSIONS = [SESSION, OTHER, PEER, `${SESSION}-fake`, `${SESSION}-fake2`, `${SESSION}-leak`];
+const OWNED_SESSIONS = [SESSION, OTHER, PEER, `${SESSION}-kept`, `${SESSION}-fake`, `${SESSION}-fake2`, `${SESSION}-leak`];
 /** Scratch dirs recorded as they are created, so teardown removes exactly these. */
 const OWNED_DIRS: string[] = [];
 
@@ -30,7 +30,7 @@ let passed = 0;
 let failed = 0;
 /** Cells whose absence should be visible: a suite that silently skips a section reports the same
  *  green as one that proved everything, so the count is asserted against an expected floor. */
-const EXPECTED_MIN_CELLS = 99;
+const EXPECTED_MIN_CELLS = 109;
 
 /** `extra` is printed only on failure — a red cell in CI is often the only artifact anyone sees,
  *  so it should carry what was actually observed rather than just the claim that was violated. */
@@ -446,6 +446,48 @@ const dupA = runtime.spawn("dup-agent", { command: "sleep", args: ["30"], env: {
 ok("first dup-agent runs", dupA.status() === "running");
 dupA.stop({ graceful: false });
 await dupA.waitForExit!();
+
+// A later manager has only the handle's reference. It takes the agent back by its process, which can outlive a herdr server that crashed.
+{
+  const kept = `${SESSION}-kept`;
+  const ps = (field: string, pid: number): string => spawnSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+  // An ended program stays listed until its parent collects it, and signal 0 still reaches it then. So its state is read.
+  const alive = (pid: number): boolean => /^[^ZX]/.test(ps("stat", pid));
+  const pidOf = (id: string): number => Number(id.split(".").at(-4));
+  const first = new HerdrRuntime(kept).spawn("kept-agent", { command: "sleep", args: ["300"], env: {} }, "/tmp");
+  await first.referenceReady!();
+  const reference = first.reference!, pid = pidOf(reference.id);
+  ok("the reference names the terminal and the agent's own process",
+    herdr.terminalState(kept, reference.id.split(".")[0]!) === "running" && execFileSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).trim() === "sleep 300", reference.id);
+  const adopted = new HerdrRuntime(kept).adopt(reference);
+  ok("another runtime takes the agent back by that reference", adopted.status() === "running" && adopted.reference?.id === reference.id);
+  adopted.stop({ graceful: false });
+  await adopted.waitForExit!();
+  ok("stopping it there ends its process and closes its pane", !alive(pid) && first.status() === "exited" && herdr.terminalState(kept, reference.id.split(".")[0]!) === "exited");
+  throws("an agent that has ended is not taken back", () => new HerdrRuntime(kept).adopt(reference), /has ended/);
+
+  const stubborn = async (): Promise<{ left: NonNullable<typeof first.reference>; leftPid: number }> => {
+    const handle = new HerdrRuntime(kept).spawn("stubborn-agent", { command: process.execPath, args: ["-e", 'process.on("SIGHUP", () => {}); setInterval(() => {}, 1000)'], env: {} }, "/tmp");
+    await handle.referenceReady!();
+    return { left: handle.reference!, leftPid: pidOf(handle.reference!.id) };
+  };
+  const within = async (done: () => boolean): Promise<boolean> => { for (const until = Date.now() + 10_000; !done() && Date.now() < until;) await new Promise((r) => setTimeout(r, 50)); return done(); };
+  const stopped = await stubborn(), ran = alive(stopped.leftPid);
+  herdr.stopSession(kept);
+  ok("an orderly stop of herdr ends its agents itself, also one that ignores its hangup", ran && await within(() => !alive(stopped.leftPid)), ps("stat", stopped.leftPid));
+  throws("so there is nothing left to take back", () => new HerdrRuntime(kept).adopt(stopped.left), /has ended/);
+
+  // A crash is different, so the server is killed here.
+  const { left, leftPid } = await stubborn();
+  let server = leftPid;
+  while (server > 1 && !/(^|\/)herdr$/.test(ps("comm", server))) server = Number(ps("ppid", server));
+  ok("control: the agent runs under a herdr server of its own", server > 1, String(server));
+  if (server > 1) process.kill(server, "SIGKILL");
+  ok("control: an agent that ignores its hangup outlives a herdr server that crashed", await within(() => !alive(server)) && alive(leftPid) && !herdr.serverRunning(kept), ps("stat", leftPid));
+  ok("it is still taken back", new HerdrRuntime(kept).adopt(left).status() === "running");
+  const reaped = await new HerdrRuntime(kept).reap(left);
+  ok("and ended by its reference, with no herdr server up", reaped.outcome === "reaped" && !alive(leftPid), JSON.stringify(reaped));
+}
 
 // herdr silently substitutes $HOME for a bad cwd — the runtime must refuse instead, and a
 // regular file is just as bad (the launcher would die invisibly at chdir).

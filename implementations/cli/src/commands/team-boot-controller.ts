@@ -18,7 +18,7 @@ import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFil
 import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
 import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
-import { findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
+import { agentsTakenBack, findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
 import { assertManagerLogin, assertUserStackTransport, preflightUserStack, userLoginState } from "./stack-user-auth.js";
@@ -234,7 +234,7 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
     const evidence = summaryEvidence(journal);
     let summaryRecorded = false;
     // Without this record the next boot of this stack asks before it starts the team.
-    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name) }); } catch { /* The boot stands. */ }
+    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name), takenBack: agentsTakenBack(plan.runtime) }); } catch { /* The boot stands. */ }
     try {
       writeFreshTeamSummary(plan.root, {
         schemaVersion: 1, kind: "fresh-team-summary", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode,

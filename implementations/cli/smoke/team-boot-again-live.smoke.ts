@@ -10,11 +10,14 @@
  *  E. A changed team file or persona, a boot that left no record of its files, and a file at another path do not start by
  *     themselves. With `--yes` the changed files start the team they describe now.
  *  F. An agent in tmux goes on running after a plain `cotal down`, and a boot refuses. The two commands it names take that
- *     agent back and end it. A runtime that gives its agents no reference, as cmux, Orca and Herdr do, leaves no record of
- *     such an agent either. A boot refuses then too, names the agent, and after each later stop still asks.
+ *     agent back and end it. A runtime that gives its agents no reference leaves no record of such an agent. A boot refuses
+ *     then too, names the agent, and after each later stop still asks.
+ *  G. An agent in a tab of cmux, Orca or Herdr is taken back and ended like one in tmux, also after the app was started
+ *     again and by a Manager of the built-in runtime. cmux and Orca are stand-ins here. Herdr is the real program, and
+ *     where it is not on PATH its checks do not run.
  *
- * COTAL_HOME is sandboxed, the child environment carries no `COTAL_` variable of the runner, and the stack is stopped here.
- * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one. Run: pnpm smoke:team-boot-again:live
+ * COTAL_HOME is sandboxed, the child environment carries no variable of the runner for Cotal, cmux, Orca or Herdr, and the stack is stopped here.
+ * Needs `nats-server` and `tmux` on PATH; its tmux server is a private one, and so is its Herdr session. Run: pnpm smoke:team-boot-again:live
  */
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -33,7 +36,7 @@ const home = join(base, "home"), configDir = join(base, "xdg"), runtimeDir = joi
 for (const dir of [home, configDir, runtimeDir, project, bin]) mkdirSync(dir, { mode: 0o700 });
 const sandbox = recordSmokeSandbox({ root: project, cotalHome: home, xdgConfigHome: configDir });
 const env: Record<string, string> = {};
-for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !key.startsWith("COTAL_") && key !== "FORCE_COLOR") env[key] = value;
+for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !/^(COTAL|CMUX|ORCA|HERDR)_/.test(key) && key !== "FORCE_COLOR") env[key] = value;
 Object.assign(env, { HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, XDG_RUNTIME_DIR: runtimeDir, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_PROMPT: "1", PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` });
 writeFileSync(join(bin, "jcode"), `#!/bin/sh\nexec ${shellPath(process.execPath)} ${shellPath(join(WT, "extensions", "connector-jcode", "smoke", "fake-jcode.mjs"))} "$@"\n`, { mode: 0o755 });
 
@@ -49,6 +52,20 @@ const keptRuntime = join(base, "kept-runtime");
 mkdirSync(keptRuntime, { mode: 0o700 });
 writeFileSync(join(keptRuntime, "package.json"), JSON.stringify({ name: "kept-runtime", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
 copyFileSync(join(WT, "implementations", "cli", "smoke", "fixtures", "kept-runtime.mjs"), join(keptRuntime, "index.js"));
+
+/** The folder that tells the stand-ins of cmux and Orca that their app was started again. */
+const appDir = join(base, "tab-app");
+mkdirSync(appDir, { mode: 0o700 });
+for (const [name, app] of [["cmux", "cmux"], ["orca", "orca"], ["orca-ide", "orca"]])
+  writeFileSync(join(bin, name!), `#!/bin/sh\nexec ${shellPath(process.execPath)} ${shellPath(join(WT, "implementations", "cli", "smoke", "fixtures", "tab-app.mjs"))} ${app} ${shellPath(appDir)} "$@"\n`, { mode: 0o755 });
+// Herdr keeps a session's sockets in its config folder, and a socket path has at most 107 bytes. So it gets a short folder, in the same way as tmux.
+const realHerdr = spawnSync("sh", ["-c", "command -v herdr"], { encoding: "utf8" }).stdout.trim(), herdrDir = mkdtempSync(join(tmpdir().length > 36 ? "/tmp" : tmpdir(), "ch-"));
+if (realHerdr) writeFileSync(join(bin, "herdr"), `#!/bin/sh\nXDG_CONFIG_HOME=${shellPath(herdrDir)} exec ${shellPath(realHerdr)} "$@"\n`, { mode: 0o755 });
+const herdr = (...args: string[]) => spawnSync("herdr", args, { env, encoding: "utf8" }), herdrSession = `cotal-${SPACE}`;
+/** The panes that are open in the space's own Herdr session. */
+const herdrPanes = (): string => {
+  try { return (JSON.parse(herdr("--session", herdrSession, "pane", "list").stdout).result.panes as { terminal_id: string }[]).map((pane) => pane.terminal_id).sort().join(); } catch { return ""; }
+};
 
 const { check, finish } = createSuite();
 const cotal = (...args: string[]) => {
@@ -214,11 +231,11 @@ try {
   check("control: the agent is on the mesh, in one tmux window", booted(inTmux) && onMesh(joined) && onlyOne(program), { inTmux: inTmux.out.slice(-900), joined, program });
   rmSync(shown, { force: true });
   const released = await stop(), traces = seatRecords(), blocked = boot(), outlived = programs();
-  check("in tmux the agent goes on after a plain cotal down, which records no end; a boot refuses, names the runtime to start with, and starts nothing beside it",
-    released.status === 0 && !existsSync(shown) && traces.length > 0 && refusedFor(blocked, "`cotal up --runtime tmux`", "`cotal down --with-agents`") && !envelope(blocked)?.error?.remedy?.includes("tabs") && outlived === program,
+  check("in tmux the agent goes on after a plain cotal down, which records no end; a boot refuses, names the two commands, and starts nothing beside it",
+    released.status === 0 && !existsSync(shown) && traces.length > 0 && refusedFor(blocked, "`cotal up`", "`cotal down --with-agents`") && !envelope(blocked)?.error?.remedy?.includes("tabs") && outlived === program,
     { released: released.out.slice(-600), recorded: existsSync(shown), traces, blocked: blocked.out.slice(-900), program, outlived });
-  const upTmux = cotal("up", "--runtime", "tmux", "--detach", "--json"), taken = await running("observer"), through = programs(), closed = await stop("--with-agents"), empty = programs(), nextTmux = boot(), newRun = await running("observer"), after = programs();
-  check("those two steps take the agent back and end it, and the team starts with one of it, a new one",
+  const upTmux = cotal("up", "--detach", "--json"), taken = await running("observer"), through = programs(), closed = await stop("--with-agents"), empty = programs(), nextTmux = boot(), newRun = await running("observer"), after = programs();
+  check("those two steps take the agent back and end it, through a Manager of the built-in runtime, and the team starts with one of it, a new one",
     upTmux.status === 0 && taken?.get("observer") === tmuxRun?.get("observer") && through === program && closed.status === 0 && empty === "" && booted(nextTmux) && list(newRun) === "observer" && newRun?.get("observer") !== tmuxRun?.get("observer") && onlyOne(after) && after !== program,
     { upTmux: upTmux.out.slice(-600), taken: [...taken ?? []], through, closed: closed.out.slice(-600), empty, nextTmux: nextTmux.out.slice(-900), newRun: [...newRun ?? []], after });
   await stop("--with-agents");
@@ -229,7 +246,7 @@ try {
   rmSync(shown, { force: true });
   const parted = await stop(), nothing = seatRecords(), warned = boot(), stays = programs();
   check("there the agent goes on too and leaves no seat record; the stop records no end, and a boot refuses, names the agent's tab before the commands, and starts nothing beside it",
-    parted.status === 0 && !existsSync(shown) && nothing.length === 0 && refusedFor(warned, "run in kept", "close those tabs first: observer", "`cotal up --runtime kept`", "`cotal down --with-agents`") && stays === tab,
+    parted.status === 0 && !existsSync(shown) && nothing.length === 0 && refusedFor(warned, "run in kept", "close those tabs first: observer", "`cotal up`", "`cotal down --with-agents`") && stays === tab,
     { parted: parted.out.slice(-600), recorded: existsSync(shown), nothing, warned: warned.out.slice(-900), tab, stays });
   // What Cotal does today: the restarted Manager can't reach that program, so it is open after both stops. A repair of that
   // ends it, and turns these two cells red.
@@ -239,6 +256,33 @@ try {
       back.status === 0 && known !== undefined && !known.has("observer") && halted.status === 0 && askedFor(asked, /run in kept .*close those tabs first: observer/) && open === tab,
       { back: back.out.slice(-600), known: [...known ?? []], halted: halted.out.slice(-600), asked: asked.out.slice(-900), tab, open });
   }
+  tmux("kill-server");
+
+  console.log("\nG. an agent in another program's tab");
+  if (!realHerdr) console.log("  • Herdr is not on PATH, so its three checks did not run");
+  for (const runtime of ["cmux", "orca", ...(realHerdr ? ["herdr"] : [])]) {
+    const added = cotal("ext", "add", join(WT, "extensions", runtime));
+    if (added.status !== 0) throw new Error(`the ${runtime} runtime was not installed:\n${added.out}`);
+    const open = runtime === "herdr" ? herdrPanes : programs;
+    manifest(["observer"], runtime);
+    rmSync(join(appDir, "restarted"), { force: true });
+    const start = boot("--yes"), run = (await running("observer"))?.get("observer"), joined = await ready("observer"), tab = open();
+    check(`control: in ${runtime} the agent is on the mesh, in one tab`, booted(start) && onMesh(joined) && tab !== "" && !tab.includes(","), { start: start.out.slice(-900), joined, tab });
+    rmSync(shown, { force: true });
+    const halted = await stop(), records = seatRecords(), refused = boot(), still = open();
+    check(`in ${runtime} the agent goes on after a plain cotal down and leaves its seat record; a boot refuses, names the two commands and no tab, and starts nothing beside it`,
+      halted.status === 0 && !existsSync(shown) && records.length > 0 && refusedFor(refused, "`cotal up`", "`cotal down --with-agents`") && !envelope(refused)?.error?.remedy?.includes("tabs") && still === tab,
+      { halted: halted.out.slice(-600), recorded: existsSync(shown), records, refused: refused.out.slice(-900), tab, still });
+    writeFileSync(join(appDir, "restarted"), "");
+    const back = cotal("up", "--detach", "--json"), same = (await running("observer"))?.get("observer"), through = open(), ended = await stop("--with-agents");
+    let left = open();
+    for (const until = Date.now() + 10_000; left && Date.now() < until; left = open()) await sleep(200);
+    const next = boot(), fresh = (await running("observer"))?.get("observer");
+    check(`those two steps take the agent back from ${runtime} and end it, through a Manager of the built-in runtime and after the app was started again; the team then starts without a question, with a new run`,
+      back.status === 0 && run !== undefined && same === run && through === tab && ended.status === 0 && left === "" && booted(next) && fresh !== undefined && fresh !== run,
+      { back: back.out.slice(-600), run, same, tab, through, ended: ended.out.slice(-600), left, next: next.out.slice(-900), fresh });
+    await stop("--with-agents");
+  }
 } finally {
   if (up) {
     const down = await stop("--with-agents"), idle = down.status !== 0 && down.out.includes("needs the stack's running manager") ? cotal("down", "--yes") : down;
@@ -247,8 +291,9 @@ try {
   // Exactly this suite's own server, with the program that no stop reached. It ends its own work before it exits.
   const orphans = programs().split(",").filter(Boolean).map(Number);
   tmux("kill-server");
+  if (realHerdr) for (const act of ["stop", "delete"]) herdr("session", act, herdrSession);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   for (const until = Date.now() + 20_000; orphans.some(alive) && Date.now() < until;) await sleep(200);
-  rmSync(base, { recursive: true, force: true });
+  for (const dir of [base, herdrDir]) rmSync(dir, { recursive: true, force: true });
 }
 finish();

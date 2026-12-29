@@ -103,7 +103,7 @@ async function start(name: string, lifecycleUid: string, failure: Error, written
   const runtime = { kind: "pty" as const, adopt: () => { seat.claims++; return handle(); }, reap: async () => ({ outcome: "reaped", detail: "fake" }) };
   const deps = {
     agents: () => agents,
-    runtimeFor: () => runtime,
+    recordedRuntime: async () => runtime,
     fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
     validateRetainedAuthority: async (entry: { name: string; identity: { lifecycleUid: string } }) => {
       if (entry.name === name && entry.identity.lifecycleUid === lifecycleUid) authorityChecks++;
