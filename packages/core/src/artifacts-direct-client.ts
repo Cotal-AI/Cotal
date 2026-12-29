@@ -48,9 +48,33 @@ export async function putToLink(link: ArtifactsLink, source: ArtifactSource): Pr
   return { kind: status >= 400 && status < 500 && status !== 412 ? "refused" : "sent", status };
 }
 
+/** The store refused a download link because its time was over. */
+export class StoreLinkExpired extends EpEnvelopeError {
+  constructor() { super("internal", "fetchArtifact: the store refused the link because its time was over"); }
+}
+
+/** Whether the store's refusal says that the link's time was over. Reads little more than 4 KiB of it. */
+async function saysExpired(r: Response): Promise<boolean> {
+  const reader = r.body?.getReader();
+  if (reader === undefined) return false;
+  const said: Uint8Array[] = [];
+  let got = 0;
+  try {
+    while (got < 4096) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      said.push(value);
+      got += value.byteLength;
+    }
+  } catch { /* What arrived is what it said. */ }
+  await reader.cancel().catch(() => undefined);
+  return /expired/i.test(Buffer.concat(said).toString("latin1"));
+}
+
 /** GET `length` bytes from `offset` through `link`. Requires `206`, the asked `Content-Range`, the
  *  safe type and disposition, and exactly `length` bytes; reads no more than that. When `signal`
- *  aborts, the request and the body read stop and the signal's reason is thrown. */
+ *  aborts, the request and the body read stop and the signal's reason is thrown. Throws
+ *  {@link StoreLinkExpired} when the link's time was over. */
 export async function getFromLink(link: ArtifactsLink, offset: number, length: number, total: number, signal?: AbortSignal): Promise<Uint8Array> {
   if (!Number.isSafeInteger(length) || length < 1 || length > ARTIFACT_RANGE_MAX) throw linkError("the range link asks for a length out of bounds");
   const timeout = AbortSignal.timeout(LINK_TIMEOUT_MS);
@@ -62,6 +86,11 @@ export async function getFromLink(link: ArtifactsLink, offset: number, length: n
     throw linkError("the store did not answer a range request", "unavailable");
   }
   if (r.status === 404) { await r.body?.cancel(); throw linkError("the store no longer holds the bytes", "not-found"); }
+  if (r.status === 403) {
+    const over = await saysExpired(r);
+    signal?.throwIfAborted();
+    throw over ? new StoreLinkExpired() : linkError("the store answered a range request with HTTP 403");
+  }
   if (r.status !== 206) { await r.body?.cancel(); throw linkError(`the store answered a range request with HTTP ${r.status}`); }
   const want = `bytes ${offset}-${offset + length - 1}/${total}`;
   if (r.headers.get("content-range") !== want) { await r.body?.cancel(); throw linkError("the store answered another range"); }
