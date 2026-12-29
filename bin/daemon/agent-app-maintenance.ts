@@ -1,9 +1,9 @@
 /** Declared agent-app updates and removals. Requests name only an installed connector; every child
  * command and removable path comes from its checked install declaration. */
-import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
-import { writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
+import { fileReplacer, writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { cancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -223,7 +223,8 @@ function removeDeclaredPaths(app: MaintainedApp, paths: readonly string[]): void
         // Recursive deletion can partly empty a directory before returning a sharing violation.
         staging = mkdtempSync(join(parent, ".cotal-remove-"));
         const staged = join(staging, basename(target));
-        renameSync(target, staged);
+        // A folder can't be renamed while a virus scanner reads a file in it, for example right after its program ended.
+        fileReplacer(2_000)(target, staged);
         moved = true;
         changed = true;
         rmSync(staging, { recursive: true });
