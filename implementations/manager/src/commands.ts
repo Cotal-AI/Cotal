@@ -374,7 +374,8 @@ export interface MachineManagerControl {
   readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
-  readonly localWithdrawal?: () => boolean;
+  /** Why this stop is the last one: the computer leaves the space, or it leaves without telling the space. */
+  readonly withdrawal?: () => "space" | "local" | undefined;
   readonly beforeIdentityCreate?: () => void;
 }
 
@@ -882,10 +883,10 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     shuttingDown = true;
     preservationOf(mgr)?.stopReleasedAdoptionRetry();
     disposeObserver?.();
-    let local = false;
-    try { local = control?.localWithdrawal?.() === true; }
-    catch { local = true; } // An unreadable withdrawal cannot authorize remote retirement.
-    stopped = mgr.stop({ withAgents, local })
+    let withdrawal: "space" | "local" | undefined;
+    try { withdrawal = control?.withdrawal?.(); }
+    catch { withdrawal = "local"; } // An unreadable withdrawal cannot authorize remote retirement.
+    stopped = mgr.stop({ withAgents, local: withdrawal === "local", withdrawn: withdrawal === "space" })
     .then(() => {
       publishManagerSpareCapability(managerContext, false);
       releasePidRecord();
