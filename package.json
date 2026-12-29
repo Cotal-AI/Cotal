@@ -200,6 +200,7 @@
     "smoke:renewed-tool-catalog:watch": "tsx extensions/connector-core/smoke/renewed-tool-catalog.smoke.ts --watch",
     "smoke:renewed-tool-catalog:ask": "tsx extensions/connector-core/smoke/renewed-tool-catalog.smoke.ts --watch --ask",
     "smoke:standing-tool-catalog": "tsx extensions/connector-core/smoke/standing-tool-catalog.smoke.ts",
+    "smoke:signed-in-file-tools": "tsx extensions/connector-core/smoke/signed-in-file-tools.smoke.ts",
     "smoke:codex-personal-files": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/personal-files.smoke.ts",
     "smoke:codex-personal-presence": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/personal-presence.smoke.ts",
     "smoke:claude-orientation-boot": "tsx extensions/connector-claude-code/smoke/orientation-boot.smoke.ts",
