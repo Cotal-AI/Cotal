@@ -392,7 +392,7 @@ function wakeConversation(record: AsleepSeatRecord, recovered: boolean) {
   const { state } = inspectSleepSessionFile(sessionFile);
   if (state === "unknown") return unverified;
   if (state === "missing" && connector === "codex")
-    return { refusal: "its saved conversation is missing from its private Codex folder; put the folder back and wake it again, or remove the agent and start a new one" };
+    return { refusal: "its saved conversation file is missing from its private Codex folder; put the file back and wake it again, or remove the agent and start a new one" };
   return { conversation: state === "missing" ? "fresh" as const : "same" as const, owned, sessionFile };
 }
 
