@@ -297,8 +297,11 @@ async function desktopRestartsStoppedService() {
   });
 }
 
-async function failedPersonStart(mode: "disabled" | "enabled" | "unreadable", stopped = true) {
-  const home = join(root, `start-${mode}${stopped ? "" : "-not-stopped"}`);
+type Meanwhile = "a Stop while it waits" | "a Stop before its own look" | "a Stop that couldn't turn it off" | "turned off by hand" | "no answer afterwards";
+
+/** A person's start that fails. A stop waits ten seconds for it and then goes ahead, so other things can happen while it runs. */
+async function failedPersonStart(mode: "disabled" | "enabled" | "unreadable", stopped = true, meanwhile?: Meanwhile) {
+  const home = join(root, `start-${mode}${stopped ? "" : "-not-stopped"}${meanwhile ? `-${meanwhile.replaceAll(/[^a-z]+/gi, "-")}` : ""}`);
   const paths = daemonPathsFor(home);
   const task = serviceFixture(paths, home);
   const marker = join(paths.state, "service-stopped-by-you");
@@ -306,13 +309,26 @@ async function failedPersonStart(mode: "disabled" | "enabled" | "unreadable", st
   return withTaskScheduler(task, async scheduler => {
     scheduler.enabled = mode === "enabled";
     scheduler.instances = 0;
-    scheduler.failRun = mode !== "unreadable";
-    scheduler.failReadAfterEnable = mode === "unreadable";
-    const error: unknown = await startInstalled(paths, home, undefined, undefined, true).catch(error => error);
+    let stop: Promise<unknown> | undefined;
+    scheduler.end = () => { scheduler.instances = 0; };
+    if (mode === "unreadable") scheduler.failReadAfter = "/ENABLE";
+    else if (meanwhile === "no answer afterwards") scheduler.failReadAfter = "/Run";
+    // The task starts, and no service ever answers. The start waits a minute for one.
+    if (meanwhile === "a Stop while it waits") scheduler.onRun = () => { stop = stopInstalled(paths, home).catch(error => error); };
+    else if (mode !== "unreadable") scheduler.failRun = () => {
+      if (meanwhile === "turned off by hand") scheduler.enabled = false;
+      if (meanwhile === "a Stop that couldn't turn it off") writeSecretFile(marker, "stopped\n");
+    };
+    // It says this after its first look at the task and before the one that decides whether to turn automatic start on.
+    const between = (detail: string) => {
+      if (meanwhile === "a Stop before its own look" && detail === "starting the verified owned scheduled task") scheduler.enabled = false;
+    };
+    const error: unknown = await startInstalled(paths, home, undefined, between, true).catch(error => error);
+    const ended = await stop as { autostart?: string } | undefined;
     const message = error instanceof Error ? error.message : String(error);
     return { code: isCommandFailure(error) ? error.code : undefined,
       exit: isCommandFailure(error) ? exitCode(error.outcome, error.code) : undefined, message,
-      enabled: scheduler.enabled, instances: scheduler.instances, failedReads: scheduler.failedReads,
+      enabled: scheduler.enabled, instances: scheduler.instances, failedReads: scheduler.failedReads, stop: ended?.autostart ?? String(ended),
       mutations: [...scheduler.mutations], marker: existsSync(marker) };
   });
 }
@@ -399,7 +415,18 @@ try {
   await cell("a failed native Run of a task that was off without a Stop from Cotal turns it off again", () => failedPersonStart("disabled", false),
     result => !result.enabled && !result.marker && result.mutations.join() === "/ENABLE,/Run,/DISABLE" && result.message.includes("Automatic start is off"));
   await cell("an unreadable enablement confirmation rolls back autostart before Run and preserves Stop", () => failedPersonStart("unreadable"),
-    result => preservedFailedStart(result, ["/ENABLE", "/DISABLE"], 1) && result.message.includes("fixture could not read the task after enabling it"));
+    result => preservedFailedStart(result, ["/ENABLE", "/DISABLE"], 1) && result.message.includes("fixture could not read the task"));
+  await cell("a confirmed Stop while a start waits for its service wins, and the start says that automatic start is off", () => failedPersonStart("enabled", false, "a Stop while it waits"),
+    result => preservedFailedStart(result, ["/Run", "/DISABLE", "/End"]) && result.stop === "off" && !result.message.includes("still on"));
+  await cell("a Stop between a start's two looks isn't automatic start found on", () => failedPersonStart("enabled", false, "a Stop before its own look"),
+    result => !result.enabled && result.mutations.join() === "/ENABLE,/Run,/DISABLE" && result.message.includes("Automatic start is off") && !result.message.includes("still on"));
+  await cell("a failed start turns automatic start off for a Stop that landed meanwhile and couldn't", () => failedPersonStart("enabled", false, "a Stop that couldn't turn it off"),
+    result => preservedFailedStart(result, ["/Run", "/DISABLE"]) && !result.message.includes("still on"));
+  await cell("a failed start says that automatic start is off when somebody turned it off meanwhile", () => failedPersonStart("enabled", false, "turned off by hand"),
+    result => !result.enabled && !result.marker && result.mutations.join() === "/Run" && result.message.includes("Automatic start is off") && !result.message.includes("still on"));
+  await cell("a failed start that can't read automatic start afterwards changes nothing and says so", () => failedPersonStart("enabled", false, "no answer afterwards"),
+    result => result.enabled && !result.marker && result.mutations.join() === "/Run" && result.failedReads === 1 && result.code === "OPERATION_UNKNOWN" && result.exit === 3
+      && result.message.includes("couldn't check whether automatic start is still on") && !result.message.includes("Automatic start is still on"));
   await cell("an uninstall waits while the ending service keeps its pipe busy, then removes its files", uninstallWaitsForTheEnd,
     result => result.state === "removed" && result.busy && result.exited === 0 && !result.present && !result.receipt);
   await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the lock a Stop holds", serializeWithStop, early => early.length === 0);

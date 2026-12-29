@@ -1136,7 +1136,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
         if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume, () => { startAttempted = true; foundOn = native.enabled === true && !personStopped(paths); }, restoreRegistration && !native.present);
+        else task.start(receipt, resume, enabled => { startAttempted = true; foundOn = enabled && !personStopped(paths); }, restoreRegistration && !native.present);
       } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }
@@ -1166,7 +1166,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
   } catch (error) {
-    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase, foundOn);
+    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase, () => foundOn && !personStopped(paths) && task.inspect(receipt).enabled === true);
     if (phase === "read-status" && error instanceof CommandFailure && error.native) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal couldn't read the background service's status, so nothing was restarted.", { native: { code: "RESTART_FAILED" }, cause: error });
     let recovery = "ownership is ambiguous; the task was not enabled";
     try {

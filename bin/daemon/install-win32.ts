@@ -153,7 +153,8 @@ interface WindowsTaskService extends NativeService {
   readonly pendingEnd: boolean;
   /** Start only an enabled idle task, never overriding an operator disable. */
   startEnabled(receipt: UnitReceipt): void;
-  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void, restoreRegistration?: boolean): void;
+  /** `beforeMutation` hears whether automatic start was on when this start looked. */
+  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: (enabled: boolean) => void, restoreRegistration?: boolean): void;
   prepareStop(receipt: UnitReceipt): void;
   finishStop(receipt: UnitReceipt): Promise<void>;
 }
@@ -197,18 +198,22 @@ async function endOwned(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requ
   });
 }
 
-/** Restart the recorded Windows task only after the pinned daemon lifetime exits. A person's start
- *  that was not proven ends disabled, and the marker stays because nothing started. */
+/** Turn automatic start off after a person's start that was not proven, where that start had turned it on or the person had stopped the
+ *  service. The marker stays because nothing started. */
 export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt): boolean {
   try { task.prepareStop(receipt); return true; }
   catch { return false; }
 }
 
 /** A pre-start refusal does not own any Scheduler mutation to roll back. Neither does a start that found automatic start on for a service
- *  nobody had stopped: turned off here, the next update would take that service for one the person stopped and leave it off. */
-export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare", foundOn = false): unknown {
+ *  nobody had stopped: turned off here, the next update would take that service for one the person stopped and leave it off. `kept` says
+ *  whether that is still so. It looks again, because a stop doesn't wait for a start that waits for its service. */
+export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare", kept: () => boolean = () => false): unknown {
   if (!attempted || error instanceof CommandFailure && error.native?.code === "TASK_REGISTRATION_REFUSED") return error;
-  const autostart = foundOn ? "untouched" : rollback() ? "disabled" : "enabled";
+  let on: boolean | undefined;
+  try { on = kept(); }
+  catch { /* It can't be read now, so nothing is changed on a guess and the answer says that. */ }
+  const autostart = on === undefined ? "unread" : on ? "untouched" : rollback() ? "disabled" : "enabled";
   const native = error instanceof CommandFailure ? error.native : undefined;
   return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: autostart });
 }
@@ -234,7 +239,7 @@ function personTaskControls(
     start(receipt, resume = false, beforeMutation, restoreRegistration = false) {
       const task = owned(receipt, true);
       if (!task.present && resume && restoreRegistration) {
-        beforeMutation?.();
+        beforeMutation?.(false);
         restoreTaskRegistration(receipt, owned, step);
         const registered = owned(receipt, true);
         if (!registered.present || registered.enabled !== true) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm enabled state");
@@ -246,7 +251,7 @@ function personTaskControls(
       // A disabled task that still has an instance is refused either way: ending one is not what a start does.
       if (!task.enabled && !(resume && task.instances === 0)) throw new CommandFailure("refused", "CONFLICT", resume ? "the disabled owned task still has native instances; startup was refused" : "the owned task is disabled; startup did not enable it");
       if (task.instances !== 0) return;
-      beforeMutation?.();
+      beforeMutation?.(task.enabled === true);
       if (resume && !task.enabled) enable(receipt);
       step(["/Run", "/TN", receipt.unit]);
     },

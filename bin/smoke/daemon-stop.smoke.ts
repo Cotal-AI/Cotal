@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -459,7 +459,7 @@ if (process.platform === "linux") {
   handshake = undefined;
   const preStart = new Error("timed out connecting to the fixture pipe");
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
-  const { startInstalled, disableFailedPersonStart, windowsPersonStartFailure } = await import("../daemon/install.js");
+  const { startInstalled, disableFailedPersonStart, personStopped, windowsPersonStartFailure } = await import("../daemon/install.js");
   const taskReceipt = { v: 1 as const, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" };
   let preStartRollbacks = 0;
   let failed: unknown;
@@ -493,10 +493,19 @@ if (process.platform === "linux") {
   const unreadableStart = await attemptedStart(false, new Error("the started task's readiness could not be read"));
   check("windowsPersonStartFailure maps an injected unreadable-readiness error to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(unreadableStart), unreadableStart);
   let turnedOff = 0, untouched: unknown;
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(missingAction, true, () => { turnedOff++; return true; }, "wait", true) }); }
+  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(missingAction, true, () => { turnedOff++; return true; }, "wait", () => true) }); }
   catch (error) { untouched = error; }
   check("a failed Windows start that found automatic start on, for a service nobody had stopped, leaves it on and says so", untouched instanceof CommandFailure && untouched.code === "OPERATION_UNKNOWN" && turnedOff === 0
     && untouched.message.includes("Automatic start is still on") && !untouched.message.includes("Nothing was started"), { turnedOff, untouched: String(untouched) });
+  let unread: unknown;
+  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(missingAction, true, () => { turnedOff++; return true; }, "wait", () => { throw new Error("no answer"); }) }); }
+  catch (error) { unread = error; }
+  check("a failed Windows start that can't read automatic start afterwards changes nothing and says so", unread instanceof CommandFailure && unread.code === "OPERATION_UNKNOWN" && turnedOff === 0
+    && unread.message.includes("couldn't check whether automatic start is still on") && !unread.message.includes("still on, so"), { turnedOff, unread: String(unread) });
+  const loop = join(dirname(marker), "loop");
+  symlinkSync(loop, loop);
+  check("a stop marker that can't be looked at counts as a stop, and one that isn't there doesn't", personStopped({ state: loop }) && !personStopped({ state: join(dirname(marker), "absent") }), {});
+  rmSync(loop);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   let prepared = false;
   const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, taskReceipt);
