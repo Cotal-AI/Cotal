@@ -54,6 +54,12 @@ export function sharePlace(ref: string): string {
   return `=to.${ref}`;
 }
 
+/** The ref of the share that {@link sharePlace} built `place` for. Throws on a channel. */
+export function shareRef(place: string): string {
+  if (!isSharePlace(place)) throw new Error("that place is not a share's");
+  return place.slice("=to.".length);
+}
+
 /** Whether an attachment's place is a share's rather than a channel. */
 export const isSharePlace = (place: string): boolean => place.startsWith("=to.");
 

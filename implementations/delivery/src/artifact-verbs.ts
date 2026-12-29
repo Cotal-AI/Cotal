@@ -34,8 +34,9 @@ import {
   type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsUnshareInput,
   type ArtifactStoreGuard, type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
-import { madeFor, type ArtifactIndex, type AttachmentRow, type Caller, type ShareEnds, type WriteGuard } from "./artifact-index.js";
+import { madeFor, sharesOf, type ArtifactIndex, type AttachmentRow, type Caller, type ShareEnds, type WriteGuard } from "./artifact-index.js";
 import { concreteChannel, sharePlace } from "./artifact-keys.js";
+import { TooManyIndexRows, type IndexRows } from "./artifact-index-rows.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger, STREAM_WINDOW_BYTES, type AppendRefusal, type StagedUpload, type StreamedBlock } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
@@ -103,6 +104,8 @@ function writeFence(scope: ServeScope, ctx: EpServeContext) {
 export interface VerbDeps {
   space: string;
   stores: () => { index: ArtifactIndex; objects: ArtifactStoreSpace } | undefined;
+  /** The attachment rows on a connection that may list them. The one behind `stores` reads only a key it knows. */
+  scan?: () => IndexRows | undefined;
   /** The caller's live lifecycle (S5): refuses unless the ACL row for the caller's alias is this uid. */
   fenceCaller: (caller: EpCaller, command: string) => Promise<Caller>;
   /** The channel read gate (S7), run before any digest-dependent branch. */
@@ -129,6 +132,12 @@ export interface VerbDeps {
 /** The one answer for a ref that opens nothing for the caller: unknown, someone else's, withdrawn or lapsed. */
 const SHARE_CLOSED = "nothing is shared with you under that ref";
 
+/** The one answer for a digest alone that opens nothing for the caller, whatever the reason. */
+const DIGEST_CLOSED = "nothing is shared with you under that digest";
+
+/** The most records of a digest's shares that one lookup reads. */
+export const SHARE_LOOKUP_MAX = 1000;
+
 /** The one answer of `share` for a file that the caller does not hold, whatever stands under its ref. */
 const notYourFile = () => notExecuted("permission-denied", "share: not authorized for that file");
 
@@ -153,6 +162,9 @@ function endOf(row: AttachmentRow, caller: Caller): "from" | "to" | undefined {
   return same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller) ? "from" : undefined;
 }
 
+/** Whether the share `row` stands at `now` with `caller` as one of its ends. Its bytes are judged apart from this. */
+const standsFor = (row: AttachmentRow, caller: Caller, now: number): boolean => endOf(row, caller) !== undefined && row.state === "attached" && row.expiresAt > now;
+
 /** Run one handler, and fence its REFUSALS at the reply boundary as its successes are fenced (E18): a
  *  handler whose generation ended while it ran answers `unavailable` instead of a stale answer such as
  *  `unknown digest`. The fence refusal keeps `not-executed` only when the handler's own refusal said
@@ -171,6 +183,8 @@ const fenced = <O>(raw: HandlerFactory<O>): HandlerFactory<O> => (scope) => (sct
  *  ever committed under the generation the commit request arrives on. */
 export class ArtifactVerbs {
   readonly staging = new StagingLedger();
+  /** One lookup by a digest alone at a time for each caller. */
+  private readonly lookups = new DigestLocks();
   constructor(private readonly deps: VerbDeps) {
     // Every handler's refusals pass the serve fence at the reply boundary (E18).
     this.putBegin = fenced(this.putBegin);
@@ -422,13 +436,20 @@ export class ArtifactVerbs {
   private async shareGate(sctx: EpServeContext, command: string, digest: string, ref: string) {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, command);
     await this.deps.hold?.("fetch-gated");
-    const { index, objects } = this.stores(command);
+    const at = this.stores(command);
     await this.owned(command);
     const gone = () => notExecuted("not-found", `${command}: ${SHARE_CLOSED}`);
+    const open = await this.openShare(sctx, at, caller, digest, ref, gone);
+    if (open === undefined) throw gone();
+    return open;
+  }
+
+  /** The share under `ref` as it opens for `caller` now, or undefined when it does not. */
+  private async openShare(sctx: EpServeContext, { index, objects }: { index: ArtifactIndex; objects: ArtifactStoreSpace }, caller: Caller, digest: string, ref: string, gone: () => EpEnvelopeError) {
     const row = await index.readAttachment(sharePlace(ref), digest);
-    if (row === undefined || endOf(row.value, caller) === undefined || row.value.state !== "attached" || row.value.expiresAt <= this.now()) throw gone();
+    if (row === undefined || !standsFor(row.value, caller, this.now())) return undefined;
     const meta = await objects.stat(digest);
-    if (meta === undefined || !madeFor(row.value, meta)) throw gone();
+    if (meta === undefined || !madeFor(row.value, meta)) return undefined;
     recheckFileResourceBeforeReply(sctx, async () => {
       const current = await index.readAttachment(sharePlace(ref), digest);
       if (!current || current.revision !== row.revision || current.value.state !== "attached" || current.value.expiresAt <= this.now()) throw gone();
@@ -436,11 +457,40 @@ export class ArtifactVerbs {
     return { row: row.value, meta, objects, gone };
   }
 
+  /** What a digest alone opens: of the shares that open for the caller the one that lapses last, and of equal ones the
+   *  one with the lowest ref, so that asked again it is the same. The scan only names candidates. Each is then
+   *  read and judged as a fetch with its ref is, so one that ended since is passed over. */
+  private async digestGate(scope: ServeScope, sctx: EpServeContext, command: string, digest: string) {
+    const caller = await this.deps.fenceCaller(sctx.subject.caller, command);
+    await this.deps.hold?.("fetch-gated");
+    const at = this.stores(command), rows = this.deps.scan?.();
+    if (rows === undefined) throw notExecuted("unavailable", `${command}: the artifacts store connection is not open; retry`);
+    await this.owned(command);
+    const shares = await this.lookups.run(`${caller.owner}.${caller.actor}.${caller.uid}`, () => {
+      scope.fence.check(scope.generation, "the share lookup");
+      return sharesOf(rows, digest, SHARE_LOOKUP_MAX);
+    }).catch((e: unknown) => {
+      throw e instanceof TooManyIndexRows ? notExecuted("unavailable", `${command}: that file was shared too often to look yours up by its digest; ask again with the file's ref`) : e;
+    });
+    const gone = () => notExecuted("not-found", `${command}: ${DIGEST_CLOSED}`);
+    const mine = shares.filter(({ row }) => standsFor(row, caller, this.now()));
+    const meta = mine.length === 0 ? undefined : await at.objects.stat(digest);
+    if (meta === undefined) throw gone();
+    const fitting = mine.filter(({ row }) => madeFor(row, meta)).sort((a, b) => b.row.expiresAt - a.row.expiresAt || (a.ref < b.ref ? -1 : 1));
+    for (const { ref } of fitting) {
+      const open = await this.openShare(sctx, at, caller, digest, ref, gone);
+      if (open !== undefined) return { ...open, ref };
+    }
+    throw gone();
+  }
+
   fetchBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchBeginOutput> => {
-    const args = sctx.request.args as unknown as ArtifactsFetchBeginInput;
-    const { row, meta } = await this.fetchGate(scope, sctx, "fetch-begin", args.digest, args);
+    const { digest, channel, ref }: { digest: string; channel?: string; ref?: string } = sctx.request.args as unknown as ArtifactsFetchBeginInput;
+    const from = ref !== undefined ? { ref } : channel !== undefined ? { channel } : undefined;
+    const found = from === undefined ? await this.digestGate(scope, sctx, "fetch-begin", digest) : undefined;
+    const { row, meta } = found ?? await this.fetchGate(scope, sctx, "fetch-begin", digest, from!);
     scope.fence.check(scope.generation, "the fetch-begin reply");
-    return { name: row.name, mediaType: row.mediaType, size: meta.size };
+    return { name: row.name, mediaType: row.mediaType, size: meta.size, ...(found === undefined ? {} : { ref: found.ref }) };
   };
 
   fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkReply> => {
