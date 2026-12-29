@@ -1,0 +1,38 @@
+name: The released Cotal and Pi's first start (trial)
+on: { push: { branches: [lane/probe-released-pi-start] } }
+permissions: { contents: read }
+env: { DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' }
+jobs:
+  first:
+    strategy:
+      fail-fast: false
+      matrix: { cotal: [0.247.0, 0.248.0], pi: ['1.12.0', '0.79.10'], machine: [1, 2] }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    name: 'Cotal ${{ matrix.cotal }}, Pi ${{ matrix.pi }}, machine ${{ matrix.machine }}'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: { persist-credentials: false, sparse-checkout: probe }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with: { node-version: '24' }
+      - run: |
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-linux-amd64.tar.gz -o "$RUNNER_TEMP/n.tgz"
+          echo "0ade8c59f966a37b9898e5f9ae408ad47f64e529423d3d07330848f4c3bb9300  $RUNNER_TEMP/n.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/n.tgz" -C "$RUNNER_TEMP"; echo "$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64" >> "$GITHUB_PATH"
+      - env: { COTAL: '${{ matrix.cotal }}', PI: '${{ matrix.pi }}' }
+        run: |
+          set +e -u; umask 077; chmod go-w ~; ms() { date +%s%3N; }
+          npm install -g --prefix ~/own "cotal-ai@$COTAL" "@earendil-works/pi-coding-agent@$PI" > npm.txt 2>&1 || { tail npm.txt; exit 1; }
+          export PATH="$HOME/own/bin:$PATH"; echo "RESULT cotal $(cotal --version | head -1), pi $(pi --version 2>&1 | head -1), kept before: $(ls /tmp/jiti 2>/dev/null | wc -l)"; rm -rf /tmp/jiti
+          gone() { rm -rf /tmp/jiti; }
+          mkdir -p ~/.pi/agent ~/w; cd ~/w
+          printf '%s' '{"providers":{"local":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"stand-in","models":[{"id":"standin","reasoning":false,"input":["text"]}]}}}' > ~/.pi/agent/models.json
+          printf '%s' '{"defaultProvider":"local","defaultModel":"standin"}' > ~/.pi/agent/settings.json
+          A="$GITHUB_WORKSPACE/probe/ask.mjs"; node "$A" | sed 's/^RESULT/RESULT own chat without Cotal,/'
+          cotal setup --destination local --harness pi --project ~/w --space workbench --no-input --json > s.txt 2>&1; echo "RESULT setup: exit $?"; tail -c 400 s.txt; echo
+          ls -la ~/.pi/agent/extensions/cotal | awk '{print "file", $5, $9}'
+          gone; node "$A" | sed 's/^RESULT/RESULT own chat with Cotal,/'; gone; node "$A" | head -2 | sed 's/^RESULT/RESULT own chat, temporary files gone,/'
+          cotal up --detach --space workbench > u.txt 2>&1; echo "RESULT up: exit $? $(tail -c 200 u.txt | tr "\n" " ")"
+          gone; for n in first second; do a=$(ms); cotal models --harness pi --json > m.txt 2>&1; c=$?; echo "RESULT $n list of models: exit $c after $(($(ms) - a)) ms, standin named $(grep -c '"standin\|/standin' m.txt) $([ $c = 0 ] || tail -c 400 m.txt)"; done
+          gone; for n in first second; do a=$(ms); cotal spawn --space workbench --harness pi --name "a_$n" --detach --json > p.txt 2>&1; c=$?; echo "RESULT $n agent: exit $c, ready after $(($(ms) - a)) ms $([ $c = 0 ] || tail -c 500 p.txt)"; done
+          cotal down --space workbench --with-agents --yes > d.txt 2>&1; echo "RESULT down: exit $?"
