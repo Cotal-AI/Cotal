@@ -1940,7 +1940,7 @@
     "smoke:daemon-installed-systemd": "tsx bin/smoke/daemon-installed-systemd.smoke.ts",
     "smoke:daemon-repair-takeover": "tsx bin/smoke/daemon-repair-takeover.smoke.ts",
     "smoke:daemon-program-gone": "tsx bin/smoke/daemon-program-gone.smoke.ts",
-    "smoke:daemon-ownership-rearm": "tsx bin/smoke/daemon-ownership-ask.smoke.ts && tsx bin/smoke/daemon-ownership-rearm.smoke.ts",
+    "smoke:daemon-ownership-rearm": "tsx bin/smoke/daemon-ownership-ask.smoke.ts && tsx bin/smoke/older-pnpm-service.smoke.ts && tsx bin/smoke/daemon-ownership-rearm.smoke.ts",
     "smoke:daemon-install-native": "tsx bin/smoke/daemon-ownership-imports.smoke.ts && tsx packages/seat/smoke/pipe-listener-exit.smoke.ts && tsx bin/smoke/daemon-ownership-win32.smoke.ts && tsx bin/smoke/manager-task-win32.smoke.ts && tsx bin/smoke/daemon-install-native.smoke.ts && tsx bin/smoke/daemon-install-entry.smoke.ts && tsx bin/smoke/daemon-desktop-no-service-darwin.smoke.ts && tsx bin/smoke/daemon-ownership-responsive.smoke.ts && tsx bin/smoke/daemon-ownership-responsive.smoke.ts --retry && tsx bin/smoke/daemon-ownership-responsive.smoke.ts --pending && tsx bin/smoke/daemon-owned-uninstall.smoke.ts && tsx bin/smoke/daemon-repair-stale-cleanup.smoke.ts && tsx bin/smoke/daemon-repair-plan.smoke.ts && tsx bin/smoke/daemon-cloud-repair-record.smoke.ts && tsx bin/smoke/daemon-repair-connectors.smoke.ts && tsx bin/smoke/daemon-connector-writer.smoke.ts && tsx bin/smoke/daemon-repair-startup-code.smoke.ts && tsx bin/smoke/auto-update-snapshot.smoke.ts",
     "smoke:daemon-post-setup-harnesses": "tsx bin/smoke/daemon-post-setup-harnesses.smoke.ts",
     "smoke:daemon-folder-permissions": "tsx bin/smoke/daemon-folder-permissions.smoke.ts",

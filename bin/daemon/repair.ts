@@ -13,8 +13,7 @@
  * each space's service records. Only the native registration changes (see `applyMove`).
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
@@ -24,7 +23,7 @@ import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, personStopped, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
-import { installationRoot } from "./install-identity.js";
+import { compareVersions, packageVersion } from "./installation-version.js";
 import { recordedPackageRemoved } from "./recorded-program.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
@@ -191,14 +190,6 @@ async function readStatus(opts: RepairOptions): Promise<{ readonly status?: Daem
   }
 }
 
-/** The version an installation's `package.json` names. */
-function packageVersion(entry: string): string | undefined {
-  try {
-    const version = (JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { version?: unknown }).version;
-    return typeof version === "string" ? version : undefined;
-  } catch { return undefined; }
-}
-
 /** A refusal while reading the service record becomes a plan that says so, never a thrown error the
  *  window would answer with the same Repair. Anything else is not a refusal and still throws. */
 export function probeFailure(error: unknown): RepairProbe | undefined {
@@ -275,24 +266,6 @@ async function readLifetimeRepairReceipt(opts: RepairOptions) {
   if (existsSync(unitReceiptFile(opts.paths))) return lifetimeRepairReceipt(opts.paths, opts.daemonHome);
   const { path } = await discoverDesktopApplicationPath();
   return lifetimeRepairReceipt(opts.paths, opts.daemonHome, path);
-}
-
-/** Order two release versions; undefined when either is not one. A prerelease sorts before its release. */
-export function compareVersions(a: string, b: string): number | undefined {
-  const parse = (value: string) => /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(value);
-  const left = parse(a), right = parse(b);
-  if (!left || !right) return undefined;
-  for (let i = 1; i <= 3; i++) if (Number(left[i]) !== Number(right[i])) return Number(left[i]) - Number(right[i]);
-  if (!left[4] || !right[4]) return left[4] ? -1 : right[4] ? 1 : 0;
-  const l = left[4].split("."), r = right[4].split(".");
-  for (let i = 0; i < Math.max(l.length, r.length); i++) {
-    if (l[i] === undefined || r[i] === undefined) return l[i] === undefined ? -1 : 1;
-    if (l[i] === r[i]) continue;
-    const ln = /^\d+$/.test(l[i]!), rn = /^\d+$/.test(r[i]!);
-    if (ln && rn) return Number(l[i]) - Number(r[i]);
-    return ln ? -1 : rn ? 1 : l[i]! < r[i]! ? -1 : 1;
-  }
-  return 0;
 }
 
 /** The service's agents cannot be listed: its status or one of its agent rows could not be read. */
