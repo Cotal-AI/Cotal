@@ -109,6 +109,7 @@ const names = [
   "a hosted workflow retries its default helper without files after a live cut, including when both file tokens were stored",
   "a hosted default helper retries a live file cut while an explicit file grant is refused",
   "local and hosted default helpers keep their starter's remaining channels after a live cut",
+  "a workflow's spawn starts on the program it names, and an unknown one is refused in the words of the person's own spawn",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -187,9 +188,11 @@ const signed = new Map<string, Record<string, unknown>>();
 const conns: NatsConnection[] = [];
 const endpoints: CotalEndpoint[] = [];
 const launches = new Map<string, LaunchOpts>();
-const connector: Connector = { kind: "connector", name: "u1-fixture", requires: [], buildLaunch: (opts) => {
-  launches.set(opts.name, opts); return { command: "fixture", args: [] };
-} };
+/** The agent program each seat was launched on. */
+const programs = new Map<string, string>();
+const program = (name: string): Connector => ({ kind: "connector", name, requires: [], buildLaunch: (opts) => {
+  launches.set(opts.name, opts); programs.set(opts.name, name); return { command: "fixture", args: [] };
+} });
 const runtime: RuntimeProvider = { kind: "runtime", name: "u1-fixture", available: () => true, create: () => ({
   kind: "u1-fixture", streamsTerminal: false, spawn: (name): AgentHandle => {
     const opts = launches.get(name)!;
@@ -206,7 +209,7 @@ const runtime: RuntimeProvider = { kind: "runtime", name: "u1-fixture", availabl
     return { name, kind: "u1-fixture", status: () => closed.value ? "exited" : "running", stop: () => { closed.value = true; }, release: () => {}, interrupt: () => {}, attach: () => { throw new Error("no terminal in endpoint fixture"); } };
   },
 }) };
-registry.register(connector, runtime);
+registry.register(program("u1-fixture"), program("u1-named"), runtime);
 const state = remote.loadOrCreateRemoteManagerIdentity(join(fx.dir, "mgr"), a.space);
 // Observe and release actual runtime drives through their published host contract. This is fault
 // injection at a real pause, not an authored run status or a copied interpreter.
@@ -1045,6 +1048,27 @@ try {
     const reply = await call(d, caller, "spawn", { name: "asked", agent: "u1-fixture", persona: { prompt: "A helper the runner asked for." }, events: false });
     assert.ok(reply.ok, reply.error?.message);
     assert.equal(findManagedActor(a.stateDir, owner, "asked")?.parent, `${owner}.runner`);
+  });
+  await cell(47, async () => {
+    assert.ok(d && caller);
+    writeFileSync(join(managerRoot, ".cotal", "agents", "chosen.md"), "---\nname: chosen\nagent: u1-fixture\ncapabilities: []\n---\n");
+    const chosen = await call(d, caller, "run-start", { source: 'await spawn("chosen", { agent: "u1-named", events: false }); await checkpoint("chosen", "Started?");' });
+    assert.ok(chosen.ok, chosen.error?.message);
+    const chosenRun = (chosen.data as { runId: string }).runId;
+    await readyStatus(d, caller, chosenRun, "pending", "/checkpoint:chosen#0");
+    assert.equal(programs.get("chosen"), "u1-named");
+    assert.equal(findManagedActor(a.stateDir, owner, "chosen")?.parent, `${owner}.runner`);
+    assert.ok((await call(d, caller, "run-answer", { runId: chosenRun, stepKey: "/checkpoint:chosen#0", value: true })).ok);
+    // The run's refusal holds the words of the same person's own spawn, and neither leaves a record.
+    const direct = await call(d, caller, "spawn", { name: "nowhere", agent: "no-such-program", persona: { prompt: "A helper on no program." }, events: false });
+    assert.equal(direct.ok, false);
+    const said = direct.error?.message ?? "";
+    assert.match(said, /no-such-program/);
+    const unknown = await call(d, caller, "run-start", { source: 'await spawn({ name: "nowhere", prompt: "A helper on no program." }, { agent: "no-such-program", events: false });' });
+    assert.ok(unknown.ok, unknown.error?.message);
+    await assert.rejects(readyStatus(d, caller, (unknown.data as { runId: string }).runId, "completed"), (error: Error) => error.message.includes(said));
+    assert.equal(programs.has("nowhere"), false);
+    assert.equal(findManagedActor(a.stateDir, owner, "nowhere"), undefined);
   });
   await cell(13, async () => {
     assert.ok(d && caller);
