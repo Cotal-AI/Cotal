@@ -38,7 +38,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   (`turn/steer`). During an externally started turn, the connector buffers the message and starts
   a delivery turn after the external turn ends. The external turn's completion cannot acknowledge
   a connector batch it did not carry. The agent can read the buffered messages during that turn: a
-  plain `cotal_inbox` returns them and clears the ones it returned, and a peek clears nothing. In
+  plain `cotal_inbox` returns them and clears the ones it returned, and a peek clears nothing. A
+  read that is cancelled, or still waits when that turn ends, clears nothing either. In
   focus mode, an @mention's pull hint can still steer an external turn; the message body stays on
   the inbox recall path. Ambient channel chatter waits for the turn boundary so it can't derail work
   in flight.
