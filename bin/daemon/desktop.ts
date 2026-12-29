@@ -251,13 +251,15 @@ function stopLine(): (chunk: string) => "part" | "stop" | "other" {
   };
 }
 
-/** Read the one request. `onCancel` keeps the input open after it and is called once if the app then asks to stop. */
+/** Read the one request. `onCancel` keeps the input open after it and is called once if the app then asks to stop. The app keeps one bridge
+ *  loaded for its next request and says so with an empty first line. Then only the end of the input ends the wait. */
 export async function readDesktopRequest(input: Readable, onCancel?: () => void): Promise<DesktopRequest> {
-  let bytes = Buffer.alloc(0);
+  let bytes = Buffer.alloc(0), comesLater = false;
   const timer = setTimeout(() => input.destroy(new Error("request timed out")), 10_000);
   try {
     for await (const chunk of onCancel ? input.iterator({ destroyOnReturn: false }) : input) {
       bytes = Buffer.concat([bytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+      if (!comesLater && bytes[0] === 10) { comesLater = true; clearTimeout(timer); bytes = bytes.subarray(1); }
       if (bytes.length > MAX_LINE_BYTES) throw new Error("request too large");
       const newline = bytes.indexOf(10);
       if (newline < 0) continue;
