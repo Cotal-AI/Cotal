@@ -283,7 +283,7 @@ try {
   const setupFinished = await step('installer-ended', downloaded, async () => {
     launched = Date.now();
     const installRoute = windows ? await installWindows(setup, { ...env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' })
-      : await execute('sudo', ['-n', rpm ? 'dnf5' : 'apt-get', '-y', 'install', setup], { env, timeout: 240_000 })
+      : await execute('sudo', ['-n', rpm ? 'dnf' : 'apt-get', '-y', 'install', setup], { env, timeout: 240_000 })
         .then(() => `package manager installed the downloaded ${rpm ? '.rpm' : '.deb'}`);
     actualVersion = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
     check(actualVersion === version, 'The installed app version differs from the release under trial.');
@@ -326,7 +326,9 @@ try {
   const signedIn = await step('sign-in', installed, async () => {
     if (page) return signIn();
     const before = await ask('state');
-    const login = bridge({ op: 'login', idp: `${hostAddress}/api/auth` }, 120_000).then(reply => reply.ok, () => false);
+    const set = await bridge({ op: 'install' }, 180_000); console.log('info install', JSON.stringify(set).slice(0, 500));
+    const login = bridge({ op: 'login', idp: `${hostAddress}/api/auth` }, 120_000).then(reply => { console.log('info login', JSON.stringify(reply).slice(0, 900)); return reply.ok; }, error => { console.log('info login', error.message); return false; });
+    void delay(30_000).then(() => execute('sh', ['-c', 'systemctl --user is-system-running; systemctl --user --no-pager status cotal-daemon.service | head -12; journalctl --user -u cotal-daemon.service --no-pager -o cat | tail -25; ls -ld $HOME $HOME/.config $HOME/.cotal; getent passwd $(id -u) | cut -d: -f1,3,4,6,7; command -v getfacl; grep -E "^(passwd|group)" /etc/nsswitch.conf'], { env, timeout: 15_000 })).then(({ stdout, stderr }) => (stdout + stderr).split('\n').forEach(line => console.log('info  ', line.slice(0, 300))), error => console.log('info  ', String(error.stdout ?? error).slice(0, 3000)));
     await until(async () => (await ask('state')).codes === before.codes + 1, 45_000, 'The bridge did not request a sign-in code.');
     await ask('approve');
     check(await login, 'Sign-in through the released bridge did not complete.');

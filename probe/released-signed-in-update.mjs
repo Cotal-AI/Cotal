@@ -100,8 +100,8 @@ export async function packageUpdate(options) {
   await step('install-update', sourceReady, async () => {
     const previous = runPointer('last-install.json');
     let invocation;
-    console.log('STAND-IN: package updater timer | starting the installed scheduled unit as root.');
-    await execute('sudo', ['-n', 'systemctl', 'start', 'cotal-package-update@scheduled.service'], { env, timeout: 590_000 });
+    console.log("The package's own timer starts it; only its time is moved to the next half minute.");
+    await execute('sudo', ['-n', 'sh', '-c', `mkdir -p /etc/systemd/system/cotal-package-update.timer.d && printf '[Timer]\\nOnCalendar=\\nOnCalendar=*:*:0/30\\nRandomizedDelaySec=0\\nPersistent=false\\n' > /etc/systemd/system/cotal-package-update.timer.d/soon.conf && systemctl daemon-reload && systemctl restart cotal-package-update.timer`], { env, timeout: 60_000 });
     await until(async () => {
       const current = runPointer('last-install.json');
       if (current && current !== previous) invocation ??= current;
@@ -109,13 +109,16 @@ export async function packageUpdate(options) {
     }, 590_000,
       'The package updater did not commit the requested install.');
     onDisk = true;
+    console.log('info timer', (await execute('systemctl', ['show', 'cotal-package-update.timer', '-p', 'ActiveState', '-p', 'LastTriggerUSec', '-p', 'Unit'], { env, timeout: 8_000 })).stdout.trim().replace(/\n/g, ' '));
+    console.log('info', (await execute('sh', ['-c', '. /etc/os-release; echo "$PRETTY_NAME, $(readlink -f /usr/bin/dnf), $(rpm -q --queryformat %{VERSION} dnf)"'], { env, timeout: 8_000 })).stdout.trim());
+    await execute('sudo', ['-n', 'sh', '-c', 'rm -f /etc/systemd/system/cotal-package-update.timer.d/soon.conf && systemctl daemon-reload && systemctl restart cotal-package-update.timer'], { env, timeout: 8_000 });
     if (page) {
       await page.locator('#view-settings').click({ timeout: 10_000 });
       await until(async () => (await page.locator(settings).innerText({ timeout: 2_000 }).catch(() => '')).includes(`Cotal ${target} is installed.`), 90_000,
         'The open window did not say Cotal 0.248.0 is installed.');
-      return 'the scheduled unit committed Cotal 0.248.0; the open window confirmed it';
+      return 'its own timer committed Cotal 0.248.0; the open window confirmed it';
     }
-    return 'the scheduled unit committed Cotal 0.248.0';
+    return 'its own timer committed Cotal 0.248.0';
   });
   const reopened = await step('reopen-updated-window', onDisk && Boolean(page), async () => {
     await reopen();

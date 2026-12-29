@@ -1,111 +1,17 @@
 name: Signed-in Linux update between two releases (trial)
 on:
   push:
-    branches: ['lane/probe-released-linux-update']
+    branches: ['lane/probe-released-el10-timer']
 permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
   VERSION: '0.247.0'
 jobs:
-  ubuntu:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
-      - name: The broker, the released package and the window driver
-        timeout-minutes: 15
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          name=nats-server-v2.12.12-linux-amd64
-          curl --max-time 90 -fsSL "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$name.tar.gz" -o "$RUNNER_TEMP/nats.tar.gz"
-          tar -xzf "$RUNNER_TEMP/nats.tar.gz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
-          timeout 120 gh release download "v$VERSION" --repo Cotal-AI/Cotal --pattern "Cotal_${VERSION}_amd64.deb" --dir "$RUNNER_TEMP"
-          digest=$(gh api "repos/Cotal-AI/Cotal/releases/tags/v$VERSION" --jq ".assets[]|select(.name==\"Cotal_${VERSION}_amd64.deb\").digest"); echo "${digest#sha256:}  $RUNNER_TEMP/Cotal_${VERSION}_amd64.deb" | sha256sum -c
-          sudo -n apt-get update -qq
-          sudo -n apt-get install -y -qq webkit2gtk-driver xvfb xdg-utils
-          cargo install tauri-driver --version 2.2.0 --locked --quiet
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: The trial
-        timeout-minutes: 45
-        run: |
-          set -euo pipefail
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" DISPLAY=:97 BROWSER=google-chrome
-          unset XDG_CONFIG_HOME
-          timeout 20 sudo -n loginctl enable-linger "$USER"
-          timeout 20 systemctl --user is-system-running --wait || timeout 10 systemctl --user show-environment >/dev/null
-          Xvfb :97 -screen 0 1280x900x24 >/dev/null 2>&1 &
-          sleep 2
-          systemctl --user set-environment DISPLAY=:97 BROWSER=google-chrome
-          rm -rf "$HOME/.claude" "$HOME/.codex"
-          export RELEASED_DEB="$RUNNER_TEMP/Cotal_${VERSION}_amd64.deb"
-          if [[ -c /dev/tty7 ]] && timeout 8 loginctl seat-status seat0 >/dev/null 2>&1 && timeout 8 sudo -n fgconsole >/dev/null 2>&1; then
-            node_bin=$(command -v node)
-            (
-              for ((i=0;i<20;i++)); do
-                pid=$(timeout 3 systemctl show cotal-trial-session -p MainPID --value 2>/dev/null || true)
-                if [[ $pid =~ ^[1-9][0-9]*$ ]]; then timeout 8 sudo -n chvt 7 || true; break; fi
-                sleep 1
-              done
-              for ((i=0;i<12;i++)); do
-                vt=$(timeout 3 sudo -n fgconsole 2>/dev/null || printf unavailable)
-                session=$(timeout 3 loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null || true)
-                facts=$(timeout 5 loginctl show-session "$session" -p Active -p State -p Seat -p VTNr 2>/dev/null || true)
-                printf 'console=%s\n%s\n' "$vt" "$facts"
-                if [[ $vt == 7 ]] && grep -qx 'Active=yes' <<< "$facts" && grep -qx 'VTNr=7' <<< "$facts"; then break; fi
-                sleep 2
-              done
-            ) &
-            status=0
-            timeout 41m sudo -n systemd-run --wait --unit=cotal-trial-session --uid="$USER" --working-directory="$PWD" \
-              -p PAMName=login -p TTYPath=/dev/tty7 -p StandardInput=tty -p StandardOutput=journal \
-              -p RuntimeMaxSec=40min --setenv=HOME="$HOME" --setenv=PATH="$PATH" --setenv=DISPLAY="$DISPLAY" \
-              --setenv=BROWSER="$BROWSER" --setenv=RUNNER_TEMP="$RUNNER_TEMP" --setenv=RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-              --setenv=RELEASED_DEB="$RELEASED_DEB" --setenv=DO_NOT_TRACK=1 --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-              --setenv=DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" --setenv=XDG_SEAT=seat0 --setenv=XDG_VTNR=7 \
-              --setenv=XDG_SESSION_TYPE=x11 --setenv=XDG_SESSION_CLASS=user \
-              bash -c 'for ((i=0;i<20;i++)); do
-                session=${XDG_SESSION_ID:-auto}
-                facts=$(timeout 3 loginctl show-session "$session" -p Active -p State -p Remote -p Seat -p VTNr 2>/dev/null || true)
-                printf "%s\n" "$facts"
-                if grep -qx "Active=yes" <<< "$facts" && grep -qx "Remote=no" <<< "$facts" &&
-                  grep -qx "Seat=seat0" <<< "$facts" && grep -qx "VTNr=7" <<< "$facts"; then break; fi
-                sleep 1
-              done
-              if ((i==20)); then export TRIAL_SEAT_REASON="could not activate the local seat0 session"; fi
-              exec "$@"' bash "$node_bin" --import tsx probe/released-onboarding.mjs codex 0.247.0 ubuntu signed-in-update || status=$?
-            transcript=$(timeout 20 sudo -n journalctl -u cotal-trial-session --no-pager -o cat)
-            printf '%s\n' "$transcript"
-            if grep -q '^RESULT ' <<< "$transcript"; then exit "$status"; fi
-            export TRIAL_SEAT_REASON='could not start a logind session on tty7'
-          elif [[ ! -c /dev/tty7 ]]; then
-            export TRIAL_SEAT_REASON='/dev/tty7 is not available on the hosted runner'
-          elif ! timeout 8 loginctl seat-status seat0 >/dev/null 2>&1; then
-            export TRIAL_SEAT_REASON='seat0 is not available on the hosted runner'
-          else
-            export TRIAL_SEAT_REASON='no foreground console is available on the hosted runner'
-          fi
-          node --import tsx probe/released-onboarding.mjs codex 0.247.0 ubuntu signed-in-update
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
-        with:
-          name: signed-in-update-deb
-          path: ${{ runner.temp }}/onboarding-evidence
-          if-no-files-found: ignore
-          retention-days: 3
-  fedora:
+  el10:
+    strategy:
+      fail-fast: false
+      matrix: { image: ['docker.io/library/almalinux:10', 'docker.io/rockylinux/rockylinux:10'] }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -142,22 +48,24 @@ jobs:
           uid=$(id -u)
           node_bin=$(dirname "$(readlink -f "$(command -v node)")")
           cat > "$RUNNER_TEMP/Containerfile" <<EOF
-          FROM docker.io/library/fedora:44
-          RUN dnf install -y systemd dbus-broker polkit sudo python3 procps-ng util-linux curl tar gzip unzip which git xdg-utils xorg-x11-server-Xvfb && dnf clean all
+          FROM ${{ matrix.image }}
+          RUN rm -f /etc/systemd/system/systemd-logind.service && dnf install -y epel-release dnf-plugins-core && dnf config-manager --set-enabled crb
+          RUN dnf install -y systemd dbus-broker polkit sudo python3 procps-ng util-linux tar gzip unzip which git xdg-utils bubblewrap && dnf clean all
+          RUN mkdir -p /etc/systemd/system/polkit.service.d && printf '[Service]\nUser=\n' > /etc/systemd/system/polkit.service.d/proof.conf
           RUN dnf install -y /usr/bin/WebKitWebDriver || true
           RUN useradd --uid $uid --create-home --groups systemd-journal $USER \
             && printf '%s ALL=(ALL) NOPASSWD: ALL\n' $USER > /etc/sudoers.d/proof && chmod 440 /etc/sudoers.d/proof
           CMD ["/sbin/init"]
           EOF
           sudo podman build -q -t trial-fedora -f "$RUNNER_TEMP/Containerfile" "$RUNNER_TEMP"
-          sudo podman run -d --name trial --systemd=always \
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb; (Xvfb :97 -screen 0 1280x900x24 -ac >/dev/null 2>&1 &); sleep 2
+          sudo podman run -d --name trial --systemd=always -v /tmp/.X11-unix:/tmp/.X11-unix \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -v "$(dirname "$node_bin"):$(dirname "$node_bin"):ro" trial-fedora
           sudo timeout 60 podman exec trial sh -c 'until [ -S /run/systemd/private ]; do sleep 0.1; done'
           sudo timeout 180 podman exec trial systemctl is-system-running --wait || true
           sudo timeout 60 podman exec trial loginctl enable-linger "$USER"
           sudo timeout 180 podman exec trial systemctl start "user@$uid.service"
-          sudo podman exec trial sh -c 'command -v WebKitWebDriver || echo "no WebKitWebDriver in Fedora"'
-          sudo podman exec -d --user "$USER" trial Xvfb :97 -screen 0 1280x900x24
+          sudo podman exec trial sh -c 'command -v WebKitWebDriver || echo "no WebKitWebDriver here"'
           {
             for name in GITHUB_ACTIONS RUNNER_ENVIRONMENT RUNNER_TEMP GITHUB_WORKSPACE HOME USER DO_NOT_TRACK; do printf '%s=%s\n' "$name" "${!name}"; done
             printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$uid" "$uid"
@@ -172,7 +80,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: signed-in-update-rpm
+          name: signed-in-update-el10-${{ strategy.job-index }}
           path: ${{ runner.temp }}/onboarding-evidence
           if-no-files-found: ignore
           retention-days: 3
