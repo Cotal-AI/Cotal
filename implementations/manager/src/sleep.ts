@@ -1181,12 +1181,17 @@ export class ManagerSleep {
   }
 }
 
-/** What the caller reads when the agent did not agree to sleep. */
+/** The words the connectors use for a turn that runs. Pi names the state of its driver instead. */
+const TURN_RUNS = /\bturn\b.*\b(?:active|running|in flight)\b|^driver is (?:dispatching|streaming)$/;
+
+/** What the caller reads when the agent did not agree to sleep. The reason is the agent's own, so one
+ *  that names no running turn is passed on as it is. */
 export function quiesceRefusedText(name: string, reason: string): string {
-  if (reason.startsWith("holds workflow turn")) return `${name} ${reason}; it can sleep after it yields the turn`;
-  if (reason.startsWith("an owner's change") || reason === "owner command is in flight") return `${name} is taking a change from its owner; it can sleep once that is settled`;
-  if (reason.startsWith("Claude ") && reason !== "Claude turn is active") return `${name} cannot sleep now: ${reason}`;
-  return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
+  if (reason === "holding workflow turn") return `${name} holds a workflow turn; it can sleep after it yields the turn`;
+  if (reason === "turn pull in flight") return `${name} is asking whether a workflow turn is waiting for it; try again in a moment`;
+  if (reason.startsWith("an owner's change") || /^(?:an )?owner command is in flight$/.test(reason)) return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (TURN_RUNS.test(reason)) return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
+  return `${name} cannot sleep now: ${reason}`;
 }
 
 function interruptedExecution(record: AsleepSeatRecord, confirmedExit = false): StoppedExecution {

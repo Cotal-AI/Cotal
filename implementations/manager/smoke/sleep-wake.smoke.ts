@@ -40,6 +40,7 @@
 import assert from "node:assert/strict";
 import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, watch, writeFileSync, existsSync } from "node:fs";
@@ -48,6 +49,7 @@ import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
+import { controlEndpoint, startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -81,6 +83,7 @@ import {
   staticSlotKey,
   type AgentHandle,
   type Connector,
+  type ControlEndpoint,
   type ControlReply,
   type EpCaller,
   type LaunchSpec,
@@ -2221,6 +2224,46 @@ try {
       turnRelay.pendingForSeat = origPendingForSeat;
     }
 
+    // --- Cell 3b: What a caller reads when the agent refuses for a reason that is no turn ---
+    {
+      const seat = (mgr as unknown as { agents: Map<string, { control?: ControlEndpoint }> }).agents.get("sleeper-a")!;
+      const { control } = seat;
+      // The agent's side of the control socket, which answers with one reason of its own.
+      const refusedWith = async (reason: string | undefined): Promise<ControlReply | undefined> => {
+        const dirs: string[] = [];
+        const endpoint = controlEndpoint(staticSpace, "sleeper-a", dirs);
+        const server = startControlServer({ quiesced: false } as unknown as MeshAgent, endpoint, async () => ({}), reason === undefined ? {} : { onQuiesce: () => ({ ok: false, reason }) });
+        try {
+          if (!server.listening) await once(server, "listening");
+          seat.control = endpoint;
+          return await mgr!.sleep("sleeper-a");
+        } finally {
+          seat.control = control;
+          server.close();
+          discardLaunchArtifacts(dirs);
+        }
+      };
+      for (const [reason, sentence] of [
+        ["holding workflow turn", "sleeper-a holds a workflow turn; it can sleep after it yields the turn"],
+        ["turn pull in flight", "sleeper-a is asking whether a workflow turn is waiting for it; try again in a moment"],
+        ["the seat is stopping", "sleeper-a cannot sleep now: the seat is stopping"],
+        [undefined, "sleeper-a cannot sleep now: sleep quiesce is not supported by this connector"],
+        ["a Jcode turn is running", "sleeper-a is in a turn (a Jcode turn is running); it can sleep when the turn ends"],
+      ] as const) {
+        const reply = await refusedWith(reason);
+        check(`Cell 3b: a sleep refused with "${reason ?? "no sleep in this connector"}" says so and changes nothing`,
+          reply?.ok === false && reply.code === "LIFECYCLE_BLOCKED" && reply.outcome === "not-executed" && reply.error === sentence, reply);
+      }
+      check("a command of the owner is named as a change that is being taken, in the words of every connector",
+        ["an owner's change is in flight", "owner command is in flight", "an owner command is in flight"]
+          .every((reason) => quiesceRefusedText("a", reason) === "a is taking a change from its owner; it can sleep once that is settled"));
+      check("a running turn is named as one in the words of every connector, and nothing else is",
+        ["Claude turn is active", "Codex turn, approval, command or delivery is in flight", "a Hermes chat has a turn running or a message waiting", "an opencode turn is still in flight", "Pi turn is active", "driver is streaming", "driver is dispatching"]
+          .every((reason) => quiesceRefusedText("a", reason) === `a is in a turn (${reason}); it can sleep when the turn ends`) &&
+        ["the Jcode terminal view is open", "the Hermes bridge has not reported its turn state", "the Hermes gateway has background work that can start a turn", "driver is held", "opencode session is not ready"]
+          .every((reason) => quiesceRefusedText("a", reason) === `a cannot sleep now: ${reason}`));
+    }
+
     // --- Cell 4: Sleep a seat whose connector cannot continue its conversation ---
     const connectorCorePath = join(repoRoot, "extensions", "connector-core", "dist", "index.js");
     const stubSeatScript = `
@@ -3292,7 +3335,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 159;
+const EXPECTED_CHECKS = 166;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
