@@ -449,7 +449,9 @@ OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks l
 Cotal does not modify those locks.
 
 Before starting the server, the launcher opens an owner-private `.cotal/opencode-boot/<name>.<token>.log`.
-It records stdout and stderr until the TUI attaches, plus a startup failure diagnostic.
+It records stdout and stderr until the session handshake, plus a startup failure diagnostic.
+If OpenCode ends by itself after the handshake, the launcher adds one line with the exit code. The line also has the reason when the plugin ended the agent because OpenCode had unloaded it.
+Nothing else that the server writes after the handshake is kept.
 The file remains after exit, also once the agent's database is removed. Later launches use new files, so retrying does not overwrite the failed boot.
 The launcher prints the log's full path before boot output.
 Read it on the execution host when startup fails, correct any setup error, then launch again.

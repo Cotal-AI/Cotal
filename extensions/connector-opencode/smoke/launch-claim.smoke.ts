@@ -17,7 +17,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { OPENCODE_MODEL_MISSING, OPENCODE_READINESS_TIMEOUT_MS, OPENCODE_SIGNED_OUT, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "../src/startup.js";
+import { OPENCODE_MODEL_MISSING, OPENCODE_READINESS_TIMEOUT_MS, OPENCODE_SIGNED_OUT, OPENCODE_SLOW_START_NOTICE, OPENCODE_UNLOADED, opencodeBootTimeoutMs } from "../src/startup.js";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
 if (process.platform === "win32") skipSuite("launch-claim drives a POSIX stub opencode");
@@ -51,7 +51,12 @@ case "$1" in
       setTimeout(() => console.log("[cotal-session] stub-session"), 125000);' -- "$@"
     fi
     if [ -n "$STUB_DELAY" ]; then trap 'kill $! 2>/dev/null; exit 0' TERM; sleep "$STUB_DELAY" & wait; fi
-    echo "[cotal-session] stub-session"; trap 'kill $! 2>/dev/null; exit 0' TERM; sleep 600 & wait ;;
+    if [ -n "$STUB_ENDS" ]; then
+      echo "[cotal-session] stub-session"; sleep 1
+      echo "token-made-up-1"; echo "token-made-up-2" >&2
+      printf '%s\\n' "$STUB_ENDS" >&2; printf '%s\\n' "\${STUB_AFTER:-a made-up message}" >&2; : > "$STUB_SAID"; exit 1
+    fi
+    echo "[cotal-session] stub-session"; trap '[ -z "$STUB_ON_STOP" ] || echo "$STUB_ON_STOP" >&2; kill $! 2>/dev/null; exit 0' TERM; sleep 600 & wait ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -153,6 +158,30 @@ try {
     expect(code === 1 && last.endsWith("Read the boot log for the server's output.") && !refused.out().includes(reason) && logs.includes(reason), { code, last });
   });
 
+  await check("a server that ends after the handshake gets one line with the plugin's reason, and nothing else it said is kept", async () => {
+    const reason = `[cotal-connector] ${OPENCODE_UNLOADED}`, plain = "[cotal-connector] OpenCode ended after its Cotal session was ready (code 1)";
+    const ends = async (name: string, line: string, after?: string): Promise<Record<string, unknown>> => {
+      const before = new Set(readdirSync(bootDir)), saidFile = join(root, name);
+      const l = launch({ STUB_ENDS: line, STUB_SAID: saidFile, ...(after && { STUB_AFTER: after }) });
+      const code = await l.exited;
+      const log = readdirSync(bootDir).filter((f) => !before.has(f)).map((f) => readFileSync(join(bootDir, f), "utf8")).join("\n");
+      const last = (text: string): string | undefined => text.trimEnd().split("\n").at(-1);
+      return { name, code, said: existsSync(saidFile), log: last(log), shown: last(l.out()), leaked: /made-up|x{20}/.test(log + l.out()) };
+    };
+    const is = (got: Record<string, unknown>, line: string): void => expect(got.code === 1 && got.said === true && got.log === line && got.shown === line && got.leaked === false, got);
+    is(await ends("known", reason), `${plain}: ${OPENCODE_UNLOADED}.`);
+    is(await ends("inside another line", `made-up ${reason}`), `${plain}.`);
+    // The launcher looks at the last 4,096 characters: with this many behind it, half of the sentence is left.
+    is(await ends("cut in half", reason, "x".repeat(4_095 - reason.length / 2)), `${plain}.`);
+  });
+
+  await check("a stop that was asked for adds no line about an end, whatever the server says", async () => {
+    const l = launch({ STUB_ON_STOP: `[cotal-connector] ${OPENCODE_UNLOADED}` });
+    const up = await until(() => /\[cotal-serve\]/.test(l.out()), 8_000);
+    await stop(l);
+    expect(up && !l.out().includes("OpenCode ended after") && !l.out().includes("OpenCode exited before") && !l.out().includes(OPENCODE_UNLOADED), l.out());
+  });
+
   await check("OpenCode 1 starts past two minutes and reports the wait", async () => {
     expect(opencodeBootTimeoutMs(1) === 400_000 && opencodeBootTimeoutMs(2) === 120_000 && OPENCODE_READINESS_TIMEOUT_MS === 405_000, { readiness: OPENCODE_READINESS_TIMEOUT_MS });
     const slow = launch({ STUB_HEALTHY: "1" });
@@ -232,4 +261,4 @@ try {
 
 console.log(`\nopencode-launch-claim.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 12) process.exitCode = 1;
+if (failed > 0 || passed !== 14) process.exitCode = 1;
