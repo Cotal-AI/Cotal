@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','held','recover')][string]$Action)
+param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','held','watch','recover')][string]$Action)
 function Write-SetupStep([string]$Step) {
   try {
     $elapsed=[long]([DateTime]::UtcNow-[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()).TotalMilliseconds
@@ -457,13 +457,37 @@ public static class HeldFiles {
     '{"installed":false}'; Write-SetupStep 'return'; exit 0
   }
   $task = $owned.task
+  # What the service's launcher and everything it started have used so far. While nobody answers yet, setup compares two looks: a service
+  # that starts slowly uses the processor or the disk, and one that ended has no launcher any more.
+  if ($Action -eq 'watch') {
+    $desktop=Join-Path $root 'cotal-desktop.exe'
+    $rows=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate,KernelModeTime,UserModeTime,ReadTransferCount,WriteTransferCount)
+    $launcher=@($rows | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath,$desktop,[StringComparison]::OrdinalIgnoreCase) -and [string]$_.CommandLine -match '(^|\s)--daemon(\s|$)' } | Sort-Object CreationDate -Descending | Select-Object -First 1)
+    $run=$null; $cpu=[long]0; $bytes=[long]0
+    if ($launcher.Count -eq 1) {
+      $run="$($launcher[0].ProcessId)-$($launcher[0].CreationDate.ToUniversalTime().ToString('o'))"
+      $tree=[Collections.Generic.HashSet[int]]::new()
+      $null=$tree.Add([int]$launcher[0].ProcessId)
+      do {
+        $changed=$false
+        foreach($row in $rows) { if ($tree.Contains([int]$row.ParentProcessId) -and $tree.Add([int]$row.ProcessId)) { $changed=$true } }
+      } while($changed)
+      foreach($row in $rows) { if ($tree.Contains([int]$row.ProcessId)) { $cpu+=[long](($row.KernelModeTime+$row.UserModeTime)/10000); $bytes+=[long]($row.ReadTransferCount+$row.WriteTransferCount) } }
+    }
+    ConvertTo-Json -InputObject @{ instances=[int]$task.GetInstances(0).Count; run=$run; cpuMs=$cpu; bytes=$bytes } -Compress
+    Write-SetupStep 'return'; exit 0
+  }
   Write-SetupStep 'task-action'
   switch ($Action) {
     'disable' { $task.Enabled = $false; if ($task.Enabled) { throw 'The owned task did not become disabled.' } }
     'enable' { $task.Enabled = $true; if (!$task.Enabled) { throw 'The owned task did not become enabled.' } }
     'start' { if (!$task.Enabled) { throw 'The owned task is disabled.' }; if ($task.GetInstances(0).Count -eq 0) { $null = $task.Run($null) } }
   }
-  ConvertTo-Json -InputObject @{ installed=$true; enabled=[bool]$task.Enabled; instances=[int]$task.GetInstances(0).Count; receiptDigest=$owned.receiptDigest; unit=$name } -Compress
+  # Task Scheduler gives the service what is saved for this account, and this person's own value goes before the computer's. Empty where
+  # neither names a folder, and null where that can't be read.
+  $settings=$null
+  try { $settings=[string]@('User','Machine' | ForEach-Object { [Environment]::GetEnvironmentVariable('XDG_CONFIG_HOME',$_) } | Where-Object { $_ })[0] } catch { }
+  ConvertTo-Json -InputObject @{ installed=$true; enabled=[bool]$task.Enabled; instances=[int]$task.GetInstances(0).Count; receiptDigest=$owned.receiptDigest; unit=$name; settings=$settings } -Compress
 } catch {
   Write-SetupStep 'error'
   $message=$_.Exception.Message -replace '[\r\n\x00-\x1f]',' '

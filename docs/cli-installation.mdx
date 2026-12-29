@@ -274,7 +274,13 @@ If a program from the Cotal folder is still open, for example an editor that run
 The app relaunches after replacement. It shows **Restarting the background service**, then names
 the spaces that are starting. The update continues on its own. If a space fails to start, its
 row on **Home** says why. Linux packages from 0.224.7 update themselves through the package manager, as described below.
-There is no automatic rollback.
+On Windows, setup keeps the version before while it waits for the new one's background service. Setup installs the version before again and
+starts it when a new file is missing or damaged, or when the new service ends twice right after its start, does nothing for two minutes, or
+refuses setup's question for a minute. Cotal says so when it opens. A new service that is only slow counts as still starting: the new
+version stays, and setup deletes the one before without having had an answer. Cotal doesn't install a failed version by itself any more.
+**Try again** installs it all the same, and the next version installs as usual. If the computer restarts in the middle of an update, or something ends setup, the update is finished or taken back when
+you sign in to Windows again or open Cotal. Setup doesn't go back where the new version already saved something that the older one may not be able
+to read, where the background service was stopped before the update, or on the first update from a version without this. The Mac app has no automatic rollback.
 The app does not change a separately installed command line.
 
 Interactive commands print a one-line update notice on stderr from a daily cached registry check.
