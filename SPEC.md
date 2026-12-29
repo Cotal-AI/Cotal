@@ -9680,8 +9680,12 @@ them at its next cleanup after that share was given up, or after the name that h
 (§13.23, Lifetime). That needs no running Manager. A host that is down retires the names when it is back.
 An upload that never became a file opens for nobody. The service ends it at that cleanup too and removes
 its chunks as those of every ended upload, in the reference a little over an hour later. That hour
-starts again when the service does. Backups and older versions that the store's operator keeps are
-outside this rule.
+starts again when the service does. In the reference the chunks also have a latest end that no restart
+moves: an hour after the upload began and one second for every 256 KiB of its declared size. The first
+cleanup after it that finds neither a reservation nor a meta record for the digest removes them. A chunk
+that reaches the store after that removal opens for nobody either. The reference finds it by itself and
+removes it within about four days, or later when the service was down in that time. Backups and older
+versions that the store's operator keeps are outside this rule.
 
 **What goes along.** The whole session, every line, and nothing else: no permission mode, no extra
 folder, no tool list, no hook and no setting of the source computer. The new agent starts with what the
@@ -13591,6 +13595,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |
 | 2026-12-28 | **Deleting an unknown channel in a space without Auth writes no label row (§13.24).** When the purge removed nothing and the name has no label row, no row is written. A space with Auth is unchanged. |
 | 2026-12-28 | **A saved session moves to another computer of the same person (§13.6, §13.22, §13.23), additive.** The Manager cluster advances to revision 74 with `chat-receive` and `chat-send`, capability `manager.sessions.transfer`, minted where `manager.sessions.read` is. The session travels as one shared file of the `artifacts` endpoint, between two names that the space's host gives out for this transfer only and ends after 2 hours at the latest. What a name holds in the file service ends with it. The host refuses such a name for every other enrollment. The other commands and their digests are unchanged. |
 | 2026-12-28 | **Expired credential rows of the `artifacts` endpoint are removed (§13.1, §13.12).** Every renewal of that endpoint's serving credential left one ledger row and one key record for the life of the space, and each registration walked them all. A mint now purges the rows whose credential expired more than 24 hours ago, with the record of the row's key, unless that record is still needed to prune the key from the saved account claim; a barrier leaves rows more than 23 hours past out. No wire shape changes. A reader of an earlier release that treats every deletion in the family as corruption reports the purge marker as such for an hour after each purge, which is all the time beside a newer host that keeps renewing; its answer is then "unknown". |
