@@ -309,7 +309,7 @@ test("Linux unsupported says for each reason what is missing and what the person
     "no-systemd": /needs systemd and its systemctl tool.*couldn’t find both.*install the newest Cotal package/,
     "no-polkit": /needs polkit.*An administrator can install it/,
     "no-apt": /needs APT.*An administrator can install it/,
-    "no-dnf": /needs DNF.*An administrator can install it/,
+    "no-dnf": /needs DNF 4\.20 or newer.*install the newest Cotal package/,
     "unknown-format": /couldn’t tell how it was installed.*Install the newest Cotal package/,
   };
   assert.deepEqual(resultWords.unsupportedReasons, Object.keys(says), "every reason has its row here");
