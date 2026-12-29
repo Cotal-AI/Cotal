@@ -1,4 +1,5 @@
 import { runningAgentNamesInSpaces } from "../agents";
+import { changesOver } from "../app-update";
 import { codeOf, uncertain, unknownToService, type Answer, type Options } from "../lib/bridge";
 import { pause, within } from "../lib/pause";
 import { Store } from "../lib/store";
@@ -36,6 +37,7 @@ export interface ServiceState {
   readonly pickup?: { readonly reason: string };
 }
 
+const UPDATING = "Updating the background service…";
 const POLL_MS = 5_000;
 const ANSWER_MS = 15_000;
 const CHECK_MS = 5_000;
@@ -187,7 +189,11 @@ export class Service extends Store<ServiceState> {
     const { status: before } = this.get();
     this.moved("ready", before !== undefined && instanceOf(before) !== instanceOf(status));
     this.set({ phase: "ready", status, reading: n, starting: false, unsure: false, error: undefined, account: undefined, notice: undefined });
-    if (!this.older()) this.set({ pickup: undefined });
+    if (!this.older()) {
+      this.set({ pickup: undefined });
+      // However it got to this version, a try that failed before says nothing any more.
+      if (this.app.operations.of("service")?.label === UPDATING) this.app.operations.dismiss("service");
+    }
     this.bringUpToDate();
   }
 
@@ -234,9 +240,10 @@ export class Service extends Store<ServiceState> {
   /** The names of the agents that run now, or nothing when they can't be read. */
   agents(): string[] | undefined { return runningAgentNamesInSpaces(this.get().status ?? {}); }
 
-  /** After an app update the service still runs the version before. It is brought up to date once no agent would notice. */
+  /** After an app update the service still runs the version before. It is brought up to date once no agent would notice, and only where it
+   *  doesn't change over by itself: two of them at once make one fail. */
   private bringUpToDate(): void {
-    if (!this.older() || this.app.operations.busy("service") || Date.now() - this.refreshedAt < REFRESH_MS || this.agents()?.length !== 0) return;
+    if (!this.older() || changesOver(this.get().status) || this.app.operations.busy("service") || Date.now() - this.refreshedAt < REFRESH_MS || this.agents()?.length !== 0) return;
     this.refreshedAt = Date.now();
     void this.pickUp();
   }
@@ -246,22 +253,34 @@ export class Service extends Store<ServiceState> {
     const portrait = await this.app.bridge.request({ op: "service" }, { background: true }).then(readPortrait).catch(() => undefined);
     if (!portrait || portrait.identityKnown === false || portrait.availability === "absent") return;
     if (!portrait.own) return this.set({ pickup: { reason: "another-installation" } });
-    if (this.older() && this.agents()?.length === 0) await this.refresh();
+    // It began to by itself meanwhile. Should that come to nothing, it is asked then.
+    if (changesOver(this.get().status)) this.refreshedAt = -Infinity;
+    else if (this.older() && this.agents()?.length === 0) await this.refresh();
   }
 
   private refresh(again = false): Promise<void> {
-    return this.app.operations.run("service", { label: "Updating the background service…", failure: "Cotal couldn't finish updating its background service", again: error => void (uncertain(error) ? this.check() : this.refresh(true)) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: UPDATING, failure: "Cotal couldn't finish updating its background service", again: error => void (uncertain(error) ? this.check() : this.refresh(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
       if (again && await this.read({ signal }) && !this.older()) return;
       let reason: string | undefined;
       try {
         const { serviceRefresh } = await this.app.bridge.request({ op: "install", acceptsPending: true }, { signal }), refresh = serviceRefresh as { state?: unknown; reason?: unknown } | undefined;
         if (refresh?.state === "pending") reason = String(refresh.reason);
-      } catch (error) { if (codeOf(error) !== "SEATS_ACTIVE") throw error; reason = "agents-running"; }
+      } catch (error) {
+        if (codeOf(error) === "SEATS_ACTIVE") reason = "agents-running";
+        else if (await this.changedOver(signal)) return;
+        else throw error;
+      }
       await this.read({ signal });
       // The request has ended. Whether the service changed over is another matter, and its row says why it did not.
       if (this.older()) this.set({ pickup: { reason: reason ?? "unconfirmed" } });
     });
+  }
+
+  /** Whether the service got to this version by itself, or is on its way. It restarts for that, so its answer can take a moment. */
+  private async changedOver(signal: AbortSignal): Promise<boolean> {
+    try { await this.answer(signal); } catch { signal.throwIfAborted(); return false; }
+    return !this.older() || changesOver(this.get().status);
   }
 
   /** Set the service up where there is none, and start it where it is stopped. */

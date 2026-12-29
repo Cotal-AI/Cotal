@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { failureOf } from "../src/failures.ts";
-import { nothingSetUp, refused, settle, silent, started, VERSION, working, type Stage } from "./stage.ts";
+import { host, nothingSetUp, refused, settle, silent, started, VERSION, working, type Stage } from "./stage.ts";
 
 const NEXT = "0.231.0", MB = 1024 ** 2;
 const available = { phase: "available", version: NEXT };
@@ -330,6 +330,17 @@ test("an installed update waits for its service and then says it is done", async
   await settle();
   assert.deepEqual([it.app.update().progress, it.app.update().ended], [undefined, { text: `Updated to Cotal ${VERSION}.`, problem: false }]);
   assert.equal(it.app.home.get().surface.title, "This computer is connected");
+});
+
+test("an installed update is over on a computer without an agent app, and Home asks for one again", async context => {
+  const bare = working({ managers: [host("acme", { connectors: [] })] });
+  const it = await started(context, silent(), it => { it.commands.app_update_receipt = () => ({ attempt: "1", taken: "startup", result: installed }); });
+  assert.equal(it.app.home.get().surface.title, "Cotal is updating");
+  it.status = bare;
+  await it.app.service.read();
+  await settle();
+  assert.deepEqual([it.app.update().progress, it.app.update().ended], [undefined, { text: `Updated to Cotal ${VERSION}.`, problem: false }]);
+  assert.deepEqual([it.app.home.get().surface.title, it.app.home.get().surface.action?.label], ["Install an agent app", "Set up agent apps"]);
 });
 
 test("how an update ended can be put away, and the next outcome is shown again", async context => {
