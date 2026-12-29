@@ -3,6 +3,7 @@
 // endpoint-serve executor, deprovisioner, delivery, membership and connection-evictor profiles.
 // provision-permission-builders.ts re-exports each of them, so import paths are unchanged.
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
+import { mediatedChatPublishGrant } from "./subjects.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import { artifactIndexStreamNames } from "./artifact-index-stores.js";
@@ -601,7 +602,7 @@ export function boundaryPauserPermissions(space: string, pr: MintPrincipal, boun
  *  subscription — a leaked cred can't natively sniff the mixed pre-auth store. Honest blast radius
  *  (delivery-daemon.mdx): it can write any owner's `dlv` (the post-auth store agents trust); the future
  *  fan-out/reader cred split bounds that. */
-export function deliveryPermissions(space: string, pr: MintPrincipal, pluginChannelsEnabled = false): Record<string, unknown> {
+export function deliveryPermissions(space: string, pr: MintPrincipal, pluginChannelsEnabled = false, mediatedChannelPost = false): Record<string, unknown> {
   const p = spacePrefix(space);
   const CHAT = chatStream(space), INBOX = inboxStream(space), DLV = dlvStream(space);
   const PKV = `KV_${presenceBucket(space)}`, CHKV = `KV_${channelBucket(space)}`;
@@ -697,6 +698,7 @@ export function deliveryPermissions(space: string, pr: MintPrincipal, pluginChan
     // SPEC 13.1; NATS subject arity is exact, so the old two-token form is broker-denied on every
     // three-token write).
     `${p}.dinbox.*.*.*`, `${p}.dlv.*.*.*`,
+    ...(mediatedChannelPost ? [mediatedChatPublishGrant(space)] : []),
     // ctl.delivery control REPLIES ONLY (requests arrive on the sub below; the daemon only ever
     // m.respond()s to a requester's reply subject `ctl.delivery.<owner>.<actor>.reply.<n>`). Scoped to
     // the `.reply.>` leaf so the daemon can't publish to the request subjects themselves — tighter than a

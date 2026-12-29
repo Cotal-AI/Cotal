@@ -68,6 +68,8 @@ export interface RemoteManagerAuthorityRequest {
    * client. The host publishes exactly these after re-hashing and derives the registered surface;
    * arbitrary extra contracts are refused by closed artifact count/digest checks. */
   contractArtifacts?: unknown[];
+  /** Activate only, in response to the host's v1 capability-authorization advertisement. */
+  managerCapabilityAuthorizationVersion?: 1;
   identities: {
     supervisor: { id: string };
     executor: { id: string };
@@ -121,6 +123,8 @@ export interface RemoteManagerAuthorityMaterial {
   identities: RemoteManagerAuthorityRequest["identities"];
   /** Prepare returns the deterministic proof that the host will require on activate/renew. */
   nextRegistrationProof?: string;
+  /** An offer on prepare; a confirmation of the requested version on activate. */
+  managerCapabilityAuthorizationVersion?: 1;
   /** `prepare` returns the supervisor; `activate` returns serve+goal/session; `renew` may
    * return every credential. An absent key is absent authority, never an implicit fallback. */
   credentials: Partial<{

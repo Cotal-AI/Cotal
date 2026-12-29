@@ -1,4 +1,11 @@
-import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { piPackages } from "./pi-packages.js";
+
+let wrapTextWithAnsi: typeof import("@earendil-works/pi-tui").wrapTextWithAnsi;
+
+/** Reads Pi's wrapper. A component draws only after this. */
+export async function readyToWrap(): Promise<void> {
+  ({ wrapTextWithAnsi } = await piPackages().tui());
+}
 
 /**
  * Pi TUI component for static Cotal text.

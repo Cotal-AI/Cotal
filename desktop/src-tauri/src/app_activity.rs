@@ -155,6 +155,11 @@ impl Activity {
     pub(crate) fn reads_exited(&self) -> bool {
         self.0.lock().is_ok_and(|state| state.reads.iter().all(|read| read.job.empty()))
     }
+    /// Runs `work` unless an update is replacing the app, which can't begin before `work` has ended.
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn unless_replacing(&self, work: impl FnOnce()) {
+        if let Ok(state) = self.0.lock() { if !state.replacing { work(); } }
+    }
     pub fn show(&self, show: impl FnOnce()) -> Result<(), String> {
         let mut state = self.0.lock().map_err(|_| "App activity is unavailable.")?;
         if state.replacing { state.show_requested = true; } else { show(); }
@@ -324,6 +329,17 @@ mod tests {
         drop(duplicate);
         assert!(activity.request_names().unwrap().is_empty());
     }
+    #[test]
+    fn nothing_new_is_prepared_while_an_update_replaces_the_app() {
+        let (activity, mut prepared) = (Activity::default(), 0);
+        activity.unless_replacing(|| prepared += 1);
+        let replacement = activity.replace().unwrap();
+        activity.unless_replacing(|| prepared += 10);
+        drop(replacement);
+        activity.unless_replacing(|| prepared += 100);
+        assert_eq!(prepared, 101);
+    }
+
     #[test]
     fn admission_blocks_new_work_and_drains_existing_requests() {
         let activity = Activity::default();

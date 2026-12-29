@@ -32,7 +32,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 50;
+const EXPECTED_CELLS = 52;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -47,7 +47,6 @@ class MemoryStore implements SecretStore {
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
 const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error & { code?: string; outcome?: string }) => `${e.code ?? ""} ${e.outcome ?? ""} ${e.message}`);
-const notAuthorized = (command: string) => `permission-denied not-executed ${command}: not authorized`;
 const ANN = `u_${"ann".padEnd(26, "a")}`;
 const GIVES = ["describe", "put-begin", "put-chunk", "put-commit", "share", "unshare"];
 
@@ -105,9 +104,15 @@ async function run(kind: Kind): Promise<void> {
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
   await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
   if (kind === "a direct store") await bindReference(store, space, settings);
+  let localGrantReads = 0;
   handles.push(await startDeliveryService({
     context: { accountPublicKey: account.account.pub, lifecycleUid: "sharer-1" },
     space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, space), endpoints: [ARTIFACTS_ENDPOINT],
+    authorizeArtifacts: async ({ caller }) => {
+      if (caller.owner !== DEV_OWNER) return "allowed";
+      localGrantReads++;
+      return "denied";
+    },
   }));
   await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
 
@@ -143,6 +148,9 @@ async function run(kind: Kind): Promise<void> {
   await unshareArtifact(sharer, { digest: given.part.digest, ref: second.ref });
   const ended = await refusal(fetchArtifact(eve.ep, given.part.digest, { ref: second.ref }));
   cell("it ends a share it made, and the other share of the file stands", ended.startsWith("not-found not-executed") && await opens(ann, given.part.digest, given.part.ref), ended);
+  const unmarked = await agentOf("unmarked", DEV_OWNER, []);
+  const unmarkedPut = await refusal(putArtifact(unmarked.ep, randomBytes(200), meta));
+  cell("only a marked local lifecycle can store a file, without consulting the actor grant", unmarkedPut.startsWith("permission-denied not-executed") && localGrantReads === 0, unmarkedPut);
 
   // ---- what it cannot do ----
   const claims = decodeNatsJwt<{ exp: number; iat: number; nats: { pub: { allow: string[] }; sub: { allow: string[] } } }>(/[\w-]+\.[\w-]+\.[\w-]+/.exec(creds)![0]);
@@ -208,7 +216,7 @@ async function run(kind: Kind): Promise<void> {
   await closeFileSharer(main);
   const after = { put: await refusal(putArtifact(sharer, randomBytes(200), meta)), share: await refusal(shareArtifact(sharer, { digest: kept.digest, to: ann.who })), unshare: await refusal(unshareArtifact(sharer, { digest: given.part.digest, ref: given.part.ref })) };
   cell("once it is closed, a credential that has not expired stores, shares and ends nothing, over the connection that was open before",
-    after.put === notAuthorized("put-begin") && after.share === notAuthorized("share") && after.unshare === notAuthorized("unshare"), after);
+    Object.values(after).every(result => result.startsWith("permission-denied not-executed")) && localGrantReads === 0, after);
   cell("the file it gave before stays with its recipient, which can still end that share", await opens(ann, given.part.digest, given.part.ref) &&
     await refusal(unshareArtifact(ann.ep, { digest: given.part.digest, ref: given.part.ref })) === "ok" && (await refusal(fetchArtifact(ann.ep, given.part.digest, { ref: given.part.ref }))).startsWith("not-found"));
   const isClosed = (s: FileSharer) => openFileSharer(s, newIdentity()).then(() => false, (e: unknown) => e instanceof FileSharerRefused && e.code === "closed");

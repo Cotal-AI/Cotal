@@ -61,6 +61,8 @@ For files too large for a message, an authenticated space serves [artifacts](art
 
 An [endpoint](endpoints.mdx) advertises commands. For example, the Manager exposes commands to inspect, attach to, or stop an agent. A caller needs permission to invoke a command even if it can discover the endpoint.
 
+A deployment that enables the Manager's dedicated live ingress can start an agent or workflow on the caller's existing connection. The Manager verifies the caller's broker connection and active lifecycle, and reads the current right again before starting work. A helper still receives only what the starter can delegate from its base grant.
+
 The [wire specification](../SPEC.md) defines message formats, subjects, delivery rules, and authorization.
 
 ## Package boundaries [#package-layout]

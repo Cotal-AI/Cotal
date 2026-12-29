@@ -47,7 +47,7 @@ import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
 const releasedWorkspace = process.env.ARTIFACTS_RELEASED_WORKSPACE;
-const EXPECTED_CELLS = releasedWorkspace ? 48 : 47;
+const EXPECTED_CELLS = releasedWorkspace ? 51 : 50;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -121,9 +121,11 @@ try {
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
   await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
   await bindReference(store, space, settings);
+  let blockedLifecycle: string | undefined;
   const startService = () => startDeliveryService({
     context: { accountPublicKey: account.account.pub, lifecycleUid: `artdir-ctx-${Date.now()}` },
     space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+    authorizeArtifacts: async ({ caller }) => caller.lifecycleUid === blockedLifecycle ? "denied" : "allowed",
   });
   const start = async () => {
     const h = await startService();
@@ -133,15 +135,16 @@ try {
   handle = await start();
 
   const channel = "work.files";
+  const agentOwner = `u_${"a".repeat(26)}`;
   const uidOf = new Map<CotalEndpoint, string>();
   const agentOf = async (actor: string, read: string[], write: string[]) => {
     const uid = mintLifecycleUid();
-    const principal = { owner: DEV_OWNER, actor };
+    const principal = { owner: agentOwner, actor };
     await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid: uid }, { subscribe: [], allowSubscribe: read });
     const id = newIdentity();
     const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid: uid, allowSubscribe: read, allowPublish: write, capabilities: [ARTIFACTS_CAPABILITY] });
     const ep = new CotalEndpoint({ space, servers, creds, lifecycleUid: uid, channels: [], allowSubscribe: read, watchChannels: false, watchPresence: false, registerPresence: false,
-      card: { id: id.id, owner: DEV_OWNER, actor, name: actor, kind: "agent" } });
+      card: { id: id.id, ...principal, name: actor, kind: "agent" } });
     ep.on("error", () => {});
     endpoints.push(ep);
     await ep.start();
@@ -449,7 +452,7 @@ try {
     const receivedAt = Date.now();
     const held = issued.link as { url: string; headers: Record<string, string>; expiresAt: string };
 
-    const bobKey = principalKey(DEV_OWNER, "bob").key;
+    const bobKey = principalKey(agentOwner, "bob").key;
     await provisionerEp.commitAcl(bobKey, uidOf.get(bob)!, []);
     const denied = async (p: Promise<unknown>) => p.then(() => "ok", (e: { code?: string; message?: string; outcome?: string; details?: unknown }) =>
       JSON.stringify({ code: e.code, message: e.message, outcome: e.outcome, details: e.details }));
@@ -486,6 +489,35 @@ try {
       listedBefore && readBefore && /needs a client that downloads directly/.test(inlineBefore) && collapsed
         && bounded && stillHonoured === 206 && lapsed.status === 403 && lapsedBody === "the link has expired" && restored,
       { listedBefore, readBefore, inlineBefore, after, bounded, exp: claims.exp, receivedAt, stillHonoured, lapsed: lapsed.status, lapsedBody, restored });
+  }
+
+  // The hosted grant gate refuses new links and commits after the cut; the store honors an issued link.
+  {
+    const bytes = randomBytes(2000);
+    const file = await share(alice, bytes, "scope-cut.bin");
+    const reader = await agentOf("scope_reader", [channel], []);
+    const range = { digest: file.digest, channel, offset: 0, accept: ["link"] };
+    const issued = (await raw(reader, ARTIFACTS_FETCH_CHUNK_COMMAND, range)).link as { url: string; headers: Record<string, string> };
+    const staging = await beginFor(reader, bytes);
+    const finished = await beginFor(reader, bytes);
+    await fetch(finished.upload.url, { method: "PUT", headers: putHeaders(finished.upload.headers), body: bytes });
+    const receipt = await commit(reader, finished.uploadId);
+    blockedLifecycle = uidOf.get(reader)!;
+    try {
+      const after = await refusal(raw(reader, ARTIFACTS_FETCH_CHUNK_COMMAND, range));
+      const get = await fetch(issued.url, { headers: issued.headers });
+      check("a file scope cut refuses the next direct range while the issued one still works",
+        /permission-denied.*not-executed/.test(after) && get.status === 206 && sha(new Uint8Array(await get.arrayBuffer())) === file.digest,
+        { after, status: get.status });
+      const put = await fetch(staging.upload.url, { method: "PUT", headers: putHeaders(staging.upload.headers), body: bytes });
+      const refusedCommit = await commit(reader, staging.uploadId);
+      check("a file scope cut refuses commit after bytes land on an issued direct upload link",
+        put.ok && /permission-denied.*not-executed/.test(refusedCommit), { status: put.status, refusedCommit });
+      const retry = await commit(reader, finished.uploadId);
+      check("a file scope cut refuses an earlier direct commit receipt without claiming that nothing was stored",
+        receipt === "ok" && /permission-denied.*not-executed/.test(retry) && !/nothing was (stored|committed)/.test(retry) &&
+        sha((await fetchArtifact(alice, file.digest, channel)).bytes) === file.digest, { receipt, retry });
+    } finally { blockedLifecycle = undefined; }
   }
 
   // ---- a signed direct GET must end with the endpoint's serving credential ----
@@ -710,7 +742,7 @@ try {
     !/[?&]s=[A-Za-z0-9_-]{20}/.test(all) && !all.includes(`127.0.0.1:${settings.port}/o/`), { lines: daemonLog.length });
 
 } catch (e) {
-  check("the cell ran to completion", false, (e as Error).stack ?? String(e));
+  check("the cell ran to completion", false, e instanceof Error ? e.stack : e);
 } finally {
   for (const ep of endpoints) await ep.stop().catch(() => {});
   for (const nc of conns) await nc.close().catch(() => {});

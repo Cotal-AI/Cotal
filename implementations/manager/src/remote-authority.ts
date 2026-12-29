@@ -396,9 +396,9 @@ export function remoteManagerAuthorityRequest(
   state: RemoteManagerIdentityState,
   actor: string,
   operation: RemoteManagerAuthorityRequest["operation"],
-  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader" | "serveEpoch" | "keeper"> = {},
+  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader" | "serveEpoch" | "keeper" | "managerCapabilityAuthorizationVersion"> = {},
 ): RemoteManagerAuthorityRequest {
-  const { registrationProof, contractArtifacts, session, retirement, transferReader, serveEpoch, keeper } = coordinates;
+  const { registrationProof, contractArtifacts, session, retirement, transferReader, serveEpoch, keeper, managerCapabilityAuthorizationVersion } = coordinates;
   const requestId = `${operation}${mintLifecycleUid()}`;
   return {
     v: 1,
@@ -416,6 +416,7 @@ export function remoteManagerAuthorityRequest(
     ...(transferReader ? { transferReader } : {}),
     ...(serveEpoch !== undefined ? { serveEpoch } : {}),
     ...(keeper ? { keeper } : {}),
+    ...(operation === "activate" && managerCapabilityAuthorizationVersion === 1 ? { managerCapabilityAuthorizationVersion } : {}),
     identities: publicIdentities(state),
   };
 }

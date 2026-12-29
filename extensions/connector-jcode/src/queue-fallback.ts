@@ -151,7 +151,7 @@ export interface FallbackState {
   queuedTurnTierStopped: boolean;
   /** A bridge replacement owns the session; it redrives the durable batch itself. */
   reconnecting: boolean;
-  /** Startup has finished its readiness proof and post-join notice. */
+  /** Startup has finished its readiness proof and joined the mesh. */
   initialized: boolean;
   /** A live Harness client and session id are both held. */
   hasSession: boolean;

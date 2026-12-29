@@ -51,7 +51,7 @@ export async function requireCurrentServeTimeManager(
   args: ServeTimeManagerArgs,
   request: Pick<RemoteManagerAdminAuthorizationRequest, "space" | "actor" | "instanceId" | "managerLifecycleUid" | "identities" | "registrationProof" | "serveEpoch">,
   what: string,
-): Promise<void> {
+) {
   if (request.space !== args.space) throw new EpEnvelopeError("permission-denied", `${what} names space ${request.space}, not this host space ${args.space}`);
   requireManagerAuthorityHolder(
     args.managerAssignment !== undefined
@@ -60,7 +60,7 @@ export async function requireCurrentServeTimeManager(
     request.instanceId,
     `${what} needs manager scope "supervise"`,
   );
-  await assertCurrentManagerRegistration(request, request.serveEpoch, { ...args, owner: args.managerOwner }, what);
+  return assertCurrentManagerRegistration(request, request.serveEpoch, { ...args, owner: args.managerOwner }, what);
 }
 
 export async function authorizeRemoteManagerAdmin(args: ServeTimeManagerArgs & {

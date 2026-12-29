@@ -49,6 +49,7 @@ import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedR
 import type { HostedRun } from "./hosted-run.js";
 import { mintRunMediatorCreds } from "./plugin-channel-mode.js";
 import { startedBy } from "./run-resume-caller.js";
+import { liveManagerEffectCheck } from "./live-ingress.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -132,7 +133,7 @@ export interface RunHostingContext {
     driver: Identity; mediator: Identity;
   }) => Promise<{ driver: string; mediator: string }>;
   /** Signerless host: the closed first-run admission (`admitRemoteRun` on the issuing host). The
-   *  manager forwards only the served v1 request subject it rebuilt from the parsed context and the
+   *  manager forwards only the served v1 request subject and the
    *  run id it minted; the host resolves the issued caller and writes the admission. Separate from
    *  `renewRun`. Delegation to this registered host, not a proof of an arbitrary message. */
   readonly admitRun?: (args: { runId: string; subject: string }) => Promise<RunAdmission>;
@@ -170,9 +171,9 @@ const INTERRUPTED_RUN_RETRY_WINDOW_MS = 30 * 60 * 1000;
  *  the wait's length. */
 const MAX_LAUNCHING = 8;
 
-/** The request subject this host served, rebuilt from the parsed context: what a signerless host
- *  forwards to the issuing host, which re-parses it. */
+/** The actual request subject the issuing host must have observed, including any dedicated prefix. */
 export function servedRequestSubject(space: string, ctx: EpServeContext): string {
+  if (liveManagerEffectCheck(ctx)) return ctx.requestSubject!;
   const p = ctx.subject;
   return epRequestSubject(space, {
     route: p.route === "inst" ? { mode: "inst", instanceId: p.instanceId! } : { mode: p.route },
@@ -249,6 +250,8 @@ export class RunHosting {
     const runId = `run-${randomBytes(16).toString("hex")}`;
     // The launch slot is taken before the admission is written, so a start refused at the limit
     // writes nothing.
+    const check = liveManagerEffectCheck(ctx);
+    if (check) await check();
     const release = this.reserveLaunch(runId);
     try {
       const admission = await this.admit(ctx, runId);
@@ -397,11 +400,17 @@ export class RunHosting {
         `run-start binds a run to the caller's issued authority, and this request rode the legacy rail with none; re-mint the credential as an issuance and call on the versioned rail (SPEC 13.15, 14.8)`,
         [{ kind: EP_UNBOUND_CALLER_AUTHORITY, owner: caller.owner, actor: caller.actor, uid: caller.uid }],
       );
-    if (this.remote) return { admission: await this.admitRemote(this.ctx.admitRun!, ctx, runId), revoked: undefined };
+    const check = liveManagerEffectCheck(ctx);
+    if (this.remote) {
+      if (check) await check();
+      return { admission: await this.admitRemote(this.ctx.admitRun!, ctx, runId), revoked: undefined };
+    }
     if (auth === undefined) throw new EpEnvelopeError("unimplemented", "an open mesh admits no hosted run (SPEC 14.8)");
     const ref = { space: this.ctx.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
     const resolved = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: false }, (s) =>
       s.store.resolve(ref, s.sourceIsLive));
+    if (check && !importedIssuedPermitsSubject(resolved.evidence.permissions.publish, this.servedSubject(ctx)))
+      throw new EpEnvelopeError("permission-denied", "the caller's issuance has no dedicated request row", undefined, "not-executed");
     const admission: RunAdmission = {
       version: 1,
       space: this.ctx.space,
@@ -414,9 +423,12 @@ export class RunHosting {
       admittedAt: Date.now(),
       // Whether the starter's own spawns are bounded, decided now: an instrument's evidence expires
       // minutes after issue, and the run's spawns may come hours later.
-      ...(issuedSpawnerStanding(resolved.evidence) !== "bounded" ? { spawnExempt: true as const } : {}),
+      ...(!check && issuedSpawnerStanding(resolved.evidence) !== "bounded" ? { spawnExempt: true as const } : {}),
     };
-    await this.withAdmitter(runId, (kv) => createRunAdmission(kv, admission));
+    await this.withAdmitter(runId, async (kv) => {
+      if (check) await check();
+      return createRunAdmission(kv, admission);
+    });
     return { admission, revoked: undefined };
   }
 
@@ -429,7 +441,8 @@ export class RunHosting {
     const c = admission.caller;
     if (admission.runId !== runId || admission.endpoint !== this.ctx.endpoint || admission.space !== this.ctx.space ||
         admission.instanceId !== this.ctx.instanceId || !isIssuedCaller(c) || !isIssuedCaller(p.caller) ||
-        c.owner !== p.caller.owner || c.actor !== p.caller.actor || c.uid !== p.caller.uid || c.generation !== p.caller.generation)
+        c.owner !== p.caller.owner || c.actor !== p.caller.actor || c.uid !== p.caller.uid || c.generation !== p.caller.generation ||
+        (liveManagerEffectCheck(ctx) && admission.spawnExempt))
       throw new EpEnvelopeError("internal", `run ${runId}: the issuing host answered an admission for other coordinates; refused`);
     return admission;
   }

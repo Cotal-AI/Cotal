@@ -368,6 +368,7 @@ export class AgentInbox {
     // retain their classification through the dedupe above. DMs and role requests are unchanged.
     const historical = meta.historical || (meta.kind === "channel" && delivery.durable && Date.now() - m.ts > CHANNEL_CATCHUP_AGE_MS);
     const item = this.toInboxItem(m, meta.kind, historical);
+    if (meta.backlog && historical) item.backlog = true;
     if (notice) item.notice = notice;
     // A notice asks for nothing and answers nothing. A role request awaiting its take is recorded
     // as asked of us only once it is taken, since a refused take drops it unseen.

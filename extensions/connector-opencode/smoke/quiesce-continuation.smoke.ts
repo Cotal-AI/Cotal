@@ -36,7 +36,7 @@
  */
 import { spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,6 +48,7 @@ import { strict as assert } from "node:assert";
 import { CONTROL_PROTOCOL_VERSION, controlCall, CotalEndpoint, dmDurable, dmStream, LAUNCH_MATERIAL_ENV, mintLifecycleUid, presenceBucket, readLaunchMaterial, seedChannelRegistry, isReachable, type ControlEndpoint, type Presence } from "@cotal-ai/core";
 import { MeshAgent } from "@cotal-ai/connector-core";
 import { opencodeConnector } from "../src/extension.js";
+import { OPENCODE_UNLOADED } from "../src/startup.js";
 import { resolve1xSession } from "../src/session-continuation.js";
 import { activeSessionsOf, sessionRecordIdle } from "../src/native-idle.js";
 import { bootPlugin, bootPlugin2, deliverPrompt, disposeInProcess, fakeOpenCode2Context } from "./_boot-plugin.js";
@@ -1084,7 +1085,7 @@ case "$1" in
   serve)
     echo "[cotal-session] ses_launch_exit" >&2
     for i in $(seq 1 200); do
-      [ -f "$OC_TEST_VIEWER_STARTED" ] && exit 23
+      [ -f "$OC_TEST_VIEWER_STARTED" ] && { echo "[cotal-connector] ${OPENCODE_UNLOADED}" >&2; exit 23; }
       sleep 0.05
     done
     exit 24 ;;
@@ -1117,6 +1118,10 @@ esac
         viewerStarted: existsSync(viewerStarted), code: result?.[0],
         diagnostic: diagnostic.split("\n").find((line) => /^(?:\S*Error:|\[cotal-connector\])/.test(line)),
       });
+    const bootDir = join(root, ".cotal", "opencode-boot");
+    const endings = [diagnostic, ...readdirSync(bootDir).map((f) => readFileSync(join(bootDir, f), "utf8"))].map((text) => text.trimEnd().split("\n").at(-1));
+    check("the launcher's last line and the boot log's say why the serve behind a viewer ended",
+      endings.length === 2 && endings.every((line) => line === `[cotal-connector] OpenCode ended after its Cotal session was ready (code 23): ${OPENCODE_UNLOADED}.`), endings);
     if (!result) {
       child.kill("SIGKILL");
       await once(child, "exit");

@@ -19,7 +19,7 @@ export function isPlane3DeliveryFrame(value: unknown): value is Plane3DeliveryFr
   return isCotalMessage(value.msg) && value.msg.channel === value.channel;
 }
 
-function isCotalMessage(value: unknown): value is CotalMessage {
+export function isCotalMessage(value: unknown): value is CotalMessage {
   if (!isRecord(value)) return false;
   const routes = ["channel", "to", "toService"].filter((key) => key in value);
   if (routes.length !== 1 || typeof value[routes[0]!] !== "string") return false;

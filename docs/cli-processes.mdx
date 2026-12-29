@@ -1324,6 +1324,8 @@ to show the list and proceed without a question. Cotal reads the list once more 
 anything. If it differs from the list you saw, nothing is stopped or removed. Run the command again to
 review the current list. If no agent runs any more, there is nothing left to review: the space is removed,
 and the answer says that there was no agent to stop. A list that can't be read never counts as an empty one.
+On Linux, removing a space also ends the agents that a Manager of this space left running when it stopped. If one of
+them can't be ended, the command says so, and running it again tries once more.
 An agent that starts after that last check can still be stopped.
 
 Daemon status includes `agents`, a per-space local inventory read from each hosted Manager over its parent IPC channel. A `read` observation contains agent name, application, optional pinned model, folder, start time and running or exited state. An `unreadable` observation means the Manager did not answer, changed during the read or exceeded the response bound. It never means no agents. While the service is starting a Manager, its `unreadable` observation also carries `starting: true`: the Manager is not running yet, so there is nothing to read. A running Manager that did not answer has no `starting`. Text and JSON show the same observation. The read changes no seat or admission state and carries no prompts, credentials or console links.

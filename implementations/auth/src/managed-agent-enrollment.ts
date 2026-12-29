@@ -77,18 +77,28 @@ export async function resolveRemoteSpawner(args: {
    *  never observed. */
   takeObserved: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readAdmission: (runId: string) => Promise<RunAdmission | undefined>;
-}): Promise<{ parent: string; proof?: ParentAdmission; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
+}): Promise<{ parent: string; proof?: ParentAdmission; live?: { recheck(): Promise<void>; claim(): Promise<void> };
+  run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
   const r = args.request, command = admittingCommand(r);
   if (r.spawn === undefined) return { parent: principalKey(args.owner, r.actor).key };
   const parsed = parseEpSubject(r.spawn.served);
+  const dedicated = command === "spawn" && parsed?.plane === "request" && parsed.command === "live-spawn";
   if (!r.spawn.served.startsWith(`cotal.${r.space}.`) || parsed === null || parsed.plane !== "request" || parsed.endpoint !== "manager"
-    || parsed.command !== command || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
+    || (parsed.command !== command && !dedicated) || parsed.target !== null || (parsed.route === "inst" && parsed.instanceId !== r.instanceId))
     throw new EpEnvelopeError("permission-denied", `a hosted enrollment's spawn must name a manager ${command} request served on this instance`);
-  if (!(await args.takeObserved(r.spawn.served, r.target)))
+  if (!dedicated && !(await args.takeObserved(r.spawn.served, r.target)))
     throw new EpEnvelopeError("permission-denied", "the issuing host did not observe this spawn request within its window, or it was taken by another enrollment (SPEC 13.6)");
   const caller = parsed.caller;
   if (caller.owner !== args.owner)
     throw new EpEnvelopeError("permission-denied", "a helper is enrolled only for a spawn asked for by a caller of the manager's own owner");
+  if (dedicated) {
+    if (!args.liveAdmission || r.spawn.runId !== undefined || !isIssuedCaller(caller))
+      throw new EpEnvelopeError("permission-denied", "A dedicated spawn requires a live issued caller and cannot name a workflow driver.");
+    const live = await args.liveAdmission("live-spawn", r.spawn.served, args.owner);
+    return { parent: principalKey(caller.owner, caller.actor).key, live,
+      proof: { caller, occurrence: { kind: "issued-spawn", subject: r.spawn.served } } };
+  }
   // A transfer's name is no agent, so it records no parent admission to hand on.
   if (command !== "spawn") return { parent: principalKey(caller.owner, caller.actor).key };
   if (r.spawn.runId === undefined) return { parent: principalKey(caller.owner, caller.actor).key,
