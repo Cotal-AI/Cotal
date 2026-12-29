@@ -74,6 +74,15 @@ export function checkWidenInteractiveGrant(space: string, dir: string, check: (l
       afterCut !== first && occurrence(parent) === afterCut && !mayTag(agent));
     check("widen: an agent started after the cut may edit tags", mayTag(start(cut)));
   }
+  {
+    const root = person({ scope: withRole }), linked = person({ parent: `${owner}.${root.actor}` }), kept = occurrence(linked);
+    const unlinkedStart = () => String(thrown(() => start(linked))).includes("no recorded parent link"), before = unlinkedStart();
+    const error = thrown(() => widenInteractiveGrant(dir, next(linked, { scope: withRole }), linked));
+    const stored = JSON.parse(readFileSync(file(linked), "utf8"));
+    check("widen: a grant that names a parent gets wider with the same parent and keeps its occurrence", error === undefined &&
+      isDeepStrictEqual(stored.scope, withRole) && stored.parent === linked.parent && kept !== undefined && occurrence(linked) === kept);
+    check("widen: an agent of such a person has no recorded link, before and after", before && unlinkedStart());
+  }
 
   const refusals: [string, Partial<ActorRow>, Partial<ActorRow>?][] = [
     ["one channel out and another one in", { allowSubscribe: ["other"] }],
@@ -85,8 +94,9 @@ export function checkWidenInteractiveGrant(space: string, dir: string, check: (l
     ["the tool detail restriction added", { eventPayloads: false }],
     ["the tool detail restriction dropped", { eventPayloads: undefined }, { eventPayloads: false }],
     ["another lifecycle", { lifecycleUid: mintLifecycleUid() }],
-    ["a parent added", { parent: `${owner}.other` }],
-    ["a parent kept", { scope: withRole }, { parent: `${owner}.other` }],
+    ["a parent added", { scope: withRole, parent: `${owner}.other` }],
+    ["another parent", { scope: withRole, parent: `${owner}.another` }, { parent: `${owner}.other` }],
+    ["the parent taken away", { scope: withRole, parent: undefined }, { parent: `${owner}.other` }],
     ["a field it does not know", { scope: withRole, extra: true } as Partial<ActorRow>],
   ];
   for (const [what, change, first] of refusals) {
