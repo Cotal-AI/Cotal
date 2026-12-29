@@ -13,7 +13,7 @@
  * An upload too large to hold until its commit is written as it arrives: chunk `k` of group
  * `g` of upload `u` of digest `h` is the one message on `$O.<obj>.C.<h>.<u>.<g>.<k>`, and the meta record then
  * carries `upload: u`. Until that record is there, nothing reads those chunks, and the sweep removes the ones no
- * upload and no record names.
+ * upload and no record names. Each chunk carries when its upload ends at the latest ({@link UPLOAD_ENDS_HEADER}).
  *
  * Bytes are hashed BEFORE the meta record is written (S2): the meta record is the commit, and it is
  * written only for bytes this service hashed to the digest the caller declared. A crash between the
@@ -79,6 +79,17 @@ export function uploadChunkSubject(space: string, digest: string, uploadId: stri
   return uploadChunkFilter(space, digest, uploadId, Math.floor(index / UPLOAD_GROUP_CHUNKS)).slice(0, -1) + String(index % UPLOAD_GROUP_CHUNKS);
 }
 const UPLOAD_ID = /^[0-9a-f]{32}$/;
+/** On each chunk of an upload: when the upload ends at the latest, in Unix milliseconds. */
+export const UPLOAD_ENDS_HEADER = "Cotal-Upload-Ends";
+
+/** How often the search for chunks without a chunk 0 goes on to the next of the {@link UPLOAD_GROUP_CHUNKS} places in
+ *  a group. It has been at every place after three and a half days. */
+const UPLOAD_LOOK_MS = 75_000;
+/** How many places the first inventory after a start looks at. */
+const UPLOAD_LOOKS = 8;
+/** How many places one inventory looks at at most. The next one goes on after them, so none is left out, however late an
+ *  inventory comes. */
+const UPLOAD_LOOKS_AT_ONCE = 256;
 
 /** The stock meta subject for `digest`. */
 export function metaSubject(space: string, digest: string): string {
@@ -99,6 +110,9 @@ function digestOfChunkSubject(space: string, subject: string): string | undefine
   return m ? `sha256:${m[1]}` : undefined;
 }
 
+/** An upload the store holds, and the subject of the chunk that showed it. */
+interface UploadFound { digest: string; uploadId: string; subject: string }
+
 /** The headers of a write that lands only where nothing is yet. */
 const createOnly = () => { const h = headers(); h.set("Nats-Expected-Last-Subject-Sequence", "0"); return h; };
 
@@ -109,7 +123,11 @@ export class ArtifactObjects implements ArtifactStoreSpace {
   private sweeperJsm?: JetStreamManager;
   /** The upload that holds a digest's bytes, as its record said when it was last read. */
   private readonly keptUploads = new Map<string, string>();
-  constructor(private readonly nc: NatsConnection, private readonly space: string, private readonly sweeper: NatsConnection) {}
+  /** Uploads found by another chunk than chunk 0, with the subject of that chunk, until they are removed. */
+  private readonly headless = new Map<string, UploadFound>();
+  /** The last place the search for them has been at, counted from the clock's beginning; 0 before the first look. */
+  private looked = 0;
+  constructor(private readonly nc: NatsConnection, private readonly space: string, private readonly sweeper: NatsConnection, private readonly now: () => number = Date.now) {}
 
   private async manager(): Promise<JetStreamManager> {
     // `checkAPI: false`: the credential holds no account-info read beyond `$JS.API.INFO`, and needs none.
@@ -240,9 +258,11 @@ export class ArtifactObjects implements ArtifactStoreSpace {
   }
 
   /** Publish one chunk create-only. One already there must hold exactly these bytes. */
-  private async writeChunk(digest: string, index: number, chunk: Uint8Array, uploadId?: string): Promise<void> {
+  private async writeChunk(digest: string, index: number, chunk: Uint8Array, uploadId?: string, endsAt?: number): Promise<void> {
     const subject = uploadId === undefined ? chunkSubject(this.space, digest, index) : uploadChunkSubject(this.space, digest, uploadId, index);
-    try { await jetstream(this.nc).publish(subject, chunk, { headers: createOnly() }); }
+    const h = createOnly();
+    if (endsAt !== undefined) h.set(UPLOAD_ENDS_HEADER, String(endsAt));
+    try { await jetstream(this.nc).publish(subject, chunk, { headers: h }); }
     catch (e) {
       if (!isCasLoss(e)) throw e;
       const there = await this.readChunk(digest, index, uploadId);
@@ -266,9 +286,9 @@ export class ArtifactObjects implements ArtifactStoreSpace {
 
   /** Uploads written as they arrive. The delete side and the inventory use the sweeper connection. */
   readonly uploads: ArtifactStoreUploads = {
-    putBlock: async (digest, uploadId, index, bytes, guard) => {
+    putBlock: async (digest, uploadId, index, bytes, guard, endsAt) => {
       guard(`chunk ${index}`);
-      await this.writeChunk(digest, index, bytes, uploadId);
+      await this.writeChunk(digest, index, bytes, uploadId, endsAt);
     },
     holdsBlock: async (digest, uploadId, index) => {
       const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: uploadChunkSubject(this.space, digest, uploadId, index) });
@@ -281,13 +301,24 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     record: (digest) => this.provenRecord(digest),
     list: async () => {
       // The caller sends no other block before block 0 landed (`StagingLedger.write`) or after it is gone
-      // (`StagingLedger.ready`), so an upload that has any has it.
-      const prefix = `$O.${artifactBucket(this.space)}.C.`;
-      const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.0.0` });
-      return Object.keys(info.state.subjects ?? {}).flatMap((subject) => {
-        const [digest, uploadId] = subject.slice(prefix.length).split(".") as [string, string];
-        return /^[0-9a-f]{64}$/.test(digest) && UPLOAD_ID.test(uploadId) ? [{ digest: `sha256:${digest}`, uploadId }] : [];
-      });
+      // (`StagingLedger.ready`), so block 0 finds every upload but one with a block that was still on its way when the
+      // others were removed.
+      const found = await this.uploadsWith(0, 0);
+      // That one is found by any block. The names of all blocks are too many to ask for, so each look asks for those at
+      // one place of every group. The clock says which place, so a service that starts again does not begin anew.
+      const now = Math.floor(this.now() / UPLOAD_LOOK_MS);
+      // `looked` is ahead of the clock when that was set back: go on from the clock.
+      const from = this.looked === 0 ? now - UPLOAD_LOOKS : Math.max(Math.min(this.looked, now), now - UPLOAD_GROUP_CHUNKS);
+      this.looked = from;
+      for (const to = Math.min(now, from + UPLOAD_LOOKS_AT_ONCE); this.looked < to; this.looked++)
+        for (const u of await this.uploadsWith("*", (this.looked + 1) % UPLOAD_GROUP_CHUNKS)) this.headless.set(u.uploadId, u);
+      for (const { uploadId } of found) this.headless.delete(uploadId);
+      return [...found, ...this.headless.values()].map(({ digest, uploadId }) => ({ digest, uploadId }));
+    },
+    endsAt: async (digest, uploadId) => {
+      const m = await (await this.manager()).direct.getMessage(objectStoreStream(artifactBucket(this.space)), { last_by_subj: this.headless.get(uploadId)?.subject ?? uploadChunkSubject(this.space, digest, uploadId, 0) });
+      const at = m?.header?.get(UPLOAD_ENDS_HEADER) ?? "";
+      return /^\d{1,15}$/.test(at) ? Number(at) : undefined;
     },
     remove: async (digest, uploadId, guard) => {
       // The last group first, so what a cut-off removal leaves is still an upload with a block 0, which `list` finds.
@@ -302,12 +333,24 @@ export class ArtifactObjects implements ArtifactStoreSpace {
       // once, and none is sent after one that is gone (`StagingLedger.ready`). So each group before the last one holds
       // some, and the first empty one ends the upload.
       while ((await stored(uploadChunkFilter(this.space, digest, uploadId, last + 1))).length > 0) last++;
-      for (let group = last; group >= 0; group--) {
+      for (let group = Math.max(last, 0); group >= 0; group--) {
         guard("the upload purge");
-        await jsm.streams.purge(stream, { filter: uploadChunkFilter(this.space, digest, uploadId, group) });
+        // The last purge takes every group, so also a block that landed in one of them after its own purge.
+        await jsm.streams.purge(stream, { filter: uploadChunkFilter(this.space, digest, uploadId, group === 0 ? "*" : group) });
       }
+      this.headless.delete(uploadId);
     },
   };
+
+  /** The uploads that have a chunk at place `k` of `group`, or of any group. Names only. */
+  private async uploadsWith(group: 0 | "*", k: number): Promise<UploadFound[]> {
+    const prefix = `$O.${artifactBucket(this.space)}.C.`;
+    const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.${group}.${k}` });
+    return Object.keys(info.state.subjects ?? {}).flatMap((subject) => {
+      const [digest, uploadId] = subject.slice(prefix.length).split(".") as [string, string];
+      return /^[0-9a-f]{64}$/.test(digest) && UPLOAD_ID.test(uploadId) ? [{ digest: `sha256:${digest}`, uploadId, subject }] : [];
+    });
+  }
 
   /** Purge `digest`'s meta subject on the sweeper connection. The guard runs after the manager is
    *  ready and immediately before the purge request (E18). */
