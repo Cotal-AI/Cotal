@@ -54,6 +54,7 @@ import { installableApplications, withoutAgentApp } from "./manager-status.js";
 import { agentAppFailure } from "./account-state.js";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
+import { keepProgramCache } from "./program-cache.js";
 import { DISCONNECT_REVIEW_OLD_SERVICE, isDaemonSpaceName, SPACE_PATTERN, type ServiceDisconnectReview } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { stoppedMacDaemonFailure } from "./stopped-mac-daemon.js";
@@ -1007,10 +1008,10 @@ async function serve(args: ParsedArgs): Promise<void> {
   }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
   await confirmStart(running.paths, stopRequests);
+  if (home === undefined) void keepProgramCache(line => process.stderr.write(`${line}\n`));
   const ownership = observe();
   await new Promise<void>((resolve, reject) => {
-    let closed = false;
-    let stopWatching = () => {};
+    let closed = false, stopWatching = () => {};
     let recoveryTimer: ReturnType<typeof setInterval> | undefined;
     let recoveryBusy = false;
     if (observedLiveUpdater) {
