@@ -439,7 +439,9 @@ don't get their link back.
 `grantOccurrenceConfirmed(dir, row)` answers the question alone, without the lock, so don't write a grant
 because of it. Both throw when the occurrence can't be read. Leave the grant as it is then, and ask again later. After
 `written`, ask `grantOccurrenceConfirmed` once more: it stays false when the new occurrence could not be stored. A cut
-through `grantActor` and a revoke go on when the old occurrence can't be read or removed.
+through `grantActor` and a revoke go on when the old occurrence can't be read or removed. A cut of an attested
+managed agent stops with an error when that agent's own occurrence is missing or can't be read. Revoke
+the agent then.
 
 A grant can name the event channel of another person's agent and still give only the activity there,
 without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for

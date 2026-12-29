@@ -184,11 +184,13 @@ export async function checkWidenInteractiveGrant(space: string, dir: string, che
   {
     const parent = person(), agent = start(parent), blocked = [parent, agent].map(record);
     for (const path of blocked) { rmSync(path); mkdirSync(path); }
-    const cut = grantActor(dir, next(parent, { scope: ["run"] }), parent), stored = JSON.parse(readFileSync(file(parent), "utf8")) as ActorRow;
-    check("cut: an occurrence record that can't be removed holds up no cut of a person's grant", thrown(() => clearGrantOccurrence(dir, owner, parent.actor)) !== undefined &&
-      isDeepStrictEqual(stored.scope, ["run"]) && occurrence(cut) === undefined);
-    check("cut: nor a revoke of the grant or of an agent", revokeManagedActor(dir, owner, agent.actor) && findManagedActor(dir, owner, agent.actor) === undefined &&
-      revokeActor(dir, owner, parent.actor) && thrown(() => readFileSync(file(parent))) !== undefined);
+    const unremovable = blocked.every(path => thrown(() => rmSync(path, { force: true })) !== undefined);
+    const cut = thrown(() => grantActor(dir, next(parent, { scope: ["run"] }), parent));
+    check("cut: an occurrence record that can't be removed holds up no cut of a person's grant", unremovable && cut === undefined &&
+      isDeepStrictEqual(JSON.parse(readFileSync(file(parent), "utf8")).scope, ["run"]) && occurrence(parent) === undefined);
+    const revoked = [() => revokeManagedActor(dir, owner, agent.actor), () => revokeActor(dir, owner, parent.actor)].map(thrown);
+    check("cut: nor a revoke of the grant or of an agent", revoked.every(error => error === undefined) &&
+      findManagedActor(dir, owner, agent.actor) === undefined && thrown(() => readFileSync(file(parent))) !== undefined);
     const starter = person(), child = `agent${names + 1}`;
     blocked.push(record({ ...starter, actor: child }));
     mkdirSync(blocked[2]!);
