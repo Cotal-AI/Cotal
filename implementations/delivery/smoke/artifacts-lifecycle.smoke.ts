@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 55;
+const EXPECTED_CELLS = 57;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -607,6 +607,26 @@ try {
     const oneHourOn = await passAt(122);
     check("an upload of another daemon keeps its blocks until this one has held the lease for an hour without a break, also when it was seen before that; a new bind under the same hold does not start the hour again",
       seenFirst === 0 && whileAway === 0 && backAgain.every((n) => n === 0) && keptAway === 3 && oneHourOn === 1 && (await stored(awayDigest, onTheOther)) === 0, { seenFirst, whileAway, backAgain, keptAway, oneHourOn });
+
+    // An upload of this daemon, sent in part before the lease goes to another one and in part after it is back.
+    const acrossGap = async (seed: number, meanwhile: (uploadId: string) => Promise<unknown>) => {
+      const all = bytesOf(300_000, seed), digest = sha(all), uploadId = await beginLarge(alice, all.byteLength, digest);
+      const part = (seq: number) => large.putChunk(s)(ctx(alice, { uploadId, seq, data: Buffer.from(all.subarray(seq * 100_000, (seq + 1) * 100_000)).toString("base64") }));
+      await part(0);
+      await part(1);
+      await binder.quiesce("the lease goes to another daemon");
+      await meanwhile(uploadId);
+      s = scope();
+      await part(2);
+      return { digest, committed: await refusal(commitLarge(alice, uploadId)) };
+    };
+    const lost = await acrossGap(82, (uploadId) => sweepOnce({ space, objects, kv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: Date.now, holdsUpload: (id) => id !== uploadId }, longAgo));
+    check("an upload whose first blocks another daemon removed while it held the lease is refused at its commit, and no record names it",
+      /not-executed/.test(lost.committed) && /were removed while another files service/.test(lost.committed) && !(await metaPresent(lost.digest)), lost);
+    const intact = await acrossGap(83, async () => {});
+    if (intact.committed === "ok") await confirm(alice, "team.large", intact.digest);
+    check("an upload that lost no block while another daemon held the lease commits, and opens with the same bytes",
+      intact.committed === "ok" && sha(await fetchAll(bob, "team.large", intact.digest)) === intact.digest, intact);
 
     // A commit cut between its reservation and its record, by a daemon that is gone.
     const cutBytes = bytesOf(150_000, 64), cutDigest = sha(cutBytes), gone = randomUUID().replaceAll("-", "");
