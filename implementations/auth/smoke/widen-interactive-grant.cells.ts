@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { contractDigest, EpEnvelopeError, eventChannel, mintGeneration, mintLifecycleUid, type IssuedCaller } from "@cotal-ai/core";
 import { currentDisplayLabelGrant } from "../src/display-label-authority.js";
 import {
-  actorLedgerDir, assertWithinRunDelegation, findManagedActor, grantActor, InteractiveGrantNotWidened, ledgerRowFilename, revokeActor,
+  actorLedgerDir, assertWithinRunDelegation, exchangeScope, findManagedActor, grantActor, InteractiveGrantNotWidened, ledgerRowFilename, revokeActor,
   StoredGrantChanged, widenInteractiveGrant, withManagedGrantTransaction, type ActorRow,
 } from "../src/ledger.js";
 import { captureManagedParent } from "../src/managed-parent-edge.js";
@@ -53,6 +53,8 @@ export function checkWidenInteractiveGrant(space: string, dir: string, check: (l
     check("widen: the grant keeps its occurrence", kept !== undefined && occurrence(parent) === kept);
     check("widen: a running agent still may edit tags", mayTag(agent));
     check("widen: an agent of a workflow admitted before the change still may edit tags", mayTag(run));
+    check("widen: a new sign-in of the agents still carries the tag right",
+      [agent, run].every(row => isDeepStrictEqual(exchangeScope(dir, findManagedActor(dir, owner, row.actor)!, false), ["tags"])));
     check("widen: the agents get none of the new rights", !mayTag(agent, "other") && !mayTag(run, "other") &&
       isDeepStrictEqual([findManagedActor(dir, owner, agent.actor), findManagedActor(dir, owner, run.actor)], before));
     const relabeled = widenInteractiveGrant(dir, next(wider, { label: "New name" }), wider);
