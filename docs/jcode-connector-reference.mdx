@@ -552,8 +552,8 @@ stored in its event write-ahead log and does not republish records already ackno
 If Jcode checkpoints its journal, the connector validates the saved session snapshot and ends the
 interrupted event observations with `RUN_ERROR`. Open tool observations end before this error; this
 does not claim that their executions completed. The seat stays up while the next journal is absent,
-including during a long tool call. The reader keeps its previous cursor until it can read the new
-journal from its beginning. It does not reconstruct missing output from the snapshot. A tool result
+including during a long tool call. The reader then stands at the beginning of the next journal and
+reads it once Jcode writes it. It does not reconstruct missing output from the snapshot. A tool result
 whose start was not observed also ends the run with `RUN_ERROR`, not an invented tool start or an
 unpaired end. Like every published run error, both carry only the fixed message `run failed`: the
 connector's codes `jcode_journal_fold` and `jcode_tool_start_missing` do not leave the seat. On restart, open tools are restored from the event WAL.
@@ -579,9 +579,11 @@ block Jcode stores it in, Anthropic's signed thinking included. When the saved r
 continue what streamed, as after a provider retry, the streamed message ends and the saved text
 publishes as a message of its own. A provider call that fails after it streamed leaves no saved
 reply, so the turn's end ends its streamed message. A turn's run ends with `RUN_FINISHED`, or with
-`RUN_ERROR` when Jcode failed the turn, whether the seat or the attached TUI started it. A failure
+`RUN_ERROR` when Jcode failed the turn, whether the seat or the attached TUI started it. A turn that
+fails before any output, as when the model provider refuses the sign-in, publishes `RUN_STARTED` and
+`RUN_ERROR` at the failure. A failure
 that Jcode reports for the terminal's session counts even if Jcode never reported the session as busy.
-A delta that arrives while a checkpoint has left no journal waits until Jcode writes the next one. A delta journaled before a checkpoint is placed
+A delta that arrives while a checkpoint has left no journal streams at once. A delta journaled before a checkpoint is placed
 before it, also when the journal Jcode writes next has the inode number of the one it replaced, as
 ext4 can give it. Tool activity arrives when Jcode persists the
 tool-use and result blocks. User prompt text is not republished onto the event channel. The launcher sets
