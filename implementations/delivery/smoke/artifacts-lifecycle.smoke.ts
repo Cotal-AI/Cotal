@@ -32,7 +32,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
@@ -53,7 +53,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 64;
+const EXPECTED_CELLS = 65;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -271,6 +271,20 @@ try {
     const again = await refusal(st.commit());
     check("a commit that fails before its first write is refused unavailable, not-executed, and keeps the upload: the same commit goes through later",
       /"code":"unavailable"/.test(unanswered) && /not-executed/.test(unanswered) && nothing && charged === 1 && again === "ok" && (await metaPresent(st.digest)), { unanswered, nothing, charged, again });
+  }
+
+  // The broker stores the reservation, and its answer is lost: the commit has written, so it must not say it did not run.
+  {
+    const st = await stage(dave, bytesOf(5_000, 89), [5_000]);
+    const { o } = kv.reserve as unknown as { o: { js: Pick<JetStreamClient, "publish"> } };
+    const real = o.js;
+    let sent = 0;
+    o.js = { publish: async (...a) => { await real.publish(...a); sent++; throw new Error("the answer was lost"); } };
+    const lost = await refusal(st.commit());
+    o.js = real;
+    const stored = (await kv.reserve.get(principalDigestKey(st.digest, dave))) !== null, charged = verbs.staging.chargeOf(dave).uploads;
+    check("a commit whose reservation is stored but whose answer is lost does not answer not-executed, and ends the upload",
+      sent === 1 && stored && /the answer was lost/.test(lost) && !/not-executed/.test(lost) && charged === 0 && !(await metaPresent(st.digest)), { sent, stored, lost, charged });
   }
 
   // ---- E18: the serve fence at each write and reply, across a real quiesce ----
