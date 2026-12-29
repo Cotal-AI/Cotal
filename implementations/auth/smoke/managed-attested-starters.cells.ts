@@ -16,7 +16,7 @@ import { writeLiveRightsLedger, type LiveRight } from "../src/live-rights-record
 import { ask, credentialOf, ordinaryChild, reaches, scopeOf, type Credential, type Linked } from "./managed-attested-exchange.cells.js";
 import type { Issued } from "./managed-attested-exchange.http.js";
 import { attempt, attested, breakParent, continuity, tree, WIDE, type Tree } from "./managed-attested-narrow.cells.js";
-import { inner, must, precondition, type Cell, type Rig } from "./managed-attested-write.cells.js";
+import { inner, must, PARENT_SCOPE, precondition, type Cell, type Rig } from "./managed-attested-write.cells.js";
 
 const PERSON = `u_${"a".repeat(26)}`;
 const right = (action: "read" | "post", channel: string): LiveRight => ({ kind: "channel", action, channel });
@@ -154,6 +154,33 @@ export function managedAttestedStarterCells(r: Rig): Cell[] {
         ["until then it still starts a helper", () => must(started.ok, started.ok ? "" : started.error.message)],
         ["no admin on the way: a helper whose chain lost its person is refused", () => refused(orphan)],
       ]);
+    } },
+    { id: "L5", label: "the person's grant is written again at the same lifecycle and narrower: an agent and its helper with a channel outside it are refused at the exchange, and at the connect gate with the bearer they got before; an agent and its helper within it pass both; plugin channels off and on", run: async () => {
+      const t = tree(r), general = { allowSubscribe: ["general"], allowPublish: ["general"] };
+      const lead = attested(t.dir, t.space, t.parent, `f${t.child.actor}`, { scope: ["spawn", "run"], ...general });
+      const led = attested(t.dir, t.space, lead.row, `s${t.child.actor}`, { scope: ["run"], ...general });
+      const agents: Array<[string, Linked, boolean]> = [["the agent with a channel outside the new grant", childOf(t), false], ["its helper", grandOf(t), false],
+        ["the agent within the new grant", linked(t, lead), true], ["the helper of the agent within it", linked(t, led), true]];
+      const exchangeRefusal = async (f: Linked, plugins: boolean) => { const got = await ask(f, plugins); return got.ok ? undefined : got.error; };
+      const connectRefusal = async (f: Linked, plugins: boolean, got: Issued) => {
+        if (!got.ok) throw new Error(`fixture: no bearer was issued before the change: ${scopeOf(got)}`);
+        const connected = await attempt(() => ledgerAuthorizeConnect(f.dir, NO_AGENT_LINKS, async () => ({ enabled: plugins }))(got.token));
+        return connected.ok ? undefined : connected.error.message;
+      };
+      const issued: Array<{ who: string; f: Linked; fits: boolean; plugins: boolean; bearer: Issued }> = [];
+      for (const plugins of [false, true]) for (const [who, f, fits] of agents) {
+        const bearer = await ask(f, plugins), refusal = await connectRefusal(f, plugins, bearer);
+        precondition(refusal === undefined, `the connect gate did not admit ${who} before the change: ${refusal}`);
+        issued.push({ who: `plugin channels ${plugins ? "on" : "off"}: ${who}`, f, fits, plugins, bearer });
+      }
+      const narrowed = grantActor(t.dir, { owner: t.owner, actor: t.parent.actor, lifecycleUid: t.parent.lifecycleUid, scope: PARENT_SCOPE, ...general });
+      precondition(narrowed.lifecycleUid === t.parent.lifecycleUid, "the person's grant got another lifecycle");
+      const answers = (refusal: string | undefined, fits: boolean): void => fits ? must(refusal === undefined, `refused: ${refusal}`)
+        : must(refusal?.includes("exceeds its spawner's CURRENT grant") === true, refusal === undefined ? "it was admitted" : `refused for another reason: ${refusal}`);
+      await inner("L5", 16, issued.flatMap(({ who, f, fits, plugins, bearer }): Array<[string, () => Promise<void>]> => [
+        [`${who}: the exchange ${fits ? "issues" : "refuses"}`, async () => answers(await exchangeRefusal(f, plugins), fits)],
+        [`${who}: the connect gate ${fits ? "admits" : "refuses"} the bearer issued before`, async () => answers(await connectRefusal(f, plugins, bearer), fits)],
+      ]));
     } },
   ];
 }
