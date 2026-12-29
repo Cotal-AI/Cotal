@@ -3,7 +3,7 @@ import {
   appendRequestLog, ChannelTagStoreUnavailable, policyLogFits, readRequestLog, type LogBinding, type RequestLogHistory,
 } from "./channel-tag-log-broker.js";
 import {
-  finished, policyHeadDocuments, type Built,
+  finished, policyHeadDocuments, policyTransition, type Built,
 } from "./channel-tag-policy-head.js";
 import type { RegistrationHead } from "./channel-tag-store.js";
 import { parsePolicyChangeDocument, policyDocumentLocator, policyDocumentName, readPolicyChangeDocument } from "./policy-change-document.js";
@@ -93,11 +93,13 @@ export async function writePolicyHead(store: PolicyHeadStore, input: { reads: Po
     if (documents === "unavailable") return { status: "unavailable" };
     const built = input.build(head, documents);
     if (built.status !== "next") return built;
-    if (!policyLogFits(store.log, history, built.head)) return { status: "full" };
+    const kind = policyTransition(head, built.head);
+    if (kind === undefined) throw new Error("ChannelTagTransitionUnproved: invalid policy successor");
+    if (!policyLogFits(store.log, history, built.head, kind)) return { status: "full" };
     if (await proveBuiltDocuments(store, head, built) !== "proved") return { status: "unproved" };
     const id = randomUUID();
     let result: Awaited<ReturnType<typeof appendRequestLog>>;
-    try { result = await appendRequestLog(store.log, history, built.head, { kind: "policy", epoch: store.log.epoch }, id); }
+    try { result = await appendRequestLog(store.log, history, built.head, { kind, epoch: store.log.epoch }, id); }
     catch (error) { if (error instanceof ChannelTagStoreUnavailable) return { status: "unavailable" }; throw error; }
     const written = { incarnation: store.log.placement.incarnation, sequence: (history.points.at(-1)?.seq ?? 0) + 1 };
     if (result === "landed") return { status: "landed", head: built.head, position: written };

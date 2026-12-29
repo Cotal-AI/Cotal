@@ -6,7 +6,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { continueOriginalChannelTagEntry, enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
-import { decide, fixture, fixtureAudit, memberKey, openConnection, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, fixtureAudit, memberKey, nextRevision, oneEndRetainedBytes, openConnection, operationId, person, pin, policyModule, previousRevision, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assignment } from "./channel-tag-decision-effects.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
@@ -25,9 +25,6 @@ import { joinedPriorCells } from "./_channel-tag-joined-prior.js";
 import { joinedScopedCells } from "./_channel-tag-joined-scoped.js";
 import { joinedContractCells } from "./_channel-tag-joined-contract.js";
 import { joinedLostAckCells } from "./_channel-tag-joined-lostack.js";
-
-const previousRevision = "9007199254740992";
-const nextRevision = "9007199254740994";
 
 const submit = (f: Fixture, transportId: string, operation = operationId) => enterChannelTagWrite(f.authority, {
   requester: person, transportId, raw: new TextEncoder().encode(JSON.stringify({ form: "submit", operationId: operation,
@@ -266,7 +263,7 @@ async function typedReplay(broker: HostedAuthFixture, account: HostedAuthAccount
 
 async function collisionAndReserve(broker: HostedAuthFixture, account: HostedAuthAccount, sameKey: boolean, bytes: boolean) {
   const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192,
-    ...(bytes ? { maxRetainedBytes: 66000 } : { maxRetainedMessages: 9 }) });
+    ...(bytes ? { maxRetainedBytes: oneEndRetainedBytes(account.space, 66_000, 8192) } : { maxRetainedMessages: 10 }) });
   try {
     assert(policyModule && f.pinnedStore);
     const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
@@ -357,7 +354,7 @@ async function collisionAndRevision(broker: HostedAuthFixture, account: HostedAu
 }
 
 async function recoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const limit of [{ maxRetainedMessages: 9 }, { maxRetainedBytes: 66000 }]) {
+  for (const limit of [{ maxRetainedMessages: 10 }, { maxRetainedBytes: oneEndRetainedBytes(account.space, 66_000, 8192) }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register();
