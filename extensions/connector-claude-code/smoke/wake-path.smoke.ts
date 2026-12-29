@@ -459,7 +459,7 @@ try {
     read.includes("dm-read") && JSON.parse(refused.stdout || "{}").decision === "block" && agent.status === "idle" && !gate.exportState().turnOpen,
     { said: refused.stdout, status: agent.status, gate: gate.exportState().turnOpen });
   const nothing = (await inboxSpec.run(agent, agent.config, {})).text;
-  check("an empty inbox names the message the last read returned", nothing.includes(`Your last cotal_inbox read returned 1 message (${readId}).`), nothing);
+  check("an empty inbox names the message the last read cleared", nothing.includes(`Your last cotal_inbox read cleared 1 message (${readId}).`), nothing);
   await dmOtto("dm-late: comes while that prompt is still open");
   await waitFor("the late message to buffer", () => stillPending("dm-late"));
   answerSubmit();

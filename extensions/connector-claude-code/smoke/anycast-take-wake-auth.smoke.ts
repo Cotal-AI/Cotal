@@ -4,7 +4,8 @@
  * in a batch notice, on channel activation and on the retry after a failed push, and a hook that takes
  * and shows the held requests pushes no notice for them on top of the frame that shows them. A frame
  * whose take was refused chooses again, a run turn that lands during the take waits for the next
- * frame when it no longer fits, and a Stop wakes no turn for a request waiting out its retry.
+ * frame when it no longer fits, and a Stop wakes no turn for a request waiting out its retry. A wake
+ * prompt that is refused while a request's take is undecided leaves the request its own wake later.
  *
  * Run: pnpm smoke:claude-anycast-take-wake:auth   (needs `nats-server` on PATH; local-only)
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-claude-code/smoke/mutations/anycast-take-wake-auth.json
@@ -28,7 +29,7 @@ import {
   setupSpaceStreams,
   takeServeFilter,
 } from "@cotal-ai/core";
-import { MeshAgent } from "../../connector-core/dist/index.js";
+import { MeshAgent, cotalToolSpecs } from "../../connector-core/dist/index.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { createClaudeHandle, createWakePolicy, HOOK_CONTEXT_CHARS, type WakePolicy } from "../src/hooks.js";
 
@@ -129,7 +130,7 @@ try {
   check("3b and its takes push no notice on top of it", notices.length === 0, notices);
 
   // The cells below give each case a seat of its own, with its own hook handle and wake policy.
-  const seat = async (name: string, role: string) => {
+  const seat = async (name: string, role: string, byCommand = false) => {
     const ident = newIdentity();
     const uid = mintLifecycleUid();
     const creds = await provisionAgent(mgr, auth, ident, { subscribe: [], allowSubscribe: [], allowPublish: [], role, lifecycleUid: uid });
@@ -140,16 +141,16 @@ try {
     await until(() => a.connected, 10_000);
     const pushed: string[] = [];
     let policy: WakePolicy | undefined;
-    const handle = createClaudeHandle({ surfaced: (items) => policy?.surfaced(items) });
-    policy = createWakePolicy(a, async (params) => { pushed.push(String(params.content)); });
+    const handle = createClaudeHandle({ surfaced: (items) => policy?.surfaced(items), refused: () => policy?.refused() });
+    policy = createWakePolicy(a, async (params) => { pushed.push(String(params.content)); }, () => {}, () => byCommand ? async (text) => { pushed.push(text); } : undefined);
     stops.push(() => policy?.stop());
     policy.setChannelActive(true);
     // One hook frame and its delivered verdict; the context the frame injected.
-    const frame = async (event: string): Promise<string> => {
-      const e = { hook_event_name: event };
-      const reply = (await handle.handle(a, e)) as { hookSpecificOutput?: { additionalContext?: string } };
+    const frame = async (event: string, prompt?: string): Promise<string> => {
+      const e = { hook_event_name: event, prompt };
+      const reply = (await handle.handle(a, e)) as { decision?: string; hookSpecificOutput?: { additionalContext?: string } };
       handle.onReply(e, true);
-      return reply.hookSpecificOutput?.additionalContext ?? "";
+      return reply.decision ?? reply.hookSpecificOutput?.additionalContext ?? "";
     };
     return { agent: a, id: `${DEV_OWNER}.${ident.id}`, pushed, frame };
   };
@@ -191,21 +192,50 @@ try {
   watch5.unsubscribe();
   await watchNc.flush();
 
-  // ── 6. a request held through a retry wait does not wake a stopped session ────────────────
+  // ── 6. a wake prompt refused while a take is undecided ────────────────────────────────────
+  // The request arrives during a turn, and its first take is held back or answered with a busy daemon. The agent's own read gives up on it, so
+  // nothing can be handed over when the wake prompt of that turn comes.
+  console.log("[6] a role request whose take is undecided when its wake prompt is refused gets a wake of its own later");
+  const undecided = async (name: string, first: (real: () => Promise<unknown>) => Promise<unknown>) => {
+    const s = await seat(name, `${name}role`, true);
+    await s.frame("UserPromptSubmit", "a person's words");
+    await sender.anycastAttributed(`${name}role`, `request for ${name}`);
+    await until(() => s.pushed.length === 1);
+    const held = (s.agent as unknown as { inboxState: { gated: { take: () => Promise<unknown> }[] } }).inboxState.gated[0]!;
+    const real = held.take.bind(held);
+    let asked = false;
+    held.take = () => { if (asked) return real(); asked = true; return first(real); };
+    const read = await cotalToolSpecs(s.agent.config, "claude-code").find((spec) => spec.name === "cotal_inbox")!.run(s.agent, s.agent.config, {});
+    await s.frame("Stop");
+    const refusedWake = await s.frame("UserPromptSubmit", s.pushed[0]);
+    return { frame: s.frame, pushed: s.pushed, read: read.text, refusedWake };
+  };
+  let decide = (): void => {};
+  const late = await undecided("cc_late", (real) => new Promise<void>((resolve) => { decide = resolve; }).then(real));
+  decide();
+  await until(() => late.pushed.length === 2, 4_000);
+  check("6a a take that is decided after the refusal wakes the agent, and the turn shows the request",
+    !late.read.includes("request for") && late.refusedWake === "block" && late.pushed.length === 2 && (await late.frame("UserPromptSubmit", late.pushed[1])).includes("request for cc_late"), late);
+  const busy = await undecided("cc_busy", async () => ({ taken: false, drop: false, reason: "daemon-busy", detail: "the delivery daemon is busy" }));
+  await until(() => busy.pushed.length === 2, 14_000);
+  check("6b a daemon that was busy at the refusal wakes the agent once it may be asked again, and the turn shows the request",
+    !busy.read.includes("request for") && busy.refusedWake === "block" && busy.pushed.length === 2 && (await busy.frame("UserPromptSubmit", busy.pushed[1])).includes("request for cc_busy"), busy);
+
+  // ── 7. a request held through a retry wait does not wake a stopped session ────────────────
   // Last, because it stops the daemon. The session answers every push with a turn: a prompt
   // frame, then Stop.
-  console.log("[6] Stop wakes no turn for a role request waiting out a take nobody could decide");
+  console.log("[7] Stop wakes no turn for a role request waiting out a take nobody could decide");
   const looped = await seat("cc_looped", "loopedrole");
   await daemon.releaseDeliveryLease(0, lease).catch(() => {});
   await daemon.stop();
   await sender.anycastAttributed("loopedrole", "held while the daemon is down");
   await until(() => looped.agent.inboxWake() === 1);
   await until(() => looped.pushed.length === 1, 4000);
-  const frame6 = await looped.frame("UserPromptSubmit");
+  const frame7 = await looped.frame("UserPromptSubmit");
   await looped.frame("Stop");
   await sleep(300);
-  check("6a the frame shows nothing of the held request", !frame6.includes("held while the daemon is down"), frame6);
-  check("6b the Stop after it pushes no notice, so no new turn starts", looped.pushed.length === 1, looped.pushed);
+  check("7a the frame shows nothing of the held request", !frame7.includes("held while the daemon is down"), frame7);
+  check("7b the Stop after it pushes no notice, so no new turn starts", looped.pushed.length === 1, looped.pushed);
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {

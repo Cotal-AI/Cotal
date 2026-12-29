@@ -357,7 +357,7 @@ function emptyInboxNote(read: readonly string[], hook: { count: number; event: s
   if (!read.length && !hook) return undefined;
   const messages = (count: number) => `${count} message${count === 1 ? "" : "s"}`;
   return ["No unread messages remain.",
-    ...(read.length ? [`Your last cotal_inbox read returned ${messages(read.length)} (${read.length > READ_IDS_NAMED ? "the last ones: " : ""}${read.slice(-READ_IDS_NAMED).join(", ")}).`] : []),
+    ...(read.length ? [`Your last cotal_inbox read cleared ${messages(read.length)} (${read.length > READ_IDS_NAMED ? "the last ones: " : ""}${read.slice(-READ_IDS_NAMED).join(", ")}).`] : []),
     ...(hook ? [`The most recent confirmed Claude Code hook handoff carried ${messages(hook.count)} as additionalContext (${hook.event}).`] : []),
     "This is a delivery receipt, not a new message."].join(" ");
 }
@@ -1142,6 +1142,9 @@ export function createWakePolicy(
       for (const item of items) announced.delete(item);
     },
     refused(): void {
+      // The refused prompt handed nothing over, so an item it announced that can't be read yet, a role request whose take is undecided, is
+      // announced again once it can.
+      for (const item of agent.inboxPending("automatic")) announced.delete(item);
       // A message that came after the refusal, while the command was still open, was left to that command's prompt. Look again once it is answered.
       if (commandWakeOpen) commandWakeRetry = true;
     },
