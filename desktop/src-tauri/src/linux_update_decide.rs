@@ -153,8 +153,9 @@ pub(crate) fn pause_word(success: bool, output: &[u8]) -> &'static str {
 /// Why a request to the system updater did not succeed, closed. The window reads only the word it maps to.
 pub enum RequestError { Unpackaged, Unsupported(&'static str), Refused, Spawn, Exit, Lost }
 
-/// How `systemctl start` ended. Status 4 says that the system did not allow the start, so no unit ran: nobody entered an
-/// administrator's password, or its rules say no. Any other failure can have come after the unit started.
+/// How `systemctl start` ended. Status 4 says that the system did not take the start, so no unit ran: mostly nobody entered an
+/// administrator's password, or its rules say no. A start during a shutdown ends the same way (systemd,
+/// `translate_bus_error_to_exit_status` in src/systemctl/systemctl-util.c). Any other failure can have come after the unit started.
 pub fn start_end(code: Option<i32>) -> Result<(), RequestError> {
     match code { Some(0) => Ok(()), Some(4) => Err(RequestError::Refused), _ => Err(RequestError::Exit) }
 }

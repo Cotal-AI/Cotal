@@ -892,7 +892,7 @@ test("Linux: Cancel in the password question says that nothing was changed, and 
     it.commands.app_update_apply = asks;
     it.replies["update-policy"] = { policy: "off", schedule: "scheduled" };
   }, "linux");
-  const refused = "The update didn’t start, because an administrator has to approve it. Nothing was changed.", offer = row(it).summary;
+  const refused = "The update didn’t start, and nothing was changed. If the system asks for a password, it needs an administrator’s.", offer = row(it).summary;
   const press = async () => { it.app.updateStep("update"); await settle(); };
   const end = async (error?: Error) => { const [last] = ends; ends = []; last!(error); await settle(); };
   await press();
@@ -908,7 +908,7 @@ test("Linux: Cancel in the password question says that nothing was changed, and 
 
   it.replies["update-policy"] = new Lost("request-refused");
   await it.app.updates.setPolicy(true);
-  assert.deepEqual([it.app.updates.get().unconfirmed, it.app.update().policy.on], ["Automatic updates weren’t changed, because an administrator has to approve that.", false]);
+  assert.deepEqual([it.app.updates.get().unconfirmed, it.app.update().policy.on], ["Automatic updates weren’t changed. If the system asks for a password, it needs an administrator’s.", false]);
 });
 
 test("Linux: the system updater's own words and choices are used", async context => {
