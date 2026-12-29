@@ -23,7 +23,7 @@ import { openConnectReader } from "../src/connect-reader.js";
 import { registryStores } from "../src/lifecycle-registry.js";
 import { ensureRootCredential } from "../src/root-credential.js";
 import { dataAccountAuth } from "../src/store.js";
-import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeAgentExchange, ledgerAuthorizeConnect, grantManagedActor, newActorToken, revokeManagedActor, withManagedGrantTransaction, type ActorRow } from "../src/ledger.js";
+import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeAgentExchange, ledgerAuthorizeConnect, grantManagedActor, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction, type ActorRow } from "../src/ledger.js";
 import { NO_AGENT_LINKS } from "../src/agent-link-reader.js";
 import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
@@ -423,6 +423,27 @@ export function managedAttestedExchangeCells(r: Rig): Cell[] {
       const got = await exchange(t, ordinary.row, ordinary.actorToken, false);
       precondition(got.ok, "the ordinary child was not admitted");
       if (got.ok) must(got.value.scope.every(s => ordinary.row.scope.includes(s)), "the ordinary child's exchange returned a scope beyond its own row");
+    } },
+    { id: "E7", label: "through POST /exchange and the connect gate: when the person at the top of the chain is gone, a helper below is refused at its next exchange, and at the connect gate with a bearer it got before; a helper of a person who is still there passes both", run: async () => {
+      const gone = tree(r), there = tree(r);
+      const helper = (t: Tree): Linked => ({ ...treeChild(t), row: t.grand, token: t.grandToken });
+      const connects = (f: Linked, bearer: ValidatedUserToken) => attempt(() => ledgerAuthorizeConnect(f.dir, NO_AGENT_LINKS)(bearer));
+      const issued = async (f: Linked): Promise<ValidatedUserToken> => {
+        const got = await ask(f, false);
+        if (!got.ok) throw new RigDefect(`rig defect, not a finding: the helper was not admitted before the change: ${scopeOf(got)}`);
+        precondition((await connects(f, got.token)).ok, "the connect gate did not admit the helper before the change");
+        return got.token;
+      };
+      const goneBearer = await issued(helper(gone)), thereBearer = await issued(helper(there));
+      revokeActor(gone.dir, gone.owner, gone.parent.actor);
+      const renewed = await ask(helper(gone), false), connected = await connects(helper(gone), goneBearer);
+      const control = await ask(helper(there), false), controlConnected = await connects(helper(there), thereBearer);
+      await inner("E7", 4, [
+        ["the person is gone: the exchange is refused", () => must(!renewed.ok, scopeOf(renewed))],
+        ["the person is gone: the connect gate refuses the bearer issued before", () => must(!connected.ok, "the connect gate admitted it")],
+        ["control: the person is still there: the exchange issues", () => must(control.ok, scopeOf(control))],
+        ["control: the person is still there: the connect gate admits the bearer issued before", () => must(controlConnected.ok, controlConnected.ok ? "" : controlConnected.error.message)],
+      ]);
     } },
   ];
 }
