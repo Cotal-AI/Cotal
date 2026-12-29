@@ -7,6 +7,7 @@
     "resources": {
       "runtime/": "runtime/",
       "installers/command-line/cotal.cmd": "bin/cotal.cmd",
+      "installers/previous-version.mjs": "setup/previous-version.mjs",
       "installers/service-update.mjs": "setup/service-update.mjs",
       "installers/service-task.ps1": "setup/service-task.ps1"
     }

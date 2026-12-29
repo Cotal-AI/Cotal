@@ -97,6 +97,23 @@ pub fn handover(install: &Path) -> Result<Option<Handover>, String> {
 
 pub fn interrupted(install: &Path) -> Result<bool, String> { Ok(handover(install)?.is_some_and(|handover| !handover.ready)) }
 
+/// The version that setup took back because its background service didn't come up on this computer (`leaveOut` in previous-version.mjs).
+pub fn read_left_out(bytes: &[u8]) -> Option<String> {
+    let record: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if record["schema"] != 1 { return None; }
+    record["version"].as_str().map(str::to_string)
+}
+#[cfg(windows)]
+fn left_out_file() -> Option<std::path::PathBuf> { Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("CotalSetup/left-out.json")) }
+/// The version that the app doesn't install by itself any more. Only a Windows setup can take one back.
+#[cfg(windows)]
+pub fn left_out() -> Option<String> { read_left_out(&std::fs::read(left_out_file()?).ok()?) }
+#[cfg(not(windows))]
+pub fn left_out() -> Option<String> { None }
+/// The person chose to install it all the same. If this fails, setup refuses that version and says how to install it.
+#[cfg(windows)]
+pub fn stop_leaving_out() { if let Some(file) = left_out_file() { let _ = std::fs::remove_file(file); } }
+
 /// Why the window may start nothing from the installed files now, as the code of its refusal. While a setup or its last step runs, that
 /// holds for files that an earlier run had checked too, because they are being checked again.
 pub fn closed(running: bool, handover: Result<Option<Handover>, String>) -> Option<&'static str> {
@@ -126,6 +143,14 @@ mod tests {
         assert_eq!(closed(false, handover(true)), None, "only the service may still have to start");
         assert_eq!(closed(false, handover(false)), Some("SETUP_INTERRUPTED"));
         assert_eq!(closed(false, Err("unreadable".into())), Some("SETUP_INTERRUPTED"));
+    }
+
+    #[test]
+    fn a_version_is_left_out_only_where_the_record_says_which() {
+        assert_eq!(read_left_out(br#"{"schema":1,"version":"1.2.3","from":"1.2.2","at":"2026-12-29T00:00:00.000Z"}"#).as_deref(), Some("1.2.3"));
+        for damaged in [r#"{"schema":1,"vers"#, r#"{"schema":2,"version":"1.2.3"}"#, r#"{"schema":1}"#, r#"{"schema":1,"version":5}"#, "null", ""] {
+            assert_eq!(read_left_out(damaged.as_bytes()), None, "{damaged}");
+        }
     }
 
     #[test]

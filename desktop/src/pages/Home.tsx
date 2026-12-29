@@ -112,9 +112,10 @@ function Activity() {
   return (
     <Group label="What Cotal is doing">
       {shown.map(operation => {
+        // An unfinished update is the page's headline, with the button that does it again.
         const provider = operation.key.startsWith("account:") ? operation.key.slice("account:".length) : undefined;
         const name = provider ? hostOf(provider) : ACTIVITY[operation.key]!;
-        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
+        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} instead={operation.key === "update" ? <></> : undefined} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
       })}
     </Group>
   );

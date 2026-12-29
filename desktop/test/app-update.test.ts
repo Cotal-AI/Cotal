@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
+import { updateNeedsDownload, updateWentBack, appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 
 /** The reason a released service sends while it never activates the installed version, read from where it is written. */
 const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
@@ -146,6 +146,17 @@ test("code 23 readiness and continuity loss are distinct outcomes", () => {
   }
   const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
   assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Updated to Cotal 0.164.9.");
+});
+
+test("a version that setup took back is named with the one that runs again", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 26: The update to Cotal 0.164.9 did not work, so Cotal 0.164.8 is installed again and its background service is running. What happened: Its background service ended twice right after its start." };
+  assert.equal(updateWentBack(receipt), true);
+  const row = appliedUpdateSummary(receipt, "0.164.8", undefined)!;
+  assert.equal(row, "The update to Cotal 0.164.9 didn't work, so Cotal went back to 0.164.8.");
+  assert.equal(forTerminal(row), false);
+  assert.deepEqual([{ ...receipt, phase: "installed" as const }, { ...receipt, reason: "Setup code 25: x" }, undefined].map(updateWentBack), [false, false, false]);
+  // Trying that version again is one press. A newer one is downloaded first, as always.
+  assert.deepEqual(["0.164.9", "0.165.0"].map(version => updateNeedsDownload({ phase: "available", version }, receipt)), [false, true]);
 });
 
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {

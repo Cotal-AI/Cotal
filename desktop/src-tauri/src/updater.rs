@@ -293,6 +293,9 @@ mod configured {
     use crate::setup_state::SetupMutex;
     use crate::update_run::{self, Run};
     const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
+    /// Stands after "Version X is available." for the version that setup took back here.
+    const LEFT_OUT: &str = "It didn't work on this computer before, so Cotal doesn't install it by itself.";
+    fn left_out(version: &str) -> bool { crate::setup_state::left_out().as_deref() == Some(version) }
     /// The one download, among the requests the person can stop.
     const DOWNLOAD: u32 = 0;
 
@@ -377,6 +380,7 @@ mod configured {
             };
             pending.view.reason = cached_reason(&cache.phase, cache.reason);
             pending.view.version = restored.as_ref().map(|update| update.version.clone());
+            if pending.view.phase == "available" && pending.view.version.as_deref().is_some_and(left_out) { pending.view.reason = Some(LEFT_OUT.into()); }
             pending.view.checked_at = cached_success(cache.v, &cache.phase, cache.checked_at);
             pending.update = restored;
         })?;
@@ -522,7 +526,7 @@ mod configured {
                     if !same { pending.bytes = None; }
                     pending.view.phase = if pending.bytes.is_some() { "ready" } else { "available" };
                     pending.view.version = Some(update.version.clone());
-                    pending.view.reason = None;
+                    pending.view.reason = left_out(&update.version).then(|| LEFT_OUT.into());
                     pending.update = Some(update);
                 }
                 Ok(None) => {
@@ -918,7 +922,7 @@ mod configured {
         })?;
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
         let target = with_pending(state, |pending| pending.update.as_ref().map(|update| update.version.clone()))?;
-        record(&app, state, |run| run.target = target);
+        record(&app, state, |run| run.target = target.clone());
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
         if let Err(reason) = crate::native_presence::updater_location(&app, explicit) { return waiting(&app, state, &reason); }
         if !explicit && !unprivileged_replacement(&app)? {
@@ -928,6 +932,8 @@ mod configured {
             let enabled = limited(automatic(&app)).await
                 .ok_or("The automatic update preference did not answer within five seconds. No app files were changed.")??;
             if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+            // The next version installs by itself as usual.
+            if target.as_deref().is_some_and(left_out) { return waiting(&app, state, LEFT_OUT); }
         }
         #[cfg(target_os = "windows")]
         if !explicit {
@@ -1057,6 +1063,7 @@ mod configured {
                 receipt.reopen = !quit && (receipt.reopen || activity.take_show_request()?);
                 receipt.relaunch_pending = !quit;
                 clear_setup_result();
+                if explicit { crate::setup_state::stop_leaving_out(); }
             }
             {
                 // A new install starts: the outcome a window was offered belonged to an attempt that is over.
