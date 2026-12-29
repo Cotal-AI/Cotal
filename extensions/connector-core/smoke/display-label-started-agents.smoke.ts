@@ -34,6 +34,7 @@ import { openAuthorityClient, remoteManagerRegistrationProof } from "../../../im
 import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from "../../../implementations/manager/src/index.js";
 import * as remote from "../../../implementations/manager/src/remote-authority.js";
 import { registryService } from "../../../implementations/registry/src/host.js";
+import { rightsUnanswered } from "./_unanswered-rights.js";
 
 // The Manager re-execs its entrypoint for the stock bearer command at launch and on renewal.
 if (process.argv[2] === "agent-bearer") {
@@ -124,7 +125,6 @@ async function openConnector(config: AgentConfig) {
       endpoint: "auth", command: "label-add", args: { channel, tag }, timeoutMs: 4000,
     } }),
     listTools: () => client.listTools(),
-    orientation: () => client.callTool({ name: "cotal_orientation", arguments: {} }),
     listTags: (channels: string[]) => client.callTool({ name: "cotal_tags", arguments: { action: "list", channels } }),
     editTag: (action: EditAction, channel: string, value: string) => client.callTool({
       name: "cotal_tags", arguments: { action, channel, tag: value },
@@ -815,13 +815,8 @@ async function toolWithoutRights(channel: string) {
   const actor = "tag_rights_child";
   const { seat, starter, row } = await hostedPair("tag_rights_parent", actor, channel);
   const without = await startChild(starter, "tag_rights_without", [channel], []);
-  for (const { orientation } of [seat, without.seat]) {
-    const deadline = Date.now() + 20_000;
-    while (!showReply(await orientation()).includes("capabilities: current grant unavailable")) {
-      if (Date.now() > deadline) throw new NotReached("current rights unavailable", "the session never reported its current grant as unavailable");
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-  }
+  const unanswered = await Promise.all([seat, without.seat].map(({ agent }) => rightsUnanswered(agent["ep"])));
+  if (!unanswered.every(Boolean)) throw new NotReached("current rights unanswered", "a session's question about its live rights never failed");
   const [withTags, withoutTags] = await Promise.all([seat.listTools(), without.seat.listTools()]);
   assert.ok(withTags.tools.some(tool => tool.name === "cotal_tags"), "the child with tags must keep cotal_tags");
   assert.ok(withoutTags.tools.some(tool => tool.name === "cotal_invoke"), "the session without tags still lists its tools");
