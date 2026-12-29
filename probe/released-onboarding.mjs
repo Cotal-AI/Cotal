@@ -339,6 +339,7 @@ try {
     if (!page) {
       // The window offers the switch only once the service lists the space.
       const reply = await until(async () => {
+        await bridge({ op: 'spaces', refresh: true });
         const said = await bridge({ op: 'space-intent', space, enabled: true });
         if (!said.ok) console.log('info space-intent', JSON.stringify(said).slice(0, 500));
         return said.ok ? said : undefined;
