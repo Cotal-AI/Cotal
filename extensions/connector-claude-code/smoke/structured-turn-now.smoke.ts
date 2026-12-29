@@ -110,7 +110,7 @@ function inboxRig(texts = ["structured wake"], run: () => string | undefined = (
   const seat = new StructuredSeat(agent, claude.transport, prompts, THREAD, undefined, () => { fatal++; }, () => {}, () => {});
   claude.seat = seat;
   seat.open({ commands: [], models: [] });
-  return { claude, held, fatal: () => fatal };
+  return { claude, held, queued: () => waiting.map((item) => item.recvKey).join(), fatal: () => fatal };
 }
 
 /** A seat with a once task waiting, a first message, and what the seat tells the mesh about both. */
@@ -218,17 +218,25 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
     held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2 dm-3" && claude.users()[1]?.includes(large) === true, { held, sent: claude.users().map((t) => t.length) });
 }
 {
-  const { claude, held } = inboxRig(["x".repeat(5 * 1024 * 1024), "y".repeat(3 * 1024 * 1024), "small"]);
+  const { claude, held } = inboxRig(["a".repeat(10_000), "b".repeat(10_000), "small"]);
   await flush();
   for (let turns = 0; turns < 2; turns++) { claude.replay(); claude.result(); await flush(); }
-  check("a message Claude Code's input cannot take stays queued and holds up no other one, and one it can take goes", held.map((keys) => keys.join()).join(" ") === "dm-2 dm-3", held);
+  check("messages go in the order they came: one that no longer fits starts the next turn, together with those behind it",
+    held.map((keys) => keys.join()).join(" ") === "dm-1 dm-2,dm-3" && claude.users().length === 2, { held, sent: claude.users().map((t) => t.length) });
 }
 {
-  const { claude, held } = inboxRig(["small one", "x".repeat(5 * 1024 * 1024), "small two"], () => "a waiting run turn");
+  const { claude, held, queued } = inboxRig(["x".repeat(5 * 1024 * 1024), "y".repeat(3 * 1024 * 1024), "small"]);
+  await flush();
+  for (let turns = 0; turns < 2; turns++) { claude.replay(); claude.result(); await flush(); }
+  check("a message Claude Code's input cannot take stays queued and holds up no other one, and one it can take goes",
+    held.map((keys) => keys.join()).join(" ") === "dm-2 dm-3" && queued() === "dm-1" && claude.users().length === 2, { held, queued: queued(), sent: claude.users().map((t) => t.length) });
+}
+{
+  const { claude, held, queued } = inboxRig(["small one", "x".repeat(5 * 1024 * 1024), "small two"], () => "a waiting run turn");
   await flush();
   const text = claude.users()[0] ?? "";
   check("a message Claude Code's input cannot take holds up no other one beside a run turn either",
-    ["a waiting run turn", "small one", "small two"].every((part) => text.includes(part)) && held.map((keys) => keys.join()).join(" ") === "dm-1,dm-3", { held, sent: text.slice(0, 400) });
+    ["a waiting run turn", "small one", "small two"].every((part) => text.includes(part)) && held.map((keys) => keys.join()).join(" ") === "dm-1,dm-3" && queued() === "dm-2", { held, queued: queued(), sent: text.slice(0, 400) });
   claude.replay();
   claude.result();
   await flush();
