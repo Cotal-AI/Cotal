@@ -70,7 +70,7 @@ try {
     return { sent: seen.at(-1)!, lines };
   };
   const one = await report("one"), two = await report("two"), here = accountHost({ issuer, sub: "owner" });
-  check("two installations on this machine report the same two values", JSON.stringify(one.sent.host) === JSON.stringify(here) && JSON.stringify(two.sent.host) === JSON.stringify(here), [one.sent.host, two.sent.host, here]);
+  check("two installations on this machine report the same two values", here !== undefined && JSON.stringify(one.sent.host) === JSON.stringify(here) && JSON.stringify(two.sent.host) === JSON.stringify(here), here ? [one.sent.host, two.sent.host, here] : "this system has no machine ID or start to read, so nothing was reported");
   check("no line of the service's log holds them", [...one.lines, ...two.lines].length === 0, [...one.lines, ...two.lines]);
   const managers = (count: number) => Array.from({ length: count }, (_, i) => ({ spaceId: `space-${i}-`.padEnd(40, "m"), instanceId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` }));
   const size = (metadata: object) => Buffer.byteLength(JSON.stringify(metadata)), limit = 16_384;
