@@ -11,7 +11,7 @@ import { modelServer } from './released-agent-model.mjs';
 import { ubuntuWindow } from './released-ubuntu-window.mjs';
 import { agentProcesses, packageUpdate } from './released-signed-in-update.mjs';
 
-const version = process.argv[3] ?? '0.247.0', space = 'rocket-trial';
+const version = process.argv[3] ?? '0.248.0', space = 'rocket-trial';
 const windows = process.platform === 'win32';
 const update = process.argv[5] === 'signed-in-update';
 const rpm = update && process.argv[4] === 'fedora';
@@ -254,7 +254,7 @@ try {
   need((windows || process.platform === 'linux') && process.env.RUNNER_ENVIRONMENT === 'github-hosted' && process.env.RUNNER_TEMP, 'Use a fresh hosted Windows or Ubuntu runner.');
   need(['claude', 'codex'].includes(appName), 'Select claude or codex.');
   need(/^\d+\.\d+\.\d+$/.test(version) && (process.argv[4] ?? system) === system, 'Select a release version and the runner system.');
-  need(!update || !windows && codex && version === '0.246.0', 'The signed-in update starts with the published 0.246.0 Linux package and Codex.');
+  need(!update || !windows && codex && version === '0.247.0', 'The signed-in update starts with the published 0.247.0 Linux package and Codex.');
   const temp = process.env.RUNNER_TEMP;
   const root = mkdtempSync(join(temp, 'cotal-onboarding-'));
   const clientRoot = mkdtempSync(join(homedir(), '.cotal-onboarding-client-'));
