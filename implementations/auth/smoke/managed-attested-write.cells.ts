@@ -36,7 +36,7 @@ import {
 } from "../src/lifecycle-registry.js";
 import { assertManagedParentContinuity, captureManagedParent } from "../src/managed-parent-edge.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type ObserveManagerGate } from "../src/managed-agent-enrollment.js";
-import { captureGrantOccurrence, readParentAdmission, recordParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, generationKey, readParentAdmission, recordParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 import { dispatchManagerAuthorityRequest, handleVerifyManagedAgentEnrollment } from "../src/service-manager-routes.js";
@@ -135,7 +135,7 @@ export interface Rig {
   parent(over?: Partial<{ owner: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[] }>): ActorRow;
   /** A start that the instance `instanceId` of the parent's owner serves, and that instance's enrollment under it. A
    *  `dedicated` one came on the ingress that live rights admit. */
-  start(parent: ActorRow, o?: { actor?: string; instanceId?: string; dedicated?: boolean; served?: boolean; association?: boolean; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
+  start(parent: ActorRow, o?: { actor?: string; instanceId?: string; dedicated?: boolean; served?: boolean; association?: boolean; command?: "live-spawn"; target?: Partial<Record<keyof Target, unknown>> }): Promise<Started>;
   admitRun(parent: ActorRow, opts?: { association?: boolean; delegation?: RunAdmission["delegation"] }): RunAdmission;
   startRun(admission: RunAdmission, opts?: RunStartOptions): Started;
   observeManagerGate: ObserveManagerGate;
@@ -445,13 +445,16 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
     start: async (parent, o = {}) => {
       const { owner } = parent, instanceId = o.instanceId ?? INSTANCE;
       const caller: IssuedCaller = { owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
-      const subject = epRequestSubject(space, { ...(o.dedicated ? { route: { mode: "one" as const }, command: "live-spawn" } : { route: { mode: "inst" as const, instanceId }, command: "spawn" }),
+      const subject = epRequestSubject(space, { ...(o.dedicated ? { route: { mode: "one" as const }, command: "live-spawn" } : { route: { mode: "inst" as const, instanceId }, command: o.command ?? "spawn" }),
         endpoint: "manager", caller, nonce: mintLifecycleUid() });
       const staged = await issued.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, caller.actor, caller.uid)],
         permissions: { publish: { allow: { mode: "patterns", patterns: [subject, `cotal.${space}.>`] }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } } });
       await issued.release(staged, async () => {});
       const occurrence = captureGrantOccurrence(dir, caller);
-      if (o.association !== false && occurrence) recordParentAdmission(dir, space, "spawn", subject, { ...occurrence, ceiling: ceilingOf(parent) });
+      // A chat's start is tied to what its sign-in recorded, so the door makes that start's own record.
+      const live = o.dedicated === true || o.command === "live-spawn";
+      const [kind, key] = live ? ["generation", generationKey(caller)] as const : ["spawn", subject] as const;
+      if (o.association !== false && occurrence) recordParentAdmission(dir, space, kind, key, { ...occurrence, ceiling: ceilingOf(parent) });
       if (!o.dedicated) taken.set(subject, undefined);
       const secret = newActorToken(), actor = o.actor ?? name(), tokenHash = secret.tokenHash;
       return { actor, tokenHash, actorToken: secret.actorToken, subject, request: requestFor(actor, tokenHash, o.served === false ? undefined : subject, o.target, { instanceId, owner }) };

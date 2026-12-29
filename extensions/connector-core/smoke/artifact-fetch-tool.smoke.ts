@@ -34,14 +34,17 @@ const holder: AgentConfig = { ...base, capabilities: [ARTIFACTS_CAPABILITY] };
 const digestOf = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const hexOf = (digest: string) => digest.slice("sha256:".length);
 
-/** A stand-in agent whose endpoint answers the artifacts reads with `stored`. */
-function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: string }, onChunk?: () => void): MeshAgent {
+/** A stand-in agent whose endpoint answers the artifacts reads with `stored`. `alone` answers a `fetch-begin` that
+ *  names neither a channel nor a ref: with the ref of the share it found, or with a refusal. */
+function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: string }, onChunk?: (args: Record<string, unknown>) => void, alone?: string | { code: string; message: string }): MeshAgent {
   const reply = (data: unknown) => ({ reply: { ok: true, data } });
   return {
     invokeEndpoint: async (_endpoint: string, command: string, args?: Record<string, unknown>) => {
-      if (command === "fetch-begin") return reply({ name: stored.name, mediaType: stored.mediaType, size: stored.bytes.byteLength });
+      const byDigest = command === "fetch-begin" && args!.channel === undefined && args!.ref === undefined;
+      if (byDigest && typeof alone === "object") return { reply: { ok: false, error: { ...alone, outcome: "not-executed" } } };
+      if (command === "fetch-begin") return reply({ name: stored.name, mediaType: stored.mediaType, size: stored.bytes.byteLength, ...(byDigest ? { ref: alone } : {}) });
       if (command === "fetch-chunk") {
-        onChunk?.();
+        onChunk?.(args!);
         const offset = args!.offset as number;
         const chunk = stored.bytes.subarray(offset, offset + 64 * 1024);
         return reply({ data: Buffer.from(chunk).toString("base64"), complete: offset + chunk.byteLength >= stored.bytes.byteLength });
@@ -51,7 +54,7 @@ function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: stri
   } as unknown as MeshAgent;
 }
 
-async function fetchWith(env: NodeJS.ProcessEnv, agent: MeshAgent, args: { digest: string; channel: string }, config = holder): Promise<ToolResult> {
+async function fetchWith(env: NodeJS.ProcessEnv, agent: MeshAgent, args: { digest: string; channel?: string; ref?: string }, config = holder): Promise<ToolResult> {
   const tool = cotalToolSpecs(config, "smoke", env).find((s) => s.name === "cotal_artifact_fetch");
   assert.ok(tool, "cotal_artifact_fetch is offered to an agent holding the artifacts capability");
   return tool!.run(agent, config, args);
@@ -242,6 +245,25 @@ if (process.platform !== "win32") {
   const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes, name: "../../escape.txt", mediaType: "text/plain" }), { digest, channel: "general" });
   assert.equal((r.structured as { path: string }).path, join(root, ".cotal", "attachments", hexOf(digest), "escape.txt"), "a '../' name is saved inside the digest's folder");
   assert.equal(existsSync(join(root, "escape.txt")) || existsSync(join(root, ".cotal", "escape.txt")), false, "and nothing lands above it");
+}
+
+// ---- The digest alone ----------------------------------------------------------------------------
+{
+  const root = freshRoot("alone"), env = { COTAL_WORKSPACE_ROOT: root };
+  const bytes = new TextEncoder().encode("sent before the update"), digest = digestOf(bytes), ref = "d".repeat(32), stored = { bytes, name: "sent.txt", mediaType: "text/plain" };
+  const asked: Record<string, unknown>[] = [];
+  const found = await fetchWith(env, agentServing(stored, (args) => { asked.push(args); }, ref), { digest });
+  assert.equal(found.isError, undefined, found.text);
+  assert.deepEqual(new Uint8Array(readFileSync((found.structured as { path: string }).path)), bytes, "a file whose ref the message did not show is saved by its digest alone");
+  assert.deepEqual(asked.map((a) => [a.ref, a.channel]), [[ref, undefined]], "and its pieces are asked for with the ref that the service found");
+  const both = await fetchWith(env, agentServing(stored), { digest, ref, channel: "general" });
+  assert.ok(both.isError === true && both.text.includes("give a channel or a ref, not both"), "a channel and a ref together are refused");
+  const none = await fetchWith(env, agentServing(stored, undefined, { code: "not-found", message: "fetch-begin: nothing is shared with you under that digest" }), { digest });
+  assert.ok(none.isError === true && none.text.endsWith("nothing is shared with you under that digest. If the file is attached in a channel, give that channel"), none.text);
+  const older = await fetchWith(env, agentServing(stored, undefined, { code: "bad-request", message: "the arguments match no form" }), { digest });
+  assert.ok(older.isError === true && older.text.includes("the file service of this space is an older version") && older.text.includes("Give the ref that the message shows"), "a service that does not know the form is named as older, with the way that works there");
+  const many = await fetchWith(env, agentServing(stored, undefined, { code: "unavailable", message: "fetch-begin: ask again with the file's ref" }), { digest });
+  assert.ok(many.isError === true && many.text === "cotal_artifact_fetch: fetch-begin: ask again with the file's ref", many.text);
 }
 
 // ---- Images: returned only for an allowed type within the cap ---------------------------------------

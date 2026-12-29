@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EpEnvelopeError, mintLifecycleUid, newIdentity, type RemoteManagerAdminAuthorizationRequest } from "@cotal-ai/core";
+import { EpEnvelopeError, mintLifecycleUid, newIdentity, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerSkillsAuthorizationRequest } from "@cotal-ai/core";
 import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { workspaceSecretStore } from "@cotal-ai/workspace";
 import { cotalAuthProvider } from "../src/provider.js";
@@ -30,6 +30,15 @@ const request: RemoteManagerAdminAuthorizationRequest = {
   registrationProof: `sha256:${"0".repeat(64)}`, serveEpoch: 0,
   identities: Object.fromEntries(["supervisor", "executor", "serve", "goalWriter", "sessionLedger"].map((key) => [key, { id: newIdentity().id }])) as RemoteManagerAdminAuthorizationRequest["identities"],
   caller: { owner, actor: "operator", lifecycleUid: mintLifecycleUid() },
+};
+const { caller: _caller, ...envelope } = request;
+const skillsRequest: RemoteManagerSkillsAuthorizationRequest = { ...envelope, kind: "manager-skills-authorization", subject: "fixture.subject" };
+/** What the host answers in place of a decision, by mode. */
+const hostErrors: Record<string, [status: number, error: string]> = {
+  "host-403": [403, "the ledger does not name this account"],
+  "host-restarting": [403, `the auth service for space "${space}" is momentarily unavailable (it detected a fault and is restarting); retry shortly`],
+  "host-429": [429, "too many requests"],
+  "host-503": [503, "the service is starting"],
 };
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 let mode = "prompt", tokenRequests = 0, adminRequests = 0, active = 0;
@@ -60,6 +69,8 @@ const server = createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   const body = JSON.stringify({ ...JSON.parse(Buffer.concat(chunks).toString()).request, owner, authorized: mode !== "denied" });
   if (mode === "redirect") { res.writeHead(307, { location: `${base}/unexpected` }); res.write("{"); return; }
+  const hostError = hostErrors[mode];
+  if (hostError) { res.writeHead(hostError[0]).end(JSON.stringify({ error: hostError[1] })); return; }
   if (mode === "admin-headers") return;
   if (mode === "admin-body") { res.write(body.slice(0, 1)); return; }
   if (mode === "sequential") { later(res, 2800, () => res.end(body)); return; }
@@ -79,6 +90,10 @@ function session(label: string): { home: string; token: string } {
   return { home, token };
 }
 const authorize = (home: string) => withIdpSessionDir(home, () => cotalAuthProvider.authorizeRemoteManagerAdmin!({ store, dir, request }));
+const skillsDecision = (home: string): Promise<string> =>
+  withIdpSessionDir(home, () => cotalAuthProvider.authorizeRemoteManagerSkills!({ store, dir, request: skillsRequest })).then(
+    ({ authorized }) => authorized ? "allowed" : "denied",
+    (error: unknown) => error instanceof EpEnvelopeError && error.code === "permission-denied" && error.outcome === "not-executed" ? "refused by the host" : "not checked");
 async function idle(): Promise<void> {
   for (let i = 0; i < 100 && active; i++) await pause(10);
   assert.equal(active, 0, "no abandoned HTTP requests remain");
@@ -132,6 +147,15 @@ try {
   assert.equal((await authorize(shared.home)).authorized, false, "prior successful authorization is never reused");
   mode = "prompt";
   assert.equal((await authorize(shared.home)).authorized, true, "next call observes fresh authorization");
+  for (const [next, decision] of [
+    ["prompt", "allowed"], ["denied", "denied"], ["host-403", "refused by the host"],
+    ["host-restarting", "not checked"], ["host-429", "not checked"], ["host-503", "not checked"], ["admin-headers", "not checked"], ["admin-body", "not checked"],
+  ] as const) {
+    mode = next;
+    assert.equal(await skillsDecision(shared.home), decision, `skills check, ${next}`);
+    await idle();
+  }
+  console.log("  passed the skills check: a refusal of the host is told apart from a check that got no decision");
   console.log("manager-admin-budget: all dependency phases, shared-token isolation and concurrent cleanup passed");
   emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {

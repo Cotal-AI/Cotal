@@ -69,6 +69,28 @@ try {
   });
   assert.equal((await maintainAgentApp(folderApp, "remove", folderHost)).state, "missing");
 
+  // A virus scanner reads a file of the folder. The removal waits for it, and where it doesn't end nothing is removed.
+  const whileRead = async (ms: number, work: () => Promise<void>) => {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(open, "installed");
+    recordAgentAppInstall(paths, "fixture", "1.0.0");
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+    const reader = spawn(process.execPath, ["-e", `const fs = require("fs"), file = fs.openSync(process.env.FIXTURE_FILE, "r"); console.log("reads"); setTimeout(() => fs.closeSync(file), ${ms});`], { env: { ...env, FIXTURE_FILE: open }, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
+    const ended = once(reader, "close");
+    try { assert.match(String((await once(reader.stdout, "data"))[0]), /reads/); await work(); } finally { await ended; }
+  };
+  await whileRead(800, async () => {
+    const began = Date.now();
+    assert.equal((await maintainAgentApp(folderApp, "remove", folderHost)).state, "missing");
+    assert.ok(Date.now() - began >= 300, `it waited ${Date.now() - began} ms for the reader`);
+  });
+  await whileRead(6000, async () => {
+    await assert.rejects(maintainAgentApp(folderApp, "remove", folderHost), { outcome: "failed", message: "Cotal couldn't remove Fixture. Nothing was removed." });
+    assert.ok([open, receipt].every(existsSync));
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith(".cotal-remove-")), [], "and nothing is left beside it");
+  });
+  assert.equal((await maintainAgentApp(folderApp, "remove", folderHost)).state, "missing");
+
   const commandDir = join(root, "Programs", "OpenAI", "Codex", "bin"), alternate = join(root, "alternate");
   const release = join(root, ".codex", "packages", "standalone", "releases", "1.0.0", "bin");
   mkdirSync(join(commandDir, ".."), { recursive: true });
@@ -127,6 +149,7 @@ try {
   assert.ok(!existsSync(claudeProgram) && !existsSync(versions));
   assert.deepEqual([readdirSync(around).sort(), kept.map(file => readFileSync(file, "utf8"))], [[".credentials.json", "settings.json"], ["keep", "keep"]], "what lies beside the versions stays, and nothing else is left");
   console.log("Windows agent app removal: Claude Code beside other files, a refused deletion and read-only files passed");
+  console.log("Windows agent app removal: a folder that a scanner reads for a moment, and for longer, passed");
   console.log("Windows agent app removal: held files, directory, junction, alternate Codex and running Codex controls passed");
 } finally {
   for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;

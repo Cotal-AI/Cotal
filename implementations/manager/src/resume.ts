@@ -354,6 +354,11 @@ export function removeAsleepSeatRecord(root: string, space: string, name: string
 
 /** The text of a private regular file of this user, or undefined for any other. */
 export function readOwnedPrivateFile(path: string): string | undefined {
+  return readOwnedPrivateFileBytes(path)?.toString("utf8");
+}
+
+/** Hash and parse the exact bytes when the file is a pinned launch input. */
+export function readOwnedPrivateFileBytes(path: string): Buffer | undefined {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -366,7 +371,7 @@ export function readOwnedPrivateFile(path: string): string | undefined {
     if (process.platform !== "win32") {
       if (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) return undefined;
     }
-    return readFileSync(fd, "utf8");
+    return readFileSync(fd);
   } finally {
     closeSync(fd);
   }
