@@ -147,9 +147,10 @@ export class App implements Context {
     return row !== undefined && sameProvider(row.provider ?? COTAL_CLOUD_IDP, link!.provider) && (row.catalogId ?? row.space) === link!.space;
   }
 
-  tell(text: string, problem = false, command?: string): void {
+  tell(text: string, problem = false, command?: string): number {
     const others = this.window.get().notices.filter(notice => notice.text !== text).slice(-2);
     this.window.set({ notices: [...others, { id: ++this.notices, text, problem, ...(command ? { command } : {}) }] });
+    return this.notices;
   }
   untell(id: number): void { this.window.set({ notices: this.window.get().notices.filter(notice => notice.id !== id) }); }
 
@@ -469,7 +470,7 @@ export class App implements Context {
   /** Connection links the person opened. A link fills in what to do and never does it by itself. */
   private receive(urls: string[]): void {
     if (!urls.length) return;
-    if (urls.length > 1) return this.tell("Open one connection link at a time.", true);
+    if (urls.length > 1) { this.tell("Open one connection link at a time.", true); return; }
     try {
       const { idp, space } = onboardingLink(urls[0]!), provider = canonicalProvider(idp);
       this.window.set({ link: { provider, ...(space ? { space } : {}) } });

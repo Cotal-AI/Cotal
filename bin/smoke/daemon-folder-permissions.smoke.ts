@@ -132,6 +132,23 @@ try {
   check("settings and the person's stop stay byte for byte", readFileSync(settings, "utf8") === '{"fixture":true}\n' && readFileSync(stopMarker, "utf8") === "stopped\n");
   check("the same approval cannot be replayed", apply(folder(current).digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2755);
 
+  // What the person said yes to is this folder with these rights. What lies in it may change meanwhile.
+  chmodSync(config, 0o2777);
+  const busy = plan();
+  dir(join(config, "made-meanwhile"));
+  const answered = apply(folder(busy).digest);
+  check("a new folder inside leaves the person's answer standing", answered.result?.steps?.[0]?.changed?.includes("chmod 2777") === true && mode(config) === 0o2755, answered);
+  rmdirSync(join(config, "made-meanwhile"));
+  chmodSync(config, 0o2777);
+  const other = plan();
+  chmodSync(config, 0o2757);
+  check("other rights than the reviewed ones need a new answer", apply(folder(other).digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2757);
+  const first = plan();
+  renameSync(config, `${config}-first`); mkdirSync(config); chmodSync(config, 0o2757);
+  check("another folder in its place needs a new answer", apply(folder(first).digest).error?.native?.code === "PLAN_CHANGED" && mode(config) === 0o2757 && mode(`${config}-first`) === 0o2757);
+  rmdirSync(config); renameSync(`${config}-first`, config);
+  chmodSync(config, 0o2755);
+
   chmodSync(parent, 0o757);
   const ancestor = plan();
   check("an eligible ancestor is named as outside Cotal", folder(ancestor)?.found.startsWith(`${parent} gives everybody on this computer write access. That isn't a Cotal folder.`) === true);

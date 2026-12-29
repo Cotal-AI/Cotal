@@ -88,6 +88,12 @@ test("a folder question that counts for nothing any more says so on Linux, and a
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   assert.ok(it.app.window.get().notices.some(notice => notice.text === "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed."));
+
+  const changed = `Removed write access from ${FOLDER}. To put it back, run chmod 0777 ${FOLDER}.`;
+  it.replies["repair-apply"] = () => { it.replies["repair-plan"] = plan(); return applied(step({ step: "folder-permissions", consent: "fix-file-access", digest: "b".repeat(64), found, changed })); };
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  assert.deepEqual(it.app.window.get().notices.map(notice => notice.text), [changed], "nothing says that nothing was changed once the folder is right");
 });
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });

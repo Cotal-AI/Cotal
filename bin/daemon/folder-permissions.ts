@@ -13,8 +13,10 @@ const CONSENT = "fix-file-access";
 const REVIEW_MS = 10 * 60_000;
 const OPEN_PHYSICAL_DIRECTORY = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const LOCAL_FILESYSTEMS = new Set([0xef53, 0x58465342, 0x9123683e, 0x01021994]); // ext, XFS, Btrfs, tmpfs
+/** Which folder this is, and who may do what in it. Not when it last changed: a browser that makes its own folder in `~/.config` while
+ *  the question is open changes nothing the person was asked about. */
 function directoryIdentity(st: BigIntStats) {
-  return [st.dev, st.ino, st.uid, st.gid, st.mode, st.ctimeNs].map(String);
+  return [st.dev, st.ino, st.uid, st.gid, st.mode, st.birthtimeNs].map(String);
 }
 const mount = (fd: number) => /^mnt_id:\s*(\d+)$/m.exec(readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
