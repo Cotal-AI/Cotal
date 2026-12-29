@@ -1499,6 +1499,7 @@
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
     "smoke:held-display-reads": "pnpm --dir bin build && tsx bin/smoke/held-display-reads.smoke.ts",
     "smoke:held-reader-measure": "pnpm --filter cotal-ai... build && tsx bin/smoke/held-reader-measure.smoke.ts",
+    "smoke:left-agents": "pnpm --dir bin build && tsx bin/smoke/left-agents.smoke.ts",
     "smoke:stopped-portrait-held-seat": "pnpm --dir bin build && tsx bin/smoke/stopped-portrait-held-seat.smoke.ts",
     "smoke:daemon-name": "tsx bin/smoke/daemon-name.smoke.ts",
     "smoke:daemon-handoff-protocol": "tsx bin/smoke/daemon-handoff-protocol.smoke.ts",
