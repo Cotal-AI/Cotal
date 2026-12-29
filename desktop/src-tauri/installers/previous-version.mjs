@@ -26,7 +26,7 @@ async function move(from, to) {
 
 /** Files that a version of Cotal refuses for good when they hold a field it doesn't know, so that the account or the space stops working, each
  *  with its digest. After the new version changed one of them, the version before may not be able to read it. */
-export function strictRecords(local, roaming) {
+export function strictRecords(local, settings) {
   const daemon = join(local, 'Cotal', 'daemon'), records = {};
   const add = file => { if (existsSync(file)) records[file] = digest(file); };
   const names = directory => existsSync(directory) ? readdirSync(directory) : [];
@@ -37,7 +37,7 @@ export function strictRecords(local, roaming) {
     for (const name of names(manager).filter(name => name.startsWith('manager-execution.'))) add(join(manager, name));
   }
   for (const account of names(join(daemon, 'accounts'))) add(join(daemon, 'accounts', account, 'computer.json'));
-  add(join(roaming, 'Cotal', 'seed', 'stamp.json'));
+  add(join(settings, 'seed', 'stamp.json'));
   return records;
 }
 

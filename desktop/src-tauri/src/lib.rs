@@ -1207,6 +1207,8 @@ mod tests {
         for key in [
             "COTAL_TOKEN",
             "COTAL_SPACE",
+            // Setup looks for the service's files in the person's own Cotal folder.
+            "COTAL_HOME",
             "COTAL_MANAGED_HANDOFF_FILE",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",

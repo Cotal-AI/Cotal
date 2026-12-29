@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
@@ -18,7 +18,7 @@ interface Kept { version: string; programs: Record<string, string>; records: Rec
 const previous = await import(new URL('previous-version.mjs', installers).href) as {
   PROGRAMS: string[];
   FOLDER: string;
-  strictRecords(local: string, roaming: string): Record<string, string>;
+  strictRecords(local: string, settings: string): Record<string, string>;
   keep(given: Place & { version: string; records: Record<string, string>; ready?: () => void }): Promise<void>;
   recorded(given: Place & { version: string }): Kept | undefined;
   kept(given: Place & { version: string }): Kept | undefined;
@@ -58,7 +58,7 @@ function place(context: TestContext) {
   put(join(root, 'previous/mine.txt'), 'theirs');
   put(join(root, 'daemon/space.a/service-identity.json'), 'identity');
   put(join(roaming, 'Cotal/seed/stamp.json'), 'stamp');
-  return { home, local, roaming, root, directory, records: () => previous.strictRecords(local, roaming) };
+  return { home, local, roaming, root, directory, records: () => previous.strictRecords(local, join(roaming, 'Cotal')) };
 }
 const sameFiles = async (files: { path: string; sha256: string }[], runtime: string) => { for (const file of files) if (sha256(join(runtime, file.path)) !== file.sha256) throw new Error(`${file.path} differs`); };
 
@@ -239,7 +239,7 @@ async function helper(at: At, { mode = 'finish', env = {}, answers = () => 'nobo
   const child = { on: () => child, unref: () => {} };
   const sandbox = {
     console, Buffer, JSON, Number, String, Object, Array, Set, Map, Error, Date: Clock, Math, RegExp, Promise, setTimeout, clearTimeout, performance, process, previous,
-    createHash, readFile, join, dirname, resolve, pathToFileURL, fileURLToPath: () => join(folder, 'service-task.ps1'),
+    createHash, readFile, join, dirname, resolve, isAbsolute, pathToFileURL, fileURLToPath: () => join(folder, 'service-task.ps1'),
     execFileSync: (program: string, args: string[]) => { assert.equal(program, join('C:\\Windows', 'System32', 'reg.exe')); registry.push([...args]); },
     existsSync: fs.existsSync, mkdirSync: fs.mkdirSync, readdirSync: fs.readdirSync, readFileSync: fs.readFileSync, rmdirSync: fs.rmdirSync, renameSync: fs.renameSync, rmSync: fs.rmSync, writeFileSync: fs.writeFileSync,
     delay: async (ms: number) => { now += ms; },
@@ -285,11 +285,11 @@ async function helper(at: At, { mode = 'finish', env = {}, answers = () => 'nobo
   return { result, tasks, started, ended, registry, seconds: seconds(), watched, exitCode: process.exitCode, version: (JSON.parse(fs.readFileSync(join(at.root, 'runtime/package.json'), 'utf8')) as { version: string }).version,
     open: fs.existsSync(join(at.directory, 'service-update.json')) ? (JSON.parse(fs.readFileSync(join(at.directory, 'service-update.json'), 'utf8')) as { phase: string }).phase : undefined, dropped: started.filter(([program]) => String(program).endsWith('cmd.exe')) };
 }
-const handover = (at: At, more: Record<string, unknown> = {}) => put(join(at.directory, 'service-update.json'), JSON.stringify({ schema: 1, installPath: at.root, targetVersion: NEW, oldVersion: OLD, installed: true, foreign: false, receiptDigest: 'r', taskEnabled: true, running: true, phase: 'copying', preparedHere: true, preparedBy: 6, ...more }));
+const handover = (at: At, more: Record<string, unknown> = {}) => put(join(at.directory, 'service-update.json'), JSON.stringify({ schema: 1, installPath: at.root, targetVersion: NEW, oldVersion: OLD, installed: true, foreign: false, receiptDigest: 'r', taskEnabled: true, settings: '', running: true, phase: 'copying', preparedHere: true, preparedBy: 6, ...more }));
 /** An installation as setup leaves it for its last step: the version before is kept, and the new one is in place. */
-async function copied(context: TestContext, more: Record<string, unknown> = {}) {
+async function copied(context: TestContext, more: Record<string, unknown> | ((at: At) => Record<string, unknown>) = {}) {
   const at = place(context);
-  handover(at, more);
+  handover(at, typeof more === 'function' ? more(at) : more);
   const drained = await helper(at, { mode: 'drain' }).catch(error => { if (!/ENOENT/.test(String(error))) throw error; return undefined; });
   assert.equal(drained, undefined, 'the runtime was set aside');
   assert.deepEqual(lastRegistry, [runOnceOn(at)], 'a restart from here on starts the version before');
@@ -382,6 +382,22 @@ test('setup goes back only where nothing speaks against it', async context => {
   let looks = 0;
   const run = await helper(at, { program: still, receipt: () => ++looks === 1 ? 'r' : 'another' });
   assert.match(run.result!.message, /not possible: the record of the background service changed\.$/);
+});
+
+test('setup looks where the service keeps its settings, and keeps nothing where it doesn\'t know', async context => {
+  const stamp = (at: At) => join(at.home, 'chosen/cotal/seed/stamp.json'), unused = (at: At) => join(at.roaming, 'Cotal/seed/stamp.json');
+  for (const [name, changed, code, version] of [['its own folder', stamp, 23, NEW], ['the usual one, which it doesn\'t use', unused, 26, OLD]] as const) {
+    const at = await copied(context, at => { put(stamp(at), 'stamp'); return { settings: ` ${join(at.home, 'chosen')}` }; });
+    put(changed(at), 'new');
+    const run = await helper(at, { program: still, running: service(at) });
+    assert.deepEqual([run.result?.code, run.version], [code, version], `${name}: ${run.result?.message}`);
+  }
+  for (const settings of [null, undefined, 'only/a/part']) {
+    const at = place(context);
+    handover(at, { settings });
+    await helper(at, { mode: 'drain' });
+    assert.deepEqual([previous.recorded({ ...at, version: OLD }), fs.existsSync(join(at.root, 'runtime')), lastRegistry], [undefined, true, [RUN_ONCE_OFF]], String(settings));
+  }
 });
 
 test('where the new files aren\'t complete either, nothing starts, and the next setup can still go back', async context => {

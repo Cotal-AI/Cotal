@@ -483,7 +483,11 @@ public static class HeldFiles {
     'enable' { $task.Enabled = $true; if (!$task.Enabled) { throw 'The owned task did not become enabled.' } }
     'start' { if (!$task.Enabled) { throw 'The owned task is disabled.' }; if ($task.GetInstances(0).Count -eq 0) { $null = $task.Run($null) } }
   }
-  ConvertTo-Json -InputObject @{ installed=$true; enabled=[bool]$task.Enabled; instances=[int]$task.GetInstances(0).Count; receiptDigest=$owned.receiptDigest; unit=$name } -Compress
+  # Task Scheduler gives the service what is saved for this account, and this person's own value goes before the computer's. Empty where
+  # neither names a folder, and null where that can't be read.
+  $settings=$null
+  try { $settings=[string]@('User','Machine' | ForEach-Object { [Environment]::GetEnvironmentVariable('XDG_CONFIG_HOME',$_) } | Where-Object { $_ })[0] } catch { }
+  ConvertTo-Json -InputObject @{ installed=$true; enabled=[bool]$task.Enabled; instances=[int]$task.GetInstances(0).Count; receiptDigest=$owned.receiptDigest; unit=$name; settings=$settings } -Compress
 } catch {
   Write-SetupStep 'error'
   $message=$_.Exception.Message -replace '[\r\n\x00-\x1f]',' '

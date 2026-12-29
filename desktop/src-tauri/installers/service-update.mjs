@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as previous from './previous-version.mjs';
@@ -461,7 +461,13 @@ function keepOn() {
   if (record.swapping) previous.note(directory, record, { swapping: undefined });
   if (previous.kept({ ...place, version: state.oldVersion })) runAfterRestart(true); else dropPrevious();
 }
-const strictRecords = () => previous.strictRecords(process.env.LOCALAPPDATA, process.env.APPDATA);
+/** The service's settings folder is the one of `globalConfigDir`. Its other files lie in this person's own Cotal folder in any case, because
+ *  its start leaves COTAL_HOME out (`daemon_env_key` in lib.rs). */
+function strictRecords() {
+  const chosen = state.settings?.trim();
+  if (chosen === undefined || chosen && !isAbsolute(chosen)) throw new Error('it is not known where the background service keeps its settings');
+  return previous.strictRecords(process.env.LOCALAPPDATA, chosen ? join(chosen, 'cotal') : join(process.env.APPDATA, 'Cotal'));
+}
 /** Deleting thousands of files takes a while, and setup doesn't wait for it. What a shutdown leaves of them goes with the next update. */
 function dropPrevious() {
   runAfterRestart(false);
@@ -620,7 +626,7 @@ try {
     if (existsSync(stateFile)) throw new Error('An interrupted setup must be recovered by the installer before loading installed commands.');
     const native = task('inspect');
     const oldVersion = existsSync(join(root, 'runtime', 'package.json')) ? JSON.parse(readFileSync(join(root, 'runtime', 'package.json'), 'utf8')).version : null;
-    state = { schema: 1, installPath: root, targetVersion, oldVersion, installed: native.installed, foreign: native.foreign ?? false, receiptDigest: native.receiptDigest ?? null, taskEnabled: native.enabled ?? false, running: false, phase: 'preparing' };
+    state = { schema: 1, installPath: root, targetVersion, oldVersion, installed: native.installed, foreign: native.foreign ?? false, receiptDigest: native.receiptDigest ?? null, taskEnabled: native.enabled ?? false, settings: native.settings ?? null, running: false, phase: 'preparing' };
     if (native.installed) {
       await load();
 
