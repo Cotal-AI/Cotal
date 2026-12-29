@@ -17,7 +17,7 @@ import {
 import type { ExtensionAPI, ExtensionContext, ProjectTrustEventResult } from "@earendil-works/pi-coding-agent";
 import { PiDriver, type CotalBatchDetails, type PiContextLike } from "./driver.js";
 import { registerCotalTools } from "./tools.js";
-import { wrapped } from "./wrap.js";
+import { readyToWrap, wrapped } from "./wrap.js";
 import { PiEvents, type PiOpenRun } from "./events.js";
 import { askBeforeTools } from "./approvals.js";
 import { piOptionDispatcher, type AskGate } from "./options.js";
@@ -30,6 +30,7 @@ import { piForkSource } from "./fork-source.js";
 import { runsQualifiedPi } from "./saved-sessions.js";
 import { registerPiPersonal } from "./personal.js";
 import { piSeatSkills } from "./seat-skills.js";
+import { piPackages } from "./pi-packages.js";
 
 const CUSTOM_TYPE = "cotal-inbox";
 const RUNTIMES = Symbol.for("cotal.pi.runtimes");
@@ -230,9 +231,9 @@ function createRuntime(
   return runtime;
 }
 
-/** Load Cotal into the operator's Pi. */
-export default async function cotalMesh(pi: ExtensionAPI, opts?: { piVersion?: string }): Promise<void> {
-  if (!hasIdentity()) return registerPiPersonal(pi, import.meta.url);
+/** Load Cotal into the operator's Pi. `entry` is the file that Pi loaded, where that isn't this one. */
+export default async function cotalMesh(pi: ExtensionAPI, opts?: { piVersion?: string; entry?: string }): Promise<void> {
+  if (!hasIdentity()) return registerPiPersonal(pi, opts?.entry ?? import.meta.url);
   if (typeof pi.sendMessage !== "function" || typeof pi.registerMessageRenderer !== "function" || typeof pi.on !== "function") {
     throw new Error("pi connector: this Pi version lacks the required custom-message lifecycle API (requires Pi 0.79.10)");
   }
@@ -267,7 +268,7 @@ export default async function cotalMesh(pi: ExtensionAPI, opts?: { piVersion?: s
     // Pi has no API that reports its version, so it is read from Pi's own module, which Pi's loader
     // resolves to itself. A copy installed beside this extension, as in this repo's checkout, wins
     // over that, so there the version is the copy's.
-    const { VERSION } = await import("@earendil-works/pi-coding-agent");
+    const { VERSION } = await piPackages().codingAgent();
     const pinnedId = expectedSessionId ?? (supervisedCwd ? startupSessionId : undefined);
     const custody: PiModelCustody | undefined = config.lifecycleUid && control && supervisedCwd
       ? { ...(pinnedId ? { id: pinnedId } : {}), cwd: supervisedCwd } : undefined;
@@ -288,6 +289,7 @@ export default async function cotalMesh(pi: ExtensionAPI, opts?: { piVersion?: s
   runtime.driver.bind(pi);
   runtime.commandHost = pi;
   if (runtime.native) watchPiNativeChanges(pi, runtime.native);
+  await readyToWrap();
   registerCotalTools(pi, runtime.mesh, runtime.config);
   // Every load hooks the gate; it asks while the launch or the owner's set-option turned it on.
   askBeforeTools(pi, () => runtime.mesh.prompts, runtime.askGate);
