@@ -27,7 +27,7 @@ import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-op
 import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 import { signInLinkObstacle, signInLinkRefusal } from "./sign-in-link.js";
 import { linkCodexSkills } from "./seat-skills.js";
-import { checkLinuxSandbox } from "./linux-sandbox.js";
+import { checkLinuxSandbox, linuxSandboxObstacle } from "./linux-sandbox.js";
 import { checkWindowsSandbox } from "./windows-sandbox-preflight.js";
 import { WINDOWS_SANDBOX, WINDOWS_TABLE } from "./windows-sandbox.js";
 
@@ -244,7 +244,7 @@ export const codexConnector: Connector = {
     () => codexConnector.buildLaunch({ ...opts, validateOnly: true }).env ?? {}),
   // `cotal setup` asks without a launch. It sets up the plugin for the person's own conversations, which need no link.
   launchUnavailable: (opts) => opts && signInLinkRefusal(),
-  launchObstacle: signInLinkObstacle,
+  launchObstacle: found => process.platform === "linux" ? linuxSandboxObstacle(found) : signInLinkObstacle(),
   // A live seat can be forked into a new one through the Manager (fork-source.ts, approved-fork.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   // The operator's saved conversations, which a launch forks through the same approved path

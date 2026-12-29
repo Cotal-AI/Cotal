@@ -25,6 +25,10 @@ const none = [app("claude", "Claude Code", "missing", { install: { source: "clau
 
 /** A signed-in Codex, set up for the person's own chats, with something in the way of its agents. */
 const blocked = obstacle => app("codex", "Codex", "signed-in", { maker: "OpenAI", version: "0.182.0", obstacle, chats: { title: "Set up chats", explain: "Adds the Cotal tools to the Codex chats you open yourself.", rows: [{ action: "connector", label: "Chats", state: "off", text: "not set up" }], setup: true } });
+/** What Codex's connector says on Ubuntu 24.04, for the Codex that OpenAI's installer puts there. */
+const SANDBOX = { reason: "Codex agents can't start on this computer yet. Codex runs their commands in a sandbox, and this system doesn't let it make one.", command: {
+  run: "printf '%s\\n' 'abi <abi/4.0>,' 'profile cotal-codex-1000 \"/home/ada/.codex/packages/standalone/releases/*/bin/codex\" flags=(unconfined) {' '  userns,' '}' | sudo dd of=/etc/apparmor.d/cotal-codex-1000 conv=excl status=none && sudo apparmor_parser -r /etc/apparmor.d/cotal-codex-1000",
+  effect: JSON.parse(/effect: (".*"),/.exec(readFileSync(new URL("../../../extensions/connector-codex/src/sandbox-permission.ts", import.meta.url), "utf8"))[1]), undo: "sudo apparmor_parser -R /etc/apparmor.d/cotal-codex-1000; sudo rm /etc/apparmor.d/cotal-codex-1000" } };
 const LINK_REFUSED = "Codex agents can't run on this computer yet. Windows doesn't let this account make the link they need for the sign-in. It allows that when Developer Mode is on, a setting for the whole computer that an administrator can change in Windows Settings.";
 
 /** The same, once Claude Code was installed. */
@@ -257,6 +261,11 @@ export const scenes = [
   { name: "apps-windows-unclear", native: { ...working, platform: "win32", apps: [apps[0], blocked({ reason: "Cotal couldn't check whether Windows lets Codex agents use your sign-in. The next agent you start shows it." }), ...none.slice(2, 3)] }, act: apps_, expect: async page => {
     await waitForText("couldn't check whether Windows")(page);
     if (await page.getByRole("button", { name: /Windows Settings/ }).count()) throw new Error("a setting is offered that nobody knows to be in the way");
+  } },
+  { name: "apps-linux-sandbox", native: { ...working, platform: "linux", apps: [apps[0], blocked(SANDBOX), ...none.slice(2)] }, act: apps_, expect: async page => {
+    await waitForText("doesn't let it make one.")(page);
+    await waitForText(SANDBOX.command.effect)(page);
+    for (const name of ["Copy the command that allows it: Codex", "Copy the command that takes it back: Codex"]) if (await page.getByRole("button", { name }).count() !== 1) throw new Error(`there is no button "${name}"`);
   } },
   { name: "codex-replace-asks", native: { ...working, platform: "win32", apps: none, refusals: { "agent-app-install": { code: "OPERATION_FAILED", message: "Older Codex.", native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: "C:\\Users\\ada\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin" } } } } }, act: steps(apps_, press("button", "Install: Codex")), expect: waitForText("The older Codex is in") },
   { name: "chats-ask-which-space", native: { ...working, apps: [app("claude", "Claude Code", "signed-in", { version: "2.1.332", chats: { title: "Your own chats", setup: true, rows: [{ action: "connector", state: "off" }] } }), ...none.slice(1)], status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] } }, act: steps(apps_, press("button", /Set up chats/)), expect: waitForText("Which space should your chats"), waits: true },
