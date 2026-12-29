@@ -11,13 +11,13 @@ import { resolve } from "node:path";
 import * as prompts from "@clack/prompts";
 import { oneLine, resolveAuthProvider, type BrokerTransport } from "@cotal-ai/core";
 import {
-  CLI_USER_ACTOR, CommandFailure, ConfirmationRequired, acquireMaintenanceLock, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, releaseMaintenanceLock,
+  CLI_USER_ACTOR, CommandFailure, ConfirmationRequired, brokerAddressForDisplay, codeSpan, getCurrent, isCommandFailure, readMaintenanceJournal, releaseMaintenanceLock,
   shellPath, userAuthStateDir, workspaceSecretStore, writeResult, type MaintenanceLock, type OutputWarning, type Report,
 } from "@cotal-ai/workspace";
 import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFilePermission, writeLaunchSpec } from "../lib/manifest/apply.js";
 import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
-import { readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
+import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
 import { findFreshTeamInputs, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
@@ -176,7 +176,7 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
     prompts.cancel("Nothing was started.");
     return;
   }
-  const lock = acquireMaintenanceLock(plan.root, { operation: "team boot" });
+  const lock = acquireStackOperationLock(plan.root, "team boot");
   let starting = false;
   const start = () => {
     starting = true;
