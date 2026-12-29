@@ -22,7 +22,7 @@ import type { OpenCodeMessageWithParts, OpenCodeRecord } from "./agui-source.js"
 import { userTexts1 } from "./user-texts.js";
 import type { Hooks, ToolDefinition, ToolResult } from "@opencode-ai/plugin";
 import { buildCotalTools } from "./tools.js";
-import { opencode1FailureCondition } from "./failure-condition.js";
+import { opencode1FailureCondition, type TurnFailure } from "./failure-condition.js";
 import { opencode1Commands } from "./commands1.js";
 import {
   log,
@@ -62,7 +62,7 @@ const ERROR_RETRY_MAX_MS = 30_000;
 const INTERRUPT_INTENT_TTL_MS = 30_000;
 /** How long after an abort OpenCode may still close the project it cut the turn with (1.19.6 took at most 14 ms). */
 const ABORT_SETTLE_MS = 500;
-const PROJECT_CLOSED = { name: "UnknownError", data: { message: "OpenCode closed the project during this turn" } };
+const PROJECT_CLOSED = "OpenCode closed the project during this turn.";
 
 
 export async function cotalBody(directory?: string): Promise<Hooks> {
@@ -583,10 +583,12 @@ class CotalSeat {
     }
 
   private noteTurnStart(id: string): void {
+      this.end?.settle?.();
       this.commands.turnStarted(id);
       this.agent.noteActivity();
       this.busy = true;
-      if (this.end?.how !== "aborted") this.end = undefined;
+      this.retrying = false;
+      this.end = undefined;
     }
 
   private async track<T>(work: Promise<T>): Promise<T> {
@@ -661,7 +663,9 @@ class CotalSeat {
         case "session.idle": {
           const idleSession = event.properties.sessionID;
           if (!this.ours(idleSession)) return;
-          if (this.end !== undefined && this.end.how !== "settling") return; // the abort reported ahead of it settles this turn
+          if (this.end !== undefined && this.end.how !== "settling") return; // the end reported ahead of it settles this turn
+          // OpenCode starts every attempt with `busy`, so nothing finished a turn that ends while it waits for the next one.
+          if (this.retrying) return this.turnError(idleSession, undefined, true);
           const end = (this.end = { how: "settling" });
           this.noteTurnEnd();
           this.asks.turnEnded();
@@ -691,6 +695,7 @@ class CotalSeat {
             if (this.end?.how !== "cut") this.noteTurnEnd();
             await this.showIdle();
           } else if (s.type === "retry") {
+            this.retrying = true;
             await this.safeStatus("working", "retrying");
           }
           break;
@@ -724,13 +729,16 @@ class CotalSeat {
     };
   }
 
-  /** How OpenCode ended the turn that is open here, until the seat has settled that end. After a `cut` one it stays until
-   *  the next turn starts, because OpenCode can report that end once more after it has loaded the plugin again. */
-  private end: { readonly how: "settling" | "aborted" | "cut" } | undefined;
+  /** How OpenCode ended the turn that is open here, until the seat has settled that end. `settle` ends a stopped turn now
+   *  instead of after its wait. After a `cut` one it stays until the next turn starts, because OpenCode can report that end
+   *  once more after it has loaded the plugin again. */
+  private end: { readonly how: "settling" | "stop" | "abort" | "cut"; readonly settle?: () => void } | undefined;
 
-  /** The turn's end by `session.error`. */
-  private async turnError(session: string | undefined, error: unknown): Promise<void> {
-    const aborted = this.isMessageAbortedError(error);
+  /** OpenCode waits before it tries the turn's request again. */
+  private retrying = false;
+
+  /** The turn's end by `session.error`, or by an idle that finished nothing. */
+  private async turnError(session: string | undefined, error: unknown, aborted = this.isMessageAbortedError(error)): Promise<void> {
     if (aborted && this.end?.how === "cut") return;
     this.noteTurnEnd();
     this.asks.turnEnded();
@@ -739,39 +747,70 @@ class CotalSeat {
     // finished, and its batch stays un-acked so it can retry. The ONE exception is a person pressing Stop,
     // which OpenCode delivers as this same bus event: `MessageAbortedError`, in some clients corroborated
     // by the TUI's own `session.interrupt` command. That is a turn someone ENDED, not one that failed, and
-    // it closes as a finish. OpenCode reports a turn it cut with the project in the same words, right
-    // before it closes the project, so an abort nobody announced waits that long for the close.
+    // it closes as a finish.
     //
-    // `interrupted` IS COMPUTED ONCE AND SPENT TWICE: the wire and the inbox answer "did this turn fail?"
-    // from the same predicate, so they cannot disagree about the same turn. It consumes a one-shot intent,
-    // so a second read would be a different answer.
+    // `announced` IS COMPUTED ONCE: it consumes a one-shot intent, so a second read would be a different
+    // answer.
     const announced = this.consumeInterruptIntent(session);
-    if (aborted && !announced) {
-      const abort = (this.end = { how: "aborted" });
-      await this.turnEnded(this.sessionID, new Promise((resolve) => { setTimeout(resolve, ABORT_SETTLE_MS); }));
-      if (this.end !== abort) return;
-    }
+    if (aborted || announced) return this.turnStopped(announced);
     const end = (this.end = { how: "settling" });
-    await this.turnStopped(error, announced || aborted);
+    await this.turnFailed(opencode1FailureCondition(error), this.runErrorOf(error));
     if (this.end === end) this.end = undefined;
   }
 
   /** OpenCode closed the agent's project. A turn still open was cut with it, which is a failed turn and nobody's Stop. */
   private projectClosed(): void {
-    if ((!this.busy && !this.batch.open) || this.end?.how === "settling") return;
-    this.end = { how: "cut" };
+    if ((!this.busy && !this.batch.open) || (this.end !== undefined && this.end.how !== "abort")) return;
     this.noteTurnEnd();
     this.asks.turnEnded();
-    void this.turnStopped(PROJECT_CLOSED, this.consumeInterruptIntent()).catch((e: Error) => log(`settling the cut turn failed: ${e.message}`));
+    const failed = (e: Error): void => log(`settling the cut turn failed: ${e.message}`);
+    if (this.consumeInterruptIntent()) return void this.turnStopped(true).catch(failed);
+    const abort = this.end;
+    this.end = { how: "cut" };
+    abort?.settle?.(); // this only ends its wait: the turn is settled below, as cut
+    // OpenCode named no error for this end, so neither does the seat.
+    void this.turnFailed({ ...opencode1FailureCondition(undefined), message: PROJECT_CLOSED }, { message: PROJECT_CLOSED }).catch(failed);
   }
 
-  private async turnStopped(error: unknown, interrupted: boolean): Promise<void> {
-    // A failed turn says why before it reads idle (a Stop is not a failure). The next turn's
-    // `working` clears it (connector-core). OpenCode reports the session idle right after the error,
-    // and that arm runs while this one waits below, so the reason is written and noted first.
-    const failure = interrupted ? undefined : opencode1FailureCondition(error);
-    this.failedTurn = failure?.message;
-    if (failure) void this.safeCondition(failure);
+  /** A person stopped the turn: its run closes with no outcome, which says it ended and does not claim it succeeded, and its
+   *  batch counts as dismissed. OpenCode reports a turn it cut with the project in the same words, right before it closes the
+   *  project, so a stop nobody announced waits that long for the close. A turn that starts proves that the project stayed
+   *  open: it settles the stop first, all at once, so that nothing of the stopped turn reaches the new one. */
+  private async turnStopped(announced: boolean): Promise<void> {
+    const events = this.eventsFor(this.sessionID);
+    events?.flush(this.sessionID);
+    // The run ends where the session ends now. A turn that starts during the wait writes after it.
+    const at = events?.sourceEnd();
+    const read = at?.catch(() => undefined);
+    let idle: Promise<void> | undefined;
+    await this.turnEnded(this.sessionID, new Promise<void>((resolve) => {
+      const settle = (): void => {
+        resolve();
+        if (this.end !== end) return;
+        this.end = undefined;
+        void events?.closeRun(Date.now(), undefined, at);
+        this.busy = false;
+        if (this.batch.open) this.batch.ack();
+        this.submittedWake = undefined; // dismissed the same way as the batch it rode with, not re-armed
+        this.clearErrorRetry(true);
+        this.failedTurn = undefined;
+        idle = this.safeStatus("idle");
+      };
+      const end = (this.end = { how: announced ? "stop" : "abort", settle });
+      setTimeout(() => void Promise.resolve(read).then(settle), announced ? 0 : ABORT_SETTLE_MS);
+    }));
+    // The stop ended the turn, and the `session.idle` after it finds no turn to close, so drive what
+    // arrived during it here.
+    await idle;
+    if (idle && this.workPending()) void this.drive();
+  }
+
+  private async turnFailed(failure: TurnFailure, error: { message: string; code?: string | undefined }): Promise<void> {
+    // A failed turn says why before it reads idle. The next turn's `working` clears it
+    // (connector-core). OpenCode reports the session idle right after the error, and that arm runs
+    // while this one waits below, so the reason is written and noted first.
+    this.failedTurn = failure.message;
+    void this.safeCondition(failure);
     // Main made holders session-scoped across swaps. Select the current session's holder here,
     // then keep this branch's one-predicate RUN_ERROR mapping on that holder.
     const eventHolder = this.eventsFor(this.sessionID);
@@ -779,38 +818,25 @@ class CotalSeat {
     // or the closing frame terminates a run the records that follow still belong to.
     eventHolder?.flush(this.sessionID);
     // A failed turn still ENDED, so the run is closed rather than left open for the next one to
-    // be refused against. A FAILED one closes with `RUN_ERROR` carrying OpenCode's own reason,
-    // so a reader can tell it from a turn that finished; an interrupted one closes with no
-    // outcome, which says the run ended and does not claim it succeeded. `RUN_ERROR` closes a
-    // run by itself, so no second terminal follows it.
+    // be refused against. It closes with `RUN_ERROR`, so a reader can tell it from a turn that
+    // finished. `RUN_ERROR` closes a run by itself, so no second terminal follows it.
     // Awaited for its position read, as the idle arm does, before the next turn is admitted.
-    await this.turnEnded(this.sessionID, eventHolder?.closeRun(Date.now(), interrupted ? undefined : this.runErrorOf(error)));
+    await this.turnEnded(this.sessionID, eventHolder?.closeRun(Date.now(), error));
     this.busy = false;
     if (this.batch.open) {
-      if (interrupted) {
-        this.batch.ack(); // explicit user Stop/Cancel: treat the surfaced batch as dismissed, not failed
-        this.submittedWake = undefined; // dismissed the same way as the batch it rode with, not re-armed
-      } else {
-        this.batch.abandon(); // failed turn: leave inbox unacked so the batch can retry on a later safe turn
-        // Re-arm the wake: a landed submission clears `pendingWake`, so a turn that
-        // then fails would leave `workPending()` false and the retry below a no-op, unlike a
-        // submission that never lands, which leaves the wake pending. Only into an empty slot:
-        // a wake that arrived during the turn is already pending and is not overwritten.
-        if (this.submittedWake !== undefined && this.pendingWake === undefined) {
-          this.pendingWake = this.submittedWake;
-          this.wakeSeq += 1;
-        }
-        this.submittedWake = undefined;
+      this.batch.abandon(); // failed turn: leave inbox unacked so the batch can retry on a later safe turn
+      // Re-arm the wake: a landed submission clears `pendingWake`, so a turn that
+      // then fails would leave `workPending()` false and the retry below a no-op, unlike a
+      // submission that never lands, which leaves the wake pending. Only into an empty slot:
+      // a wake that arrived during the turn is already pending and is not overwritten.
+      if (this.submittedWake !== undefined && this.pendingWake === undefined) {
+        this.pendingWake = this.submittedWake;
+        this.wakeSeq += 1;
       }
+      this.submittedWake = undefined;
     }
     await this.safeStatus("idle");
-    if (!interrupted) this.scheduleErrorRetry();
-    else {
-      this.clearErrorRetry(true);
-      // The stop ended the turn, and the `session.idle` after it finds no turn to close, so
-      // drive what arrived during it here.
-      if (this.workPending()) void this.drive();
-    }
+    this.scheduleErrorRetry();
   }
 
   private async swapToSession(created: string): Promise<void> {

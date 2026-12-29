@@ -392,7 +392,8 @@ in-process plugin does everything.
   afterwards. A turn that a person or the agent's first prompt started is not repeated. OpenCode
   reports a turn it cancelled this way and a turn that a person stopped with the same event, so
   the connector waits half a second for the project to close before it takes that event as a stop.
-  If OpenCode opens the project again without the Cotal plugin, the agent ends after 30 seconds.
+  A turn that starts in that time ends the wait, since the project is then still open. If OpenCode
+  opens the project again without the Cotal plugin, the agent ends after 30 seconds.
   Whenever the server exits, the launcher closes its TUI, killing it if it is still up 3 seconds
   later, so the manager sees the seat end.
 - **A refused setup joins nothing on 2.x.** The agent joins the mesh only after OpenCode has

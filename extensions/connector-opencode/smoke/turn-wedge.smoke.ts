@@ -561,6 +561,7 @@ try {
   // The order of the events is the one OpenCode 1.19.6 has: the abort of a cut turn, its idle, then the close, and for a
   // turn that ran a tool one more idle after the plugin was loaded again.
   const seats = () => pub.getRoster().filter((p) => p.card.name === "Otto" && p.status !== "offline").map((p) => p.card.id);
+  const seatRow = () => pub.getRoster().find((p) => p.card.name === "Otto" && p.status !== "offline");
   const idle = () => fire(hooks!, { type: "session.idle", properties: { sessionID: SID } });
   const closeProject = async (of: Hooks): Promise<unknown[]> => {
     const exit = process.exit, exits: unknown[] = [];
@@ -582,6 +583,9 @@ try {
   void idle();
   await sleep(10);
   await closeProject(hooks);
+  const { since: cutSince, ...cut } = seatRow()?.condition ?? { since: undefined };
+  check("a turn cut with the project reads as failed, with the connector's own sentence and no name OpenCode never gave",
+    JSON.stringify(cut) === JSON.stringify({ code: "failed", message: "OpenCode closed the project during this turn." }) && typeof cutSince === "number", seatRow()?.condition);
   hooks = await bootPlugin();
   await idle();
   await waitForPrompts(base + 2);
@@ -598,6 +602,43 @@ try {
   await waitForPrompts(base + 1);
   check("closing another project of the same server changes nothing", otherExits.length === 0 && prompts.length === base + 1 && promptText(prompts[base]).includes("dm after another project closed"), { otherExits, sent: prompts.length - base });
   await idle();
+  // OpenCode reports a stop from its terminal as the same abort, and a turn can start before the seat has waited for the close.
+  base = prompts.length;
+  await pub.unicast(ottoId, "dm whose turn is stopped");
+  await waitForPrompts(base + 1);
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  const stopped = fire(hooks, { type: "session.error", properties: { sessionID: SID, error: { name: "MessageAbortedError", data: { message: "Aborted" } } } });
+  void idle();
+  await sleep(100);
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  await stopped;
+  await pub.unicast(ottoId, "dm during the next turn");
+  await sleep(1_500);
+  check("a turn that starts right after a stop runs on: the seat reads working and nothing is sent into it", prompts.length === base + 1 && seatRow()?.status === "working", { sent: prompts.length - base, status: seatRow()?.status });
+  await idle();
+  await waitForPrompts(base + 2);
+  check("the stopped turn's message counts as dismissed, and the waiting one goes out after the new turn", prompts.length === base + 2 && promptText(prompts[base + 1]).includes("dm during the next turn") && !promptText(prompts[base + 1]).includes(GO_ON), prompts.slice(base + 1));
+  await idle();
+  // During the wait before a retry OpenCode 1.19.6 reports a cut turn and a stopped one with their idle alone.
+  for (const closes of [true, false]) {
+    base = prompts.length;
+    await pub.unicast(ottoId, `dm the provider refuses, ${closes ? "cut" : "stopped"}`);
+    await waitForPrompts(base + 1);
+    for (const status of [{ type: "busy" }, { type: "retry", attempt: 1, message: "refused", next: Date.now() + 60_000 }])
+      await fire(hooks, { type: "session.status", properties: { sessionID: SID, status } });
+    void idle();
+    await sleep(15);
+    if (closes) {
+      await closeProject(hooks);
+      hooks = await bootPlugin();
+      await waitForPrompts(base + 2);
+      check("a turn cut while OpenCode waits for its next try goes on afterwards", prompts.length === base + 2 && promptText(prompts[base + 1]).includes(GO_ON), prompts.slice(base + 1));
+      await idle();
+    } else {
+      await sleep(2_500);
+      check("a turn stopped in that wait is not taken up again", prompts.length === base + 1 && seatRow()?.status === "idle", { sent: prompts.length - base, status: seatRow()?.status });
+    }
+  }
   const gone = async (knock: () => Promise<unknown>, stopping = false): Promise<number> => {
     let ends = 0;
     const project = new AgentProject({ stopping: () => stopping, closed: () => {}, knock, opened: () => {}, gone: () => { ends++; } }, { knockMs: 5, goneMs: 60 });
