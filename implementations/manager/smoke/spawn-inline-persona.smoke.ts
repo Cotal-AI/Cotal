@@ -1100,6 +1100,15 @@ try {
     holds(["spawn", "artifacts"]); const rejoined = await teamed(began, report), foreign = await teamed(began, report, owner.replace("smoke", "other"));
     check("a person who left hands on nothing any more, also after they came back with the same permission, and nobody else's grant counts",
       [left, rejoined, foreign].every(([capabilities, lost]) => capabilities === "spawn" && /has ended or was replaced/.test(lost)), { left, rejoined, foreign });
+    // A live removal names an agent, never a person. One on the person's own grant is written here as its record would look.
+    const { writeLiveRightsLedger } = await import("../../auth/src/live-rights-records.js"), { captureGrantOccurrence } = await import("../../auth/src/managed-parent-admission.js");
+    const cutFrom = holds(["spawn", "artifacts"]).lifecycleUid!, baseOccurrence = captureGrantOccurrence(ledger, { owner, actor: "cli", uid: cutFrom })!.grantOccurrence;
+    const removals = (...capabilities: "artifacts"[]) => writeLiveRightsLedger(ledger, { v: 1, space, owner, actor: "cli", lifecycleUid: cutFrom, baseOccurrence, revision: 1, asks: [], receipts: [],
+      grants: capabilities.map((capability) => ({ id: "a".repeat(32), approver: owner, approverActor: "cli", approverLifecycleUid: cutFrom, rights: [{ kind: "capability", capability }], revision: 1, grantedAt: Date.now(), effect: "restriction" })) });
+    removals("artifacts"); const cut = await teamed(cutFrom, report);
+    removals(); const uncut = await teamed(cutFrom, report);
+    check("a live removal of the person's files takes them from the team's agent at its next start (control: the same grant without the removal)",
+      cut[0] === "spawn" && /they hold none now/.test(cut[1]) && uncut.join() === "spawn,artifacts,", { cut, uncut });
     // A workflow's helper: the lesser of what the run's admission records and what the starter holds now.
     const inRun = (actor: string, scope?: string[], asked?: string[]) => launch.runFileCapability({ caller: { owner, actor, uid: mintLifecycleUid() }, ...(scope ? { delegation: { scope, allowSubscribe: [], allowPublish: [] } } : {}) } as RunAdmission, { kind: "exempt" }, { enabled: false }, asked);
     const run = { both: await inRun("files_all", report), admittedLess: await inRun("files_all", open), holdsLess: await inRun("files_open", report), lost: await inRun("files_none", report), never: await inRun("files_all", ["spawn"]), unrecorded: await inRun("files_all"), person: await inRun("cli", report) };
