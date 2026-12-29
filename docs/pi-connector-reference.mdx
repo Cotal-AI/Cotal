@@ -87,23 +87,34 @@ runs a tool from the answer or reaches the clean terminal boundary. The seat can
 turn unshown, and a later batch carries it again.
 
 Pi emits `agent_end` to extensions without exposing whether it will retry. Error and unknown
-reasons, and zero/missing-output `length`, therefore retain the delivery association in `waiting`
-while the driver itself attempts the continuation: it re-dispatches the retained batch through the
-same send path, with a fixed 50 ms backoff and at most two attempts, and each attempt's `agent_start`
-proves continuation the same way an externally-triggered one does. A clean terminal boundary on any
-attempt commits the retained work as usual. Once the attempts are spent, the driver holds with a
-presence that names the state as needing intervention, states the attempt count, and says what the
-intervention is: start a new turn in the session, or replace the seat. When Pi reported an error for
-the turn, the notice in Pi's terminal repeats it, on one line and cut to 300 characters, so a cause
-such as `Unknown provider: unknown` is visible there. Presence names only the stop reason. User abort never retries; it
-is identified from the `AbortSignal` captured while the turn is active and stays a plain hold, since
-the person who aborted is the party who continues. Non-aborted `stop`, `toolUse`, and positive-output
-`length` are locally provable terminal boundaries and may commit confirmed work. A turn that carried
-no Cotal batch returns to `idle` when it ends, whether it finished, failed or was aborted. A turn
-that ended on `error` also sets the presence condition `failed`, with `source` `error` and a fixed
-sentence as `message`, whether it is held as `waiting` or returns to `idle`. Pi's
-error is free text, so the connector neither classifies nor publishes it. An aborted turn sets none, and
-the next turn's start clears it.
+reasons, and zero/missing-output `length`, therefore retain the delivery association in `waiting`.
+Pi repeats most failed requests itself, by default after 2, 4 and 8 seconds. The driver leaves that to
+Pi. Once Pi has started no turn for 10 seconds, or for two minutes after it began to compact for the
+failed turn, the driver starts the continuation itself, at most twice. It does so also when the
+provider had taken the batch and a later request of the same turn failed. Pi's session keeps a message
+it took, so the continuation tells the agent to go on where it stopped and does not repeat the
+message. A message that Pi had not taken yet is sent in full with it.
+
+When `new`, `resume` or `fork` opens another session before the held work is through, nothing of it
+counts as taken any more. The new session gets the messages, run turns and mention hints in full.
+Resuming the session that is already open sends nothing again, because it still holds them. A
+once task that the model had taken is not run again: it ends as `blocked`. After a user abort, or once
+the attempts are spent, the next turn that the person starts in the new session carries them.
+
+Each attempt's `agent_start` proves continuation the same way an externally-triggered one does. A
+clean terminal boundary on any attempt commits the retained work as usual. Once the attempts are
+spent, the driver holds with a presence that names the state as needing intervention, states the
+attempt count, and says what the intervention is: start a new turn in the session, or replace the
+seat. When Pi reported an error for the turn, the notice in Pi's terminal repeats it, on one line and
+cut to 300 characters, so a cause such as `Unknown provider: unknown` is visible there. Presence names
+only the stop reason. User abort never retries; it is identified from the `AbortSignal` captured while
+the turn is active and stays a plain hold, since the person who aborted is the party who continues.
+Non-aborted `stop`, `toolUse`, and positive-output `length` are locally provable terminal boundaries
+and may commit confirmed work. A turn that carried no Cotal batch returns to `idle` when it ends,
+whether it finished, failed or was aborted. A turn that ended on `error` also sets the presence
+condition `failed`, with `source` `error` and a fixed sentence as `message`, whether it is held as
+`waiting` or returns to `idle`. Pi's error is free text, so the connector neither classifies nor
+publishes it. An aborted turn sets none, and the next turn's start clears it.
 
 `session_before_compact { reason: "overflow", willRetry: true }` identifies the overflow path but is
 not itself a terminal decision. An abort or dispatch watchdog blocks automatic replay. In managed

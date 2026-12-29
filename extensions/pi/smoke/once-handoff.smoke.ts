@@ -96,17 +96,21 @@ const rig = () => {
     managerInstanceId: mintLifecycleUid(), lifecycleUid: uid, subscribe: [], allowSubscribe: [], allowPublish: [],
   };
   const mesh = new MeshAgent(config);
-  const state = { pending: [] as object[], reports: [] as unknown[] };
+  const state = { pending: [] as object[], reports: [] as unknown[], yields: [] as { goalId?: string; status?: string; note?: string }[] };
   (mesh as unknown as { ep: unknown }).ep = {
     principal: { owner: "local", actor: "pi-once" },
     setStatus: async () => {},
     setActivity: async () => {},
     setCondition: async () => {},
-    invokeService: async (_ep: string, command: string, args: { goalId?: string }) => {
+    invokeService: async (_ep: string, command: string, args: { goalId?: string; status?: string; note?: string }) => {
       if (command === "turn-pending") return { reply: { ok: true, data: { turns: [...state.pending], notices: true } } };
       if (command === "turn-unconfirmed") {
         state.reports.push(args.goalId);
         return { reply: { ok: true, data: { goalId: args.goalId, state: "failed" } } };
+      }
+      if (command === "turn-yield") {
+        state.yields.push(args);
+        return { reply: { ok: true, data: { goalId: args.goalId, state: "succeeded" } } };
       }
       return { reply: { ok: false, error: { message: `unscripted command ${command}` } } };
     },
@@ -165,7 +169,7 @@ console.log("\n2. an unclean turn end holds the batch: the task is sealed, repor
   await poll();
   const host = new FakeHost();
   const ctx = context();
-  const driver = new PiDriver(mesh, 200);
+  const driver = new PiDriver(mesh, 200, undefined, undefined, 40);
   driver.bind(host);
   driver.onSessionStart(ctx);
   driver.onAgentStart(ctx);
@@ -177,6 +181,54 @@ console.log("\n2. an unclean turn end holds the batch: the task is sealed, repor
   await sleep(200);
   check("the automatic continuation does not send the batch again", host.sent.length === 1, host.sent.length);
   check("the driver stays held", driver.state === "held", driver.state);
+}
+
+console.log("\n2b. a task the model took keeps its permit when a later request fails: the session goes on with it");
+{
+  const { mesh, uid, state, poll } = rig();
+  state.pending = [onceRow("p2b", "fails after some work")];
+  await poll();
+  const host = new FakeHost();
+  const ctx = context();
+  const driver = new PiDriver(mesh, 200, undefined, undefined, 40);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  driver.onAgentStart(ctx);
+  start(driver, host.sent[0]!.details);
+  answer(driver, host.sent[0]!.details, 200);
+  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
+  await sleep(200);
+  check("the task stays confirmed and nothing is reported", stateOf(uid, "p2b") === "confirmed" && state.reports.length === 0, [stateOf(uid, "p2b"), state.reports]);
+  check("the session is told to go on, without the task again", host.sent.length === 2 && host.sent[1]!.content.includes("Go on where it stopped") && !host.sent[1]!.content.includes("fails after some work"), host.sent.map((m) => m.content));
+  driver.requestShutdown();
+}
+
+console.log("\n2c. another session replaced the one whose turn failed: a run turn goes to it in full, a once task ends as blocked");
+for (const once of [true, false]) {
+  const { mesh, uid, state, poll } = rig();
+  const goalId = once ? "p2c" : "p2d", row = onceRow(goalId, "fails after some work");
+  state.pending = [once ? row : { goalId, payload: JSON.stringify({ context: "fails after some work" }), acceptedAt: Date.now(), deadlineAt: Date.now() + 600_000 }];
+  await poll();
+  const host = new FakeHost();
+  const ctx = context();
+  const driver = new PiDriver(mesh, 200, undefined, undefined, 40);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  driver.onAgentStart(ctx);
+  start(driver, host.sent[0]!.details);
+  answer(driver, host.sent[0]!.details, 200);
+  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
+  driver.onSessionShutdown();
+  driver.onSessionStart(context(), true);
+  await sleep(200);
+  if (once) {
+    check("the task is not started a second time", host.sent.length === 1 && stateOf(uid, goalId) === "confirmed", host.sent.map((m) => m.content));
+    check("...and ends as blocked, with the reason", state.yields.length === 1 && state.yields[0]!.goalId === goalId && state.yields[0]!.status === "blocked" && state.yields[0]!.note?.includes("replaced") === true, state.yields);
+  } else {
+    check("the run turn goes to the new session in full", host.sent.length === 2 && host.sent[1]!.content.includes("fails after some work"), host.sent.map((m) => m.content));
+    check("...and nothing is reported about it before that session took it", state.yields.length === 0 && state.reports.length === 0, [state.yields, state.reports]);
+  }
+  driver.requestShutdown();
 }
 
 console.log("\n3. a batch Pi never starts is held by its watchdog: the task is sealed and reported");
