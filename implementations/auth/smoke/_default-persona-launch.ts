@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentDef } from "@cotal-ai/core";
 import { LEGACY_WILDCARD_DEFAULT_AGENT } from "@cotal-ai/workspace";
@@ -30,24 +31,51 @@ type Context = {
 };
 
 /** `cotal up -f` on the member's stopped mesh, with one agent that names no capabilities and one that opts out. */
-export async function checkTeamFilePermission({ cotal, check, home, root, space, grantScope, readGrant, broker }: Omit<Context, "grantFull"> & { broker: string }): Promise<void> {
+export async function checkTeamFilePermission({ cotal, check, home, root, space, grantScope, readGrant, server, idp }: Omit<Context, "grantFull"> & { server: string; idp: string }): Promise<void> {
   const file = join(root, "files-team.yaml"), names = ["files_team_default", "files_team_none"];
-  writeFileSync(file, `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nagent: claude\nbroker: ${broker}\nchannels:\n  general: { description: Open coordination. }\nagents:\n  ${names[0]}: { instructions: Witness. }\n  ${names[1]}: { instructions: Witness., capabilities: [] }\n`);
-  for (const [held, files] of [["artifacts", "artifacts"], ["artifacts-read", "artifacts-read"], ["role:default", ""]] as const) {
+  writeFileSync(file, `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nagent: claude\nbroker: { servers: "${server}", auth: user, idp: "${idp}" }\nchannels:\n  general: { description: Open coordination. }\nagents:\n  ${names[0]}: { instructions: Witness. }\n  ${names[1]}: { instructions: Witness., capabilities: [] }\n`);
+  const seen = async (name: string): Promise<string> => {
+    const path = join(home, `${name}.channels.json`);
+    for (const end = Date.now() + 90_000; !existsSync(path) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 200));
+    const session = existsSync(path) ? ((JSON.parse(readFileSync(path, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readGrant(name)?.scope.join();
+    return session === row ? session : `session ${session}, grant ${row}`;
+  };
+  for (const [held, files] of [["role:default", ""], ["artifacts-read", "artifacts-read"], ["artifacts", "artifacts"]] as const) {
     await grantScope(`spawn,run,${held}`);
     const down = await cotal(["down", "--yes"]);
     for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
     const up = await cotal(["up", "-f", file]);
-    const seen = async (name: string): Promise<string> => {
-      const path = join(home, `${name}.channels.json`);
-      for (const end = Date.now() + 90_000; !existsSync(path) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 200));
-      const session = existsSync(path) ? ((JSON.parse(readFileSync(path, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readGrant(name)?.scope.join();
-      return session === row ? session : `session ${session}, grant ${row}`;
-    };
     const got = { default: await seen(names[0]!), none: await seen(names[1]!) };
     check(`the agents of a team file start with what the member holds, here ${files || "nothing"}, and one with an empty list without it`,
       up.status === 0 && got.default === files && got.none === "", { got, down: down.status, up: up.out });
   }
+  // `up -f` starts a team once. A Manager service that is given the saved team starts it again at each of its own starts,
+  // and asks the grant that the permission came from. `down` removes the saved team, so it is put back for the service.
+  const runs = join(root, ".cotal", "run"), saved = readdirSync(runs).filter((name) => name.endsWith(".json")).map((name) => join(runs, name))
+    .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs).at(-1)!;
+  const team = readFileSync(saved), service = (...args: string[]) => cotal(["service", ...args, "--space", space]);
+  const down = await cotal(["down", "--yes"]);
+  const up = await cotal(["up", "--user-auth", "--idp", idp, "--detach", "--no-manager", "--server", server, "--space", space]);
+  mkdirSync(runs, { recursive: true, mode: 0o700 });
+  writeFileSync(saved, team, { mode: 0o600 });
+  const add = await service("add", "team-manager", "--preset", "manager", "--root", root, "--runtime", "pty", "--launch", saved,
+    "--launch-sha256", createHash("sha256").update(team).digest("hex"));
+  const starts = async (...args: string[]) => {
+    for (const name of names) rmSync(join(home, `${name}.channels.json`), { force: true });
+    let run = await service(...args);
+    // A Manager that still starts an agent refuses to stop, and says to try again once that is done.
+    for (const end = Date.now() + 60_000; run.status !== 0 && run.out.replace(/\s+/g, " ").includes("has pending blockers") && Date.now() < end; run = await service(...args))
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    const [holds, none] = run.status === 0 ? [await seen(names[0]!), await seen(names[1]!)] : ["not started", "not started"];
+    return { status: run.status, holds, none, out: run.out, log: (await service("logs", "team-manager")).out.slice(-3000) };
+  };
+  const kept = await starts("start", "team-manager");
+  check("control: a Manager that starts the saved team again gives its agent the same file permission while the member's grant is the same one",
+    kept.status === 0 && kept.holds === "artifacts", { kept, down: down.out, up: up.out, add: add.out });
+  await grantScope("spawn,run,role:default");
+  const lost = await starts("restart", "team-manager", "--with-agents", "--yes");
+  check("after the member lost the permission, the restarted Manager starts the team's agent without it", lost.status === 0 && lost.holds === "", lost);
+  await service("stop", "team-manager", "--with-agents", "--yes");
 }
 
 export async function checkDefaultPersonaLaunches({ cotal, check, home, root, space, grantFull, grantScope, readGrant }: Context): Promise<void> {

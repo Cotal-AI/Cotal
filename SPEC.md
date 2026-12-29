@@ -9834,7 +9834,10 @@ longer holds is refused (`permission-denied`, `not-executed`), and the caller ma
 One name is the exception: where an earlier enrollment under it went unanswered, the manager MAY keep that
 request as it was sent, and it then refuses a request for the same name that asks for anything else.
 When a person starts an agent with such a persona directly or in a team file, the launcher adds the token that
-the person's own current grant names; `admin` names neither. Where the launcher cannot read that grant, it adds none. A team file that
+the person's own current grant names; `admin` names neither. Where the launcher cannot read that grant, it adds none. For a team file on
+a user-auth mesh it records the `lifecycleUid` of that grant beside the token. A manager that starts the agent from that record MUST read
+the grant again at each start. It gives the agent no more than the recorded token and no more than the grant at the same `lifecycleUid`
+still holds, and none where that grant ended, was replaced or cannot be read. A team file that
 rejects its personas' permissions counts only the list a persona names, which can switch the default off and
 grants nothing. For a workflow run's spawn with such a persona, the run's admission (§14.8) sets the most that
 it adds. On a static mesh that is the token whose rows the admission's ceiling carries, or `artifacts` for a

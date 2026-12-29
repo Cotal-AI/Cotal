@@ -951,7 +951,7 @@ export const cotalAuthProvider: AuthProvider = {
       return { kind: row.kind, ...narrowedStandingGrant(row, restrictions, standing.pluginChannelsEnabled) };
     });
     const row = findActorUnified(dir, owner, actor);
-    return row ? { kind: row.kind, scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
+    return row ? { kind: row.kind, ...(row.lifecycleUid !== undefined ? { lifecycleUid: row.lifecycleUid } : {}), scope: [...row.scope], allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish] } : undefined;
   },
 
   decideCurrentManagerGrant: decideCurrentCapabilityGrant,
