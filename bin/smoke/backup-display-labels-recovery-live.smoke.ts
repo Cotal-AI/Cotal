@@ -590,7 +590,7 @@ async function namedFailures(): Promise<void> {
   const reason = `${name}: could not establish read-only restore storage: the stopped label store could not be read: display label store could not be read: expected a directory at ${labelDir}; nothing was started`;
   assert.ok(unreadable.status !== 0 && output(unreadable).includes(reason), output(unreadable));
   unlinkSync(labelDir);
-  pass("the refusal to read the stopped label store names the stream once and gives the cause");
+  pass("the refusal to read the stopped label store names the stream and gives the cause");
   const preload = join(root, "fail-stop.cjs");
   writeFileSync(preload, `
     const fs = require('node:fs');
