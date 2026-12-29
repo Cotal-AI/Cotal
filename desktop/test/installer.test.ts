@@ -442,8 +442,11 @@ test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
   // The program behind the question about Full access is given to the same job. This holds the order in the source, not that Windows takes it.
   assert.match(readText('../src/full_access.rs'), /\.spawn\(\)[^\n]*\n[^\n]*map_err[^\n]*\n *#\[cfg\(windows\)\]\n *app::bridge_job::adopt\(program\.pid\(\)\);\n[\s\S]*frame\(&mut says\)/);
-  const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
+  // The program that gets the request: one that was loaded before, or one that starts now.
+  const spawn = app.indexOf('let Bridge { mut events, mut child } = match waiting {');
   const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
+  const started = app.indexOf('command.args(bridge_words(&runtime)).spawn()', spawn);
+  assert.ok(started > spawn && started < adopt);
   const contained = app.indexOf('let (read, cancelled)', spawn);
   const installerBinding = app.indexOf('let _installer_job = {', contained);
   const installer = app.indexOf('bridge_job::installer(watch_pid)', installerBinding);
