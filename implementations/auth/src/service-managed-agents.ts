@@ -121,7 +121,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
 }
 
 /** Who already has the name that this start asks for. The row that an earlier try of the same start wrote is not another holder,
- *  nor is the row of the enrollment that this start repeats. A start on the dedicated ingress repeats no other one. */
+ *  nor is the row of the enrollment that this start repeats for the same starter. A start on the dedicated ingress repeats no other one. */
 function nameHolder(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authorizeRemoteManagedAgentEnrollment>>, helper: { owner: string; actor: string },
   spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>>): string | undefined {
   const { space, opts: { dir } } = deps, held = findActorUnified(dir, helper.owner, helper.actor);
@@ -129,7 +129,7 @@ function nameHolder(deps: ManagedAgentDeps, r: Awaited<ReturnType<typeof authori
   if (held === undefined) return undefined;
   const receipt = r.spawn && readAttemptReceipt(dir, space, r.spawn.served);
   if (receipt !== undefined && receipt.lifecycleUid === held.lifecycleUid) return undefined;
-  if (receipt === undefined && !spawner.live && enrolledEdge(held, r) !== undefined) return undefined;
+  if (receipt === undefined && !spawner.live && enrolledEdge(held, r) !== undefined && held.parent === spawner.parent) return undefined;
   return held.kind === "interactive" ? "a signed-in person" : "another agent";
 }
 

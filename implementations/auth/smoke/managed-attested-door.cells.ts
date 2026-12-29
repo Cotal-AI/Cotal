@@ -518,6 +518,9 @@ function repeatedStartCells(r: Rig): Cell[] {
       must(said.status === 200 && said.body.attested === false, JSON.stringify(said));
       await refused("another secret", secret.request, UNRESOLVED);
 
+      const rival = under(await r.start(r.parent(), { actor: first.actor }), first), asked = await r.door({ owner: r.owner, request: rival });
+      must(asked.status === 200 && asked.body.attested === false, JSON.stringify(asked));
+      await refused("a start of another agent with the same rights", rival, HANDOFF);
       const instanceId = mintLifecycleUid(), gate = await r.observeManagerGate(INSTANCE);
       if (!gate) throw new Error("fixture Manager gate is absent");
       const theirs: DoorOverrides = { observeManagerGate: async () => ({ ...gate, principal: remoteManagerServePrincipal(r.owner, instanceId) }) };

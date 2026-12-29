@@ -414,8 +414,9 @@ When the answer to a commit is lost and the agent is started again, the manager 
 with the same `target` under a new spawn. Commit it with the same `lifecycleUid` and the same `narrower`.
 The door answers `wrote: false` with the rights the agent has now, so a right that was taken away does
 not come back. The new spawn enrolls no other agent after that. The door refuses the repeat with
-`conflict` when the request asks for other rights than the agent was enrolled with, when a handoff is on
-record for the new spawn, or when the spawn came by the live route or from another workflow run.
+`conflict` when another agent asked for the new spawn, when the request asks for other rights than the
+agent was enrolled with, when a handoff is on record for the new spawn, or when the spawn came by the
+live route or from another workflow run.
 An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
 being unavailable. If provisioning fails after a commit, retire the agent through the managed
 retirement door.

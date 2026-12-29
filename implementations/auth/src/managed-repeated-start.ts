@@ -16,9 +16,9 @@ export function enrolledEdge(held: ActorRow, request: RemoteManagedAgentEnrollme
  *
  *  The start the grant came from answers with its own handoff. A start of its own has none: the first answer was lost,
  *  the agent was started again, and the token digest names the enrollment. Any other handoff under the start refuses it,
- *  and so does a start of another kind than the grant's, or of a run whose admission was revoked. A start that a first
- *  enrollment could not name is refused before it is taken. A start on the dedicated ingress is admitted by live rights,
- *  which a retry does not read, so there only the start the grant came from answers. */
+ *  and so does a start of another kind than the grant's, of another starter, or of a run whose admission was revoked. A
+ *  start that a first enrollment could not name is refused before it is taken. A start on the dedicated ingress is
+ *  admitted by live rights, which a retry does not read, so there only the start the grant came from answers. */
 export async function assertRetriedStart(deps: Pick<ManagedAgentDeps, "space" | "parentHandoffKv" | "takeObservedSpawnRequest" | "readRunStarterAdmission">, held: Pick<ActorRow, "originalDelegation">,
   request: RemoteManagedAgentEnrollmentRequest, owner: string, child: unknown): Promise<void> {
   const { spawn, target } = request, { space, parentHandoffKv: kv } = deps, origin = held.originalDelegation?.occurrence;
@@ -36,7 +36,8 @@ export async function assertRetriedStart(deps: Pick<ManagedAgentDeps, "space" | 
   if (handoff.exact || (!origin && !handoff.consumed)) return;
   if (!handoff.none || !origin || dedicated) throw refusal;
   if (origin.kind === "issued-spawn") {
-    if (spawn.runId !== undefined || spawn.served === origin.subject) throw refusal;
+    const starter = held.originalDelegation?.parent;
+    if (spawn.runId !== undefined || spawn.served === origin.subject || caller.owner !== starter?.owner || caller.actor !== starter.actor) throw refusal;
     return;
   }
   if (spawn.runId !== origin.runId) throw refusal;

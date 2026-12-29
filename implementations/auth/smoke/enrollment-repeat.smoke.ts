@@ -109,6 +109,7 @@ try {
     const used = await rig.start(parent);
     check("control: another start enrolls its own agent", (await enroll(used.request)).uid !== undefined);
     await refused("a repeat under a start that enrolled another agent", first.actor, under(used, first), "conflict", HANDOFF);
+    await refused("a repeat under a start of another agent with the same rights", first.actor, under(await rig.start(rig.parent(), { actor: first.actor }), first), "conflict", HANDOFF);
     const begun = await next();
     await authorizeChildHandoff(rig.handoffs, space, begun.subject, { another: "child" }, async () => false);
     check("control: a handoff that never finished is on record", await handoffsOf(begun) === 1);
