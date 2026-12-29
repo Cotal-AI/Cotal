@@ -337,8 +337,13 @@ try {
   });
   const turnedOn = await step('turn-on-space', signedIn, async () => {
     if (!page) {
-      const reply = await bridge({ op: 'space-intent', space, enabled: true });
-      check(reply.ok && (await ask('state')).desired.includes(space), 'The released bridge did not turn Rocket on.');
+      // The window offers the switch only once the service lists the space.
+      const reply = await until(async () => {
+        const said = await bridge({ op: 'space-intent', space, enabled: true });
+        if (!said.ok) console.log('info space-intent', JSON.stringify(said).slice(0, 500));
+        return said.ok ? said : undefined;
+      }, 60_000, 'The released bridge did not turn Rocket on.');
+      await until(async () => (await ask('state')).desired.includes(space), 30_000, `The account has no Rocket on this computer: ${JSON.stringify(reply).slice(0, 300)}`);
       bridgeText = 'The released bridge confirmed that Rocket is on.';
       return 'through the bridge';
     }
