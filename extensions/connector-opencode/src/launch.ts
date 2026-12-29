@@ -436,26 +436,9 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const auth = `Basic ${Buffer.from(`${USERNAME}:${SECRET}`).toString("base64")}`;
   const pokePath = line === 2 ? "/api/config" : "/session";
   const bootTimeoutMs = opencodeBootTimeoutMs(line);
-  const startedAt = Date.now();
-  const bootDeadline = startedAt + bootTimeoutMs;
-  const normalDeadline = startedAt + opencodeBootTimeoutMs(2);
-  let healthyAt = 0;
-  const healthFreshMs = 10_000;
+  const bootDeadline = Date.now() + bootTimeoutMs;
   const probing = new AbortController();
   const active = () => !sessionId && !bootFailed && !stopping && !probing.signal.aborted;
-  if (line === 1) void (async () => {
-    while (active()) {
-      try {
-        const reply = await fetch(`${url}/global/health`, {
-          headers: { authorization: auth }, redirect: "error",
-          signal: AbortSignal.any([probing.signal, AbortSignal.timeout(1500)]),
-        });
-        if (reply.ok) healthyAt = Date.now();
-        await reply.body?.cancel();
-      } catch { /* No recent health reply means no extension to the boot window. */ }
-      if (active()) await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-  })();
   if (line === 1) setTimeout(() => {
     if (!sessionId && !bootFailed && !stopping) bootOutput(`${OPENCODE_SLOW_START_NOTICE}\n`);
   }, 30_000).unref();
@@ -476,22 +459,14 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // Wait for the agent's session, then attach a foreground TUI to it.
   const id = await new Promise<string | undefined>((resolve) => {
     if (sessionId) return resolve(sessionId);
-    let timer: ReturnType<typeof setTimeout>;
-    const check = () => {
-      const now = Date.now();
-      const deadline = line === 1 && now >= normalDeadline ? Math.min(bootDeadline, Math.max(normalDeadline, healthyAt + healthFreshMs)) : normalDeadline;
-      const remaining = deadline - now;
-      if (remaining <= 0) { resolve(sessionId); return; }
-      timer = setTimeout(check, remaining);
-    };
-    check();
+    const timer = setTimeout(() => resolve(sessionId), Math.max(0, bootDeadline - Date.now()));
     onSession = (id) => { clearTimeout(timer); resolve(id); };
   });
   probing.abort();
   if (!id) {
     bootFailed = true;
     bootOutput(
-      `[cotal-connector] OpenCode session not ready after ${Math.round((Date.now() - startedAt) / 1000)}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
+      `[cotal-connector] OpenCode session not ready after ${bootTimeoutMs / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
     );
     await terminate(serve);
     return; // close drains both output pipes and exits with the recorded boot failure

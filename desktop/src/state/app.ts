@@ -1,4 +1,3 @@
-import { runningAgentNamesInSpaces } from "../agents";
 import { failureOf } from "../failures";
 import { Bridge, uncertain } from "../lib/bridge";
 import type { Native } from "../lib/native";
@@ -111,7 +110,7 @@ export class App implements Context {
       this.accounts.readSignInFile();
       this.nameComputer(); this.expire(); this.lookAgain(); this.lookIntoTrouble();
       if (programRemoved(this.service.get().error)) void this.fixes.takeOverRemoved();
-      this.askForSpaces(); this.readPresence(); this.countAgents();
+      this.askForSpaces(); this.readPresence();
     });
     this.operations.subscribe(() => { this.lookIntoTrouble(); this.askForSpaces(); });
     // A space's row stays while something runs for it, so it comes and goes with that. Home also says that the service starts, stops or
@@ -288,12 +287,6 @@ export class App implements Context {
     if (phase !== "ready") return;
     this.listed = listing(status);
     if (before !== undefined && before !== this.listed && this.window.get().page === "settings") void this.service.look();
-  }
-
-  /** The service finds new agent apps only once no agent runs that would lose it. */
-  private countAgents(): void {
-    const { phase, status } = this.service.get();
-    this.apps.observe(phase === "ready" && status ? runningAgentNamesInSpaces(status)?.length : undefined);
   }
 
   /** The person came back to the window. */
