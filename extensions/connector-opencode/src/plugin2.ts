@@ -66,6 +66,7 @@ import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js
 import { createPersonal, personalModeOn } from "./personal2.js";
 import type { ConnectedOpenCode } from "./native-connected2.js";
 import { openCode2SkillSync } from "./skills.js";
+import { RULES_NOT_READ, rulesEdit2, rulesMarked } from "./permission-rules.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -156,6 +157,9 @@ type BindRoot = (id: string, directory: string | undefined) => Promise<void>;
 
 export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise<(() => Promise<void>) | void> {
   if (!hasIdentity()) return;
+  // OpenCode builds the agents of each location by itself, so each context gets the edit, also one the seat doesn't live in.
+  const settleRules = rulesMarked() ? rulesEdit2(ctx.agent) : undefined;
+  await settleRules?.();
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? previous.adopt?.(ctx) : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
@@ -178,7 +182,7 @@ export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
     ready: Promise.resolve().then(async () => {
-      seat = await setupSession(ctx, () => void finish(), bind);
+      seat = await setupSession(ctx, () => void finish(), bind, settleRules);
       state.complete = true;
       state.adopt = async (next) => (await seat!.takeover.arrive(next)) === "adopt" ? cleanupOf(next) : undefined;
       return cleanupOf(ctx);
@@ -378,8 +382,16 @@ function createOpenCode2EventHolder(
   return { holder, stream, compaction };
 }
 
+/** The seat's session, once its rules are settled. OpenCode answers for a session when all its plugins are set up, and the first turn waits for
+ *  this. */
+async function withRules<T>(session: Promise<T>, settleRules?: () => Promise<boolean>): Promise<T> {
+  const answer = await session;
+  if (settleRules && !(await settleRules())) log(RULES_NOT_READ);
+  return answer;
+}
+
 /** Validate and register one session before queuing its agent start. */
-async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot): Promise<SeatHandle> {
+async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: BindRoot, settleRules?: () => Promise<boolean>): Promise<SeatHandle> {
   const { serverUrl, serverAuth } = serverAddress();
   const launch = opencode2Launch(serverUrl);
   const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
@@ -865,7 +877,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   const sessionReady: Promise<string | undefined> = resolveManagedSession({
     meshReady,
     aborted: () => stopping !== undefined || controller.signal.aborted,
-    resolve: () => preparedRoot ?? resolveRoot(),
+    resolve: () => withRules(preparedRoot ?? resolveRoot(), settleRules),
     adopt: (session) => {
       createdSession = sessionID = session.id!;
       createdDirectory = session.directory;

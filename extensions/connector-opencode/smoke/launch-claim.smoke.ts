@@ -56,7 +56,7 @@ case "$1" in
       echo "token-made-up-1"; echo "token-made-up-2" >&2
       printf '%s\\n' "$STUB_ENDS" >&2; printf '%s\\n' "\${STUB_AFTER:-a made-up message}" >&2; : > "$STUB_SAID"; exit 1
     fi
-    echo "[cotal-session] stub-session"; trap '[ -z "$STUB_ON_STOP" ] || echo "$STUB_ON_STOP" >&2; kill $! 2>/dev/null; exit 0' TERM; sleep 600 & wait ;;
+    echo "[cotal-session] stub-session"; trap '[ -z "$STUB_ON_STOP" ] || { echo "$STUB_ON_STOP" >&2; : > "$STUB_SAID"; }; kill $! 2>/dev/null; exit 0' TERM; sleep 600 & wait ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -176,10 +176,11 @@ try {
   });
 
   await check("a stop that was asked for adds no line about an end, whatever the server says", async () => {
-    const l = launch({ STUB_ON_STOP: `[cotal-connector] ${OPENCODE_UNLOADED}` });
+    const saidFile = join(root, "said on stop");
+    const l = launch({ STUB_ON_STOP: `[cotal-connector] ${OPENCODE_UNLOADED}`, STUB_SAID: saidFile });
     const up = await until(() => /\[cotal-serve\]/.test(l.out()), 8_000);
     await stop(l);
-    expect(up && !l.out().includes("OpenCode ended after") && !l.out().includes("OpenCode exited before") && !l.out().includes(OPENCODE_UNLOADED), l.out());
+    expect(up && existsSync(saidFile) && !l.out().includes("OpenCode ended after") && !l.out().includes("OpenCode exited before") && !l.out().includes(OPENCODE_UNLOADED), l.out());
   });
 
   await check("OpenCode 1 starts past two minutes and reports the wait", async () => {
