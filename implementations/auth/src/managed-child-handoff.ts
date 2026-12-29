@@ -5,7 +5,7 @@ const handoffRow = (space: string, served: string, child: unknown): string =>
   canonicalJson({ v: 1, space, served, childDigest: contractDigest(child) });
 
 /** What one start has handed off. `none`: no step of any handoff is recorded. `exact`: this child's own handoff was
- *  admitted. `consumed`: a grant was made from it. A store that cannot be read throws, so `none` is always a read. */
+ *  admitted. `consumed`: it was used up for a grant. A store that cannot be read throws, so `none` is always a read. */
 export async function readChildHandoff(kv: KV, space: string, served: string, child: unknown): Promise<{ none: boolean; exact: boolean; consumed: boolean }> {
   const key = contractDigest([space, served]).slice(7), row = handoffRow(space, served, child);
   const [prepared, admitted, released, consumed] = await Promise.all(

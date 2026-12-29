@@ -64,8 +64,9 @@ export async function authorizeRemoteManagedAgentEnrollment(
 }
 
 /** The caller of the start that a hosted enrollment names, and whether it came on the dedicated ingress. The start is a
- *  request for the enrolling command that this instance serves, from a caller of the manager's own owner. An enrollment
- *  asks this before it takes the start, so it cannot use up one that belongs to another instance or owner. */
+ *  request for the enrolling command that this instance serves, from a caller of the manager's own owner. A start sent to
+ *  any instance (route `one`) names none in its subject, so for it the instance is not compared. An enrollment asks this
+ *  before it takes the start, so it cannot use up one of another owner or one sent to another instance by name. */
 export function servedStart(r: RemoteManagedAgentEnrollmentRequest, served: string, owner: string): { caller: EpCaller; dedicated: boolean } {
   const command = admittingCommand(r), parsed = parseEpSubject(served);
   const dedicated = command === "spawn" && parsed?.plane === "request" && parsed.command === "live-spawn";

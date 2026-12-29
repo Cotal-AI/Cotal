@@ -380,7 +380,7 @@ async function assertRetriedStart(deps: ManagedAgentDeps, held: Pick<ActorRow, "
   if (!spawn) return;
   const { caller, dedicated } = servedStart(request, spawn.served, owner);
   if (spawn.runId !== undefined) assertRunDriver(spawn.runId, owner, caller);
-  // The start is this enrollment's from here on and enrolls no second agent. The answer does not depend on it.
+  // Take the start for this enrollment. At most one grant comes from it. The answer does not depend on the take.
   if (!dedicated) await deps.takeObservedSpawnRequest(spawn.served, target);
   if (!kv) return;
   const handoff = await readChildHandoff(kv, space, spawn.served, child).catch((e: unknown) => {
