@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import type { ChannelTagTerminal } from "../src/channel-tag-terminal.js";
-import { decide, fixture, person, pin, policyModule, reply, revision } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, person, pin, policyModule, previousRevision, reply, revision } from "./_channel-tag-decision-fixture.js";
 import { retained } from "./_channel-tag-saved-request.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-
-const previousRevision = "9007199254740992";
 
 // The terminal is written by a second store binding of the same space through the shipped prepared-terminal append, before this decision
 // reads its first cut, so the decision selects it as an earlier result (prior) and appends nothing itself.

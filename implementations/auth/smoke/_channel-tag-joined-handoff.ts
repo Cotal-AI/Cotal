@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import { decide, fixture, person, pin, reply, revision, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, person, pin, previousRevision, reply, revision, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assignment } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
-
-const previousRevision = "9007199254740992";
 
 async function setup(broker: HostedAuthFixture, account: HostedAuthAccount, unchanged = false) {
   const f = unchanged

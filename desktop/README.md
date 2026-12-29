@@ -24,7 +24,7 @@ When the background service has a problem it can't settle alone, Cotal looks for
 
 ### Working, Reconnecting and Needs you
 
-The window, the tray and every space use the same three words. **Working** means every space switched on is connected, or there is nothing to do. A space that works doesn't hide another one that can't be reached or still connects: the window names that one first. **Reconnecting** means Cotal is still trying by itself. Where a plainer word fits, the window's sidebar says that instead: Checking, Connecting, Stopping, Stopped, Not connected or Signed out. **Needs you** means a person has to act.
+The window, the tray and every space use the same three words. **Working** means every space switched on is connected, or there is nothing to do. A space that works doesn't hide another one that can't be reached or still connects: the window names that one first. **Reconnecting** means Cotal is still trying by itself. Where a plainer word fits, the window's sidebar says that instead: Checking, Connecting, Stopping, Stopped, Not signed in, Not set up or Signed out. **Needs you** means a person has to act.
 
 A connection that drops from Working is shown only after 60 seconds, so a short drop changes nothing. A manual **Refresh** shows the current state at once. If a space's agent host keeps stopping while it connects, the row says how often. A start that an older background service hasn't heard of for 90 seconds offers **Try again**. When the background service itself doesn't answer, the word is Reconnecting for 2 minutes and then Needs you with **Restart background service**.
 
