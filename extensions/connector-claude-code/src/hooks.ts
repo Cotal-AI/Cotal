@@ -310,6 +310,8 @@ interface ClaudeHandleDeps {
   events?: () => EventHolder | undefined;
   /** Told which inbox items a frame surfaced; pass {@link WakePolicy.surfaced}. */
   surfaced?: (items: readonly InboxItem[]) => void;
+  /** Told that a wake's own prompt was refused; pass {@link WakePolicy.refused}. */
+  refused?: () => void;
   /** False when native ingress owns delivery and these hooks observe lifecycle only. */
   delivery?: boolean;
   /** Allow run-turn lifecycle and exact yield correlation while peer inbox delivery stays disabled. */
@@ -336,6 +338,29 @@ const REPEAT_LABEL_CAP = 512;
 // host framing and count the assembled context, including briefing, run turns and notices.
 export const HOOK_CONTEXT_CHARS = 9_000;
 const WAITING_NOTE_RESERVE = 160;
+/** How many message ids the answer of an empty inbox names. */
+const READ_IDS_NAMED = 5;
+/** The prompts the command module submits to wake the session. */
+const MESSAGES_WAKE = "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+const WORK_WAKE = "Cotal work is waiting. The connector will deliver it through the next prompt hook.";
+const SPENT_WAKE = { decision: "block", reason: "Cotal: nothing is waiting to be delivered any more, so no turn starts.",
+  hookSpecificOutput: { hookEventName: "UserPromptSubmit", suppressOriginalPrompt: true } };
+
+/** Whether this is a wake prompt with nothing left to hand over. Claude Code starts a prompt that was submitted during a turn only after it,
+ *  and the agent can have read everything in that turn. */
+function isSpentWake(agent: MeshAgent, ev: HookEvent): boolean {
+  return ev.hook_event_name === "UserPromptSubmit" && (ev.prompt === MESSAGES_WAKE || ev.prompt === WORK_WAKE) && agent.pendingWake() === 0;
+}
+
+/** Names what was handed over last, by a `cotal_inbox` read and by a hook, without its content. */
+function emptyInboxNote(read: readonly string[], hook: { count: number; event: string } | undefined): string | undefined {
+  if (!read.length && !hook) return undefined;
+  const messages = (count: number) => `${count} message${count === 1 ? "" : "s"}`;
+  return ["No unread messages remain.",
+    ...(read.length ? [`Your last cotal_inbox read returned ${messages(read.length)} (${read.length > READ_IDS_NAMED ? "the last ones: " : ""}${read.slice(-READ_IDS_NAMED).join(", ")}).`] : []),
+    ...(hook ? [`The most recent confirmed Claude Code hook handoff carried ${messages(hook.count)} as additionalContext (${hook.event}).`] : []),
+    "This is a delivery receipt, not a new message."].join(" ");
+}
 
 function fittingMessages(pending: readonly InboxItem[], budget: number): InboxItem[] {
   const items: InboxItem[] = [];
@@ -357,8 +382,9 @@ export interface ClaudeHooks {
   handle: (agent: MeshAgent, ev: HookEvent) => Promise<Record<string, unknown>>;
   /** Pass as {@link ControlServerOpts.onReply}. */
   onReply: (ev: HookEvent, delivered: boolean, handoff?: boolean) => void;
-  /** Receipt for an empty inbox after a confirmed hook handoff. Contains no peer content. */
-  inboxDeliveryNote(): string | undefined;
+  /** What an empty inbox says once messages were handed over: by a confirmed hook, or by the last `cotal_inbox` read, whose message ids
+   *  `read` holds. Contains no peer content. */
+  inboxDeliveryNote(read?: readonly string[]): string | undefined;
   /** Mark a remote interrupt of the main turn open now. Claude Code fires no hook and writes no
    *  transcript record when a mod stops a turn, so the call returned ends that turn as `Stop` ends
    *  one. A turn that ended, or opened, since the mark is left as it is. */
@@ -726,6 +752,10 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // The turn before this event ends first: its run is closed and the seat reads idle before the
     // next prompt, tool or session end is handled.
     if (deps.replyFirst) await ending;
+    if (isSpentWake(agent, ev)) {
+      deps.refused?.();
+      return SPENT_WAKE;
+    }
     try {
       // Only the main session's work dates this seat. Notifications and lifecycle resets are not progress.
       if (ev.agent_id === undefined && (event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolBatch" || event === "Stop"))
@@ -905,9 +935,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   return {
     handle, onReply, adoptTranscript: adoptEvents, interrupting,
     exportState: () => ({ turnOpen, lastDelivery: lastDelivery ? { ...lastDelivery } : undefined }),
-    inboxDeliveryNote: () => lastDelivery
-      ? `No unread messages remain. The most recent confirmed Claude Code hook handoff carried ${lastDelivery.count} message${lastDelivery.count === 1 ? "" : "s"} as additionalContext (${lastDelivery.event}). This is a delivery receipt, not a new message.`
-      : undefined,
+    inboxDeliveryNote: (read = []) => emptyInboxNote(read, lastDelivery),
   };
 }
 
@@ -923,6 +951,8 @@ export interface WakePolicy {
   /** These items rode a hook frame, which spends the nudge that announced them. If that frame's
    *  reply never reached the runtime, their next redelivery is news to the session again. */
   surfaced(items: readonly InboxItem[]): void;
+  /** The prompt hook refused a wake that had nothing left to hand over. */
+  refused(): void;
   /** Teardown: stop the retry timer. */
   stop(): void;
 }
@@ -1008,9 +1038,7 @@ export function createWakePolicy(
     const submit = commandWake?.();
     if (!submit || commandWakeOpen) return;
     commandWakeOpen = true;
-    const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0
-      ? "Cotal work is waiting. The connector will deliver it through the next prompt hook."
-      : "Cotal messages are waiting. The connector will deliver them through the next prompt hook.";
+    const notice = pullHint ? `Cotal: ${pullHint}` : tasks > 0 ? WORK_WAKE : MESSAGES_WAKE;
     void submit(notice).then(
       () => {
         if (isMentionWake) pendingMentionWake = undefined;
@@ -1025,7 +1053,7 @@ export function createWakePolicy(
       commandWakeOpen = false;
       if (commandWakeRetry) {
         commandWakeRetry = false;
-        nudge();
+        if (agent.pendingWake() > 0) nudge();
       }
     });
   };
@@ -1112,6 +1140,10 @@ export function createWakePolicy(
     },
     surfaced(items: readonly InboxItem[]): void {
       for (const item of items) announced.delete(item);
+    },
+    refused(): void {
+      // A message that came after the refusal, while the command was still open, was left to that command's prompt. Look again once it is answered.
+      if (commandWakeOpen) commandWakeRetry = true;
     },
     stop(): void {
       clearRetry(true);

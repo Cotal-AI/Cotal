@@ -30,7 +30,7 @@ export function toolResultContent(r: ToolResult, structured = true) {
 /** Register the Cotal tools offered to this session on an MCP server. `source` names the
  *  hosting connector for outgoing feedback. `emptyInboxNote` describes a prior hook handoff
  *  only when an ordinary inbox read has no unread items. */
-export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined, inboxScope?: "pull-only"): void {
+export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: (read: readonly string[]) => string | undefined, inboxScope?: "pull-only"): void {
   // No schemaless branch. Registering a tool WITHOUT an `inputSchema` is what let a no-argument
   // tool accept `{owner, actor}` and drop it: the host has nothing to check against, so it forwards
   // whatever arrived. Every spec now carries a closed object, empty ones included, and the host

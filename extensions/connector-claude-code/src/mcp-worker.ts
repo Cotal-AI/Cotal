@@ -102,7 +102,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   const claude = createClaudeHandle({
     env,
     events: () => events,
-    surfaced: (items) => wake?.surfaced(items),
+    surfaced: (items) => wake?.surfaced(items), refused: () => wake?.refused(),
     orientation: async () => (agent.connected ? orientationCard(agent, config, "claude-code", env) : undefined),
     idle: () => turns.idle(),
     ...(handoff ? { initial: { turnOpen: handoff.turnOpen, lastDelivery: handoff.lastDelivery } } : {}),
