@@ -1,5 +1,23 @@
 # @cotal-ai/pi
 
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
+## 0.248.0
+
+### Patch Changes
+
+- b81d3f0: Pi starts about 6 seconds sooner the first time after the computer restarted or Cotal was updated, for agents and for your own Pi chats that Cotal's setup connected. The first list of Pi's models no longer runs into its time limit because of this.
+
 ## 0.247.0
 
 No changes in this release.

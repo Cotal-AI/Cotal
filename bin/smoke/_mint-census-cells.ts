@@ -208,6 +208,8 @@ function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
     calloutListings.length === 4 && calloutListings.every(site => /, seeActivation(?:: "not-activated")?, (?:defer: [^,]+, )?mint:/.test(site));
   const analytical = listDiff(collectCalls(sources, "permissionsFor", 0, 3)
     .filter(s => s.literal === "agent" || s.literal === "deployer").map(siteLabel), [
+    'permissionsFor @ implementations/auth/src/current-capability-grant.ts :: "agent"',
+    'permissionsFor @ implementations/auth/src/current-capability-grant.ts :: "deployer"',
     'permissionsFor @ packages/core/src/grant-bound.ts :: "agent"',
     'permissionsFor @ packages/core/src/grant-bound.ts :: "agent"',
     'permissionsFor @ packages/workspace/src/endpoint-caller.ts :: "agent"',

@@ -1,5 +1,124 @@
 # cotal-ai
 
+## 0.249.1
+
+### Patch Changes
+
+- Updated dependencies [b1acd26]
+  - @cotal-ai/connector-core@0.249.1
+  - @cotal-ai/manager@0.249.1
+  - @cotal-ai/auth@0.249.1
+  - @cotal-ai/cli@0.249.1
+  - @cotal-ai/delivery@0.249.1
+  - @cotal-ai/registry@0.249.1
+  - @cotal-ai/runtime@0.249.1
+  - @cotal-ai/core@0.249.1
+  - @cotal-ai/owner-session@0.249.1
+  - @cotal-ai/seat@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f012785: If several people share your mesh, update to 0.243.0 or later. Older versions can show one person's agent the tool inputs and results of another person's agent.
+
+### Patch Changes
+
+- 503adb9: A computer's report to its account now carries two codes, so that the account can show the Cotal installations of one machine together. They are made from the system's machine ID and the account. They don't reveal the ID, differ for every account and grant nothing.
+- c83b9ec: On Windows, a failed start of the background service no longer turns its automatic start off when it was on and nobody had stopped the service. The next update then brings the service back by itself.
+- 25f995b: On Linux with the Cotal app, `cotal` in a terminal runs the app's command also when npm 12 installed a second copy of Cotal beside it. npm 12 skips Cotal's install scripts, and until now the npm copy then ran instead of the app. A copy from the shell installer still runs itself.
+- 4b348bc: An update of the Cotal app on Windows now waits up to 10 seconds for a `cotal` command that is running at that moment, instead of refusing at once. A program that still runs from the installation after that is named, as before, and nothing is changed.
+- Updated dependencies [503adb9]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [e71b0bf]
+  - @cotal-ai/auth@0.249.0
+  - @cotal-ai/manager@0.249.0
+  - @cotal-ai/connector-core@0.249.0
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/delivery@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/cli@0.249.0
+  - @cotal-ai/registry@0.249.0
+  - @cotal-ai/runtime@0.249.0
+  - @cotal-ai/owner-session@0.249.0
+  - @cotal-ai/seat@0.249.0
+
+## 0.248.0
+
+### Minor Changes
+
+- 0ef4fe4: A saved Claude Code chat can move to another of your computers. Your Manager there receives a copy through the space's file service, checks its size and SHA-256, and starts a fork of it with the permissions and the folder you pick there. The chat on the first computer stays as it is. The Manager gains `chat-receive` and `chat-send`, which only the person the Manager runs for can use. Both computers need this version and run Linux, and the person needs the file permission in the space. A transfer that is cut leaves no chat to start, and the file service removes its file soon after the transfer has ended.
+
+### Patch Changes
+
+- a4bb4c5: Hosts that commit their own managed-agent enrollments can now record the starter of a workflow helper. The enrollment checks the run's admission and the starter's current grant, and the helper's tag permissions are checked whenever it uses them.
+  
+  `attested` is now false when another grant or a chat session already holds the name. When the store doesn't answer the first read of the run's admission, `verify-enrollment` answers 503 instead of 403. A missing or damaged admission still answers 403.
+- 328af49: Deleting an unknown channel on a space without an Auth service leaves the display label store unchanged. The dashboard's delete answer then reports `checked`. The console reports whether labels were cleared, and a partial purge explains why metadata could not be removed. Restore startup skips maintenance records that disappear and reports label storage errors without repeating the stream name.
+- 889677b: A Claude Code agent without a terminal, the default on Windows, now shows in the roster why a turn failed, such as a used-up quota or a refused sign-in. While Claude Code tries a refused call again, the roster says that too. Until now such an agent looked idle after a failed turn. A Codex turn the provider refuses with HTTP 402 now also reads as a used-up quota or a due payment.
+- 7eab1b4: On Ubuntu 24.04, Cotal now shows the one command that lets your Codex run commands in its sandbox, what it allows, and the command that takes it back. You find them on the Codex row of Agent apps before you start an agent, and a refused start says where to look. Cotal never runs them itself.
+- 4c6d35e: On a Linux computer whose DNF is too old for Cotal's updates, Settings now says which version is needed and that you can install the newest package yourself. Before, it said that DNF wasn't found.
+- c0ac260: Cotal Desktop comes with about 900 fewer files, so installing and updating it takes less time where a virus scanner looks at every new file.
+- f5e1a97: Starts Jcode agents that get a first task also when the model takes its time. Before, such a start was refused with "session not ready" although the agent had already joined.
+- 101b73a: On Linux, turning a space off and signing out now stop every agent that runs from that space, as Cotal says before you confirm. Before, an agent with a terminal, such as Codex, could go on running in the background after Cotal had left the space. When an agent can't be stopped, Cotal says so and lets you try again.
+- f845200: The CLI and the Manager load the Claude Code connector without the tool code that only a running agent uses, as they did before 0.243.0.
+- 4328629: For an account without a home folder, such as a user id that a container was started with, every `cotal` command now says so and names the variable to set. Before, each one ended with a program error. `cotal --version` still answers where both `COTAL_HOME` and `XDG_CONFIG_HOME` name a folder.
+- b7da370: Switching a running OpenCode 1 agent to a model of a provider without a sign-in is now refused, and the answer says what to do. Before, the switch went through and the next turn failed.
+- b81d3f0: Pi starts about 6 seconds sooner the first time after the computer restarted or Cotal was updated, for agents and for your own Pi chats that Cotal's setup connected. The first list of Pi's models no longer runs into its time limit because of this.
+- ea0d3f7: Two sentences are clearer. In the app's Settings, "Open at login" says that it means the sign-in to this computer. "Not decided" under Full access, there and in `cotal host full-access`, says that only starts with Full access need your yes.
+- 359d9f9: On Windows, the last step of an update takes less time while a virus scanner is running: setup now compares four new files at a time with its list. It still checks every file.
+- f6dad69: When an account's server doesn't confirm a sign-out in Cotal Desktop, the message now says what to type under Add account to sign in there again. When Cotal still has to clean up on this computer afterwards, the message also names the spaces that didn't confirm the sign-out and says how many saved conversations may still be connected.
+- 5cf7d1d: A login shell that takes longer than 1.5 seconds to start no longer hides an agent app from your spaces. Cotal lets the shell finish, for up to 10 seconds, and the app is there when it has. Starting an agent waits for the shell only when its app isn't found yet, or when the shell hasn't answered since Cotal started.
+- fe41510: A conversation finds its newest approval again after an earlier one was ended while it connected. Before, it could ask for another approval at every connect. Disconnecting the conversation now also ends an approval that such a connect left behind.
+- 3d1a04d: A sign-in server that starts to refuse and then says nothing more counts as a server that doesn't answer: a sign-in that waits for your approval goes on, and a new one says that the address isn't answering. A token answer of `null` is refused with a sentence. Cotal Desktop opens approval pages at every loopback address, as the background service does, and an open "Add account" form no longer comes back by itself after the saved accounts couldn't be read for a moment.
+- ab1ba90: Cotal Desktop answers a press sooner. While its window is in front, it keeps one of its own programs loaded for the next request instead of starting it at the press.
+- c3f5432: Cotal Desktop says what to do next in four places: when no account is signed in, when you may need another server, when only the ChatGPT desktop app is installed on Windows, and next to an app whose agents can't run on Windows.
+- b3625ba: Agents started by a workflow run can list and edit channel tags when they and every starter in the chain still have `tags` and can read the channel.
+- Updated dependencies [a4bb4c5]
+- Updated dependencies [0b6a6db]
+- Updated dependencies [328af49]
+- Updated dependencies [889677b]
+- Updated dependencies [7eab1b4]
+- Updated dependencies [a21256e]
+- Updated dependencies [5f056ae]
+- Updated dependencies [101b73a]
+- Updated dependencies [f845200]
+- Updated dependencies [2f06b16]
+- Updated dependencies [0ef4fe4]
+- Updated dependencies [882a1e3]
+- Updated dependencies [ea0d3f7]
+- Updated dependencies [f6dad69]
+- Updated dependencies [5cf7d1d]
+- Updated dependencies [fe41510]
+- Updated dependencies [3d1a04d]
+- Updated dependencies [048999a]
+- Updated dependencies [6e09eac]
+- Updated dependencies [b3625ba]
+  - @cotal-ai/auth@0.248.0
+  - @cotal-ai/cli@0.248.0
+  - @cotal-ai/core@0.248.0
+  - @cotal-ai/workspace@0.248.0
+  - @cotal-ai/delivery@0.248.0
+  - @cotal-ai/connector-core@0.248.0
+  - @cotal-ai/manager@0.248.0
+  - @cotal-ai/seat@0.248.0
+  - @cotal-ai/registry@0.248.0
+  - @cotal-ai/runtime@0.248.0
+  - @cotal-ai/owner-session@0.248.0
+
 ## 0.247.0
 
 ### Minor Changes

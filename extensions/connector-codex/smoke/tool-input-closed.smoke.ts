@@ -99,7 +99,7 @@ try {
   check("...and the refusal precedes the effect: the tool never reached the mesh agent",
     reached.length === 0, { reached });
 
-  // cotal_inbox is this connector's one override: it passes `peek` on and supplies `scope` itself.
+  // cotal_inbox is this connector's one override: it passes the arguments on and supplies `scope` itself.
   // Registered without an `inputSchema` that substitution silently ate whatever the caller sent, on
   // that tool alone — the seam open at exactly the point nobody looks.
   let inboxRefusal: string | undefined;
@@ -114,6 +114,10 @@ try {
   check("cotal_inbox, whose arguments this connector SUBSTITUTES, refuses the caller's extras rather than discarding them",
     !inboxSucceeded && !!inboxRefusal && Object.keys(IDENTITY_EXTRA).every((k) => inboxRefusal!.includes(k)) && reached.length === 0,
     { inboxRefusal, inboxSucceeded, reached });
+
+  // The scope this connector adds must not cost the caller an argument: the shared tool refuses these two together in its own words.
+  const both = await client.callTool({ name: "cotal_inbox", arguments: { peek: true, discard: "history" }, _meta: { threadId: "bound-thread" } });
+  check("cotal_inbox passes every argument it was given on to the shared tool", both.isError === true && JSON.stringify(both.content).includes("peek or discard, not both") && reached.length === 0, { both, reached });
 
   // POSITIVE CONTROL. `reached` is the witness for all three assertions above, and a witness that
   // cannot fire is indistinguishable from a refusal that works.

@@ -4,6 +4,7 @@ import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { fetchIdpJwt, IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { isCotalCloudIdp } from "@cotal-ai/workspace";
+import { accountHost } from "./account-host.js";
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
@@ -162,14 +163,14 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hosting = { managers, managerStartFailures };
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
-  const sampled = vitals;
+  const sampled = vitals, host = accountHost(account);
   // While this poll runs, a change of one space can learn that this computer must sign in again. An older answer then says nothing any more.
   const overtaken = () => state.mode === "sign-in-required";
   const call = async (method: "PUT" | "GET") => {
     const reading: AccountRead = { method };
     context.reading = reading;
     const result = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
+      ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack), ...(host ? { host } : {}) } }) });
     reading.status = result.status;
     return result;
   };

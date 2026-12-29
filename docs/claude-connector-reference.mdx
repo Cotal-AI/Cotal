@@ -683,6 +683,16 @@ what was not handed over is the loss this bound exists to stop.
 That matters most on the path where it is easiest to lose mail: reconnecting brings a channel-history
 replay with it, so the largest payload and the least expendable message arrive in the same read.
 
+`cotal_inbox` with `discard: "history"` clears the old channel posts from the inbox without showing
+them, and answers with counts. With `channel` it clears those of one channel. Old posts are those
+replayed for a join and those the broker had stored for more than five minutes when they arrived,
+measured against this computer's clock. The sender's own time can't make a post old. A stored post
+with a newer sender time counts as new and stays. On a computer whose clock runs more than five
+minutes ahead, a post that has just arrived can count as old. Direct messages, role requests, newer
+posts and anything that arrives after the call stay. The answer counts the posts that mentioned the
+agent separately. The posts stay in the channel's history as long as the channel keeps them. The
+start card counts them apart: its unread line then reads `<count> new, <count> history`.
+
 The local inbox is bounded. On pathological overflow it evicts pull-only items first, then other
 channel traffic, and a direct message or role request only when the whole buffer is directed mail.
 It never evicts a message the connector is handing to the session or a turn is still carrying.
@@ -793,6 +803,11 @@ roster instead of staying on it as a live peer.
 `model_not_found` to `model`; `server_error` to `server`; `max_output_tokens` to `context`; and
 `unknown` to `failed`. The native value remains in `condition.source`, and `condition.message` is a
 fixed sentence for the code. Claude Code's own error text stays in its session.
+
+A structured session runs without Cotal's hooks. The connector takes the same condition from the frames Claude Code writes when a turn
+fails. A kind listed above decides. For `unknown`, any other name or no name, the HTTP status decides: 401 is `auth`, 402 is `billing`,
+429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. Without a status it is `failed`. While Claude Code tries a
+refused call again, the condition is `retrying` with that kind and status. The next answer clears it.
 
 Hooks are relayed over the connector's **authenticated** local control endpoint. The hook and the
 connector each prove they hold the launch's key without sending it, and the hook prints a reply only

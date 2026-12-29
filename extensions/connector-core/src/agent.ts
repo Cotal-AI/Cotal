@@ -55,6 +55,7 @@ import { AgentQuiesce } from "./agent-quiesce.js";
 import { AgentOwner } from "./agent-owner.js";
 import { receiveThrough, type LogicPort, type ManagerReply } from "./agent-port.js";
 import { holdLogicPort } from "./agent-port-held.js";
+import { canSessionAsk, sessionLiveRights, trackSessionCapabilities } from "./session-capabilities.js";
 import type { EventPlanePort } from "./agent-owner-events.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
@@ -82,7 +83,6 @@ export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark
 // Attention modes + per-channel overrides are defined in core (they're published in presence now);
 // re-exported so connector consumers keep importing them from `@cotal-ai/connector-core`.
 export type { AttentionMode, ChannelMode };
-
 /**
  * A thin, mesh-native agent: a {@link CotalEndpoint} plus a buffered inbox and
  * name-based peer resolution. This is the shared core behind the MCP server
@@ -180,7 +180,8 @@ export class MeshAgent extends EventEmitter {
   constructor(config: AgentConfig, env?: NodeJS.ProcessEnv, options: MeshAgentOptions = {}) {
     super();
     this.config = config;
-    this.options = options;
+    const mediatedArtifacts = options.mediatedArtifacts ?? config.mediatedArtifacts;
+    this.options = mediatedArtifacts || config.mediatedManagerIngress ? { ...options, mediatedChannels: true, mediatedArtifacts } : options;
     this.launchEnv = env === undefined ? undefined : { ...env };
     this.managerCalls = new AgentManagerCalls(
       () => this.config,
@@ -213,6 +214,9 @@ export class MeshAgent extends EventEmitter {
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
       readChannelRoutingProjection: true,
       channels: [...config.subscribe], // boot intent; endpoint joins and leaves edit the live set
+      mediatedChannels: this.options.mediatedChannels,
+      mediatedArtifacts,
+      issuedUserAuthority: mediatedArtifacts ?? config.mediatedManagerIngress,
       allowSubscribe: config.allowSubscribe,
       allowPublish: config.allowPublish,
       channelModes: this.channelModeEntries(), // seed presence so file defaults are visible at boot
@@ -254,7 +258,8 @@ export class MeshAgent extends EventEmitter {
         meta: buildMeta(config, !options.withholdProcessCwd, options.eventsArmed, config.autoName === true && options.naming !== undefined),
       },
     });
-    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep });
+    this.owner = new AgentOwner(this.ep, { log: (msg) => this.log(msg), bound: () => this._connected && this._transportConnected, endpoint: () => this.ep,
+      ownLiveRights: () => sessionLiveRights(this), canAskLiveRight: () => canSessionAsk(this), liveRightAskTransport: config.liveRightAskTransport });
     holdLogicPort(this, this.logicPort = this.owner.port());
     receiveThrough(this.logicPort, { message: (m, d, meta) => this.receive(m, d, meta), settled: (ack, outcome) => this.inboxState.settled(ack, outcome) });
     if (config.autoName && options.naming)
@@ -289,16 +294,15 @@ export class MeshAgent extends EventEmitter {
         if (this.pendingWake() > 0) this.requestWake();
       },
     });
+    this.watchEndpointConnection();
+  }
+
+  private watchEndpointConnection(): void {
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
-    // A warning is a condition the endpoint is already surviving. Log it through the same bounded
-    // operator sink, but never turn it into connectionIssue: readiness is still true.
+    trackSessionCapabilities(this, this.ep, () => this.managerCalls.clear());
     this.ep.on("warning", (e: Error) => this.handleEndpointWarning(e));
     this.ep.on("stored-copies-full", (full: { limit: number }) => { this._storedCopiesFull++; this._storedCopiesLimit = full.limit; });
-    // Two guards, and the comments sit out here so neither anchors a mutation on prose. An
-    // in-flight initial bind or rebuild can finish after stop() cleared local state, and shutdown is
-    // terminal for this MeshAgent, so a late endpoint edge must not resurrect transport. Separately,
-    // nats.js and clean shutdown can both confirm the same edge; a duplicate carries no state change
-    // and must not wake consumers or let an old confirmation look like a new outage.
+    // Neither a late bind after stop nor a duplicate edge may wake consumers.
     this.ep.on("transport", (e: TransportState) => {
       if (this._stopping) return;
       if (this._transportConnected === e.connected) return;

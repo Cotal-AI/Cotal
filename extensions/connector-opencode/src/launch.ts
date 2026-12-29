@@ -31,7 +31,7 @@ import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
-import { MODEL_REFUSALS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs } from "./startup.js";
+import { MODEL_REFUSALS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs, SEAT_ENDINGS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
 import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { requirePrivateSeat } from './shared-store.js';
@@ -92,6 +92,16 @@ const SECRET = process.env.OPENCODE_SERVER_PASSWORD || randomBytes(24).toString(
 /** Run by `/bin/sh -c` as `<script> cotal-serve <record> <command> <args...>`. A record it cannot
  *  write stops it before the command starts. */
 const RECORD_THEN_EXEC = `printf %s "$$" > "$1" && shift && exec "$@"`;
+
+/** The launcher's own line on a server that ended without being asked to. For an agent that was running it names the reason the plugin
+ *  gave, one of {@link SEAT_ENDINGS}, and repeats nothing else the server said. */
+function endedLine(ready: boolean, how: number | string | null, said: string, bootLog: string): string {
+  if (!ready) return `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${how}); boot log: ${bootLog}. ` +
+    "Read the boot log for the server's output.\n";
+  const lines = said.split("\n");
+  const why = SEAT_ENDINGS.find((reason) => lines.includes(`[cotal-connector] ${reason}`));
+  return `[cotal-connector] OpenCode ended after its Cotal session was ready (code ${how})${why ? `: ${why}` : ""}.\n`;
+}
 
 /** SIGTERM the child, then SIGKILL if it's still alive 3s later. Resolves once it's dead. A
  *  lingering serve keeps the agent's data dir (SQLite) open and wedges every later same-name spawn;
@@ -349,9 +359,10 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     });
 
   // Scan the server's output for the plugin's session handshake, and keep it in the private boot log
-  // until the handshake; after it, nothing of it is kept or shown, in headless mode too. No line of it
+  // until the handshake; after it, nothing of it is written or shown, in headless mode too. No line of it
   // is repeated in a startup error: the native process writes both pipes, so any line could be its.
   let sessionId: string | undefined;
+  let said = ""; // the last of the server's stderr after the handshake, for endedLine alone
   let refusedModel: ((model: string) => string) | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
@@ -359,6 +370,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     const decoder = new StringDecoder("utf8");
     let partial = "";
     return (d) => {
+      if (sessionId && stderr) said = (said + d.toString("latin1")).slice(-4096);
       if (sessionId) return;
       bootLogOnly(d);
       const lines = (partial + decoder.write(d)).split("\n");
@@ -392,6 +404,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
         bootOutput("[cotal-connector] OpenCode could not clear the private credential store.\n");
       }
     }
+    const ended = bootFailed || stopping || viewerExit !== undefined ? "" : endedLine(Boolean(sessionId), code ?? signal, said, bootLog);
     if (attached) {
       // The TUI's own control server is the launcher's LAST live handle: a bare return here kept
       // that server listening forever and the launcher process alive after `serve` left (a sleep
@@ -400,6 +413,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       // `if (attached)` return above suppressed it: the serve it would tear down is already gone.
       void (viewerExit === undefined && viewer ? viewer.detach() : Promise.resolve(true)).finally(() => {
         viewer?.close();
+        bootOutput(ended);
         process.exit(cleanupFailed ? 1 : viewerExit ?? (code || (signal ? 1 : 0)));
       });
       return;
@@ -409,10 +423,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       bootOutput(`${refusedModel(model)}\n`);
       process.exit(1);
     }
-    if (!bootFailed && !stopping) bootOutput(
-      `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
-        "Read the boot log for the server's output.\n",
-    );
+    bootOutput(ended);
     process.exit(bootFailed || cleanupFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });
 

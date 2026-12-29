@@ -63,11 +63,6 @@ export class EndpointMessaging {
   private ref() { return this.deps.ref(); }
   private emitRecoverable(err: Error) { this.deps.emitRecoverable(err); }
 
-  /** Multicast: broadcast to everyone on a channel. */
-  async multicast(text: string, opts?: MulticastOptions): Promise<CotalMessage> {
-    return (await this.multicastWithAck(text, opts)).msg;
-  }
-
   /** {@link multicast}, plus the chat stream sequence the broker acknowledged for the entry it wrote.
    *  A publisher that must later name its own entry uses the sequence: `confirm-attach` names the post
    *  that referenced an artifact by it. It is learned from an ack the publish already receives, so it

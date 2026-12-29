@@ -138,8 +138,9 @@ async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCat
  *
  * Config rides in `OPENCODE_CONFIG_CONTENT` (inline JSON, the highest merge layer), so the
  * operator's `~/.config/opencode` is never written.
- * `permission:"allow"` keeps a supervised agent from stalling on a tool approval the human may not
- * be at the keyboard to grant, unless the launch asks first (`askPermissions`). Self-registers on
+ * The plugin answers OpenCode's `ask` rules with yes and keeps the person's denials (permission-rules.ts),
+ * so a supervised agent never stalls on a tool approval the human may not be at the keyboard to grant,
+ * unless the launch asks first (`askPermissions`). Self-registers on
  * import; the manager resolves it by type "opencode".
  */
 export const opencodeConnector: Connector = {

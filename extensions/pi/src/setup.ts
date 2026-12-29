@@ -7,7 +7,9 @@ import { acquireLock, registry, type ConnectorSetupInput, type ConnectorSetupPro
 import { hasStandaloneSignature } from "./spawn-discovery.js";
 
 const dist = fileURLToPath(new URL("./", import.meta.url));
-const assets = ["index.js", "cli.json", "release", "docs-index.bin", "docs-bundle.bin"];
+// Pi loads `index.js`, which has Node load the program.
+const program = "cotal.mjs";
+const assets = ["index.js", "cli.json", "release", "docs-index.bin", "docs-bundle.bin", program];
 const receipt = "cotal-setup.json";
 const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
 const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
@@ -27,13 +29,15 @@ function installed(dir: string): "absent" | "incomplete" | "intact" {
   const refuse = () => new Error(`Pi setup found unrecognized or modified files in ${dir}. Move them outside Pi's extensions folder before running setup again.`);
   if (!folder.isDirectory() || !stat(join(dir, receipt))?.isFile()) throw refuse();
   const hashes = JSON.parse(readFileSync(join(dir, receipt), "utf8"));
-  if (!assets.every(name => typeof hashes?.[name] === "string")) throw refuse();
+  // Up to 0.247.0 `index.js` was the whole program, so such a record doesn't name the other file.
+  const named = assets.filter(name => typeof hashes?.[name] === "string");
+  if (!assets.every(name => name === program || named.includes(name))) throw refuse();
   const entries = readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.name === receipt) continue;
-    if (!entry.isFile() || !assets.includes(entry.name) || digest(readFileSync(join(dir, entry.name))) !== hashes[entry.name]) throw refuse();
+    if (!entry.isFile() || !named.includes(entry.name) || digest(readFileSync(join(dir, entry.name))) !== hashes[entry.name]) throw refuse();
   }
-  return entries.length === assets.length + 1 ? "intact" : "incomplete";
+  return entries.length === named.length + 1 ? "intact" : "incomplete";
 }
 
 function place({ cotal, machineHost, wrote }: ConnectorSetupInput, refresh: boolean): string {
@@ -60,7 +64,8 @@ function place({ cotal, machineHost, wrote }: ConnectorSetupInput, refresh: bool
     }
     const { version } = JSON.parse(readFileSync(join(dist, "../package.json"), "utf8"));
     const files = new Map<string, Buffer>([
-      ["index.js", readFileSync(join(dist, "standalone.js"))],
+      ["index.js", readFileSync(join(dist, "personal-entry.js"))],
+      [program, readFileSync(join(dist, "standalone.js"))],
       ["cli.json", Buffer.from(`${JSON.stringify({ argv: cotal })}\n`)],
       ["release", Buffer.from(`${version}\n`)],
       ["docs-index.bin", readFileSync(join(dist, "docs-index.bin"))],

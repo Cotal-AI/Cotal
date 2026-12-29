@@ -29,8 +29,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, headers, Match, PermissionViolationError, type Msg, type MsgHdrs, type NatsConnection } from "@nats-io/transport-node";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND, CotalEndpoint, DEV_OWNER, REQUEST_INFO_HEADER,
-  composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, epCallerReplyFilter, fetchArtifact, idFromCreds, invokeCommand, isReachable, listArtifacts,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND, CotalEndpoint, DEV_OWNER, EpEnvelopeError, REQUEST_INFO_HEADER,
+  composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, epCall, epCallerReplyFilter, fetchArtifact, idFromCreds, invokeCommand, isReachable, listArtifacts,
   mintAcceptedToken, mintClaimsUpdaterCreds, mintConnectionEvictorCreds, mintCreds, mintGeneration, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, pushAccountClaim, putArtifact,
   requestImportsFault, resolveService, retireRequestReaders, serverConfig, setupSpaceStreams, shareArtifact, spacePrefix, statedPublisher, unshareArtifact, withIssuerSession, type EpCaller, type IssuedCaller, type SecretStore,
 } from "@cotal-ai/core";
@@ -43,7 +43,7 @@ import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.j
 import { accountUserCreds } from "../../../packages/core/smoke/_account-user.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 45;
+const EXPECTED_CELLS = 46;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -402,6 +402,7 @@ try {
   }
 
   // ---- no daemon ----
+  await inside.nc.close();
   const resolved = await resolveService(aliceRaw.nc, space, ARTIFACTS_ENDPOINT, alice.caller, { deadlineMs: 10_000 });
   await handle!.close();
   handle = undefined;
@@ -415,13 +416,23 @@ try {
     aliceRaw.nc.publish(pin.subject, body(digest), { reply: inbox });
     const nobodyThere = await until(() => none.length === 1 && none[0]!.headers?.code === 503, 3000);
     const got: Msg[] = [];
-    const earlier = await dial(await accountUserCreds(auth.account, "earlier-daemon", { pub: { deny: [">"] }, sub: { allow: [classRows] } }));
-    earlier.nc.subscribe(classRows, { callback: (_e, m) => { got.push(m); } });
+    const nativePin = `${spacePrefix(space)}.ep.one.${ARTIFACTS_ENDPOINT}.${ARTIFACTS_PIN_COMMAND}.>`;
+    const earlier = await dial(await accountUserCreds(auth.account, "earlier-daemon", { pub: { deny: [">"] }, sub: { allow: [nativePin] } }));
+    earlier.nc.subscribe(nativePin, { callback: (_e, m) => { got.push(m); } });
     await earlier.nc.flush();
     aliceRaw.nc.publish(pin.subject, body(digest), { reply: inbox });
     const taken = await until(() => got.length === 1, 3000);
     await wait(500);
     check("a daemon of an earlier release gets the requests again, and the caller hears no \"no responders\" beside it", nobodyThere && taken && none.length === 1, { nobodyThere, taken, none: none.length });
+    const identity = newIdentity(), uid = mintLifecycleUid();
+    const caller = { owner: DEV_OWNER, actor: identity.id, uid };
+    const live = await dial(await mintCreds(auth, identity, "agent", { lifecycleUid: uid, mediatedChannels: true, mediatedArtifactIngress: true }));
+    const absence = await epCall(live.nc, space, { mode: "one" }, { endpoint: ARTIFACTS_ENDPOINT,
+      command: "live-fetch-begin", contract: ARTIFACTS_CONTRACTS[ARTIFACTS_FETCH_BEGIN_COMMAND]!, caller, args: { digest, channel } },
+      { deadlineMs: 8_000, currentEpoch: () => -1 }).catch((error: unknown) => error);
+    check("a legacy receiver of native requests does not respond on the dedicated file rail",
+      absence instanceof EpEnvelopeError && absence.code === "unavailable" && absence.outcome === "not-executed" &&
+      absence.message.includes("no responder") && got.length === 1, absence);
   }
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));

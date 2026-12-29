@@ -12,17 +12,23 @@
  *  - S3 guard: `stop-held` on a seat that is held by a live controller (not released) is refused and the child runs;
  *  - S4 guard: `stop-held` with a wrong token never authenticates, and the held child runs;
  *  - S5 guard: `stop-held` on a seat launched without a hold lifecycle, after its release, is refused;
- *  - S6 the ended seat reads as stopped on request, also when its exit record is missing.
+ *  - S6 the ended seat reads as stopped on request, also when its exit record is missing;
+ *  - S7 ending every seat of one Manager in one space ends the one it holds for the next claim and the one its Manager left without a release;
+ *  - S8 guard: the seat of another Manager, and the same Manager's seat in another space, run on and stay held;
+ *  - S9 guard: a seat that a Manager still holds runs on, and is counted;
+ *  - S10 a record that can't be read is passed over only where nothing listens, and otherwise named; none is removed.
  * A line after a failed one it depends on is NOT REACHED, which fails the suite.
  *
  * Cleanup signals only the pids the custody records name, after re-reading their start tokens.
  */
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { connect, type Socket } from "node:net";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { readHoldDisplay } from "../src/hold.js";
 import { FrameReader, encodeFrame } from "../src/protocol.js";
-import { launchSeat, processStartToken, readRecordedSeatExit, recordPath, type SeatRecord } from "../src/index.js";
+import { launchSeat, processStartToken, readRecordedSeatExit, recordPath, seatsLeftBy, stopSeatsOf, type SeatRecord } from "../src/index.js";
+import { socketPath } from "../src/record.js";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") {
@@ -37,6 +43,10 @@ const LINES = [
   "S4 guard: stop-held with a wrong token never authenticates, and the held child runs",
   "S5 guard: stop-held on a released seat launched without a hold lifecycle is refused",
   "S6 the ended seat reads as stopped on request, also when its exit record is missing",
+  "S7 ending every seat of one Manager in one space ends its held seat and the one it left without a release",
+  "S8 guard: the seat of another Manager and the same Manager's seat in another space run on and stay held",
+  "S9 guard: a seat that a Manager still holds runs on and is counted",
+  "S10 a record that can't be read is passed over only where nothing listens",
 ] as const;
 type Line = typeof LINES[number];
 const graded = new Map<Line, boolean>();
@@ -71,6 +81,7 @@ const LIFECYCLE = "stopheldlifecycleuidundert0";
 const root = makeSeatRoot("cotal-seat-stoph-");
 const sockets: Socket[] = [];
 const seats: SeatRecord[] = [];
+const servers: Server[] = [];
 
 async function dial(path: string): Promise<Wire> {
   const sock = await new Promise<Socket>((resolve, reject) => {
@@ -88,27 +99,27 @@ async function dial(path: string): Promise<Wire> {
 }
 
 const CHILD = "setInterval(()=>process.stdout.write('tick\\n'),100)";
-function launch(name: string, holdEligible: boolean): SeatRecord {
+function launch(name: string, holdEligible: boolean, manager = MANAGER, space = SPACE): SeatRecord {
   const rec = launchSeat({
     root,
     name,
     spec: { command: process.execPath, args: ["-e", CHILD], env: { PATH: process.env.PATH ?? "" } },
     cwd: process.cwd(),
-    space: SPACE,
-    managerInstanceId: MANAGER,
+    space,
+    managerInstanceId: manager,
     ...(holdEligible ? { holdLifecycleUid: LIFECYCLE } : {}),
   });
   seats.push(rec);
   return rec;
 }
 const hello = (wire: Wire, rec: SeatRecord, token = rec.token): Promise<Msg | undefined> =>
-  wire.call("hello", { token, seat: rec.id, space: SPACE, managerInstanceId: MANAGER });
+  wire.call("hello", { token, seat: rec.id, space: rec.space, managerInstanceId: rec.managerInstanceId });
 const alive = (pid: number, start: string | undefined): boolean => start !== undefined && processStartToken(pid) === start;
 const holdPath = (rec: SeatRecord): string => join(dirname(recordPath(root, rec.id)), "hold.json");
 
 /** Launch, claim and release, so the seat is held (or, without a hold lifecycle, on its clock). */
-async function released(name: string, holdEligible: boolean): Promise<SeatRecord> {
-  const rec = launch(name, holdEligible);
+async function released(name: string, holdEligible: boolean, manager = MANAGER, space = SPACE): Promise<SeatRecord> {
+  const rec = launch(name, holdEligible, manager, space);
   const holder = await dial(rec.socket);
   await hello(holder, rec);
   await holder.call("claim", { gen: 1 });
@@ -165,15 +176,65 @@ async function guards(): Promise<void> {
   grade(LINES[4], answer?.ok !== true, { accepted: answer?.ok === true, error: answer?.error ?? null });
 }
 
+/** A record that can't be read, with what is at its socket's path. */
+async function unreadable(digit: string, at: "nothing" | "refuses" | "never answers" | "no access"): Promise<string> {
+  const id = digit.repeat(32), file = recordPath(root, id), socket = socketPath(root, id);
+  mkdirSync(dirname(file), { mode: 0o700 });
+  writeFileSync(file, "{not json", { mode: 0o600 });
+  // A listener that ends without closing leaves its socket behind.
+  if (at === "refuses") spawnSync(process.execPath, ["-e", "require('node:net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))", socket]);
+  if (at === "never answers" || at === "no access") {
+    const server = createServer(() => {});
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+  }
+  if (at === "no access") chmodSync(socket, 0);
+  return file;
+}
+
+async function wholeManager(): Promise<void> {
+  const left = "manager-that-left-the-space", busy = "manager-that-still-runs";
+  const held = await released("left-held", true, left), dropped = launch("left-dropped", true, left);
+  const others = [await released("other-manager", true, "manager-that-stays"), await released("other-space", true, left, "another-space")];
+  const holder = await dial(dropped.socket);
+  await hello(holder, dropped);
+  const claimed = await holder.call("claim", { gen: 1 });
+  holder.sock.destroy();
+  await wait(200);
+  const gone = [await unreadable("f", "nothing"), await unreadable("e", "refuses")];
+  const there = [await unreadable("d", "never answers"), await unreadable("c", "no access")];
+  const leftBehind = existsSync(socketPath(root, "e".repeat(32)));
+  const only = new Set([left, "manager-nobody-knows"]);
+  const before = (await seatsLeftBy(root, SPACE, only)).running.length, notHeld = !existsSync(holdPath(dropped));
+  const { running, unread, passedOver } = await stopSeatsOf(root, SPACE, only);
+  const ended = [held, dropped].map((rec) => !alive(rec.childPid, rec.childStart));
+  grade(LINES[6], claimed?.ok === true && notHeld && before === 2 && running.length === 0 && ended.every(Boolean), { claimed: claimed?.ok === true, notHeld, before, running: running.length, ended });
+  const stay = others.map((rec) => alive(rec.childPid, rec.childStart) && existsSync(holdPath(rec)));
+  grade(LINES[7], stay.every(Boolean), { stay });
+  const same = (found: string[], wanted: string[]) => JSON.stringify([...found].sort()) === JSON.stringify([...wanted].sort());
+  const kept = [...gone, ...there].every((file) => existsSync(file));
+  grade(LINES[9], leftBehind && same(passedOver, gone) && same(unread, there) && kept, { leftBehind, passedOver: passedOver.length, unread: unread.length, kept });
+
+  const rec = launch("still-claimed", true, busy);
+  const manager = await dial(rec.socket);
+  await hello(manager, rec);
+  const holds = await manager.call("claim", { gen: 1 });
+  const still = await stopSeatsOf(root, SPACE, new Set([busy]));
+  grade(LINES[8], holds?.ok === true && still.running.map((row) => row.id).join() === rec.id && alive(rec.childPid, rec.childStart) && !manager.closed,
+    { holds: holds?.ok === true, still: still.running.length, alive: alive(rec.childPid, rec.childStart), closed: manager.closed });
+}
+
 let fatal = false;
 try {
   await heldStop();
   await guards();
+  await wholeManager();
 } catch (error) {
   fatal = true;
   console.log(`FATAL ${error instanceof Error ? error.name : "error"}`);
 } finally {
   for (const sock of sockets) sock.destroy();
+  for (const server of servers) server.close();
   for (const rec of seats) {
     for (const [pid, start] of [[rec.childPid, rec.childStart], [rec.custodianPid, rec.custodianStart]] as const) {
       if (start === undefined || !(Number.isSafeInteger(pid) && pid > 1) || processStartToken(pid) !== start) continue;

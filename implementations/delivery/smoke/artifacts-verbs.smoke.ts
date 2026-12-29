@@ -32,7 +32,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_READ_CAPABILITY,
+  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_READ_CAPABILITY,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND,
   artifactAttachBucket, artifactBucket, composeSpaceAuth, confirmAttach,
   CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, idFromCreds, isReachable,
@@ -46,15 +46,24 @@ import {
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
-import { DigestLocks } from "../src/artifact-verbs.js";
+import { ARTIFACT_GRANT_POLICIES, artifactsCommandDefs } from "../src/artifacts-endpoint.js";
+import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
+import type { ServeScope } from "../src/endpoint-bind.js";
 import { ArtifactObjects, metaSubject } from "../src/stores/jetstream-store.js";
 import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 
-const EXPECTED_CELLS = 34;
+const EXPECTED_CELLS = 35;
 const { check, finish, passed, failed } = createSuite();
+
+const unused = () => { throw new Error("the census must not run a handler"); };
+const verbs = new ArtifactVerbs({} as ConstructorParameters<typeof ArtifactVerbs>[0]);
+const defs = artifactsCommandDefs({} as ServeScope, verbs, unused);
+const policies = new Map(defs.map(def => [def.command, def.grantPolicy]));
+check("artifact verb policy census", policies.size === defs.length && defs.length === ARTIFACTS_COMMANDS.length &&
+  ARTIFACTS_COMMANDS.every(command => policies.has(command)) && defs.every(def => ARTIFACT_GRANT_POLICIES.includes(def.grantPolicy)), defs.length);
 
 class MemoryStore implements SecretStore {
   readonly values = new Map<string, string>();

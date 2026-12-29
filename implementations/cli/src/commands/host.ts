@@ -84,7 +84,7 @@ function mcp(presentation: Presentation, word: "allow" | "deny" | "reset" | unde
 }
 
 const STATES: Record<FullAccessChoice | "unreadable", string> = {
-  undecided: "Not decided. Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start, yours included, needs `cotal host full-access allow` first.",
+  undecided: "Not decided. Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start with Full access, yours included, needs `cotal host full-access allow` first.",
   allowed: "Allowed. Everyone who may start agents on this computer can start Claude Code with Full access.",
   never: "Never. No agent starts with Full access. One that is starting right now may be stopped too.",
   unreadable: "The saved choice can't be read, so nobody can start Claude Code with Full access. Choose again with `cotal host full-access allow`, `never` or `reset`.",

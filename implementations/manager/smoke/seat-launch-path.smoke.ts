@@ -11,6 +11,9 @@
  *  G2  after a read that failed, the seat keeps the launch's own PATH, never the earlier read;
  *  G3  a launch whose environment names no PATH gets none;
  *  G4  a name in both a service folder and an account folder resolves to the service folder's file;
+ *  L1  a login shell that is slower than a status may be: the status answers, a start of an app that isn't found yet waits for the shell
+ *      and gets its PATH, one of an app that is found waits only before the shell's first answer, and a stop ends the wait;
+ *  L2  what a slow shell says counts without anybody asking again, and a slow shell that fails gives the launch's own PATH;
  *  A7  a spawn request whose fields, launch options and persona name another PATH and other binaries
  *      launches with the Manager's own: the host fields are the inventory's, never the request's.
  *
@@ -23,7 +26,7 @@ import { DEV_OWNER, principalKey, registry, type AgentHandle, type Connector, ty
 import { resolveOnPath, trustProject, windowsAgentPath } from "@cotal-ai/workspace";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
-import type { ApplicationPathRead } from "../src/connector-inventory.js";
+import type { ApplicationPathRead, ConnectorInventory } from "../src/connector-inventory.js";
 import { preservedResumeDeps } from "../src/preserved-resume.js";
 import { sessionRecoveryDeps } from "../src/session-recovery.js";
 
@@ -68,11 +71,10 @@ async function managerReading(reads: ApplicationPathRead[] | undefined) {
       return { name, kind: "recording", status: () => "running", stop: () => {}, interrupt: () => {}, attach: () => session } as unknown as AgentHandle;
     },
   } as unknown as Runtime;
-  const inventory = (manager as unknown as { parts: { connectorInventory: { refreshConnectors(name?: string, setupClaude?: boolean, freshPath?: boolean): Promise<void> | undefined } } })
-    .parts.connectorInventory;
+  const inventory = (manager as unknown as { parts: { connectorInventory: ConnectorInventory } }).parts.connectorInventory;
   // The launch step re-reads the application PATH just before a spawn (seat-start.ts); this is that read.
   const read = async (): Promise<void> => { await inventory.refreshConnectors(undefined, false, true); };
-  return { manager, runtime, spawned, read };
+  return { manager, runtime, spawned, read, inventory };
 }
 
 const spec = (env: Record<string, string>): LaunchSpec => ({ command: join(account, "proof-app"), args: [], env });
@@ -153,6 +155,109 @@ try {
   }
 
   {
+    // `rest` is what a slow login shell says in the end.
+    program(account, "late-app");
+    program(service, "here-app");
+    for (const name of ["late-app", "here-app"]) registry.register({ kind: "connector", name, requires: [name], buildLaunch: () => ({ command: name, args: [] }) } as Connector);
+    const slowly = () => {
+      let say!: (read: ApplicationPathRead) => void, breaks!: (error: Error) => void;
+      const rest = new Promise<ApplicationPathRead>((resolve, reject) => { say = resolve; breaks = reject; });
+      return { read: { unavailableReason: "the login shell is slow", rest } as ApplicationPathRead, say, breaks };
+    };
+    const state = (inventory: { connectorStatuses: { agent: string; state: string; reason?: string }[] }, name: string) => inventory.connectorStatuses.find(({ agent }) => agent === name);
+    const waits = async (look: Promise<void> | undefined) => (await Promise.race([Promise.resolve(look).then(() => "answered"), new Promise<string>((resolve) => { setTimeout(resolve, 300, "waits"); })])) === "waits";
+    {
+      const shell = slowly(), { manager, runtime, spawned, read, inventory } = await managerReading([shell.read]);
+      await inventory.inspectConnectorsAtBoot();
+      const status = read();
+      check("L1: a status doesn't wait for a slow login shell, and says why an app isn't there",
+        !await waits(status) && state(inventory, "late-app")?.state === "unavailable" && !!state(inventory, "late-app")?.reason?.includes("the login shell is slow"), state(inventory, "late-app"));
+      const start = inventory.refreshConnectors("late-app", true);
+      check("L1: a start of an app that isn't found yet waits for the shell", await waits(start));
+      shell.say({ path: account });
+      await start;
+      await routes[0]![1](manager, runtime)(manager, spec({ PATH: service }));
+      check("L1: then the app is there, and its agent gets the account's PATH", state(inventory, "late-app")?.state === "available" && JSON.stringify(pathOf(spawned[0])) === JSON.stringify([service, account]),
+        { row: state(inventory, "late-app"), path: pathOf(spawned[0]) });
+    }
+    {
+      const shell = slowly(), { inventory, read } = await managerReading([{ path: account }, shell.read]);
+      await inventory.inspectConnectorsAtBoot();
+      await read();
+      const found = await Promise.all(["late-app", "here-app"].map(name => waits(inventory.refreshConnectors(name, true))));
+      check("L1: a start of an app that is found doesn't wait for a shell that is slow this time", found.every(one => !one) && state(inventory, "late-app")?.state === "available", { found, row: state(inventory, "late-app") });
+    }
+    for (const [ends, says, path] of [
+      ["answers", { path: account }, [service, account]],
+      ["is given up", { unavailableReason: "the login shell was given up" }, [service]],
+    ] as [string, ApplicationPathRead, string[]][]) {
+      const shell = slowly(), { manager, runtime, spawned, inventory } = await managerReading([shell.read]);
+      await inventory.inspectConnectorsAtBoot();
+      const found = state(inventory, "here-app")?.state === "available", start = inventory.refreshConnectors("here-app", true), waited = await waits(start);
+      shell.say(says);
+      await start;
+      await routes[0]![1](manager, runtime)(manager, spec({ PATH: service }));
+      check(`L1: before the first answer a start of an app in a service folder waits too, and goes on when the shell ${ends}`,
+        found && waited && state(inventory, "here-app")?.state === "available" && JSON.stringify(pathOf(spawned[0])) === JSON.stringify(path), { found, waited, path: pathOf(spawned[0]) });
+    }
+    {
+      const { manager, inventory } = await managerReading([slowly().read]);
+      await inventory.inspectConnectorsAtBoot();
+      const start = inventory.refreshConnectors("late-app", true), waited = await waits(start);
+      // The first thing a stop does. After it, the stop waits for the starts under way.
+      (manager as unknown as { config: { shutdownReadiness: AbortController } }).config.shutdownReadiness.abort();
+      check("L1: a stop doesn't wait for a slow shell: it ends the wait of a start, also of one that comes after it", waited && !await waits(start) && !await waits(inventory.refreshConnectors("late-app", true)), { waited });
+    }
+    {
+      const shell = slowly(), { inventory } = await managerReading([shell.read]);
+      await inventory.inspectConnectorsAtBoot();
+      shell.say({ path: account });
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      check("L2: what a slow shell says counts without another question", state(inventory, "late-app")?.state === "available", state(inventory, "late-app"));
+    }
+    {
+      const shell = slowly(), { manager, runtime, spawned, read } = await managerReading([{ path: account }, shell.read]);
+      await read();
+      await read();
+      await routes[0]![1](manager, runtime)(manager, spec({ PATH: service }));
+      shell.say({ unavailableReason: "the read failed" });
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      await routes[0]![1](manager, runtime)(manager, spec({ PATH: service }));
+      check("L2: a read that is only late keeps the last PATH, and one that failed in the end gives the launch's own",
+        JSON.stringify(spawned.map(pathOf)) === JSON.stringify([[service, account], [service]]), { paths: spawned.map(pathOf) });
+    }
+    {
+      const shell = slowly(), { manager, runtime, spawned, read } = await managerReading([{ path: account }, shell.read]), unhandled: unknown[] = [];
+      const note = (error: unknown) => { unhandled.push(error); };
+      process.on("unhandledRejection", note);
+      await read();
+      await read();
+      shell.breaks(new Error("the reader broke"));
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      await routes[0]![1](manager, runtime)(manager, spec({ PATH: service }));
+      process.off("unhandledRejection", note);
+      check("L2: a slow read that breaks counts as one that failed, and nothing is left unhandled", unhandled.length === 0 && JSON.stringify(spawned.map(pathOf)) === JSON.stringify([[service]]), { unhandled: unhandled.map(String), paths: spawned.map(pathOf) });
+    }
+    {
+      const shell = slowly(), { inventory } = await managerReading([shell.read]), unhandled: unknown[] = [], said: string[] = [];
+      const note = (error: unknown) => { unhandled.push(error); }, print = console.error, looks = inventory as unknown as { recheckConnectors?: () => void };
+      await inventory.inspectConnectorsAtBoot();
+      process.on("unhandledRejection", note);
+      console.error = (...line: unknown[]) => { said.push(line.join(" ")); };
+      looks.recheckConnectors = () => { throw new Error("the look broke"); };
+      shell.say({ path: account });
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      delete looks.recheckConnectors;
+      console.error = print;
+      process.off("unhandledRejection", note);
+      await inventory.refreshConnectors("late-app", true);
+      check("L2: a look that breaks after a slow shell is one line in the log, and the next start goes on",
+        unhandled.length === 0 && said.length === 1 && said[0]!.includes("the look after a slow login shell failed: the look broke") && state(inventory, "late-app")?.state === "available",
+        { unhandled: unhandled.map(String), said, row: state(inventory, "late-app") });
+    }
+  }
+
+  {
     // A7: everything a request can carry names an attacker's folder; the launch must not take any of it.
     const attacker = join(root, "attacker-bin");
     mkdirSync(attacker, { mode: 0o700 });
@@ -198,7 +303,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 15;
+const EXPECTED_CHECKS = 26;
 if (passed() + failed() !== EXPECTED_CHECKS) check(`ran ${passed() + failed()} of ${EXPECTED_CHECKS} checks`, false);
 console.log(`seat-launch-path.smoke: ${passed()} passed, ${failed()} failed`);
 finish();
