@@ -54,6 +54,7 @@ import { checkAgentLinkAdmission } from "./agent-link-admission.cells.js";
 import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
 import { checkClosedLedgerScans } from "./closed-ledger-scans.cells.js";
 import { checkManagedParentEdge } from "./managed-parent-edge.cells.js";
+import { checkWidenInteractiveGrant } from "./widen-interactive-grant.cells.js";
 
 // A cell whose subject is not built yet is NOT REACHED: counted apart from passed and failed, and the
 // suite still exits 1 while any remain.
@@ -132,6 +133,7 @@ try {
   await checkAgentLinkAdmission(nc, c, notReached);
   await checkClosedLedgerScans(nc, c, rejects);
   await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
+  checkWidenInteractiveGrant(SPACE, sd, c);
 
   // A PUBLISH THE GRANT DOES NOT CARRY IS NOT AN AMBIGUOUS WRITE. Measured on a real broker before
   // this was fixed: the session expiry sweep's serving-half revoke was refused with `Permissions

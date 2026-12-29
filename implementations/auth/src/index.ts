@@ -150,6 +150,8 @@ export {
   findManagedActor,
   findActorUnified,
   grantActor,
+  widenInteractiveGrant,
+  InteractiveGrantNotWidened,
   grantManagedActor,
   narrowManagedActor,
   narrowAttestedManagedChild,
