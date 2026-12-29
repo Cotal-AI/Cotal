@@ -181,7 +181,8 @@ function discovery() {
   return { path, source, enabled };
 }
 
-/** A service probe alone misses independent servers, including managed launches. Read process names only. */
+/** A service probe alone misses independent servers, including managed launches. Read process names only, and off
+ *  Windows only this user's: another user's OpenCode isn't theirs to close. */
 function requireStopped(bin: string | undefined, resolved: string | undefined, resolvedPath?: string): void {
   const env = setupCommandEnv(resolvedPath), program = bin ?? npmProgram(resolved ?? "opencode", env);
   const run = (command: string, args: string[], childEnv = process.env) => {
@@ -190,9 +191,9 @@ function requireStopped(bin: string | undefined, resolved: string | undefined, r
     return result.stdout.trim();
   };
   if (opencodeLine(run(program, ["--version"], env), program) !== 2) throw new Error("Personal OpenCode chats require OpenCode 2");
-  const windows = process.platform === "win32";
-  const names = windows ? run("tasklist.exe", ["/FO", "CSV", "/NH"]) : run("ps", ["-A", "-o", "comm="]);
-  const running = names.split(/\r?\n/).some(line => /^opencode(?:[-.].*)?$/i.test(basename(windows ? line.split('"')[1] ?? "" : line.trim())));
+  const windows = process.platform === "win32", mine = new RegExp(`^\\s*${process.geteuid?.()}\\s+(.+)$`);
+  const names = windows ? run("tasklist.exe", ["/FO", "CSV", "/NH"]) : run("ps", ["-A", "-o", "uid=,comm="]);
+  const running = names.split(/\r?\n/).some(line => /^opencode(?:[-.].*)?$/i.test(basename((windows ? line.split('"') : mine.exec(line))?.[1]?.trim() ?? "")));
   if (!names || running || run(program, ["service", "status"], env) !== "stopped")
     throw new Error("Finish or pause your chats, close OpenCode and its servers, then run setup again. Cotal did not restart OpenCode.");
 }
