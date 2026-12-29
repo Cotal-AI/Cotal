@@ -1,8 +1,11 @@
-/** Whether a run's broker is out of reach, asked of the connection itself, and requests that outlast it. */
-import { EpEnvelopeError, isConsumerNotFound, unansweredRequest } from "@cotal-ai/core";
+/** Whether the broker is out of reach, asked of the connection itself, and requests that outlast it. */
 import { JetStreamError } from "@nats-io/jetstream";
 import { ConnectionError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
-import { delay } from "./delay.js";
+import { EpEnvelopeError, unansweredRequest } from "./endpoint-error.js";
+import { isConsumerNotFound } from "./jetstream-missing.js";
+
+/** On a timer that never holds the process open: the connection it waits for does that. */
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
 /** How long the broker may take to answer the connection's ping. */
 const PONG_MS = 5_000;
@@ -60,26 +63,26 @@ export async function outlasted(nc: NatsConnection, over: () => boolean = () => 
 }
 
 /** Make `request`, and make it again when the broker went away under it, once the broker answers. Only for one that
- *  may be made twice. */
-export async function throughOutages<T>(nc: NatsConnection, request: () => Promise<T>): Promise<T> {
+ *  may be made twice. `over` says that nobody wants the answer any more, and ends the wait. */
+export async function throughOutages<T>(nc: NatsConnection, request: () => Promise<T>, over?: () => boolean): Promise<T> {
   watchBreaks(nc);
   for (;;) {
     try {
       return await request();
     } catch (error) {
-      if (!brokerLost(error) || !await outlasted(nc)) throw error;
+      if (!brokerLost(error) || !await outlasted(nc, over) || over?.()) throw error;
     }
   }
 }
 
 /**
- * Let every request on `nc` outlast the broker. For the connection a run's effects use, and no other: all its reads
- * and record writes are requests, and each write says which revision it replaces. One that landed without its answer
- * is refused the second time, and its writer reads what is there, as it does after any lost race. The one write that
- * names no revision asks for a pause's schedule, and asking twice arms it once. Pulls and calls to a Manager are not
- * requests of this kind.
+ * Let every request on `nc` outlast the broker, until `over` says so. For the connection a run's effects use
+ * and the one a Manager writes its goals on, and no other: all their reads and record writes are requests, and each
+ * write says which revision it replaces. One that landed without its answer is refused the second time, and its
+ * writer reads what is there, as it does after any lost race. The one write that names no revision asks for a
+ * pause's schedule, and asking twice arms it once. Pulls and calls to a Manager are not requests of this kind.
  */
-export function outlastOutages(nc: NatsConnection): void {
+export function outlastOutages(nc: NatsConnection, over?: () => boolean): void {
   const request = nc.request.bind(nc);
-  nc.request = (...args) => throughOutages(nc, () => request(...args));
+  nc.request = (...args) => throughOutages(nc, () => request(...args), over);
 }
