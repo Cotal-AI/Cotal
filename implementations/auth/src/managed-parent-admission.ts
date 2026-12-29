@@ -23,13 +23,17 @@ function path(dir: string, family: string, coordinates: unknown[]) {
   return join(dir, "parent-evidence", `${family}.${contractDigest(coordinates).slice(7)}.json`);
 }
 
+function parseOccurrence(text: string): ParentAdmissionEvidence {
+  let row: ParentAdmissionEvidence | null | undefined;
+  try { row = JSON.parse(text) as ParentAdmissionEvidence | null; } catch { /* Refused below, without the text. */ }
+  if (row && isLinkOperationId(row.grantOccurrence) && typeof row.owner === "string" && typeof row.actor === "string" &&
+      typeof row.lifecycleUid === "string" && (!Object.hasOwn(row, "ceiling") || validCeiling(row.ceiling))) return row;
+  throw new Error("an occurrence record is malformed");
+}
+
 function readOccurrence(file: string): ParentAdmissionEvidence | undefined {
-  try {
-    const row = JSON.parse(readFileSync(file, "utf8")) as ParentAdmissionEvidence | null;
-    if (row && isLinkOperationId(row.grantOccurrence) && typeof row.owner === "string" && typeof row.actor === "string" &&
-        typeof row.lifecycleUid === "string" && (!Object.hasOwn(row, "ceiling") || validCeiling(row.ceiling))) return row;
-  } catch { /* Missing or unreadable evidence cannot attest an edge. */ }
-  return undefined;
+  try { return parseOccurrence(readFileSync(file, "utf8")); }
+  catch { return undefined; /* Missing or unreadable evidence cannot attest an edge. */ }
 }
 
 export function clearGrantOccurrence(dir: string, owner: string, actor: string): void {
@@ -47,17 +51,30 @@ export function recordGrantOccurrence(dir: string, row: GrantOccurrence, file: s
   } catch { /* The grant is already written; without its occurrence it cannot attest an edge. */ }
 }
 
+function unlessMissing<T>(read: () => T): T | undefined {
+  try { return read(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** The occurrence that stands for a grant's file as it is now. There is none without a record, or when the record is for
+ *  another lifecycle or another file: an older writer or a restored row cannot inherit the original occurrence. A record or
+ *  grant file that cannot be read says neither, so it throws. */
+export function readGrantOccurrence(dir: string, caller: EpCaller, readIdentity?: string): GrantOccurrence | undefined {
+  const text = unlessMissing(() => readFileSync(path(dir, "grant", [caller.owner, caller.actor]), "utf8"));
+  if (text === undefined) return undefined;
+  const { owner, actor, lifecycleUid, grantOccurrence, file, fileIdentity } = parseOccurrence(text) as GrantOccurrence & { file?: string; fileIdentity?: string };
+  if (owner !== caller.owner || actor !== caller.actor || lifecycleUid !== caller.uid || !file ||
+      (readIdentity !== undefined && fileIdentity !== readIdentity)) return undefined;
+  const stat = unlessMissing(() => statSync(file, { bigint: true }));
+  return stat && fileIdentity === grantFileIdentity(stat) ? { owner, actor, lifecycleUid, grantOccurrence } : undefined;
+}
+
 export function captureGrantOccurrence(dir: string, caller: EpCaller, readIdentity?: string): GrantOccurrence | undefined {
-  const row = readOccurrence(path(dir, "grant", [caller.owner, caller.actor])) as
-    (GrantOccurrence & { file?: string; fileIdentity?: string }) | undefined;
-  try {
-    if (row?.owner === caller.owner && row.actor === caller.actor && row.lifecycleUid === caller.uid &&
-        row.file && (readIdentity === undefined || row.fileIdentity === readIdentity) && row.fileIdentity === grantFileIdentity(statSync(row.file, { bigint: true }))) {
-      const { owner, actor, lifecycleUid, grantOccurrence } = row;
-      return { owner, actor, lifecycleUid, grantOccurrence };
-    }
-  } catch { /* An older writer or restored row cannot inherit the original occurrence. */ }
-  return undefined;
+  try { return readGrantOccurrence(dir, caller, readIdentity); }
+  catch { return undefined; /* Unreadable evidence cannot attest an edge. */ }
 }
 
 export function generationKey(caller: IssuedCaller): string {

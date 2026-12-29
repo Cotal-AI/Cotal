@@ -72,7 +72,7 @@ import { grantCommandLine } from "./grant-command.js";
 import { ledgerRowFilename } from "./actor-row-filename.js";
 import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
 import { grantCovers } from "./live-rights-records.js";
-import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, recordGrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, readGrantOccurrence, recordGrantOccurrence, type GrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertAttestedRestriction, attestedGrantWithin, grantCutWithin, grantWithin, interactiveGrantWidens, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
 import { eventReadAcl } from "./managed-event-reads.js";
@@ -413,9 +413,10 @@ export function findActorUnified(dir: string, owner: string, actor: string): (Ac
   return undefined;
 }
 
-function writeRow(dir: string, kind: ActorKind, row: ActorRow, keepOccurrence = false): void {
+function writeRow(dir: string, kind: ActorKind, row: ActorRow, keepOccurrence: boolean | GrantOccurrence = false): void {
   const path = rowPath(dir, kind, row.owner, row.actor);
-  const previous = keepOccurrence && row.lifecycleUid ? captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
+  const previous = typeof keepOccurrence === "object" ? keepOccurrence
+    : keepOccurrence && row.lifecycleUid ? captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
@@ -535,11 +536,36 @@ export function widenInteractiveGrant(dir: string, row: ActorGrantInput, expecte
     assertStoredGrant(dir, "interactive", row, expected, current);
     if (!interactiveGrantWidens(current, row))
       throw new InteractiveGrantNotWidened(`the proposed grant of ${row.owner}.${row.actor} takes something away or changes more than its rights and label, so nothing was written`);
-    if (!captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: current.lifecycleUid! }))
+    const occurrence = readGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: current.lifecycleUid! });
+    if (!occurrence)
       throw new InteractiveGrantNotWidened(`the occurrence of the stored grant of ${row.owner}.${row.actor} is not confirmed, so there is none to keep and nothing was written`);
     const full: ActorRow = { ...row, grantedAt: new Date().toISOString() };
-    writeRow(dir, "interactive", full, true);
+    writeRow(dir, "interactive", full, occurrence);
     return full;
+  });
+}
+
+/** True when the occurrence of a stored grant is confirmed. A stop between the two writes of a grant, a restored file or a
+ *  moved folder leaves a grant without one, and an agent started under it gets no recorded parent link. Throws when that
+ *  can't be read. It takes no lock, so only {@link confirmGrantOccurrence} may act on the answer. */
+export function grantOccurrenceConfirmed(dir: string, row: Pick<ActorRow, "owner" | "actor" | "lifecycleUid">): boolean {
+  return row.lifecycleUid !== undefined && readGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) !== undefined;
+}
+
+/** Write a person's grant again, unchanged and with a new occurrence, when the stored one is not confirmed. Decided and
+ *  written under the grant lock, so a grant that another process is still writing is never taken for one without an
+ *  occurrence. Nothing is written when the occurrence is confirmed, when the grant is not the one the caller read
+ *  ({@link StoredGrantChanged}), or when anything can't be read. */
+export function confirmGrantOccurrence(dir: string, expected: ActorRow): "confirmed" | "written" {
+  return withManagedGrantTransaction(dir, (tx) => {
+    const stored = tx.read(expected.owner, expected.actor);
+    if (stored?.kind !== "interactive" || stored.lifecycleUid === undefined)
+      throw new StoredGrantChanged(`there is no interactive grant of ${expected.owner}.${expected.actor} with a lifecycle, so nothing was written; read it again`);
+    const { kind: _kind, ...current } = stored;
+    assertStoredGrant(dir, "interactive", expected, expected, current);
+    if (grantOccurrenceConfirmed(dir, current)) return "confirmed";
+    tx.grantInteractive(current);
+    return "written";
   });
 }
 

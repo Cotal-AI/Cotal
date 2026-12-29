@@ -133,7 +133,7 @@ try {
   await checkAgentLinkAdmission(nc, c, notReached);
   await checkClosedLedgerScans(nc, c, rejects);
   await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
-  checkWidenInteractiveGrant(SPACE, sd, c);
+  await checkWidenInteractiveGrant(SPACE, sd, c);
 
   // A PUBLISH THE GRANT DOES NOT CARRY IS NOT AN AMBIGUOUS WRITE. Measured on a real broker before
   // this was fixed: the session expiry sweep's serving-half revoke was refused with `Permissions
