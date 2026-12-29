@@ -1,0 +1,36 @@
+name: A press that the updater didn't confirm (trial)
+on: { push: { branches: [lane/probe-released-lost-answer] } }
+permissions: { contents: read }
+jobs:
+  window:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: 0.246.0, sum: df5233ed5c9468644973f4f82c70ec41f5a580812e1b966474de62b45ebba0dc }
+          - { version: 0.247.0, sum: 01eaa21e3032a2c2ec916be926c3ad158950b2aaefa280d2422ad129f5b3b1b8 }
+    name: 'from ${{ matrix.version }}'
+    env: { VERSION: '${{ matrix.version }}', DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: |
+          set -euo pipefail
+          sudo apt-get update -qq; sudo apt-get install -y -qq webkit2gtk-driver xvfb xdg-utils > /dev/null
+          cargo install tauri-driver --version 2.2.0 --locked --quiet; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cotal.deb" "https://github.com/Cotal-AI/Cotal/releases/download/v$VERSION/Cotal_${VERSION}_amd64.deb"
+          echo "${{ matrix.sum }}  $RUNNER_TEMP/cotal.deb" | sha256sum -c -
+          # Only this trial starts the updater.
+          sudo systemctl mask --runtime cotal-package-update@scheduled.service
+          sudo apt-get install -y -qq "$RUNNER_TEMP/cotal.deb" > /dev/null; mkdir "$RUNNER_TEMP/pics"
+          dpkg-query -W -f='installed ${Version}\n' cotal; ls -ld /var/lib/cotal-package-update || true
+          code=0; bash /usr/lib/Cotal/package-update supported || code=$?; echo "info the released updater answers $code"
+      - timeout-minutes: 30
+        run: |
+          Xvfb :97 -screen 0 1280x900x24 >/dev/null 2>&1 &
+          sleep 1; export DISPLAY=:97
+          dbus-run-session -- node probe/look.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with: { name: 'pics-${{ matrix.version }}', path: "${{ runner.temp }}/pics", if-no-files-found: ignore }
