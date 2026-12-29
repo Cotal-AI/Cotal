@@ -28,6 +28,8 @@ const agent = {
   noteActivity() {},
   pendingWake: () => 0,
   async setStatus(status: string, activity?: string, failed?: string) {
+    // As the real one does: a turn that starts takes the last one's condition away.
+    if (current !== "working" && status === "working" && conditions.at(-1)) conditions.push(null);
     current = status;
     failure = failed;
     calls.push(`set:${status}${activity !== undefined ? `:${activity}` : ""}`);
@@ -104,7 +106,35 @@ for (const [reason, code] of [["timeout", "failed"], ["constructor", "failed"], 
   check(`the reason ${JSON.stringify(reason)} reads ${code}`, c?.code === code && !JSON.stringify(c).includes("canary") && c.source === (reason?.includes(" ") ? undefined : reason), c);
 }
 
-const EXPECTED_CELLS = 33;
+// Two chats at once. Hermes tells no end of a turn that it gives up on.
+const inChat = (session: string, hook_event_name: string, more: Record<string, unknown> = {}, idle?: boolean) =>
+  hermesHookHandle(agent, { hook_event_name, session, ...more }, idle === undefined ? undefined : { idle: () => idle });
+const refusedIn = (session: string) => inChat(session, "api_request_error", { reason: "auth", status: 401, retry: false });
+await gatewayIdle(agent, { idle: () => true });
+await inChat("a", "pre_llm_call");
+await inChat("b", "pre_llm_call");
+await refusedIn("a");
+await inChat("b", "api_request_answered");
+check("an answer in one chat leaves another chat's failure standing", shown() === "auth/auth/The model provider refused the sign-in (401).", shown());
+await inChat("b", "post_llm_call", {}, false);
+check("and the end of that turn does not end the failed one as done", agent.status === "working", calls.at(-1));
+await gatewayIdle(agent, { idle: () => true });
+check("the idle gateway then ends it with its cause", calls.at(-1) === "set:idle" && failure === "The model provider refused the sign-in (401).", { last: calls.at(-1), failure });
+await inChat("b", "pre_llm_call");
+await inChat("b", "post_llm_call", {}, false);
+check("the next turn ends as done", calls.at(-1) === "set:idle" && failure === undefined, { last: calls.at(-1), failure });
+await inChat("a", "pre_llm_call");
+await inChat("b", "pre_llm_call");
+await refusedIn("a");
+await inChat("a", "api_request_answered");
+await inChat("b", "post_llm_call", {}, false);
+check("a chat whose request was answered after all holds nothing back", calls.at(-1) === "set:idle" && failure === undefined && shown() === null, { last: calls.at(-1), failure, shown: shown() });
+await inChat("a", "pre_llm_call");
+await refusedIn("a");
+await inChat("a", "post_llm_call", {}, false);
+check("a turn that ends with its own request refused yields blocked at once", calls.at(-1) === "set:idle" && failure === "The model provider refused the sign-in (401).", { last: calls.at(-1), failure });
+
+const EXPECTED_CELLS = 39;
 console.log(`hermes-lifecycle-idle.smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED_CELLS) { console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells`); process.exit(1); }
 process.exit(fail === 0 ? 0 : 1);

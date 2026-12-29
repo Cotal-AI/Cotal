@@ -35,19 +35,18 @@ const REASON_CODES = new Map<unknown, PresenceConditionCode>([
   ["provider_policy_blocked", "request"],
 ]);
 
-/** The model request that failed last. Unset once the model answers one, or a turn starts. */
-let failedRequest: ReturnType<typeof reportedCondition> | undefined;
+/** The model request that failed last in each chat whose turn still runs, by Hermes's session id. Hermes runs several
+ *  chats at once, and an answer in one says nothing of another. */
+const failedRequests = new Map<unknown, ReturnType<typeof reportedCondition>>();
+const lastFailure = () => [...failedRequests.values()].at(-1);
 
-async function clearFailure(agent: MeshAgent): Promise<void> {
-  if (!failedRequest) return;
-  failedRequest = undefined;
-  await agent.setCondition(null);
+async function clearFailure(agent: MeshAgent, session: unknown): Promise<void> {
+  if (failedRequests.delete(session)) await agent.setCondition(lastFailure() ?? null);
 }
 
 /** A turn whose last model request failed ended without an answer, so its run turns yield `blocked`. */
-async function endTurn(agent: MeshAgent): Promise<void> {
+async function endTurn(agent: MeshAgent, failure: ReturnType<typeof lastFailure>): Promise<void> {
   pendingTool = undefined;
-  const failure = failedRequest;
   if (failure) await agent.setCondition(failure).catch(() => {});
   await agent.setStatus("idle", undefined, failure?.message);
   // Now idle: if ambient messages were held while busy, ask the bridge to flush them.
@@ -60,16 +59,17 @@ async function endTurn(agent: MeshAgent): Promise<void> {
  * provider refused the request, returns before both. One that ended through them is idle already.
  */
 export async function gatewayIdle(agent: MeshAgent, bridge: Pick<BridgeServer, "idle"> | undefined): Promise<void> {
-  if (!bridge?.idle() || agent.status !== "working") return;
+  if (!bridge?.idle()) return;
   try {
-    await endTurn(agent);
+    if (agent.status === "working") await endTurn(agent, lastFailure());
   } catch {
     // presence is best effort, as in every hook
   }
+  failedRequests.clear();
 }
 
 /** A control-server handler that never reads the hook's connection. */
-export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent): Promise<Record<string, unknown>> => {
+export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent, bridge?: Pick<BridgeServer, "idle">): Promise<Record<string, unknown>> => {
   const event = String(ev.hook_event_name ?? "");
   try {
     if (event === "pre_llm_call" || event === "pre_tool_call" || event === "post_llm_call") agent.noteActivity();
@@ -83,7 +83,7 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent): Promise
         await agent.resetStatus("idle");
         return {};
       case "pre_llm_call": // a turn is running the model
-        await clearFailure(agent).catch(() => {});
+        await clearFailure(agent, ev.session).catch(() => {});
         await agent.setStatus("working", pendingTool);
         return {};
       case "pre_tool_call": // name the tool without publishing its arguments
@@ -91,12 +91,14 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent): Promise
         await agent.setStatus("working", pendingTool);
         return {};
       case "api_request_error": // a model request failed; Hermes may send it again by itself
-        const reported = { source: ev.reason, status: ev.status, since: failedRequest?.since };
-        failedRequest = reportedCondition(REASON_CODES.get(ev.reason) ?? "failed", reported);
-        await agent.setCondition(ev.retry === true ? reportedCondition("retrying", reported) : failedRequest);
+        const reported = { source: ev.reason, status: ev.status, since: failedRequests.get(ev.session)?.since };
+        const failed = reportedCondition(REASON_CODES.get(ev.reason) ?? "failed", reported);
+        failedRequests.delete(ev.session);
+        failedRequests.set(ev.session, failed);
+        await agent.setCondition(ev.retry === true ? reportedCondition("retrying", reported) : failed);
         return {};
-      case "api_request_answered": // the first answer after a failed request
-        await clearFailure(agent);
+      case "api_request_answered": // a chat's first answer after a failed request
+        await clearFailure(agent, ev.session);
         return {};
       case "approval_wait": // Hermes asked for command approval — blocked on a human/peer
         await agent.setStatus("waiting", pendingTool);
@@ -105,9 +107,15 @@ export const hermesHookHandle = async (agent: MeshAgent, ev: HookEvent): Promise
         await agent.setStatus("working", pendingTool);
         return {};
       case "post_llm_call": // turn done
-      case "on_session_end":
-        await endTurn(agent);
+      case "on_session_end": {
+        const own = failedRequests.get(ev.session);
+        // Hermes tells no end of a turn it gave up on. While another chat's request stands failed, the gateway going
+        // idle ends this turn, so that the other chat's run turn does not yield `done`.
+        if (failedRequests.size > (own ? 1 : 0) && bridge && !bridge.idle()) return {};
+        failedRequests.delete(ev.session);
+        await endTurn(agent, own);
         return {};
+      }
       case "gateway_shutdown":
         await agent.setStatus("offline");
         return {};
