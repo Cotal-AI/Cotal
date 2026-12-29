@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CommandFailure, homeCotalDir, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isCommandFailure, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
@@ -171,7 +171,7 @@ export interface RepairProbe {
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
     | { readonly kind: "other"; readonly installed: string; readonly entry: string; readonly version?: string; readonly missing?: boolean; readonly removed?: boolean; readonly temporary?: boolean }
     /** The service record could not be verified, so nothing about it can be changed safely. */
-    | { readonly kind: "unverified" };
+    | { readonly kind: "unverified"; /** Others can change a folder that leads to it: the refusal, with what puts it right. */ readonly refused?: string };
   /** This app itself runs from a disk image or App Translocation, so it can't take a service over. */
   readonly thisTemporary?: boolean;
 }
@@ -203,7 +203,8 @@ function packageVersion(entry: string): string | undefined {
  *  window would answer with the same Repair. Anything else is not a refusal and still throws. */
 export function probeFailure(error: unknown): RepairProbe | undefined {
   const code = (error as { code?: unknown } | undefined)?.code;
-  return code === "CONFLICT" || code === "TARGET_NOT_FOUND" ? { status: undefined, statusUnknown: true, service: { kind: "unverified" } } : undefined;
+  const refused = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? `${error.message}.${error.remedy ? ` To put it right: ${error.remedy}` : ""}` : undefined;
+  return refused || code === "CONFLICT" || code === "TARGET_NOT_FOUND" ? { status: undefined, statusUnknown: true, service: { kind: "unverified", ...(refused ? { refused } : {}) } } : undefined;
 }
 
 /** The record reads as unfinished while another process changes the service. Wait for that change and read again, so
@@ -324,6 +325,7 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (service.kind === "service-removal") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Removal of the background service did not finish.", change: "Finish removing it and set up the background service again." };
   if (service.kind === "service-install") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Setup of the background service did not finish.", change: "Finish setting up the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
+  if (service.kind === "unverified" && service.refused) return { step: "service-owner", outcome: "needs-you", found: `Cotal leaves its background service as it is: ${service.refused}` };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so it won't change it. Download Cotal and install it again to replace the service." };
   if (service.kind === "none") {
     // Started by hand or by a container, with no unit to stop: nothing here can stop it safely.
