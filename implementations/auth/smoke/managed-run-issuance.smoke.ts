@@ -1004,15 +1004,17 @@ try {
     await post("/live-rights/edit", { idpToken, target: { owner, actor: "answerer", lifecycleUid: uid }, edit: {
       kind: "restrict", expectedRevision: 0, operationId: "8".repeat(32), rights: [{ kind: "capability", capability: "run" }],
     } });
+    // The run ends once its ask is answered, and its end stops this seat. So the seat asks the other Manager first.
+    const other = await answerOtherManager();
+    assert.deepEqual([other.ok, other.error?.code, other.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(other));
     const accepted = await call(open, answeredAs, "run-answer", { runId: askRun, stepKey: "/ask:answer#0", value: { estimate: 4 } });
     assert.ok(accepted.ok, JSON.stringify(accepted));
     assert.equal(open.nc.info?.client_id, cid);
     await readyStatus(human, humanCaller, askRun, "completed");
-    const other = await answerOtherManager();
-    assert.deepEqual([other.ok, other.error?.code, other.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(other));
-    await otherManager?.stop();
-    otherManager = undefined;
   });
+  // The runs below need one Manager, also after a red cell.
+  await otherManager?.stop();
+  otherManager = undefined;
   await cell(11, async () => {
     assert.ok(d && caller);
     writeFileSync(join(managerRoot, ".cotal", "agents", "owned.md"), "---\nname: owned\nagent: u1-fixture\ncapabilities: []\n---\n");
