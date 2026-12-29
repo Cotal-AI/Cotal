@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { mintLifecycleUid } from "@cotal-ai/core";
 import { addPackage, exportPackage, isExactVersion, libraryPackages, parsePackageReference, pinPackage, readLocalPackage, removePackage, SkillPackageError, storedPackage, storedPackageDir } from "../src/skill-library.js";
 import { fixture, manifest, skillText } from "../../core/smoke/skill-fixture.js";
 
@@ -16,7 +18,53 @@ const write = (version: string, body?: string) => {
   }
 };
 
+/** An installed Cotal in which one shipped package can't be used: the others are listed and an agent can start with them. */
+async function checkDamagedShippedPackage(): Promise<void> {
+  const home = join(import.meta.dirname, ".."), installed = join(root, "installed");
+  for (const part of ["package.json", "src", "skill-packages", "stacks"]) cpSync(join(home, part), join(installed, part), { recursive: true });
+  symlinkSync(join(home, "node_modules"), join(installed, "node_modules"), "junction");
+  const load = (file: string) => import(pathToFileURL(join(installed, "src", file)).href);
+  const library = await load("skill-library.ts") as typeof import("../src/skill-library.js");
+  const seats = await load("seat-skills.ts") as typeof import("../src/seat-skills.js");
+  const name = "alone-with-notes", folder = join(installed, "skill-packages", name);
+  const everyName = [...readdirSync(join(installed, "skill-packages")), ...readdirSync(join(installed, "stacks"))].sort();
+  assert.deepEqual(library.libraryPackages().map(({ package: pkg }) => pkg.name).sort(), everyName);
+  const workspaceRoot = join(root, "work");
+  mkdirSync(workspaceRoot);
+  const start = (choice: Parameters<typeof seats.prepareSeatSkills>[0]["choice"]) => seats.prepareSeatSkills({ workspaceRoot, lifecycleUid: mintLifecycleUid(), agent: "reader", space: "local", choice });
+  const alone = { operatingModel: { use: name, role: "agent", values: { person: "Mara", notes: "notes.md", goal: "one page" } } };
+  const skipModes = process.getuid?.() === 0 || process.platform === "win32";
+  const cases: [string, RegExp, () => void][] = [
+    ["its Markdown files are missing", /GUIDE\.md/, () => {
+      for (const file of readdirSync(folder, { recursive: true, encoding: "utf8" })) if (file.endsWith(".md")) rmSync(join(folder, file));
+    }],
+    ["it holds a link", /LICENSE: links and special files/, () => { rmSync(join(folder, "LICENSE")); symlinkSync(join(folder, "plugin.json"), join(folder, "LICENSE"), "file"); }],
+    ...(skipModes ? [] : [
+      ["one of its files can't be read", /plugin\.json: cannot open the file/, () => chmodSync(join(folder, "plugin.json"), 0)],
+      ["one of its folders can't be read", /ai\.cotal\/: cannot read the folder/, () => chmodSync(join(folder, "ai.cotal"), 0)],
+    ] as [string, RegExp, () => void][]),
+  ];
+  const failures: string[] = [];
+  for (const [label, reason, damage] of cases) {
+    damage();
+    try {
+      assert.deepEqual(library.libraryPackages().map(({ package: pkg }) => pkg.name).sort(), everyName.filter((other) => other !== name));
+      assert(start({ skills: ["coding-skills"] }).view.skills.length > 0);
+      assert.throws(() => start(alone), reason);
+      assert.deepEqual(library.readLibrary().refused.map(({ name: refused, source, problems }) => [refused, source, problems.some(({ path, problem }) => reason.test(`${path}: ${problem}`))]), [[name, "shipped", true]]);
+      assert.equal(library.libraryPackagePin("coding-skills", "9.9.9"), undefined);
+      assert.throws(() => library.libraryPackagePin(name, "1.0.0"), reason);
+    } catch (error) { failures.push(`${label}: ${(error as Error).message.split("\n")[0]}`); }
+    for (const locked of ["plugin.json", "ai.cotal"]) if (!skipModes) chmodSync(join(folder, locked), 0o755);
+    rmSync(folder, { recursive: true, force: true });
+    cpSync(join(home, "skill-packages", name), folder, { recursive: true });
+  }
+  assert.deepEqual(failures, []);
+  assert(start(alone).guided);
+}
+
 try {
+  await checkDamagedShippedPackage();
   const shipped = new Map(libraryPackages().map(({ package: pkg, source }) => [pkg.name, source]));
   for (const name of ["general-skills", "coding-skills", "coding"]) assert.equal(shipped.get(name), "shipped");
   write("1.0.0");

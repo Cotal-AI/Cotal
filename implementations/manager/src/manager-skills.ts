@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { EpEnvelopeError, isIssuedCaller, principalKey, type EpEffectOutcome, type EpErrorCode, type EpServeContext } from "@cotal-ai/core";
 import { onlyTakesAway, type SelectionChange, type SelectionRefusal } from "@cotal-ai/core/agent-selection";
-import { changeSeatSkillsGuarded, isCommandFailure, libraryPackages, ownedSeatSkillsDir, readRemoteSelection, skillsConsent } from "@cotal-ai/workspace";
+import { changeSeatSkillsGuarded, isCommandFailure, ownedSeatSkillsDir, readLibrary, readRemoteSelection, SkillPackageError, skillsConsent, type RefusedPackage } from "@cotal-ai/workspace";
 import type { ManagerConfig } from "./manager-config.js";
 import { MAX_SKILL_REQUEST_BYTES, SKILLS_REFUSED_KIND } from "./manager-skills-contract.js";
 import { skillSelectionReply } from "./manager-skill-report.js";
@@ -28,6 +28,7 @@ function selectionRefusal(problem: Exclude<SelectionRefusal, { reason: "nothing-
 export class ManagerSkills {
   private readonly uploads = new SkillUploads();
   private readonly cursorKey = randomBytes(32);
+  private refusedSaid = "";
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly localExecution: () => boolean,
     private readonly findTarget: (target: NonNullable<EpServeContext["request"]["target"]>) => ManagedAgent | undefined,
@@ -37,7 +38,9 @@ export class ManagerSkills {
     const caller = await this.authorize(ctx);
     const { cursor } = ctx.request.args as { cursor?: string };
     const after = cursor === undefined ? undefined : this.readCursor(caller, cursor);
-    const packages = this.onHost(() => libraryPackages().map(({ package: { name, version, checksum } }) => ({ name, version, checksum })));
+    const library = this.onHost(readLibrary);
+    this.nameRefused(library.refused);
+    const packages = library.packages.map(({ package: { name, version, checksum } }) => ({ name, version, checksum }));
     const key = ({ name, version }: { name: string; version: string }) => `${name}@${version}`;
     packages.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
     const page = packages.filter((pkg) => after === undefined || key(pkg) > after).slice(0, 51);
@@ -148,6 +151,13 @@ export class ManagerSkills {
         }
       };
     });
+  }
+
+  /** The answer has no field for a package that cannot be used, so the log names it, once for the same problems. */
+  private nameRefused(refused: readonly RefusedPackage[]): void {
+    const said = refused.map(({ root, problems }) => new SkillPackageError(root, problems).message).join("\n");
+    if (said && said !== this.refusedSaid) console.error(`Left out of the list of skill packages:\n${said}`);
+    this.refusedSaid = said;
   }
 
   private onHost<T>(fn: () => T): T {
