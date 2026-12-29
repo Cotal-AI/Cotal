@@ -174,6 +174,11 @@ export const scenes = [
     const actions = page.getByRole("group", { name: "Codex actions" });
     for (const name of ["Update: Codex", "Sign out: Codex", "Remove: Codex", "Close"]) await actions.getByRole("button", { name }).waitFor();
   }, waits: true },
+  { name: "app-more-opencode", native: { ...maintenance, apps: [signOutApp, maintained, { ...missing[0], state: "installed", version: "2.1.2", update: true, remove: true, removeAfterUpdate: true }, ...missing.slice(1)] }, act: steps(apps_, press("button", "More: OpenCode")), expect: async page => {
+    const actions = page.getByRole("group", { name: "OpenCode actions" });
+    for (const name of ["Update: OpenCode", "Close"]) await actions.getByRole("button", { name }).waitFor();
+    if (await page.getByRole("button", { name: "Remove: OpenCode" }).count() || await actions.getByText("remove").count()) throw new Error("Removal is offered for OpenCode");
+  }, waits: true },
   { name: "app-more-closed", native: maintenance, act: steps(apps_, moreCodex, press("button", /^Close$/)), expect: async page => {
     await page.getByRole("button", { name: "More: Codex", expanded: false }).waitFor();
     if (await page.getByRole("group", { name: "Codex actions" }).count()) throw new Error("Close left the actions open");
