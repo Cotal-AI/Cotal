@@ -208,11 +208,12 @@ function executionLaunchEntry(root: string, entry: string): string {
 }
 
 /** Whether this start came through npm's own `cotal` command for this copy, a link that leads straight to it. npm 12 leaves out the start file that would say so with a
- *  marker. Cotal's own starts name `dist/cotal.js` itself and so never come this way. */
+ *  marker. The background service, a Manager and an agent start `dist/cotal.js` itself. The shell installer's launcher starts a link of the same shape: its prefix is the
+ *  one with the Node the launcher starts, and that copy, which has its own update and its own launcher, is never handed over. */
 export function npmCommandLink(root: string, entry: string): boolean {
   try {
-    const modules = dirname(realpathSync.native(root));
-    return lstatSync(resolve(entry)).isSymbolicLink() && executionLaunchEntry(root, entry) === join(dirname(dirname(modules)), "bin", "cotal");
+    const modules = dirname(realpathSync.native(root)), prefix = dirname(dirname(modules));
+    return !existsSync(join(prefix, "nodebin", "node")) && lstatSync(resolve(entry)).isSymbolicLink() && executionLaunchEntry(root, entry) === join(prefix, "bin", "cotal");
   } catch { return false; }
 }
 

@@ -288,6 +288,22 @@ cell("without the marker, npm's link is enough for the hand-over, and the progra
   assert.deepEqual(readFileSync(c.record, "utf8").split("\n").slice(0, 3), ["args: 1", "arg: status", "marker: unset"]);
 });
 
+cell("the shell installer's copy is not npm's: its launcher starts the same kind of link, and that copy runs", () => {
+  const installer = readFileSync(join(import.meta.dirname, "../../install.sh"), "utf8");
+  for (const line of ['ln -sf "../lib/node_modules/$COTAL_PKG/dist/cotal.js" "$INSTALL_DIR/bin/cotal"', 'if [ ! -x "\\$COTAL_ROOT/nodebin/node" ]; then', 'exec "\\$COTAL_ROOT/bin/cotal" "\\$@"'])
+    assert.ok(installer.includes(line), `the installer still writes: ${line}`);
+  const c = child("exec-shell", ["update", "--self"]), prefix = join(c.m.base, "prefix"), link = npmLink(c.m.pkg);
+  delete (c.env as Record<string, string | undefined>).COTAL_NPM_COMMAND;
+  Object.assign(c.env, { DRIVER_ENTRY: link });
+  assert.equal(npmCommandLink(c.m.pkg, link), true, "without the launcher's Node it is npm's");
+  mkdirSync(join(prefix, "nodebin"), { mode: 0o755 }); symlinkSync(process.execPath, join(prefix, "nodebin/node"));
+  assert.equal(npmCommandLink(c.m.pkg, link), false);
+  const own = c.run();
+  assert.equal(own.status, 0, own.stderr);
+  assert.match(own.stdout, /npm program ran: update\|--self/);
+  assert.equal(existsSync(c.record), false, "the app's command did not run");
+});
+
 cell("the built command started through npm's link gives what it starts its own path, so that is not handed over", () => {
   const { pkg, home, base } = machine("exec-built", undefined, "0.241.0"), built = join(import.meta.dirname, "../dist/cotal.js");
   assert.ok(existsSync(built), "the command is built before this suite runs");
