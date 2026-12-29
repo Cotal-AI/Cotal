@@ -4,23 +4,30 @@ import {
   CotalEndpoint,
   DEFAULT_SERVER,
   LEASE_TTL_MS,
+  LIVE_CHANNEL_ENDPOINT,
   accountFromCreds,
   dialerFor,
+  credsClaims,
   idFromCreds,
   isCasLoss,
   isStreamNotFound,
+  mediatedChatPublishGrant,
   parseSecretStoreIdentity,
   sameSecretStoreIdentity,
   standaloneConnectOpts,
   startTimerWriter,
   watchNativeConnection,
   type MembershipFeedHandle,
+  type LiveChannelAuthority,
+  type LiveRightsWireAuthority,
   type NativeConnectionBinding,
   type ParsedArgs,
   type SecretStore,
   type TimerWriterHandle,
 } from "@cotal-ai/core";
-import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, canonicalRoot, deliveryCredsKey, isWorkspaceTargetError, listenForLocalStop, loadSpaceAuth, resolveMeshTarget, soleSpaceOf, workspaceSecretStore, type MeshTarget } from "@cotal-ai/workspace";
+import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, canonicalRoot, deliveryCredsKey, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadSpaceAuth, resolveMeshTarget, soleSpaceOf, workspaceSecretStore, type MeshTarget } from "@cotal-ai/workspace";
+import { localArtifactGrantReader } from "./artifact-grant.js";
+import type { ArtifactGrantReader } from "./served-endpoints.js";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { startMembership } from "./membership.js";
 import { mayServeOn, leaseAction } from "./watchdog.js";
@@ -30,6 +37,9 @@ import { healConnectionEvictor } from "./sys-creds.js";
 import { acquireShardLease, ownLeaseReader, requireReachableBroker } from "./delivery-startup.js";
 import { checkServeNames, parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
 import { artifactsServedEndpoint } from "./artifacts-endpoint.js";
+import { liveChannelEndpoint } from "./live-channel-endpoint.js";
+import type { LiveArtifactIngress } from "./live-artifact-ingress.js";
+import { authorizeArtifactChannel, channelAdmission } from "./live-channel-broker.js";
 // The default artifact store registers itself when this module loads, so every entry into the daemon
 // (index, this module, a hosted composition) finds it without importing the package index.
 import "./stores/jetstream-store.js";
@@ -135,9 +145,26 @@ export interface DeliveryServiceHandle extends HostedServiceHandle {
   nativeConnections(): DeliveryNativeConnection[];
 }
 
+interface DeliveryArtifactAuthority {
+  /** Require a current grant reader for a hosted user-auth binding. */
+  userAuthArtifacts?: boolean;
+  authorizeArtifacts?: ArtifactGrantReader;
+  liveArtifacts?: LiveArtifactIngress;
+}
+
+interface DeliveryLiveChannelInputs {
+  authority: LiveChannelAuthority;
+  expectedServerIds: readonly string[];
+  post?: true;
+  rights?: LiveRightsWireAuthority;
+  ask?: true;
+}
+
+type DeliveryHostedInputs = HostedContextInputs & DeliveryArtifactAuthority & { liveChannels?: DeliveryLiveChannelInputs };
+
 /** Start one independently owned delivery context. No cwd, process signal, pidfile, or exit
  * policy is borrowed from the CLI runner. The caller owns its explicit state path and store. */
-export async function startDeliveryService(inputs: HostedContextInputs): Promise<DeliveryServiceHandle> {
+export async function startDeliveryService(inputs: DeliveryHostedInputs): Promise<DeliveryServiceHandle> {
   if (!inputs.context.accountPublicKey || !inputs.context.lifecycleUid || !inputs.space || !inputs.servers || !inputs.stateDir)
     throw new Error("delivery: hosted context needs an account, lifecycle, space, server and stateDir");
   if (inputs.store.identity === undefined)
@@ -241,7 +268,7 @@ type DeliveryStatus = { state: "ready" | "draining" } | { state: "unavailable"; 
  *  host chose, through the same sources the CLI reads. */
 type DeliveryOwner =
   | { kind: "cli" }
-  | { kind: "hosted"; inputs: HostedContextInputs }
+  | { kind: "hosted"; inputs: DeliveryHostedInputs }
   | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority; serve?: readonly string[] };
 
 /** Every entry gets the same result, so a start-up path that hands back nothing fails to compile.
@@ -284,12 +311,19 @@ async function runStartedDelivery(
   // Space comes from --space (the CLI passes it). Only --dev-mint may derive it from the local signer.
   const space = v.space ?? (v["dev-mint"] !== undefined ? soleSpaceOf(authDir(root)) : undefined);
   if (!space) throw new Error("delivery: --space is required (the scoped creds file does not encode it)");
+  const liveChannels = hosted?.liveChannels;
+  const expectedServerIds = new Set(liveChannels?.expectedServerIds);
+  if (serveNames.includes(LIVE_CHANNEL_ENDPOINT) && (!liveChannels || expectedServerIds.size === 0 ||
+      expectedServerIds.size !== liveChannels.expectedServerIds.length || [...expectedServerIds].some(id => !/^N[A-Z2-7]{55}$/.test(id))))
+    throw new Error("delivery: live channels require trusted authority and the expected broker server IDs");
   // The artifact store, resolved from the space's binding before anything is dialed; a bad binding stops the daemon here.
   const artifactStore = serveNames.includes("artifacts") ? await resolveArtifactStore(store ?? workspaceSecretStore(root), space, (line) => log.err(line), { installed: store === undefined }) : undefined;
   const credsSrc = resolveCredsStore(v, space, root, store);
   if (v.creds !== undefined)
     assertUninjectedCredsSharesCwdRoot({ injected: credsSrc.injected, credsPath: resolve(v.creds), cwdRoot: root, via: v.root !== undefined ? "--root" : "process cwd" });
   const creds = await loadDeliveryCreds(credsSrc, v, root, space); // pre-minted scoped cred; NO signer/loadSpaceAuth in this path
+  if (liveChannels?.post && !credsClaims(creds.initial).nats?.pub?.allow?.includes(mediatedChatPublishGrant(space)))
+    throw new Error("delivery: live channel posting requires the isolated delivery post publish row");
   if (hosted !== undefined && accountFromCreds(creds.initial) !== hosted.context.accountPublicKey)
     throw new Error("delivery: scoped credential account does not match the assigned hosted context");
 
@@ -714,10 +748,22 @@ async function runStartedDelivery(
 
   // Built only when asked. The signer holder writes each endpoint's material into the store the
   // delivery credential comes from, and the daemon reads it back on every adoption.
+  const localUserAuth = serveNames.length !== 0 && store === undefined && hasUserAuthState(root, space, { readOnly: true });
+  const readFileGrant = hosted?.authorizeArtifacts ??
+    (localUserAuth && registered?.userAuth?.remote !== true ? localArtifactGrantReader(root, space)
+      : hosted?.userAuthArtifacts || registered?.mode === "user" ? async () => "unavailable" as const : undefined);
+  const liveAdmission = liveChannels && channelAdmission(server, scanTarget, liveChannels.authority, expectedServerIds);
   served = serveNames.length === 0 ? undefined : new ServedEndpoints({
-    space, servers: server, tls, names: serveNames, catalog: artifactStore === undefined ? {} : { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore) },
+    space, servers: server, tls, names: serveNames, catalog: {
+      ...(artifactStore && { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore, hosted?.liveArtifacts) }),
+      ...(liveChannels && liveAdmission && { [LIVE_CHANNEL_ENDPOINT]: () => liveChannelEndpoint(ep, liveAdmission, {
+          post: liveChannels.post, rights: liveChannels.rights, ask: liveChannels.ask,
+        }) }),
+    },
     store: store ?? workspaceSecretStore(root),
     delivery: ep,
+    authorizeArtifacts: readFileGrant,
+    authorizeChannelRead: liveAdmission && ((context, channel, guard) => authorizeArtifactChannel(liveAdmission, context, channel, guard)),
     log: (line) => log.err(line),
   });
   const servedNow = served;
@@ -727,6 +773,7 @@ async function runStartedDelivery(
   // delivery-admin rail's `reloadCreds` (explicit class-2 adoption) also reloads the membership feed's
   // rw connection via this hook.
   await ep.startPlane3((owner, lifecycleUid) => ep.aclForOwner(owner, lifecycleUid), {
+    channelProfile: liveChannels?.authority.channelProfile,
     readPluginChannelAuthority: true,
     reloadMembershipCreds: async (expected?: string) => {
       if (!membership) {

@@ -383,11 +383,19 @@ in-process plugin does everything.
   `the prompt was not run: this seat is shutting down`, as a `session.error` event for an
   asynchronous prompt and only in its server log for a synchronous one, which answers with a generic
   server error. A turn already running when the stop began is not cancelled.
-- **An instance dispose ends the seat on 1.x.** OpenCode can dispose an instance while its server
-  keeps running, for example after a global config change or on `POST /instance/dispose`. The
-  connector then runs the same teardown as a stop and exits the server. Whenever the server exits,
-  the launcher closes its TUI, killing it if it is still up 3 seconds later, so the manager sees the
-  seat end.
+- **A closed project doesn't end the agent on 1.x.** OpenCode closes a project while its server
+  keeps running: after a sign-in to a provider with `/connect`, after a changed global setting and
+  on `POST /instance/dispose`. It opens the project again for the next request. The agent stays on
+  the mesh with the same session. The connector sends no prompt until OpenCode has loaded the
+  plugin again, and asks OpenCode for the project so that this happens. OpenCode cancels a turn
+  that was running. The connector reports that turn as failed and goes on with its messages
+  afterwards. A turn that a person or the agent's first prompt started is not repeated. OpenCode
+  reports a turn it cancelled this way and a turn that a person stopped with the same event, so
+  the connector waits half a second for the project to close before it takes that event as a stop.
+  A turn that starts in that time ends the wait, since the project is then still open. If OpenCode
+  opens the project again without the Cotal plugin, the agent ends after 30 seconds.
+  Whenever the server exits, the launcher closes its TUI, killing it if it is still up 3 seconds
+  later, so the manager sees the seat end.
 - **A refused setup joins nothing on 2.x.** The agent joins the mesh only after OpenCode has
   accepted the plugin's session and tool hooks. If OpenCode refuses one, setup fails before the
   join, so no seat stays on the roster without the hooks that drive it. Concurrent setup calls share
@@ -477,7 +485,9 @@ OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks l
 Cotal does not modify those locks.
 
 Before starting the server, the launcher opens an owner-private `.cotal/opencode-boot/<name>.<token>.log`.
-It records stdout and stderr until the TUI attaches, plus a startup failure diagnostic.
+It records stdout and stderr until the session handshake, plus a startup failure diagnostic.
+If OpenCode ends by itself after the handshake, the launcher adds one line with the exit code. The line also has the reason when the plugin ended the agent because OpenCode had unloaded it.
+Nothing else that the server writes after the handshake reaches the boot log or the terminal.
 The file remains after exit, also once the agent's database is removed. Later launches use new files, so retrying does not overwrite the failed boot.
 The launcher prints the log's full path before boot output.
 Read it on the execution host when startup fails, correct any setup error, then launch again.

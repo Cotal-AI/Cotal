@@ -27,6 +27,8 @@ import type {
   RemoteRunAttemptRequest,
   RemoteRunAttemptResult,
 } from "./remote-manager-authority.js";
+import type { ManagerGrantDecision, ManagerGrantQuery, RemoteManagerCapabilityAuthorizationRequest, RunDriverGrantDecision } from "./remote-manager-capability-authorization.js";
+import type { EpCaller } from "./endpoint-subjects.js";
 import type { ConversationSelection, ConversationSuggested } from "./conversation-selection.js";
 import { assertLifecycleToken } from "./subjects.js";
 
@@ -118,6 +120,14 @@ export interface AgentLifecycleRelease {
   status?: number;
   reason?: string;
 }
+
+export interface CurrentGrantReadOptions {
+  /** Absolute deadline on this process's monotonic clock. */
+  deadline?: number;
+  signal?: AbortSignal;
+}
+
+type CurrentArtifactsGrantDecision = "allowed" | "denied" | "unavailable";
 
 /**
  * The one extension kind an identity/auth implementation registers so a composition root can turn
@@ -346,6 +356,14 @@ export interface AuthProvider extends Extension {
     dir: string;
     request: RemoteManagerAdminAuthorizationRequest;
   }): Promise<RemoteManagerAdminAuthorizationResult>;
+  /** Fetch a fresh decision from the authority for one registered Manager request. */
+  authorizeRemoteManagerCapability?(opts: {
+    store: SecretStore;
+    dir: string;
+    request: RemoteManagerCapabilityAuthorizationRequest;
+    signal: AbortSignal;
+    budgetMs: number;
+  }): Promise<unknown>;
   authorizeRemoteManagerSkills?(opts: { store: SecretStore; dir: string;
     request: import("./remote-manager-authority.js").RemoteManagerSkillsAuthorizationRequest;
   }): Promise<import("./remote-manager-authority.js").RemoteManagerSkillsAuthorizationResult>;
@@ -548,7 +566,17 @@ export interface AuthProvider extends Extension {
    * `define-persona` bounds a persona's capabilities and channel lists against it. `kind` says whose row it is: a
    * managed agent can carry the actor name of a person who holds no grant.
    */
-  actorGrant(opts: { dir: string; owner: string; actor: string }): Promise<{ kind: "interactive" | "managed-agent"; scope: string[]; allowSubscribe: string[]; allowPublish: string[] } | undefined>;
+  actorGrant(opts: { dir: string; owner: string; actor: string;
+    /** Read the standing ceiling for delegation, after live restrictions and without temporary additions. */
+    standing?: { space: string; pluginChannelsEnabled: boolean };
+  }): Promise<{
+    kind: "interactive" | "managed-agent"; scope: string[]; allowSubscribe: string[]; allowPublish: string[];
+  } | undefined>;
+  /** Fresh local authorization for an attributed Manager request, without minting or writing credentials. */
+  decideCurrentManagerGrant?(dir: string, query: ManagerGrantQuery, options?: CurrentGrantReadOptions):
+    ManagerGrantDecision | RunDriverGrantDecision | Promise<ManagerGrantDecision | RunDriverGrantDecision>;
+  /** Fresh local authorization for the file capability of one exact caller lifecycle. */
+  decideCurrentArtifactsGrant?(dir: string, caller: EpCaller, options?: CurrentGrantReadOptions & { command?: string; space?: string }): CurrentArtifactsGrantDecision | Promise<CurrentArtifactsGrantDecision>;
   /**
    * Remove this provider's SECRET material for a space from the given store — the DELETE half of
    * the seam pair (every kind that reads and writes through a {@link SecretStore} must be

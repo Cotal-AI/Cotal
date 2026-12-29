@@ -189,7 +189,7 @@ function census(servicePid) {
     for (const row of rows) if (allowed.has(row.parentPid) && !allowed.has(row.pid)) { allowed.add(row.pid); changed = true; }
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
-  if (foreign.length) blocking = programs(foreign);
+  blocking = foreign.length ? programs(foreign) : undefined;
   if (foreign.length) throw Object.assign(new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`), { foreign });
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
   // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
@@ -199,6 +199,17 @@ function census(servicePid) {
   if (state) state.appBridges = appBridges(rows, launcher?.pid);
   // The launcher is the one installed cotal-desktop.exe that close-app must never end.
   if (state && launcher) state.launcher = { pid: launcher.pid, birth: launcher.birth };
+}
+/** A short command, such as `cotal status` in a terminal, ends by itself. So a program that setup may not end gets
+ *  some seconds before the refusal names it. Setup only looks again: it ends nothing here. */
+const CENSUS_GRACE_MS = 10_000;
+async function settle(look) {
+  const deadline = Date.now() + CENSUS_GRACE_MS;
+  for (;;) {
+    try { return look(); }
+    catch (error) { if (!error.foreign || Date.now() >= deadline) throw error; }
+    await delay(500);
+  }
 }
 function appBridges(rows, launcherPid) {
   const desktop = join(root, 'cotal-desktop.exe').toLowerCase();
@@ -444,14 +455,14 @@ try {
           if (error.code !== 'SEATS_ACTIVE') throw error;
           keeping = Number(/holds (\d+) active seat/.exec(error.message)?.[1] ?? 1);
         }
-        census(status.pid);
+        await settle(() => census(status.pid));
         // Unsupported old versions refuse rather than substituting task termination. Live seats are kept
         // only by a stop that retains their Managers; a service that cannot do that is refused, never stopped.
         retaining = keeping > 0;
         await request(retaining ? 'daemon-retain-stop' : 'daemon-stop');
         state.running = true;
       } else {
-        census();
+        await settle(() => census());
         if (native.instances !== 0) throw new Error('A native service instance exists without a readable listener. Run cotal daemon start and retry setup.');
       }
       write(stateFile, state);
@@ -468,7 +479,7 @@ try {
         socket.destroy(); socket = undefined;
         await waitDead();
       }
-    } else census();
+    } else await settle(() => census());
     state.phase = 'copying';
     // Drain may roll back only a handover this setup process prepared and has not copied over. Recovery
     // rewrites the handover without this mark, and a later setup run has another process id.

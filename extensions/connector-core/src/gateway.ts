@@ -24,7 +24,7 @@ import { McpError, ErrorCode, type ToolAnnotations } from "@modelcontextprotocol
 import { z } from "zod";
 import { assertValidName, CONVERSATION_BASELINE, conversationSelection, MAX_NAME_LENGTH, SELECTION_MAX_ITEMS, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import { DOCS_VERSION } from "./docs.js";
-import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type CotalToolSpec, type ToolResult } from "./tool-specs.js";
+import { currentToolConfig, cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type CotalToolSpec, type ToolResult } from "./tool-specs.js";
 import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
 import { toolResultContent } from "./tools.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
@@ -36,6 +36,7 @@ import { channelAccessLine } from "./channel-access.js";
 import type { AttachmentFolders } from "./tool-specs-artifacts.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
 import { GATEWAY_READ_TOOLS, gatewayReadHelp, gatewayReadParent } from "./tool-specs-gateway-reads.js";
+import { canSessionAsk, LIVE_RIGHT_ASK_TOOL } from "./session-capabilities.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 export { GATEWAY_READ_TOOLS } from "./tool-specs-gateway-reads.js";
@@ -184,6 +185,7 @@ export const NATIVE_GATEWAY_TOOLS: ReadonlySet<string> = new Set([
   "cotal_reconnect",
   "cotal_turn_images",
   ...GATEWAY_FILE_TOOLS,
+  LIVE_RIGHT_ASK_TOOL,
 ]);
 
 /** The service endpoint tools an embedder may also register: list, describe and invoke the endpoints
@@ -395,6 +397,7 @@ const ADVERTISED: AgentConfig = {
   allowSubscribe: [],
   allowPublish: [],
   capabilities: ["artifacts"],
+  liveRightsAsk: true,
   kind: "agent",
   tls: false,
 };
@@ -516,7 +519,7 @@ function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise
  *  carries them. */
 async function runFor(spec: CotalToolSpec, c: GatewayConnection, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
   const result = await spec.run(c.agent, c.config, parseToolArgs(spec, args), { signal });
-  if (spec.name === "cotal_inbox" && !args.peek && !signal.aborted) mentionsOf(c.agent).count = 0;
+  if (spec.name === "cotal_inbox" && !args.peek && !args.discard && !signal.aborted) mentionsOf(c.agent).count = 0;
   return result;
 }
 
@@ -570,7 +573,8 @@ function registerRoutedGatewayTools(
         const c = await host.find(account, connection_id);
         if (!c) return connectionRequired(host, account);
         // A tool the host did not grant this connection, or whose capability its credential lacks.
-        const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c), undefined, c.files).find((s) => s.name === spec.name);
+        const config = spec.name === LIVE_RIGHT_ASK_TOOL ? currentToolConfig(c.agent, c.config) : c.config;
+        const own = cotalToolSpecs(config, source, undefined, toolsOf(c), undefined, c.files, true).find((s) => s.name === spec.name);
         if (!own) return refuse(`${spec.name} is not available on this connection.`);
         const run = async () => {
           try {
@@ -619,7 +623,8 @@ export function registerCotalGatewayTools(
     if (!NATIVE_GATEWAY_TOOLS.has(name) && !GATEWAY_ENDPOINT_TOOLS.has(name) && !GATEWAY_READ_TOOLS.has(name)) throw new Error(`the gateway cannot offer ${name}`);
   // What one connection may call: what is registered and what its host granted it.
   const toolsOf = (c: GatewayConnection) => new Set([...offered].filter((name) =>
-    (c.tools ?? GATEWAY_TOOLS).has(gatewayReadParent(name) ?? name) && (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
+    (name === LIVE_RIGHT_ASK_TOOL ? canSessionAsk(c.agent) : (c.tools ?? GATEWAY_TOOLS).has(gatewayReadParent(name) ?? name)) &&
+    (c.files !== undefined || !GATEWAY_FILE_TOOLS.has(name))));
   const wake = options.wake;
   // Connections signalled and not read since, how many waits and reads hold each one, those that
   // got something while held, the check each one's last hold runs, and the check for each watched

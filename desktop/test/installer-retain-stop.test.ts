@@ -17,9 +17,10 @@ type Script = Record<string, Answer | Answer[]>;
 const FOREIGN = { pid: 999, parentPid: 500, name: 'node.exe', path: `${ROOT}\\node.exe`, birth: 'b999' };
 
 /** One prepare run. Each request op takes its next scripted answer; requests and task actions are recorded.
- *  `foreign` puts a process the installation owns, outside the service's tree, into the census; `enableFails`
+ *  `foreign` puts a process the installation owns, outside the service's tree, into the census, for good or for
+ *  that many looks; `enableFails`
  *  makes the task's enable fail, as a rollback that cannot be confirmed. */
-async function prepare(script: Script, opts: { foreign?: boolean; enableFails?: boolean } = {}) {
+async function prepare(script: Script, opts: { foreign?: boolean | number; enableFails?: boolean } = {}) {
   const files = new Map<string, string>();
   let dead = false;
   class EndpointRefusal extends Error { constructor(readonly code: string, message: string) { super(message); } }
@@ -54,10 +55,13 @@ async function prepare(script: Script, opts: { foreign?: boolean; enableFails?: 
     });
     return true;
   };
-  let disabled = false;
+  let disabled = false, looks = 0;
+  // The helper's own clock: each wait moves it on, so its limits pass without real time.
+  let now = 1_000_000;
+  class Clock extends Date { constructor() { super(now); } static override now() { return now; } }
   const fakeTimers = { setTimeout: (fn: () => void, ms: number) => setTimeout(fn, Math.min(ms, 50)), clearTimeout };
   const sandbox = {
-    console, Buffer, JSON, Number, String, Object, Array, Set, Map, Error, Date, Math, RegExp, Promise, queueMicrotask,
+    console, Buffer, JSON, Number, String, Object, Array, Set, Map, Error, Date: Clock, Math, RegExp, Promise, queueMicrotask,
     ...fakeTimers,
     execFileSync: () => { throw new Error('no PowerShell in the test'); },
     createHash: () => ({ update: () => ({ digest: () => '0'.repeat(64) }) }),
@@ -70,7 +74,7 @@ async function prepare(script: Script, opts: { foreign?: boolean; enableFails?: 
     rmSync: (path: string) => { files.delete(path); },
     join: (...parts: string[]) => parts.join('\\'), resolve: (path: string) => path,
     pathToFileURL: (path: string) => ({ href: path }), fileURLToPath: () => `${ROOT}\\service-task.ps1`,
-    delay: () => new Promise(resolve => setTimeout(resolve, 1)),
+    delay: (ms: number) => { now += ms; return new Promise(resolve => setTimeout(resolve, 1)); },
     process: { argv: ['node', 'service-update.mjs', 'prepare', ROOT, '1.1.0'], env: { LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local', SystemRoot: 'C:\\Windows' },
       platform: 'win32', pid: 7, ppid: 6, execPath: 'node', execArgv: [], exitCode: undefined as number | undefined,
       on: () => {}, stdout: { write: () => true } },
@@ -88,7 +92,7 @@ async function prepare(script: Script, opts: { foreign?: boolean; enableFails?: 
       if (action === 'enable' && opts.enableFails) throw new Error('The owned task could not complete enable: timed out');
       if (action === 'enable') disabled = false;
       if (action === 'inspect') return { installed: true, enabled: !disabled, instances: dead ? 0 : 1, receiptDigest: 'r' };
-      if (action === 'census') return { processes: opts.foreign ? [FOREIGN] : [], skipped: [], executableNames: [] };
+      if (action === 'census') return { processes: opts.foreign === true || looks++ < Number(opts.foreign ?? 0) ? [FOREIGN] : [], skipped: [], executableNames: [] };
       return { installed: true, enabled: false, instances: 0 };
     },
     loadStub: () => ({
@@ -188,6 +192,27 @@ test('s12 guard: with no live seats, a program running from the installation kee
   assert.match(String(run.result?.message), /^Close programs using this installation before retrying: node\.exe \(999\)\. No files were replaced\./);
   assert.deepEqual(run.result?.blocking, [{ kind: 'program', name: 'node.exe', pid: 999, birth: 'b999' }], 'the app can tell when it has closed');
   assert.deepEqual(run.requests.map(r => r.op), ['status', 'managers-prepare-restart', 'managers-abort-restart']);
+});
+
+test('a short command that ends by itself holds the update up, and does not refuse it', async () => {
+  for (const [script, ops] of [
+    [{}, ['status', 'managers-prepare-restart', 'daemon-stop', 'daemon-stop']],
+    [{ 'managers-prepare-restart': seats }, ['status', 'managers-prepare-restart', 'daemon-retain-stop', 'daemon-retain-stop']],
+  ] as const) {
+    const run = await prepare(script as Script, { foreign: 3 });
+    assert.equal(run.exitCode, undefined, 'prepare succeeded');
+    assert.equal(run.result, undefined, 'no refusal was written');
+    assert.deepEqual(run.requests.map(r => r.op), ops);
+    assert.equal(run.tasks.filter(action => action === 'census').length, 4, 'it looked until the command had ended');
+    assert.ok(!run.tasks.includes('end'), 'it ended nothing');
+  }
+});
+
+test('a program that stays is refused after ten seconds of looking, and nothing was stopped by then', async () => {
+  const run = await prepare({}, { foreign: true });
+  assert.equal(run.result?.code, 21);
+  assert.equal(run.tasks.filter(action => action === 'census').length, 21, 'a look every half second');
+  assert.ok(!run.tasks.includes('disable') && !run.tasks.includes('end'));
 });
 
 test('f2: a refused retaining commit whose task cannot be enabled again keeps code 20 but never says nothing was changed', async () => {

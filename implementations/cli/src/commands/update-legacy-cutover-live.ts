@@ -58,6 +58,13 @@ import {
 } from "./update-legacy-cutover.js";
 import { verifyGlobalEntry } from "./update-process.js";
 
+/** How long one sign-in is used. It lasts five minutes, and the longest request below may take two of them. */
+const SIGN_IN_USED_MS = 120_000;
+
+/** A sign-in for this one Manager. */
+const signIn = (manager: OwnUpdateManager): Promise<ControlTarget> =>
+  resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
+
 /** Whether at least one same-home local legacy Manager is registered and eligible for CLI cutover. */
 export async function hasEligibleLocalLegacyCutover(target: Record<string, unknown>): Promise<boolean> {
   if (typeof target.creds === "string") return false;
@@ -261,12 +268,7 @@ async function waitForCandidateManagerReady(
   let lastError = "replacement manager did not answer within readiness deadline";
   for (;;) {
     try {
-      const target = await resolveControlTarget(
-        { space: manager.space, server: manager.server },
-        "control-caller-admin",
-        manager.instanceId,
-        { onRefusal: "throw", readOnly: true },
-      );
+      const target = await signIn(manager);
       const ready = await askManager(cliControl, target.space, target.server, "managerStatus", undefined, target.auth, "owner", 2_000, pin);
       if (ready.ok) {
         const resumeRequired = (ready.data as { stopImpact?: { resumeRequired?: unknown } } | undefined)?.stopImpact?.resumeRequired === true;
@@ -324,6 +326,17 @@ export function buildLiveCutoverDeps(
   let stoppedInstanceName: string | undefined;
   let durableCommitToken: string | undefined;
   let candidate: { target: ControlTarget; epoch: number } | undefined;
+  let signedIn = controlTarget;
+  let signedInAt = Date.now();
+  /** Ask the source Manager. The wait for busy agents can take ten minutes, so the sign-in is renewed on the way.
+   *  When that fails, the present one is used and the next request tries again. */
+  const ask = async (command: Parameters<typeof askManager>[3], args: Parameters<typeof askManager>[4], timeoutMs: number): Promise<ManagerReply> => {
+    if (Date.now() - signedInAt >= SIGN_IN_USED_MS) {
+      const renewed = await signIn(manager).catch(() => undefined);
+      if (renewed) [signedIn, signedInAt] = [renewed, Date.now()];
+    }
+    return await askManager(cliControl, signedIn.space, signedIn.server, command, args, signedIn.auth, "owner", timeoutMs, pin);
+  };
 
   return {
     openHoldLoop: async (opts) => (
@@ -347,7 +360,7 @@ export function buildLiveCutoverDeps(
     isSeedCurrent: () => seedInstallationCurrent(),
     hasMaintenanceJournal: (root) => readMaintenanceJournal(root) !== undefined,
     checkSeatIdle: async (seat) => {
-      const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "ps", undefined, controlTarget.auth, "owner", 8_000, pin);
+      const reply = await ask("ps", undefined, 8_000);
       if (!reply.ok || !Array.isArray(reply.data)) return false;
       const found = reply.data.find((row) => row && typeof row === "object" && (row as { name?: unknown }).name === seat.name) as { status?: unknown; state?: unknown } | undefined;
       if (!found) return true;
@@ -370,17 +383,17 @@ export function buildLiveCutoverDeps(
       };
     },
     preparePreservation: async (attemptId) => {
-      const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "preparePreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin);
+      const res = await ask("preparePreservation", { attemptId }, 10_000);
       if (!res.ok) return { ok: false, reason: "prepare-preservation-refused" };
       preparedInventory = (res.data as { inventory?: unknown } | undefined)?.inventory;
       return { ok: true };
     },
     abortPreservation: async (attemptId) => {
-      const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "abortPreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin).catch(() => undefined);
+      const reply = await ask("abortPreservation", { attemptId }, 10_000).catch(() => undefined);
       return reply?.ok === true || (reply?.answered === true && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`);
     },
     commitPreservation: async (attemptId) => {
-      const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "commitPreservation", { attemptId }, controlTarget.auth, "owner", 120_000, pin);
+      const res = await ask("commitPreservation", { attemptId }, 120_000);
       if (!res.ok) return { ok: false, reason: "commit-preservation-refused" };
       const body = res.data as { state?: unknown; failures?: unknown[] } | undefined;
       if (body?.state !== "preserved" || (body.failures?.length ?? 0) !== 0) {
@@ -458,12 +471,7 @@ export async function cutoverLocalLegacyManagers(
   let ok = true;
   const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
-    const controlTarget = await resolveControlTarget(
-      { space: manager.space, server: manager.server },
-      "control-caller-admin",
-      manager.instanceId,
-      { onRefusal: "throw", readOnly: true },
-    );
+    const controlTarget = await signIn(manager);
     const pin = { instanceId: manager.instanceId };
     const statusRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, pin);
     if (!statusRes.ok) continue;

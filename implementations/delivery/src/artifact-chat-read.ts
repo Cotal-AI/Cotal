@@ -11,13 +11,14 @@
  * its only caller of the chat stream's message get.
  */
 import type { JetStreamManager } from "@nats-io/jetstream";
-import { chatStream, isArtifactPart, parseSubject, type ParsedSubject } from "@cotal-ai/core";
+import { chatStream, hasStoredOrigin, isArtifactPart, isFromSubjectSender, MEDIATED_POST_LIFECYCLE_HEADER, parseSubject, type ParsedSubject } from "@cotal-ai/core";
 
 /** What confirm-attach may learn about the entry: who published it, on which channel, and which
  *  artifact digests it referenced. */
 export interface ChatEntryForConfirm {
   subject: ParsedSubject;
   artifactDigests: readonly string[];
+  mediatedLifecycleUid?: string;
 }
 
 /** Read chat entry `seq`, or `undefined` when there is none, it is not a chat post, or its body does
@@ -32,12 +33,15 @@ export async function readChatEntryForConfirm(jsm: JetStreamManager, space: stri
     if ((e as { code?: unknown }).code === 10037) return undefined;
     throw e;
   }
-  if (!m) return undefined;
+  if (!m || hasStoredOrigin(m.header)) return undefined;
   const subject = parseSubject(m.subject);
   if (subject === null || subject.kind !== "chat") return undefined;
-  let parts: unknown;
-  try { parts = (JSON.parse(new TextDecoder().decode(m.data)) as { parts?: unknown }).parts; } catch { return undefined; }
+  let body: { parts?: unknown };
+  try { body = JSON.parse(new TextDecoder().decode(m.data)); } catch { return undefined; }
+  if (!isFromSubjectSender(body, subject)) return undefined;
+  const { parts } = body;
   if (!Array.isArray(parts)) return undefined;
   // A part with a `ref` names a share, not a file of this channel.
-  return { subject, artifactDigests: parts.filter(isArtifactPart).filter((p) => p.ref === undefined).map((p) => p.digest) };
+  return { subject, artifactDigests: parts.filter(isArtifactPart).filter((p) => p.ref === undefined).map((p) => p.digest),
+    mediatedLifecycleUid: subject.mediated === true ? m.header?.get(MEDIATED_POST_LIFECYCLE_HEADER) : undefined };
 }

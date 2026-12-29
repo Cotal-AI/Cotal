@@ -172,7 +172,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   `badRequest`, `cyberPolicy`, and `misalignmentPolicyViolation` to `request`; and rollback, sandbox,
   `other`, or an unrecognized value to `failed`. Two things go before that kind. An error marked
   `willRetry` is always `retrying`. For any other error, an HTTP status from 400 to 599 decides: 401 is
-  `auth`, 429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. The native source stays.
+  `auth`, 402 is `billing`, 429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. The
+  native source stays.
 
 `--opt k=v` launch options render as codex `-c k=v` config overrides on the app-server child
 (top-level keys, scalar values; write TOML inline-table text yourself for nested values). The

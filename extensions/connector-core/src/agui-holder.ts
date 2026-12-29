@@ -336,11 +336,11 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    * not decide what counts as a failure — that is a claim about a harness, and it belongs at the
    * connector's own mapping site where the harness's record is in hand.
    *
-   * `position` is a source position the caller read with {@link sourceEnd} and checked itself. A
+   * `position` is a source position the caller took with {@link sourceEnd} and checked itself, or its read. A
    * connector that reports the terminal after its hook was answered passes it, because the session
    * may have written the next prompt by the time this call would read one.
    */
-  closeRun(timestamp: number, error?: { message: string; code?: string }, position?: string): Promise<void> {
+  closeRun(timestamp: number, error?: { message: string; code?: string }, position?: string | Promise<string>): Promise<void> {
     if (this.shut || this.boundPath === undefined) return Promise.resolve();
     // THE SOURCE POSITION IS TAKEN HERE, AT THE HOOK, whatever the plane's state: it is what names
     // the terminal's turn once the plane is up (see `AguiEmitter.queueTerminal`), and a position

@@ -33,8 +33,10 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
       if (resume) clearPersonStop(paths);
       return started;
     } catch (error) {
-      if (!(error instanceof CommandFailure) || (error.cause !== "disabled" && error.cause !== "enabled")) throw error;
+      if (!(error instanceof CommandFailure) || (error.cause !== "disabled" && error.cause !== "enabled" && error.cause !== "untouched" && error.cause !== "unread")) throw error;
       const message = error.message;
+      if (error.cause === "untouched") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `${message}. Automatic start is still on, so Windows tries again within a minute.`, { remedy: "run `cotal daemon status` to see whether it runs by then", native: error.native, cause: error });
+      if (error.cause === "unread") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `${message}. Cotal couldn't check whether automatic start is still on.`, { remedy: "run `cotal daemon status` to see whether it runs", native: error.native, cause: error });
       const settled = error.cause === "disabled";
       const ended = settled
         ? `Nothing was started. ${message} Automatic start is off. Run \`cotal daemon start\` again.`

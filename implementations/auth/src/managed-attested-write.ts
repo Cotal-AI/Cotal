@@ -16,14 +16,15 @@ import {
 } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
 import {
-  SpawnerGrantRefusal, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, findManagedActor, loadActorLedger, withManagedGrantTransaction, type ActorRow,
+  SpawnerGrantRefusal, assertRunStarterMayStart, assertWithinRunDelegation, assertWithinSpawnerGrant, findActorUnified, loadActorLedger, withManagedGrantTransaction, type ActorRow,
 } from "./ledger.js";
 import { assertManagedParentContinuity, captureManagedParent } from "./managed-parent-edge.js";
 import { attemptReceipt, readAttemptReceipt, recordAttemptReceipt, sameReceipt } from "./managed-attempt-receipt.js";
+import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { captureGrantOccurrence } from "./managed-parent-admission.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { childHandoffWasConsumed } from "./managed-child-handoff.js";
-import type { AdmitAndConsume, HostedParentDeps, HostedProof } from "./managed-hosted-admission.js";
+import { matchesHostedStart, readAttestedRunAdmission, type AdmitAndConsume, type HostedParentDeps, type HostedProof } from "./managed-hosted-admission.js";
 import type { ManagedAgentDeps } from "./service-managed-agents.js";
 
 /** One step's durable state. `unknown` means the step ran and its outcome was not confirmed. */
@@ -103,6 +104,7 @@ export interface AttestedWriteDeps {
   proofSecret: string;
   observeManagerGate: ObserveManagerGate;
   takeObservedSpawnRequest(subject: string, who: { actor: string; tokenHash: string }): Promise<boolean>;
+  liveAdmission?: import("./live-manager-admission.js").LiveManagerAdmission;
   readRunStarterAdmission: ManagedAgentDeps["readRunStarterAdmission"];
   parentHandoffKv: KV;
   /** The one place a handoff is admitted and consumed. The write may not import it, so the plane hands it in. */
@@ -132,6 +134,7 @@ interface Plan {
   final: FinalGrant;
   grant: { owner: string; actor: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[]; role?: string };
   parent: string;
+  run: Awaited<ReturnType<typeof resolveRemoteSpawner>>["run"];
   enabled: boolean;
   uid: string;
 }
@@ -225,8 +228,8 @@ const receiptOf = (deps: AttestedWriteDeps, r: RemoteManagedAgentEnrollmentReque
  */
 async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManagedAgentEnrollmentRequest, held: ActorRow, state: AttemptState,
   refuse: (code: EpErrorCode, message: string) => never): Promise<AttestedWriteResult> {
-  const t = r.target, uid = args.proposed.lifecycleUid, served = r.spawn!.served;
-  const receipt = readAttemptReceipt(deps.dir, deps.space, served);
+  const t = r.target, uid = args.proposed.lifecycleUid, spawn = r.spawn!;
+  const receipt = readAttemptReceipt(deps.dir, deps.space, spawn.served);
   if (receipt === undefined || receipt.lifecycleUid !== held.lifecycleUid)
     refuse("conflict", `replay unresolved: no attempt-bound evidence that this write is the one that wrote the row held for "${t.actor}" at lifecycle ${held.lifecycleUid}; it is neither adopted nor answered`);
   const { enabled, final } = await grantPlan(deps, args, r, refuse);
@@ -236,7 +239,7 @@ async function reconcile(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Re
     const current = tx.read(args.owner, t.actor);
     const edge = current?.originalDelegation;
     if (current?.kind !== "managed-agent" || current.lifecycleUid !== uid || edge === undefined ||
-        edge.occurrence.kind !== "issued-spawn" || edge.occurrence.subject !== served)
+        !matchesHostedStart(spawn, edge.occurrence))
       refuse("conflict", `the row held for "${t.actor}" carries no edge for this spawn: it is neither adopted nor answered`);
     if (captureGrantOccurrence(deps.dir, { owner: args.owner, actor: t.actor, uid })?.grantOccurrence !== edge.grantOccurrence) {
       if (current.restrictionRevision !== undefined || current.custody === undefined)
@@ -274,22 +277,31 @@ async function attempt(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: Remo
   const refuse: (code: EpErrorCode, message: string) => never = (code, message) => { throw new AttestedWriteRefusal(code, message, snapshot(state)); };
   if (r.spawn === undefined) refuse("failed-precondition", "the attested write needs a served spawn: a request without one is refused, never written without its edge");
   const served = r.spawn.served;
-  const held = findManagedActor(deps.dir, owner, t.actor);
-  state.found.rowHeld = held !== undefined;
-  if (held !== undefined) return reconcile(deps, args, r, held, state, refuse);
+  const held = findActorUnified(deps.dir, owner, t.actor);
+  const chatHeld = chatSessionAliasPresent(deps.dir, owner, t.actor);
+  state.found.rowHeld = held !== undefined || chatHeld;
+  if (held?.kind === "managed-agent") return reconcile(deps, args, r, held, state, refuse);
   state.found.handoffConsumed = await childHandoffWasConsumed(deps.parentHandoffKv, deps.space, served);
   if (state.found.handoffConsumed)
     refuse("conflict", "the admitted child handoff has already been consumed: this start is held, and a retry under another uid is not a retry of it");
+  if (held?.kind === "interactive") refuse("conflict", `the alias "${t.actor}" is already held by an interactive grant`);
+  if (chatHeld) refuse("conflict", `the alias "${t.actor}" is already held by a chat session`);
   const { enabled, base, final, grant } = await grantPlan(deps, args, r, refuse);
   state.observationTaken = "unknown";
-  const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: deps.takeObservedSpawnRequest, readAdmission: deps.readRunStarterAdmission });
+  const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: deps.takeObservedSpawnRequest,
+    readAdmission: runId => readAttestedRunAdmission(deps.readRunStarterAdmission, runId), liveAdmission: deps.liveAdmission });
   state.observationTaken = true;
-  if (spawner.proof?.occurrence.kind !== "issued-spawn") refuse("failed-precondition", "the observed spawn carries no issued-spawn proof for its caller");
+  if (!matchesHostedStart(r.spawn, spawner.proof?.occurrence)) refuse("failed-precondition", "the observed spawn carries no matching parent proof");
+  if (spawner.run) {
+    assertRunStarterMayStart(deps.dir, spawner.run);
+    assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, grant, enabled);
+  }
   assertWithinSpawnerGrant(deps.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
   const handoffChild = { grant: { owner, actor: t.actor, scope: base.scope, allowSubscribe: base.allowSubscribe, allowPublish: base.allowPublish, ...(t.role !== undefined ? { role: t.role } : {}) },
-    instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid, enrollmentDigest: t.tokenHash, runId: null };
-  const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, enabled, uid };
+    instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid, enrollmentDigest: t.tokenHash, runId: r.spawn.runId ?? null };
+  const plan: Plan = { custody: { kind: "remote-manager", instanceId: r.instanceId }, final, grant, parent: spawner.parent, run: spawner.run, enabled, uid };
   const proof = await admitProbeClaimConsume(deps, r, plan, { handoffChild, spawner, served }, state);
+  await spawner.live?.recheck();
   return write(deps, args, r, plan, proof, state);
 }
 
@@ -326,7 +338,7 @@ async function admitProbeClaimConsume(deps: AttestedWriteDeps, r: RemoteManagedA
     case "spent": state.handoffConsumed = true; return result.proof;
     case "not-admitted": state.handoffPrepared = state.handoffAdmitted = state.handoffReleased = "unknown"; return refuse("failed-precondition", "the spawn proof was not admitted: no edge can be attested");
     case "uid-refused":
-      if (result.at === "probe") return refuse("failed-precondition", `no verified issued-spawn edge through an eligible chain: no uid is claimed and the handoff is admitted, not consumed`);
+      if (result.at === "probe") return refuse("failed-precondition", `no verified parent edge through an eligible chain: no uid is claimed and the handoff is admitted, not consumed`);
       if (result.at === "holderCheck") return refuse("conflict", `the proposed uid ${uid} is held by the current row of "${holder}": no uid is claimed and the handoff is admitted, not consumed`);
       return refuse("conflict", `the proposed uid ${uid} is not fresh: it is burned, and a burned uid is not an enrollment`);
     case "consume-unknown": state.handoffConsumed = "unknown"; return refuse("unavailable", `the consume did not complete (${result.error instanceof Error ? result.error.message : String(result.error)}): the uid ${uid} is claimed, whether the handoff is consumed is unknown, and this start stays held`);
@@ -345,11 +357,17 @@ function write(deps: AttestedWriteDeps, args: AttestedWriteArgs, r: RemoteManage
       if (current !== undefined) refuse("conflict", `the alias "${t.actor}" is held at lifecycle ${current.lifecycleUid}: ${claimed}, and no row was written`);
       const holder = loadActorLedger(deps.dir).find(row => row.lifecycleUid === plan.uid);
       if (holder !== undefined) refuse("conflict", `the uid ${plan.uid} is held by the current row of "${holder.actor}": ${claimed}, and no row was written`);
+      // The starter may have lost the right to start agents since the check before the claim (SPEC 14.8).
+      if (plan.run) {
+        try { assertRunStarterMayStart(deps.dir, plan.run); }
+        catch (e) { refuse("permission-denied", `${e instanceof Error ? e.message : String(e)}: ${claimed}, and no row was written`); }
+      }
       recordAttemptReceipt(deps.dir, receiptOf(deps, r, plan.uid, plan.final));
       const child = { ...plan.grant, ...(plan.final.eventPayloads === false ? { eventPayloads: false as const } : {}),
         ...(t.label !== undefined ? { label: t.label } : {}), parent: plan.parent, lifecycleUid: plan.uid, tokenHash: t.tokenHash, custody: plan.custody };
       const edge = captureManagedParent(tx.read, deps.space, child, proof, plan.enabled, assertWithinRunDelegation, deps.dir);
-      if (edge === undefined || edge.occurrence.kind !== "issued-spawn") refuse("failed-precondition", `no verified issued-spawn edge through an eligible chain: ${claimed}, and no row was written`);
+      if (r.spawn === undefined || edge === undefined || !matchesHostedStart(r.spawn, edge.occurrence))
+        refuse("failed-precondition", `no verified parent edge through an eligible chain: ${claimed}, and no row was written`);
       const row = tx.grantManaged(child, plan.enabled, edge);
       state.rowWritten = true;
       state.pinWritten = "unknown";

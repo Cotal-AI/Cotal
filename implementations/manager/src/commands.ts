@@ -64,6 +64,7 @@ import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
 import { ManagerSessionSigner } from "./session-signer.js";
 import { stampConsole } from "./stamp-console.js";
+import { hostedManagerGrantReader, managerCapabilityActivationConfirmed } from "./current-grant.js";
 
 type Values = Record<string, string | undefined>;
 
@@ -374,7 +375,8 @@ export interface MachineManagerControl {
   readonly readAgentApps?: import("./manager.js").ManagerOptions["readAgentApps"];
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
-  readonly localWithdrawal?: () => boolean;
+  /** Why this stop is the last one: the computer leaves the space, or it leaves without telling the space. */
+  readonly withdrawal?: () => "space" | "local" | undefined;
   readonly beforeIdentityCreate?: () => void;
 }
 
@@ -518,9 +520,13 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       const contractArtifacts = [artifacts.document, artifacts.manifest];
       const registrationProof = remoteManagerRegistrationProof(material.owner, state, contractArtifacts);
       console.error(`manager startup: activating registered instance ${state.instanceId}`);
+      const offeredCapabilityAuthorization = material.managerCapabilityAuthorizationVersion === 1 && provider.authorizeRemoteManagerCapability !== undefined;
+      const activateRequest = remoteManagerAuthorityRequest(state, "cli", "activate", {
+        registrationProof, contractArtifacts, ...(offeredCapabilityAuthorization ? { managerCapabilityAuthorizationVersion: 1 } : {}),
+      });
       const activate = await provider.managerServiceAuthority({
         ...startCall,
-        request: remoteManagerAuthorityRequest(state, "cli", "activate", { registrationProof, contractArtifacts }),
+        request: activateRequest,
       });
       const retainedRegistrationProof = currentRegistrationProof(activate);
       const supervisorCreds = materialCredential(material, "supervisor", state.identities.supervisor);
@@ -546,6 +552,11 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         lifecycleUid: state.lifecycleUid,
         identities: state.identities,
         supervisorCreds,
+        ...(managerCapabilityActivationConfirmed(activateRequest, activate, material.owner)
+          ? { readCurrentGrant: hostedManagerGrantReader({ state, actor: activateRequest.actor, owner: material.owner,
+            accountPublicKey: standing.accountPublicKey, registrationProof: retainedRegistrationProof,
+            request: (request, signal, budgetMs) => provider.authorizeRemoteManagerCapability!({ ...providerCall, request, signal, budgetMs }),
+          }) } : {}),
         executorCreds: materialCredential(material, "executor", state.identities.executor),
         renewExecutor: async () => {
           const renewed = await provider.managerServiceAuthority!({
@@ -882,10 +893,10 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     shuttingDown = true;
     preservationOf(mgr)?.stopReleasedAdoptionRetry();
     disposeObserver?.();
-    let local = false;
-    try { local = control?.localWithdrawal?.() === true; }
-    catch { local = true; } // An unreadable withdrawal cannot authorize remote retirement.
-    stopped = mgr.stop({ withAgents, local })
+    let withdrawal: "space" | "local" | undefined;
+    try { withdrawal = control?.withdrawal?.(); }
+    catch { withdrawal = "local"; } // An unreadable withdrawal cannot authorize remote retirement.
+    stopped = mgr.stop({ withAgents, local: withdrawal === "local", withdrawn: withdrawal === "space" })
     .then(() => {
       publishManagerSpareCapability(managerContext, false);
       releasePidRecord();

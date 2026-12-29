@@ -87,13 +87,36 @@ files makes the account and keeps its keys in the space's secrets as `request-ac
   server, the store holds the membership observer credential, and the trust or the store holds the system
   signing seed. The space's own account may import no other service.
 
-An agent calls the endpoint only when its credential carries a capability token for it. `artifacts`
+On the native route an agent calls the endpoint only when its credential carries a capability token for it. `artifacts`
 covers every command. `artifacts-read` covers opening a file (`fetch-begin` and `fetch-chunk`) and
 no other command. Grant one in the agent's persona `capabilities` or at spawn. A helper whose persona
 names no `capabilities` gets the token of the agent that spawns it ([agent files](agent-files.mdx#files-by-default)). An agent without a token is refused by the broker before any request reaches the daemon.
 Which files an agent can open depends on what it can read, with either token.
+
+On a connection admitted to the dedicated live route, the file service checks the agent's current
+right, including the limits set by its owner and starters. An exact share participant can end a
+share on that route even after losing its file right. Channel files also require current read
+access to open or list, and current post access to attach or pin.
+Hosts opt in at callout admission (`artifactIngress`) and supply Delivery with the live authority
+and an exact request reader (`liveArtifacts`). Clients use `mediatedArtifacts` on the admitted
+connection. An earlier service has no responder for these calls.
 Where the endpoint is not served, `cotal_artifact_send`, `cotal_artifact_fetch` and the artifact
 functions of `@cotal-ai/core` end after ten seconds with `no file service answered in this space`.
+
+In a local user-auth space, changing the saved file grant leaves the connection open. The file service
+checks for `artifacts` at upload begin and commit, and when listing, attaching or pinning a file.
+It checks for either `artifacts` or `artifacts-read` at download begin and on each chunk. An upload
+already begun on the native route can still stage its declared bytes. A refused broker-store commit
+discards the staged upload and releases its charge. On the dedicated live route, removal also stops
+the next upload or download chunk.
+
+A direct store uses a single upload link instead of `put-chunk`. An issued link can start a request
+for up to 300 seconds. A download link covers at most 8 MiB. Bytes sent using an upload link after
+removal stay in staging and are cleaned up. The service checks the right after copying the bytes
+and before writing the publishing intent. A removal before that write prevents publication and the
+sweep removes the unused copy. Once the intent is written, the service can finish the commit without
+the caller, including through its recovery sweep. Retrying after losing the right is refused even
+if the commit was already recorded.
 
 ## Sending a file to a channel
 
@@ -123,8 +146,13 @@ It is three steps, and the bytes are visible to nobody until the last one.
    broker acknowledges the post with its sequence in the channel's stream.
 3. **Confirm.** The agent asks the daemon to attach the digest to the channel, naming that sequence.
    The daemon reads that one post and attaches the digest only when the post is the agent's own, on
-   that channel, references that digest, and the agent uploaded those bytes. Every other case gets the
-   same refusal, which says nothing about why.
+   that channel, references that digest, and the agent uploaded those bytes. On the live route it
+   also verifies the post came through the attributed delivery service for that lifecycle, and returns `permission-denied`
+   if the current right is missing. If the right was removed after posting, the message remains but
+   that confirmation does not make the file available.
+
+If the standing channel ACL does not allow a post, a live file sender asks Delivery for the current
+post right on that channel before uploading. A refusal or an unavailable decision stops the upload.
 
 In `@cotal-ai/core`, `putArtifact`, `multicastWithAck` and `confirmAttach` are those three steps.
 
@@ -139,7 +167,9 @@ Give `cotal_artifact_send` a peer in `to` instead of a channel. The tool uploads
 that agent as it runs now, and sends it a direct message with the digest and a `ref`. The agent passes both to
 [`cotal_artifact_fetch`](mcp-tools.mdx#cotal_artifact_fetch). Only that agent and the sender can open the file.
 The sender needs the `artifacts` capability. The recipient needs `artifacts` or `artifacts-read`; with
-`artifacts-read` it opens the file and cannot end the share. The `ref` opens nothing for anyone else.
+`artifacts-read` it opens the file. Ending the share requires `artifacts` on the native route; the
+dedicated live route allows an exact share participant to end it even after losing its file right.
+The `ref` opens nothing for anyone else.
 When the agent is offline or asleep, the reply says that delivery of the message is not confirmed, as for any
 [direct message](connector-runtime-reference.mdx#send-receipts).
 
@@ -148,8 +178,9 @@ Cotal ships do. With a store adapter that does not, the file is uploaded and the
 `failed-precondition`. Sending to a channel works with every store.
 
 A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
-the sender takes the file back, or the recipient gives it up, for which the recipient needs `artifacts` too. It
-does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store
+the sender takes the file back, or the recipient gives it up. Either participant can end it without a current
+file right through the dedicated live route. On the native route, the credential needs the `artifacts` request row.
+Ending a share does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store
 that sends the bytes by link, a link the recipient already has is not revoked: it may open its part until it runs
 out or the file is removed. The message stays, with the file's name, type, size and digest.
 
@@ -213,7 +244,7 @@ open it.
   to state the outcome of the whole command itself.
 - After `ShareUnconfirmed` the share may stand. End it with `unshareArtifact` and answer with an error. A handler that
   lets it through answers `unknown`, with the digest and the `ref` in the error's details. The caller can end the
-  share with them only when its credential covers `unshare`: `artifacts` does, `artifacts-read` does not.
+  share with them through the dedicated live route or with a native credential that covers `unshare`.
 
 ### A credential that only shares files
 
@@ -288,6 +319,12 @@ own record, it logs `artifact.undecided-commit` too, since no later cleanup asks
 the daemon found at that moment. Bytes are removed once nothing attaches or shares
 them and no upload is pending, and an upload after that is a new upload: the earlier one gives no right
 to attach.
+
+An upload that was cut before it finished opens for nobody. The daemon writes a large one to the store as
+it arrives, and removes what came at the latest once the upload's own time is over: an hour from its start
+and one second for every 256 KiB of its size. A part that reaches the store only after that goes within
+about four days, or later when the daemon was down in that time. While the store holds or saves the same
+file from another upload, those parts can stay as long as that file does.
 
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.

@@ -333,6 +333,8 @@ export interface HostedManager {
   readonly instanceId?: string;
   /** Registration cleanup is pending, or may have run and must be inspected before another request. */
   readonly registrationCleanup?: "pending" | "unknown";
+  /** The space has forgotten this computer's Manager. Only the end of its agents isn't confirmed, which keeps the cleanup pending. */
+  readonly agentsLeft?: true;
   /** This computer still means to host the space. A disconnect removes it before anything else. */
   readonly hostingIntent?: boolean;
   readonly pid?: number;

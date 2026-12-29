@@ -2,7 +2,8 @@ import { buildManagedLaunch, type ExecutionConnector } from "./execution-connect
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
+import { checkEventStartupName, LegacyEventCountPermissionError } from "./event-startup-name.js";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
@@ -35,7 +36,6 @@ import type { ProvisionedUserAgent } from "./user-provision.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
-class LegacyEventCountPermissionError extends Error {}
 
 function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
   if (launchOpts.resumeSource?.snapshot !== undefined || launchOpts.resumeSource?.snapshotFile !== undefined) {
@@ -446,7 +446,7 @@ export class SeatStart {
     // the check beside the reservation is binding.
     const run = await this.spawnRun(authenticatedCaller, opts.runId);
     if (run !== undefined && "refused" in run) return { ok: false, error: `spawn: ${run.refused}` };
-    const bound = await this.staticSpawnBound(authenticatedCaller, run);
+    const bound = await this.staticSpawnBound(authenticatedCaller, run, hooks?.beforeEffect !== undefined);
 
     const readinessTimeoutMs = connector.readinessTimeoutMs ?? this.config.readinessTimeoutMs;
     if (!Number.isSafeInteger(readinessTimeoutMs) || readinessTimeoutMs <= 0)
@@ -734,6 +734,7 @@ export class SeatStart {
       return { ok: false, code: "already-exists", error: `${identityName} is asleep on this Manager; wake it or stop it first` };
     const held = this.retirement.held(identityName);
     if (held !== undefined) {
+      if (hooks?.beforeEffect) await hooks.beforeEffect();
       hooks?.onEffect?.();
       this.retirement.redrive(held.target);
       const err = lifecycleBlocked("failed-precondition",
@@ -818,23 +819,7 @@ export class SeatStart {
       const eventOwner = opts.owner ?? (spawner === undefined ? undefined : parsePrincipalKey(spawner)?.owner);
       if (events && this.userMode && !runtime.spawnDelegated && eventOwner?.startsWith("u_")) {
         try {
-          await checkEventStartup({
-            workspaceRoot: this.config.workspaceRoot,
-            space: this.config.space,
-            principal: { owner: eventOwner, actor: name },
-            retainedMessages: async () => {
-              try {
-                return (await this.ep.chatRetention()).senders;
-              } catch (e) {
-                // Older hosts do not issue this metadata grant. Do not infer that the name is
-                // free or renumber it: preserve the requested candidate and let the launched
-                // agent's existing startup check decide. Every other read failure stays loud.
-                if (!isPermissionDenied(e)) throw e;
-                console.error(`! event startup name check: missing $JS.API.STREAM.INFO.${chatStream(this.config.space)} permission; launching "${name}" unchanged so the agent checks its transcript state`);
-                throw new LegacyEventCountPermissionError();
-              }
-            },
-          });
+          await checkEventStartupName(this.ep, this.config.workspaceRoot, this.config.space, { owner: eventOwner, actor: name });
         } catch (e) {
           if (e instanceof EventStateConflictError && !hardPinned) {
             unavailable.add(name);
@@ -859,6 +844,12 @@ export class SeatStart {
       return { ok: false, error: `the name "${name}" starts with "${CHAT_ALIAS_PREFIX}", which is reserved for chat sessions; pick another name` };
     // Read both limits after the preflight awaits and in the same synchronous window as the
     // reservation. Refuse before `onEffect` so the launch leaves no name or provisioned state.
+    if (hooks?.beforeEffect) {
+      await hooks.beforeEffect();
+      if (this.namesCapacity.nameInUse(name) || this.retirement.held(name) || this.namesCapacity.hasAsleep(name) ||
+          (!hardPinned && name !== identityName && this.namesCapacity.numberedIssued(name)))
+        return { ok: false, code: "already-exists", error: `the name "${name}" became occupied during live authorization; retry the spawn` };
+    }
     occupancy = this.namesCapacity.occupancy();
     if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     const overCap = this.parts.namesCapacity.seatCapRefusal(owner);
@@ -1240,6 +1231,7 @@ export class SeatStart {
         ...(opts.delegatedIntent ? { delegated: true as const } : {}),
         ...(issued ? { issued } : {}),
         spawner: spawner ?? this.ep.ref().id,
+        ...(authenticatedCaller ? { spawnerLifecycleUid: authenticatedCaller.uid } : {}),
         authorityParent: userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
         startedAt: Date.now(),
         control: spec?.control,

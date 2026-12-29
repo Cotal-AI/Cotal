@@ -11,7 +11,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +36,9 @@ import {
   dmStream,
   endpointRegistrationBarrier,
   epAuthBucket,
+  instancePinnedInstrumentCapabilities,
   isReachable,
+  mintCreds,
   mintLifecycleUid,
   newIdentity,
   openRecordsBucket,
@@ -2007,6 +2009,73 @@ async function runCell20(root: string, sharedXdgHome: string): Promise<void> {
   record("caller-pins-candidate-instance-and-foreign-responder-receives-zero", ok, detail);
 }
 
+/** The wait for a busy agent can outlast the sign-in the cut began with. */
+async function runCell21(root: string, sharedXdgHome: string): Promise<void> {
+  const distCli = join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), "bin", "dist", "cotal.js");
+  const { seat } = makeWorkspace(root, "cell21-seat");
+  const space = "cut_long_wait";
+  const live = await openLiveLegacyStack(root, "cell21-long-wait", space, [{ ...seat, status: "idle" }], distCli);
+  const prevHome = process.env.COTAL_HOME;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const realNow = Date.now;
+  process.env.COTAL_HOME = live.cotalHome;
+  process.env.XDG_CONFIG_HOME = sharedXdgHome;
+  try {
+    const pin = { instanceId: live.instanceId };
+    const identity = newIdentity();
+    const lifecycleUid = mintLifecycleUid();
+    const signIn = async (expiresInSeconds: number) => ({
+      space,
+      server: live.server,
+      auth: {
+        creds: await mintCreds(live.auth, identity, "control-caller-admin", {
+          lifecycleUid,
+          expiresInSeconds,
+          endpointCapabilities: instancePinnedInstrumentCapabilities("admin", live.instanceId),
+        }),
+        epCaller: { owner: DEV_OWNER, actor: identity.id, uid: lifecycleUid },
+      },
+    });
+    const short = await signIn(4);
+    const own = { pid: live.standinPid, root: live.ws, space, server: live.server, instanceId: live.instanceId };
+    const liveDeps = buildLiveCutoverDeps(own, short, "pidfile", live.auth, live.sourceEpoch);
+    const idleAtFirst = await liveDeps.checkSeatIdle(seat);
+    await new Promise((done) => setTimeout(done, 5_000));
+    const ended = await askManager(cliControl, space, live.server, "ps", undefined, short.auth, "owner", 3_000, pin).then((r) => !r.ok, () => true);
+    // The deps go by the age of their sign-in, so the clock of this process moves on by two minutes.
+    const lasting = buildLiveCutoverDeps(own, await signIn(60), "pidfile", live.auth, live.sourceEpoch);
+    Date.now = () => realNow() + 121_000;
+    // While this computer can't sign in to the space, every renewal fails.
+    const keys = join(live.ws, ".cotal", "auth");
+    renameSync(keys, `${keys}-away`);
+    const stillIdle = await lasting.checkSeatIdle(seat).catch(() => false);
+    const noAnswer = await liveDeps.checkSeatIdle(seat).then(() => false, () => true);
+    const notPrepared = await liveDeps.preparePreservation(randomUUID()).then((r) => !r.ok, () => true);
+    renameSync(`${keys}-away`, keys);
+    record(
+      "caller-goes-on-with-its-sign-in-when-a-renewal-fails-and-prepares-nothing-once-that-has-ended",
+      stillIdle && noAnswer && notPrepared && live.prepareCalls() === 0,
+      `idle=${stillIdle} noAnswer=${noAnswer} notPrepared=${notPrepared}:${live.prepareCalls()}`,
+    );
+    const idleAfter = await liveDeps.checkSeatIdle(seat).catch(() => false);
+    const attemptId = randomUUID();
+    const prepared = await liveDeps.preparePreservation(attemptId).then((r) => r.ok, () => false);
+    const takenBack = await liveDeps.abortPreservation(attemptId);
+    record(
+      "caller-renews-its-sign-in-while-it-waits-for-a-busy-agent",
+      idleAtFirst && ended && idleAfter && prepared && live.prepareCalls() === 1 && takenBack,
+      `first=${idleAtFirst} ended=${ended} after=${idleAfter} prepared=${prepared}:${live.prepareCalls()} takenBack=${takenBack}`,
+    );
+  } finally {
+    Date.now = realNow;
+    if (prevHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = prevHome;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    await live.close();
+  }
+}
+
 async function runCell(name: string, fn: () => Promise<void>): Promise<void> {
   const before = passed + failed;
   try {
@@ -2045,6 +2114,7 @@ try {
   await runCell("caller-maintenance-lock-blocks-concurrent-acquire-during-cut-and-frees-after", () => runCell18(scratchRoot));
   await runCell("caller-refuses-mismatched-attempt-reply-and-sends-no-commit", () => runCell19(scratchRoot, sharedXdgHome));
   await runCell("caller-pins-candidate-instance-and-foreign-responder-receives-zero", () => runCell20(scratchRoot, sharedXdgHome));
+  await runCell("caller-renews-its-sign-in-while-it-waits-for-a-busy-agent", () => runCell21(scratchRoot, sharedXdgHome));
 } finally {
   rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 3 });
 }
