@@ -204,12 +204,13 @@ export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceip
   catch { return false; }
 }
 
-/** A pre-start refusal does not own any Scheduler mutation to roll back. */
-export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare"): unknown {
+/** A pre-start refusal does not own any Scheduler mutation to roll back. Neither does a start that found automatic start on for a service
+ *  nobody had stopped: turned off here, the next update would take that service for one the person stopped and leave it off. */
+export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare", foundOn = false): unknown {
   if (!attempted || error instanceof CommandFailure && error.native?.code === "TASK_REGISTRATION_REFUSED") return error;
-  const disabled = rollback();
+  const autostart = foundOn ? "untouched" : rollback() ? "disabled" : "enabled";
   const native = error instanceof CommandFailure ? error.native : undefined;
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: disabled ? "disabled" : "enabled" });
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: autostart });
 }
 
 function restoreTaskRegistration(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requireInstances?: boolean) => RegisteredTask, step: (args: readonly string[]) => void): void {

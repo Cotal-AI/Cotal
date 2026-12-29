@@ -492,6 +492,11 @@ if (process.platform === "linux") {
   check("windowsPersonStartFailure maps an already-enabled task attempt to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(enabledTask), enabledTask);
   const unreadableStart = await attemptedStart(false, new Error("the started task's readiness could not be read"));
   check("windowsPersonStartFailure maps an injected unreadable-readiness error to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(unreadableStart), unreadableStart);
+  let turnedOff = 0, untouched: unknown;
+  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(missingAction, true, () => { turnedOff++; return true; }, "wait", true) }); }
+  catch (error) { untouched = error; }
+  check("a failed Windows start that found automatic start on, for a service nobody had stopped, leaves it on and says so", untouched instanceof CommandFailure && untouched.code === "OPERATION_UNKNOWN" && turnedOff === 0
+    && untouched.message.includes("Automatic start is still on") && !untouched.message.includes("Nothing was started"), { turnedOff, untouched: String(untouched) });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   let prepared = false;
   const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, taskReceipt);

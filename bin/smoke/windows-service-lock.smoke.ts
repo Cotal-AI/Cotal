@@ -297,12 +297,12 @@ async function desktopRestartsStoppedService() {
   });
 }
 
-async function failedPersonStart(mode: "disabled" | "enabled" | "unreadable") {
-  const home = join(root, `start-${mode}`);
+async function failedPersonStart(mode: "disabled" | "enabled" | "unreadable", stopped = true) {
+  const home = join(root, `start-${mode}${stopped ? "" : "-not-stopped"}`);
   const paths = daemonPathsFor(home);
   const task = serviceFixture(paths, home);
   const marker = join(paths.state, "service-stopped-by-you");
-  writeSecretFile(marker, "stopped\n");
+  if (stopped) writeSecretFile(marker, "stopped\n");
   return withTaskScheduler(task, async scheduler => {
     scheduler.enabled = mode === "enabled";
     scheduler.instances = 0;
@@ -393,6 +393,11 @@ try {
     result => preservedFailedStart(result, ["/ENABLE", "/Run", "/DISABLE"]) && result.message.includes("fixture refused the native Run"));
   await cell("a failed native Run of an enabled task rolls back autostart and preserves Stop", () => failedPersonStart("enabled"),
     result => preservedFailedStart(result, ["/Run", "/DISABLE"]) && result.message.includes("fixture refused the native Run"));
+  await cell("a failed native Run of an enabled task that nobody had stopped leaves automatic start on", () => failedPersonStart("enabled", false),
+    result => result.enabled && !result.marker && result.mutations.join() === "/Run" && result.code === "OPERATION_UNKNOWN" && result.exit === 3
+      && result.message.includes("fixture refused the native Run") && result.message.includes("Automatic start is still on"));
+  await cell("a failed native Run of a task that was off without a Stop from Cotal turns it off again", () => failedPersonStart("disabled", false),
+    result => !result.enabled && !result.marker && result.mutations.join() === "/ENABLE,/Run,/DISABLE" && result.message.includes("Automatic start is off"));
   await cell("an unreadable enablement confirmation rolls back autostart before Run and preserves Stop", () => failedPersonStart("unreadable"),
     result => preservedFailedStart(result, ["/ENABLE", "/DISABLE"], 1) && result.message.includes("fixture could not read the task after enabling it"));
   await cell("an uninstall waits while the ending service keeps its pipe busy, then removes its files", uninstallWaitsForTheEnd,
