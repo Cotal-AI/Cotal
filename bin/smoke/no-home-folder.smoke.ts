@@ -1,6 +1,7 @@
 /**
  * An account without a home folder, such as a user id that a container was started with, gets one answer from every command: why it can't
- * run and what to set. It never ends in a program error. The version check still answers where the environment names Cotal's own folders.
+ * run and what to set. It never ends in a program error. The version check still answers where the environment names both Cotal's folder and
+ * the one for settings.
  *
  * Run: pnpm smoke:no-home-folder
  */
@@ -37,6 +38,10 @@ try {
   for (const flag of ["--version", "-V"]) {
     const { status, stdout, stderr } = run([flag], true, NAMED);
     check(`cotal ${flag} answers where Cotal's own folders are named`, status === 0 && stdout === version.stdout && stderr === "", { status, stdout, stderr, version: version.stdout });
+  }
+  for (const name of ["COTAL_HOME", "XDG_CONFIG_HOME"] as const) {
+    const { status, stdout, stderr } = run(["--version"], true, { [name]: NAMED[name] });
+    check(`cotal --version says what is missing where only ${name} is named`, status === 2 && stdout === "" && answer.test(stderr), { status, stdout, stderr });
   }
   for (const args of [["--version", "--json"], ["status", "--json"]]) {
     const { status, stdout, stderr } = run(args, true, NAMED);

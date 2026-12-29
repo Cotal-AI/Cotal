@@ -8,9 +8,11 @@ import { ensureSupportedNode } from "./cotal.js";
 // The updater probes this form. Leave usage and invalid-home diagnostics to the dispatcher.
 async function runVersionFlag(): Promise<boolean> {
   if (process.argv.length !== 3 || (process.argv[2] !== "--version" && process.argv[2] !== "-V")) return false;
-  const { cotalHomeProblem } = await import("@cotal-ai/workspace");
+  const { cotalHomeProblem, homeCotalDir } = await import("@cotal-ai/workspace");
   const home = process.env.COTAL_HOME;
   if ((home && !isAbsolute(home)) || cotalHomeProblem()) return false;
+  // Where nothing names Cotal's folder, this refuses. The answer would otherwise speak of an update record that it couldn't look for.
+  homeCotalDir();
   const { completeFileWrites, stdoutError } = await import("@cotal-ai/cli/dispatch");
   const { cliVersion, printVersion } = await import("@cotal-ai/cli/version");
   (await import("./update-notice.js")).installUpdateNotice(process.argv.slice(2), cliVersion());
@@ -56,7 +58,8 @@ const bearerDone = process.argv[2] === "agent-bearer" && await (await import("@c
 if (process.argv[2] === "__update-check") {
   await (await import("./update-notice.js")).updateCheckWorker();
 } else if (!bearerDone) {
-  // Only the version check can do without a home folder, where the environment names Cotal's own folders. Every command needs one.
+  // Only the version check can do without a home folder, where the environment names both Cotal's folder and the one for settings. Every
+  // command needs one.
   try { await start(); }
   catch (error) { ensureHomeFolder(); throw error; }
 }
