@@ -36,6 +36,7 @@ import {
 import { pluginIo } from "./plugin-io.js";
 import { opencode1Asks } from "./prompt-asks.js";
 import { resolve1xSession, resolveManagedSession, persistSessionState, sessionStatePathFromEnv } from "./session-continuation.js";
+import { RULES_NOT_READ, rulesMarked, settleRules1 } from "./permission-rules.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { sessionStatusIdle } from "./native-idle.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
@@ -65,6 +66,8 @@ export async function cotalBody(): Promise<Hooks> {
 
 class CotalSeat {
   private config!: ReturnType<typeof configFromEnv>;
+  /** Whether OpenCode has handed over a config with the launch's mark among its rules. */
+  private rulesRead = false;
   private control!: ReturnType<typeof controlFromEnv>;
   private tuiEndpoint!: ReturnType<typeof tuiEndpointFromEnv>;
   private serverUrl!: string;
@@ -307,6 +310,8 @@ class CotalSeat {
       if (this.sessionID === id) return;
       if (!this.stopping) persistSessionState(this.sessionStatePath, id, "running");
       const previous = this.sessionID;
+      // OpenCode has built its agents once it holds a session.
+      if (!previous && !this.rulesRead && rulesMarked()) log(RULES_NOT_READ);
       this.sessionID = id;
       this.agent.setContextId(id);
       this.busy = false;
@@ -621,6 +626,10 @@ class CotalSeat {
     }
   private intakeHooks(): Partial<Hooks> {
     return {
+    // OpenCode calls this for each location, before it builds the agents there from the config.
+    config: async (config) => {
+      if (settleRules1(config)) this.rulesRead = true;
+    },
     event: async ({ event }) => {
       if (await this.presenceEvent(event)) return;
       switch (event.type) {
@@ -988,8 +997,8 @@ class CotalSeat {
     const info = event.properties.info as { role?: string; sessionID?: string } | undefined;
     if (event.type === "message.updated" && info?.role === "assistant" && this.ours(info.sessionID)) this.eventsFor(this.sessionID)?.flush(this.sessionID);
     // The server emits `permission.asked` (the SDK's `permission.updated` type ships but never
-    // fires, so match the real runtime name out of band. With permission:"allow" this rarely
-    // triggers, but it keeps presence correct if the posture tightens.
+    // fires, so match the real runtime name out of band. Without `askPermissions` this rarely
+    // triggers, but it keeps presence correct when a rule of the agent's own asks.
     if (event.type === "permission.asked") {
       const p = event.properties as { sessionID?: string };
       if (!p.sessionID || this.ours(p.sessionID)) await this.safeStatus("waiting");

@@ -623,6 +623,7 @@
     "smoke:opencode-coop": "tsx extensions/connector-opencode/smoke/cooperative-stop.smoke.ts",
     "smoke:opencode-boot-prompt": "tsx extensions/connector-opencode/smoke/boot-prompt.smoke.ts",
     "smoke:opencode-launch-fields": "tsx extensions/connector-opencode/smoke/launch-fields.smoke.ts",
+    "smoke:opencode-permission-rules": "tsx extensions/connector-opencode/smoke/permission-rules.smoke.ts",
     "smoke:opencode-model-catalog": "tsx extensions/connector-opencode/smoke/model-catalog.smoke.ts",
     "smoke:opencode-models-launch-env": "tsx extensions/connector-opencode/smoke/models-launch-env.smoke.ts",
     "smoke:opencode-reasoning-events": "tsx extensions/connector-opencode/smoke/reasoning-events.smoke.ts",
