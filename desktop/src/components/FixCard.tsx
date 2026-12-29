@@ -15,8 +15,8 @@ export function FixQuestion({ fix, space }: { fix: Fix; space?: string }) {
   return <Ask parts={fix.question} confirm={fix.button.confirm ?? fix.button.label} harmless={!stopsAgents(fix.plan)} onConfirm={() => void app.fixes.choose(space, fix)} onCancel={() => app.fixes.dismiss(space)} />;
 }
 
-/** Whether that card stands on Home under this headline. */
-export const standsOnHome = (fix: Fix | undefined, { word, action }: HomeSurface): boolean => fix !== undefined && cardOnHome(fix, { working: word === "Working", connectors: action?.step === "connectors" });
+/** Whether that card stands on Home under this headline. An account host that can't be reached is no trouble with the service. */
+export const standsOnHome = (fix: Fix | undefined, { word, cause, action }: HomeSurface): boolean => fix !== undefined && cardOnHome(fix, { working: word === "Working" || cause === "account-retrying", connectors: action?.step === "connectors" });
 
 /** What Cotal found wrong with its service on this computer, and the button that puts it right. With `trouble`, on Home, it leaves out
  *  what the page says already. */
