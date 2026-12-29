@@ -63,10 +63,15 @@ const running = async (...wanted: string[]): Promise<Map<string, string> | undef
   for (const until = Date.now() + 60_000; !wanted.every((name) => seen?.has(name)) && Date.now() < until; seen = agents()) await sleep(2_000);
   return seen;
 };
-const onMesh = (state: string | null | undefined) => ["idle", "waiting", "working"].includes(state ?? "");
-/** Wait until the agent itself is on the mesh: it is listed as soon as it is started. Returns its last state there. */
-const ready = async (name: string): Promise<string | null | undefined> => {
-  const state = () => (envelope(cotal("ps", "--space", SPACE, "--json"))?.result?.items as { name?: string; mesh?: { presenceState?: string | null } }[] | undefined)?.find((row) => row.name === name)?.mesh?.presenceState;
+const onMesh = (state: string | undefined) => ["idle", "waiting", "working"].includes(state ?? "");
+/** Wait until this run of the agent is on the mesh itself: it is listed as soon as it is started, and the list matches an
+ *  earlier run by name too. Returns its last state there. */
+const ready = async (name: string): Promise<string | undefined> => {
+  const state = () => {
+    const rows = envelope(cotal("ps", "--space", SPACE, "--json"))?.result?.items as { name?: string; mesh?: string; presenceIdentityVerified?: boolean }[] | undefined;
+    const row = rows?.find((one) => one.name === name);
+    return row?.presenceIdentityVerified === true ? row.mesh : undefined;
+  };
   let seen = state();
   for (const until = Date.now() + 180_000; !onMesh(seen) && Date.now() < until; seen = state()) await sleep(2_000);
   return seen;
