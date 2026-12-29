@@ -16,6 +16,7 @@ import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporar
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 import * as repairModule from "../daemon/repair.js";
 import { hardenPrivate } from "@cotal-ai/core";
+import { CommandFailure } from "@cotal-ai/workspace";
 
 const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
@@ -271,6 +272,10 @@ await cell("W3: a service record Repair cannot verify is a cannot step, never Re
   assert.equal(owner.outcome, "cannot");
   assert.equal(owner.action, "reinstall");
   assert.equal(owner.found, "Cotal can't confirm the background service on this computer is the one it set up, so it won't change it. Download Cotal and install it again to replace the service.");
+  const open = probeFailure(new CommandFailure("refused", "PERMISSION_DENIED", "the path is not protected against other local writers: /home/ada/.config is writable by every local account", { remedy: "chmod o-w /home/ada/.config" }));
+  const folder = planFrom(open!, VERSION).steps.find(item => item.step === "service-owner")!;
+  assert.deepEqual([folder.outcome, folder.action], ["needs-you", undefined], "installing Cotal again would not help");
+  assert.equal(folder.found, "Cotal leaves its background service as it is: the path is not protected against other local writers: /home/ada/.config is writable by every local account. To put it right: chmod o-w /home/ada/.config");
   assert.equal(probeFailure(new Error("EACCES")), undefined, "anything that is not a refusal still throws");
 });
 

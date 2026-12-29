@@ -41,6 +41,10 @@ const folderBesideService = { ...working, platform: "linux", replies: { "repair-
   { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
 ] } } };
 
+const OPEN = "/home/ada/.config gives everybody on this computer write access. That isn't a Cotal folder. Cotal can't start its background service or agent apps while others can change it.";
+const openFolder = { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: OPEN, change: `${OPEN} Remove their write access?` };
+const twoOpenFolders = { step: "cotal-home", outcome: "needs-you", found: "/home/ada/.config/systemd gives everybody on this computer write access. /home/ada/.config/cotal gives everybody on this computer write access. Cotal can't start its background service or agent apps until that is changed. Run in a terminal:\nchmod go-w /home/ada/.config/systemd /home/ada/.config/cotal" };
+
 const signOutApp = { ...apps[0], signOut: true, signIn: true };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
 const maintained = { ...apps[1], signOut: true, update: true, remove: true };
@@ -48,6 +52,7 @@ const maintenance = { ...working, status: { ...working.status, agents: [] }, app
 const removalWithAgents = { ...maintenance, status: { ...working.status, agents } };
 const appSignedOut = { app: { ...signOutApp, state: "signed-out" }, signOut: { remaining: [], running: [], inventoryUnknown: false } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
+const folderKeepsSignIn = step => ({ ...fresh, platform: "linux", refusals: { ...fresh.refusals, install: { code: "PERMISSION_DENIED", message: "the path is not protected against other local writers: /home/ada/.config is writable by every local account" } }, replies: { "repair-plan": { digest: "a".repeat(64), steps: [step] } } });
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 /** An account that needed a sign-in before that, with the words the service has for it. */
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
@@ -420,6 +425,16 @@ export const scenes = [
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },
   { name: "linux-settings", native: { ...working, platform: "linux" }, act: settings },
+  { name: "folder-keeps-sign-in", native: folderKeepsSignIn(openFolder), act: press("button", "Sign in"), expect: async page => {
+    const card = page.getByRole("region", { name: "What Cotal found" });
+    await card.getByText(/can't start its background service or agent apps while others can change it/).waitFor();
+    await card.getByRole("button", { name: "Fix folder permissions" }).waitFor();
+  } },
+  { name: "two-folders-keep-sign-in", native: folderKeepsSignIn(twoOpenFolders), act: press("button", "Sign in"), expect: async page => {
+    const card = page.getByRole("region", { name: "What Cotal found" });
+    await card.getByText(/Run in a terminal:\s+chmod go-w/).waitFor();
+    if (await card.getByRole("button", { name: "Fix folder permissions" }).count()) throw new Error("two folders have a button");
+  } },
   { name: "folder-repair-beside-service", native: folderBesideService, act: settings, expect: waitForText("Fix folder permissions"), waits: true },
   { name: "folder-question-beside-service", native: folderBesideService, act: steps(settings, press("button", "Fix folder permissions")), expect: waitForText("Remove their write access?"), waits: true },
 ];

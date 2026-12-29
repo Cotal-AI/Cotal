@@ -120,11 +120,12 @@ export interface StoppedService extends UninstallPlan {
   readonly unconfirmed: readonly string[];
 }
 
-/** The recorded service. A change to it that is unfinished or still running does not keep a stop from reading what is recorded. */
+/** The recorded service. A change to it that is unfinished or still running does not keep a stop from reading what is recorded, and
+ *  neither does a folder on the way to its file that other accounts can change. The file itself still has to be the recorded one. */
 export function serviceToStop(paths: DaemonPaths, daemonHome: string | undefined, recover = false): ReturnType<typeof recordedUnit> {
   try { return recordedUnit(paths, daemonHome, undefined, recover); }
   catch (error) {
-    try { return recordedUnit(paths, daemonHome, undefined, recover, true); }
+    try { return recordedUnit(paths, daemonHome, undefined, recover, true, undefined, undefined, true); }
     catch { throw error; }
   }
 }

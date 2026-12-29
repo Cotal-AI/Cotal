@@ -71,6 +71,8 @@ test("browser links reject executable schemes and embedded credentials", () => {
 test("a prompt, malformed version or refusal is never a successful operation", () => {
   assert.throws(() => requireResult({ v: 1, event: "login-prompt", ok: true }));
   assert.throws(() => requireResult({ v: 1, event: "result", ok: false, error: { code: "DENIED", message: "Denied" } }), /Denied/);
+  assert.throws(() => requireResult({ v: 1, event: "result", ok: false, error: { code: "PERMISSION_DENIED" } }), { message: "The background service refused this request." });
+  assert.throws(() => requireResult({ v: 1, event: "result", ok: false, error: { code: "OPERATION_UNKNOWN" } }), { message: "The background service didn't confirm this." });
   assert.throws(() => requireResult({ v: 1, event: "result", ok: true }));
   assert.deepEqual(requireResult({ v: 1, event: "result", ok: true, result: { state: "ready" } }), { state: "ready" });
 });

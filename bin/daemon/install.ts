@@ -191,7 +191,7 @@ export interface NativeService extends LeftoverControls {
   publish(plan: NativePlan): void;
   register(plan: Pick<NativePlan, "unit" | "unitPath">): void;
   finishInstall(receipt: UnitReceipt): void;
-  check(receipt: UnitReceipt): void;
+  check(receipt: UnitReceipt, stopping?: boolean): void;
   stopped(receipt: UnitReceipt): boolean;
   isEnabled?(receipt: UnitReceipt): boolean;
   start(receipt: UnitReceipt, resume?: boolean): void;
@@ -497,7 +497,7 @@ export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefin
 }
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
-export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure, held?: HeldRead): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure, held?: HeldRead, stopping = false): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
   if (held && classifyHome(paths.state, held) !== "lost") throw changedHome(paths.state);
   if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
@@ -519,8 +519,8 @@ export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: stri
       remedy: denied ? "keep the install receipt, restore access to the unit file's directory and retry" : "keep the install receipt, check the unit file's path and retry",
     });
   }
-  if (service) service.check(receipt);
-  else assertLinuxRecordedUnit(paths, daemonHome, receipt);
+  if (service) service.check(receipt, stopping);
+  else assertLinuxRecordedUnit(paths, daemonHome, receipt, stopping);
   return { receipt, plan: { mechanism, unit: receipt.unit, unitPath: receipt.unitPath, installedAt: receipt.installedAt }, service, recovered: saved === undefined };
 }
 
