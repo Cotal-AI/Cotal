@@ -618,6 +618,39 @@ async function refuseWithSlotFault(manager: Manager, workspace: string, space: s
   }
 }
 
+/** Start a Manager that is slow to restore one sleeper's presence, and wake that sleeper meanwhile. */
+async function checkWakeBeforeKeeper(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, name: string): Promise<void> {
+  const sleep = manager["sleepComponent"], restore = sleep["restoreBootKeeper"];
+  let release!: () => void;
+  const released = new Promise<void>((done) => { release = done; });
+  let reached = false;
+  sleep["restoreBootKeeper"] = async (entry: { name: string }) => {
+    if (entry.name === name) { reached = true; await released; }
+    return restore.call(sleep, entry);
+  };
+  const starting = manager.start();
+  try {
+    assert.ok(await until(() => reached, 60_000));
+    const waking = manager.wake(name);
+    // Without the wait for the keeper, the wake starts the process here.
+    await until(() => manager["agents"].has(name), 6_000);
+    release();
+    const woke = await waking;
+    await starting;
+    const wokeAt = Date.now();
+    const shown = await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > wokeAt + 1_000), 5_000);
+    const record = readSeatRecord(workspace, space, name);
+    check("a wake that arrives while the Manager restores the sleeper's presence leaves one live agent",
+      woke.ok && shown === undefined && record?.state === "live" && !sleep.asleep.has(name) && manager["agents"].get(name)?.handle.status() === "running",
+      { woke, shown, state: record?.state });
+  } finally {
+    release();
+    sleep["restoreBootKeeper"] = restore;
+    await starting;
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 async function checkFailedCustodyClearAfterBoot(manager: Manager, workspace: string, space: string, prior: {
   instanceId: string;
   unused: NonNullable<AgentHandle["reference"]>;
@@ -956,6 +989,11 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
     restoreRecord?.();
     if (holderRefusal) clearUpdateRecovery();
   }
+}
+
+/** A presence entry lasts six seconds, so one written later than that after `since` is no remnant. */
+function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
+  return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
 
 function obstructSeatRecordWrite(path: string): () => void {
@@ -1364,6 +1402,7 @@ async function checkCombinedWakeFenceFault(manager: Manager, peer: CotalEndpoint
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
   const path = seatRecordPath(workspace, space, name);
   const fenceCause = "the delivery daemon refused the family eviction: smoke: keeper fence refused";
+  const { keepers } = manager["sleepComponent"].asleep.get(name)!.record.sleep;
   let restore: (() => void) | undefined;
   setEvictionHook(async () => {
     restore ??= obstructSeatRecordWrite(path);
@@ -1372,11 +1411,11 @@ async function checkCombinedWakeFenceFault(manager: Manager, peer: CotalEndpoint
   try {
     const reply = await manager.wake(name);
     const stop = await manager["opStop"]({ name }, "operator", true);
-    const cause = `could not fence the presence keeper and could not update the seat record (fence: ${fenceCause}; record: `;
-    check("Cell 29h: wake reports both the keeper fence and seat record write failures",
+    check("Cell 29h: a refused keeper fence needs no record write, so a record that can't be written changes nothing",
       restore !== undefined && !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
-      recordRenameError(cause, path, ")", name).test(reply.error ?? "") && !manager["agents"].has(name) &&
-      !stop.ok && recordRenameError(cause, path, ")").test(stop.error ?? ""), { wake: reply.error, stop: stop.error });
+      reply.error === wakeRefusalSays(name, `could not fence the presence keeper (${fenceCause})`) && !manager["agents"].has(name) &&
+      !stop.ok && stop.error === `could not verify presence-keeper eviction for "${name}" (${fenceCause}); "${name}" remains held until a retry completes` &&
+      isDeepStrictEqual(manager["sleepComponent"].asleep.get(name)?.record.sleep.keepers, keepers), { wake: reply.error, stop: stop.error });
   } finally {
     setEvictionHook();
     restore?.();
@@ -2098,6 +2137,7 @@ try {
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
     allowEviction = false;
     try {
+      const blockedAt = Date.now();
       const blockedWake = await mgr.wake("sleeper-a");
       check("Addendum 1a: Wake fails closed and keeps seat asleep when non-expired keeper eviction is not verified",
         !blockedWake.ok && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep", blockedWake);
@@ -2111,9 +2151,11 @@ try {
       check("Cell 37: a keeper-fence refusal leaves the seat asleep and issues no keeper credential",
         isDeepStrictEqual(blockedWake, expected) && entry?.record.state === "asleep" && record?.state === "asleep" &&
         isDeepStrictEqual(memoryKeepers, keepers) && isDeepStrictEqual(diskKeepers, keepers) &&
-        afterFence === beforeFence && entry.keeper === undefined,
+        afterFence === beforeFence && entry.keeper !== undefined,
         { blockedWake, memoryState: entry?.record.state, diskState: record?.state, beforeFence, afterFence,
           memoryKeepers: memoryKeepers?.length, diskKeepers: diskKeepers?.length, keeper: entry?.keeper !== undefined });
+      check("a refused wake leaves the sleeper in the roster", await stillAsleep(peerB, sleeperName, blockedAt), peerB.getRoster());
+      check("and still without a new keeper credential", await keeperRows() === beforeFence);
     } finally {
       allowEviction = true;
     }
@@ -2136,6 +2178,7 @@ try {
         recordRenameError(cause, fencePath, ")", fenceName).test(fencedWake.error ?? "") &&
         !mgr["agents"].has(fenceName) && !fencedStop.ok && recordRenameError(cause, fencePath, ")").test(fencedStop.error ?? ""),
         { fencedWake, fencedStop });
+      check("a record that can't be written leaves the sleeper in the roster", await stillAsleep(peerA, fenceName, Date.now()), peerA.getRoster());
     } finally {
       onEviction = undefined;
       restoreFenceRecord?.();
@@ -2304,11 +2347,13 @@ try {
 
     // Addendum 1 check on despawn: if keeper eviction fails, alias stays held in retirement!
     allowEviction = false;
+    const blockedAt = Date.now();
     const stopBlocked = await ask("stop", { name: "stopper-seat", graceful: true });
     const prematureRespawn = await mgr.startAgent({ name: "stopper-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Addendum 1b: Despawning a sleeping agent while keeper eviction fails holds the alias against respawn",
       !stopBlocked.ok && !prematureRespawn.ok && readSeatRecord(staticWs, staticSpace, "stopper-seat")?.state === "asleep",
       { stopBlocked, prematureRespawn });
+    check("a refused stop leaves the sleeper in the roster", await stillAsleep(peerA, "stopper-seat", blockedAt), peerA.getRoster());
     if (prematureRespawn.ok && prematureRespawn.data && typeof (prematureRespawn.data as { name?: unknown }).name === "string" && (prematureRespawn.data as { name: string }).name !== "stopper-seat") {
       await ask("stop", { name: (prematureRespawn.data as { name: string }).name, graceful: true });
     }
@@ -2644,6 +2689,8 @@ try {
     const initialScanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-initial-session-scan", true);
     const refusedScanName = "wake-refusal-session-scan";
     const refusedScanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, refusedScanName, true);
+    const earlyName = "wake-before-keeper";
+    await prepareWakeFaultSleeper(mgr, peerA, staticWs, earlyName, true);
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 20a: expired-cred-seat spawns on static mesh", expSpawn.ok, expSpawn);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "expired-cred-seat" && p.status === "idle"), 20_000);
@@ -2684,7 +2731,7 @@ try {
     await wait(2_200); // ensure the 1-second static credential is expired before Manager restarts
 
     mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
-    await mgr.start();
+    await checkWakeBeforeKeeper(mgr, peerA, staticWs, staticSpace, earlyName);
     await checkFailedCustodyClearAfterBoot(mgr, staticWs, staticSpace, clearFaultBoot);
     await checkWakeSessionScanFault(mgr, sandboxHome);
     await checkInitialWakeSessionScanFault(mgr, staticWs, staticSpace, sandboxHome, initialScanSession);
@@ -3292,7 +3339,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 159;
+const EXPECTED_CHECKS = 164;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
