@@ -835,7 +835,8 @@ async function checkGoneDaemonVariants({ own, stage, root, env, server }: {
     daemon.control({ churn: true });
     const first = references();
     await waitUntil("the churning host did not change its references", () => references() !== first);
-    update.assertRefused("a reference that appears between the two reads");
+    // The update compares two reads in each of two checks. Where the first check happens to read the same references twice, the second one refuses.
+    update.refused("a reference that appears between the two reads", undefined, "(?:installed connector reconciliation admission|running manager continuity check)");
     goneCell("a reference that appears between the two reads refuses");
     daemon.control({});
     let last = "";
@@ -1588,8 +1589,8 @@ interface UnrelatedUpdateFixture {
 
 interface UpdateFixture extends UnrelatedUpdateFixture {
   update(extra?: NodeJS.ProcessEnv): ReturnType<typeof spawnSync>;
-  /** assertRefused, returning the refusal's text. */
-  refused(cell: string, extra?: NodeJS.ProcessEnv): string;
+  /** assertRefused, returning the refusal's text. `check` is the pattern of the check that may refuse. */
+  refused(cell: string, extra?: NodeJS.ProcessEnv, check?: string): string;
   /** A refusal's stderr with only the exit status and the live process asserted, for a sentence the cell checks itself. */
   refusedRaw(cell: string, extra?: NodeJS.ProcessEnv): string;
   assertAdmitted(cell: string): void;
@@ -1648,12 +1649,12 @@ esac
     assert.equal(result.status, 1, `${cell}: ${result.stdout}${result.stderr}`);
     return result.stderr;
   };
-  const refused = (cell: string, extra?: NodeJS.ProcessEnv): string => {
+  const refused = (cell: string, extra?: NodeJS.ProcessEnv, check = "installed connector reconciliation admission"): string => {
     const result = update(extra);
     assertManagerStillRunning(cell);
     assert.ifError(result.error);
     assert.equal(result.status, 1, `${cell}: ${result.stdout}${result.stderr}`);
-    assert.match(result.stderr, new RegExp(`installed connector reconciliation admission:.*Manager pid ${pid}, user ${process.getuid!()}, verb \\S+ has no proven CLI entry and may hold this installation's state;`), cell);
+    assert.match(result.stderr, new RegExp(`${check}:.*Manager pid ${pid}, user ${process.getuid!()}, verb \\S+ has no proven CLI entry and may hold this installation's state;`), cell);
     assert.ok(result.stderr.includes(`kill -TERM ${pid}`), result.stderr);
     return result.stderr;
   };
