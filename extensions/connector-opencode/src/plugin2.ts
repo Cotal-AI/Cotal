@@ -57,6 +57,7 @@ import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCod
 import { openCodeForkSource } from "./fork-source2.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
+import { OPENCODE_NOT_RECOVERED, OPENCODE_UNLOADED } from "./startup.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
@@ -172,7 +173,7 @@ export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise
     if (guard.__cotalOpencodeSetup !== state) return;
     delete guard.__cotalOpencodeSetup;
     if (!seatServer) return;
-    exitUnlessOpenCodeSetsUp("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
+    exitUnlessOpenCodeSetsUp(OPENCODE_UNLOADED);
   });
   const cleanupOf = (owner: OpenCode2Context) => async (): Promise<void> => {
     if (await seat!.takeover.leave(owner)) await finish();
@@ -194,7 +195,7 @@ export async function setupSeat(ctx: OpenCode2Context, bind?: BindRoot): Promise
     // OpenCode handles rejection by trying the original module. Let that setup cancel the exit.
     if (seatServer && replacing) {
       log("OpenCode could not set up the replacement Cotal plugin; waiting for fallback");
-      exitUnlessOpenCodeSetsUp("OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting");
+      exitUnlessOpenCodeSetsUp(OPENCODE_NOT_RECOVERED);
     }
     throw error;
   }
