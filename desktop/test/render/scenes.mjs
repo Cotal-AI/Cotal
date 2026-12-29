@@ -278,8 +278,8 @@ export const scenes = [
   // An account without a name, whose server is gone.
   ...["settings-account-gone", "settings-sign-out-unconfirmed"].map((name, at) => ({ name, native: { ...working, status: { ...working.status, account: { ...gone, accounts: [gone, account([connected])] } },
     replies: { "logout-review": { kind: "logout-review", idp: GONE, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { kind: "logout", serverRevoked: false, localLoginCleared: true, removedRegistrations: [] } } },
-    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/)) : settings, expect: async page => {
-      await (at ? page.getByText("127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
+    act: at ? steps(settings, press("button", "Sign out of 127.0.0.1:4780"), press("button", /^Sign out$/), page => page.evaluate(account => window.__status({ account }), working.status.account)) : settings, expect: async page => {
+      await (at ? page.getByText("To sign in there again, choose Add account in Settings and enter http://127.0.0.1:4780.").first().waitFor() : waitForText("Can't reach 127.0.0.1:4780.")(page));
       if (await page.getByText(gone.sub).count()) throw new Error("an account's id is shown");
     } })),
   { name: "settings-remove-spaces-asks", native: { ...working, status: { ...working.status, account: account([connected, { ...connected, space: "launch" }]), managers: [host("acme"), host("launch")] }, reviews: { acme: ["reviewer"], launch: [] } }, act: steps(settings, press("button", "Turn off spaces: Cotal Cloud")), expect: waitForText("Turn off your spaces at Cotal Cloud"), waits: true },

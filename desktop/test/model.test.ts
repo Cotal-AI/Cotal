@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, unreadLists, unreadNotice } from "../src/model.ts";
+import { addressToType, approvalUrl, canonicalProvider, collisionNotice, conversationLogoutNotice, COTAL_CLOUD_IDP, DaemonRefusal, type Frame, isCotalCloudIdp, keptCredentialsNotice, launchReady, logoutFailureOutcome, machinesUrl, moveFailure, onboardingLink, requireResult, sameProvider, shownAccountLabel, shownSpaceKind, shownSpaceLabel, typedProvider, unreadLists, unreadNotice } from "../src/model.ts";
 
 test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
@@ -23,6 +23,15 @@ test("a sign-out that the account's server didn't confirm says so first, and wha
   assert.equal(conversationLogoutNotice({ serverRevoked: false, disconnectedSpaces: ["acme", "team"], unconfirmedSpaces: ["acme"] }, "127.0.0.1:4780"), `${said} The space acme didn't confirm it either, so it may still list this computer.`);
   const labels: Record<string, string> = { acme: "Acme Inc.", team: "Team" };
   assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedSpaces: ["acme", "team"] }, "127.0.0.1:4780", space => labels[space]!), `${said} The spaces Acme Inc. and Team didn't confirm it either, so they may still list this computer.`);
+});
+
+test("the address that a message names is the one the Add account form takes back to the same server", () => {
+  for (const [provider, typed] of [["https://cotal.example.com/api/auth", "cotal.example.com"], ["https://cotal.example.com:8443/api/auth", "cotal.example.com:8443"], ["http://127.0.0.1:4780/api/auth", "http://127.0.0.1:4780"],
+    ["https://cotal.example.com/team/auth", "https://cotal.example.com/team/auth"]] as const) {
+    assert.equal(addressToType(provider), typed);
+    assert.ok(sameProvider(typedProvider(typed), provider), typed);
+  }
+  assert.equal(addressToType(COTAL_CLOUD_IDP), undefined);
 });
 
 test("a blank space label is the space id and a label with a character stays", () => {
