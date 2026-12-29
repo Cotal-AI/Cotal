@@ -38,4 +38,5 @@ export function createFixtureSpace(options: {
   seatBearerSeconds?: number;
   beforeIdpToken?: () => Promise<void>;
   ownerJwtLifetime?: string;
+  signInAs?: () => "owner" | "member";
 }): Promise<FixtureSpace>;
