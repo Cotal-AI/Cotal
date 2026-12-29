@@ -105,7 +105,7 @@ export interface AppStatus {
  *  makes that question needless, unless the person had already said yes to it (`agreed`) and it didn't work. */
 export function appStatus(app: AgentApp, platform: string, replace?: string, agreed = false): AppStatus {
   // Installing it here would lead nowhere, so nothing is offered, also where it is installed.
-  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, Cotal can't start ${app.title} agents. Start them yourself in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}. The other apps in this list don't need it.` };
+  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, Cotal can't start ${app.title} agents. Start them yourself in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}. Use another app in this list instead.` };
   const version = app.version ? `, version ${app.version}` : "";
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
