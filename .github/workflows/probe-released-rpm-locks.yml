@@ -1,0 +1,30 @@
+name: Released .rpm updates under a lock (trial)
+on: { push: { branches: [lane/probe-released-rpm-locks] } }
+permissions: { contents: read }
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['docker.io/library/almalinux:10', 'docker.io/rockylinux/rockylinux:10', 'quay.io/centos/centos:stream10']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/rpms"; cd "$RUNNER_TEMP/rpms"
+          curl -fsSLO --retry 3 "https://github.com/Cotal-AI/Cotal/releases/download/v0.247.0/Cotal-0.247.0-1.x86_64.signed.rpm"
+          echo 'a8bf2c22b493ee3ee8fe5facfa9a02fcc3077258f6b03402bba0e7c670337344  Cotal-0.247.0-1.x86_64.signed.rpm' | sha256sum -c -
+          cd "$GITHUB_WORKSPACE"
+          cat > Containerfile <<EOF
+          FROM ${{ matrix.image }}
+          RUN dnf install -y epel-release dnf-plugins-core && dnf config-manager --set-enabled crb
+          RUN dnf install -y systemd dbus-broker polkit sudo python3 procps-ng util-linux && dnf clean all
+          CMD ["/sbin/init"]
+          EOF
+          sudo podman build -q -t real -f Containerfile .
+          sudo podman run -d --name real --systemd=always -v "$RUNNER_TEMP/rpms:/packages:ro" -v "$PWD/probe:/probe:ro" real
+          sudo timeout 60 podman exec real sh -c 'until [ -S /run/systemd/private ]; do sleep 0.1; done'
+          sudo timeout 180 podman exec real systemctl is-system-running --wait || true
+          sudo podman exec real bash /probe/locks.sh 0.247.0 0.248.0
