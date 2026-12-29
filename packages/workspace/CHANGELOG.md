@@ -1,5 +1,19 @@
 # @cotal-ai/workspace
 
+## 0.248.0
+
+### Patch Changes
+
+- 328af49: Deleting an unknown channel on a space without an Auth service leaves the display label store unchanged. The dashboard's delete answer then reports `checked`. The console reports whether labels were cleared, and a partial purge explains why metadata could not be removed. Restore startup skips maintenance records that disappear and reports label storage errors without repeating the stream name.
+- Updated dependencies [328af49]
+- Updated dependencies [889677b]
+- Updated dependencies [7eab1b4]
+- Updated dependencies [5f056ae]
+- Updated dependencies [0ef4fe4]
+- Updated dependencies [6e09eac]
+  - @cotal-ai/core@0.248.0
+  - @cotal-ai/owner-session@0.248.0
+
 ## 0.247.0
 
 ### Minor Changes

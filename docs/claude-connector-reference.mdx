@@ -804,6 +804,11 @@ roster instead of staying on it as a live peer.
 `unknown` to `failed`. The native value remains in `condition.source`, and `condition.message` is a
 fixed sentence for the code. Claude Code's own error text stays in its session.
 
+A structured session runs without Cotal's hooks. The connector takes the same condition from the frames Claude Code writes when a turn
+fails. A kind listed above decides. For `unknown`, any other name or no name, the HTTP status decides: 401 is `auth`, 402 is `billing`,
+429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. Without a status it is `failed`. While Claude Code tries a
+refused call again, the condition is `retrying` with that kind and status. The next answer clears it.
+
 Hooks are relayed over the connector's **authenticated** local control endpoint. The hook and the
 connector each prove they hold the launch's key without sending it, and the hook prints a reply only
 when its MAC verifies (see [the control exchange](authoring-a-connector.mdx#control-exchange)). A
