@@ -41,7 +41,7 @@ export function AgentApps() {
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
       <p className="mt-2 max-w-[60ch] text-muted-foreground">{platform === "win32"
-        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. On Windows it doesn't use the ChatGPT desktop app yet."
+        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. If Codex isn't installed, install it below. Cotal can't use the ChatGPT desktop app on Windows yet."
         : "Your spaces run agents in these command-line apps. If Claude Code or Codex isn't installed, Cotal uses the one inside the Claude or ChatGPT desktop app."}</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
