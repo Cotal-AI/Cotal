@@ -144,7 +144,7 @@ waiting.
 
 ### HTTP adapter
 
-`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, waitSeconds? })`
+`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, hostTools?, waitSeconds? })`
 serves one HTTP request to the endpoint with the package's own MCP server, so the embedding service
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
@@ -190,6 +190,34 @@ The file tools, `cotal_artifact_send`, `cotal_artifact_fetch` and `cotal_artifac
 `GatewayConnection.files` that names the folder to save under and the folder to send from. Set it only
 in a host that runs on the computer the conversation works on. A connection without it is not offered
 the file tools, so a hosted gateway never reads or writes its own disk for a caller.
+
+### Tools of your own [#gateway-host-tools]
+
+A hosted service can offer tools that only it can serve. Pass `hostTools` with each request:
+
+```ts
+await handleGatewayRequest(host, { req, res, auth, hostTools: (z): readonly GatewayHostTool[] => [{
+  name: "ticket_status", title: "Ticket status", description: "Read the status of a ticket.",
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  schema: { ticket: z.string() },
+  run: async (connection, { ticket }, { signal }) =>
+    ({ content: [{ type: "text", text: await statusFor(connection, String(ticket), signal) }] }),
+}] });
+```
+
+Build the schema with the `z` that the function receives, because the gateway checks calls with that zod version.
+The gateway adds `connection_id`, authenticates the account and finds the connection as for its own tools. It then
+runs the tool only if `GatewayConnection.tools` names it. A connection without `tools` gets none of them. The gateway
+does not check what the tool does. If the tool calls the mesh, call it through `connection.agent`, so that
+the connection's own grant decides.
+
+- A name has lowercase letters, digits and underscores. `cotal_` names are refused.
+- Clients store the tool list. Return the same tools for every account, and don't rename a published one.
+- An answer has text and image blocks. Put text from somebody else in a block of its own.
+- To refuse a call, answer with `isError: true` and say why. If the tool throws, the caller only learns that it
+  failed. The log gets the tool's name and the error's class, because an error message can hold a private address.
+- `signal` aborts when the client goes away or after `waitSeconds`. At that limit the caller gets an answer
+  even if the tool has not stopped, and the log names the tool and the time limit.
 
 ### Stdio adapter
 
