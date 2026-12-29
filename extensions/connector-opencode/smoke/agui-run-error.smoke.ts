@@ -377,6 +377,28 @@ try {
   await fire({ type: "session.idle", properties: { sessionID: A } });
   await sleep(2_500);
 
+  // ---- Turn 10: stopped, and nobody announced the stop. Turn 11 starts 100 ms later and has written to the
+  // session by then, so the seat settles turn 10 while turn 11 runs. Turn 11 is then cut with the project.
+  const aborted = (): Promise<void> => fire({ type: "session.error", properties: { sessionID: A, error: { name: "MessageAbortedError", data: { message: "Aborted" } } } });
+  content.set(A, [...(content.get(A) as unknown[]), ...turn(A, 10)]);
+  await part(A);
+  await sleep(2_000);
+  await busy(A);
+  const stopped = aborted();
+  await sleep(100);
+  content.set(A, [...(content.get(A) as unknown[]), ...turn(A, 11)]);
+  await busy(A);
+  await stopped;
+  await part(A);
+  await sleep(2_500);
+  check("stopped:the turn that started right after the stop reads working", otto()?.status === "working", otto()?.status);
+  void aborted();
+  await hooks.dispose!();
+  await sleep(2_500);
+  const { since: cutSince, ...cut } = otto()?.condition ?? { since: undefined };
+  check("cut:the turn cut with the project reads failed, with no error name OpenCode never gave",
+    JSON.stringify(cut) === JSON.stringify({ code: "failed", message: "OpenCode closed the project during this turn." }) && typeof cutSince === "number", otto()?.condition);
+
   // ---- Read the whole stream back from the broker and grade it as an ORDER.
   const reader = new CotalEndpoint({
     space: SPACE, servers, card: { name: "Reader", kind: "agent", id: "reader" }, channels: [CHANNEL],
@@ -430,6 +452,8 @@ try {
   const nextStart = (from: number): number => seen.findIndex((e, i) => i > from && e.type === "RUN_STARTED");
   const earlyCloses = closesBetween(a7i, nextStart(a7i));
   const a9i = idx((e) => e.text.includes("answer-9"));
+  const a10i = idx((e) => e.text.includes("answer-10"));
+  const a11i = idx((e) => e.text.includes("answer-11"));
   const s8 = nextStart(a7i);
   const emptyCloses = closesBetween(s8, nextStart(s8));
 
@@ -462,10 +486,15 @@ try {
     s8 >= 0 && a9i >= 0 && nextStart(s8) >= 0 && nextStart(s8) < a9i, { s8, next: nextStart(s8), a9i });
   check("empty:and that run closed exactly once, as the error",
     emptyCloses.length === 1 && emptyCloses[0]?.type === "RUN_ERROR", emptyCloses);
-  check("empty:the turn after it closed exactly once, as a finish", a9i >= 0 && closesBetween(a9i, -1).length === 1 && closesBetween(a9i, -1)[0]?.type === "RUN_FINISHED", closesBetween(a9i, -1));
+  check("empty:the turn after it closed exactly once, as a finish", a9i >= 0 && closesBetween(a9i, a10i).length === 1 && closesBetween(a9i, a10i)[0]?.type === "RUN_FINISHED", closesBetween(a9i, a10i));
+  const stoppedCloses = closesBetween(a10i, a11i), cutCloses = closesBetween(a11i, -1);
+  check("stopped:the stop closed its own turn once, as a finish, ahead of the turn that started after it",
+    a10i >= 0 && a11i > a10i && stoppedCloses.length === 1 && stoppedCloses[0]?.type === "RUN_FINISHED", { a10i, a11i, stoppedCloses });
+  check("cut:that next turn stayed open until the project closed, and closed once, as the error with no code",
+    cutCloses.length === 1 && cutCloses[0]?.type === "RUN_ERROR" && !cutCloses[0].code, cutCloses);
 
   // ---- Cell count, because a harness that threw early would DELETE cells rather than fail them.
-  const EXPECTED = 32;
+  const EXPECTED = 36;
   check(`every cell ran - ${EXPECTED} expected, a cell that vanishes is invisible without this`,
     pass + fail === EXPECTED, `${pass + fail} cells reported`);
 

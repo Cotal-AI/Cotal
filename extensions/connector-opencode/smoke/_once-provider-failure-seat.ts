@@ -2,7 +2,7 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { setTimeout as wait } from "node:timers/promises";
-import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, disposeInProcess, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const line = process.argv[2];
 if (line !== "1x" && line !== "2x") throw new Error("expected 1x or 2x");
@@ -45,7 +45,7 @@ if (line === "1x") hooks = await bootPlugin();
 else dispose = await bootPlugin2(ctx);
 
 const stop = () => {
-  if (hooks) void (hooks as { dispose?: () => Promise<void> }).dispose?.();
+  if (hooks) void disposeInProcess(hooks).finally(() => process.exit(0));
   else void Promise.resolve(dispose?.()).finally(() => server.close());
 };
 process.once("SIGTERM", stop);
