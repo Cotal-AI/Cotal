@@ -135,6 +135,12 @@ test("a sign-in that its agents can't use isn't ready, and neither is one that n
     const shown = appStatus(app("codex", state, { obstacle }), platform);
     assert.deepEqual([shown.tone, shown.obstacle], ["installed", { reason: certain.reason }], `${platform} ${obstacle.setting} ${state}`);
   }
+  // What an administrator can run is as certain, on every system.
+  const allowed = { reason: "This system doesn't let Codex make its sandbox.", command: { run: "sudo a", effect: "It allows it.", undo: "sudo b" } };
+  for (const state of ["signed-in", "installed", "signed-out"] as const) {
+    const shown = appStatus(app("codex", state, { obstacle: allowed }), "linux");
+    assert.deepEqual([shown.tone, shown.obstacle], ["warn", allowed], state);
+  }
   // Another step comes first there, and it says nothing about starting agents.
   assert.equal(appStatus(app("codex", "signed-in", { obstacle: certain, pendingCodexUpdate: "C:\\Codex" }), "win32").obstacle, undefined);
 });
