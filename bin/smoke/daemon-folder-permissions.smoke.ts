@@ -305,5 +305,9 @@ require('node:module').syncBuiltinESMExports();\n`);
   const linked = plan(native);
   check("a link on the way to the service's file is named, and no command is made up for it", !folder(linked) && linked.steps.length === 1
     && named(linked)?.found === `${systemd} is a link, and Cotal needs a real folder there. Cotal can't start its background service until that is changed.`, linked);
+  rmSync(systemd); writeFileSync(systemd, "", { mode: 0o644 });
+  const filed = plan(native);
+  check("a file where that folder belongs is called a file, and nobody else is blamed for it", !folder(filed) && filed.steps.length === 1
+    && named(filed)?.found === `${systemd} is a file, and Cotal needs a folder there. Cotal can't start its background service until that is changed.`, filed);
 } finally { rmSync(root, { recursive: true, force: true }); }
 finish();

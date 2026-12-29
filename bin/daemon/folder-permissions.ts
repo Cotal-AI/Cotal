@@ -123,8 +123,10 @@ function refusedFolders({ config, unit }: Folders) {
   const said = [...new Set([...service, ...apps])].map(path => {
     const stat = lstatSync(path);
     if (stat.isSymbolicLink()) return `${path} is a link, and Cotal needs a real folder there.`;
-    if ((stat.mode & 0o022) === 0) return `${path} belongs to another account.`;
-    if (stat.uid === process.getuid!()) mine.push(path);
+    if (!stat.isDirectory()) return `${path} is a file, and Cotal needs a folder there.`;
+    const own = stat.uid === process.getuid!();
+    if ((stat.mode & 0o022) === 0) return own ? `Cotal can't use ${path}.` : `${path} belongs to another account.`;
+    if (own) mine.push(path);
     return `${path} gives ${stat.mode & 0o002 ? "everybody on this computer" : "the people in its group"} write access.`;
   });
   if (!said.length) return;
