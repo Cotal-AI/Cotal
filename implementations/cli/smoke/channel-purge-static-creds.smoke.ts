@@ -170,16 +170,17 @@ try {
       JSON.stringify({ info: "answered", get: "denied", purge: "denied", publish: "denied" }) && JSON.stringify(await state()) === JSON.stringify(before), { answers });
   } finally { await nc.close(); }
 
-  const labelKey = `$KV.${displayLabelBucket(space)}.channel.${channel}`;
+  const keyFor = (name: string) => `$KV.${displayLabelBucket(space)}.channel.${name}`;
+  const labelKey = keyFor(channel);
   type Row = { labels: string[]; version: number; generation: number };
-  const row = async () => (await jsm.streams.getMessage(labelStream, { last_by_subj: labelKey }).catch(() => null))?.json<Row>();
-  const label = async () => {
+  const row = async (name = channel) => (await jsm.streams.getMessage(labelStream, { last_by_subj: keyFor(name) }).catch(() => null))?.json<Row>();
+  const label = async (name = channel) => {
     const store = await openDisplayLabelBucket(inspector, space, false);
-    const current = await row();
-    const stored = current && await jsm.streams.getMessage(labelStream, { last_by_subj: labelKey });
-    await writeDisplayLabels(store, { kind: "channel-display-labels", v: 1, space, channel, version: (current?.version ?? 0) + 1, ...(current ? { generation: current.generation } : {}),
+    const current = await row(name);
+    const stored = current && await jsm.streams.getMessage(labelStream, { last_by_subj: keyFor(name) });
+    await writeDisplayLabels(store, { kind: "channel-display-labels", v: 1, space, channel: name, version: (current?.version ?? 0) + 1, ...(current ? { generation: current.generation } : {}),
       labels: ["team:ops"], audit: { operation: "add", tag: "team:ops", principal: { kind: "person", owner, actor: "cli", uid: mintLifecycleUid() } } }, stored?.seq ?? 0);
-    return row();
+    return row(name);
   };
   const cleared = (before: Row | undefined, after: Row | undefined) => !!before && before.labels.length === 1 && !!after && after.labels.length === 0 &&
     after.version === before.version + 1 && after.generation === after.version;
@@ -212,6 +213,35 @@ try {
   const afterOldFile = await state();
   suite.check("a file minted before the label stream row purges too when the signing material is here", oldFile.code === 0 &&
     oldFile.out.includes("Display labels: cleared.") && cleared(labelledOld, await row()) && afterOldFile.retained === 0 && !afterOldFile.saved, { oldFile, labelledOld, row: await row(), afterOldFile });
+
+  const staticLabelCreds = await mintCreds(auth, newIdentity(), "static-label-purger");
+  const staticClear = (name: string) => clearChannel({ servers: server, space, channel: name, creds, staticLabelCreds });
+  const unknownName = "static.unknown";
+  const unknownBefore = await state(unknownName);
+  const unknownResult = await staticClear(unknownName);
+  const unknownAfter = await state(unknownName);
+  suite.check("a static purge of an unknown name checks the label store without writing a row", unknownResult.displayLabels === "checked" &&
+    !unknownResult.removed && unknownResult.purged === 0 && unknownBefore.store !== undefined &&
+    unknownAfter.store?.messages === unknownBefore.store.messages && unknownAfter.store?.lastSeq === unknownBefore.store.lastSeq &&
+    await row(unknownName) === undefined, { unknownBefore, unknownResult, unknownAfter });
+
+  const cardOnly = "static.card-only";
+  await seedChannelRegistry({ space, servers: server, creds: await mintCreds(auth, newIdentity(), "channel-writer"),
+    file: { channels: { [cardOnly]: { description: "Card without history or labels" } } } });
+  const cardBefore = await state(cardOnly), cardLabelBefore = await row(cardOnly);
+  const cardResult = await staticClear(cardOnly);
+  const cardAfter = await state(cardOnly), cardLabelAfter = await row(cardOnly);
+  suite.check("a static purge of a card with no labels still writes an empty label row", cardBefore.saved && cardLabelBefore === undefined &&
+    cardResult.displayLabels === "cleared" && cardResult.removed && cardResult.purged === 0 && !cardAfter.saved &&
+    cardLabelAfter?.labels.length === 0, { cardBefore, cardResult, cardAfter, cardLabelAfter });
+
+  const labelsOnly = "static.labels-only";
+  const labelsBefore = await label(labelsOnly), labelsStateBefore = await state(labelsOnly);
+  const labelsResult = await staticClear(labelsOnly);
+  const labelsAfter = await row(labelsOnly);
+  suite.check("a static purge clears saved labels even without a card or history", !labelsStateBefore.saved && labelsStateBefore.retained === 0 &&
+    labelsResult.displayLabels === "cleared" && !labelsResult.removed && labelsResult.purged === 0 && cleared(labelsBefore, labelsAfter),
+    { labelsStateBefore, labelsBefore, labelsResult, labelsAfter });
 
   let webCount = 0;
   const webDelete = async (cwd: string, creds: string) => {
@@ -263,7 +293,7 @@ try {
     const file = join(temp, `console-${webCount++}.creds`);
     writeFileSync(file, creds, { mode: 0o600 });
     return run(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "run-console-delete.mts"), server, space, file, channel],
-      { cwd, env, timeout: 60_000 }).then(r => JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { ok: boolean; error?: string; purged?: number });
+      { cwd, env, timeout: 60_000 }).then(r => JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { ok: boolean; error?: string; purged?: number; displayLabels?: string });
   };
 
   await seed();
@@ -272,7 +302,8 @@ try {
   const consolePurged = await consoleDelete(project, await openPurger(false));
   const afterConsole = await state();
   suite.check("the console's channel delete with explicit creds and the signing material here clears the labels, then removes history and metadata", consolePurged.ok === true &&
-    heldConsole > 0 && consolePurged.purged === heldConsole && cleared(labelledConsole, await row()) && afterConsole.retained === 0 && !afterConsole.saved, { consolePurged, labelledConsole, row: await row(), afterConsole });
+    heldConsole > 0 && consolePurged.purged === heldConsole && consolePurged.displayLabels === "cleared" && cleared(labelledConsole, await row()) &&
+    afterConsole.retained === 0 && !afterConsole.saved, { consolePurged, labelledConsole, row: await row(), afterConsole });
 
   await seed();
   const beforeConsoleStore = await state();
@@ -306,7 +337,7 @@ try {
     { refusedStuck, beforeStuck, afterStuck, stuck });
 
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 19);
+  assert.equal(suite.passed() + suite.failed(), 22);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });
