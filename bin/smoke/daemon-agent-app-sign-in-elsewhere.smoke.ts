@@ -42,6 +42,7 @@ appendFileSync(path('args'), JSON.stringify(process.argv.slice(2)) + '\\n');
 appendFileSync(path('env'), JSON.stringify(process.env) + '\\n');
 if (command === '--version') { console.log(mode === 'old' ? 'codex-cli 0.117.0' : 'codex-cli 0.118.0'); process.exit(0); }
 if (command === 'login' && sub === 'status') {
+  if (mode === 'look') { appendFileSync(path('status-calls'), 'x'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000); }
   if (existsSync(path('signed-in'))) { console.log('Logged in using ChatGPT'); process.exit(0); }
   console.error('Not logged in'); process.exit(1);
 }
@@ -109,6 +110,7 @@ function request(fields: Record<string, unknown>, onProgress?: (frame: DaemonRes
 const hasError = (frame: DaemonResponse, code: string, message: RegExp) => !frame.ok && frame.error.code === code && message.test(frame.error.message);
 const signedIn = (frame: DaemonResponse) => frame.ok && "result" in frame && "app" in frame.result && frame.result.app.state === "signed-in";
 const start = { op: "agent-app-sign-in", name: "codex", elsewhere: true };
+const look = { op: "agent-app-sign-out", name: "codex", check: true };
 const methods = () => existsSync(byRun("methods")) ? readFileSync(byRun("methods"), "utf8").trim().split("\n") : [];
 const gone = () => {
   if (!existsSync(byRun("provider.pid"))) return false;
@@ -129,7 +131,7 @@ async function until(read: () => boolean | Promise<boolean>, description: string
   }
 }
 
-async function startOnSocket() {
+async function startOnSocket(fields: Record<string, unknown> = start) {
   const socket = createConnection(paths.socket);
   await once(socket, "connect");
   // A refused second change of the same app waits up to five seconds first, and this connection is silent for that long.
@@ -137,7 +139,7 @@ async function startOnSocket() {
   const reader = createInterface({ input: socket });
   const frames = reader[Symbol.asyncIterator]();
   const id = randomUUID();
-  socket.write(`${JSON.stringify({ v: 1, id, appVersion: version, ...start })}\n`);
+  socket.write(`${JSON.stringify({ v: 1, id, appVersion: version, ...fields })}\n`);
   return { socket, async next() {
     const next = await frames.next();
     assert.ok(!next.done, "the requesting connection must receive a reply");
@@ -209,6 +211,25 @@ async function disconnectControls(kind: string) {
     other?.destroy();
     await waiting.close();
   }
+}
+
+/** A look asks Codex about its own sign-in, then about the agents' profiles, eight at a time, and once more for the row. */
+async function lookWaiting(kind: string) {
+  mode("look");
+  const space = join(paths.state, "daemon", "space.look"), asked = () => existsSync(byRun("status-calls")) ? readFileSync(byRun("status-calls"), "utf8").length : 0;
+  rmSync(byRun("status-calls"), { force: true });
+  for (let n = 0; n < 12; n++) mkdirSync(join(space, "manager", ".cotal", "codex", `agent-${n}`), { recursive: true, mode: 0o700 });
+  const waited = await request(look);
+  const every = asked();
+  check(`${kind}: a look that is waited for asks about every profile and the row`, waited.ok && "result" in waited && "signOut" in waited.result && every === 14, [every, waited]);
+  rmSync(byRun("status-calls"), { force: true });
+  const left = await startOnSocket(look);
+  try {
+    await until(() => asked() >= 9, "the first eight profiles to be read");
+    await left.close();
+    await delay(4000);
+    check(`${kind}: a look asks nothing more once nobody waits for it`, asked() === 9, asked());
+  } finally { await left.close(); rmSync(space, { recursive: true }); }
 }
 
 async function olderWorkerDisconnect() {
@@ -354,6 +375,7 @@ async function main() {
     await disconnectWaiting("direct", false);
     await disconnectWaiting("direct", true);
     await disconnectControls("direct");
+    await lookWaiting("direct");
   } finally { await daemon.close(); }
   const owner = await serveDaemon({ paths, sessionDir: paths.state, version, stopAllowed: async () => true, log: line => logs.push(line), worker: routedSignInWorker });
   try {
@@ -361,6 +383,7 @@ async function main() {
     await disconnectWaiting("owner", false);
     await disconnectWaiting("owner", true);
     await disconnectControls("owner");
+    await lookWaiting("owner");
   } finally { await owner.close(); }
   await olderWorkerDisconnect();
   scan();

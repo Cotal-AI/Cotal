@@ -82,7 +82,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.reconnecting = true;
     hostState.turnActive = false;
     hostState.driving = false;
-    hostState.nativeTreePreserved = preserveInstance;
+    hostState.hostRun = false;
     noteGiven(hostState);
     releaseUnansweredSteers();
     if (!preserveInstance) {
@@ -116,8 +116,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
         await lost.close();
         hostState.client = undefined;
       } else {
-        // Left running, the terminal finds the new server and takes the session over, and Jcode then
-        // closes the connector's own connection to it.
+        // Left running, the terminal would take the session on the new server away from the connector.
         if (hostState.tui) await stopTui();
         await stopPrivateJcode();
       }

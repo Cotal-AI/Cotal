@@ -45,6 +45,15 @@ const CONDITION_TEXT: Record<PresenceConditionCode, string> = {
   failed: "The turn failed",
 };
 
+/** The code the HTTP status of a refused model call stands for, or undefined for any other value. */
+export function statusCondition(status: unknown): PresenceConditionCode | undefined {
+  if (typeof status !== "number" || status < 400 || status > 599) return undefined;
+  if (status === 401) return "auth";
+  if (status === 402) return "billing";
+  if (status === 429) return "rate_limit";
+  return status >= 500 ? "server" : "request";
+}
+
 /** The condition a connector publishes for what its harness reported, with a sentence chosen by the
  *  code. Everyone in the space reads presence, and a harness's or provider's own words can hold a
  *  key, an address or a piece of the conversation. So this takes no such text: the caller keeps it

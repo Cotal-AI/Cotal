@@ -1168,7 +1168,7 @@ test("a list that can't be read or has gaps takes no space away, and is never ca
   it.replies.spaces = { spaces: [listed("acme", "Acme Research"), null, { space: 3 }], unreadable: 1 };
   await spaces.load(false);
   assert.deepEqual([names(), spaces.get().partial], [["Acme Research", "Launch week", "The lab"], true]);
-  assert.equal(spaces.get().notice, NOT_REFRESHED, "a plain read doesn't take back that the refresh failed");
+  assert.equal(spaces.get().notice, `${NOT_REFRESHED} Some of your spaces couldn't be read on this computer, so there may be more than these.`, "a plain read doesn't take back that the refresh failed");
   await spaces.refresh();
   assert.match(spaces.get().notice, /^Some of your spaces couldn't be read/, "a refresh of such a list says so");
   it.replies.spaces = { spaces: [listed("acme", "Acme Research")] };
@@ -1472,6 +1472,35 @@ test("a refresh that fails again by itself still ends on the page", async contex
   it.last("spaces").answer(unheard);
   await settle();
   assert.equal(shown.at(-1), "unread");
+});
+
+test("a refresh that failed because the service went away is asked once more when it is back", async context => {
+  const back = (pid: number) => ({ ...holding(account()), pid });
+  const it = await started(context, holding(account()), given => { given.replies.spaces = ({ refresh }) => refresh ? undefined : catalog; }), { spaces } = it.app;
+  assert.equal(refreshes(it), 1);
+  it.last("spaces").answer(refused("DAEMON_LOST"));
+  await settle();
+  assert.match(spaces.get().notice, /The list may be out of date\.$/, "the page says so");
+  await it.say(holding(account()));
+  assert.equal(refreshes(it), 1, "control: the same run of the service isn't asked again");
+  await it.say(back(4243));
+  assert.equal(refreshes(it), 2);
+  it.last("spaces").answer({ spaces: [listed("acme")], refresh: "complete" });
+  await settle();
+  assert.equal(spaces.get().notice, "");
+  await it.say(back(4244));
+  assert.equal(refreshes(it), 2, "a list that was read is asked for no more");
+});
+
+test("a refresh whose failure is heard only once the next service answers is asked again as well, and one that fails there too stays", async context => {
+  const it = await started(context, holding(account()), given => { given.replies.spaces = ({ refresh }) => refresh ? undefined : catalog; }), { spaces } = it.app, first = it.last("spaces");
+  await it.say({ ...holding(account()), pid: 4243 });
+  it.replies.spaces = refused("UNREACHABLE");
+  first.answer(refused("NOT_RUNNING"));
+  await settle();
+  assert.deepEqual([refreshes(it), spaces.get().notice], [2, NOT_REFRESHED]);
+  await it.say({ ...holding(account()), pid: 4243 });
+  assert.equal(refreshes(it), 2);
 });
 
 test("a Refresh that finds an account nobody asked yet asks once, and its Cancel ends that", async context => {

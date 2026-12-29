@@ -28,11 +28,12 @@ its lead can own and check a separate result, not to pass on messages.
 2. **Brief.** The lead opens the lane record, writes down what belongs to the lane and what does not,
    splits the lane if needed and gives each part to one worker.
 3. **Start.** The worker confirms and reports a first finding. Only then does the work count as started.
-4. **Work.** The worker changes only their own part. The lead checks at the agreed time, with a reminder.
+4. **Work.** The worker changes only their own part, and watches what they started or wait for. The lead
+   checks at the agreed time, with a reminder.
 5. **Hand in.** The worker sends the lead the version, the proof and any doubts.
-6. **Outside check.** The lead makes sure that the reviewer can open and run the exact version, and does
-   not change it during the check. The reviewer judges it. After a correction, the new version needs a
-   new check.
+6. **Outside check.** Every result needs one, also when the brief does not ask for it. The lead makes sure
+   that the reviewer can open and run the exact version, and does not change it during the check. The
+   reviewer judges it. After a correction, the new version needs a new check.
 7. **Close.** The lead closes the lane with the result, the proof and the open points.
 8. **Join.** The orchestrator checks that the closed lanes work together, and reports to the person.
 
@@ -59,6 +60,7 @@ its lead can own and check a separate result, not to pass on messages.
 | the split, the goal and limits of a lane, shared parts, disputes between lanes | the orchestrator |
 | what is done inside these limits, the order, a change of worker | the lead |
 | how a part is done | the worker |
+| whether a result needs the outside check | nobody. It always does |
 | whether a version is good enough | the reviewer, for that version. See "Settle an outside review" |
 | whether a problem from a review belongs to the lane | the orchestrator. If they led the lane or worked in it, the responsible person |
 
@@ -71,7 +73,8 @@ Leading a lane gives no access. If a step needs a right that nobody has, ask the
   recommend. The orchestrator goes to the person only for a real decision.
 - **One request, not several.** Send it again when something has changed, or once more when the time to
   look again has come and there is still no answer. Until then the question stays open in the record, and
-  a report only says that it waits.
+  a report only says that it waits. It does not put the question again. If the second request brings no
+  answer either, send a third only if something important has changed. Otherwise keep looking at set times.
 - **Everything else continues.** One blocked lane does not stop the others.
 - **No answer:** silence does not prove that nothing happened. Find out what was done before you give
   the work to someone else.
@@ -126,7 +129,8 @@ These are needs, not permissions. Somebody has to set them up:
 - the orchestrator, the lead and the workers of a lane can read its channel and post there. If they cannot
   share one, they use direct messages, and the record says so
 - leads can reach or start workers and write to the record
-- the orchestrator and the leads can set a reminder that wakes them, or someone takes over their checks
+- the orchestrator, the leads and the workers can set a reminder that wakes them, or someone takes over
+  their checks
 - workers can read the record, change their own part and reach the lead
 - the lead can see whether workers and reviewers still run, or hears it from the one who started them
 - the reviewer can open and run the version in a place of their own, but cannot change it

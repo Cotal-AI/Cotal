@@ -109,11 +109,11 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     const stage = (id: string) => `${this.stagePrefix(generation)}${token(id, "the upload id")}`;
     const durable = (digest: string, id: string) => `${this.durablePrefix(generation)}${hex(digest)}/${token(id, "the upload id")}`;
     return {
-      uploadLink: async (uploadId, digest, size) => this.uploadLink(stage(uploadId), digest, size),
+      uploadLink: async (uploadId, digest, size, options) => this.uploadLink(stage(uploadId), digest, size, this.linkTtlSeconds, options?.notAfter),
       staged: async (uploadId) => { await this.server.faults.gate?.(); return this.head(stage(uploadId)); },
       durable: async (digest, uploadId) => { await this.server.faults.gate?.(); return this.head(durable(digest, uploadId)); },
       copy: async (uploadId, digest, etag, guard) => this.copy(stage(uploadId), durable(digest, uploadId), etag, guard),
-      rangeLink: async (digest, uploadId, offset, length) => this.rangeLink(durable(digest, uploadId), offset, length),
+      rangeLink: async (digest, uploadId, offset, length, options) => this.rangeLink(durable(digest, uploadId), offset, length, options?.notAfter),
       emptyStaged: async (uploadId, guard) => this.empty(stage(uploadId), guard),
       removeStaged: async (uploadId, guard) => this.remove(stage(uploadId), guard),
       removeDurable: async (digest, uploadId, guard) => this.remove(durable(digest, uploadId), guard),
@@ -136,9 +136,20 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     if (this.server.faults.stopped) throw new Error("reference-direct-store: the store did not answer");
   }
 
-  uploadLink(key: string, digest: string, size: number, ttlSeconds = this.linkTtlSeconds): ArtifactStoreLink {
+  readonly supportsUploadLinkDeadline = true;
+  readonly supportsRangeLinkDeadline = true;
+
+  private linkExpiry(ttlSeconds: number, notAfter?: number): number {
+    const now = Date.now();
+    if (notAfter === undefined) return now + ttlSeconds * 1000;
+    if (!Number.isSafeInteger(notAfter) || notAfter * 1000 - now < 1000)
+      throw new Error("reference-direct-store: too little time left to sign a link");
+    return Math.min(now + ttlSeconds * 1000, notAfter * 1000);
+  }
+
+  uploadLink(key: string, digest: string, size: number, ttlSeconds = this.linkTtlSeconds, notAfter?: number): ArtifactStoreLink {
     const sha256 = hex(digest);
-    const exp = Date.now() + ttlSeconds * 1000;
+    const exp = this.linkExpiry(ttlSeconds, notAfter);
     const url = this.server.sign({ method: "PUT", key, exp, sha256, size, contentType: SAFE_METADATA.contentType });
     return {
       url,
@@ -147,10 +158,10 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     };
   }
 
-  rangeLink(key: string, offset: number, length: number): ArtifactStoreLink {
+  rangeLink(key: string, offset: number, length: number, notAfter?: number): ArtifactStoreLink {
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > ARTIFACT_RANGE_MAX)
       throw new Error("reference-direct-store: the range is out of bounds");
-    const exp = Date.now() + this.linkTtlSeconds * 1000;
+    const exp = this.linkExpiry(this.linkTtlSeconds, notAfter);
     return { url: this.server.sign({ method: "GET", key, exp, offset, length }), headers: { range: `bytes=${offset}-${offset + length - 1}` }, expiresAt: new Date(exp).toISOString() };
   }
 

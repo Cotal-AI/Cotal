@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import { buildExecutionLaunch, type ExecutionConnector } from "./execution-connector.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -49,6 +49,7 @@ export interface SessionRecoveryDeps {
   runtimeFor: (kind?: string) => ExecutionRuntime;
   reserveCustody: (runtime: ExecutionRuntime) => RuntimeReference | Promise<RuntimeReference> | undefined;
   recordSlotCustody: (agent: { name: string; id: string; lifecycleUid: string }, reference: RuntimeReference) => Promise<void>;
+  restoreRefusedCustody: (agent: ManagedAgent, reserved: RuntimeReference, previous?: RuntimeReference) => Promise<void>;
   spawnCustodied: (runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, connector: string) => Promise<AgentHandle>;
   awaitReadiness: (agent: ManagedAgent, timeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number }) => Promise<Readiness>;
   recordSlotRuntime: (agent: ManagedAgent) => Promise<void>;
@@ -76,6 +77,7 @@ export function sessionRecoveryDeps(m: Manager): SessionRecoveryDeps {
     runtimeFor: (kind) => m["runtimeFor"](kind),
     reserveCustody: (runtime) => m["reserveCustody"](runtime),
     recordSlotCustody: (agent, reference) => m["recordSlotCustody"](agent, reference),
+    restoreRefusedCustody: (agent, reserved, previous) => m["seatCustody"].restoreRefusedCustody(agent, reserved, previous),
     spawnCustodied: (runtime, name, spec, cwd, reserved, connector) => m["spawnCustodied"](runtime, name, spec, cwd, reserved, connector),
     awaitReadiness: (agent, timeoutMs, opts) => m["awaitReadiness"](agent, timeoutMs, opts),
     recordSlotRuntime: (agent) => m["recordSlotRuntime"](agent),
@@ -401,6 +403,8 @@ export class SessionRecovery {
 
   private restartAfterExit(a: ManagedAgent, restart: NonNullable<ManagedAgent["restart"]>, limit: number, release: () => void): void {
     const supervised = restart.policy !== undefined;
+    const fenced = () => this.config.shutdownReadiness.signal.aborted || this.deps.maintenanceState() !== "active";
+    const stillWanted = () => this.deps.agentFor(a.name) === a && !a.terminalizing && !fenced();
     void (async () => {
       const predecessor = a.handle;
       const previousControl = a.control;
@@ -409,6 +413,7 @@ export class SessionRecovery {
       let stoppedSessionId: string | undefined;
       let launchingReplacement = false;
       let replacementWork: RuntimeReference | undefined;
+      let claimedCustody: RuntimeReference | undefined;
       try {
         try { if (previousStatePath && this.readManagedSessionState(a).status === "running") stoppedSessionId = this.readManagedSession(a); }
         catch { /* The restart and stopped record still require their own session proof. */ }
@@ -418,46 +423,18 @@ export class SessionRecovery {
           throw new Error(`runtime "${a.handle.kind}" cannot prove prior local work ended; automatic restart refused`);
         await withTimeout(predecessor.waitForWorkExit(), RESTART_WORK_EXIT_MS,
           `prior local work was not proved ended within ${RESTART_WORK_EXIT_MS}ms; automatic restart refused`);
-        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
+        if (!stillWanted()) return;
         const connector = await this.deps.resolveConnector(a.agent);
-        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
+        if (!stillWanted()) return;
         const unavailable = await connector.launchUnavailable?.({ cwd: a.launch.cwd });
         if (unavailable !== undefined) throw new Error(unavailable);
         await this.parts.connectorInventory.refreshConnectors(connector.name, true);
-        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
-        const harness = this.parts.harnessResolution.launchHarness(connector);
-        if ("refusal" in harness) throw new Error(harness.refusal);
-        if (a.agent === "hermes" && restart.sessionStatePath && !connector.supportsSessionContinuation)
-          throw new Error("Hermes cannot continue its recorded profile in the current launch mode");
-        const continueSession = connector.supportsSessionContinuation && restart.sessionStatePath !== undefined ? this.readManagedSession(a) : undefined;
-        // The seat starts again under the name it last showed, which `set-name` may have changed since
-        // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
-        // at its first launch only.
-        // The host fields are this read's, never the ones the record kept: a read that has none removes them.
-        // The seat's own list, as it is now: a skill switched off while it ran stays off.
-        const skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: a.lifecycleUid, agent: a.name, space: this.config.space, choice: {} });
-        const named = { ...restart.opts, skills, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
-        const opts: LaunchOpts = {
-          ...named,
-          ...(named.userAuth && { userAuth: attestLaunchOwner(named.userAuth, this.config.remoteAuthority) }),
-          ...(a.seed !== undefined && a.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: this.managerInstanceId } : {}),
-          ...(continueSession !== undefined && { continueSession }),
-        };
-        // One consent decision, read now, feeds both the launch copy and the seat's env pin.
-        const consent = decideLaunchConsent(opts, otherPerson(this.config.remoteAuthority));
-        consent.opts.fullAccess = await this.deps.fullAccess(connector, consent.opts);
-        const authority = await this.refreshRestartAccess(a, stoppedSessionId);
-        const access = authority?.access;
-        if (authority) opts.role = consent.opts.role = authority.role;
-        const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), opts.role || undefined);
-        Object.assign(opts, access);
-        Object.assign(consent.opts, access);
-        const spec: ScopedLaunchSpec = await connector.buildLaunch(consent.opts);
-        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
+        if (!stillWanted()) return;
+        const { opts, spec, continueSession, authority } = await this.buildRestart(a, restart, connector, stoppedSessionId);
+        if (!stillWanted()) {
           discardLaunchArtifacts(spec.artifacts);
           return;
         }
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv, ...consent.env };
         const wanted = this.deps.managedPrincipal(a);
         const joinedAfter = this.deps.endpoint().getRoster()
           .filter((p) => p.card.id === wanted && p.lifecycleUid === a.lifecycleUid)
@@ -466,9 +443,14 @@ export class SessionRecovery {
         // still-active slot before its processes exist, so a crash here never strands it.
         const runtime = this.deps.runtimeFor(a.launch.runtime);
         const custody = await this.deps.reserveCustody(runtime);
-        if (custody) await this.deps.recordSlotCustody(a, custody);
-        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
+        if (!stillWanted()) { discardLaunchArtifacts(spec.artifacts); return; }
+        if (custody) {
+          claimedCustody = custody;
+          await this.deps.recordSlotCustody(a, custody);
+        }
+        if (!stillWanted()) {
           discardLaunchArtifacts(spec.artifacts); // No spawn was attempted, so no child can use them.
+          if (fenced()) await this.restorePredecessorCustody(a, predecessor, claimedCustody);
           return;
         }
         launchingReplacement = true;
@@ -512,7 +494,7 @@ export class SessionRecovery {
         restart.sessionStatePath = spec.sessionStatePath ?? restart.sessionStatePath;
         restart.opts = opts;
         if (authority) a.role = authority.role || undefined;
-        Object.assign(a.launch, access);
+        Object.assign(a.launch, authority?.access);
         restart.recovering = false;
         this.deps.refreshSeatRecord(a);
         if (continueSession !== undefined)
@@ -521,6 +503,11 @@ export class SessionRecovery {
           console.error(`! ${a.name}: restarted under the same lifecycle after crash (${restart.crashes.length}/${limit})`);
         this.deps.watchExit(a);
       } catch (error) {
+        // A fenced refusal with no replacement is owned by stop or preservation, not crash retirement.
+        if (fenced() && !replacement && (!launchingReplacement || error instanceof SpawnRefused)) {
+          await this.restorePredecessorCustody(a, predecessor, claimedCustody);
+          return;
+        }
         let unconfirmedReplacement: true | undefined = launchingReplacement && !(error instanceof SpawnRefused) ? true : undefined;
         if (replacement) {
           try {
@@ -543,9 +530,43 @@ export class SessionRecovery {
           replacement || launchingReplacement && !(error instanceof SpawnRefused)
             ? { handle: replacement, workReference: replacementWork, unconfirmed: unconfirmedReplacement } : undefined, stoppedSessionId);
       } finally {
+        restart.recovering = false;
         release();
       }
     })();
+  }
+
+  private async restorePredecessorCustody(a: ManagedAgent, predecessor: AgentHandle, reserved: RuntimeReference | undefined): Promise<void> {
+    if (!reserved) return;
+    try { await this.deps.restoreRefusedCustody(a, reserved, predecessor.reference); }
+    catch (error) { console.error(`! ${a.name}: could not restore predecessor custody: ${rejectionText(error)}`); }
+  }
+
+  private async buildRestart(a: ManagedAgent, restart: NonNullable<ManagedAgent["restart"]>, connector: ExecutionConnector, stoppedSessionId: string | undefined) {
+    const harness = this.parts.harnessResolution.launchHarness(connector);
+    if ("refusal" in harness) throw new Error(harness.refusal);
+    if (a.agent === "hermes" && restart.sessionStatePath && !connector.supportsSessionContinuation)
+      throw new Error("Hermes cannot continue its recorded profile in the current launch mode");
+    const continueSession = connector.supportsSessionContinuation && restart.sessionStatePath !== undefined ? this.readManagedSession(a) : undefined;
+    // Keep the seat's current name, model and skills, and replace the old host fields with this read's.
+    const skills = prepareSeatSkills({ workspaceRoot: this.config.workspaceRoot, lifecycleUid: a.lifecycleUid, agent: a.name, space: this.config.space, choice: {} });
+    const named = { ...restart.opts, skills, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+    const opts: LaunchOpts = {
+      ...named,
+      ...(named.userAuth && { userAuth: attestLaunchOwner(named.userAuth, this.config.remoteAuthority) }),
+      ...(a.seed !== undefined && a.launch.staticManagerInstanceRoutes === true ? { managerInstanceId: this.managerInstanceId } : {}),
+      ...(continueSession !== undefined && { continueSession }),
+    };
+    const consent = decideLaunchConsent(opts, otherPerson(this.config.remoteAuthority));
+    consent.opts.fullAccess = await this.deps.fullAccess(connector, consent.opts);
+    const authority = await this.refreshRestartAccess(a, stoppedSessionId);
+    if (authority) opts.role = consent.opts.role = authority.role;
+    const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), opts.role || undefined);
+    Object.assign(opts, authority?.access);
+    Object.assign(consent.opts, authority?.access);
+    const spec: ScopedLaunchSpec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: a.launch.cwd });
+    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv, ...consent.env };
+    return { spec, opts, continueSession, authority };
   }
 
   private async refreshRestartAccess(a: ManagedAgent, sessionId: string | undefined) {

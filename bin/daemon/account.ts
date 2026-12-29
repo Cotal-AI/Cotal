@@ -34,8 +34,13 @@ export function saveSignedOutIdp(home: string, idpUrl: string): string {
   writeSecretFileAtomic(file, JSON.stringify({ v: 1, idpUrl: normalized }));
   return normalized;
 }
-function clearSignedOutIdp(home: string): void {
+/** Also where a server didn't answer the sign-out: it isn't offered for the next sign-in then. With an address, only that one is forgotten,
+ *  and another one that is kept here is the answer. */
+export function clearSignedOutIdp(home: string, idpUrl?: string): string | undefined {
+  const kept = idpUrl === undefined ? undefined : readSignedOutIdp(home);
+  if (kept !== undefined && kept !== normalizeIdpUrl(idpUrl!)) return kept;
   rmSync(join(home, "daemon", "signed-out-account.json"), { force: true });
+  return undefined;
 }
 
 async function pauseAccountLogout(
@@ -164,9 +169,80 @@ function accountContext(context: AccountContext | undefined, read: () => string,
   if (context && context.recordError === recordError && context.state.machineId === machineId) return context;
   context?.abort.abort();
   if (recordError !== undefined) log(`daemon: account computer record unavailable: ${recordError}`);
-  const state: AccountComputerStatus = { mode: "account", hostSupport: "unknown", spaces: [],
-    ...(machineId !== undefined ? { machineId } : { message: COMPUTER_RECORD_UNAVAILABLE }) };
+  return freshAccountContext({ mode: "account", hostSupport: "unknown", spaces: [],
+    ...(machineId !== undefined ? { machineId } : { message: COMPUTER_RECORD_UNAVAILABLE }) }, recordError);
+}
+
+function freshAccountContext(state: AccountComputerStatus, recordError?: string): AccountContext {
   return { state, recordError, lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0 };
+}
+
+function accountPollCopy(reconciler: ReturnType<typeof createAccountReconciler>, contexts: ReadonlyMap<string, AccountContext>, log: (line: string) => void) {
+  const noteCloud = (context: AccountContext, next: string) => {
+    if (context.logged === next) return;
+    context.logged = next;
+    log(`daemon: account computer ${next}`);
+  };
+  const retried = (context: AccountContext) => ({ idpUrl: context.state.idpUrl, agentsRunning: agentsRunHere(reconciler, [...contexts].find(([, item]) => item === context)?.[0]) });
+  const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
+    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, retried(context), retryAfterMs, failure);
+    context.cloud = next.cloud;
+    context.state.cloud = next.cloud;
+    context.failures = next.failures;
+    context.retryAt = next.retryAt;
+    if (next.cloud.notice) context.state.message = next.cloud.notice;
+    delete context.state.reason;
+    noteCloud(context, next.logged);
+  };
+  const finishRetry = (context: AccountContext) => {
+    const next = clearAccountRetry(context.cloud);
+    context.failures = next.failures;
+    context.retryAt = next.retryAt;
+    context.cloud = undefined;
+    delete context.state.cloud;
+    delete context.state.reason;
+    if (next.logged) noteCloud(context, next.logged);
+  };
+  const requireSignIn = (context: AccountContext, reason?: "computer-removed") => {
+    const { logged, ...shown } = accountSignInRequired(reason);
+    delete context.state.reason;
+    delete context.state.cloud;
+    Object.assign(context.state, shown);
+    context.cloud = undefined;
+    context.failures = 0;
+    context.retryAt = 0;
+    noteCloud(context, logged);
+  };
+  return { noteCloud, retried, beginRetry, finishRetry, requireSignIn };
+}
+
+/** Refresh account display without issuing network requests, changing space custody or writing computer records. */
+function showSavedAccounts(home: string, name: string, saved: ReturnType<typeof savedAccounts>, paused: ReadonlySet<string>, contexts: Map<string, AccountContext>): boolean {
+  try {
+    const accounts = saved.read(paused).map(account => ({ account, session: loadIdpSession(home, account.idpUrl) }));
+    for (const [key, context] of contexts) {
+      if (accounts.some(({ account }) => account.ownerKey === key)) continue;
+      context.abort.abort();
+      contexts.delete(key);
+    }
+    for (const { account, session } of accounts) {
+      const context = contexts.get(account.ownerKey) ?? freshAccountContext({ mode: "account", hostSupport: "unknown", spaces: [] });
+      Object.assign(context.state, { idpUrl: account.idpUrl, sub: account.sub, label: session?.label, computer: name });
+      contexts.set(account.ownerKey, context);
+    }
+    return true;
+  } catch (error) { saved.threw(error); return false; }
+}
+
+/** Close admission while older polls settle, then refresh display before the caller answers. */
+async function settleSignInFileChange<T>(change: () => Promise<T>, pending: Promise<void> | undefined, tasks: ReadonlySet<Promise<void>>, refresh: () => void, release: () => void): Promise<T> {
+  try {
+    await pending;
+    await Promise.all([...tasks]);
+    const result = await change();
+    refresh();
+    return result;
+  } finally { release(); }
 }
 
 function distinctComputers(ordered: AccountContext[]): AccountContext[] {
@@ -262,46 +338,13 @@ export function createAccountComputer(home: string, version: string, reconciler:
   const tasks = new Set<Promise<void>>();
   let stopped = false;
   let paused = false;
+  let signInFileChanges = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let work: Promise<void> | undefined;
   const abort = new AbortController();
-  const noteCloud = (context: AccountContext, next: string) => {
-    if (context.logged === next) return;
-    context.logged = next;
-    log(`daemon: account computer ${next}`);
-  };
-  const retried = (context: AccountContext) => ({ idpUrl: context.state.idpUrl, agentsRunning: agentsRunHere(reconciler, [...contexts].find(([, item]) => item === context)?.[0]) });
-  const beginRetry = (context: AccountContext, reason: AccountCloudReason, retryAfterMs?: number, failure?: AccountReadFailure) => {
-    const next = noteAccountRetry(context.cloud, context.failures, Date.now(), reason, retried(context), retryAfterMs, failure);
-    context.cloud = next.cloud;
-    context.state.cloud = next.cloud;
-    context.failures = next.failures;
-    context.retryAt = next.retryAt;
-    if (next.cloud.notice) context.state.message = next.cloud.notice;
-    delete context.state.reason;
-    noteCloud(context, next.logged);
-  };
-  const finishRetry = (context: AccountContext) => {
-    const next = clearAccountRetry(context.cloud);
-    context.failures = next.failures;
-    context.retryAt = next.retryAt;
-    context.cloud = undefined;
-    delete context.state.cloud;
-    delete context.state.reason;
-    if (next.logged) noteCloud(context, next.logged);
-  };
-  const requireSignIn = (context: AccountContext, reason?: "computer-removed") => {
-    const { logged, ...shown } = accountSignInRequired(reason);
-    delete context.state.reason;
-    delete context.state.cloud;
-    Object.assign(context.state, shown);
-    context.cloud = undefined;
-    context.failures = 0;
-    context.retryAt = 0;
-    noteCloud(context, logged);
-  };
+  const { noteCloud, retried, beginRetry, finishRetry, requireSignIn } = accountPollCopy(reconciler, contexts, log);
   const tick = async (scheduled = false) => {
-    if (paused || stopped) return;
+    if (paused || stopped || signInFileChanges) return;
     void sample();
     const accounts = saved.read(pausedLogoutIdps);
     reconciler.retainAccounts(accounts.map(account => account.ownerKey));
@@ -344,7 +387,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   };
   const tickFailed = (error: unknown) => { if (!stopped && !saved.threw(error)) for (const context of contexts.values()) if (!context.recordError && context.state.mode === "account") beginRetry(context, "unreachable"); };
   function arm() {
-    if (stopped || paused) return;
+    if (stopped || paused || signInFileChanges) return;
     if (timer) clearTimeout(timer);
     const now = Date.now();
     const waits = saved.unread() ? [] : [...contexts.values()].flatMap(context => {
@@ -358,7 +401,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     timer.unref();
   }
   function run() {
-    if (stopped || paused || work) return;
+    if (stopped || paused || signInFileChanges || work) return;
     work = tick(true).catch(tickFailed).finally(() => {
       work = undefined;
       notify();
@@ -398,11 +441,22 @@ export function createAccountComputer(home: string, version: string, reconciler:
       return name;
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
-    signedIn(idpUrl?: string) {
+    /** Settle account polls before changing the sign-in file, then publish its saved accounts without polling their hosts. */
+    refreshAfterSignInFileChange<T>(change: () => Promise<T>): Promise<T> {
+      signInFileChanges++;
+      clearTimeout(timer);
+      return settleSignInFileChange(change, work, tasks, () => {
+        if (showSavedAccounts(home, name, saved, pausedLogoutIdps, contexts)) state = signedOutState();
+      }, () => {
+        signInFileChanges--;
+        arm();
+      });
+    },
+    signedIn(idpUrl?: string, forget = false) {
       if (idpUrl) {
-        signedOutIdp = saveSignedOutIdp(home, idpUrl);
+        signedOutIdp = forget ? clearSignedOutIdp(home, idpUrl) : saveSignedOutIdp(home, idpUrl);
         for (const [key, context] of contexts) {
-          if (context.state.idpUrl !== signedOutIdp) continue;
+          if (context.state.idpUrl !== normalizeIdpUrl(idpUrl)) continue;
           context.abort.abort(); contexts.delete(key);
         }
       } else {

@@ -15,6 +15,7 @@ import {
 } from "@cotal-ai/auth";
 import {
   acquireLock,
+  CommandFailure,
   COTAL_CLOUD_IDP,
   isCommandFailure,
   readMeshRegistry,
@@ -24,7 +25,7 @@ import {
   spaceSegment,
   type MeshEntry,
 } from "@cotal-ai/workspace";
-import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
+import { clearSignedOutIdp, saveSignedOutIdp, type createAccountComputer } from "./account.js";
 import { recordLogoutCleanup } from "./logout-cleanup.js";
 import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
@@ -36,6 +37,7 @@ import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js"
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { excludeLifetime } from "./lifetime.js";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { AgentsStillRun } from "./left-agents.js";
 import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, within, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import { encode, isAgentLifecycleUid, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type LogoutChange, type LogoutMode, type LogoutResult, type LogoutReview, type LogoutRunningAgent, type ReviewedLogout } from "./protocol.js";
@@ -43,6 +45,7 @@ import { createServiceConnections } from "./service.js";
 import { accessDenied, applyLogoutAccessPlan, planOwnedFileAccess, type AccessBlock, type FileAccessResult, type FileAccessTarget, type PlannedFileAccess } from "./logout-entry-permissions.js";
 
 import { classifyLogoutSessionReadError, logoutRetryCommand, LogoutLocalStateError, readLogoutLocalInputs, unusedBackupPath, withScopedCotalHome } from "./logout-local-inputs.js";
+import { deleteDamagedSignIn, INCOMPATIBLE_SIGN_IN, SIGN_IN_FILE_KEPT, readRecoverableSessionMap, signOutFileIssue } from "./logout-session-cache.js";
 export { assertLogoutDaemonDirectoryReadable, LogoutLocalStateError, unusedBackupPath } from "./logout-local-inputs.js";
 
 export { canFixOwnedEntryModeOnPlatform, fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
@@ -88,12 +91,12 @@ function accountOwnsLogoutSpace(owner: string | undefined, idp: string, savedOwn
   return entry?.mode === "user" && !!entry.userAuth?.idp.url && normalizeIdpUrl(entry.userAuth.idp.url) === idp;
 }
 
-function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): LogoutErrorEnvelope | undefined {
+function probeCurrentLogoutLocalStateFailure(home: string, normalized: string, serviceStopped = false): LogoutErrorEnvelope | undefined {
   let session: ReturnType<typeof loadIdpSession>;
   try {
     session = loadIdpSession(home, normalized);
   } catch (error) {
-    return sessionReadRefusal(home, error);
+    return sessionReadRefusal(home, error, serviceStopped);
   }
   let inputs: ReturnType<typeof readLogoutLocalInputs>;
   try {
@@ -163,23 +166,6 @@ function probeAccountManagerRecordFailure(
     if (recordFailure && (!blocked || recordFailure.detail?.fix !== "permissions")) return recordFailure;
   }
   return undefined;
-}
-
-function readRecoverableSessionMap(raw: string): { ver: 1; sessions: Record<string, IdpSession> } {
-  // Only restore missing closing delimiters. Never scan for fragments or drop an unrecognized row.
-  let value: unknown;
-  for (const suffix of ["", "}", "}}"] as const) {
-    try { value = JSON.parse(raw + suffix); break; } catch { /* incomplete document */ }
-  }
-  const file = value as { ver?: unknown; sessions?: unknown } | undefined;
-  if (file?.ver !== 1 || !file.sessions || typeof file.sessions !== "object" || Array.isArray(file.sessions)) throw new Error("cannot recover the sign-in store without losing other sign-ins");
-  for (const [key, value] of Object.entries(file.sessions)) {
-    const session = value as Partial<IdpSession> | undefined;
-    if (normalizeIdpUrl(key) !== key || !session || typeof session.token !== "string" || !session.token || !Number.isFinite(session.expiresAt)) {
-      throw new Error("cannot recover the sign-in store without losing other sign-ins");
-    }
-  }
-  return file as { ver: 1; sessions: Record<string, IdpSession> };
 }
 
 function planLocalIdpClear(home: string, normalized: string): { session?: IdpSession; clear: () => boolean } {
@@ -425,6 +411,7 @@ type LogoutScope = {
   home: string;
   normalized: string;
   mode: LogoutMode;
+  serviceStopped?: boolean;
   managers: LogoutManagers;
   services: ReturnType<typeof createServiceConnections>;
   reconciler?: ReturnType<typeof createAccountReconciler>;
@@ -436,8 +423,10 @@ function logoutMode({ localOnly, local }: { localOnly?: boolean; local?: boolean
   return localOnly ? "local-only" : local ? "local" : "ordinary";
 }
 
-function sessionReadRefusal(home: string, error: unknown): LogoutErrorEnvelope {
+function sessionReadRefusal(home: string, error: unknown, serviceStopped = false): LogoutErrorEnvelope {
   const { message, detail } = classifyLogoutSessionReadError(home, error);
+  const issue = serviceStopped || detail.fix === "permissions" ? undefined : signOutFileIssue(home);
+  if (issue) return { code: "SCHEMA_INVALID", outcome: "refused", message: issue.kind === "incompatible" ? INCOMPATIBLE_SIGN_IN : "Cotal can't sign you out, because your saved sign-in is damaged.", detail: { file: "session", signInFile: issue } };
   return { code: "SCHEMA_INVALID", outcome: "refused", message, detail };
 }
 
@@ -459,15 +448,15 @@ type LogoutReviewOutcome = { ok: true; result: LogoutReview } | { ok: false; err
 type LogoutReviewObservation = ({ ok: true; result: LogoutReview; session?: IdpSession; localPlan?: ReturnType<typeof planLocalIdpClear> }) | Extract<LogoutReviewOutcome, { ok: false }>;
 
 async function makeLogoutReview(scope: LogoutScope): Promise<LogoutReviewObservation> {
-  const { home, normalized, mode, managers } = scope;
+  const { home, normalized, mode, managers, serviceStopped } = scope;
   let session: IdpSession | undefined;
   let localPlan: ReturnType<typeof planLocalIdpClear> | undefined;
   if (mode === "local-only") {
     try { localPlan = planLocalIdpClear(home, normalized); session = localPlan.session; }
-    catch { return localOnlyFailure("Cotal couldn't read this account's saved sign-in without risking other sign-ins.", []); }
+    catch (error) { return localSessionReadRefusal(home, error, serviceStopped); }
   } else {
     try { session = loadIdpSession(home, normalized); }
-    catch (error) { return { ok: false, error: sessionReadRefusal(home, error) }; }
+    catch (error) { return { ok: false, error: sessionReadRefusal(home, error, serviceStopped) }; }
   }
   if (session && (typeof session.sub !== "string" || !session.sub)) return { ok: false, error: {
     code: "SCHEMA_INVALID", outcome: "refused", message: "This saved sign-in is from an older version of Cotal and doesn't say which account it belongs to. Sign in again, then sign out. Nothing was stopped or signed out.",
@@ -494,11 +483,11 @@ export async function reviewAgentRows(spaces: string[], managers: LogoutScope["m
   // A list that couldn't be read says nothing about any space.
   if (!rows) return spaces.map(space => ({ space, agents: null }));
   const inventory = new Map(rows.map(row => [row.space, row]));
-  return spaces.map(space => {
+  return Promise.all(spaces.map(async space => {
     const row = inventory.get(space);
     const state = managers.status(space).state;
     const agents: NonNullable<LogoutReview["spaces"][number]["agents"]> = [];
-    if (state === "starting" || state === "restarting" || row?.state === "unreadable" || (!row && (managers.hasLiveChild(space) || state === "answering"))) return { space, agents: null };
+    if (state === "starting" || state === "restarting" || row?.state === "unreadable" || (!row && (managers.hasLiveChild(space) || state === "answering" || await managers.agentsLeft(space)))) return { space, agents: null };
     const seen = new Set<string>();
     for (const agent of row?.agents ?? []) {
       if (agent.state !== "running") continue;
@@ -508,7 +497,7 @@ export async function reviewAgentRows(spaces: string[], managers: LogoutScope["m
       agents.push({ id, name: agent.name, application: agent.application });
     }
     return { space, agents };
-  });
+  }));
 }
 
 function logoutInspectionRefusal(normalized: string, error: unknown): LogoutErrorEnvelope {
@@ -549,7 +538,7 @@ async function compareLogoutReview(scope: LogoutScope, reviewed: ReviewedLogout)
 export async function readDaemonLogoutReview(opts: Omit<LogoutScope, "normalized" | "mode"> & { idp: string; local?: boolean; localOnly?: boolean }): Promise<LogoutReviewOutcome> {
   const scope = { ...opts, normalized: normalizeIdpUrl(opts.idp), mode: logoutMode(opts) };
   const read = async (): Promise<LogoutReviewOutcome> => {
-    if (opts.localOnly && !probeCurrentLogoutLocalStateFailure(opts.home, scope.normalized)) return localOnlyStateChanged();
+    if (opts.localOnly && !probeCurrentLogoutLocalStateFailure(opts.home, scope.normalized, opts.serviceStopped)) return localOnlyStateChanged();
     const outcome = await makeLogoutReview(scope);
     if (!outcome.ok) return { ok: false, error: withLogoutAccess(opts.home, scope.normalized, outcome.error) };
     const tooLarge = reviewTooLarge(outcome.result);
@@ -689,6 +678,7 @@ async function disconnectSpacesForLogout(
     spaces = fresh.result.spaces.map(row => row.space);
     if (spaces.some(space => !preflighted.has(space))) return reviewChanged(fresh.result);
   }
+  const stillRun = new Map<string, AgentsStillRun>();
   for (const space of spaces) {
     const remaining = spaces.filter(s => s !== space && !disconnectedSpaces.includes(s));
     const remainNote = () => [
@@ -709,7 +699,11 @@ async function disconnectSpacesForLogout(
     const spaceAgents = preAgents.get(space) ?? [];
     let mgrOut: Awaited<ReturnType<typeof managers.disconnect>>;
     try {
-      mgrOut = await managers.disconnect(space, { account: true, local: here.has(space) || limit?.aborted === true, limit });
+      mgrOut = await managers.disconnect(space, { account: true, local: here.has(space) || limit?.aborted === true, limit }).catch(error => {
+        if (!(error instanceof AgentsStillRun)) throw error;
+        stillRun.set(space, error);
+        return undefined;
+      });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const remedy = adaptRemedyForDaemonState(error instanceof HostedManagerRefusal ? error.remedy : undefined, normalized, serviceStopped);
@@ -729,7 +723,7 @@ async function disconnectSpacesForLogout(
     } else if (mgrOut?.registrationMayStay) {
       skippedManagerServices.push({ space, text: `${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)` });
     }
-    if (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined) {
+    if (!stillRun.has(space) && (afterManager.state !== "stopped" || afterManager.registrationCleanup !== undefined)) {
       const raw = afterManager.reason ?? `Manager cleanup ${afterManager.registrationCleanup ?? afterManager.state}`;
       const remedy = adaptRemedyForDaemonState(afterManager.next, normalized, serviceStopped);
       return {
@@ -757,9 +751,23 @@ async function disconnectSpacesForLogout(
         };
       }
     }
-    if (hadManager || hadService) disconnectedSpaces.push(space);
+    if ((hadManager || hadService) && !stillRun.has(space)) disconnectedSpaces.push(space);
   }
-  return undefined;
+  return agentsStillRun(stillRun, disconnectedSpaces, stoppedAgents, normalized, serviceStopped);
+}
+
+/** Every space was left, and in these the agents aren't known to have ended. The sign-in stays for another try. */
+function agentsStillRun(spaces: ReadonlyMap<string, AgentsStillRun>, disconnectedSpaces: readonly string[], stoppedAgents: LogoutRunningAgent[], normalized: string, serviceStopped: boolean): LogoutErrorEnvelope | undefined {
+  const [first] = spaces;
+  if (!first) return undefined;
+  const remedy = adaptRemedyForDaemonState(first[1].remedy, normalized, serviceStopped);
+  return {
+    code: "MANAGER_UNAVAILABLE",
+    outcome: "refused",
+    message: `disconnecting ${[...spaces].map(([space, { message }]) => `${space} did not finish (${message})`).join(", and ")}. Sign-out stopped (${disconnectedSpaces.length ? `already disconnected: ${disconnectedSpaces.join(", ")}, ` : ""}your sign-in was kept)`,
+    ...(remedy ? { remedy } : {}),
+    detail: { failedSpace: first[0], stillConnectedSpaces: [], stoppedAgents, rawReason: stripCommandLine(first[1].message) },
+  };
 }
 
 type DaemonLogoutOutcome = { ok: true; result: LogoutResult } | { ok: false; error: LogoutErrorEnvelope };
@@ -804,6 +812,7 @@ async function disconnectLocalLogoutSpaces(opts: {
   skipped: string[];
 }): Promise<void> {
   const { home, spaces, managers, services, disconnected, skipped } = opts;
+  const stillRun: string[] = [];
   for (const space of spaces) {
     const dir = join(home, "daemon", spaceSegment(space));
     const artifacts = ["manager-host.json", "manager-cleanup.json", "manager-refusal.json", "service-connect.json", "service-store", "register-request.json", "service-identity.json"];
@@ -812,7 +821,11 @@ async function disconnectLocalLogoutSpaces(opts: {
     const service = hasServiceArtifacts(home, space, services);
     try {
       if (child || present.some(name => name.startsWith("manager-"))) {
-        const out = await managers.disconnect(space, { account: true, local: true });
+        const out = await managers.disconnect(space, { account: true, local: true }).catch(error => {
+          if (!(error instanceof AgentsStillRun)) throw error;
+          stillRun.push(`${space}: ${error.message}`);
+          return undefined;
+        });
         if (out?.skippedRemoteInstanceId) skipped.push(`${space}: local Manager stopped; its remote registration was not removed`);
         else if (out?.registrationMayStay) skipped.push(`${space}: local Manager stopped; remote registration may stay at the space authority (instance not known on this computer)`);
       }
@@ -823,6 +836,7 @@ async function disconnectLocalLogoutSpaces(opts: {
     }
     if (child || present.length || service) disconnected.push(space);
   }
+  if (stillRun.length) throw new AgentsStillRun("MANAGER_UNAVAILABLE", stillRun.join("; "), "sign out again");
 }
 
 function localOnlyFailure(message: string, disconnectedSpaces: readonly string[], changed = false): { ok: false; error: LogoutErrorEnvelope } {
@@ -839,10 +853,19 @@ function localOnlyFailure(message: string, disconnectedSpaces: readonly string[]
   };
 }
 
+function localSessionReadRefusal(home: string, error: unknown, serviceStopped = false) {
+  if (!serviceStopped) {
+    const refusal = sessionReadRefusal(home, error);
+    if (refusal.detail?.signInFile) return { ok: false as const, error: refusal };
+  }
+  return localOnlyFailure("Cotal couldn't read this account's saved sign-in without risking other sign-ins.", []);
+}
+
 async function performLocalOnlyLogoutSteps(opts: {
   home: string;
   normalized: string;
   stopAgents: boolean;
+  serviceStopped?: boolean;
   reviewed?: ReviewedLogout;
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
@@ -860,15 +883,15 @@ async function performLocalOnlyLogoutSteps(opts: {
   | { ok: false; error: LogoutErrorEnvelope }
 > {
   const { home, normalized, stopAgents, managers, services, reconciler } = opts;
-  if (!probeCurrentLogoutLocalStateFailure(home, normalized)) return localOnlyStateChanged();
+  if (!probeCurrentLogoutLocalStateFailure(home, normalized, opts.serviceStopped)) return localOnlyStateChanged();
   let plan: ReturnType<typeof planLocalIdpClear>;
   try { plan = planLocalIdpClear(home, normalized); }
-  catch { return localOnlyFailure("Cotal couldn't read this account's saved sign-in without risking other sign-ins.", []); }
+  catch (error) { return localSessionReadRefusal(home, error, opts.serviceStopped); }
   const disconnectedSpaces: string[] = [];
   const skippedServices: string[] = [];
   let targetSpaces: string[] = [];
   try {
-    const scope = { home, normalized, mode: "local-only" as const, managers, services, reconciler };
+    const scope = { home, normalized, mode: "local-only" as const, managers, services, reconciler, serviceStopped: opts.serviceStopped };
     if (opts.reviewed) {
       const fresh = await compareLogoutReview(scope, opts.reviewed);
       if (!fresh.ok) return fresh;
@@ -882,8 +905,9 @@ async function performLocalOnlyLogoutSteps(opts: {
       if (refusal) return { ok: false, error: refusal };
     }
     await disconnectLocalLogoutSpaces({ home, spaces: targetSpaces, managers, services, disconnected: disconnectedSpaces, skipped: skippedServices });
-  } catch {
-    return localOnlyFailure("Cotal couldn't finish disconnecting your spaces, so it kept your saved sign-in.", disconnectedSpaces);
+  } catch (error) {
+    const why = error instanceof AgentsStillRun ? ` (${error.message})` : "";
+    return localOnlyFailure(`Cotal couldn't finish disconnecting your spaces${why}, so it kept your saved sign-in.`, disconnectedSpaces);
   }
   const { session } = plan;
   const sub = session?.sub;
@@ -962,6 +986,13 @@ async function executeLocalOnlyDaemonLogout(opts: {
   }
 }
 
+/** What a sign-out left open at the spaces, for the window's sentence about it. */
+type LeftOpen = Pick<Extract<LogoutResult, { readonly localLoginCleared: boolean }>, "unconfirmedSpaces" | "unconfirmedConversations" | "conversationCheck"> & { readonly conversationCleanupRetried?: true };
+const leftOpen = ({ unconfirmedSpaces, unconfirmedConversations, conversationCheck, conversationCleanupRetried }: LeftOpen): Record<string, unknown> => ({
+  ...(unconfirmedSpaces ? { unconfirmedSpaces } : {}), ...(unconfirmedConversations ? { unconfirmedConversations } : {}),
+  ...(conversationCheck ? { conversationCheck } : {}), ...(conversationCleanupRetried ? { conversationCleanupRetried } : {}),
+});
+
 async function finalizeDaemonIdpSignOut(opts: {
   home: string;
   normalized: string;
@@ -969,6 +1000,8 @@ async function finalizeDaemonIdpSignOut(opts: {
   owner: string | undefined;
   sub?: string;
   finishHere?: AbortSignal;
+  /** A Manager of this sign-in may go on in a space nobody was asked about, so only the server's word makes this sign-out whole. */
+  managerLeft: boolean;
   onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
@@ -983,10 +1016,12 @@ async function finalizeDaemonIdpSignOut(opts: {
   try {
     if (!local) registerConversationSignOut();
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, finishHere: opts.finishHere, onConversationCleanup: opts.onConversationCleanup }));
-    if ("localLogin" in result) account.signedIn();
+    if (opts.managerLeft && "skippedServices" in result && !result.serverRevoked && result.localLoginCleared)
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but a Manager of this sign-in may still run on this computer; the provider did not confirm the sign-out", { target: { idp: normalized }, native: { detail: result }, changed: [{ kind: "local-login", idp: normalized, cleared: true }] });
+    if ("localLogin" in result) account.signedIn(opts.finishHere && normalized, Boolean(opts.finishHere));
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
-      account.signedIn(normalized);
+      account.signedIn(normalized, !local && !result.serverRevoked);
     }
     notifyStatusWatchers();
     if ("skippedServices" in result) {
@@ -1023,7 +1058,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           catch { /* The sign-in is already cleared even if the repair record cannot be written. */ }
         }
         if (owner) reconciler.logoutOwner(owner);
-        account.signedIn(normalized);
+        account.signedIn(normalized, !local && !changed.some(change => change.kind === "idp-session"));
       }
       notifyStatusWatchers();
       return {
@@ -1034,6 +1069,7 @@ async function finalizeDaemonIdpSignOut(opts: {
           ...(error.remedy ? { remedy: error.remedy } : {}),
           outcome: error.outcome,
           ...(changed.length ? { changed } : {}),
+          ...(opts.finishHere && error.code === "OPERATION_PARTIAL" ? { detail: leftOpen({ ...(error.native?.detail as Partial<LeftOpen> | undefined), ...unconfirmed }) } : {}),
         },
       };
     }
@@ -1048,6 +1084,16 @@ async function finalizeDaemonIdpSignOut(opts: {
   }
 }
 
+async function removeDamagedSignIn(home: string, digest: string): Promise<DaemonLogoutOutcome> {
+  try {
+    const outcome = await deleteDamagedSignIn(home, digest);
+    if (outcome === "incompatible") return { ok: false, error: { code: "SCHEMA_INVALID", outcome: "refused", message: INCOMPATIBLE_SIGN_IN, detail: { file: "session", signInFile: { kind: "incompatible" } } } };
+    return { ok: true, result: { kind: "logout", damagedSession: outcome, serverRevoked: false } };
+  } catch {
+    return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: SIGN_IN_FILE_KEPT, detail: { damagedSessionKept: true } } };
+  }
+}
+
 export async function runDaemonLogout(opts: {
   home: string;
   idp: string;
@@ -1058,16 +1104,24 @@ export async function runDaemonLogout(opts: {
   localOnly?: boolean;
   /** The person's sign-out in the app ends here, also where the account's server doesn't confirm it. */
   finishHere?: boolean;
+  deleteDamagedSession?: string;
   serviceStopped?: boolean;
   onConversationCleanup?: () => void;
   managers: LogoutManagers;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
-  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn">;
+  account: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> & Partial<Pick<ReturnType<typeof createAccountComputer>, "refreshAfterSignInFileChange">>;
   notifyStatusWatchers: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const consentError = logoutConsentRefusal(opts);
   if (consentError) return { ok: false, error: consentError };
+  if (opts.deleteDamagedSession !== undefined) {
+    const digest = opts.deleteDamagedSession;
+    if (!opts.account.refreshAfterSignInFileChange) return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Start the background service and try again." } };
+    const result = await opts.account.refreshAfterSignInFileChange(() => opts.reconciler.serial(() => removeDamagedSignIn(opts.home, digest)));
+    opts.notifyStatusWatchers();
+    return result;
+  }
   const { home, idp, local = false, stopAgents = false, reviewed, localOnly = false, serviceStopped = false, managers, services, reconciler, account, notifyStatusWatchers } = opts;
   const normalized = normalizeIdpUrl(idp);
   if (localOnly) {
@@ -1080,10 +1134,10 @@ export async function runDaemonLogout(opts: {
     try {
       session = loadIdpSession(home, normalized);
     } catch (error) {
-      return { ok: false, error: sessionReadRefusal(home, error) };
+      return { ok: false, error: sessionReadRefusal(home, error, serviceStopped) };
     }
 
-    const scope = { home, normalized, mode: logoutMode(opts), reconciler, managers, services };
+    const scope = { home, normalized, mode: logoutMode(opts), reconciler, managers, services, serviceStopped };
     let spaces: string[];
     try {
       spaces = await logoutSpaces(scope, session);
@@ -1100,10 +1154,9 @@ export async function runDaemonLogout(opts: {
     const limit = opts.finishHere && !local ? AbortSignal.timeout(SPACES_LIMIT_MS) : undefined;
     const finish = async () => {
       const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-      // A Manager of this sign-in in a space that nobody was asked about needs the server's word, as it does for `--local`.
-      const asked = limit && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
-        .then(left => left.every(space => disconnectedSpaces.includes(space)), () => false);
-      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: asked ? limit : undefined, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
+      const managerLeft = limit !== undefined && await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)
+        .then(spaces => spaces.some(space => !disconnectedSpaces.includes(space)), () => true);
+      return finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, finishHere: limit, managerLeft, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
     };
     if (!spaces.length && reviewed) return await reconciler.serial(async () => {
       const fresh = await compareLogoutReview(scope, reviewed);
@@ -1209,7 +1262,7 @@ async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, n
   try {
     try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
     catch (error) { if (!(error instanceof DamagedAccountSpaceState)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
-    const run = () => performLocalOnlyLogoutSteps({ home, normalized, stopAgents: consent.stopAgents === true, reviewed: consent.reviewed, managers, services, reconciler });
+    const run = () => performLocalOnlyLogoutSteps({ home, normalized, stopAgents: consent.stopAgents === true, reviewed: consent.reviewed, managers, services, reconciler, serviceStopped: true });
     const step = await (reconciler ? reconciler.serial(run) : run());
     if (!step.ok) return step;
     try {
@@ -1256,7 +1309,7 @@ export async function runStoppedDaemonLogout(opts: {
     try {
       loadIdpSession(home, normalized);
     } catch (error) {
-      return { ok: false, error: sessionReadRefusal(home, error) };
+      return { ok: false, error: sessionReadRefusal(home, error, true) };
     }
     try {
       readLogoutLocalInputs(home, normalized);
@@ -1322,7 +1375,7 @@ export async function runStoppedDaemonLogout(opts: {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
         beginLogout: async () => () => {},
-        signedIn: (signedOutIdp?: string) => { if (signedOutIdp) { try { saveSignedOutIdp(home, signedOutIdp); } catch {} } },
+        signedIn: (signedOutIdp, forget) => { if (signedOutIdp) { try { if (forget) clearSignedOutIdp(home, signedOutIdp); else saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
       return await runDaemonLogout({ home, idp: normalized, local, stopAgents, reviewed, finishHere: opts.finishHere, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {
@@ -1351,7 +1404,7 @@ export async function readStoppedDaemonLogoutReview(opts: {
   const normalized = normalizeIdpUrl(opts.idp);
   if (!opts.localOnly) {
     try { loadIdpSession(home, normalized); }
-    catch (error) { return { ok: false, error: withLogoutAccess(home, normalized, sessionReadRefusal(home, error)) }; }
+    catch (error) { return { ok: false, error: withLogoutAccess(home, normalized, sessionReadRefusal(home, error, true)) }; }
     try { readLogoutLocalInputs(home, normalized); }
     catch (error) { return { ok: false, error: withLogoutAccess(home, normalized, logoutInspectionRefusal(normalized, error)) }; }
   }
@@ -1373,7 +1426,7 @@ export async function readStoppedDaemonLogoutReview(opts: {
       let reconciler: LogoutScope["reconciler"];
       try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
       catch (error) { if (!opts.localOnly || !(error instanceof DamagedAccountSpaceState)) throw error; }
-      outcome = await readDaemonLogoutReview({ ...opts, managers, services, reconciler });
+      outcome = await readDaemonLogoutReview({ ...opts, managers, services, reconciler, serviceStopped: true });
     } finally {
       await managers.close();
       await services.close();

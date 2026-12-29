@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createSpaceAuth, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type Connector, type LaunchSpec, type Runtime, type RuntimeProvider } from "@cotal-ai/core";
+import { opencodeConnector } from "@cotal-ai/connector-opencode";
+import { createSpaceAuth, discardLaunchArtifacts, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity, registry, setupSpaceStreams, type Connector, type LaunchSpec, type Runtime, type RuntimeProvider } from "@cotal-ai/core";
 import { controlEndpoint } from "@cotal-ai/connector-core";
-import { GRACE_MS, probeWorkScopes, processStatFields } from "@cotal-ai/seat";
+import { GRACE_MS, identityVerdict, probeWorkScopes, processStatFields, readRecord, recordPath as custodyRecordPath } from "@cotal-ai/seat";
 import { authDir, bootIdentity, defaultStartToken, isBootIdentity, probeLiveness, processGroupMembers, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
-import { observedCustodyExit } from "../src/runtime/custodial-pty.js";
+import { CustodialPtyRuntime, observedCustodyExit } from "../src/runtime/custodial-pty.js";
 import { preValidateWakeAuthority } from "../src/sleep-relaunch.js";
 import { ChangedRetainedAuthority } from "../src/preserved-resume.js";
-import { checkSeatRecordLaunch, readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, seatRecordPath, type AsleepSeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, readReleasedSeatReference, readSeatRecord, removeReleasedSeatReference, seatRecordPath, type AsleepSeatRecord, type SeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "../src/resume.js";
 import { spawnHeadless } from "../src/runtime/headless.js";
 import type { AsleepSeatEntry } from "../src/sleep.js";
 import { createRuntime } from "../src/runtime/index.js";
@@ -33,7 +35,7 @@ const unscopedRuntime = "unscoped-fixture";
 const recordingRuntime = "recording-fixture";
 const failedStarts = new Set<string>();
 const startRecords = new Map<string, boolean>();
-const launches: { reopen?: string; continue?: string; notice?: string }[] = [];
+const launches: { name: string; reopen?: string; continue?: string; notice?: string; permission?: unknown; renderedPermission?: string; cwd?: string }[] = [];
 const controlDirs: string[] = [];
 const failedReopens = new Set<string>();
 const refusedReopens = new Set<string>();
@@ -122,7 +124,8 @@ const fixture: Connector = {
       if (existing !== session) throw new Error(`conversation ${session} is missing`);
     } else writeFileSync(saved, session);
     const notice = opts.configPath ? readFileSync(opts.configPath, "utf8") : undefined;
-    launches.push({ reopen: opts.reopenSession, continue: opts.continueSession, notice });
+    launches.push({ name: opts.name, reopen: opts.reopenSession, continue: opts.continueSession, notice,
+      permission: opts.launchOptions?.permission });
     const headless = opts.name.startsWith("headless-");
     const detached = opts.name.startsWith("scoped-");
     return { command: process.execPath, args: ["--input-type=module", "-e", child], control, sessionStatePath: state,
@@ -140,6 +143,19 @@ const fixture: Connector = {
   },
 };
 registry.register(fixture);
+registry.unregister("connector", "opencode");
+// Render the real OpenCode config, then run only the fixture's session process.
+const openCodeFixture: Connector = { ...fixture, name: "opencode", buildLaunch(opts) {
+  const fixtureSpec = fixture.buildLaunch(opts);
+  if (opts.validateOnly || opts.name !== "boot-inline-permission") return fixtureSpec;
+  const nativeSpec = opencodeConnector.buildLaunch(opts);
+  try {
+    const config = JSON.parse(nativeSpec.env!.OPENCODE_CONFIG_CONTENT!) as { agent: { cotal: { permission: unknown } } };
+    Object.assign(launches.at(-1)!, { renderedPermission: JSON.stringify(config.agent.cotal.permission), cwd: opts.cwd });
+  } finally { discardLaunchArtifacts(nativeSpec.artifacts); }
+  return fixtureSpec;
+} };
+registry.register(openCodeFixture);
 const noReopen: Connector = { ...fixture, name: "no-reopen-fixture", supportsSessionReopen: false };
 registry.register(noReopen);
 const noScope: RuntimeProvider = { kind: "runtime", name: unscopedRuntime, available: () => true, create: () => {
@@ -177,6 +193,7 @@ let recordPath = (_name: string): string => { throw new Error("the fixture has n
 
 class TestManager extends Manager {
   row(name: string) { return this.list().find((row) => row.name === name); }
+  agentRunning(name: string) { return this.agents.get(name)?.handle.status() === "running"; }
   despawn(name: string, graceful = true) { return this["opStop"]({ name, graceful }, "owner", true); }
   forget(name: string) { this.agents.delete(name); }
   agent(name: string) { const agent = this.agents.get(name); assert.ok(agent); return agent; }
@@ -328,6 +345,17 @@ async function checkHeadlessHandover(manager: TestManager, root: string, tracked
 
 type RestartManager = (whileAway?: () => Promise<unknown>, runtime?: Runtime) => Promise<TestManager>;
 
+async function observeBoot<T>(startManager: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
+  const logs: string[] = [];
+  const original = console.error;
+  const log = mock.method(console, "error", (...args: unknown[]) => {
+    logs.push(args.join(" "));
+    original(...args);
+  });
+  try { return { result: await startManager(), logs }; }
+  finally { log.mock.restore(); }
+}
+
 /** A start leaves a record only for a run that can be started again, and none for a run that never began. */
 async function checkStartRecords(manager: TestManager, root: string, space: string): Promise<void> {
   const name = "failed-start";
@@ -370,13 +398,16 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
   const successor = new TestManager({ space, servers, runtime: "pty", workspaceRoot: root });
   const instanceId = mintLifecycleUid();
   Object.assign(successor["startState"], { userMode: true, managerInstanceId: instanceId, auth: manager["startState"].auth });
-  successor["inventoryReferenceError"] = () => undefined; // The template's credential file went with it.
+  // The template's credential files went with it; keep the real launch-option check.
+  successor["inventoryReferenceError"] = (agent) => successor["preservationComponent"].inventoryRelaunchError(agent);
   const running = { version: 1, sessionId: "saved", status: "running" }, asked: string[] = [];
-  const cells: { name: string; state?: object; harness: string; authority?: Error; kept: boolean }[] = [
+  const cells: { name: string; state?: object; harness: string; authority?: Error; unresolvedLaunchOptionKeys?: string[]; kept: boolean }[] = [
     { name: "boot-quit", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: false },
     { name: "boot-no-state", state: undefined, harness: connector, kept: false },
     { name: "boot-harness-away", state: running, harness: "missing-fixture", kept: true },
     { name: "boot-revoked", state: running, harness: connector, authority: new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed"), kept: false },
+    { name: "boot-signed-out", state: running, harness: connector, authority: new EpEnvelopeError("unauthenticated", "the sign-in ended", undefined, "not-executed"), kept: true },
+    { name: "boot-permission-map", state: running, harness: connector, unresolvedLaunchOptionKeys: ["permission"], kept: false },
     { name: "boot-other-rights", state: running, harness: connector, kept: true },
     // The adoption of a released seat ends its process and its lifecycle, and it finds both through these records.
     { name: "boot-released", state: { version: 1, sessionId: "saved", status: "quit" }, harness: connector, kept: true },
@@ -390,26 +421,35 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     throw new Error(`${agent.name}: ${cause.message}`, { cause });
   };
   const credential = template.agent.identity.credential;
-  for (const { name, state, harness } of cells) {
+  for (const { name, state, harness, unresolvedLaunchOptionKeys } of cells) {
     const lifecycleUid = mintLifecycleUid();
     const sessionStatePath = join(root, `${lifecycleUid}.json`);
     if (state) writeFileSync(sessionStatePath, JSON.stringify(state));
     writeSeatRecord(root, {
       version: "cotal-seat-record/v1", instanceId, crashes: [], launchBoot: differentBoot(bootIdentity()!), launchHost: processHost(),
-      agent: { ...template.agent, name, launch: { ...template.agent.launch, connector: harness, sessionId: "saved", sessionStatePath },
+      agent: { ...template.agent, name, launch: { ...template.agent.launch, connector: harness, sessionId: "saved", sessionStatePath, unresolvedLaunchOptionKeys },
         identity: { mode: "user", owner: "u_fixture", actor: "fixture", lifecycleUid, actorToken: credential, sentinelCredential: credential,
           health: { kind: "file", path: credential.path } } },
     });
     assert.throws(() => checkSeatRecordLaunch(root, space, name), /different live lifecycle/);
     if (name === "boot-released") writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid, kind: "pty", id: "0".repeat(32) });
   }
-  await successor["sleepComponent"].recoverBootSleepers();
+  const launchCount = launches.length;
+  const { logs } = await observeBoot(() => successor["sleepComponent"].recoverBootSleepers());
+  for (const [name, reason] of [["boot-revoked", "the retained agent grant was revoked"], ["boot-signed-out", "the sign-in ended"]] as const) {
+    const reports = logs.filter((line) => line.startsWith(`! ${name}:`) && line.includes(reason));
+    assert.equal(reports.length, 1, `${name}: expected one boot report for denied authority`);
+    assert.equal(successor.agentRunning(name), false, `${name}: denied authority started an agent`);
+  }
+  assert.equal(logs.filter((line) => line === "! boot-permission-map: not kept after host restart: imperative launch options have no non-secret durable source (permission)").length,
+    1, "boot-permission-map: expected one report for the unreplayable permission map");
+  assert.equal(launches.length, launchCount, "a boot refusal launched a connector");
   const released = readSeatRecord(root, space, "boot-released");
   assert.ok(released);
   assert.equal(await successor["sleepComponent"].recoverStoppedLaunch(released), false);
   assert.equal(readReleasedSeatReference(root, space, "boot-released")?.lifecycleUid, released.agent.identity.lifecycleUid);
   removeReleasedSeatReference(root, space, "boot-released", released.agent.identity.lifecycleUid);
-  assert.deepEqual(asked.sort(), ["boot-other-rights", "boot-revoked"]);
+  assert.deepEqual(asked.sort(), ["boot-other-rights", "boot-revoked", "boot-signed-out"]);
   assert.deepEqual(readSeatRecord(root, space, "boot-other-rights")?.agent.launch.capabilities, ["artifacts"]);
   // No authority answered when these runs ended, so their records name no deadline. The Manager's own limit still holds.
   successor["validateRetainedAuthority"] = async () => ({ rootExpiresAt: Date.now() + 400 * 86_400_000 }) as never;
@@ -431,7 +471,8 @@ async function checkBootRecordsThatCannotStart(manager: TestManager, root: strin
     if (!kept) checkSeatRecordLaunch(root, space, name);
     else {
       // Every start asks this first, whoever the caller is.
-      assert.throws(() => checkSeatRecordLaunch(root, space, name), name === "boot-other-rights" ? /asleep seat/ : /different live lifecycle/, name);
+      const asleep = name === "boot-other-rights" || name === "boot-signed-out";
+      assert.throws(() => checkSeatRecordLaunch(root, space, name), asleep ? /asleep seat/ : /different live lifecycle/, name);
       rmSync(seatRecordPath(root, space, name));
     }
   }
@@ -720,6 +761,175 @@ async function checkBootWake(manager: TestManager, root: string, space: string, 
   assert.ok(woke.ok, JSON.stringify(woke));
   assert.equal(manager.row(name)?.lifecycleUid, first.uid);
   assert.equal((woke.data as { sessionId: string }).sessionId, first.session);
+}
+
+async function checkInlinePermissionAfterHostRestart(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<void> {
+  const name = "boot-inline-permission";
+  // OpenCode matches the last applicable rule. Use a wildcard followed by a narrower rule.
+  const permission = { "*": "deny", bash: { "*": "deny", "git status*": "allow" } };
+  const cwd = join(root, "inline-work");
+  mkdirSync(cwd);
+  const nativeConfig = join(cwd, "opencode.json");
+  writeFileSync(nativeConfig, JSON.stringify({ permission: { read: "allow" } }));
+  const started = await manager.startAgent({ name, agent: "opencode", runtime: "pty", cwd, events: false,
+    persona: { prompt: "Work." }, launchOptions: { permission } });
+  assert.ok(started.ok, JSON.stringify(started));
+  const live = readSeatRecord(root, space, name);
+  assert.ok(live?.state === "live" && live.launchBoot && live.launchHost && live.agent.launch.sessionId && live.agent.launch.sessionStatePath);
+  const { agent, instanceId } = live;
+  const sessionId = agent.launch.sessionId;
+  assert.equal(agent.launch.source.kind, "inline");
+  assert.equal(agent.launch.cwd, cwd);
+  assert.deepEqual(agent.launch.unresolvedLaunchOptionKeys, ["permission"]);
+  const first = launches.at(-1)!;
+  assert.equal(first.renderedPermission, JSON.stringify(permission));
+  const pid = manager.agent(name).handle.pid;
+  assert.ok(pid);
+  const child = agentPid(agent.launch.sessionStatePath!);
+  manager.forget(name);
+  process.kill(child, "SIGKILL");
+  await until(() => probeLiveness(pid) === "dead" && probeLiveness(child) === "dead" ? true : undefined);
+  writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, agent, crashes: live.crashes,
+    launchBoot: differentBoot(live.launchBoot), launchHost: live.launchHost });
+  const count = launches.length;
+  const successor = await restart();
+  await successor["staticLifecycle"].startupRecovery;
+  assert.equal(launches.length, count, `${name}: host boot launched a connector without wake`);
+  const stopped = readSeatRecord(root, space, name);
+  assert.equal(stopped?.state, "asleep", `${name}: inline OpenCode permission map did not survive host restart as an asleep seat`);
+  assert.equal(stopped?.agent.identity.lifecycleUid, agent.identity.lifecycleUid);
+  assert.equal(stopped?.agent.launch.sessionId, sessionId);
+  assert.ok(stopped?.version === "cotal-seat-record/v2" && stopped.state === "asleep" && stopped.sleep);
+  await checkInlinePermissionWakeRefusals(successor, stopped.agent);
+  const currentConfig = JSON.stringify({ permission: { read: "deny" } });
+  writeFileSync(nativeConfig, currentConfig);
+  const woke = await successor.wake(name);
+  assert.ok(woke.ok, JSON.stringify(woke));
+  assert.equal((woke.data as { sessionId: string }).sessionId, sessionId);
+  const replacement = launches.at(-1);
+  assert.equal(replacement?.reopen, sessionId);
+  assert.equal(JSON.stringify(replacement?.permission), JSON.stringify(first.permission), `${name}: wake did not replay the exact permission map`);
+  assert.equal(replacement?.renderedPermission, first.renderedPermission, "wake changed how the connector renders the map");
+  assert.equal(replacement?.cwd, first.cwd, "wake changed where OpenCode reads the person's current settings");
+  assert.equal(readFileSync(nativeConfig, "utf8"), currentConfig);
+  assert.deepEqual(readSeatRecord(root, space, name)?.agent.launch.unresolvedLaunchOptionKeys, ["permission"]);
+  assert.ok((await successor.despawn(name)).ok);
+  const afterStop = await successor.wake(name);
+  assert.equal(afterStop.ok, false, "an ended permission-map seat came back");
+  assert.equal(launches.length, count + 1);
+}
+
+async function checkInlinePermissionWakeRefusals(manager: TestManager, { name, launch }: AsleepSeatRecord["agent"]): Promise<void> {
+  const count = launches.length;
+  const snapshot = readFileSync(launch.source.configPath);
+  try {
+    const changed = snapshot.toString().replace("git status*", "git *");
+    assert.notEqual(changed, snapshot.toString());
+    writeFileSync(launch.source.configPath, changed);
+    const refused = await manager.wake(name);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /inline OpenCode snapshot changed since launch/);
+  } finally { writeFileSync(launch.source.configPath, snapshot); }
+
+  const entry = manager["sleepComponent"]["asleep"].get(name)!;
+  const kept = entry.record;
+  const withoutMap = snapshot.toString().replace(/^launchOptions:\n(?: +[^\n]*\n)+/m, "");
+  assert.notEqual(withoutMap, snapshot.toString());
+  try {
+    writeFileSync(launch.source.configPath, withoutMap);
+    entry.record = { ...kept, agent: { ...kept.agent, launch: { ...launch, source: { ...launch.source,
+      configSha256: createHash("sha256").update(withoutMap).digest("hex"),
+    } } } };
+    const refused = await manager.wake(name);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /original OpenCode permission map was not saved/);
+  } finally {
+    entry.record = kept;
+    writeFileSync(launch.source.configPath, snapshot);
+  }
+
+  const reference = manager["inventoryReferenceError"];
+  // An older Manager has no stopped-seat exception for the unresolved key on this unchanged record shape.
+  manager["inventoryReferenceError"] = (agent) => reference.call(manager, agent);
+  try {
+    const refused = await manager.wake(name);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /imperative launch options.*permission/);
+  } finally { manager["inventoryReferenceError"] = reference; }
+
+  const validate = manager["validateRetainedAuthority"];
+  manager["validateRetainedAuthority"] = async () => { throw new EpEnvelopeError("expired", "the retained agent grant was revoked", undefined, "not-executed"); };
+  try {
+    const refused = await manager.wake(name);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error ?? "", /retained agent grant was revoked/);
+  } finally { manager["validateRetainedAuthority"] = validate; }
+  assert.equal(launches.length, count, "a refused wake launched the seat");
+}
+
+/** Use real fixture PTYs, then remove both processes without a custody release or exit receipt. */
+async function checkCustodiedHostRestart(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<void> {
+  const instanceId = manager["managerInstanceId"];
+  const seatRoot = join(root, "seats");
+  const ownerStopped = "boot-owner-stopped";
+  await start(manager, root, ownerStopped);
+  assert.ok((await manager.despawn(ownerStopped)).ok);
+
+  useRuntime(manager, new CustodialPtyRuntime(seatRoot, { space, managerInstanceId: instanceId }));
+  const seats: { name: string; first: Awaited<ReturnType<typeof start>>; live: SeatRecord; custody: ReturnType<typeof readRecord> }[] = [];
+  for (const name of ["boot-host-lost-a", "boot-host-lost-b"]) {
+    const first = await start(manager, root, name);
+    const reference = manager.agent(name).handle.reference;
+    const live = readSeatRecord(root, space, name);
+    assert.ok(reference && live?.state === "live" && live.launchBoot && live.launchHost);
+    const custody = readRecord(custodyRecordPath(seatRoot, reference.id));
+    assert.equal(live.agent.launch.sessionId, first.session);
+    seats.push({ name, first, live, custody });
+  }
+  const count = launches.length;
+  for (const { name } of seats) manager.forget(name); // Model loss of the predecessor's in-memory seats.
+  const { result: successor, logs } = await observeBoot(async () => {
+    const next = await restart(async () => {
+      await Promise.all(seats.map(({ custody }) => loseCustodiedProcesses(custody)));
+      for (const { live, custody } of seats) {
+        assert.equal(readReleasedSeatReference(root, space, live.agent.name), undefined, "host loss left no release marker");
+        assert.equal(observedCustodyExit({ kind: "pty", id: custody.id }, { name: live.agent.name, space, instanceId }), undefined,
+          "host loss left no observed exit receipt");
+        writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, agent: live.agent,
+          crashes: live.crashes, launchBoot: differentBoot(live.launchBoot!), launchHost: live.launchHost });
+      }
+    });
+    await next["staticLifecycle"].startupRecovery;
+    return next;
+  });
+  assert.equal(successor["managerInstanceId"], instanceId);
+  assert.equal(successor.row(ownerStopped), undefined, "owner-stopped seat appeared after host restart");
+  assert.ok(!launches.slice(count).some((launch) => launch.name === ownerStopped), "owner-stopped seat launched after host restart");
+  for (const { name, first } of seats) assertHostRestartOutcome(root, space, name, first, logs);
+}
+
+async function loseCustodiedProcesses(custody: ReturnType<typeof readRecord>): Promise<void> {
+  const { custodianPid, custodianStart, childPid, childStart } = custody;
+  assert.ok(custodianStart && childStart);
+  if (identityVerdict(custodianPid, custodianStart) === "live") process.kill(custodianPid, "SIGKILL");
+  await until(() => fixtureProcessEnded(custodianPid, custodianStart) ? true : undefined);
+  if (identityVerdict(childPid, childStart) === "live") process.kill(childPid, "SIGKILL");
+  await until(() => fixtureProcessEnded(childPid, childStart) ? true : undefined);
+}
+
+function fixtureProcessEnded(pid: number, start: string): boolean {
+  return identityVerdict(pid, start) === "gone" || ["Z", "X"].includes(processStatFields(pid)?.[0] ?? "");
+}
+
+function assertHostRestartOutcome(
+  root: string, space: string, name: string, first: Awaited<ReturnType<typeof start>>, logs: string[],
+): void {
+  const record = readSeatRecord(root, space, name);
+  assert.equal(record?.agent.identity.lifecycleUid, first.uid, `${name}: seat record missing or replaced after host restart`);
+  assert.equal(record?.agent.launch.sessionId, first.session, `${name}: saved conversation ID missing or changed after host restart`);
+  const reports = logs.filter((line) => line.startsWith(`! ${name}: host restart:`));
+  assert.equal(reports.length, 1, `${name}: expected one host restart report`);
+  assert.equal(reports[0], `! ${name}: host restart: kept asleep; use cotal wake ${name} to reopen it`);
 }
 
 function differentBoot(current: string): string {
@@ -1125,6 +1335,8 @@ async function main(): Promise<void> {
     await cell(checkFailedSupervisedRestart(manager, root, space));
 
     await cell(checkBootWake(manager, root, space, restart));
+    if (process.platform === "linux") await cell(checkCustodiedHostRestart(manager, root, space, restart));
+    if (process.platform === "linux") await cell(checkInlinePermissionAfterHostRestart(manager, root, space, restart));
     if (process.platform !== "win32") {
       await cell(checkInterruptedWakeOnBoot(manager, root, restart));
       await cell(checkRenewedAdoptedExit(manager, root, space));

@@ -14,6 +14,7 @@ import {
 } from "@cotal-ai/core";
 import {
   UnreadableConnectorSelection, retainedConnectorNotes,
+  automaticUpdatePauseNotes,
   stackRunsUnderOtherHome,
   accountInventory,
   authDir,
@@ -234,7 +235,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
   const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
-  hints.push(...machineHints);
+  hints.push(...machineHints, ...automaticUpdatePauseNotes());
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
   const seed = readFailedSeed(gaps);

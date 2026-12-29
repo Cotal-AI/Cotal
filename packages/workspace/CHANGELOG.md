@@ -1,5 +1,129 @@
 # @cotal-ai/workspace
 
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/owner-session@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/owner-session@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Allow a configured Manager to check live start rights for agents and workflows on the caller's existing connection. Current restrictions also govern workflow helper enrollment and cancellation. An agent keeps the ability to answer a pause addressed to its seat and despawn its own helpers.
+
+### Patch Changes
+
+- f7bb81d: A hosted session can post to an ordinary channel after a live grant and loses that ability on its next call after removal. Delivery publishes on a broker-confined subject that preserves attributed sender identity.
+- f7bb81d: Hosted sessions admitted for mediated channel access can join and read ordinary channels as their rights change on the same connection. Delivery checks the current right before releasing each page. After removal or expiry, the reader joins again with a fresh cursor.
+- f7bb81d: A session can read its own current rights and wait for a later revision over its existing delivery request row. The reply contains only that session's own ask statuses.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/owner-session@0.249.0
+
+## 0.248.0
+
+### Patch Changes
+
+- 328af49: Deleting an unknown channel on a space without an Auth service leaves the display label store unchanged. The dashboard's delete answer then reports `checked`. The console reports whether labels were cleared, and a partial purge explains why metadata could not be removed. Restore startup skips maintenance records that disappear and reports label storage errors without repeating the stream name.
+- Updated dependencies [328af49]
+- Updated dependencies [889677b]
+- Updated dependencies [7eab1b4]
+- Updated dependencies [5f056ae]
+- Updated dependencies [0ef4fe4]
+- Updated dependencies [6e09eac]
+  - @cotal-ai/core@0.248.0
+  - @cotal-ai/owner-session@0.248.0
+
+## 0.247.0
+
+### Minor Changes
+
+- d247cb6: `cotal up` serves files in every authenticated space that it starts, without `--serve artifacts`. `cotal up --serve none` starts a space without them, and later starts keep that choice, also after `cotal down`. A space that already runs does not change until `cotal down` and `cotal up`. A repeated `cotal up` no longer ends an upload or a download while the running daemon serves files and answers: it leaves the file service as it is, and renews its credential once that is past half its life. No agent gets a new permission from this. When a space cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, it starts as before and `cotal up` says why files are off.
+
+### Patch Changes
+
+- 272a3ec: A space that serves files no longer keeps the record of every expired serving credential. Each new credential removes up to 32 records of those that expired more than a day ago, and keeps a record as long as the space's account still needs it to forget a revoked key. A restart leaves out credentials that expired more than 23 hours ago, so it takes no longer after months of serving than on the first day.
+- 936c0dd: Let a trusted host set the artifact serving deadline in the registration or the renewal itself. A new space then never serves without an end, and an interrupted registration can be completed after its deadline has passed.
+- 0cc56d1: See why a standalone CLI automatic update did not finish and whether a retry is scheduled in `cotal update --check` and `cotal daemon status`. On Windows, when an interrupted update paused the automatic updates, `cotal status` and the app's Settings say so too.
+- cd5f068: On Windows, saving a private record such as a sign-in now waits up to a second while another program has the file open. It failed at once before, and a space could need a second start. A file that stays open still ends in an error, and the old record stays as it was.
+- 251710a: On a Windows computer without its own Node, commands that an agent runs as `node` use a copy that updates of the Cotal app leave alone. They used the app's own `node.exe` before, and an update can't replace a file that is running. A Node you installed yourself still comes first.
+- a99eb07: When Cotal's folder on Windows needs repair, the notice offers only a command to copy. If the folder is a link, it says to choose a real folder instead. The question also says that folders inside keep their own access entries, and an old question says that something changed since the check.
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+  - @cotal-ai/core@0.247.0
+  - @cotal-ai/owner-session@0.247.0
+
+## 0.246.0
+
+### Patch Changes
+
+- 1a3fa14: Let a trusted host set an artifact serving deadline for one space. Renewal inherits the stored deadline. Bound direct download and upload links to the serving credential that signed them.
+- becdc6d: The coding skill "Verify a release" (`coding-skills` 1.0.3) now tells an agent to look for holds a second time, right before the step that makes a version live. Before, it could miss one that was set after its first check.
+- e7600b2: In Lead-run lanes, leads and orchestrators ask the same person the same question at most twice, unless something important for the answer has changed. An answer that leaves the question open is not such a change. The lane record keeps the time of each request, so the limit also holds after a restart or a change of lead. The general skills for unclear results and for handing over work follow the same rule. General-skills has version 1.0.4.
+- e7600b2: In Lead-run lanes, a worker now sets its own reminder for a long test or an answer it waits for, looks at the real result when it is due, and tells the lead at once if it failed or stays silent. Before, only leads and orchestrators were told to do this. The rules for leads and orchestrators now also say that neither of them can drop the check by someone outside the lane, and that a report which mentions an open question does not ask it again. Lead-run lanes has version 1.0.10.
+- Updated dependencies [1a3fa14]
+- Updated dependencies [26e111f]
+- Updated dependencies [da0babf]
+- Updated dependencies [ec7fff4]
+  - @cotal-ai/core@0.246.0
+  - @cotal-ai/owner-session@0.246.0
+
+## 0.245.0
+
+### Minor Changes
+
+- c392055: An agent that you start with `cotal spawn` gets your own file permission when its persona names no `capabilities`: `artifacts` to send and open files, or `artifacts-read` where you can only open them. The shipped default persona asks for it with the new key `fileAccess: starter`, and an untouched copy of the earlier template is updated. If you hold no file permission, or a Manager cannot read your grant, the agent starts without one. `cotal spawn --no-files` starts an agent without it, except for a start in your terminal on a mesh that runs elsewhere, which refuses the switch. `capabilities: []` always means none. A persona with another list keeps that list. Team files, workflows and agents that already run are unchanged.
+- 1299f7e: You can add MCP servers from Cotal Cloud to your own agents without a second step on the computer. This holds on a computer you registered for yourself. `cotal host mcp deny` switches it off, and an earlier `deny` stays. The new `cotal host mcp reset` takes a saved choice back. Where more than one account is signed in on the same computer account, no agent accepts them, even after `cotal host mcp allow`. `cotal host mcp` says which case applies.
+
+### Patch Changes
+
+- 5863da6: New Claude Code agents can run without a terminal on Linux while Claude Code's first setup is unfinished.
+  
+  Cotal tells you why the agent has no terminal. Finish Claude Code's setup in a terminal to start new agents with one. In a folder you haven't accepted in Claude Code, such an agent works without the folder's own settings, hooks and MCP servers. If those have deny or ask rules, sandbox settings or a hook that decides about tools, Cotal doesn't start the agent until you accept the folder there.
+  
+  Full access without a terminal now also waits for that when the folder has any hook or sandbox settings.
+- 9d07781: On Linux, the desktop app can remove unsafe write access from one folder you own when its permissions prevent agent apps from starting.
+- 3d68c98: On Linux and macOS, `cotal agent selection` no longer fails, and no longer calls a change unconfirmed, when it reads an agent's skill list or report at the moment another process replaces that file.
+- 9d07781: Cotal Desktop can fix its Windows home folder permissions when your account can change them. It asks first and saves the old access list so you can restore it.
+- 9d07781: Cotal checks its Windows home before saving the space list and selection, skills and their settings, trusted projects, prepared spaces, remembered chats, and other protected records. If the check refuses a write, `cotal status`, `cotal doctor` and the app show what to fix.
+  
+  A Cotal folder that is a link or a junction is refused as well. Put the real folder in its place.
+  
+  The PowerShell repair replaces the folder's access list in one write. Files already inside keep their own access entries.
+- Updated dependencies [5863da6]
+- Updated dependencies [74f55da]
+- Updated dependencies [96789c5]
+- Updated dependencies [c392055]
+- Updated dependencies [a3a386a]
+- Updated dependencies [17fedaa]
+- Updated dependencies [9b32152]
+- Updated dependencies [1f36ccc]
+- Updated dependencies [1299f7e]
+- Updated dependencies [f93b202]
+  - @cotal-ai/core@0.245.0
+  - @cotal-ai/owner-session@0.245.0
+
 ## 0.244.0
 
 ### Patch Changes

@@ -34,6 +34,7 @@ import { openAuthorityClient, remoteManagerRegistrationProof } from "../../../im
 import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from "../../../implementations/manager/src/index.js";
 import * as remote from "../../../implementations/manager/src/remote-authority.js";
 import { registryService } from "../../../implementations/registry/src/host.js";
+import { rightsUnanswered } from "./_unanswered-rights.js";
 
 // The Manager re-execs its entrypoint for the stock bearer command at launch and on renewal.
 if (process.argv[2] === "agent-bearer") {
@@ -45,7 +46,7 @@ const channels = ["labels.person", "labels.control", "labels.started", "labels.l
   "labels.withdrawn", "labels.ancestor", "labels.successor", "labels.lists", "labels.unreadchild", "labels.unreadparent", "labels.runedge", "labels.spawnedge",
   "labels.foreground", "labels.supplied", "labels.chat", "labels.ownrevoke", "labels.adminstarter", "labels.listperson", "labels.listown",
   "labels.malentry", "labels.malgrammar", "labels.malrole", "labels.malchild", "labels.malpair",
-  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolwithdrawn", "labels.toolclosed",
+  "labels.midtags", "labels.midread", "labels.revokedroot", "labels.foreignroot", "labels.tool", "labels.toolrights", "labels.toolwithdrawn", "labels.toolclosed",
   "labels.readtags", "labels.readheld", "labels.unreadlistchild", "labels.unreadlistparent", "labels.batchfirst", "labels.batchsecond",
   "labels.hiddenvisible", "labels.hiddenexisting", "labels.adminsecond", "labels.midtagsecond", "labels.midreadsecond",
   "labels.cutownx", "labels.cutowny", "labels.cutchainx", "labels.cutchainy", "labels.restorex", "labels.restorey",
@@ -809,6 +810,23 @@ async function toolOffered(channel: string) {
   return "the connector offers cotal_tags only to the child with tags";
 }
 
+// No delivery service runs here, so a session's question about its current rights ends without an answer.
+async function toolWithoutRights(channel: string) {
+  const actor = "tag_rights_child";
+  const { seat, starter, row } = await hostedPair("tag_rights_parent", actor, channel);
+  const without = await startChild(starter, "tag_rights_without", [channel], []);
+  const unanswered = await Promise.all([seat, without.seat].map(({ agent }) => rightsUnanswered(agent["ep"])));
+  if (!unanswered.every(Boolean)) throw new NotReached("current rights unanswered", "a session's question about its live rights never failed");
+  const [withTags, withoutTags] = await Promise.all([seat.listTools(), without.seat.listTools()]);
+  assert.ok(withTags.tools.some(tool => tool.name === "cotal_tags"), "the child with tags must keep cotal_tags");
+  assert.ok(withoutTags.tools.some(tool => tool.name === "cotal_invoke"), "the session without tags still lists its tools");
+  assert.ok(!withoutTags.tools.some(tool => tool.name === "cotal_tags"));
+  const reply = await seat.editTag("add", channel, tag);
+  assert.deepEqual(reply, { content: [{ type: "text", text: `Saved the tag change for ${tag} on #${channel} (label version 1).` }] });
+  await assertStored({ caller: { owner, actor, uid: row.lifecycleUid } }, channel, 1, "add", tag, [tag]);
+  return "the child with tags keeps cotal_tags and Auth stores its edit; the child without tags is not offered it";
+}
+
 async function toolEdits(channel: string) {
   const actor = "tag_edit_child";
   const { seat, row } = await hostedPair("tag_edit_parent", actor, channel);
@@ -1270,7 +1288,7 @@ async function focusedMalformedEntry() {
 }
 
 // STAND-IN: the test supplies the edge to the ledger's own transaction, built by the shipped captureManagedParent. No real run launch or Manager start produced it.
-function writeSuppliedRow(parent: { owner?: string; actor: string; uid: string }, actor: string, channel: string, occurrence: ManagedParentEdge["occurrence"],
+function writeSuppliedRow(parent: { owner?: string; actor: string; uid: string }, actor: string, channel: string, occurrence: ManagedParentEdge["occurrence"] | undefined,
   custody: NonNullable<ActorRow["custody"]>) {
   const uid = mintLifecycleUid();
   const minted = newActorToken();
@@ -1280,9 +1298,9 @@ function writeSuppliedRow(parent: { owner?: string; actor: string; uid: string }
   const child = { owner, actor, scope: ["tags"], allowSubscribe: [channel], allowPublish: [], parent: `${parentOwner}.${parent.actor}`, lifecycleUid: uid };
   const admitted = { owner: parentOwner, actor: parent.actor, uid: parent.uid, generation: randomBytes(16).toString("hex") } as IssuedCaller;
   withManagedGrantTransaction(stateDir, tx => {
-    const edge = captureManagedParent(tx.read, space, child, { caller: admitted, occurrence, grantOccurrence: occurred.grantOccurrence },
+    const edge = occurrence && captureManagedParent(tx.read, space, child, { caller: admitted, occurrence, grantOccurrence: occurred.grantOccurrence },
       false, assertWithinRunDelegation, stateDir);
-    assert.ok(edge, "the chain walk attests the supplied edge");
+    if (occurrence) assert.ok(edge, "the chain walk attests the supplied edge");
     tx.grantManaged({ ...child, tokenHash: minted.tokenHash, custody }, false, edge);
   });
   return { uid, actorToken: minted.actorToken };
@@ -1304,12 +1322,27 @@ async function suppliedPrincipal(parentActor: string, actor: string, channel: st
 }
 
 async function runEdge(channel: string) {
-  await seed(channel);
   const occurrence = { kind: "run-admission" as const, runId: "stand-in-run", admissionDigest: contractDigest({ standIn: "run-admission" }) };
   const { who, kind } = await suppliedPrincipal("run_parent", "run_edge_child", channel, occurrence);
   assert.equal(kind, "run-admission");
-  await checkDenied(who, channel, { nonEmpty: true });
-  return listsRefusedWithControl(who, channel, "run_edge");
+  await firstEdit(who, channel);
+  await bothLists(await prepareCommands(who, listCommands), channel, tag);
+
+  const row = findManagedActor(stateDir, owner, who.caller.actor);
+  assert.ok(row?.originalDelegation && row.custody);
+  const { actor: parent, lifecycleUid: parentUid } = row.originalDelegation.parent;
+  const actor = "run_legacy_child";
+  const { uid, actorToken } = writeSuppliedRow({ actor: parent, uid: parentUid }, actor, channel, undefined, row.custody);
+  const unproved = findManagedActor(stateDir, owner, actor);
+  assert.ok(unproved);
+  assert.equal(unproved.originalDelegation, undefined);
+  assert.deepEqual([unproved.parent, unproved.scope, unproved.allowSubscribe, unproved.allowPublish, unproved.custody],
+    [row.parent, row.scope, row.allowSubscribe, row.allowPublish, row.custody]);
+  const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
+  const control = { caller: { owner, actor, uid }, token };
+  await checkDenied(control, channel, { value: "no-edge", nonEmpty: true });
+  await listsRefusedAtEntry(await prepareCommands(control, listCommands), channel);
+  return "the supplied run edge permits an edit and both lists; the equivalent grant without an edge is refused";
 }
 
 // STAND-IN: the root of the chain belongs to another owner and holds `admin`, `tags` and the channel, so the ledger's cross-owner rule exempts it and
@@ -1479,8 +1512,8 @@ try {
     }, unreadableGrant));
   await cell("FOCUSED the comparison's deliberate overreach refusal carries the spawner-refusal type and its message", focusedRefusal);
   await cell("FOCUSED a list entry that is not a string makes the comparison fail with something that is not that refusal", focusedMalformedEntry);
-  // The row of this cell is supplied by the test: no run was launched. The label service answers the refusal.
-  await cell("REFUSAL a supplied row recording a start by a run (no real run launched) cannot edit or list", () => runEdge("labels.runedge"));
+  // The test supplies both grants; no run was launched.
+  await cell("A supplied run edge (no real run launched) permits an edit and both lists; a grant without an edge is refused", () => runEdge("labels.runedge"));
   await cell("CONTROL a supplied edge that records an issued spawn is admitted", () => spawnEdge("labels.spawnedge"));
   await cell("REFUSAL a supplied edge whose root belongs to another owner cannot edit or list", () => foreignRoot("labels.foreignroot"));
   await cell("REFUSAL a connected personal conversation cannot edit or list", () => foreground("labels.foreground"));
@@ -1494,6 +1527,7 @@ try {
   await cell("REFUSAL a parent that holds tags but not the channel read cannot hand it on", () => missingRead("labels.read"));
   await cell("TODAY the generic invoke tool cannot reach a label command", () => genericInvoke("labels.invoke"));
   await cell("MCP offers the tags tool to a started child with tags and not to one without", () => toolOffered("labels.tool"));
+  await cell("MCP keeps the tags tool of a started child while its current rights cannot be read", () => toolWithoutRights("labels.toolrights"));
   await cell("MCP tag edits are stored with the started child's audit", () => toolEdits("labels.tool"));
   await cell("MCP receives the label service's refusal after the starter loses tags", () => toolWithdrawn("labels.toolwithdrawn"));
   await cell("MCP reports failed discovery after Auth closes", () => toolWithoutAuth("labels.toolclosed"));
@@ -1505,5 +1539,5 @@ try {
 console.log(`STARTED AGENT DISPLAY LABELS: ${JSON.stringify(counts)}; ${checked} stored-record comparisons`);
 emitSentinel({ passed: counts.PASS, failed: counts.FAIL + counts.NOT_REACHED });
 if (counts.FAIL || counts.NOT_REACHED) process.exitCode = 1;
-assert.deepEqual(counts, { PASS: 47, FAIL: 0, NOT_REACHED: 0 });
-assert.equal(checked, 99);
+assert.deepEqual(counts, { PASS: 48, FAIL: 0, NOT_REACHED: 0 });
+assert.equal(checked, 101);

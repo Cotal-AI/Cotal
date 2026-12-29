@@ -177,7 +177,7 @@ try {
   connections.push(adminNc);
   const catalogService = await resolveService(adminNc, space, MANAGER_ENDPOINT, admin, { commands: ["define-persona", "show-persona", "list-personas"], deadlineMs: 10_000 });
   await checkPersonaTags(adminNc, catalogService);
-  check("revision 72 keeps the saved-session read and the existing commands", shipped.revision === 72 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
+  check("revision 75 keeps the saved-session read and the existing commands", shipped.revision === 75 && service.commands.has("harness-sessions") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
   const spawnInput = service.commands.get("spawn")!.contract.input;
   check("resolved spawn contract accepts both payload policies and omission", [undefined, true, false].every((eventPayloads) => spawnInput.validate({ name: "payload-probe", ...(eventPayloads === undefined ? {} : { eventPayloads }) })));
   check("resolved spawn contract refuses a nonboolean payload policy", !spawnInput.validate({ name: "payload-probe", eventPayloads: "false" }));
@@ -185,7 +185,7 @@ try {
     spawnInput.validate({ name: "fields-probe", askPermissions: true, reasoningEvents: false }) === true &&
     !spawnInput.validate({ name: "fields-probe", askPermissions: "true" }) && !spawnInput.validate({ name: "fields-probe", reasoningEvents: 1 }));
   check("the resolved surface matches the shipped cluster document", service.commands.size === shipped.commandCount && shipped.names.every((n) => service.commands.has(n)) && service.commands.has("status") && service.commands.has("spawn") && service.commands.has("despawn"), [...service.commands.keys()].sort());
-  check("revision 72 retains both lifecycle commands", shipped.commandCount === 55 && ["sleep", "wake"].every((name) => {
+  check("revision 75 retains both lifecycle commands", shipped.commandCount === 57 && ["sleep", "wake"].every((name) => {
     const command = service.commands.get(name);
     return command?.capability === "manager.lifecycle" && command.targeted && command.modes.join(",") === "owner,any";
   }));
@@ -249,13 +249,14 @@ try {
   const rVitals = await invokeCommand(vitalsNc, space, vitalsService, "vitals", undefined, { currentEpoch });
   const vitals = rVitals.reply.data as {
     sampledAt: string;
-    cpu: { logicalCount: number; load1: number; load5: number; load15: number };
+    cpu: { logicalCount: number; load1: number; load5: number; load15: number; utilisationPercent: number; intervalMs: number };
     memory: { totalBytes: number; availableBytes: number };
     filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>;
   };
   check("invoke vitals returns a complete live host sample over the public Manager endpoint",
     rVitals.reply.ok === true && Number.isFinite(Date.parse(vitals.sampledAt))
     && vitals.cpu.logicalCount > 0 && [vitals.cpu.load1, vitals.cpu.load5, vitals.cpu.load15].every(Number.isFinite)
+    && vitals.cpu.utilisationPercent >= 0 && vitals.cpu.utilisationPercent <= 100 && vitals.cpu.intervalMs > 0
     && vitals.memory.totalBytes > 0 && vitals.memory.availableBytes >= 0 && vitals.memory.availableBytes <= vitals.memory.totalBytes
     && vitals.filesystems.length > 0 && vitals.filesystems.every((row) => row.mount.startsWith("/") && row.totalBytes > 0 && row.freeBytes >= 0 && row.freeBytes <= row.totalBytes), vitals);
 

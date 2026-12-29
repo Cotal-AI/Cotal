@@ -44,6 +44,8 @@ import { getFromLink, putToLink } from "./artifacts-direct-client.js";
 /** What these methods need from a connected endpoint. `CotalEndpoint` satisfies it. */
 export interface ArtifactsCaller {
   readonly space: string;
+  readonly mediatedArtifacts?: boolean;
+  invokeLiveArtifact?(command: string, args: Record<string, unknown>, opts?: { fitArgs?: EpArgsFit; signal?: AbortSignal }): Promise<EpAttributedReply>;
   invokeService(endpoint: string, command: string, args?: Record<string, unknown>, opts?: { deadlineMs?: number; fitArgs?: EpArgsFit }): Promise<EpAttributedReply>;
 }
 
@@ -64,7 +66,10 @@ function describeSilence(e: unknown): unknown {
 
 async function call<T>(ep: ArtifactsCaller, command: string, args: Record<string, unknown>, fitArgs?: EpArgsFit, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
-  const pending = ep.invokeService(ARTIFACTS_ENDPOINT, command, args, fitArgs ? { fitArgs } : undefined).catch((e: unknown) => { throw describeSilence(e); });
+  if (ep.mediatedArtifacts && !ep.invokeLiveArtifact)
+    throw new EpEnvelopeError("unimplemented", "the dedicated file ingress is unavailable for this client", undefined, "not-executed");
+  const pending = (ep.mediatedArtifacts ? ep.invokeLiveArtifact!(command, args, { fitArgs, signal })
+    : ep.invokeService(ARTIFACTS_ENDPOINT, command, args, fitArgs ? { fitArgs } : undefined)).catch((e: unknown) => { throw describeSilence(e); });
   const { reply } = await (signal ? raceAbort(pending, signal) : pending);
   if (!reply.ok) {
     const err = reply.error;
@@ -215,10 +220,10 @@ async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: Artifact
   }
 }
 
-/** The bytes of `digest`, verified against the digest: as attached in a channel, or as shared under a ref. A file
- *  of more than {@link ARTIFACT_MAX_BYTES} is refused, since it is held in memory: read it with
- *  {@link fetchArtifactTo}. */
-export async function fetchArtifact(ep: ArtifactsCaller, digest: string, from: string | { ref: string }, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
+/** The bytes of `digest`, verified against the digest: as attached in a channel, as shared under a ref, or with
+ *  neither as shared with or by the caller. A file of more than {@link ARTIFACT_MAX_BYTES} is refused, since it is
+ *  held in memory: read it with {@link fetchArtifactTo}. */
+export async function fetchArtifact(ep: ArtifactsCaller, digest: string, from: string | { ref: string } | undefined, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
   const parts: Uint8Array[] = [];
   const { name, mediaType } = await fetchArtifactTo(ep, digest, from, ({ size }) => {
     if (size > ARTIFACT_MAX_BYTES) throw new EpEnvelopeError("resource-exhausted", `fetchArtifact: ${size} bytes is over the ${ARTIFACT_MAX_BYTES} bytes that it holds in memory; read the file with fetchArtifactTo`);
@@ -230,15 +235,28 @@ export async function fetchArtifact(ep: ArtifactsCaller, digest: string, from: s
 /** How long to wait before a piece is asked for again, each time. */
 const PIECE_RETRY_MS = [1000, 4000];
 
-/** Read `digest` in order, a piece at a time, for a file too large to hold in memory. `open` gets what the file is
+/** What `fetch-begin` says of `digest` when the caller has neither a channel nor a ref for it, with the ref of the share
+ *  that opens it. A service below revision 6 cannot look one up, and its refusal of the form is told in words that help. */
+async function beginByDigest(ep: ArtifactsCaller, digest: string, signal?: AbortSignal): Promise<ArtifactsFetchBeginOutput & { ref: string }> {
+  const { ref, ...head } = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest }, undefined, signal).catch((e: unknown) => {
+    if (!(e instanceof EpEnvelopeError) || e.code !== "bad-request" || !/^sha256:[0-9a-f]{64}$/.test(digest)) throw e;
+    throw new EpEnvelopeError("bad-request", "the file service of this space is an older version, which opens a file from a direct message only with its ref. Give the ref that the message shows beside the digest. If it shows none, ask the sender to send the file again.", e.details, "not-executed");
+  });
+  if (ref === undefined) throw new EpEnvelopeError("internal", "fetch-begin found a file by its digest and did not say under which ref");
+  return { ...head, ref };
+}
+
+/** Read `digest` in order, a piece at a time, for a file too large to hold in memory. `from` is a channel, a ref, or
+ *  undefined for a file shared with or by the caller whose ref it does not know. `open` gets what the file is
  *  and returns what takes each piece. The digest is verified after the last piece, so what was taken counts
  *  for nothing until this resolves, and the caller throws it away when this rejects. A piece that did not
  *  arrive is asked for again, twice at most. */
-export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, from: string | { ref: string },
+export async function fetchArtifactTo(ep: ArtifactsCaller, digest: string, from: string | { ref: string } | undefined,
   open: (head: ArtifactsFetchBeginOutput) => (piece: Uint8Array) => void | Promise<void>, opts: ArtifactsCallOptions = {}): Promise<ArtifactsFetchBeginOutput> {
   const { signal } = opts;
-  const at: ArtifactsFetchFrom = typeof from === "string" ? { channel: from } : { ref: from.ref };
-  const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ...at }, undefined, signal);
+  const found = from === undefined ? await beginByDigest(ep, digest, signal) : undefined;
+  const at: ArtifactsFetchFrom = typeof from === "string" ? { channel: from } : { ref: (from ?? found!).ref };
+  const head = found ?? await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ...at }, undefined, signal);
   const pieceAt = async (offset: number): Promise<{ piece: Uint8Array; complete: boolean }> => {
     const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, ...at, offset, ...accept }, undefined, signal), signal);
     return { piece: "link" in r ? await getFromLink(r.link, offset, r.length, head.size, signal) : Buffer.from(r.data, "base64"), complete: r.complete };

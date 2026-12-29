@@ -1,4 +1,4 @@
-import { claudeRecordRevision, isClaudeSessionId, type ClaudeLocalStore } from "./saved-session-record.js";
+import { claudeRecordListed, isClaudeSessionId, type ClaudeLocalStore } from "./saved-session-record.js";
 
 const MAX_SESSIONS = 256;
 
@@ -8,6 +8,7 @@ export interface ListedSession {
   updatedAt: string;
   state: "archived" | "saved";
   revision: string;
+  size: number;
 }
 
 /** The read-only Claude Agent SDK call, run in the environment of the launch profile. */
@@ -35,7 +36,7 @@ export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocal
   if (!Array.isArray(rows) || rows.length > MAX_SESSIONS)
     throw new Error("Claude Code did not return a bounded saved-session listing");
 
-  const visible = new Map<string, Omit<ListedSession, "revision">>();
+  const visible = new Map<string, Omit<ListedSession, "revision" | "size">>();
   const seen = new Set<string>();
   for (const row of rows) {
     if (row === null || typeof row !== "object") continue;
@@ -54,8 +55,8 @@ export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocal
   }
   const qualified: ListedSession[] = [];
   for (const record of visible.values()) {
-    const revision = await claudeRecordRevision(store, cwd, record.id);
-    if (revision !== undefined) qualified.push({ ...record, revision });
+    const held = await claudeRecordListed(store, cwd, record.id);
+    if (held !== undefined) qualified.push({ ...record, ...held });
   }
   return qualified.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }

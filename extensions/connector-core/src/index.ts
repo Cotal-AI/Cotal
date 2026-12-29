@@ -19,6 +19,7 @@ export * from "./durable-source.js";
 export * from "./delta-journal.js";
 export * from "./merged-source.js";
 export * from "./streamed-parts.js";
+export { showConnectedTurns, type ConnectedTurnEdge } from "./connected-turns.js";
 export * from "./event-wal.js";
 export * from "./subject-frontier.js";
 export * from "./agui-holder.js";
@@ -35,6 +36,7 @@ export { aheadNote, connectionNotReadyWarning, INBOX_WINDOW_CHARS, READ_TAKE_ROU
 export { shownSpawnName, spawnResult } from "./tool-specs-manager.js";
 export type { AttachmentFolders } from "./tool-specs-artifacts.js";
 export * from "./orientation.js";
+export type { LiveRightAskTransport } from "./live-rights-client.js";
 export * from "./briefing.js";
 export * from "./docs.js";
 export * from "./connector-version.js";

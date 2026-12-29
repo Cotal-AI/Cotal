@@ -120,7 +120,7 @@ const {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig,
   setupSpaceStreams, principalKey, registry, clearChannel, mintLifecycleUid, eventChannel,
   resolveService, invokeCommand, standaloneConnectOpts, EpEnvelopeError, epAuthBucket,
-  recordsBucket, lifecycleHeadKey,
+  recordsBucket, lifecycleHeadKey, aclBucket, fenceLifecycleAcl, managedRetirementOpId, readAcl,
   mintMembershipObserverCreds, observePlaneLivenessWithCreds, sessionsBucket, sessionLedgerKeyAt, mintSessionId,
 } = await import("@cotal-ai/core");
 const { connect: rawConnect } = await import("@nats-io/transport-node");
@@ -471,6 +471,58 @@ const bearerArgvFor = (actor: string) => [
 ];
 const rowFile = (space: "interactive" | "managed", owner: string, actor: string) =>
   join(space === "interactive" ? actorLedgerDir(dir) : managedActorLedgerDir(dir), ledgerRowFilename(owner, actor));
+
+async function checkRetiringEnrollment({ auth, owner, actor, caller, manager, finishRetirement, refusal }: {
+  auth: import("@cotal-ai/core").SpaceAuth;
+  owner: string;
+  actor: string;
+  caller: InstanceType<typeof CotalEndpoint>;
+  manager: InstanceType<typeof Manager>;
+  finishRetirement: (lifecycleUid: string) => Promise<void>;
+  refusal: () => { status: number; code?: string } | undefined;
+}): Promise<void> {
+  const start = () => caller.invokeService("manager", "spawn", { name: actor, agent: "e2e" }, { deadlineMs: 20_000, follow: true });
+  const running = () => psList(manager).some(seat => seat.name === actor);
+  const path = rowFile("managed", owner, actor);
+  const uid = () => (JSON.parse(readFileSync(path, "utf8")) as { lifecycleUid: string }).lifecycleUid;
+  const lost = await start();
+  assert.equal(lost.reply.ok, false);
+  assert.match(lost.reply.error?.message ?? "", /fixture lost committed enrollment reply/);
+  assert.equal(running(), false);
+  const lifecycleUid = uid();
+  const targetId = principalKey(owner, actor).key;
+  const creds = await mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: targetId, lifecycleUid } });
+  const nc = await rawConnect({ servers: SERVER, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const kv = await new Kvm(nc).open(aclBucket(SPACE), { allow_direct: true });
+    const read = () => readAcl(kv, targetId, lifecycleUid);
+    assert.ok((await read())?.record.allowSubscribe.includes("general"));
+    assert.equal(await fenceLifecycleAcl({ servers: SERVER, space: SPACE, targetId, lifecycleUid, creds }), "fenced");
+    const fenced = await read();
+    assert.equal(fenced?.record.retiring, true);
+    assert.deepEqual(fenced?.record.allowSubscribe, []);
+
+    const blocked = await start();
+    assert.equal(blocked.reply.ok, false);
+    assert.deepEqual(refusal(), { status: 409, code: "AGENT_LIFECYCLE_RETIRING" });
+    const message = blocked.reply.error?.message ?? "";
+    assert.match(message, /is being ended, so its reads stay closed; finish ending it, then start it again/);
+    assert.match(message, /held by this manager's earlier enrollment\. Once that agent has ended, start it exactly as the first time, or use another name/);
+    assert.doesNotMatch(message, /Retry this persona|Once it launches/);
+    assert.equal(running(), false);
+    assert.equal(uid(), lifecycleUid);
+    assert.deepEqual(await read(), fenced);
+
+    await finishRetirement(lifecycleUid);
+    assert.equal(await read(), undefined);
+    assert.equal(existsSync(path), false);
+    const restarted = await start();
+    assert.equal(restarted.reply.ok, true, restarted.reply.error?.message);
+    assert.notEqual(uid(), lifecycleUid);
+    assert.equal(running(), true);
+  } finally { await nc.close(); }
+}
+
 async function agentExchange(actor: string, actorToken: string, owner: string, ttlSec?: number): Promise<{ status: number; body: { token?: string; error?: string } }> {
   const info = loadAuthServiceInfo(dir)!;
   const res = await fetch(`${info.url}/exchange`, {
@@ -657,6 +709,13 @@ try {
   const alphaToken = readFileSync(incFiles("alpha").actorToken, "utf8").trim(); // capture for D + F
   // Witness the presence join on the OPERATOR's OWN user bearer (login → exchange → connect), watching the roster.
   const opCreds = await cotalAuthProvider.userCredentials({ store, dir, space: SPACE, actor: "cli" });
+  try {
+    const { localManagerCurrentGrant } = await import("./_local-manager-current-grant.js");
+    await localManagerCurrentGrant({ root, store, dir, space: SPACE, servers: SERVER, owner: OWNER, instanceId: loadManagerInstanceIdentity(root, SPACE)!.instanceId });
+    check("local Manager checks current grants on open connections and preserves independent and unsupported paths", true);
+  } catch (error) {
+    check("local Manager checks current grants on open connections and preserves independent and unsupported paths", false, error);
+  }
   observer = new CotalEndpoint({
     space: SPACE, servers: SERVER, bearer: opCreds.bearer, sentinelCreds: opCreds.sentinelCreds,
     channels: [], consume: false, registerPresence: false, watchPresence: true,
@@ -2061,7 +2120,7 @@ try {
   };
   const participantRoot = join(root, "participant");
   mkdirSync(join(participantRoot, ".cotal", "agents"), { recursive: true });
-  for (const n of ["omega", "omicron", "foreign", "adminprobe", "downgrade", "retryenroll", "retrybearer", "retryunsent"])
+  for (const n of ["omega", "omicron", "foreign", "adminprobe", "downgrade", "retryenroll", "retrybearer", "retryunsent", "retryretiring"])
     writeFileSync(join(participantRoot, ".cotal", "agents", `${n}.md`), `---\nname: ${n}\nsubscribe: [general]\nallowPublish: [general]\n---\n${n} persona.\n`);
   const state = remote.loadOrCreateRemoteManagerIdentity(participantRoot, SPACE);
   const actors = remoteManagerActors(state.instanceId);
@@ -2077,6 +2136,8 @@ try {
     registrationProof: remoteManagerRegistrationProof(OWNER, state, contractArtifacts), contractArtifacts }));
   const proof = remote.currentRegistrationProof(activated);
   let lostEnrollmentReply = true;
+  let loseRetiringEnrollmentReply = true;
+  let retiringRefusal: { status: number; code?: string } | undefined;
   const enrollmentRequests: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest[] = [];
   let refuseEnrollmentReplay = true;
   let unsentEnrollment = true;
@@ -2100,6 +2161,25 @@ try {
         if (target.actor === "retryenroll" && !lostEnrollmentReply && refuseEnrollmentReplay) {
           refuseEnrollmentReplay = false;
           throw new EpEnvelopeError("permission-denied", "fixture replay temporarily refused", undefined, "not-executed");
+        }
+        if (target.actor === "retryretiring") {
+          const fetchAuthority = globalThis.fetch;
+          globalThis.fetch = async (...args) => {
+            const response = await fetchAuthority(...args);
+            if (args[0] === `${loadAuthServiceInfo(dir)?.url}/manager-service-authority` && !response.ok) {
+              const { code } = await response.clone().json() as { code?: string };
+              retiringRefusal = { status: response.status, code };
+            }
+            return response;
+          };
+          try {
+            const result = await cotalAuthProvider.enrollRemoteManagedAgent!({ store, dir, request: r });
+            if (loseRetiringEnrollmentReply) {
+              loseRetiringEnrollmentReply = false;
+              throw new Error("fixture lost committed enrollment reply");
+            }
+            return remote.remoteManagedAgentEnrollmentMaterial(result, r);
+          } finally { globalThis.fetch = fetchAuthority; }
         }
         const result = await authorityCall<import("@cotal-ai/core").RemoteManagedAgentEnrollmentResult>(r);
         if (target.actor === "retryenroll" && lostEnrollmentReply) {
@@ -2152,7 +2232,7 @@ try {
         && enrollmentRequests.length === before, changed.reply.error?.message);
       const refusedReplay = await launch();
       check("a refused replay preserves the earlier unknown enrollment and its recovery message",
-        refusedReplay.reply.ok === false && /held by this manager's earlier enrollment/.test(refusedReplay.reply.error?.message ?? ""),
+        refusedReplay.reply.ok === false && /held by this manager's earlier enrollment\. Retry this persona with the same caller to replay it\./.test(refusedReplay.reply.error?.message ?? ""),
         refusedReplay.reply.error?.message);
     }
     const retried = await launch();
@@ -2166,6 +2246,21 @@ try {
       && rowAfter.tokenHash === requests[0]!.target.tokenHash
       && (rowBefore === undefined || rowAfter.lifecycleUid === rowBefore.lifecycleUid),
       { ok: retried.reply.ok, error: retried.reply.error?.message });
+  }
+  if (!endpointCliFocus) {
+    const actor = "retryretiring";
+    const finishRetirement = async (lifecycleUid: string) => {
+      const request = remote.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, registered.processEpoch,
+        { owner: OWNER, actor, lifecycleUid }, managedRetirementOpId(lifecycleUid));
+      const result = await cotalAuthProvider.prepareRemoteManagedAgentRetirement!({ store, dir, request });
+      remote.remoteManagedAgentRetirementPrepared(result, request);
+    };
+    const label = "a fenced enrollment tells the starter to finish ending it, then starts with a new lifecycle";
+    try {
+      await checkRetiringEnrollment({ auth, owner: OWNER, actor, caller: ownerCaller, manager: participant,
+        finishRetirement, refusal: () => retiringRefusal });
+      check(label, true);
+    } catch (error) { check(label, false, error); }
   }
   for (const [name, explicit] of [["omega", false], ["omicron", true]] as const) {
     const result = await ownerCaller.invokeService("manager", "spawn", { name, agent: "e2e", ...(explicit ? { events: true } : {}) },
@@ -2202,7 +2297,7 @@ try {
   const foreignCaller = await participantCaller("eventforeign", foreignOwner, ["spawn"]);
   const foreignRequired = await participantAccept(foreignCaller, { name: "foreign", agent: "e2e" });
   check("cell 3: non-admin foreign-owner required plane is refused before provisioning",
-    foreignRequired.ok === false && /cannot be met without the admin tier/.test(foreignRequired.error ?? "")
+    foreignRequired.ok === false && /this Manager belongs to another person, and an agent started on it would belong to that person/.test(foreignRequired.error ?? "")
     && !existsSync(rowFile("managed", OWNER, "foreign")), { ok: foreignRequired.ok, error: foreignRequired.error });
   const adminCaller = await participantCaller("eventadmin", OWNER, ["spawn", "admin"]);
   const adminResult = await adminCaller.invokeService("manager", "spawn", { name: "adminprobe", agent: "e2e", events: true },
@@ -2245,7 +2340,7 @@ try {
   // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
   // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
   // 174 -> 177: ordinary renewal, refused-view no-movement, and renewed elevated-view coverage.
-  const EXPECTED = endpointCliFocus ? 85 : 178;
+  const EXPECTED = endpointCliFocus ? 86 : 180;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

@@ -15,7 +15,7 @@
  * silently. A type-only import keeps the bundle self-contained.
  */
 import type { ToolDefinition } from "@opencode-ai/plugin";
-import { cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
+import { currentToolConfig, cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
 import { CODE_MODE_WITHHELD, type OpenCode2ToolEditor } from "./opencode2-types.js";
 
 export const INBOX_DESCRIPTION =
@@ -24,21 +24,21 @@ export const INBOX_DESCRIPTION =
 /** Build the cotal_* tool map wired to one mesh agent, rendered from the shared specs. */
 export function buildCotalTools(agent: MeshAgent, config: AgentConfig): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {};
-  for (const spec of cotalToolSpecs(config, "opencode")) {
+  for (const spec of cotalToolSpecs(config, "opencode", undefined, undefined, undefined, undefined, true)) {
     if (spec.name === "cotal_inbox") {
       tools.cotal_inbox = {
         description: INBOX_DESCRIPTION,
         args: spec.schema.shape as Record<string, never>,
         // This host validates nothing, so check the caller's object against the published contract
-        // first, then pass `peek` on and supply our own scope.
+        // first, then pass it on and supply our own scope.
         async execute(args: unknown) {
-          let parsed: { peek?: boolean };
+          let parsed: Record<string, unknown>;
           try {
             parsed = parseToolArgs(spec, args);
           } catch (e) {
             return `⚠ ${(e as Error).message}`;
           }
-          const r = await spec.run(agent, config, { peek: parsed.peek, scope: "pull-only" });
+          const r = await spec.run(agent, config, { ...parsed, scope: "pull-only" });
           return r.isError ? `⚠ ${r.text}` : r.text;
         },
       };
@@ -83,7 +83,7 @@ export function buildCotalTools2(
   succeeded: (tool: string) => void,
 ): Parameters<OpenCode2ToolEditor["add"]>[0][] {
   const defs: Parameters<OpenCode2ToolEditor["add"]>[0][] = [];
-  for (const spec of cotalToolSpecs(config, "opencode")) {
+  for (const spec of cotalToolSpecs(currentToolConfig(agent, config), "opencode")) {
     if (spec.name === "cotal_inbox") {
       defs.push({
         name: "cotal_inbox",
@@ -91,13 +91,13 @@ export function buildCotalTools2(
         description: INBOX_DESCRIPTION,
         input: spec.schema,
         async execute(args: unknown) {
-          let parsed: { peek?: boolean };
+          let parsed: Record<string, unknown>;
           try {
             parsed = parseToolArgs(spec, args);
           } catch (e) {
             return { content: `⚠ ${(e as Error).message}` };
           }
-          const r = await spec.run(agent, config, { peek: parsed.peek, scope: "pull-only" });
+          const r = await spec.run(agent, config, { ...parsed, scope: "pull-only" });
           return { content: r.isError ? `⚠ ${r.text}` : r.text };
         },
       });

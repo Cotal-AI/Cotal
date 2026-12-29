@@ -279,8 +279,34 @@ export interface ManagerIssuanceDeps {
   registeredManagerCluster: (owner: string, instanceId: string, observed: { registrationRevision: number }) => Promise<ManagerCluster>;
   refuseIfFenced: () => void;
   issuerAuth: () => SpaceAuth;
+  readRunCredentialAdmission: (runId: string, instanceId: string, owner: string) => Promise<import("@cotal-ai/core").RunAdmission>;
+  recordRunCaller: (admission: import("@cotal-ai/core").RunAdmission, exp: number, placement?: string) => Promise<void>;
   composedSourceIsLive: (session: IssuerSession) => Parameters<IssuerSession["store"]["resolve"]>[1];
   onConnection: AuthorityClientOpts["onConnection"] | undefined;
+}
+
+async function renewRunCredentials(
+  deps: ManagerIssuanceDeps, request: RemoteManagerAuthorityRequest, owner: string,
+  observe: (runId: string) => ReturnType<typeof observeHostedRunAttempt>,
+  bounded: (opts: Parameters<typeof mintPublicUserJwt>[3]) => Parameters<typeof mintPublicUserJwt>[3],
+): Promise<RemoteManagerAuthorityMaterial["credentials"]> {
+  const { instanceId, managerLifecycleUid, run } = request;
+  if (!run) throw new EpEnvelopeError("bad-request", "manager-service renewal needs an active workflow attempt");
+  if (!holdsRunFence(await observe(run.runId), request))
+    throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before issuance");
+
+  const admission = await deps.readRunCredentialAdmission(run.runId, instanceId, owner);
+  const caller = runDriverCaller(admission.runId, owner);
+  const binding = { endpoint: "manager", runId: run.runId, takeoverId: run.takeoverId, instanceId, epoch: run.epoch, owner };
+  const opts = { principal: { owner, actor: caller.actor }, lifecycleUid: managerLifecycleUid, expiresInSeconds: deps.standingTtl };
+  const runDriver = await mintPublicUserJwt(deps.issuerAuth(), run.driverId, "run-driver", bounded({ ...opts, runDriver: binding }));
+  const runMediator = await mintPublicUserJwt(deps.issuerAuth(), run.mediatorId, "run-mediator", bounded({
+    ...opts, runMediator: { ...binding, placement: { instanceId } },
+  }));
+  if (!holdsRunFence(await observe(admission.runId), request))
+    throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before release");
+  await deps.recordRunCaller(admission, runMediator.exp, instanceId);
+  return { runDriver, runMediator };
 }
 
 /** The plane's manager-service issuance, platform-supervisor end, endpoint deregistration and remote
@@ -308,10 +334,12 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
           }
         });
       }
-      const observeManagerRun = async (r: RemoteManagerAuthorityRequest, runId: string) => observeHostedRunAttempt(
-        await openRecordsBucket(remoteIssuer.nc, space), "manager", runId,
-        { supervisorId: r.identities.supervisor.id, instanceId: r.instanceId },
-      );
+      const observeManagerRun = async (r: RemoteManagerAuthorityRequest, runId: string) => {
+        try {
+          return await observeHostedRunAttempt(await openRecordsBucket(remoteIssuer.nc, space), "manager", runId,
+            { supervisorId: r.identities.supervisor.id, instanceId: r.instanceId });
+        } catch { throw new EpEnvelopeError("unavailable", "the active workflow attempt could not be verified", undefined, "not-executed"); }
+      };
       let activated: { request: RemoteManagerAuthorityRequest; observed: EpGateState } | undefined;
       const material = await issueRemoteManagerAuthority({
         ...holder,
@@ -469,34 +497,8 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
               credentials.sessionLedger = await sibling("sessionLedger", "session-ledger", actors.sessionLedger);
               return { credentials };
             }
-            if (r.operation === "renewRunDriver") {
-              if (!holdsRunFence(await observeManagerRun(r, r.run!.runId), r))
-                throw new EpEnvelopeError("conflict", "manager-service run renewal authority moved before issuance");
-
-              const caller = runDriverCaller(r.run!.runId, owner);
-              const binding = {
-                endpoint: "manager",
-                runId: r.run!.runId,
-                takeoverId: r.run!.takeoverId,
-                instanceId: r.instanceId,
-                epoch: r.run!.epoch,
-                owner,
-              };
-              credentials.runDriver = await mintPublicUserJwt(issuerAuth(), r.run!.driverId, "run-driver", bounded({
-                principal: { owner, actor: caller.actor },
-                lifecycleUid: r.managerLifecycleUid,
-                runDriver: binding,
-                expiresInSeconds: standingTtl,
-              }));
-              credentials.runMediator = await mintPublicUserJwt(issuerAuth(), r.run!.mediatorId, "run-mediator", bounded({
-                principal: { owner, actor: caller.actor },
-                lifecycleUid: r.managerLifecycleUid,
-                // Renewed with the placement the attempt was issued with (authorizeRemoteRunAttempt).
-                runMediator: { ...binding, placement: { instanceId: r.instanceId } },
-                expiresInSeconds: standingTtl,
-              }));
-              return { credentials };
-            }
+            if (r.operation === "renewRunDriver")
+              return { credentials: await renewRunCredentials(deps, r, owner, runId => observeManagerRun(r, runId), bounded) };
           }
           if (r.operation === "activate") {
             const expectedProof = remoteManagerRegistrationProof(owner, registration, r.contractArtifacts);

@@ -1,5 +1,6 @@
 /** @module index */
-export { checkRecordedReads, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage } from "./recorded-reads.js";
+export { checkRecordedReads, readChatRights, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage,
+  type ReadChatRightsOptions, type ChatRightsObservation } from "./recorded-reads.js";
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
 export { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
@@ -171,6 +172,14 @@ export {
 } from "./ledger.js";
 export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
 export { unsupportedEventReads } from "./managed-event-reads.js";
+export { askLiveRights, decideLiveRights, editLiveRights, grantLiveRights, narrowLiveRights, revokeLiveRights, readLiveCapability, readLiveChannel, readLiveRights, readLiveRightsAsk, readLiveRightsRestrictions, reviewLiveRights,
+  type LiveRightsEdit, type LiveRightsEditResult, type LiveRightsAskStatus, type LiveChannelDecision, type LiveRightsView } from "./live-rights.js";
+export type { LiveRightsAuthority, LiveRightsPerson, LiveRightsPolicy } from "./live-rights-policy.js";
+export type { LiveRight, LiveCapability, LiveChannelRight, LiveRightsTarget } from "./live-rights-records.js";
+export { liveChannelAuthority, type LiveRightsChannelPolicy, type ServiceLiveRights } from "./service-live-rights.js";
+export type { LiveChannelAdmissionPolicy } from "./live-channel-admission.js";
+export { LIVE_MANAGER_INGRESS_COMMANDS, observeLiveManagerIngress, type LiveManagerAdmissionSource } from "./live-manager-admission.js";
+export { liveArtifactAuthority } from "./service-live-rights.js";
 export {
   snapshotManagedGrantSubtree,
   commitManagedGrantSubtreeRevoke,
@@ -205,6 +214,8 @@ export {
   type ReadRetainedLifecycleHead,
 } from "./retained-manager-validation.js";
 export { parseRemoteManagerAdminAuthorizationRequest, authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
+export { verifyManagerCapabilityRequest, type HostedManagerCapabilityAuthority, type HostedManagerGrantReader } from "./manager-capability-authorization.js";
+export { decideCurrentCapabilityGrant, projectCurrentManagerGrant } from "./current-capability-grant.js";
 export { parseRemoteManagerParticipationAuthorizationRequest, authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
 export {
   authorizeRemoteManagedAgentEnrollment,

@@ -206,6 +206,7 @@ async function checkRefusals(manager: Manager, auth: SpaceAuth, servers: string)
       const saved = readFileSync(file, "utf8");
       renameSync(file, `${file}.saved`);
       writeFileSync(file, JSON.stringify({ ...JSON.parse(saved), parent: `${owner}.starter`, startChain: undefined }), { mode: 0o600 });
+      await assert.rejects(manager["validateRetainedAuthority"](entry, "relaunch"), /no longer matches the inventory's starter/);
     }
     if (name === "expired") {
       await changeRoot(auth, servers, name, agent.lifecycleUid, "expired");

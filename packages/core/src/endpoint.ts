@@ -2,9 +2,8 @@ import { EndpointHistory, type ChannelHistoryPageOptions } from "./endpoint-hist
 export { MULTI_FILTER_BATCH, MULTI_FILTER_READ_CONCURRENCY } from "./endpoint-history.js";
 import { type NativeConnectionBinding } from "./native-connection.js";
 import { EventEmitter } from "node:events";
-import {
-  type NatsConnection,
-} from "@nats-io/transport-node";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { publishMediatedChannelPost } from "./mediated-channel-post.js";
 import {
   responderFromLease,
   responderFromProbe,
@@ -58,6 +57,7 @@ import type { DeliveryLeaseInfo, ManagerLeaseInfo } from "./lease.js";
 import { protectedConnection } from "./broker-protected.js";
 import { EndpointDeliveryLease } from "./endpoint-delivery-lease.js";
 import { EndpointDeliveryPlane, type MaybePromise } from "./endpoint-delivery-plane.js";
+import { LiveChannelReader, readLiveChannelHistory } from "./live-channel-client.js";
 import { EndpointControlPlane } from "./endpoint-control-plane.js";
 import { EndpointMessaging, type MulticastOptions } from "./endpoint-messaging.js";
 import { EndpointDurableBackstop } from "./endpoint-durable-backstop.js";
@@ -144,6 +144,8 @@ export type { PluginChannelPosition } from "./endpoint-channel-positions.js";
 
 export class CotalEndpoint extends EventEmitter {
   readonly card: AgentCard;
+  readonly mediatedChannels: boolean;
+  readonly mediatedArtifacts: boolean;
   readonly space: string;
   readonly channels: string[];
 
@@ -161,6 +163,8 @@ export class CotalEndpoint extends EventEmitter {
   private readonly channelRegistry: ChannelRegistryState = newChannelRegistryState();
   /** Subscriptions, consumers and responders on the connection. The parts hold it by reference and read a field when they use it. */
   private readonly delivery: DeliveryState = newDeliveryState();
+  private readonly liveChannels?: LiveChannelReader;
+  private readonly liveBootChannels: readonly string[];
   /** The parts, filled at the end of the constructor once every part exists. Parts read a peer from it at use. */
   private readonly parts = {} as EndpointParts;
   /** The plane-3 delivery daemon side of this endpoint (fan-out writer, trusted reader, control
@@ -250,11 +254,19 @@ export class CotalEndpoint extends EventEmitter {
     resolveEndpointPrincipal(opts, this.identity, this.cred);
     this.presence.configureEnvironment(
       (opts.environment === undefined ? process.env.COTAL_ENVIRONMENT : opts.environment)?.trim() || undefined);
-    resolveEndpointSettings(opts, this.identity, this.cred);
+    this.liveBootChannels = opts.mediatedChannels ? [...(opts.channels ?? [])] : [];
+    this.mediatedChannels = opts.mediatedChannels === true;
+    this.mediatedArtifacts = opts.mediatedArtifacts === true;
+    if (this.mediatedArtifacts && (!this.mediatedChannels || opts.issuedUserAuthority !== true))
+      throw new Error("mediated artifacts require a mediated channel profile and issued user authority");
+    resolveEndpointSettings(opts.mediatedChannels ? { ...opts, channels: [], allowSubscribe: [], allowPublish: [] } : opts, this.identity, this.cred);
     // Seed the presence mirror so file-default channel modes are visible from the first publish
     // (not only after the first runtime toggle). Mirror only — delivery reads the connector's state.
     this.presence.seedChannelModes(opts.channelModes);
     this.card = this.identity.card;
+    if (opts.mediatedChannels) this.liveChannels = new LiveChannelReader(this, this.card.id,
+      (msg, delivery, meta) => this.emit("message", msg, delivery, meta),
+      (error) => this.emitRecoverable(error instanceof Error ? error : new Error(String(error))));
     this.space = this.identity.space;
     this.channels = this.identity.channels;
     this.actorIsEphemeral = this.identity.actorIsEphemeral;
@@ -297,8 +309,9 @@ export class CotalEndpoint extends EventEmitter {
     return Boolean(this.cred.currentCreds || this.identity.credsSource) || this.identity.userMode;
   }
 
-  start(): Promise<void> {
-    return this.connection.start();
+  async start(): Promise<void> {
+    await this.connection.start();
+    for (const channel of this.liveBootChannels) await this.joinChannel(channel);
   }
 
   /**
@@ -329,7 +342,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.credentials.wireCreds();
   }
 
-  /** Fetch, broker-prove and adopt the source credential, then refresh the same connection
+  /** Fetch and adopt from the credential source, then refresh the connection
    * once outgoing mux and named-reply requests are quiet. A busy timeout retains the connection
    * and adopted credential. Call again to retry. This does not tear down endpoint bindings.
    * A dropped connection that is being re-established carries no request, so it redials now
@@ -410,6 +423,7 @@ export class CotalEndpoint extends EventEmitter {
    *  before any await below gives it a window to install a watch on a stopped endpoint
    *  (see {@link EndpointPresence.startPresenceWatch}). */
   stop(opts?: { publishOffline?: boolean }): Promise<void> {
+    this.liveChannels?.stop();
     return this.stopPromise ??= this.connection.stopOnce(opts?.publishOffline ?? true);
   }
 
@@ -435,13 +449,19 @@ export class CotalEndpoint extends EventEmitter {
 
   /** Multicast: broadcast to everyone on a channel. */
   async multicast(text: string, opts?: MulticastOptions): Promise<CotalMessage> {
-    return this.messaging.multicast(text, opts);
+    return (await this.multicastWithAck(text, opts)).msg;
   }
 
   /** {@link multicast}, plus the chat stream sequence the broker acknowledged for the entry it wrote,
    *  the handle `confirm-attach` names a post by. */
   async multicastWithAck(text: string, opts?: MulticastOptions): Promise<{ msg: CotalMessage; seq: number; duplicate: boolean }> {
+    if (this.liveChannels) return this.liveChannels.post(text, opts);
     return this.messaging.multicastWithAck(text, opts);
+  }
+
+  /** Delivery-only append; the broker confines the service credential to the reserved post rail. */
+  publishMediatedPost(message: CotalMessage & { mediatedPost: true }, lifecycleUid: string): Promise<{ sequence: number; duplicate: boolean }> {
+    return publishMediatedChannelPost(this.conn.js, this.space, message, lifecycleUid);
   }
 
   /** The broker's live `max_payload` — the CEILING a frame is measured against, not a budget for a
@@ -702,7 +722,7 @@ export class CotalEndpoint extends EventEmitter {
 
   /** Resolve a digest-verified invocation handle. `refresh` clears both class caches.
    *  An explicit `instanceId` bypasses those caches and requires its pinned grant. */
-  async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string } = {}): Promise<ResolvedService> {
+  async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string; reportNoResponders?: boolean } = {}): Promise<ResolvedService> {
     return this.controlPlane.describeService(endpoint, opts);
   }
 
@@ -774,9 +794,16 @@ export class CotalEndpoint extends EventEmitter {
     endpoint: string,
     command: string,
     args?: Record<string, unknown>,
-    opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string; fitArgs?: EpArgsFit } = {},
+    opts: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string; fitArgs?: EpArgsFit; repairPermission?: false } = {},
   ): Promise<EpAttributedReply> {
     return this.controlPlane.invokeService(endpoint, command, args, opts);
+  }
+  invokeLiveManager = this.controlPlane.invokeLiveManager.bind(this.controlPlane);
+
+  /** Call only on the dedicated file rail chosen by this endpoint's trusted admission. */
+  invokeLiveArtifact(command: string, args: Record<string, unknown>, opts?: { fitArgs?: EpArgsFit; signal?: AbortSignal }): Promise<EpAttributedReply> {
+    if (!this.mediatedArtifacts) throw new EpEnvelopeError("unimplemented", "this connection has no dedicated file ingress", undefined, "not-executed");
+    return this.controlPlane.invokeLiveArtifact(command, args, opts);
   }
 
   /** Send a PRIVILEGED delivery-admin request to the server-side delivery daemon and await its reply
@@ -967,6 +994,7 @@ export class CotalEndpoint extends EventEmitter {
 
   /** The channels this endpoint is currently subscribed to (live — reflects join/leave). */
   joinedChannels(): string[] {
+    if (this.liveChannels) return this.liveChannels.channels();
     return this.subscriptions.joinedChannels();
   }
 
@@ -982,6 +1010,7 @@ export class CotalEndpoint extends EventEmitter {
   async joinChannel(
     channel: string,
   ): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }> {
+    if (this.liveChannels) return this.liveChannels.join(channel);
     return this.subscriptions.joinChannel(channel);
   }
 
@@ -993,6 +1022,7 @@ export class CotalEndpoint extends EventEmitter {
    *  read while the backstop keeps delivering. `legacyDiscoveryMessage` lets the caller supply the
    *  remedy when membership discovery predates lifecycle support, without changing the refusal. */
   async leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }> {
+    if (this.liveChannels) return this.liveChannels.leave(channel);
     return this.subscriptions.leaveChannel(channel, legacyDiscoveryMessage);
   }
 
@@ -1089,7 +1119,16 @@ export class CotalEndpoint extends EventEmitter {
     channel: string,
     opts?: { limit?: number; signal?: AbortSignal; publisher?: { owner: string; actor: string } },
   ): Promise<HistoryMessage[]> {
+    if (this.liveChannels) {
+      if (opts?.publisher) throw new EpEnvelopeError("unimplemented", "publisher-filtered live channel history is not available");
+      return (await readLiveChannelHistory(this, channel, opts?.limit, opts?.signal)).items;
+    }
     return this.history.channelHistory(channel, opts);
+  }
+
+  /** Read an ordinary channel's retained stream after an acknowledged sequence. */
+  async retainedChannelAfter(channel: string, after: number, limit: number): ReturnType<EndpointHistory["retainedChannelAfter"]> {
+    return this.history.retainedChannelAfter(channel, after, limit);
   }
 
   /** Read one concrete channel using this lifecycle's single-filter CHAT grant (SPEC §8/§9).
@@ -1101,6 +1140,10 @@ export class CotalEndpoint extends EventEmitter {
     channel: string,
     opts?: ChannelHistoryPageOptions,
   ): Promise<HistoryPage> {
+    if (this.liveChannels) {
+      if (opts?.publisher) throw new EpEnvelopeError("unimplemented", "publisher-filtered live channel history is not available");
+      return readLiveChannelHistory(this, channel, opts?.limit, opts?.signal);
+    }
     return this.history.channelHistoryPage(channel, opts);
   }
 
@@ -1167,6 +1210,7 @@ export class CotalEndpoint extends EventEmitter {
    *  different authorization model, and one handler with two authz paths is the wrong shape on the
    *  surface where a mistake exposes private messages). */
   async readHistory(channel: string, opts?: { limit?: number }): Promise<HistoryPage> {
+    if (this.liveChannels) return readLiveChannelHistory(this, channel, opts?.limit);
     return this.history.readHistory(channel, opts);
   }
 
@@ -1254,15 +1298,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.provisioning.provisionTaskQueue(role);
   }
 
-  // ---- Plane-3: durable backstop (SPEC §8) — privileged, hosted by the server-side DELIVERY DAEMON ----
-  //
-  // Two daemon loops + two privileged membership ops (served to agents on `ctl.delivery`). The FAN-OUT
-  // writer (routing, not auth) reads every chat message and copies it into each eligible owner's MIXED
-  // inbox (`dinbox.<owner>`); the TRUSTED READER (the auth gate) re-authorizes each entry against the
-  // CURRENT ACL + membership interval and TRANSFERS the authorized copy to the owner's per-member
-  // DELIVER store (`dlv.<owner>`), which the agent binds + acks via native JetStream. The agent holds no
-  // read on the mixed store. (v3: this all moved off the manager — the manager is lifecycle-only; it
-  // records the read-ACL at mint via commitAcl.) See `.internal/research/stage4-impl-design.md`.
+  // ---- Delivery daemon's privileged durable backstop (SPEC §8) ------------
 
   /** The Plane-3 registries, manager and daemon-renewal leases, and durable membership writes of this
    *  endpoint. Every dependency is read when it is used, so a field assigned after construction is seen. */
@@ -1296,12 +1332,23 @@ export class CotalEndpoint extends EventEmitter {
     return this.durableBackstop.narrowGrantedReads(target, readGrant, opts);
   }
 
+  /** Privileged: restore reads in the committed grant within the mint-time ceiling.
+   *  `"retiring"` is a final refusal. Do not retry it.
+   *  A throw means unconfirmed: keep the edit pending and call again. */
+  async restoreGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"restored" | "absent" | "retiring"> {
+    return this.durableBackstop.restoreGrantedReads(target, readGrant, opts);
+  }
+
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
   async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
     return this.durableBackstop.aclForOwner(owner, lifecycleUid);
+  }
+
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return this.durableBackstop.lifecycleRetired(owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's
@@ -1312,6 +1359,7 @@ export class CotalEndpoint extends EventEmitter {
     allowSubscribe: string[];
     issuedAllowSubscribe: string[];
     lifecycleUid: string;
+    fileSharer?: true;
   } | undefined> {
     return this.durableBackstop.aclForAlias(principal);
   }
@@ -1634,47 +1682,9 @@ export class CotalEndpoint extends EventEmitter {
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 
-  /** Bind this endpoint as the liveness RESPONDER for one plane, answering presence and nothing
-   *  else to any credentialed peer that asks (`live.<plane>.<owner>.<actor>`).
-   *
-   *  THE HANDLER IS THE PRIVACY BOUNDARY, and that is the entire reason this is a request/reply
-   *  probe rather than a KV read grant. `readState` returns the responder's OWN verdict, derived
-   *  from the lease it can already read; the LEASE ROW NEVER LEAVES THIS PROCESS. A peer therefore
-   *  learns one enum about one plane and cannot learn the holder, the workspace root, the pid, the
-   *  instance id, the runtime, or that any of those exist. Handing a peer the manager bucket instead
-   *  would have handed it the operator's filesystem path and a pid to signal.
-   *
-   *  `queue`-grouped by plane, so several manager instances in one space answer a probe ONCE rather
-   *  than N times. A queue group is correct here and would be wrong on a roster-style surface: the
-   *  question is "is ANY responder bound", which any one member can answer.
-   *
-   *  THE ANSWER NAMES WHICH RESPONDER GAVE IT (`instance`), and that field exists because the queue
-   *  group alone leaves a real ambiguity. Manager instances coexist per instance id by design, each
-   *  member answers only about ITSELF, and the group delivers one probe to an arbitrary member. So
-   *  when two instances hold opposite verdicts, identical probes alternate between them, and without
-   *  a discriminator the two answers are indistinguishable from one instance changing state. With
-   *  the field, a caller that probes more than once can see that two DIFFERENT responders answered
-   *  and that the verdicts disagree. The field is the responder's own endpoint-scoped instance
-   *  token, never the lease row's `instanceId`, its holder, its pid or its root: see
-   *  {@link LivenessAnswer} for why none of those may cross the wire.
-   *
-   *  ONE PROBE STILL SAMPLES ONE MEMBER. This does not aggregate N instances, and a single probe
-   *  cannot report a split; it makes the split OBSERVABLE to a caller that asks again, where before
-   *  it was not observable at all.
-   *
-   *  BOUNDED REPLY, for the same confused-deputy reason `serveControl` documents: this responder
-   *  holds a wildcard publish grant over `live.<plane>.*.*.reply.>`, so without the bound check an
-   *  authenticated caller could name a PEER's reply lane as its reply target and have us publish
-   *  into it. The broker does not permission-check a requester's embedded reply subject; we do.
-   *
-   *  A HANDLER THAT THROWS ANSWERS `unknown`, never silence and never health. Silence would reach
-   *  the prober as a timeout, which it correctly grades `unknown` anyway — but only after burning
-   *  the full deadline, and an operator staring at a hung probe learns less than one told plainly
-   *  that the axis could not be checked.
-   *
-   *  THE BINDING IS KEPT AS INTENT and re-bound on every (re)connect, so a reconnect does not leave
-   *  the plane answered by the broker's no-responders status while this endpoint is serving. A second
-   *  call for the same plane replaces the first. */
+  /** Answer a plane's liveness probe with one queue member's verdict and its endpoint-scoped
+   *  instance token. Lease details stay private, replies stay on the authenticated caller's rail,
+   *  and a handler failure answers `unknown`. A new binding replaces the previous one for this plane. */
   serveLiveness(plane: LivenessPlane, readState: () => Promise<ResponderState> | ResponderState): void {
     return this.liveness.serveLiveness(plane, readState);
   }

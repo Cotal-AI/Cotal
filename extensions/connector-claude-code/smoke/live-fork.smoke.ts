@@ -233,6 +233,9 @@ try {
     resumeSource: { cwd, store: "live:rt-1", revision: sha(snapshot), snapshot } };
   const refusal = (opts: LaunchOpts) => { try { captureClaudeSavedSessionFork(opts); return ""; } catch (e) { return (e as Error).message; } };
   check("the launch takes the exact live snapshot", captureClaudeSavedSessionFork(base) === body);
+  const missingCwd = join(cwd, "does-not-exist");
+  check("a missing launch directory refuses without local path diagnostics", refusal({ ...base, cwd: missingCwd,
+    resumeSource: { ...base.resumeSource!, cwd: missingCwd } }) === "The approved live Claude session does not match this launch; open the source session again.");
   check("a snapshot from a store that is not live is refused", /no approved local source/.test(
     refusal({ ...base, resumeSource: { ...base.resumeSource!, store: "a".repeat(64) } })));
   check("a snapshot whose bytes do not have the approved revision is refused", /does not match this launch/.test(

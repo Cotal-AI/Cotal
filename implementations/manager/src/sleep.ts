@@ -135,7 +135,7 @@ export class ManagerSleep {
   ): Promise<AsleepSeatRecord> {
     const sessionId = agent.launch.sessionId;
     if (!sessionId) throw new NotStartableAgain("there is no proved conversation to keep");
-    const integrity = this.m["inventoryReferenceError"](agent);
+    const integrity = this.m["inventoryReferenceError"](agent, true);
     if (integrity) throw new NotStartableAgain(integrity);
     try {
       const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep-stopped"), 8_000, "the authority did not answer");
@@ -206,6 +206,7 @@ export class ManagerSleep {
           ...(attempt ? { replacementProcesses: [replacementExecution(attempt)] } : {}),
         });
         await this.commitStoppedRecord(kept);
+        if (bootChanged) console.error(`! ${agent.name}: host restart: kept asleep; use cotal wake ${agent.name} to reopen it`);
         return true;
       } catch (error) {
         console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
@@ -368,7 +369,7 @@ export class ManagerSleep {
       role: rec.role, agent: rec.launch.connector, id: seatIdOf(entry.record),
       lifecycleUid: rec.identity.lifecycleUid,
       userOwner: rec.identity.mode === "user" ? rec.identity.owner : undefined,
-      spawner: rec.spawner, authorityParent: rec.authorityParent,
+      spawner: rec.spawner, spawnerLifecycleUid: rec.spawnerLifecycleUid, authorityParent: rec.authorityParent,
       startedAt: Date.parse(rec.startedAt) || entry.record.sleep.at,
       handle: { kind: rec.launch.runtime, name: entry.name, status: () => "exited", stop: () => {}, interrupt: () => {}, attach: () => { throw new Error(`${entry.name} is asleep`); } },
       launch: { runtime: rec.launch.runtime, source: rec.launch.source, cwd: rec.launch.cwd, allowSubscribe: rec.launch.allowSubscribe, allowPublish: rec.launch.allowPublish, events: rec.launch.events },
@@ -727,7 +728,7 @@ export class ManagerSleep {
     try {
       if (this.m["readManagedSession"](a) !== quiesced.sessionId) throw new Error("quiesce returned a different session");
       baseEntry = this.m["resumeEntryOf"](a);
-      const referenceError = this.m["inventoryReferenceError"](baseEntry);
+      const referenceError = this.m["inventoryReferenceError"](baseEntry, true);
       if (referenceError) throw new Error(referenceError);
       if (baseEntry.identity.mode === "user") {
         const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");
@@ -916,7 +917,7 @@ export class ManagerSleep {
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
     try {
-      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, retained);
+      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, retained, true);
       if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
       previewSeatSkills(name, source.skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: retained.identity.lifecycleUid });
     } catch (error) {

@@ -5,12 +5,13 @@ import {
   bindGoal, createGoal, recordGoalIndex, clearGoalIndex, readGoalResult, readGoalStatus,
   readGoalSpec, commitGoalResult, requestGoalCancel, goalAlreadyTerminal, transitionGoal,
   settleGoalUncertain, GOAL_TERMINAL_STATES, MAX_SCHEDULE_MS, mintCheckpoint,
-  resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, expireCheckpoint,
+  resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, expireCheckpoint, throughOutages,
   type ActionContext, type GoalRef, type GoalIndexEntry, type GoalResultFact,
   type CheckpointSettleFact, type EpServeContext, type Connector,
 } from "@cotal-ai/core";
 import type { ManagedAgent } from "./manager.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
+import { AcceptsUnderWay } from "./accepts-under-way.js";
 
 /** Cadence of the turn-deadline sweep while turns are pending: the poll that turns an elapsed
  *  hold's fire into its expired settle and commits the deadline terminal. Deadlines are
@@ -183,6 +184,8 @@ export interface TurnRelayDeps {
   readCheckpointSettle?(ref: { endpoint: string; token: string }): Promise<CheckpointSettleFact | undefined>;
   /** The configured space is fixed before the relay is constructed. */
   readonly space: string;
+  /** Whether the manager is stopping. No request waits for the broker any more then. */
+  stopping(): boolean;
   /** Reads the current persisted instance id, which startup resolves after manager construction. */
   managerInstanceId(): string;
   /** The admitted execution mode is fixed for this manager. */
@@ -246,6 +249,8 @@ export class TurnRelay {
    * window would hear `not-found` again.
    */
   private turnAcceptances = new Map<string, { acceptance: TurnAcceptance; ref?: GoalRef; leftoverSince?: number; settled?: { state: string; at: number } }>();
+  /** The goals whose acceptance is under way. A spawn's are held here too: one goal ID names one goal, whichever command it came with. */
+  readonly accepts = new AcceptsUnderWay();
   /** Every relayed turn awaiting its seat's yield, by {@link goalKey}. The seat's `turn-pending` pull
    *  scans it; the deadline sweep drives expiry; a seat reap stamps its entries `seatDiedAt`, which
    *  the deadline terminal carries as `agentDownAt` so the run reads that death as L4002.
@@ -323,6 +328,16 @@ export class TurnRelay {
     if (!serve) throw new EpEnvelopeError("unavailable", "the manager service endpoint is not serving; a turn's deadline hold is armed over its connection (SPEC 13.9)");
     if (!this.goalReconcileDone)
       throw new EpEnvelopeError("unavailable", "the manager is still reconciling accepted goals at boot; retry shortly (SPEC 13.6)");
+    return await this.accepts.join(goalKey(goalRefOf(ctx.subject, ctx.request.id)), ctx, () => this.acceptTurnGoal(ctx, target, gw, serve));
+  }
+
+  /** The acceptance {@link serveTurnGoal} serves. */
+  private async acceptTurnGoal(
+    ctx: EpServeContext,
+    target: { kind: "managed"; agent: Pick<ManagedAgent, "once">; name: string } | { kind: "personal"; name: string },
+    gw: { ctx: ActionContext },
+    serve: { nc: NatsConnection },
+  ): Promise<TurnAcceptance> {
     const t = ctx.request.target!; // targeted command: the serve boundary enforced presence + currency
     const name = target.name;
     const goalId = ctx.request.id;
@@ -402,7 +417,7 @@ export class TurnRelay {
       // instance's own (`ept.<e>.<iid>.<epoch>.*.schedule`, SPEC 13.9) and the goal-writer holds
       // none. Measured on an auth mesh: minted over the goal-writer, the schedule publish was
       // broker-denied and every accept unwound.
-      await mintCheckpoint(gw.ctx.kv, jetstream(serve.nc), this.deps.space, {
+      await this.mintHold(gw, serve.nc, {
         ref: { endpoint: ref.endpoint, token: holdToken },
         instanceId: this.deps.managerInstanceId(),
         epoch: executor.epoch,
@@ -1014,6 +1029,12 @@ export class TurnRelay {
   // seat's proved exit cancels a task that has none. Until that exit, the task's index entry is the
   // seat's debt: a successor finds it there.
 
+  /** Mint a turn's deadline hold. Its records ride the goal-writer's connection and its `.schedule` request `serveNc`,
+   *  which waits for the broker here. Minting the same hold twice arms it once. */
+  private async mintHold(gw: { ctx: ActionContext }, serveNc: NatsConnection, hold: Parameters<typeof mintCheckpoint>[3]): Promise<void> {
+    await throughOutages(serveNc, () => mintCheckpoint(gw.ctx.kv, jetstream(serveNc), this.deps.space, hold), () => this.deps.stopping());
+  }
+
   /** Accept a once spawn's task, inline in the spawn's accept seam: nothing has launched yet, so a
    *  refusal here fails the spawn and leaves no seat. Mirrors {@link serveTurnGoal}'s accept, with
    *  the goal ref and the seat given rather than read off a request. A task with no deadline mints
@@ -1037,7 +1058,8 @@ export class TurnRelay {
     const { payload, note } = onceTurnNote({ prompt: o.prompt, spawner: o.spawner, holdEpoch: o.executor.epoch, ...(deadlineAt !== undefined ? { deadlineAt, holdToken } : {}), ...(o.retire !== undefined ? { retire: o.retire } : {}), spawn: o.spawnRef.goalId });
     const { seat } = o;
     const idx = await recordGoalIndex(gw.ctx, ref, o.executor.lifecycleUid, { name: seat.name, owner: seat.owner, actor: seat.actor, uid: seat.uid, readinessDeadlineMs: o.readinessDeadlineMs }, note);
-    if (!idx.recorded)
+    // An entry of its own that landed while its answer was lost is refused the second time. It names this start's agent.
+    if (!idx.recorded && idx.existing.allocated?.uid !== seat.uid)
       throw new EpEnvelopeError("failed-precondition", `once: the task goal "${ref.goalId}" is already recorded; a spawn accepts its task once (SPEC 13.6)`);
     const b = await bindGoal(gw.ctx, ref, o.fingerprint);
     if (!b.bound) {
@@ -1057,7 +1079,7 @@ export class TurnRelay {
         target: { owner: seat.owner, actor: seat.actor, lifecycleUid: seat.uid, mappingRevision: 0 },
       });
       if (deadlineAt !== undefined)
-        await mintCheckpoint(gw.ctx.kv, jetstream(serve!.nc), this.deps.space, {
+        await this.mintHold(gw, serve!.nc, {
           ref: { endpoint: ref.endpoint, token: holdToken! },
           instanceId: this.deps.managerInstanceId(),
           epoch: o.executor.epoch,

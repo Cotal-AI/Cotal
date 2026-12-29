@@ -1,9 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
-import { serviceRuns } from "../src/service-manage.ts";
+import { remainingComputers, serviceQuestion, serviceRuns } from "../src/service-manage.ts";
 import { serviceTitle, unsureOf } from "../src/state/service.ts";
-import { agent, CLOUD, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, connected, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
+
+test("Windows Restart shows the refusal and Check again does not repeat it", async context => {
+  for (const message of ["Cotal couldn't read the background service's status, so nothing was restarted.",
+    "The background service could not be restarted. Automatic start is still on."]) await context.test(message, async each => {
+    const it = await started(each, working(), it => {
+      it.commands.app_platform = () => "windows";
+      it.replies.about = { platform: "win32", version: VERSION };
+    });
+    it.status = refused("DEPENDENCY_UNAVAILABLE", { message: "Saved service status could not be read." });
+    assert.equal(await it.app.service.read(), false);
+    it.replies.restart = refused("OPERATION_UNKNOWN", { message, native: { code: "RESTART_FAILED" } });
+    it.app.ask("restart");
+    await settle();
+    it.app.answer();
+    await settle();
+    const operation = it.app.operations.of("service")!;
+    const { text, label } = failureOf(operation.error, operation.failure);
+    assert.deepEqual([text, label], [message, "Check again"]);
+    it.status = working();
+    it.app.operations.again("service");
+    await settle();
+    assert.deepEqual([it.state("service"), it.app.window.get().ask, it.sent("restart").length, it.sent("stop"), it.sent("start")],
+      [undefined, undefined, 1, [], []]);
+  });
+});
 
 test("what the window knows about the service follows from how it answers", async context => {
   const cases: [string, Refused, string, boolean][] = [
@@ -413,6 +438,53 @@ test("only the answer that belongs to it ends a Stop, a Restart or a Remove", as
   }
 });
 
+for (const mode of ["current", "self-hosted", "mixed", "cloud-with-empty-host", "duplicate-names", "foreign-cache", "none", "missing", "stale", "failed"] as const) test(`Remove describes the spaces that still list the computer: ${mode}`, async context => {
+  const cloud = account([connected("acme"), connected("team"), connected("off", { desired: false })], { desiredRevision: 4 });
+  const self = account([connected("lab")], { idpUrl: "https://self.example/api/auth", desiredRevision: 3 });
+  const none = account([connected("off", { desired: false })], { desiredRevision: 5 });
+  const known = working({ account: mode === "self-hosted" || mode === "foreign-cache" ? self : mode === "none" ? none
+    : mode === "mixed" ? { ...cloud, accounts: [cloud, self] }
+    : mode === "cloud-with-empty-host" ? { ...cloud, accounts: [cloud, { ...self, spaces: [] }] } : cloud });
+  const it = stage(context, mode === "missing" ? working({ account: undefined }) : known), { app } = it;
+  app.spaces.set({ names: mode === "duplicate-names" ? { acme: "Work", team: "Work" }
+    : mode === "foreign-cache" ? { lab: "Another person's space" } : { acme: "Acme Research", team: "Team space" } });
+  await app.service.read();
+  if (mode === "stale") { it.status = silent(); await app.service.read(); }
+  const expected = mode === "current" || mode === "failed" || mode === "cloud-with-empty-host" || mode === "duplicate-names" ? { names: ["acme", "team"], cloud: "only" as const }
+    : mode === "self-hosted" || mode === "foreign-cache" ? { names: ["lab"], cloud: undefined }
+    : mode === "none" ? { names: [], cloud: undefined }
+    : mode === "mixed" ? { names: ["acme", "lab", "team"], cloud: "some" as const } : undefined;
+  assert.deepEqual(app.spacesStillListingComputer(), expected);
+  const phrase = remainingComputers(expected);
+  if (mode === "self-hosted" || mode === "missing" || mode === "stale") assert(!phrase?.includes("Cotal Cloud"));
+  if (mode === "self-hosted") assert.equal(phrase, "lab still lists this computer.");
+  if (mode === "mixed") assert(phrase?.endsWith("For the spaces on Cotal Cloud, go to Computers there."));
+  const question = serviceQuestion("remove", undefined, true, expected);
+  assert.equal(phrase === undefined, mode === "none");
+  assert.equal(question.length, mode === "none" ? 2 : 3);
+  assert.equal(question.some(part => part.text === phrase), mode !== "none");
+  app.ask("remove");
+  await settle();
+  it.replies["remove-service"] = undefined;
+  app.answer();
+  await settle();
+  if (mode === "current") {
+    it.status = working({ account: none });
+    await app.service.read();
+    assert.deepEqual(app.spacesStillListingComputer(), { names: [], cloud: undefined }, "the list changed after the click");
+  }
+  if (mode === "failed") it.last("remove-service").answer(refused("DEPENDENCY_UNAVAILABLE"));
+  else {
+    it.status = nothingSetUp();
+    it.last("remove-service").answer({ state: "removed" });
+  }
+  await settle();
+  const notices = app.window.get().notices.map(notice => notice.text);
+  if (mode === "failed") assert(!notices.some(text => text.includes("Computers in Cotal Cloud")));
+  else assert(notices.includes(mode === "none" ? "The background service was removed." : `The background service was removed. ${remainingComputers(expected, true)}`));
+  if (mode === "current") assert(notices.some(text => text.includes("When you removed it, 2 spaces still listed this computer: acme and team.")));
+});
+
 test("Restart can't be taken back once it is asked for, so the way out only stops waiting", async context => {
   const it = await started(context), { app } = it;
   it.replies.restart = undefined;
@@ -679,6 +751,8 @@ test("a service of the version before is brought up to date by itself only while
     ["no agent runs", working({ version: "0.229.0" }), 1], ["an agent runs", working({ version: "0.229.0", agents: [seats("acme", agent("writer"))] }), 0],
     ["the agents can't be read", working({ version: "0.229.0", agents: [{ space: "acme", state: "unreadable" }] }), 0], ["it changes over by itself", working({ version: "0.229.0", compatibleServiceVersion: true }), 0],
     ["it is this version", working(), 0],
+    ...["preparing", "switching", "worker-restarting"].map((state): [string, Record<string, unknown>, number] => [`it says ${state}`, working({ version: "0.229.0", generation: { state } }), 0]),
+    ["its own try failed", working({ version: "0.229.0", generation: { state: "attempt-failed" } }), 1],
   ];
   for (const [name, status, installs] of cases) {
     context.mock.timers.reset();
@@ -689,7 +763,59 @@ test("a service of the version before is brought up to date by itself only while
     await settle();
     assert.equal(it.sent("install").length, installs, name);
   }
-  assert.equal(cases.length, 5);
+  assert.equal(cases.length, 9);
+});
+
+test("a service that begins to change over by itself is left alone, and asked at once where that comes to nothing", async context => {
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app, before = it.status as Record<string, unknown>;
+  it.app.facts.set({ version: VERSION });
+  const portrait = it.replies.service as Record<string, unknown>;
+  it.replies.service = undefined;
+  await service.read();
+  it.status = { ...before, generation: { state: "preparing" } };
+  await service.read();
+  it.last("service").answer(portrait);
+  await settle();
+  assert.deepEqual([it.sent("install"), it.state("service")], [[], undefined]);
+  it.replies.service = portrait;
+  it.status = { ...before, generation: { state: "attempt-failed" } };
+  await service.read();
+  await settle();
+  assert.equal(it.sent("install").length, 1);
+});
+
+test("a service that restarts by itself under the update is no failure", async context => {
+  const gone = refused("NOT_RUNNING", { detail: { installed: true } });
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app;
+  it.app.facts.set({ version: VERSION });
+  it.replies.install = () => { it.status = gone; return refused("NOT_RUNNING"); };
+  await service.read();
+  await settle();
+  assert.equal(it.state("service"), "running", "it waits for the answer of the one that starts");
+  it.status = working();
+  await it.pass(500);
+  assert.deepEqual([it.state("service"), it.sent("install").length], [undefined, 1]);
+});
+
+test("an update of the service that failed is said until the service runs this version, however it got there", async context => {
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app;
+  it.app.facts.set({ version: VERSION });
+  it.replies.install = refused("CONFLICT");
+  await service.read();
+  await settle();
+  assert.deepEqual([it.state("service"), it.app.operations.of("service")?.label], ["failed", "Updating the background service…"]);
+  await service.read();
+  assert.equal(it.state("service"), "failed", "control: it still runs the version before");
+  it.status = working();
+  await service.read();
+  assert.equal(it.state("service"), undefined);
+  it.replies.start = refused("CONFLICT");
+  it.status = stoppedByYou();
+  await service.read();
+  await service.start();
+  it.status = working();
+  await service.read();
+  assert.equal(it.state("service"), "failed", "a start that the person asked for keeps its own end");
 });
 
 test("bringing it up to date gives way to an agent that just started, and is not tried again at once", async context => {

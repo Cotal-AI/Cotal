@@ -8,6 +8,7 @@ import { HostForm } from "../components/HostForm";
 import { Icon, Spinner } from "../components/Icon";
 import { Mark, toneOf } from "../components/Mark";
 import { Elapsed, Group, NextTry, Row } from "../components/Row";
+import { SignInFile } from "../components/SignInFile";
 import { Switch } from "../components/Switch";
 import { failureOf } from "../failures";
 import type { HomeAction, HomeStep, HomeSurface } from "../home-surface";
@@ -18,6 +19,7 @@ import { useApp, useHeadingFocus, useOperation, useSeconds } from "../lib/use-ap
 import { takeStep } from "../next-step";
 import { COTAL_CLOUD_IDP, canonicalProvider, holdsSignIn, hostOf, sameProvider } from "../model";
 import { accountsOf, accountsUnread, type SpaceRow } from "../space-rows";
+import { signInFile } from "../sign-in-file";
 import { accountKey } from "../state/accounts";
 import { agentKey } from "../state/agents";
 import type { App } from "../state/app";
@@ -60,28 +62,35 @@ function stepOf(app: App, { step, provider }: HomeAction): { key: string; act: (
 
 function Headline({ surface, linked, first }: { surface: HomeSurface; linked: boolean; first: boolean }) {
   const app = useApp(), { all } = useStore(app.operations), { notice, status } = useStore(app.service), { all: fixes } = useStore(app.fixes), [host, setHost] = useState(false);
-  const { title, description, cause, action, openRow } = surface, unread = accountsUnread(status), mark = SURFACE_COPY[cause as SurfaceCause]?.mark;
+  const { repair, deleting } = useStore(app.accounts);
+  const file = signInFile(status?.signInFile), replacesUnread = !!file && surface.cause === "accounts-unread";
+  const { title, description, cause, action, openRow } = surface;
+  const unread = file ? undefined : accountsUnread(status), mark = SURFACE_COPY[cause as SurfaceCause]?.mark;
   const at = mark ? title.indexOf(mark) : -1, { key, act } = action ? stepOf(app, action) : { key: "", act: undefined };
   // The row of what runs or failed has its own way on, and so has the card of what Cotal found. Where nobody saw the end of a start, a stop
   // or a restart, that row only looks, so what this computer needs now is offered as well.
   const run = all[key], taken = run !== undefined && (run.state !== "failed" || key !== "update" && !(key === "service" && uncertain(run.error))) || key === "service" && fixes[""]?.button?.act === "apply" && standsOnHome(fixes[""], surface);
   const signIn = action?.step === "sign-in";
+  const recovering = !!(file || repair || deleting);
+  const showAction = action && act && !taken && !(signIn && (linked || host || recovering));
   return (
     <header>
       <h1 id="connection-title" tabIndex={-1} className="max-w-[24ch] font-display text-title font-bold text-balance">
         {mark && at >= 0 ? <>{title.slice(0, at)}<span className="ink-line">{mark}</span>{title.slice(at + mark.length)}</> : title}
       </h1>
-      <p id="connection-description" role="status" className="mt-2 max-w-[60ch] text-muted-foreground">{description}</p>
+      {!replacesUnread && <p id="connection-description" role="status" className="mt-2 max-w-[60ch] text-muted-foreground">{description}</p>}
       {notice && <p className="mt-2 max-w-[60ch]">{notice}</p>}
       {unread && unread !== description && <p className="mt-2 max-w-[60ch]">{unread}</p>}
-      {action && act && !taken && !(linked && signIn) && !(host && signIn) && (
+      <SignInFile home />
+      {showAction && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <Button id="recover" onClick={act}>{action.label}{action.step === "dashboard" && <Icon icon={ArrowUpRight01Icon} />}</Button>
           {signIn && first && <Button variant="ghost" onClick={() => setHost(true)}>Use another server</Button>}
+          {signIn && first && <p className="w-full max-w-[60ch] text-muted-foreground">You need another server only if your company or project runs its own.</p>}
         </div>
       )}
       {!action && openRow && <div className="mt-4"><Button id="show-space" onClick={() => app.show(openRow)}>Show this space</Button></div>}
-      {host && signIn && !taken && <div className="mt-4 rounded-xl border bg-card px-4 py-3"><HostForm onClose={() => setHost(false)} /></div>}
+      {host && signIn && !taken && !recovering && <div className="mt-4 rounded-xl border bg-card px-4 py-3"><HostForm onClose={() => setHost(false)} /></div>}
     </header>
   );
 }
@@ -140,7 +149,7 @@ function UpdateRows() {
   if (!offer && !ended && !own && !late) return null;
   return (
     <Group label="Updates">
-      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
+      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : ended.waits ? "waiting" : "ok"} />} operation={offer ? undefined : operation}
         actions={!(asking && !offer) && <>
           {ended.action && <Button key={ended.action.intent ?? ended.action.step} id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>}
           <Button size="sm" variant="ghost" onClick={() => app.updates.putAway(ended.text)}>Dismiss</Button>

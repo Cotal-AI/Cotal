@@ -6,6 +6,7 @@ import type { Facts } from "../src/state/context.ts";
 import type { ServiceState } from "../src/state/service.ts";
 import type { UpdatesState } from "../src/state/updates.ts";
 import { updateView, type UpdateView } from "../src/updates-view.ts";
+import { windowsPauseSummary, type UpdateStatus } from "../src/updates.ts";
 import { VERSION, working } from "./stage.ts";
 
 const NEXT = "0.231.0", OLD = "0.229.0";
@@ -73,6 +74,15 @@ test("what the background service's own install led to is said, with the one thi
   assert.deepEqual([after().policy.label, after().policy.on, after(undefined, { automatic: false }).policy.on], ["Install updates automatically", true, false], "a service from npm updates itself, so that is the choice");
 });
 
+test("Settings explains a Windows service pause without offering a command", () => {
+  const service: UpdateStatus = { channel: "npm", current: VERSION, latest: NEXT, automatic: false, lastResult: "updating" };
+  assert.equal(windowsPauseSummary({ ...service, windowsPause: { version: NEXT } }),
+    `The automatic update to ${NEXT} was interrupted. Automatic updates for the background service are paused. Restart the computer to resume them.`);
+  assert.match(windowsPauseSummary({ ...service, lastResult: "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it." })!, /Restart the computer to resume them\.$/);
+  assert.equal(windowsPauseSummary({ ...service, lastResult: "Windows automatic update interruption cleared" }), undefined);
+  assert.equal(windowsPauseSummary({ ...service, lastResult: "global install failed: network" }), undefined);
+});
+
 test("on Linux an install that didn't work stays on Home, and the page says who has to help", () => {
   const app = { phase: "failed", reason: "download" } as const;
   assert.equal(view({ app, policy: "off", schedule: "scheduled" }, linux).ended, undefined, "nobody asked for that one here");
@@ -131,4 +141,92 @@ test("a service of another version has one row that says when it changes over", 
   assert.equal(row({ pickup: { reason: "generation-pending" } })!.action, undefined, "it changes over by itself");
   assert.match(row({ pickup: { reason: "unconfirmed" } })!.text, /couldn't confirm that it changed over/);
   assert.deepEqual(row({}, mac, NEXT), { text: `The background service runs Cotal ${NEXT}, which is newer than this app.`, action: { step: "check", label: "Check for updates" } });
+});
+
+test("while the service changes over its line waits, and one that failed is a problem", () => {
+  const shown = (state: string) => view({ receipt: installed }, mac, ready({ version: OLD, generation: { state } })).ended;
+  for (const state of ["preparing", "switching", "worker-restarting", "retry-pending", "future-state"]) assert.deepEqual([shown(state)!.problem, shown(state)!.waits], [false, true], state);
+  assert.deepEqual([shown("attempt-failed")!.problem, shown("attempt-failed")!.waits], [true, undefined]);
+  assert.deepEqual(view({ receipt: installed, finished: true }).ended, { text: `Updated to Cotal ${VERSION}.`, problem: false }, "control: one that is over is neither");
+});
+
+test("a verified Linux install already running in the service only needs the app to reopen", () => {
+  const app = { phase: "ready", version: NEXT } as const;
+  const receipt = { ...installed, target: NEXT };
+  const expected = `Cotal ${NEXT} is installed. Quit and open this app again to use the new version.`;
+  for (const generation of [undefined, { state: "future-state" }]) {
+    const shown = view({ app, receipt }, linux, ready({ version: NEXT, generation }));
+    assert.equal(shown.summary, expected);
+    assert.deepEqual(shown.ended, { text: expected, problem: false });
+    assert.deepEqual(buttons(shown), [undefined, undefined, undefined]);
+    assert.equal(shown.lastCheck, undefined);
+    assert.equal(shown.older, undefined);
+  }
+  const noReceipt = view({ app }, linux, ready({ version: NEXT }));
+  assert.equal(noReceipt.older?.text, `The background service runs Cotal ${NEXT}, which is newer than this app.`);
+  assert.equal(noReceipt.older?.action?.step, "check");
+  for (const version of [OLD, "nightly-7"]) {
+    assert.equal(view({ app, receipt }, linux, ready({ version })).older?.action?.step, "restart-service");
+  }
+});
+
+test("a previous Linux install does not cover the current update or its result", () => {
+  const receipt = { ...installed, target: NEXT };
+  const service = ready({ version: NEXT });
+  const pending = { phase: "ready", version: NEXT } as const;
+  const running = view({ app: { phase: "installing", version: "0.232.0" }, receipt }, linux, service);
+  assert.equal(running.progress?.text, "Installing Cotal 0.232.0…");
+  assert.notEqual(running.state, "reopen-app");
+
+  const stopped = view({ app: { phase: "unconfirmed", installPause: "paused" }, receipt }, linux, service);
+  assert.equal(stopped.action?.label, "Install as administrator");
+  assert.equal(stopped.check, "Check again");
+  assert.match(stopped.summary, /updates are paused/i);
+  const failed = view({ app: { phase: "failed", reason: "install" }, receipt }, linux, service);
+  assert.equal(failed.summary, "Cotal couldn’t install the update.");
+
+  const waiting = updateView({ updates: { app: { phase: "unconfirmed", installPause: "paused" }, receipt, auto: false, checking: false, finished: false, noService: false, slow: false },
+    facts: linux, service, busy: true });
+  assert.notEqual(waiting.state, "reopen-app", "the pending administrator request remains visible");
+  assert.equal(waiting.action?.label, "Install as administrator");
+  assert.equal(waiting.check, "Check again");
+
+  // The worker answers about a pause by itself, also when the last check said that the version is installed.
+  const paused = view({ app: { ...pending, installPause: "paused" }, receipt }, linux, service);
+  assert.deepEqual([paused.state === "reopen-app", paused.action?.label], [false, "Install as administrator"]);
+  assert.notEqual(view({ app: { ...pending, installPause: "running" }, receipt }, linux, service).state, "reopen-app", "another install still runs");
+  for (const installPause of ["clear", "unknown"] as const) assert.equal(view({ app: { ...pending, installPause }, receipt }, linux, service).state, "reopen-app", installPause);
+
+  const unreadable = view({ app: pending, receipt, result: "unreadable" }, linux, service);
+  assert.equal(unreadable.summary, "Cotal couldn't read the update result.");
+  assert.equal(unreadable.check, "Check now");
+});
+
+test("the Linux reopen notice can show while busy, but an available package keeps its action", () => {
+  const receipt = { ...installed, target: NEXT }, service = ready({ version: NEXT });
+  const during = (app: UpdatesState["app"], busy: boolean) => updateView({ updates: { app, receipt, auto: false, checking: busy, finished: false, noService: false, slow: false }, facts: linux, service, busy });
+  for (const busy of [false, true]) {
+    for (const app of [{ phase: "ready", version: NEXT }, { phase: "unsupported", reason: "no-polkit" }] as const) {
+      const shown = during(app, busy);
+      assert.equal(shown.state, "reopen-app", `${app.phase}, busy=${busy}`);
+      assert.equal(shown.action, undefined);
+      assert.equal(shown.offer, undefined);
+    }
+    const putBack = during({ phase: "available", version: NEXT }, busy);
+    assert.equal(putBack.action?.label, "Update", "the package put back by hand is still offered");
+    assert.equal(putBack.offer?.version, NEXT);
+    const later = during({ phase: "available", version: "0.232.0" }, busy);
+    assert.equal(later.action?.label, "Update", "a later candidate keeps its action");
+    assert.equal(later.older?.action?.label, busy ? undefined : "Check for updates");
+  }
+});
+
+test("a downgraded Linux service does not corroborate the old install receipt", () => {
+  const app = { phase: "ready", version: NEXT } as const;
+  const receipt = { ...installed, target: NEXT };
+  const downgraded = view({ app, receipt }, linux, ready({ version: OLD }));
+  assert.notEqual(downgraded.state, "reopen-app");
+  assert.equal(downgraded.older?.action?.step, "restart-service");
+  const current = view({ app: { phase: "current" }, receipt }, linux, ready({ version: NEXT }));
+  assert.notEqual(current.state, "reopen-app", "the current updater result must corroborate the installed target");
 });

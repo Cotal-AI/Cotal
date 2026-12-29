@@ -49,7 +49,7 @@ export interface IndexEntry {
 }
 
 /** Called immediately before one publish; throws to stop it. */
-type Guard = () => void;
+type Guard = () => void | Promise<void>;
 
 /** What one write may ask for. */
 interface WriteOptions {
@@ -137,6 +137,11 @@ interface Bound {
   markerTtlMs: number;
 }
 
+/** A pass was asked to read `atMost` records and the bucket holds more under the filter. None of them was read. */
+export class TooManyIndexRows extends Error {
+  constructor(readonly held: number, readonly atMost: number) { super(`the filter matches ${held} records, more than the ${atMost} asked for`); }
+}
+
 /** One index bucket on one connection. */
 export class IndexRows {
   constructor(private readonly o: Bound) {}
@@ -167,15 +172,17 @@ export class IndexRows {
   }
 
   /** The latest message of every key under `filter`, markers and refused values included, by one
-   *  completeness-proven pass. With `anyStore`, a row this service wrote for another store is a row too. */
-  async scan(filter?: string, opts: { anyStore?: boolean } = {}): Promise<IndexEntry[]> {
-    const { entries } = await scanKvEntries(this.o.kv, filter);
+   *  completeness-proven pass. With `anyStore`, a row this service wrote for another store is a row too. With
+   *  `atMost`, more records than that throw {@link TooManyIndexRows} before one is read. */
+  async scan(filter?: string, opts: { anyStore?: boolean; atMost?: number } = {}): Promise<IndexEntry[]> {
+    const { atMost = Infinity } = opts;
+    const { entries } = await scanKvEntries(this.o.kv, filter, { onConsumer: ({ num_pending }) => { if (num_pending > atMost) throw new TooManyIndexRows(num_pending, atMost); } });
     return entries.map((e) => this.entry(e, opts.anyStore === true));
   }
 
   /** The rows under `filter`: no marker and no refused value. */
-  async live(filter?: string): Promise<IndexEntry[]> {
-    return (await this.scan(filter)).filter((e) => e.operation === "PUT");
+  async live(filter?: string, opts?: { atMost?: number }): Promise<IndexEntry[]> {
+    return (await this.scan(filter, opts)).filter((e) => e.operation === "PUT");
   }
 
   /** The latest message on exactly `key`, by a scan: for a connection that holds no keyed get. */
@@ -261,7 +268,8 @@ export class IndexRows {
     const h = headers();
     if (marker) h.set("KV-Operation", "DEL");
     try {
-      guard();
+      const checked = guard();
+      if (checked) await checked;
       const ack = await js.publish(`$KV.${name}.${key}`, row === undefined ? new Uint8Array(0) : seal.seal(at, key, last! + 1, row), {
         headers: h,
         ...(row === undefined && tail.markersExpire ? { ttl: `${Math.ceil(markerTtlMs / 1000)}s` } : {}),

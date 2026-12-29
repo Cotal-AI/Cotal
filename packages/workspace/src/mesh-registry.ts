@@ -72,7 +72,8 @@ export interface MeshEntry {
   /** The endpoints the operator asked the delivery daemon to serve (`cotal up --serve`). Recorded
    *  because it is a DECISION: a foreground restart of a dead daemon, a same-root repair, a resume
    *  and a refused `down --preserve` cut all relaunch the daemon without the operator's flags, and
-   *  without this field each would silently stop serving what was asked for. Absent means none. */
+   *  without this field each would silently stop serving what was asked for. Empty means that none was
+   *  chosen. Absent means that nobody chose and no start served any. */
   serve?: string[];
   /** The JetStream file storage cap in bytes the running broker was started with (`cotal up
    *  --max-file-store`). `down --preserve-state` copies it into the preserved launch so the resume

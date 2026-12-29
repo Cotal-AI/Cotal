@@ -65,31 +65,16 @@ function traceEsm(entry) {
 const esToolkitKeep = traceEsm(join(deploy, 'node_modules', 'es-toolkit', 'dist', 'compat', 'index.mjs'));
 const jsonSchemaLibraryKeep = traceEsm(join(deploy, 'node_modules', 'json-schema-library', 'dist', 'index.mjs'));
 
-// The coding skill stack's skill files are Markdown the runtime reads, so the Markdown prune below must keep them.
-const codingStackSkills = new Set([
-  'cstack-build-feature',
-  'cstack-check-blast-radius',
-  'cstack-design-change',
-  'cstack-fix-bug',
-  'cstack-handoff-or-resume',
-  'cstack-improve-performance',
-  'cstack-orchestrate-coding',
-  'cstack-plan-migration',
-  'cstack-prevent-repeat',
-  'cstack-refactor',
-  'cstack-review-access',
-  'cstack-review-change',
-  'cstack-trace-system',
-  'cstack-unblock-work',
-  'cstack-verify-release',
-  'cstack-verify-user-flow',
-  'cstack-why-this-design',
-].map((name) => `node_modules/@cotal-ai/workspace/stacks/coding/skills/${name}/SKILL.md`));
+// Cotal reads these folders at run time, and their skills and Operating Models are Markdown. Nothing below may take a file out of them.
+const kept = [
+  'seeded-connectors/',
+  'node_modules/@cotal-ai/cli/cotal-skills/',
+  'node_modules/@cotal-ai/workspace/skill-packages/',
+  'node_modules/@cotal-ai/workspace/stacks/',
+];
 
 function shouldPruneFile(rel, abs) {
-  if (rel.startsWith('seeded-connectors/')) return false;
-  if (rel.startsWith('node_modules/@cotal-ai/cli/cotal-skills/')) return false;
-  if (codingStackSkills.has(rel)) return false;
+  if (kept.some((folder) => rel.startsWith(folder))) return false;
   if (rel.startsWith('node_modules/@eplightning/nats-server-')) return true;
   const base = basename(rel);
   const lower = base.toLowerCase();
@@ -101,6 +86,10 @@ function shouldPruneFile(rel, abs) {
   if (/\/(test|tests|__tests__|spec)\//.test(rel) || /\.(test|spec)\.[cm]?[jt]s$/.test(base)) return true;
   if (rel.endsWith('.ts') || rel.endsWith('.tsx') || rel.endsWith('.mts') || rel.endsWith('.cts') || rel.endsWith('.c') || rel.endsWith('.cc') || rel.endsWith('.cpp') || rel.endsWith('.h') || rel.endsWith('.hpp')) return true;
   if (rel.startsWith('node_modules/@cotal-ai/workspace/scripts/')) return true;
+  // Node opens the other form of these. This one is for `require` or for a browser, and nothing here asks for it.
+  if (/^node_modules\/(hono\/dist\/cjs|zod-to-json-schema\/dist\/cjs|yaml\/browser)\//.test(rel) || /^node_modules\/(zod|@hono\/node-server)\/.*\.cjs$/.test(rel)) return true;
+  // Settings that the makers of these packages use for their own work.
+  if (/\/\.(github\/|eslintrc|nycrc|editorconfig|travis\.yml|gitattributes|npmignore|jshintrc|prettierrc)/.test(rel)) return true;
   if (rel.startsWith('node_modules/ses/dist/') || rel.startsWith('node_modules/ses/src-xs/')) return true;
   if (rel.startsWith('node_modules/@modelcontextprotocol/sdk/dist/cjs/')) return true;
   if (rel.startsWith('node_modules/es-toolkit/') && rel !== 'node_modules/es-toolkit/package.json' && rel !== 'node_modules/es-toolkit/LICENSE' && !esToolkitKeep.has(abs)) return true;

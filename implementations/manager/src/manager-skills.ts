@@ -9,6 +9,7 @@ import { packageRefusal, SkillUploads, type SkillUploadPart } from "./manager-sk
 import type { ManagedAgent } from "./seat-types.js";
 
 const denied = "Only this computer's owner with the skills scope can make this request.";
+const unchecked = "This computer could not check with the sign-in service whether you may make this request. Try again.";
 const expired = "This agent lifecycle is no longer held by this computer.";
 const unavailable = "This Manager does not serve skills for an owned computer.";
 const refuse = (code: EpErrorCode, message: string, details?: Record<string, unknown>[], outcome: EpEffectOutcome = "not-executed"): never => {
@@ -110,7 +111,11 @@ export class ManagerSkills {
       return refuse("permission-denied", denied);
     let allowed;
     try { allowed = await remote.authorizeSkills(requestSubject); }
-    catch (error) { console.error("The computer could not confirm skills authority:", error); }
+    catch (error) {
+      console.error("The computer could not confirm skills authority:", error);
+      // Only the host's own refusal says something about the caller. An outage or a late answer says nothing.
+      if (!(error instanceof EpEnvelopeError && error.code === "permission-denied")) return refuse("unavailable", unchecked);
+    }
     if (!allowed) return refuse("permission-denied", denied);
     return `${caller.owner}.${caller.actor}.${caller.uid}`;
   }

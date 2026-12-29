@@ -18,6 +18,9 @@ import {
   writeSecretFile,
   type AuthPrepared,
   type SpaceAuth,
+  type SecretStore,
+  ARTIFACTS_ENDPOINT,
+  requestAccountBrokerFault,
 } from "@cotal-ai/core";
 import { readFileSync, existsSync, lstatSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -50,10 +53,12 @@ import {
   readBrokerPolicy,
   brokerAccountResolver,
   retainSystemSigningSeed,
+  retainedSeedForSystemAccount,
   NATS_PIDFILE,
   terminalWidth,
 } from "@cotal-ai/workspace";
 import { resolveAuthProvider } from "../lib/auth-proc.js";
+import { filesOff } from "../lib/delivery-proc.js";
 import { c, hang } from "../ui.js";
 import { resolveNatsServer, unreadVersion, type NatsServer } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
@@ -152,6 +157,20 @@ function unreadableTrust(error: unknown): unknown {
   });
 }
 
+/** The endpoints that the delivery daemon of this start serves. `servesByDefault` says that nobody chose them, so the
+ *  start goes on without them when they do not come up. */
+export interface ServedAtStart { serve?: string[]; servesByDefault?: true }
+
+/** What was chosen, else files. A broker or a root that cannot serve them starts without, and says why. */
+async function servedAtStart(chosen: readonly string[] | undefined, store: SecretStore, auth: SpaceAuth, brokerVersion: string): Promise<ServedAtStart> {
+  if (chosen !== undefined) return { serve: [...chosen] };
+  const why = requestAccountBrokerFault(brokerVersion)
+    ?? (await retainedSeedForSystemAccount(store, cotalRoot(), auth.sys.pub) === undefined ? "its folder was set up by a release that kept no system signing seed; run `cotal down`, then `cotal up --rotate-sys --serve artifacts`" : undefined);
+  if (why === undefined) return { serve: [ARTIFACTS_ENDPOINT], servesByDefault: true };
+  console.error(filesOff(auth.space, why));
+  return {};
+}
+
 /** Ensure the space's trust material exists and render a server config. The caller can mint
  *  the setup credential after connector reconciliation. The account signing key
  *  in `.cotal/auth` is what `cotal mint` and the manager later use to issue per-agent creds.
@@ -186,8 +205,9 @@ export async function authSetup(
   // policy records, so a bare `up` renders what an earlier `up` set. They arrive as one object
   // rather than two trailing optional numbers: a transposed pair of those renders a wrong
   // configuration in silence.
+  // `serve` is what was chosen with `--serve`, now or before. Absent, nobody chose, and the start serves files.
   requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number; serve?: readonly string[] } = {},
-): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
+): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" } & ServedAtStart> {
   // The space's claim lock spans the trust read, any rotation and the render, so the configuration is never
   // rendered from a claim a concurrent broker revocation is re-signing (SPEC 13.1). Inside the stack lock.
   return withAccountClaimLock(workspaceSecretStore(cotalRoot()), space, () => authSetupUnderClaimLock(storeDir, server, space, host, user, transport, rotateSys, maxFileStore, quietBoot, requested));
@@ -206,7 +226,7 @@ async function authSetupUnderClaimLock(
   quietBoot = false,
   // The same requested broker settings `authSetup` was given, passed through unchanged.
   requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number; serve?: readonly string[] } = {},
-): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
+): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" } & ServedAtStart> {
   const dir = authDir(cotalRoot()); // the broker config (server.conf) still lands under the FS auth dir
   const store = workspaceSecretStore(cotalRoot());
   let auth: SpaceAuth | undefined = await getSpaceAuth(store, space).catch((error: unknown) => { throw unreadableTrust(error); });
@@ -305,7 +325,10 @@ async function authSetupUnderClaimLock(
   const confPath = resolve(dir, "server.conf");
   // An endpoint the delivery daemon serves takes its requests in the space's request account (SPEC 13.2),
   // which the broker has to know when it starts.
-  if (requested.serve?.length) auth = await prepareRequestAccount(store, auth);
+  const brokerBinary = await resolveNatsServer();
+  if (!brokerBinary.version) throw unreadVersion(brokerBinary);
+  const served = await servedAtStart(requested.serve, store, auth, brokerBinary.version);
+  if (served.serve?.length) auth = await prepareRequestAccount(store, auth);
   // EVERY tenant of this root, not just the one being booted: `resolver_preload` is a whole-broker
   // map, so a config rendered from one space evicts the rest silently. `auth` leads the list because
   // this function's copy can be fresher than the disk (a space created above, or one whose trust
@@ -337,8 +360,6 @@ async function authSetupUnderClaimLock(
   const accountResolver = brokerAccountResolver(cotalRoot(), resolverChoice === "full" ? "full" : undefined);
   // Owner-private like the auth dir: nats-server writes each pushed claim here.
   if (accountResolver.kind === "full") mkSecretDir(accountResolver.directory);
-  const brokerBinary = await resolveNatsServer();
-  if (!brokerBinary.version) throw unreadVersion(brokerBinary);
   const render = (ws: number) => writeBrokerConfig(confPath, serverConfig(auth, spaces, { brokerVersion: brokerBinary.version!, transport, port, storeDir: configuredStoreDir(cotalRoot(), storeDir), maxFileStore, authTimeout, maxPayload, accountResolver, logFile: requested.logFile, logfileSizeLimit: requested.logfileSizeLimit, logfileMaxNum: requested.logfileMaxNum, host, wsPort: ws, wsHost: host, extraAccounts }));
   render(wsPort);
   // The chosen port is free now, but nothing holds it until the broker binds it. When another process
@@ -348,7 +369,7 @@ async function authSetupUnderClaimLock(
   // Connector reconciliation can outlast the provisioner's lifetime. Mint only when boot needs it
   // to probe the listener, create streams and buckets, or seed the channel registry.
   const mintProvisioner = () => mintCreds(auth, newIdentity(), "provisioner");
-  return { brokerBinary, confPath, mintProvisioner, wsPort, moveWebsocketPort, ...(prepared ? { prepared, stateDir } : {}), ...(authTimeout !== undefined ? { authTimeout } : {}), ...(maxPayload !== undefined ? { maxPayload } : {}), accountResolver: resolverChoice };
+  return { ...served, brokerBinary, confPath, mintProvisioner, wsPort, moveWebsocketPort, ...(prepared ? { prepared, stateDir } : {}), ...(authTimeout !== undefined ? { authTimeout } : {}), ...(maxPayload !== undefined ? { maxPayload } : {}), accountResolver: resolverChoice };
 }
 
 /**

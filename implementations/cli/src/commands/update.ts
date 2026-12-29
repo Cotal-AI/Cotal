@@ -21,7 +21,7 @@ import {
   clearUpdateRecovery,
   writeUpdateRecovery,
   readUpdateChoices,
-  readUpdateSettings,
+  readUpdateSettings, automaticUpdateNoticeLine, readUpdateCheck,
   observeUpdateVersion,
   UPDATE_HOUR_MS,
   recordOperationContext,
@@ -51,7 +51,7 @@ import {
   observeUnownedRecovery,
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
-import { reportEarlierFallback } from "./update-fallback-notice.js";
+import { reportEarlierFallback, updateCheckAttemptNotice } from "./update-fallback-notice.js";
 import { desktopRuntimeRoot, desktopUpdateHost, updateDesktopApp, type DesktopUpdateHost } from "./update-desktop-app.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
@@ -118,7 +118,7 @@ import { admitReconciliation, refusal, reportRunningManagers } from "./update-co
 import { reportUpdateNotices } from "./update-notices.js";
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
 import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
-import { recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateStopReason } from "./update-refusal-record.js";
+import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -404,7 +404,7 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime, packaged: 
     throw error;
   } finally {
     const marked = takeStandingStop();
-    countFailure(thrown || Boolean(process.exitCode), thrown ? standingUpdateRefusal(stop) : marked);
+    countFailure(thrown || Boolean(process.exitCode), thrown ? standingUpdateRefusal(stop) : marked !== undefined, marked ?? (thrown ? updateCheckRefusal("update preflight", stop) : undefined));
     for (const { env, values } of previous) for (const [key, value] of Object.entries(values)) {
       if (value === undefined) delete env[key];
       else env[key] = value;
@@ -425,7 +425,7 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime, packaged: 
 
 function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error: unknown): void {
   failUpdate(rt, "config folder protection", c.red(`✗ config folder protection: ${refusal(error)}`));
-  recordUpdateStop(version, `config folder protection: ${preflightDetail(error)}`, error);
+  recordUpdateStop(version, `config folder protection: ${preflightDetail(error)}`, error, "config folder protection");
   if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
 }
 
@@ -477,7 +477,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged:
       if (error instanceof UnreadableConnectorSelection) connectorSelection = error;
       else {
         const failure = connectorConfigPreflightFailure(error, preflightChanged);
-        recordUpdateStop(rt.version(), `connector configuration preflight: ${preflightDetail(failure)}`, failure);
+        recordUpdateStop(rt.version(), `connector configuration preflight: ${preflightDetail(failure)}`, failure, "connector configuration preflight");
         throw failure;
       }
     }
@@ -741,7 +741,8 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
   }
   if (reconciliation.kind === "seed") warnings.push({ code: "OPERATION_PARTIAL", target: null, message: reconciliation.instruction });
   const nextHidden = reconciliation.kind === "unreadable" && reconciliation.source !== "seed";
-  const result = { kind: "update-check", reconciliation, current, latest: latest.ok ? latest.version : null, updateAvailable: comparison === null ? null : comparison > 0, extensions, scope: "registry version and recorded installation versions", installationChanged: false, processesRestarted: false };
+  const automaticUpdate = updateCheckAttemptNotice(current, latest.ok ? latest.version : readUpdateCheck()?.latest, existsSync(join(cliPackageRoot(), "desktop-runtime.json")), rt.env);
+  const result = { kind: "update-check", reconciliation, current, latest: latest.ok ? latest.version : null, updateAvailable: comparison === null ? null : comparison > 0, ...(automaticUpdate ? { automaticUpdate } : {}), extensions, scope: "registry version and recorded installation versions", installationChanged: false, processesRestarted: false };
   writeResult(presentationOf(args.values), {
     command: "update", target: null, result, warnings,
     ...(warnings.length ? { completeness: "partial" as const, partial: {
@@ -752,6 +753,7 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
     // The warning already says it for a record that cannot be verified, so its section would print the sentence a second time.
     ...(r.reconciliation.kind === "none" || r.reconciliation.kind === "unreadable" && r.reconciliation.source === "receipt" ? [] : [{ title: "Reconciliation", blocks: [{ kind: "lines" as const, lines: [r.reconciliation.instruction] }] }]),
     { title: "Update availability", blocks: [{ kind: "fields", rows: [["Running CLI", r.current], ["Registry latest", r.latest ?? "not established"], ["CLI update", r.updateAvailable === null ? { text: "unknown", tone: "waiting" } : r.updateAvailable ? { text: "available", tone: "waiting" } : comparison === 0 ? "matches latest tag" : "running version is ahead of latest tag"]] }] },
+    ...(r.automaticUpdate ? [{ title: "Automatic update", blocks: [{ kind: "lines" as const, lines: [automaticUpdateNoticeLine(r.automaticUpdate, false)] }] }] : []),
     { title: "Recorded extensions", blocks: [r.extensions === null ? { kind: "lines", lines: [{ text: "Inventory unavailable. No repair was attempted.", tone: "waiting" }] } : r.extensions.length ? { kind: "table", columns: [{ key: "package", label: "Package" }, { key: "version", label: "Recorded version" }, { key: "state", label: "Generation" }], rows: r.extensions.map((entry) => ({ package: entry.package, version: entry.version, state: !entry.firstParty ? { text: "third party", tone: "hint" } : entry.matchesCli ? { text: "matches running CLI", tone: "ok" } : { text: "differs from running CLI", tone: "waiting" } })) } : { kind: "lines", lines: ["No extensions in the recorded inventory."] }, { kind: "lines", lines: [{ text: "Version records only. Package contents, signatures and running processes were not checked. No installation was reconciled or restarted.", tone: "hint" }] }] },
     ...(nextHidden ? [] : [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal update", description: "Reconcile the current generation through the existing guarded updater" }, ...(r.updateAvailable ? [{ command: "cotal update --self", description: rt.checkout() ? "Install the verified latest CLI as a separate global copy and reconcile through it; this checkout does not change" : "Install the verified latest CLI and reconcile its generation" }] : []), { command: "cotal status", description: "Inspect this machine and its selected space" }] }] }]),
   ] }));
@@ -1072,10 +1074,6 @@ export function verifyCurrentExtension(entry: InstalledExtension, generation: st
   return undefined;
 }
 
-function preflightDetail(error: unknown): string {
-  return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
-}
-
 /** The refusal for a release archive check whose npm call ran out of time. Nothing was replaced, the automatic path records why, and the person is told to run the update again. */
 function reportArchiveStop(error: ReleaseCheckTimedOut | ReleaseCheckStopUnconfirmed, targetVersion: string, rt: UpdateRuntime): number {
   recordUpdateDeferral(targetVersion, error instanceof ReleaseCheckTimedOut ? "release archive check timed out" : "npm process group could not be confirmed stopped");
@@ -1094,14 +1092,14 @@ async function settleRecoveryArchives(recovery: ReturnType<typeof startRecoveryA
 async function upgradeAndReconcile(targetVersion: string, current: string, rt: UpdateRuntime, target: Record<string, unknown>, preflightChanged: boolean, reportSelectionAccess = true): Promise<number> {
   try { await rt.preflightReplacement?.(); }
   catch (error) {
-    recordUpdateStop(targetVersion, "installed daemon preflight refused", error);
+    recordUpdateStop(targetVersion, "installed daemon preflight refused", error, "installed daemon preflight");
     failUpdate(rt, "installed daemon preflight", c.red(`✗ installed daemon preflight: ${refusal(error)}`));
     return 1;
   }
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, updateStopReason("the running Manager check", e), e);
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateStop(targetVersion, updateStopReason("the running Manager check", e), e, "the running Manager check");
     failUpdate(rt, "running manager continuity check", c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }
@@ -1119,7 +1117,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
         if (reportSelectionAccess && selectionAccessRestored) { reportConnectorAccessRestored(rt, true); reportSelectionAccess = false; }
         return true;
       } catch (error) {
-        recordUpdateStop(targetVersion, `connector configuration preflight: ${preflightDetail(error)}`, error);
+        recordUpdateStop(targetVersion, `connector configuration preflight: ${preflightDetail(error)}`, error, "connector configuration preflight");
         failUpdate(rt, "Cannot prepare the Cotal connector configuration", `Cannot prepare the Cotal connector configuration: ${message(error)}. No CLI update was staged.`);
         return false;
       }
@@ -1262,7 +1260,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
       if (hangup) return 129;
       if (!execution && deferStagingFailure(error, targetVersion, rt, preflightChanged || repairedSelection)) return 0;
-      recordUpdateStop(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`, error);
+      recordUpdateStop(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`, error, "staged pre-install check");
       failUpdate(rt, stagedRefusalReason(error), `staged pre-install check refused: ${message(error)}; no installed packages were replaced`);
       return 1;
     }
@@ -1285,7 +1283,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
     if (hangup) return 129;
-    recordUpdateStop(targetVersion, `update snapshot refused: ${preflightDetail(error)}`, error);
+    recordUpdateStop(targetVersion, `update snapshot refused: ${preflightDetail(error)}`, error, "update snapshot");
     failUpdate(rt, "update snapshot refused", `update snapshot refused: ${message(error)}`);
     return 1;
   }

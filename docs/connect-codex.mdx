@@ -98,7 +98,7 @@ The sandbox limits what commands can do without extra approval. Approval setting
 | Cloud **Ask**, when offered | Starts read-only. Codex asks before file edits and commands it doesn't recognize as safe. |
 | Cloud **Full access** or CLI defaults | Uses `approval_policy=never` and `workspace-write` with network access on. Codex runs without asking, but can't write outside the workspace. Codex refuses an MCP tool call that needs approval instead of asking, so launch with **Ask** or `--opt approval_policy=on-request` to approve MCP tool calls. |
 | `--opt sandbox_mode=read-only` | Blocks local writes in the sandbox. Doesn't turn on approval prompts. |
-| `--opt 'sandbox_workspace_write={network_access=false}'` | Keeps workspace writes but disables network access for commands inside that sandbox. |
+| `--opt 'sandbox_workspace_write={network_access=false}'` | Requests no command network access in workspace-write mode. The Windows `unelevated` backend does not enforce this limit. |
 | `--opt approval_policy=on-request` | Lets Codex ask when it needs approval. Doesn't change which sandbox you chose. |
 | `--opt sandbox_mode=danger-full-access` | Removes the sandbox. Reserve it for an environment you isolate separately, not your workstation. |
 
@@ -110,6 +110,23 @@ cotal spawn --harness codex --opt sandbox_mode=read-only --opt approval_policy=o
 
 If a request appears both in Cotal and in the attached Codex terminal, the first answer wins. Keep the terminal available for requests Cotal can't display in full.
 
+On Windows, an agent that runs without approvals uses Codex's `unelevated` sandbox, or the one your own Codex configuration names. Its commands can write in the working folder, except in `.git`, `.codex` and `.agents` there, and in the agent's private temporary folder. `sandbox_workspace_write` then takes only `network_access`. In your home folder or a drive root the launch is refused. Choose the sandbox yourself with `--opt windows.sandbox=<mode>` to start there or to set anything else. Cotal takes only the sandbox's name there and refuses other `windows` settings. `unelevated` does not restrict network access. A sandbox policy set by an organization has not been tested on Windows.
+
+For `unelevated`, Codex adds access entries to each of those folders, and they stay after the agent has ended. The temporary folder is `tmp` in the agent's own folder under `.cotal\codex` in the workspace. Delete it after the agent has ended, and its entry is gone too. In the working folder and the three folders in it, `icacls "<folder>"` lists the entries under a number that starts with `S-1-5-21-` and has no name. `icacls` can't remove them. To do that, put the working folder and the number into these lines and run them in PowerShell:
+
+```powershell
+$folder = "<folder>"
+$id = [Security.Principal.SecurityIdentifier]"<number>"
+foreach ($path in $folder, "$folder\.git", "$folder\.codex", "$folder\.agents") {
+  if (-not (Test-Path -LiteralPath $path)) { continue }
+  $list = Get-Acl -LiteralPath $path
+  $list.PurgeAccessRules($id)
+  Set-Acl -LiteralPath $path -AclObject $list
+}
+```
+
+On Linux, Codex's sandbox needs user namespaces. Before Cotal starts, resumes or wakes an agent that runs without approvals, it asks Codex to run one harmless command in that sandbox. If this computer doesn't allow the namespaces, the launch is refused with that reason. See [Allow Codex's sandbox on Ubuntu 24.04](#linux-sandbox). After any other result, or none within 10 seconds, the launch goes on. Cotal doesn't make this test for an agent that asks for approvals, or for one whose sandbox is `danger-full-access` or `external-sandbox`, because Codex's own sandbox isn't what limits that agent.
+
 Codex's approval requests, its `request_user_input` questions and the forms an MCP server asks for
 open as prompts on the agent's `agent` endpoint, where an ACP client or another authorized caller
 answers them.
@@ -119,6 +136,36 @@ requires approval: Codex asks before any command it does not know to be safe and
 change, in a read-only sandbox.
 See [Answering approvals](codex-connector-reference.mdx#answering-approvals).
 See [Answering approvals](codex-connector-reference.mdx#answering-approvals) and [Sandbox options](codex-connector-reference.mdx#sandbox-options).
+
+### Allow Codex's sandbox on Ubuntu 24.04 [#linux-sandbox]
+
+Ubuntu 24.04 blocks user namespaces for every program without an AppArmor profile that allows them, and it has none for Codex.
+
+The Cotal app shows the command that allows them on the Codex row of **Agent apps**, before you start an agent. A refused start only says where to find it. The command adds a profile for your account's Codex only, named by the folder it is installed in. If that folder belongs to your account, as with OpenAI's own installer, another program that runs as you could put a file there and use the same permission. An administrator runs it once, in a terminal. This lets Codex and the commands it starts create user namespaces, which Ubuntu blocks by default. The sandbox keeps its own limits on what an agent's commands can write.
+
+For the Codex that OpenAI's own installer puts on the computer, it does the same as:
+
+```bash
+name="cotal-codex-$(id -u)"
+codex="$HOME/.codex/packages/standalone/releases/*/bin/codex"
+printf '%s\n' 'abi <abi/4.0>,' "profile $name \"$codex\" flags=(unconfined) {" '  userns,' '}' |
+  sudo dd of="/etc/apparmor.d/$name" conv=excl status=none &&
+  sudo apparmor_parser -r "/etc/apparmor.d/$name"
+```
+
+An update of Codex needs no new profile.
+
+To take it back, run:
+
+```bash
+name="cotal-codex-$(id -u)"
+sudo apparmor_parser -R "/etc/apparmor.d/$name"
+sudo rm "/etc/apparmor.d/$name"
+```
+
+The command never writes over a profile that is already there. If you moved Codex, or installed it another way, take the old profile back first. Cotal then shows the command for the new place.
+
+Cotal shows no command when it can't tell which file runs as Codex, for example behind a script of your own, or when the path has a space or another special character. Two profiles that you may find elsewhere work differently. Ubuntu's `bwrap-userns-restrict` lets Codex work, but Claude Code's own sandbox then fails. The `bwrap` profile in Claude Code's documentation lets both work, but it opens user namespaces to every program started through `bwrap`.
 
 ## Inspect the integration [#how-it-binds]
 
@@ -201,6 +248,7 @@ Ending or restarting the plugin process keeps an approved signed-in identity and
 Reconnecting without a new approval requires a saved resume proof. If a conversation without a proof is gone for good, revoke its identity at the space to free its name.
 When Codex exits, it ends the plugin's server without letting it retire, so the next connection on this computer retires what that server held on an open or static mesh.
 The conversation's own activity is published from the moment it connects; nothing recorded before then is published.
+With it, the roster shows the conversation as `working` during a turn and `idle` afterwards. A turn that Codex reports as failed adds the kind of failure, such as `billing` for a used-up quota, until the next turn starts.
 
 A connected conversation's owner can read its native controls: the conversation's own session and the saved and archived sessions of its folder, a listed session's history, the account, rate limits and settings.
 The plugin's server reaches Codex through a second `codex app-server` on your Codex home, which reads Codex's store but has not loaded the conversation.

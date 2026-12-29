@@ -106,7 +106,7 @@ A launch stopped at that prompt names **Trust project folder?** and the director
 
 On Linux or macOS, run `cotal setup` and select **pi**. Setup installs the extension under `extensions/cotal` in pi's agent directory, normally `~/.pi/agent`. If you copied `cotal.js` there yourself, move the old copy outside the extensions folder first. Setup leaves your edits intact.
 
-Reopen your chat to load the extension. Discovery alone does not join a mesh. `cotal update` refreshes the copy installed by setup. If your host supplies a Cotal identity and you copied the extension yourself, [update the manual copy separately](connect-more-apps.mdx#load-the-extension-into-your-own-host).
+Reopen your chat to load the extension. Discovery alone does not join a mesh. `cotal update` refreshes the copy installed by setup. Reopen Pi afterwards. If your host supplies a Cotal identity and you copied the extension yourself, [update the manual copy separately](connect-more-apps.mdx#load-the-extension-into-your-own-host).
 See [Host integration](pi-connector-reference.mdx#host-integration) for embedding details.
 
 ### Connect your Pi chat [#personal-connection]
@@ -136,7 +136,8 @@ Pi forks the source session and leaves its transcript unchanged.
 On Linux, the launch picker can also fork a running managed Pi agent's current session into a new agent while the source is idle.
 See [Delivery confirmation](pi-connector-reference.mdx#delivery-confirmation) for the versions and limits.
 Automatic crash recovery requires the runtime to prove that all prior local work has ended, including detached tools.
-The built-in PTY runtime cannot provide that proof, so a crashed Pi seat is retired without an automatic restart.
+The built-in PTY runtime cannot provide that proof, so a crashed Pi seat is not restarted automatically.
+In a space with authentication, the Manager keeps the seat when its conversation can be reopened, and [`cotal wake <name>`](cli-agents.mdx#sleep-and-wake) starts it again in that conversation. Otherwise the seat is retired.
 Its tools may still be running; check their outcome before starting the work again. A deliberate stop does not restart the seat.
 
 For a team member declared `continuity: exact`, Cotal opens its recorded pi session and refuses a missing session.

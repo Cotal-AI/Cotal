@@ -79,17 +79,18 @@ import { bootPlugin2, deliverPrompt, fakeOpenCode2Context } from "./_boot-plugin
 
 const { check, finish } = createSuite();
 
-async function checkReloadCustody(): Promise<void> {
+/** OpenCode sets the plugin up again in the same process, on every 2.x version. */
+async function checkReloadCustody(version: string): Promise<void> {
   const material = writeLaunchMaterial({ servers: "nats://127.0.0.1:4222", reasoningEvents: true });
   const env = { [LAUNCH_MATERIAL_ENV]: material, COTAL_NAME: "reload-fixture", COTAL_SPACE: "reload-fixture",
-    COTAL_LIFECYCLE_UID: mintLifecycleUid(), COTAL_OPENCODE_VERSION: "opencode v2.4.3" };
+    COTAL_LIFECYCLE_UID: mintLifecycleUid(), COTAL_OPENCODE_VERSION: version, COTAL_AGENT_FILE: "" };
   const saved = Object.keys(env).map(key => [key, process.env[key]] as const);
   try {
     Object.assign(process.env, env);
     const server = "http://127.0.0.1:14139";
     const initial = opencode2Launch(server);
     const retained = opencode2Launch(server);
-    check("a managed reload reuses parsed settings without recreating the launch material", retained === initial &&
+    check(`${version}: a managed reload reuses parsed settings without recreating the launch material`, retained === initial &&
       retained.config.reasoningEvents === true && !existsSync(material) && process.env[LAUNCH_MATERIAL_ENV] === undefined);
     const calls: string[] = [];
     let directory = "/fixture/root", missing = false;
@@ -100,17 +101,29 @@ async function checkReloadCustody(): Promise<void> {
     };
     const first = await resolveOpencode2Root(initial, api, "fixture");
     const again = await resolveOpencode2Root(retained, api, "fixture");
-    check("a managed reload looks up the original session instead of creating another", first.id === again.id &&
+    check(`${version}: a managed reload looks up the original session instead of creating another`, first.id === again.id &&
       calls.join(",") === "POST /api/session,GET /api/session/ses_fixture_reload");
     directory = "/fixture/other";
     const foreign = await resolveOpencode2Root(retained, api, "fixture").then(() => false, () => true);
     missing = true;
     const gone = await resolveOpencode2Root(retained, api, "fixture").then(() => false, () => true);
-    check("a moved or missing session cannot authorize a fresh root", foreign && gone && calls.length === 4 &&
+    check(`${version}: a moved or missing session cannot authorize a fresh root`, foreign && gone && calls.length === 4 &&
       calls.slice(2).every(call => call === "GET /api/session/ses_fixture_reload"));
-    process.env.COTAL_OPENCODE_VERSION = "opencode v2.0.20";
-    check("unqualified hot reload versions do not reuse the managed launch cache", opencode2Launch(server) !== retained);
+    const kept = Symbol.for("cotal.opencode2.launch"), holder = globalThis as Record<symbol, unknown>, property = Object.getOwnPropertyDescriptor(holder, kept)!;
+    const others = ([["COTAL_LIFECYCLE_UID", mintLifecycleUid()], ["COTAL_AGENT_FILE", "/fixture/other.md"], ["COTAL_SPACE", "other"]] as const).map(([key, value]) => {
+      const mine = process.env[key];
+      process.env[key] = value;
+      let other: { config: { reasoningEvents?: boolean } } | undefined;
+      try { other = opencode2Launch(server); } catch { /* refused: that launch has no settings of its own */ }
+      process.env[key] = mine;
+      Object.defineProperty(holder, kept, property);
+      return other !== retained && other?.config.reasoningEvents !== true;
+    });
+    check(`${version}: another lifecycle, persona file or space gets nothing of them`, others.every(Boolean) && opencode2Launch(server) === retained, others);
+    clearOpencode2Launch();
+    check(`${version}: nothing is kept once the seat has ended`, !Object.hasOwn(holder, kept) && opencode2Launch(server) !== retained);
   } finally {
+    clearOpencode2Launch();
     discardLaunchMaterial(material);
     for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];
@@ -118,7 +131,7 @@ async function checkReloadCustody(): Promise<void> {
     }
   }
 }
-await checkReloadCustody();
+for (const version of ["opencode v2.4.3", "opencode v2.6.7"]) await checkReloadCustody(version);
 
 async function checkReloadModelPin(): Promise<void> {
   const id = "ses_fixture_reload";
@@ -199,7 +212,7 @@ function consentOf(env: Record<string, string>): string {
     link === "off" && byHand === "off" && on === "allowed" && off === "off", { link, byHand, on, off });
 }
 
-for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
+for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.6.7", false], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
   let title: string | undefined = "Owner\n\u001b" + "🧭".repeat(123);
   let directory: string | undefined = "/work/fixture";
   const { dispatcher, event } = opencodeNative2({

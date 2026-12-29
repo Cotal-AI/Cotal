@@ -385,6 +385,8 @@ export function parseEndpointRepairCursor(raw: Uint8Array, key: string): Endpoin
  *  session ledger and the manager's endpoint-serve wiring; a second dialect is the dual-encoder
  *  drift this module bans). */
 export type EndpointGateRow = GateStateOp & {
+  /** Closed-schema compatibility marker, not the endpoint-wide deadline. */
+  deadlinePolicy?: true;
   /** Host-only admission discriminator, retained through every gate transition. Raw-row
    * write permission cannot enforce its immutability; environment guests hold none. */
   authorityFamily?: "environment-manager" | "service";
@@ -408,14 +410,19 @@ export function epgateKey(endpoint: string, instanceId: string): string {
   return `epgate.${endpointToken(endpoint)}.${assertLifecycleToken(instanceId, "instanceId")}`;
 }
 
+/** Host-only deadline policy for the built-in artifacts endpoint of this auth bucket. */
+export const ARTIFACTS_SERVE_DEADLINE_KEY = "epdeadline.artifacts";
+
 /** Validate an endpoint gate row at the consuming boundary — CLOSED schema; a real owner-grammar
  *  serving principal; the per-kind STATE x KIND + successor invariants (§13.1). Byte-for-byte the
  *  parser the auth session ledger carried, now shared. */
 export function parseEndpointGate(raw: Uint8Array, key: string): EndpointGateRow {
   const o = decodeRecordJson(raw, key);
   if (!isRec(o)) throw new EpEnvelopeError("internal", `the endpoint gate ${key} is not an object`);
-  const allowed = new Set(["state", "generation", "processEpoch", "registrationRevision", "nameAuthorityRevision", "principal", "op", "authorityFamily", "serviceAuthority"]);
+  const allowed = new Set(["state", "generation", "processEpoch", "registrationRevision", "nameAuthorityRevision", "principal", "op", "authorityFamily", "serviceAuthority", "deadlinePolicy"]);
   for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the endpoint gate ${key} carries the unknown field "${k}" (closed schema, SPEC 13.1)`);
+  if (o.deadlinePolicy !== undefined && (o.deadlinePolicy !== true || !key.startsWith("epgate.artifacts.") || o.authorityFamily !== undefined))
+    throw new EpEnvelopeError("internal", `the endpoint gate ${key} has an invalid deadline compatibility marker`);
   if (typeof o.state !== "string" || !ISSUANCE_GATE_STATES.has(o.state) || !uint(o.generation) || !uint(o.processEpoch) || !uint(o.registrationRevision) || !uint(o.nameAuthorityRevision))
     throw new EpEnvelopeError("internal", `the endpoint gate ${key} does not validate (SPEC 13.1)`);
   const principal = typeof o.principal === "string" ? parsePrincipalKey(o.principal) : null;

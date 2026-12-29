@@ -1,22 +1,25 @@
 /**
  * Standing manager renewal through the auth plane's real issuer (a live nats-server, a real
  * registered manager instance): the plane re-derives the serve grant from the registered service
- * spec and content store, binds the held nkeys and process epoch, and keeps run renewal unavailable.
+ * spec and content store, binds the held nkeys and process epoch, and checks run renewal authority.
  *
  * Run: tsx implementations/auth/smoke/manager-standing-renewal.smoke.ts (needs nats-server on PATH)
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decodeJwt } from "jose";
-import { connect } from "@nats-io/transport-node";
+import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
 import {
-  createRunSpec, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, remoteManagerActors, serverConfig, setupSpaceStreams, standaloneConnectOpts, writeRunStatus,
+  admissionBucket, createRunAdmission, createRunSpec, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket,
+  remoteManagerActors, revokeRunAdmission, runDriverCaller, serverConfig, setupSpaceStreams, standaloneConnectOpts, writeRunStatus,
   type Identity, type RemoteManagerAuthorityRequest,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal, createSuite } from "@cotal-ai/smoke-kit";
-import { openAuthAuthorityPlane } from "../src/index.js";
+import { openAuthAuthorityPlaneWithCustody } from "../src/service.js";
+import { grantActor, revokeActor } from "../src/ledger.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 import { registerRemoteManagerAuthority } from "../../manager/src/remote-register.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
@@ -45,11 +48,14 @@ const managerLifecycleUid = mintLifecycleUid();
 const actors = remoteManagerActors(instanceId);
 const held = Object.fromEntries(names.map((n) => [n, newIdentity()])) as Record<Name, Identity>;
 const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
-let plane: Awaited<ReturnType<typeof openAuthAuthorityPlane>> | undefined;
+let plane: Awaited<ReturnType<typeof openAuthAuthorityPlaneWithCustody>> | undefined;
+let authorityConnection: NatsConnection | undefined;
 try {
   await awaitBrokerReady(() => isReachable(SERVERS), { servers: SERVERS, attempts: 50, delayMs: 100 });
   await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
-  plane = await openAuthAuthorityPlane({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: () => {} });
+  plane = await openAuthAuthorityPlaneWithCustody({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: () => {} }, (nc, label) => {
+    if (label === `cotal:remote-manager-issuer:${space}`) authorityConnection = nc;
+  });
   const prepareCreds = await mintCreds(auth, held.executor, "remote-manager", {
     principal: { owner, actor: actors.executor }, remoteManager: { instanceId, owner, actor: actors.executor },
   });
@@ -158,6 +164,38 @@ try {
     };
 
     console.log("run renewal through the plane issuer");
+    check("a running record without an admission cannot renew",
+      /permission-denied/.test(await refusal(plane.issueManagerServiceAuthority({ owner, scope: ["supervise"], request: makeRunRequest() }))));
+    const starter = grantActor(dir, { owner, actor: "starter", scope: ["run"], allowPublish: [], allowSubscribe: [] });
+    const admissionCreds = await mintCreds(auth, newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId } });
+    const admissionNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: admissionCreds, tls: false }) });
+    const admissions = await new Kvm(admissionNc).open(admissionBucket(space));
+    await createRunAdmission(admissions, {
+      version: 1, space, endpoint: "manager", runId, instanceId, caller: { owner, actor: starter.actor, uid: starter.lifecycleUid! },
+      ceiling: { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } },
+      provenance: { kind: "operator", by: owner, reason: "renewal fixture" }, admittedAt: Date.now(),
+      delegation: { scope: ["run"], allowPublish: [], allowSubscribe: [] },
+    });
+    const nc = authorityConnection!;
+    const nativeRequest = nc.request;
+    let injected = false;
+    nc.request = function(subject, data, options) {
+      if (!injected && subject === `$JS.API.STREAM.MSG.GET.KV_${admissionBucket(space)}`) {
+        injected = true;
+        return Promise.reject(new Error("fixture: admission lookup lost"));
+      }
+      return nativeRequest.call(this, subject, data, options);
+    };
+    try {
+      const answer = await refusal(plane.issueManagerServiceAuthority({ owner, scope: ["supervise"], request: makeRunRequest() }));
+      check("an unreadable admission is unavailable on renewal", injected && /^unavailable:/.test(answer), answer);
+    } finally { nc.request = nativeRequest; }
+    const recordRoot = join(dir, "run-callers");
+    const expiredRunId = `run-${"1".repeat(32)}`;
+    const expiredCaller = runDriverCaller(expiredRunId, owner);
+    const expiredRecord = join(recordRoot, `${expiredCaller.uid}.${owner}.${expiredCaller.actor}.json`);
+    mkdirSync(recordRoot);
+    writeFileSync(expiredRecord, JSON.stringify({ ...expiredCaller, runId: expiredRunId, space, instanceId, exp: 1 }));
     // 1. Exact-key positive renewal driving the actual service route on a real recorded activated run
     const runMaterial = await plane.issueManagerServiceAuthority({ owner, scope: ["supervise"], request: makeRunRequest() });
     const runIssued = Object.keys(runMaterial.credentials).sort();
@@ -168,6 +206,30 @@ try {
       driverClaims.sub === driver.id && driverClaims.nats?.issuer_account === dataAccount.pub);
     check("runMediator is signed for the requested mediator nkey under data account",
       mediatorClaims.sub === mediator.id && mediatorClaims.nats?.issuer_account === dataAccount.pub);
+    const caller = runDriverCaller(runId, owner);
+    const saved = JSON.parse(readFileSync(join(recordRoot, `${caller.uid}.${owner}.${caller.actor}.json`), "utf8"));
+    check("the next renewal after recovery records exactly the mediator JWT expiry and clears expired records",
+      saved.exp === decodeJwt(runMaterial.credentials.runMediator!.jwt).exp && !existsSync(expiredRecord));
+    let admissionReads = 0;
+    nc.request = function(subject, data, options) {
+      if (subject === `$JS.API.STREAM.MSG.GET.KV_${admissionBucket(space)}` && ++admissionReads === 3)
+        return Promise.reject(new Error("fixture: admission lookup lost before record write"));
+      return nativeRequest.call(this, subject, data, options);
+    };
+    try {
+      const answer = await refusal(plane.issueManagerServiceAuthority({ owner, scope: ["supervise"], request: makeRunRequest() }));
+      const unchanged = JSON.parse(readFileSync(join(recordRoot, `${caller.uid}.${owner}.${caller.actor}.json`), "utf8"));
+      check("an unreadable admission before record write refuses renewal and preserves the last record",
+        admissionReads === 3 && /^unavailable:/.test(answer) && JSON.stringify(unchanged) === JSON.stringify(saved), answer);
+    } finally { nc.request = nativeRequest; }
+    revokeActor(dir, owner, starter.actor);
+    check("an admitted run renews when the starter has no live actor row",
+      await refusal(plane.issueManagerServiceAuthority({ owner, scope: ["supervise"], request: makeRunRequest() })) === "issued");
+    try {
+      await revokeRunAdmission(admissions, "manager", { version: 1, runId, by: owner, reason: "fixture cancel", revokedAt: Date.now() });
+      check("a cancelled run cannot renew even while its attempt record says running",
+        /permission-denied/.test(await refusal(plane.issueManagerServiceAuthority({ owner, scope: ["supervise"], request: makeRunRequest() }))));
+    } finally { await admissionNc.close(); }
 
     // 2. Stale/foreign holder refusal
     check("a foreign supervisor holder prefix refuses",

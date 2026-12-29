@@ -174,13 +174,13 @@ try {
     card: { id: aId.id, name: "alice", kind: "agent" },
     channels: ["general"], lifecycleUid: uidA, heartbeatMs: 500, ttlMs: 2000,
   });
-  const got: { ch?: string; text: string; kind: string; durable: boolean }[] = [];
+  const got: { ch?: string; text: string; kind: string; durable: boolean; backlog?: true }[] = [];
   const agentErrors: string[] = [];
   a.on("error", (e: Error) => console.error("  ! alice", e.message));
   a.on("error", (e: Error) => agentErrors.push(e.message));
   a.on("message", (m: CotalMessage, d: Delivery, meta: MessageMeta) => {
     got.push({
-      ch: m.channel, kind: meta.kind, durable: d.durable,
+      ch: m.channel, kind: meta.kind, durable: d.durable, backlog: meta.backlog,
       text: m.parts.map((p) => (p.kind === "text" ? p.text : "")).join(""),
     });
     d.ack();
@@ -202,6 +202,16 @@ try {
   check("delivered on the right channel (review)", h?.ch === "review");
   check("kind=channel (path-derived from the DELIVER durable, not a header — SPEC §4)", h?.kind === "channel");
   check("durable:true (real JetStream backstop ack, coalesces with any live copy)", h?.durable === true);
+  check("a stored copy that arrives at once carries no backlog mark", h !== undefined && h.backlog === undefined, h);
+  // Six minutes on this process's clock. The broker's clock, which stamps the stored copy, stays where it is, and so the copy is old on arrival.
+  const clock = Date.now;
+  Date.now = () => clock() + 6 * 60_000;
+  await poster.multicast("held-six-minutes", { channel: "review" });
+  const heldArrived = await until(() => got.some((g) => g.text === "held-six-minutes"));
+  Date.now = clock;
+  const held = got.find((g) => g.text === "held-six-minutes");
+  check("a stored copy the broker has held for over five minutes carries the backlog mark, whatever time its sender wrote on it",
+    heldArrived && held?.durable === true && held.backlog === true, held);
 
   // More than the loops hold at once.
   const large = Array.from({ length: 12 }, (_, i) => `${i} ${"x".repeat(900_000)}`), arrived = () => got.filter((g) => large.includes(g.text));

@@ -3,7 +3,8 @@
 // its plugin list fills, and `api --standalone` answers its one request before that.
 // Usage: node fake-opencode2-serve.mjs <config.json> <opencode arguments...>
 // config: { settleMs: number | null (null never settles), modelBody: string, modelStatus?: number,
-//           pidFile: string } — `serve` writes its own pid and a grandchild's pid to pidFile.
+//           pidFile: string, watchersUsedUp?: true } — `serve` writes its own pid and a grandchild's pid to pidFile.
+// With `watchersUsedUp`, a server that wants a file watcher answers nothing, as measured on 2.6.7 with no inotify instance left.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -37,6 +38,7 @@ if (args[0] === "api" && args[1] === "--standalone" && args[2] === "GET") {
   const grandchild = spawn("sleep", ["60"], { stdio: "ignore" });
   writeFileSync(config.pidFile, `${process.pid} ${grandchild.pid}`);
   const server = createServer((req, res) => {
+    if (config.watchersUsedUp && process.env.OPENCODE_FILEWATCHER_DISABLE !== "1") return;
     if (!password || req.headers.authorization !== expected) {
       res.writeHead(401).end(JSON.stringify({ _tag: "UnauthorizedError" }));
       return;

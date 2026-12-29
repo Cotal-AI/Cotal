@@ -81,6 +81,8 @@ export interface EndpointOptions {
    *  the connect: the rails would be refused at the broker anyway, and a silent legacy fallback is
    *  exactly what the versioned rail exists to rule out. */
   acceptedToken?: string;
+  /** Discover the issued generation under this user-mode connection's own accepted nonce. */
+  issuedUserAuthority?: true;
   servers?: string;
   /** Connection token (soft-shared auth). Mutually exclusive with user/pass. */
   token?: string;
@@ -142,6 +144,10 @@ export interface EndpointOptions {
    *  empty ⇒ NO channels: the endpoint joins nothing, and {@link CotalEndpoint.multicast} refuses
    *  a call with no explicit channel rather than picking one. */
   channels?: string[];
+  /** Use authenticated delivery calls for channel access. The issuer must omit native channel rows. */
+  mediatedChannels?: true;
+  /** Trusted admission selected the dedicated file ingress for this connection. */
+  mediatedArtifacts?: true;
   /** Launch-time read ACL. An explicit empty list reports that launch omitted the DLV durable.
    * An accepted static credential supplies its own channel access and delivery eligibility. */
   allowSubscribe?: string[];
@@ -309,6 +315,11 @@ export function resolveEndpointPrincipal(opts: EndpointOptions, identity: Endpoi
   if (opts.acceptedToken !== undefined) {
     if (!opts.creds) throw new Error("EndpointOptions.acceptedToken names a static issuance and needs creds beside it (SPEC 13.15)");
     identity.acceptedToken = assertGeneration(opts.acceptedToken, "acceptedToken");
+  }
+  if (opts.issuedUserAuthority !== undefined) {
+    if (opts.issuedUserAuthority !== true || !identity.userMode || opts.acceptedToken !== undefined || opts.dmOnly)
+      throw new Error("EndpointOptions.issuedUserAuthority requires a user-mode endpoint and cannot use a static accepted token.");
+    identity.issuedUserAuthority = true;
   }
   // `card.id` is the principal DOT-FORM `<owner>.<actor>` — the wire identity every `from.id` carries;
   // principalKey validates both tokens.

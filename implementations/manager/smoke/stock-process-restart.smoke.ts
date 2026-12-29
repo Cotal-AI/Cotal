@@ -461,7 +461,9 @@ try {
 
   console.log("D2) in-process PTY retains the child without durable custody");
   check("PTY: product-written slot has no adoptable runtime reference", slotData.runtime === undefined);
-  check("PTY: stock launch created no custodian records", readdirSync(seatRoot).length === 0);
+  // The launch also keeps the record of its work scope under this root, in `work-closure`. That is not a custodian's.
+  const inSeatRoot = readdirSync(seatRoot);
+  check("PTY: stock launch created no custodian records", inSeatRoot.every((name) => name === "work-closure"), { inSeatRoot });
   check("PTY: original child process still alive in kernel", typeof childPid === "number" && isProcessAlive(childPid));
   check("PTY: child PID and start identity unchanged after no-op spawn",
     typeof childPid === "number" && existsSync(childPidFile) && Number(readFileSync(childPidFile, "utf8").trim()) === childPid &&

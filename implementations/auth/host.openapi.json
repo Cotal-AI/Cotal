@@ -502,7 +502,7 @@
       "post": {
         "operationId": "auth-host-verify-enrollment",
         "summary": "Verify a managed agent host decision",
-        "description": "Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. An enrollment answers attested, which is true only for a served issued spawn with no run whose recorded parent admission matches the caller's current grant. Reading it writes nothing. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label writes are refused and it keeps its other access. A later grant to the same parent does not restore it.",
+        "description": "Verify enrollment, retirement preparation, runtime creation or runtime status. Forward the participant request verbatim. The host derives the interactive actor scope from its own ledger; the caller cannot supply scope. A served issued spawn or an admitted workflow run's spawn can be attested when its recorded parent admission matches the starter's current grant and the name is free or already held by this start. An attested value of true means the start has recorded proof for an attested enrollment; the agent's permission to use tags is checked again on every call. Reading attested writes nothing. For the source's name of a session transfer an enrollment also answers receiver, the computer that this host recorded as the one that waits for the chat, and the host platform hands it to the Manager with the enrollment. With the optional commit input an enrollment also writes the attested child and answers the final grant to provision from. A refused commit answers its code and the attempt state, a refusal never falls back to a name-only enrollment, and the code unavailable answers 503. A host that predates commit answers 400 for the unknown field. An agent whose recorded parent link no longer verifies is exchanged without the tags capability, so its label edits and lists are refused and it keeps its other access. A later grant to the same parent does not restore it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -594,7 +594,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -621,7 +626,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -704,7 +714,35 @@
                         },
                         "attested": {
                           "type": "boolean",
-                          "description": "True only for a served issued spawn with no run whose recorded parent admission matches the caller's current grant. A host that predates the field leaves it out, which reads as false."
+                          "description": "True only for a served issued spawn or an admitted workflow run's spawn whose recorded parent admission matches the starter's current grant and the name is free or already held by this start. Tag permission is checked again on every call. A host that predates the field leaves it out, which reads as false."
+                        },
+                        "receiver": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "Present only for the source's name of a session transfer: the computer that this host recorded as the one that waits for the chat.",
+                          "properties": {
+                            "transfer": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{32}$"
+                            },
+                            "owner": {
+                              "type": "string"
+                            },
+                            "instanceId": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9]{26,32}$"
+                            },
+                            "lifecycleUid": {
+                              "type": "string",
+                              "pattern": "^[a-z0-9]{26,32}$"
+                            }
+                          },
+                          "required": [
+                            "transfer",
+                            "owner",
+                            "instanceId",
+                            "lifecycleUid"
+                          ]
                         }
                       },
                       "required": [
@@ -872,7 +910,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -889,7 +932,12 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "#/components/schemas/Error"
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
                     },
                     {
                       "$ref": "#/components/schemas/CommitRefusal"
@@ -900,11 +948,23 @@
             }
           },
           "503": {
-            "description": "A commit refusal with the code unavailable: the claim, the consume or the write did not complete, and state says what is unknown.",
+            "description": "State the door needs could not be read, for example at the first read of the run's admission. A refused commit carries code and state; the claim, the consume or the write may also not have completed, and state says what is unknown.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CommitRefusal"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error",
+                      "not": {
+                        "required": [
+                          "state"
+                        ]
+                      }
+                    },
+                    {
+                      "$ref": "#/components/schemas/CommitRefusal"
+                    }
+                  ]
                 }
               }
             }
@@ -1312,6 +1372,244 @@
           },
           "503": {
             "description": "status only: the forwarded native status read could not tell whether the request is bound.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/live-rights/review": {
+      "post": {
+        "operationId": "auth-host-live-rights-review",
+        "summary": "Review live rights",
+        "description": "Read the current live rights, revision, active additions, restrictions and pending asks for one target lifecycle in this space. Requires the loopback exchange capability as a bearer token, application/json, no Origin header and a fresh idpToken. The host derives the reviewer from the verified idpToken and checks that person's current cli interactive grant; the reviewer cannot be supplied in the body. Served only when the host enabled live rights; when live rights is off, returns 503 with code unavailable and outcome not-executed. 200, 400, 413, 503 and proof or authority 403 responses carry Cache-Control: no-store; 401, 405, 415, 429 and Origin 403 responses do not.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiveRightsReviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The target's current live rights, revision and pending asks visible to this reviewer. The answer shows only what this reviewer may change. Rights, additions and restrictions that the reviewer may not take away are left out, and so are asks for rights the reviewer may not give. An empty list is therefore not proof that the target holds nothing. An addition that is not in effect at the moment is still listed, so that it can be removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveRightsReviewResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON, missing or extra fields, or an invalid target lifecycle. Body carries code bad-request and outcome not-executed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid loopback capability.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "An Origin header, an expired or invalid idpToken, a missing cli interactive grant, a target that ended or is not current, or a reviewer who cannot govern the target.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Only POST is accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request exceeds the 65536-byte body limit. Body carries code bad-request and outcome not-executed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Invalid-capability attempts exceeded the rolling-minute limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Live rights is disabled on this host (code unavailable, outcome not-executed), authority state could not be read, or verification failed unexpectedly (code unavailable, outcome unknown).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/live-rights/edit": {
+      "post": {
+        "operationId": "auth-host-live-rights-edit",
+        "summary": "Edit live rights",
+        "description": "Add, restrict, narrow, remove or decide a pending ask on one target lifecycle's live rights. Requires the loopback exchange capability as a bearer token, application/json, no Origin header and a fresh idpToken. The host derives the reviewer from the verified idpToken and checks that person's current cli interactive grant; the reviewer cannot be supplied in the body. Replaying the same operationId with the same body and reviewer returns the recorded result without writing again. Served only when the host enabled live rights; when live rights is off, returns 503 with code unavailable and outcome not-executed. 200, 400, 409, 412, 413, 503, proof or authority 403 and capacity-limit 429 responses carry Cache-Control: no-store; 401, 405, 415, Origin 403 and capability-throttle 429 responses do not.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiveRightsEditRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The edit committed or replayed an earlier recorded decision for the same operationId.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveRightsEditResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON, missing or extra fields, invalid target lifecycle, unsupported right or edit shape, or expiry outside the next eight hours. Body carries code bad-request and outcome not-executed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid loopback capability.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "An Origin header, an expired or invalid idpToken, a missing cli interactive grant, a target that ended or is not current, a reviewer who lacks authority or the affected rights, a right above what the target may hold, or an approval that goes beyond the ask.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Only POST is accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The expectedRevision is stale, operationId belongs to another decision, the ask is no longer pending, or the grant is no longer in force or already holds those rights.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Channel mediation is not verified for this lifecycle or a native channel login would retain the restricted right.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request exceeds the 65536-byte body limit. Body carries code bad-request and outcome not-executed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Invalid-capability attempts exceeded the rolling-minute limit, or the lifecycle's live rights grant or receipt history reached its capacity limit (code resource-exhausted).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Live rights is disabled on this host (code unavailable, outcome not-executed), authority state could not be read, or verification failed unexpectedly (code unavailable, outcome unknown).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2752,8 +3050,469 @@
           "instanceId",
           "state"
         ]
+      },
+      "LiveRight": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "channel"
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "post"
+                ]
+              },
+              "channel": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Concrete ordinary chat channel name."
+              }
+            },
+            "required": [
+              "kind",
+              "action",
+              "channel"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "capability"
+              },
+              "capability": {
+                "type": "string",
+                "enum": [
+                  "artifacts",
+                  "artifacts-read",
+                  "spawn",
+                  "run"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "capability"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "LiveRightsReviewRequest": {
+        "type": "object",
+        "properties": {
+          "idpToken": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Fresh IdP proof of the reviewing person."
+          },
+          "target": {
+            "$ref": "#/components/schemas/LifecycleTarget"
+          }
+        },
+        "required": [
+          "idpToken",
+          "target"
+        ],
+        "additionalProperties": false
+      },
+      "LiveRightsReviewResult": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "scope": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowSubscribe": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowPublish": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                },
+                "rights": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LiveRight"
+                  }
+                },
+                "expiresAt": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Recorded grant expiry in Unix milliseconds. It can come back earlier than asked because it never outlives the target's own grant."
+                }
+              },
+              "required": [
+                "id",
+                "rights",
+                "expiresAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "restrictions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                },
+                "rights": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LiveRight"
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "rights"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "mediatedChannels": {
+            "type": "boolean"
+          },
+          "pending": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{32}$"
+                },
+                "state": {
+                  "const": "pending"
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "expiresAt": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "requested": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LiveRight"
+                  }
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1000
+                }
+              },
+              "required": [
+                "id",
+                "state",
+                "revision",
+                "expiresAt",
+                "requested"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "revision",
+          "scope",
+          "allowSubscribe",
+          "allowPublish",
+          "grants",
+          "restrictions",
+          "mediatedChannels",
+          "pending"
+        ],
+        "additionalProperties": false
+      },
+      "LiveRightsEdit": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "add"
+              },
+              "operationId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "expectedRevision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "rights": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {
+                  "$ref": "#/components/schemas/LiveRight"
+                },
+                "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Grant expiry in Unix milliseconds, bounded to eight hours ahead. The recorded expiry can come back earlier than asked because it never outlives the target's own grant."
+              }
+            },
+            "required": [
+              "kind",
+              "operationId",
+              "expectedRevision",
+              "rights",
+              "expiresAt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "restrict"
+              },
+              "operationId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "expectedRevision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "rights": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {
+                  "$ref": "#/components/schemas/LiveRight"
+                },
+                "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+              }
+            },
+            "required": [
+              "kind",
+              "operationId",
+              "expectedRevision",
+              "rights"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "narrow"
+              },
+              "operationId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "expectedRevision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "grantId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "rights": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {
+                  "$ref": "#/components/schemas/LiveRight"
+                },
+                "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+              }
+            },
+            "required": [
+              "kind",
+              "operationId",
+              "expectedRevision",
+              "grantId",
+              "rights"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "remove"
+              },
+              "operationId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "expectedRevision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "grantId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              }
+            },
+            "required": [
+              "kind",
+              "operationId",
+              "expectedRevision",
+              "grantId"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "decide"
+              },
+              "operationId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "expectedRevision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "askId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "decision": {
+                "const": "approve"
+              },
+              "rights": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {
+                  "$ref": "#/components/schemas/LiveRight"
+                },
+                "description": "One capability, or read, post, or both on one and the same channel. Two capabilities or two channels are refused with 400."
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Grant expiry in Unix milliseconds, bounded to eight hours ahead. The recorded expiry can come back earlier than asked because it never outlives the target's own grant."
+              }
+            },
+            "required": [
+              "kind",
+              "operationId",
+              "expectedRevision",
+              "askId",
+              "decision",
+              "rights",
+              "expiresAt"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "const": "decide"
+              },
+              "operationId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "expectedRevision": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "askId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "decision": {
+                "const": "deny"
+              }
+            },
+            "required": [
+              "kind",
+              "operationId",
+              "expectedRevision",
+              "askId",
+              "decision"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "LiveRightsEditRequest": {
+        "type": "object",
+        "properties": {
+          "idpToken": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Fresh IdP proof of the reviewing person."
+          },
+          "target": {
+            "$ref": "#/components/schemas/LifecycleTarget"
+          },
+          "edit": {
+            "$ref": "#/components/schemas/LiveRightsEdit"
+          }
+        },
+        "required": [
+          "idpToken",
+          "target",
+          "edit"
+        ],
+        "additionalProperties": false
+      },
+      "LiveRightsEditResult": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "grantId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$",
+            "description": "Present for add, restrict, narrow, remove and approve decisions; omitted for deny decisions."
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "additionalProperties": false
       }
     }
   },
-  "x-source": "implementations/auth/src/service.ts ROUTES; implementations/auth/src/service-manager-routes.ts lifecycle handlers; implementations/auth/src/service-exchange-routes.ts exchange and face policy; implementations/auth/src/service-management.ts caller appointment and management"
+  "x-source": "implementations/auth/src/service.ts ROUTES; implementations/auth/src/service-manager-routes.ts lifecycle handlers; implementations/auth/src/service-exchange-routes.ts exchange and face policy; implementations/auth/src/service-management.ts caller appointment and management; implementations/auth/src/service-live-rights-review.ts live rights review and edit"
 }

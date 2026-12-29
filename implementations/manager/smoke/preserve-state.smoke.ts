@@ -868,7 +868,7 @@ let openInventory: ManagerResumeAgent;
 // The Claude desktop app replaces its own copy of Claude Code when it updates. Where no `claude` is installed, agents run that copy, so
 // each seat of a batch runs the one that is there when it launches, not the one that was there at preflight.
 {
-  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
+  const kept = Object.fromEntries(["HOME", "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "PATH"].map((name) => [name, process.env[name]]));
   const home = join(root, "claude-app-home"), store = join(process.platform === "win32" ? join(home, "Claude-Data")
     : process.platform === "darwin" ? join(home, "Library", "Application Support", "Claude") : join(home, "Claude"), "claude-code");
   const copy = (version: string): string => {
@@ -882,7 +882,7 @@ let openInventory: ManagerResumeAgent;
   const claude: Connector = { kind: "connector", name: "claude", requires: ["claude"], buildLaunch: (opts) => ({ command: opts.resolvedBinaries?.claude ?? "none", args: [] }) };
   registry.register(claude);
   try {
-    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
+    Object.assign(process.env, { HOME: home, LOCALAPPDATA: home, APPDATA: join(home, "Roaming"), XDG_CONFIG_HOME: home, PATH: join(home, "bin") });
     const first = copy("2.1.340"), ran: string[] = [];
     let second = "";
     const manager = managerWith((name, spec) => {
@@ -2068,6 +2068,23 @@ let openInventory: ManagerResumeAgent;
   check("user resume reuses exact owner/actor in launch", capturedLaunch?.userAuth?.owner === entry.identity.owner && capturedLaunch?.userAuth?.actor === entry.identity.actor, capturedLaunch?.userAuth);
   check("user resume threads the recovered incarnation uid into launch", capturedLaunch?.lifecycleUid === uidFor("userworker"), capturedLaunch?.lifecycleUid);
   check("user bearer command is reconstructed from provider command", capturedLaunch?.userAuth?.bearerCmd.includes("agent-bearer") === true, capturedLaunch?.userAuth?.bearerCmd);
+
+  const currentGrantManager = managerWith((name) => fakeHandle(name));
+  (currentGrantManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
+  afterRetainedValidation = () => {
+    afterRetainedValidation = undefined;
+    retainedAuthority = { ...retainedAuthority, scope: ["artifacts"] };
+  };
+  const currentGrant = await currentGrantManager.resumePreserved(inventoryOf(entry));
+  check("user resume launches with the grant read after preflight", currentGrant.ok && isDeepStrictEqual(capturedLaunch?.capabilities, ["artifacts"]), currentGrant);
+  retainedAuthority = { ...retainedAuthority, scope: [] };
+
+  const narrowedManager = managerWith((name) => fakeHandle(name));
+  (narrowedManager as unknown as { userMode: boolean }).userMode = true;
+  resetCapturedLaunch();
+  const narrowed = await narrowedManager.resumePreserved(inventoryOf({ ...entry, launch: { ...entry.launch, capabilities: ["artifacts"] } }));
+  check("user resume does not restore a capability from the inventory", narrowed.ok && isDeepStrictEqual(capturedLaunch?.capabilities, []), narrowed);
 
   // A retained inventory must pin the WHOLE secret family as ONE unit — {actorToken, sentinel,
   // health} all the lifecycle triple OR all the legacy triple. Two negatives, both must refuse

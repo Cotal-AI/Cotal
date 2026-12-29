@@ -132,7 +132,9 @@ function seat(eventsOn = false, replacement?: FakeClient) {
   /** What a presence write waits for. */
   const presence: { write?: Promise<void> } = {};
   /** How often the host asked for the messages it is about to show, and what the next ask waits for. */
-  const takes: { asked: number; wait?: Promise<void>; chosen: string[] } = { asked: 0, chosen: [] };
+  const takes: { asked: number; wait?: Promise<void>; chosen: string[]; refused?: boolean } = { asked: 0, chosen: [] };
+  /** The holder's queued work: closing a run takes `closing` ms, and `settled()` waits for what is queued by then. */
+  const work = { queued: Promise.resolve(), closing: 0 };
   /** Whether a turn still may be sent when its send comes up. */
   const permit = { given: true };
   const jobs: (AgentTurn | AgentCommand)[] = [];
@@ -144,7 +146,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
     driving: false, turnActive: false, briefed: false, pendingKickoff: undefined, pendingMentionWake: undefined,
     surfacedIds: [], givenKeys: new Set<string>(), reservedIds: new Set<string>(), steerSettled: Promise.resolve(), plainSends: 0,
     unsettledLapsedDispatches: 0, acceptanceSuspectUntilBridgeReplaced: false, consecutiveFailures: 0, errorRetryMs: 1_000,
-    nativeTreePreserved: false, wakeQueued: false, steering: false, softInterruptFailed: false, queuedTurnTierStopped: true,
+    wakeQueued: false, steering: false, softInterruptFailed: false, queuedTurnTierStopped: true,
     fallbackDelayMs: 60_000, fallbackRunning: false,
   } as unknown as HostTurnState;
   let startTurn: (turn: AgentTurn) => Promise<void> = async () => { throw new Error("not bound"); };
@@ -171,7 +173,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
       takes.chosen = chosen.map((item) => item.text);
       takes.wait = undefined;
       await wait;
-      inbox.push(...gated.filter((item) => chosen.includes(item)));
+      if (!takes.refused) inbox.push(...gated.filter((item) => chosen.includes(item)));
       gated = gated.filter((item) => !chosen.includes(item));
       return chosen;
     },
@@ -208,16 +210,17 @@ function seat(eventsOn = false, replacement?: FakeClient) {
     hostState.turnConditionPublished = condition !== null;
   };
   const deps = {
-    agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
-    closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
+    agent, events: eventsOn ? { settled: () => Promise.all([tick(5), work.queued]) } : undefined, deltaStream: new JcodeDeltaStream(),
+    closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); work.queued = work.queued.then(() => tick(work.closing)); }, ensureEventsBound: async () => {},
     unansweredSteers: new Set(), releaseUnansweredSteers: () => {}, oweAcceptanceDebt: () => {},
     withExclusiveDispatch: (operation: () => Promise<unknown>) => operation(), onceAccepted,
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {},
     reserveForHandover: (keys: string[]) => { handovers.push(keys.join()); return () => {}; },
-    stopPrivateJcode: replacement ? async () => {} : refuseCall, launchPrivateJcode: replacement ? async () => replacement : refuseCall, shutdown: refuseCall,
+    stopPrivateJcode: replacement ? async () => {} : refuseCall, launchPrivateJcode: replacement ? async () => replacement : refuseCall,
+    shutdown: replacement ? async () => { hostState.stopping = true; } : refuseCall,
     stopTui: async () => { terminal.push("stopped"); }, launchTui: () => { terminal.push("started"); },
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition, BRIDGE_RECOVERY_RETRY_MS: 1_000,
-    sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => { retries.push(hostState.consecutiveFailures); },
+    sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0 || gated.length > 0, scheduleErrorRetry: () => { retries.push(hostState.consecutiveFailures); },
     sessionBusy: () => hostState.driving || hostState.turnActive,
     publishInboundHealth: async () => { activity.push(hostState.driving || hostState.turnActive); await presence.write; }, finishHostIdleTurn: async () => {},
   } as unknown as HostTurnDeps;
@@ -230,7 +233,7 @@ function seat(eventsOn = false, replacement?: FakeClient) {
   const dm = (text: string, id = text) => inbox.push({ id, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, conditions, statuses, terminal, activity, presence, permit, takes, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
+  return { client, outcomes, closes, conditions, statuses, terminal, activity, presence, permit, takes, work, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame, waiting: () => [...inbox, ...gated].map((item) => item.text), items: () => inbox, untaken: (...items: InboxItem[]) => gated.push(...items), handovers, retries, steer: turns.steerPending, arm: turns.armQueueFallback };
 }
 
 console.log("Jcode owner's turn");
@@ -412,8 +415,10 @@ console.log("Jcode owner's turn");
   s.queue({ text: "loses its connection", images: [] });
   await s.drive();
   await tick();
-  // As the recovery does: another client, whose session is idle.
+  // As the recovery does: the host claims nothing any more, and there is another client, whose session is idle.
   s.hostState.turnActive = false;
+  s.hostState.driving = false;
+  s.hostState.hostRun = false;
   s.hostState.client = new FakeClient() as unknown as JcodeClient;
   s.frame("connection_phase", { phase: "sending request" });
   s.frame("session_status", { status: "busy" });
@@ -450,9 +455,11 @@ console.log("Jcode owner's turn");
   check("a turn that ends with its connection says that it failed", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
   await tick(50);
   check("and the new connection gets its message", replacement.sent.length === 1 && replacement.sent[0]!.content.includes("is cut off"), replacement.sent.map((x) => x.content));
-  s.stop();
-  replacement.sent[0]?.finish();
+  // The seat ends when that connection is lost too.
+  replacement.lose();
   await tick();
+  check("a turn that ends with the seat's second connection leaves its message unanswered", s.hostState.stopping && s.waiting().join() === "is cut off", s.waiting());
+  check("and says that it failed", JSON.stringify(s.statuses.at(-1)) === JSON.stringify(["waiting", undefined, "The turn failed."]), s.statuses);
 }
 
 {
@@ -980,6 +987,181 @@ for (const has of [true, false]) {
   await tick(50);
   check(has ? "a recovery stops the terminal before it attaches the session, and starts it again after" : "and a seat without a terminal gets none",
     attached === (has ? "stopped" : "") && s.terminal.join() === (has ? "stopped,started" : ""), { attached, terminal: s.terminal });
+  s.stop();
+}
+
+console.log("a turn that ends or begins while the host prepares");
+{
+  const s = seat();
+  s.dm("failed before");
+  void s.drive();
+  await tick();
+  s.client.sent[0]!.fail("internal", "provider refused");
+  await tick();
+  s.dm("a role request");
+  s.untaken(...s.items().splice(1, 1));
+  let answer!: () => void;
+  s.client.reading = new Promise<void>((resolve) => { answer = resolve; });
+  const asked = s.takes.asked;
+  void s.drive();
+  await tick();
+  s.frame("session_status", { status: "running" });
+  answer();
+  await tick();
+  check("a role request is not taken when the terminal began a turn while the history was read", s.client.historyReads === 1 && s.takes.asked === asked && s.client.sent.length === 1
+    && !s.hostState.driving, { asked: s.takes.asked - asked, sent: s.client.sent.length });
+  s.frame("session_status", { status: "idle" });
+  void s.drive();
+  await tick();
+  check("and the prompt after that turn carries it", s.client.sent[1]?.content.includes("a role request") === true, s.client.sent[1]?.content);
+  s.stop();
+  s.client.sent[1]?.finish();
+  await tick();
+}
+{
+  const s = seat();
+  let shown!: () => void;
+  s.hostState.idleShown = new Promise<void>((resolve) => { shown = resolve; });
+  s.dm("for the prompt");
+  void s.drive();
+  await tick();
+  // The terminal's turn runs meanwhile. Jcode took a message into it, and then the turn fails.
+  s.frame("session_status", { status: "running" });
+  s.dm("into the terminal's turn");
+  s.client.history.push({ role: "user", content: formatInjection(s.items().slice(1))! });
+  s.hostState.surfacedIds = ["into the terminal's turn"];
+  s.frame("turn_stopped", { reason: "failure" });
+  s.frame("error", { code: "internal", message: "provider refused" });
+  s.frame("turn_done");
+  const preparing = s.hostState.driving && s.client.sent.length === 0;
+  shown();
+  await tick();
+  const next = s.client.sent[0]?.content ?? "";
+  check("a message of a terminal's turn that failed while the host prepared its prompt is still owed", preparing && s.waiting().includes("into the terminal's turn"), s.waiting());
+  check("and that prompt goes on with it", next.includes("for the prompt") && next.includes("an earlier turn stopped on an error") && !next.includes("into the terminal's turn"), next);
+  s.client.sent[0]?.finish();
+  await tick();
+  check("and its clean end acknowledges both", s.waiting().length === 0, s.waiting());
+  s.stop();
+}
+{
+  const s = seat();
+  s.hostState.queuedTurnTierStopped = false;
+  s.hostState.softInterruptFailed = true;
+  s.dm("first");
+  void s.drive();
+  await tick();
+  s.dm("second");
+  let allow!: () => void, shown!: () => void;
+  s.takes.wait = new Promise<void>((resolve) => { allow = resolve; });
+  s.arm();
+  await tick(1_200);
+  const waited = s.takes.wait === undefined && s.handovers.length === 0;
+  s.hostState.idleShown = new Promise<void>((resolve) => { shown = resolve; });
+  s.client.sent[0]!.finish();
+  await tick();
+  allow();
+  await tick();
+  check("the queue's own timer hands nothing over once the turn it began in has ended", waited && s.hostState.driving && s.handovers.length === 0, { waited, handovers: s.handovers });
+  shown();
+  await tick();
+  check("and the next prompt carries the message", s.client.sent[1]?.content.includes("second") === true, s.client.sent.map((x) => x.content));
+  s.stop();
+  s.client.sent[1]?.finish();
+  await tick();
+}
+{
+  const s = seat();
+  s.dm("first");
+  void s.drive();
+  await tick();
+  // A message is on its way into the turn when the turn fails, and Jcode writes it down only later.
+  s.dm("on its way");
+  s.hostState.reservedIds = new Set(["on its way"]);
+  s.client.sent[0]!.fail("internal", "provider refused");
+  await tick();
+  void s.drive();
+  await tick();
+  s.client.history.push({ role: "user", content: formatInjection(s.items().slice(1))! });
+  s.hostState.reservedIds = new Set();
+  s.client.sent[1]!.finish();
+  await tick();
+  void s.drive();
+  await tick();
+  const next = s.client.sent[2]?.content ?? "";
+  check("a message still on its way when the history is read is looked for again before it is sent", s.client.historyReads === 2 && next.includes("an earlier turn stopped on an error")
+    && !next.includes("on its way"), { reads: s.client.historyReads, next });
+  s.client.sent[2]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  const s = seat();
+  let taken!: () => void;
+  s.takes.wait = new Promise<void>((resolve) => { taken = resolve; });
+  void s.drive();
+  await tick();
+  s.dm("a role request");
+  s.untaken(...s.items().splice(0, 1));
+  taken();
+  await tick();
+  check("a role request that comes while the host asks for the ones it may show does not wait in an idle seat", s.client.sent[0]?.content.includes("a role request") === true,
+    { sent: s.client.sent.length, asked: s.takes.asked });
+  s.stop();
+  s.client.sent[0]?.finish();
+  await tick();
+}
+{
+  const s = seat();
+  s.dm("a direct message");
+  s.dm("a role request");
+  s.untaken(...s.items().splice(1, 1));
+  let answered!: () => void;
+  s.takes.wait = new Promise<void>((resolve) => { answered = resolve; });
+  s.takes.refused = true;
+  void s.drive();
+  await tick();
+  // The terminal's own turn takes the direct message in and fails, all before the refusal of the role request is here.
+  const chosen = s.takes.chosen.length === 2;
+  s.frame("session_status", { status: "running" });
+  s.client.history.push({ role: "user", content: formatInjection(s.items())! });
+  s.hostState.surfacedIds = ["a direct message"];
+  s.frame("error", { code: "internal", message: "provider refused" });
+  s.frame("turn_done");
+  const noted = s.hostState.givenKeys.has("a direct message") && s.hostState.driving;
+  answered();
+  await tick();
+  const next = s.client.sent[0]?.content ?? "";
+  check("a chosen message that the terminal's failed turn took in meanwhile is looked for at once", chosen && noted && s.client.historyReads === 1
+    && next.includes("an earlier turn stopped on an error") && !next.includes("a direct message"), { chosen, noted, reads: s.client.historyReads, next });
+  s.stop();
+  s.client.sent[0]?.finish();
+  await tick();
+}
+for (const late of [false, true]) {
+  const replacement = new FakeClient();
+  const s = seat(true, replacement);
+  s.dm("first");
+  void s.drive();
+  await tick();
+  replacement.history.push(...s.client.history);
+  // The old turn's record closes slowly, so the replacement's first turn starts before the old one is through.
+  s.work.closing = 60;
+  if (late) s.client.emit("close");
+  else s.client.lose();
+  await tick(90);
+  const begun = replacement.sent.length === 1 && s.hostState.surfacedIds.join() === "first";
+  const closed = s.closes.length;
+  // Or the old turn itself ends only now, and with an error that has a condition of its own.
+  if (late) s.client.sent[0]!.fail("provider_error", "You have hit your usage limit.");
+  await tick(120);
+  const { surfacedIds, driving, hostRun, consecutiveFailures, turnConditionPublished } = s.hostState;
+  check(`the end of a turn on a lost connection leaves the turn on its replacement alone${late ? ", also when it ends later" : ""}`,
+    begun && surfacedIds.join() === "first" && driving && hostRun && consecutiveFailures === 0 && !turnConditionPublished && s.closes.length === closed,
+    { begun, surfacedIds, driving, hostRun, consecutiveFailures, turnConditionPublished, closes: s.closes, closed });
+  replacement.sent[0]?.finish();
+  await tick(150);
+  check("and that turn's clean end acknowledges the message", s.waiting().length === 0, s.waiting());
   s.stop();
 }
 

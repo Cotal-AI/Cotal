@@ -77,8 +77,8 @@ const methodBody = (name: string): string => {
   return start < 0 || boundary < 0 ? "" : src.slice(start, boundary);
 };
 for (const [name, writer] of [
-  ["serveSpawnGoal", "recordGoalIndex(gw.ctx, ref, executor.lifecycleUid, { name, owner: agentTriple.owner"],
-  ["serveTurnGoal", "recordGoalIndex(gw.ctx, ref, executor.lifecycleUid, { name, owner: t.owner"],
+  ["acceptSpawnGoal", "recordGoalIndex(gw.ctx, ref, executor.lifecycleUid, { name, owner: agentTriple.owner"],
+  ["acceptTurnGoal", "recordGoalIndex(gw.ctx, ref, executor.lifecycleUid, { name, owner: t.owner"],
   ["acceptOnceTurn", "recordGoalIndex(gw.ctx, ref, o.executor.lifecycleUid, { name: seat.name, owner: seat.owner"],
 ] as const) {
   const body = methodBody(name);
@@ -90,7 +90,7 @@ for (const [name, writer] of [
     { bytes: body.length, index, bind });
 }
 c("WRONG-TODAY: spawn accepts the once task through acceptOnceTurn",
-  methodBody("serveSpawnGoal").includes("await this.acceptOnceTurn({ spawnRef: ref, fingerprint, command: ctx.subject.command, executor, acceptedAt, ...task })")
+  methodBody("acceptSpawnGoal").includes("await this.acceptOnceTurn({ spawnRef: ref, fingerprint, command: ctx.subject.command, executor, acceptedAt, ...task })")
     && count("this.acceptOnceTurn(") - count("acceptOnceTurn: (...args) => this.acceptOnceTurn(...args),") === 1);
 c("WRONG-TODAY: only spawn, turn, and once-task acceptance write goalidx",
   count("await recordGoalIndex(") === 3, { sites: count("await recordGoalIndex(") });
