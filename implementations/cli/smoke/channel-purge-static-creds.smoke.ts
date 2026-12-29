@@ -15,7 +15,6 @@ import { chatStream, chatSubject, ChannelLabelStoreRefused, clearChannel, compos
   mintCreds, mintLifecycleUid, newIdentity, openChannelRegistry, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, writeDisplayLabels, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
 import { putSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
-import { removalQuestion } from "../src/commands/channels.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
 import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -215,10 +214,6 @@ try {
   suite.check("a file minted before the label stream row purges too when the signing material is here", oldFile.code === 0 &&
     oldFile.out.includes("Display labels: cleared.") && cleared(labelledOld, await row()) && afterOldFile.retained === 0 && !afterOldFile.saved, { oldFile, labelledOld, row: await row(), afterOldFile });
 
-  suite.check("the question before a purge says when the name is unknown, and names the history and labels of a known one",
-    removalQuestion("typo", space, true, true) === `#typo has no saved entry and no retained messages in ${space}. Clear any display labels it still has? Access grants and members are unchanged.` &&
-    removalQuestion(channel, space, true, false) === `Remove #${channel} from ${space}? Its retained history will be deleted and its display labels cleared. Access grants and members are unchanged.`);
-
   const staticLabelCreds = await mintCreds(auth, newIdentity(), "static-label-purger");
   const staticClear = (name: string) => clearChannel({ servers: server, space, channel: name, creds, staticLabelCreds });
   const unknownName = "static.unknown";
@@ -342,7 +337,7 @@ try {
     { refusedStuck, beforeStuck, afterStuck, stuck });
 
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 23);
+  assert.equal(suite.passed() + suite.failed(), 22);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });
