@@ -206,9 +206,9 @@ async function teamBootAgainScenario(): Promise<void> {
   const signIn = async (person: "first" | "second") =>
     (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approveDevice({ base, cookie: cookies[person], origin }, p.userCode) })).sub;
   await checkTeamBootAgain({ cotal, check, home, root, space: SPACE, server: SERVER, idp: base, signIn, firstName: "human", reachable: () => isReachable(SERVER),
-    readScope: (actor) => loadActorLedger(userAuthStateDir(root, SPACE)).find((row) => row.actor === actor)?.scope });
+    readScope: (actor, owner) => loadActorLedger(userAuthStateDir(root, SPACE)).find((row) => row.actor === actor && (owner === undefined || row.owner === owner))?.scope });
   console.log(`TEAM BOOT AGAIN, SIGNED IN: ${pass} passed, ${fail} failed`);
-  process.exitCode = fail || pass !== 6 ? 1 : 0;
+  process.exitCode = fail || pass !== 7 ? 1 : 0;
 }
 
 async function defaultPersonaScenario(): Promise<void> {

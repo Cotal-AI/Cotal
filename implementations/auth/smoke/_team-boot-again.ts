@@ -14,8 +14,8 @@ interface Context {
   signIn: (person: "first" | "second") => Promise<string>;
   /** The account name that the IdP gives for the first person. */
   firstName: string;
-  /** The scope of an agent's own grant. */
-  readScope: (actor: string) => string[] | undefined;
+  /** The scope of an agent's own grant, of any owner or of one. */
+  readScope: (actor: string, owner?: string) => string[] | undefined;
   /** Whether the broker of the stack answers. */
   reachable: () => Promise<boolean>;
 }
@@ -39,9 +39,9 @@ export async function checkTeamBootAgain({ cotal, check, home, root, space, serv
   };
   type Boot = Awaited<ReturnType<typeof boot>>;
   /** What the agent holds in its session, when its own grant says the same. */
-  const holds = async (): Promise<string> => {
+  const holds = async (owner?: string): Promise<string> => {
     for (const end = Date.now() + 90_000; !existsSync(witness) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 200));
-    const session = existsSync(witness) ? ((JSON.parse(readFileSync(witness, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readScope(agent)?.join();
+    const session = existsSync(witness) ? ((JSON.parse(readFileSync(witness, "utf8")) as AgentDef).capabilities ?? []).join() : "no session", row = readScope(agent, owner)?.join();
     return session === row ? session : `session ${session}, grant ${row}`;
   };
   const started = (run: Boot, route: string) => run.envelope?.result?.kind === "fresh-team-boot" && [undefined, "OPERATION_PARTIAL"].includes(run.envelope.error?.code) && run.envelope.result.route === route;
@@ -84,7 +84,8 @@ export async function checkTeamBootAgain({ cotal, check, home, root, space, serv
   await signIn("first");
 
   // A boot whose launch spec names nobody, and one whose launch spec is gone, count the same.
-  const spec = join(root, ".cotal", "run", `${less.envelope?.result?.deploymentId}.json`), { owner, ...unnamed } = JSON.parse(readFileSync(spec, "utf8")) as { owner?: string };
+  const specOf = (run: Boot) => join(root, ".cotal", "run", `${run.envelope?.result?.deploymentId}.json`), read = (file: string) => JSON.parse(readFileSync(file, "utf8")) as { owner?: string };
+  const spec = specOf(less), { owner, ...unnamed } = read(spec);
   const question = new RegExp(`no readable record of who started it, and the team will run as ${firstName} \\(u_`);
   writeFileSync(spec, JSON.stringify(unnamed), { mode: 0o600 });
   const nobody = await boot();
@@ -94,5 +95,15 @@ export async function checkTeamBootAgain({ cotal, check, home, root, space, serv
     owner !== undefined && await refused(nobody, "USAGE_INVALID", question) && await refused(gone, "USAGE_INVALID", question) && !nobody.envelope?.error?.message?.includes("changed"), { owner: owner !== undefined, nobody, gone });
   const said = await boot("--yes"), saidHolds = await holds();
   check("with --yes it starts with what that person holds now", started(said, "service-controller-resume") && saidHolds === "", { said, saidHolds });
+  await stop();
+
+  // The first person lost the file permission above, and the second one holds it.
+  rmSync(specOf(said));
+  await signIn("second");
+  const asked = await boot(), unstarted = await refused(asked, "USAGE_INVALID", /left no readable record of who started it/);
+  const taken = await boot("--yes"), other = taken.envelope?.result?.deploymentId ? read(specOf(taken)).owner : undefined, takenHolds = await holds(other);
+  check("without that record another person is refused without --yes, and with --yes the agent holds the file permission of that person, not of the first one",
+    unstarted && other !== undefined && other !== owner && asked.envelope?.error?.message?.includes(other) === true && started(taken, "service-controller-resume") && takenHolds === "artifacts",
+    { asked, taken, others: other !== undefined && other !== owner, takenHolds });
   await stop();
 }

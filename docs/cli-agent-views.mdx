@@ -460,12 +460,13 @@ space in another folder prepared with `cotal space create <space>`.
 The stack's broker inputs must be recorded, every applicable member must have its original
 settled stopped record, and no supervisor or retained custody may remain.
 
-To start a booted team again, stop its stack with `cotal down` and boot the same file.
-The agents start new runs from the files as they are now, with the permissions of the person who
-boots them now. If the team file or a persona file changed since the last boot, or the last boot left
-no record of the files it read, `team boot` names that and asks first. `--yes` answers it, and a run
-without a terminal needs `--yes`. On a stack with user sign-in the team starts again only for the
-person who booted it before. A team file at another path refuses `CONFLICT`.
+To start a booted team again, stop its stack with `cotal down` and boot the same file. The agents
+start new runs from the files as they are now, with the permissions of the person who boots them
+now. If the team file or a persona file changed since the last boot, or the last boot left no record
+of the files it read, `team boot` names that and asks first. `--yes` answers it, and a run without a
+terminal needs `--yes`. On a stack with user sign-in another person is refused. If the record of who
+booted the team before is gone, `team boot` asks first, and the team then runs with the permissions
+of the person who boots it now. A team file at another path refuses `CONFLICT`.
 
 A plain `cotal down` ends the agents that run inside the Manager, as the built-in pty runtime runs
 them. After one that left an agent running or left one asleep, or whose Manager was killed or
