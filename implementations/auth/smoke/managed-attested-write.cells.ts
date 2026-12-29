@@ -24,7 +24,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   actorLedgerSource, capabilityWithin, EpEnvelopeError, ensureIssuedStores, epAuthBucket, epRequestSubject, issuedBucket, mintGeneration,
   lifecycleHeadKey, mintCreds, mintLifecycleUid, newIdentity, openIssuedStore, parseActorLedgerSource, patternInAllow, remoteManagerServePrincipal, resolveReadAcl, runDriverCaller, setupSpaceStreams, uidReservationKey,
-  type IssuedCaller, type IssuedSourceRef, type IssuerSession, type RemoteManagedAgentEnrollmentRequest, type RunAdmission, type SpaceAuth,
+  type IssuedCaller, type IssuedSourceRef, type IssuerSession, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RunAdmission, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   assertWithinRunDelegation, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, ledgerActorSourceIsLive, ledgerRowFilename,
@@ -140,8 +140,8 @@ export interface Rig {
   /** One POST to stock's own `handleVerifyManagedAgentEnrollment` over a loopback socket in this process. The context it gets wires verify and commit to the deps this rig builds, with the real dir, KV and issuer session; the observation stand-in is the rig's own. */
   door(body: unknown, over?: Partial<AttestedWriteDeps>, plane?: { noHandoffKv?: true }): Promise<DoorAnswer>;
   prepareRetirement(dir: string, request: unknown, deprovision: ManagedRetirementDeps["deprovisionManagedFootprint"]): Promise<unknown>;
-  /** Stock's own `enrollManagedAgent` over the same deps, with the durables it provisions made on the rig's broker. It answers nothing: read the row. */
-  enroll(request: RemoteManagedAgentEnrollmentRequest): Promise<void>;
+  /** Stock's own `enrollManagedAgent` over the same deps, with the durables it provisions made on the rig's broker. */
+  enroll(request: RemoteManagedAgentEnrollmentRequest, over?: Partial<AttestedWriteDeps>): Promise<RemoteManagedAgentEnrollmentResult>;
   write(request: RemoteManagedAgentEnrollmentRequest, proposed?: Partial<AttestedWriteArgs["proposed"]>, over?: Partial<AttestedWriteDeps>): Promise<AttestedWriteResult>;
   /** One call of the single consume interface for a started spawn, with the same admission inputs the write builds. */
   hosted(s: Started, policy: unknown, over?: { parentHandoffKv?: KV }): Promise<HostedResult>;
@@ -424,12 +424,12 @@ export async function buildRig(nc: NatsConnection, space: string, dir: string, r
       }));
       return dispatchManagerAuthorityRequest(partialCtx({ dir: targetDir, ...retirement }), owner, { request });
     },
-    enroll: async request => {
+    enroll: async (request, over = {}) => {
       streamsReady ??= (async () => { await setupSpaceStreams({ servers: issuer.servers, space, creds: await mintCreds(issuer.auth, newIdentity(), "provisioner") }); })();
       await streamsReady;
-      active.over = {};
+      active.over = over;
       active.noKv = false;
-      await authority().enrollManagedAgent({ owner, scope: ["supervise"], request, sentinelCreds: "unused", agentBearerExchangeUrl: "http://127.0.0.1:9/unused" });
+      return authority().enrollManagedAgent({ owner, scope: ["supervise"], request, sentinelCreds: "unused", agentBearerExchangeUrl: "http://127.0.0.1:9/unused" });
     },
     door: async (body, over = {}, plane = {}) => {
       const url = await serveDoor();
