@@ -14,6 +14,9 @@ export function hostPresence(agent: MeshAgent) {
   // and replayed once the endpoint is up (last write wins — a stale one is never resurrected).
   type Presence = { status: "idle" | "working" | "waiting" | "offline"; activity?: string; presenceOnly?: boolean; failure?: string };
   let desired: Presence | undefined;
+  // The end of a failed turn that a newer status replaced before it went out. It goes out ahead of that status,
+  // because it ends the turn's run turns as `blocked`.
+  let ended: Presence | undefined;
   let desiredCondition: PresenceCondition | null | undefined;
   let flushTimer: ReturnType<typeof setInterval> | undefined;
   // Presence writes go out IN CALL ORDER. `agent.setStatus("working")` clears the condition before
@@ -29,6 +32,27 @@ export function hostPresence(agent: MeshAgent) {
     presenceChain = next.catch(() => {});
     return next;
   };
+  /** Take what is latched, the oldest first. */
+  const takeStatus = (): Presence[] => {
+    const want = [ended, desired].filter((p) => p !== undefined);
+    ended = desired = undefined;
+    return want;
+  };
+  const latch = (status: Presence): void => {
+    if (desired?.failure !== undefined) ended = desired;
+    desired = status;
+  };
+  /** Put back what did not go out, behind it whatever was latched since. */
+  const relatch = (want: Presence[]): void => { for (const p of [...want, ...takeStatus()]) latch(p); };
+  // Requests are answered by the driver, not host-turn boundaries. Keep their waiting
+  // presence from disarming the working-to-idle completion of the same native turn.
+  // A later command or MCP item is not required for a completed turn to yield done.
+  const send = async (want: Presence[]): Promise<void> => {
+    for (const p of want) {
+      if (p.presenceOnly) await agent.resetStatus(p.status, p.activity);
+      else await agent.setStatus(p.status, p.activity, p.failure);
+    }
+  };
   function armStatusFlush(): void {
     if (flushTimer) return;
     flushTimer = setInterval(() => {
@@ -39,21 +63,17 @@ export function hostPresence(agent: MeshAgent) {
         }
         return;
       }
-      const want = desired;
+      const want = takeStatus();
       const wantCondition = desiredCondition;
-      desired = undefined;
       desiredCondition = undefined;
       clearInterval(flushTimer);
       flushTimer = undefined;
       inOrder(async () => {
         if (wantCondition !== undefined) await agent.setCondition(wantCondition);
-        if (want) {
-          if (want.presenceOnly) await agent.resetStatus(want.status, want.activity);
-          else await agent.setStatus(want.status, want.activity, want.failure);
-        }
+        await send(want);
       })
         .catch(() => {
-          if (!desired) desired = want;
+          relatch(want);
           if (desiredCondition === undefined) desiredCondition = wantCondition;
           armStatusFlush();
         });
@@ -62,19 +82,14 @@ export function hostPresence(agent: MeshAgent) {
   }
   /** `failure` is why the turn that ends here failed. */
   const safeStatus = async (status: Presence["status"], activity?: string, presenceOnly = false, failure?: string): Promise<void> => {
-    desired = { status, activity, presenceOnly, failure };
+    latch({ status, activity, presenceOnly, failure });
     if (!agent.connected) return armStatusFlush();
-    const want = desired;
-    desired = undefined;
+    const want = takeStatus();
     await inOrder(async () => {
       try {
-        // Requests are answered by the driver, not host-turn boundaries. Keep their waiting
-        // presence from disarming the working-to-idle completion of the same native turn.
-        // A later command or MCP item is not required for a completed turn to yield done.
-        if (presenceOnly) await agent.resetStatus(status, activity);
-        else await agent.setStatus(status, activity, failure);
+        await send(want);
       } catch {
-        if (!desired) desired = want;
+        relatch(want);
         armStatusFlush();
       }
     });
