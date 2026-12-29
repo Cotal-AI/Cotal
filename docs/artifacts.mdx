@@ -451,8 +451,11 @@ the space.
   arrived, and after that that the link has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
-- **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
-  anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
+- **Links.** A download link works for at most 30 seconds, an upload link for at most 5 minutes, and each is
+  good for one key or one range. A link is a bearer: anyone who holds it can use it until it expires, also
+  after the reader was revoked, and a transfer that began in time runs to its end. A store whose package
+  can't end a link after 30 seconds keeps up to 5 minutes for downloads too, and the daemon's log says so.
+  Links appear only in the endpoint's replies. They
   are never written to a message, a history row or a log.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
   client that does not take links cannot upload to or download from a space on a direct store. It gets
