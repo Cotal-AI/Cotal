@@ -1,5 +1,69 @@
 # cotal-ai
 
+## 0.247.0
+
+### Minor Changes
+
+- ab28a20: The Linux app updates itself on Enterprise Linux 10 (AlmaLinux, Rocky Linux and CentOS Stream), which has DNF4. If you already have the app there, install this version once by hand.
+
+### Patch Changes
+
+- 69a2e01: On Linux, an agent that runs Codex without approvals no longer starts on a computer that blocks the user namespaces Codex's sandbox needs, such as a stock Ubuntu 24.04. None of its commands could run there. The launch says so and names what to install. An agent that asks for approvals, and one whose sandbox is `danger-full-access` or `external-sandbox`, starts as before.
+- eaab2b1: Codex agents on Windows can run commands in project folders by default. Cotal selects the unelevated filesystem sandbox when no sandbox backend was chosen. Codex then adds access entries to the project folder, to `.git`, `.codex` and `.agents` in it and to the agent's private temporary folder. They stay after the agent has ended. The Codex page says how to remove them.
+- f831a90: A Codex or OpenCode chat you connected with `cotal_connect` shows as working while it runs a turn. When a turn fails, the roster names the kind of failure, such as a used-up quota or a refused key, until the next turn starts. Until now it always showed as idle.
+- c5faf10: In Agent apps, More opens the available Update, Sign out, and Remove actions for an installed app. Remove asks first and identifies running agents that need to stop. OpenCode has no Remove yet.
+- 0cc56d1: See why a standalone CLI automatic update did not finish and whether a retry is scheduled in `cotal update --check` and `cotal daemon status`. On Windows, when an interrupted update paused the automatic updates, `cotal status` and the app's Settings say so too.
+- d271bd7: On Linux and Windows, `cotal` commands and the requests of Cotal Desktop start faster while the background service is set up. The service keeps the compiled form of the program in your own Cotal folder (`compile-cache`), and a command uses it only when nobody but you can write there. `NODE_DISABLE_COMPILE_CACHE=1` turns it off.
+- 3c2bc5a: Home no longer keeps the row of an ended agent whose last action failed once a new agent with the same name runs in the same space.
+- 73af5b9: `COTAL_JCODE_TUI=0 cotal up --detach` now reaches the background Manager, as `COTAL_CODEX_TUI` does. Without it, a Jcode agent of that Manager opened Jcode's terminal view and couldn't be put to sleep.
+- ca4c22f: After a Linux package update, an older open Cotal window tells you to quit and reopen the app when the new version is installed and the background service is already running it.
+- e21bb63: Linux Settings asks the package updater whether installs are paused and tells you when it cannot read the answer.
+- ea1fe60: You can sign out of standalone Claude Code and Codex from Agent apps in the desktop app. Cotal asks before stopping affected agents and reports any sign-ins or running agents it could not clear or confirm on this computer.
+  Agents have no command to sign out of these apps.
+- 74cf438: When no agent app is installed yet, **Agent apps** and **Settings** don't show that as a problem with the background service any more. Before, a card said that the background service had not found your agent apps.
+- 2dadad3: The desktop app and `cotal host full-access` say in plainer words who can start Claude Code with Full access and what Never does. The app's first page now says what a space is, and its Settings say where the computer's name is shown.
+- 53e9910: When you remove the background service, Cotal Desktop explains which spaces still list this computer when it can confirm their names, and where to take it off those lists in Cotal Cloud.
+- c5faf10: Cotal can remove a standalone Codex installation it installed, and can remove Claude Code on Windows. The app's sign-in, settings, and chats stay.
+- cd5f068: On Windows, saving a private record such as a sign-in now waits up to a second while another program has the file open. It failed at once before, and a space could need a second start. A file that stays open still ends in an error, and the old record stays as it was.
+- 53c2783: Cotal Desktop can help you sign in again when the file that saves your sign-in is damaged. It asks before deleting the file, and spaces that are already connected stay connected.
+- 769c3ba: On Linux, Settings no longer keeps saying that an update, a check or the switch for automatic updates couldn't be confirmed after the updater has shown how it stands. The sentence ends with the result, a pause, a failure or a newer version, with a newer check, or once the choice has been read again.
+- 6f58c6a: A chat that is just connecting while you sign out no longer connects afterwards without a new approval, also when its account wasn't recorded. `cotal logout` asks a space that didn't answer once more, with new time. The desktop app asks again only in what is left of its time. In the desktop app, the message after **Sign out** names every space that didn't confirm, by its name, and only those. The app also signs out with the account's server gone when another agent host of that account may still run, and says that something is left to clean up. A server that didn't answer the sign-out is no longer kept in the list for the next sign-in.
+- 16be858: `cotal daemon status` names a next update attempt only while automatic updates are on. A damaged update record on Linux or macOS is no longer reported as an interrupted Windows update.
+- 7b07e67: On Windows, the desktop app now says "Cotal added its folder to your user PATH." after it installs an agent app. The sentence named PATH twice.
+- 294aa21: On Windows, Cotal's window stays open after **Restart to update** until the setup window is there, for up to half a minute. Before, nothing was on the screen for some seconds, and setup could open behind other windows.
+- 4f0196f: Managed agents receive the refreshed application path even when Windows spells the environment variable `Path`.
+- 251710a: On a Windows computer without its own Node, commands that an agent runs as `node` use a copy that updates of the Cotal app leave alone. They used the app's own `node.exe` before, and an update can't replace a file that is running. A Node you installed yourself still comes first.
+- a99eb07: When Cotal's folder on Windows needs repair, the notice offers only a command to copy. If the folder is a link, it says to choose a real folder instead. The question also says that folders inside keep their own access entries, and an old question says that something changed since the check.
+- 9863291: On Windows, Restart now says so when the background service answers but its status can't be read. Nothing is restarted then.
+- d58ba4b: On Windows, removing Cotal while its window is open no longer stops now and then on a prompt that asks you to close Cotal.
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [f831a90]
+- Updated dependencies [936c0dd]
+- Updated dependencies [0cc56d1]
+- Updated dependencies [88cdc48]
+- Updated dependencies [73af5b9]
+- Updated dependencies [d247cb6]
+- Updated dependencies [2dadad3]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+- Updated dependencies [6f58c6a]
+- Updated dependencies [4f0196f]
+- Updated dependencies [251710a]
+- Updated dependencies [a99eb07]
+  - @cotal-ai/core@0.247.0
+  - @cotal-ai/workspace@0.247.0
+  - @cotal-ai/auth@0.247.0
+  - @cotal-ai/cli@0.247.0
+  - @cotal-ai/manager@0.247.0
+  - @cotal-ai/connector-core@0.247.0
+  - @cotal-ai/delivery@0.247.0
+  - @cotal-ai/registry@0.247.0
+  - @cotal-ai/runtime@0.247.0
+  - @cotal-ai/owner-session@0.247.0
+  - @cotal-ai/seat@0.247.0
+
 ## 0.246.0
 
 ### Minor Changes
