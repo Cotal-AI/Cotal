@@ -168,10 +168,10 @@ read, so a connected chat does not serve `checkpoints`, `tasks`, `settings`, `ac
 Hooks do not apply here either, as for a Manager seat. It offers no MCP, extension, setting or rule change: each would change what every session of
 the person's OpenCode shares, or replace a ruleset the person may be editing.
 
-OpenCode 2.4.3 and 2.5.1 can reload a repaired local plugin without restarting the server. The Extensions view
-refreshes. A managed Cotal seat reattaches to its original native session and history without
-replaying the launch prompt. If the original session is missing, Cotal refuses to create a
-replacement. Cotal does not offer a plugin reload action.
+OpenCode 2.x reloads a local plugin without restarting the server when the plugin's files or your list of
+plugins change. The Extensions view of 2.4.3 and 2.5.1 refreshes. A managed Cotal seat reattaches to its
+original native session and history without replaying the launch prompt. If the original session is
+missing, Cotal refuses to create a replacement. Cotal does not offer a plugin reload action.
 
 The private server keeps the seat's location loaded while idle. If OpenCode unloads the Cotal plugin
 and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
