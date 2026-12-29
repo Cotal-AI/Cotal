@@ -437,7 +437,9 @@ the same grant again with a new occurrence and returns `written`. It returns `co
 when the occurrence stands, and it throws `StoredGrantChanged` as above. Agents started before the repair
 don't get their link back.
 `grantOccurrenceConfirmed(dir, row)` answers the question alone, without the lock, so don't write a grant
-because of it. Both throw when the occurrence can't be read. Leave the grant as it is then, and ask again later.
+because of it. Both throw when the occurrence can't be read. Leave the grant as it is then, and ask again later. After
+`written`, ask `grantOccurrenceConfirmed` once more: it stays false when the new occurrence could not be stored. A cut
+through `grantActor` and a revoke go on when the old occurrence can't be read or removed.
 
 A grant can name the event channel of another person's agent and still give only the activity there,
 without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for

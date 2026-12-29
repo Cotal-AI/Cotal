@@ -9,7 +9,7 @@ import { acquireLock, contractDigest, EpEnvelopeError, eventChannel, mintGenerat
 import { currentDisplayLabelGrant } from "../src/display-label-authority.js";
 import {
   actorLedgerDir, assertWithinRunDelegation, confirmGrantOccurrence, exchangeScope, findManagedActor, grantActor, grantOccurrenceConfirmed,
-  InteractiveGrantNotWidened, ledgerRowFilename, revokeActor, StoredGrantChanged, widenInteractiveGrant, withManagedGrantTransaction, type ActorRow,
+  InteractiveGrantNotWidened, ledgerRowFilename, revokeActor, revokeManagedActor, StoredGrantChanged, widenInteractiveGrant, withManagedGrantTransaction, type ActorRow,
 } from "../src/ledger.js";
 import { captureManagedParent } from "../src/managed-parent-edge.js";
 import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "../src/managed-parent-admission.js";
@@ -180,6 +180,21 @@ export async function checkWidenInteractiveGrant(space: string, dir: string, che
     revokeActor(dir, owner, changed.actor);
     check("confirm: a revoked grant is not written again", thrown(() => confirmGrantOccurrence(dir, changed)) instanceof StoredGrantChanged &&
       thrown(() => readFileSync(file(parent))) !== undefined);
+  }
+  {
+    const parent = person(), agent = start(parent), blocked = [parent, agent].map(record);
+    for (const path of blocked) { rmSync(path); mkdirSync(path); }
+    const cut = grantActor(dir, next(parent, { scope: ["run"] }), parent), stored = JSON.parse(readFileSync(file(parent), "utf8")) as ActorRow;
+    check("cut: an occurrence record that can't be removed holds up no cut of a person's grant", thrown(() => clearGrantOccurrence(dir, owner, parent.actor)) !== undefined &&
+      isDeepStrictEqual(stored.scope, ["run"]) && occurrence(cut) === undefined);
+    check("cut: nor a revoke of the grant or of an agent", revokeManagedActor(dir, owner, agent.actor) && findManagedActor(dir, owner, agent.actor) === undefined &&
+      revokeActor(dir, owner, parent.actor) && thrown(() => readFileSync(file(parent))) !== undefined);
+    const starter = person(), child = `agent${names + 1}`;
+    blocked.push(record({ ...starter, actor: child }));
+    mkdirSync(blocked[2]!);
+    check("cut control: a start that can't get its own record still stops with nothing written",
+      thrown(() => start(starter)) !== undefined && names === Number(child.slice(5)) && findManagedActor(dir, owner, child) === undefined);
+    for (const path of blocked) rmdirSync(path);
   }
   {
     const parent = person(), agent = start(parent), stored = captureGrantOccurrence(dir, issued(parent))!, wider = { ...parent, scope: withRole };

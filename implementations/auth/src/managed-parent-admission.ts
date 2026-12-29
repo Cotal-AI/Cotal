@@ -40,6 +40,12 @@ export function clearGrantOccurrence(dir: string, owner: string, actor: string):
   rmSync(path(dir, "grant", [owner, actor]), { force: true });
 }
 
+/** Remove the record of a grant file that is about to be replaced or removed. It stands for that file alone, so a record
+ *  that can't be removed attests nothing afterwards and must not hold up a cut or a revoke. */
+export function dropGrantOccurrence(dir: string, owner: string, actor: string): void {
+  try { clearGrantOccurrence(dir, owner, actor); } catch { /* See above. */ }
+}
+
 export function grantFileIdentity(stat: BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
 }

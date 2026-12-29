@@ -72,7 +72,7 @@ import { grantCommandLine } from "./grant-command.js";
 import { ledgerRowFilename } from "./actor-row-filename.js";
 import { inheritedRestrictions, narrowedStandingGrant } from "./live-native-restriction.js";
 import { grantCovers } from "./live-rights-records.js";
-import { captureGrantOccurrence, clearGrantOccurrence, grantFileIdentity, readGrantOccurrence, recordGrantOccurrence, type GrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, dropGrantOccurrence, grantFileIdentity, readGrantOccurrence, recordGrantOccurrence, type GrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertAttestedRestriction, attestedGrantWithin, grantCutWithin, grantWithin, interactiveGrantWidens, restrictAttestedGrant, type AttestedGrantRestriction } from "./managed-attested-restriction.js";
 import { eventReadAcl } from "./managed-event-reads.js";
@@ -431,7 +431,7 @@ function writeRow(dir: string, kind: ActorKind, row: ActorRow, keepOccurrence: b
       ? prior.serviceTenure : randomBytes(16).toString("hex");
   }
   writeSecretFile(tmp, JSON.stringify(stored, null, 2));
-  if (!keepOccurrence) clearGrantOccurrence(dir, row.owner, row.actor);
+  if (!keepOccurrence) (row.originalDelegation ? clearGrantOccurrence : dropGrantOccurrence)(dir, row.owner, row.actor); // An attested start needs its own record and stops here.
   renameSync(tmp, path);
   if (previous) recordGrantOccurrence(dir, previous, path);
   else if (!keepOccurrence && row.lifecycleUid) recordGrantOccurrence(dir, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid,
@@ -1096,7 +1096,7 @@ function revokeIn(dir: string, kind: ActorKind, owner: string, actor: string, wr
     const row = findIn(dir, "managed-agent", owner, actor, true);
     if (row?.lifecycleUid) writeRevocationTombstone(dir, { owner, actor, lifecycleUid: row.lifecycleUid });
   }
-  clearGrantOccurrence(dir, owner, actor);
+  dropGrantOccurrence(dir, owner, actor);
   rmSync(p);
   return true;
 }
