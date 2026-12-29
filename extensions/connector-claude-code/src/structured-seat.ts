@@ -234,6 +234,11 @@ export class StructuredSeat implements CommandDispatcher {
       target.compact.manual = true;
       return;
     }
+    // Claude Code has the message, and starts it when a turn that it runs of its own ends.
+    if (frame.type === "command_lifecycle" && frame.command_uuid === target.uuid && frame.state === "queued") {
+      clearTimeout(target.timer);
+      return;
+    }
     if (!target.acknowledged && took(frame, target.uuid)) {
       this.accept(target);
       return;

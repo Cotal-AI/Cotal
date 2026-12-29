@@ -1,5 +1,26 @@
 # @cotal-ai/manager
 
+## 0.247.0
+
+### Patch Changes
+
+- 69a2e01: On Linux, an agent that runs Codex without approvals no longer starts on a computer that blocks the user namespaces Codex's sandbox needs, such as a stock Ubuntu 24.04. None of its commands could run there. The launch says so and names what to install. An agent that asks for approvals, and one whose sandbox is `danger-full-access` or `external-sandbox`, starts as before.
+- 4f0196f: Managed agents receive the refreshed application path even when Windows spells the environment variable `Path`.
+- 251710a: On a Windows computer without its own Node, commands that an agent runs as `node` use a copy that updates of the Cotal app leave alone. They used the app's own `node.exe` before, and an update can't replace a file that is running. A Node you installed yourself still comes first.
+- Updated dependencies [272a3ec]
+- Updated dependencies [69a2e01]
+- Updated dependencies [936c0dd]
+- Updated dependencies [0cc56d1]
+- Updated dependencies [d247cb6]
+- Updated dependencies [b4b70f2]
+- Updated dependencies [c5faf10]
+- Updated dependencies [cd5f068]
+- Updated dependencies [251710a]
+- Updated dependencies [a99eb07]
+  - @cotal-ai/core@0.247.0
+  - @cotal-ai/workspace@0.247.0
+  - @cotal-ai/seat@0.247.0
+
 ## 0.246.0
 
 ### Minor Changes

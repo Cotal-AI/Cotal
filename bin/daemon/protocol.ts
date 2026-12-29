@@ -72,7 +72,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
   "logout-review": { required: ["idp"], optional: ["local", "localOnly"] },
   "logout-repair": { required: ["idp", "targets"], optional: [] },
-  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "finishHere", "cleanupProgress", "reviewed"] },
+  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "finishHere", "cleanupProgress", "reviewed", "deleteDamagedSession"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: ["hosting"] },
   register: { required: ["space"], optional: ["repair"] },
@@ -109,6 +109,7 @@ export interface LogoutRunningAgent {
 }
 
 export type LogoutResult =
+  | { readonly kind: "logout"; readonly damagedSession: "deleted" | "readable"; readonly serverRevoked: false }
   | { readonly kind: "logout"; readonly localLogin: "absent"; readonly serverRevoked: null; readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] }
   | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
 
@@ -116,6 +117,7 @@ export type AgentRowRequest = { readonly space: string; readonly lifecycleUid: s
   { readonly op: "agent-stop" } | { readonly op: "agent-terminal" }
 );
 export const isAgentLifecycleUid = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+export const validSignInDeletion = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 export type LogoutReview = NonNullable<Awaited<ReturnType<DaemonLogoutCoordinator["review"]>>>;
 export type ReviewedLogout = NonNullable<Parameters<DaemonLogoutCoordinator["logout"]>[0]["reviewed"]>;
@@ -187,7 +189,7 @@ export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-review"; readonly idp: string; readonly local?: boolean; readonly localOnly?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly finishHere?: true; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly finishHere?: true; readonly cleanupProgress?: true; readonly reviewed?: ReviewedLogout; readonly deleteDamagedSession?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
@@ -663,6 +665,10 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     return { ok: true, request: { v, id, op, idp, targets: obj.targets } };
   }
   if (op === "logout") {
+    if (obj.deleteDamagedSession !== undefined) {
+      if (!validSignInDeletion(obj.deleteDamagedSession) || [obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly, obj.cleanupProgress, obj.reviewed].some(value => value !== undefined)) return bad(id, "invalid damaged sign-in deletion request");
+      return { ok: true, request: { v, id, op, idp, deleteDamagedSession: obj.deleteDamagedSession } };
+    }
     if (obj.fixPermissions === true) return { ok: true, request: { v, id, op, idp, fixPermissions: true } };
     if ([obj.cleanupProgress, obj.finishHere].some(value => value !== undefined && value !== true)) return bad(id, "cleanupProgress and finishHere must be true when supplied");
     if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local, stopAgents, fixPermissions, and localOnly must be booleans");
