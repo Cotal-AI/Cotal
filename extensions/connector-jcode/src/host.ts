@@ -872,7 +872,7 @@ export async function runJcodeHost(): Promise<void> {
     // measured race; a second absence is terminal, never a polling loop or a guessed success.
     // The proof is the orientation tool_done event as it arrives. Waiting for turn_done kills a
     // seat that already called the tool and then kept working (#1440).
-    const readinessPrompt = "Call the cotal_orientation tool exactly once now. Do not perform any other work and do not write a response.";
+    const readinessPrompt = "Call the cotal_orientation tool exactly once now. Do not perform any other work and do not write a response. You join the Cotal mesh after this call, so call it again in a later turn when you need live context.";
     type ToolCall = Awaited<ReturnType<JcodeClient["run"]>>["toolCalls"][number];
     // Jcode's deferred MCP surface reaches orientation through a wrapper whose tool_done names only
     // the wrapper: `mcp_call` up to Jcode 0.99.0, and `mcp` with action "call" from 0.99.1, where
@@ -1039,26 +1039,11 @@ export async function runJcodeHost(): Promise<void> {
     // A space that requires events has already stopped a seat whose event plane failed to bind, and
     // that shutdown owns the exit.
     if (hostState.stopping) return;
-    // The readiness proof necessarily precedes mesh join. Tell the session that its bootstrap
-    // orientation card was pre-join so it cannot later mistake that truthful old snapshot for its
-    // current connection state (#778).
-    // The seat has already joined by the time this runs, so the notice is the last cosmetic step of
-    // a launch that has otherwise succeeded. A resumed session whose saved transcript ends mid-turn
-    // is legitimately busy, the server refuses a context_message while it is, and the no-reply path
-    // reports that refusal by throwing — which killed the seat over one undelivered sentence, and
-    // took the session's accumulated memory with it. Record the refusal and carry on: no failure to
-    // deliver this notice is worth the seat it would otherwise cost. Any cause is tolerated here,
-    // not just a busy agent, because the thrown code is `internal` for every one of them.
-    // drive() is gated on initialized. Leave that false until this notice has been attempted so a
-    // turn_done from the still-open proof cannot dispatch the spawn kickoff first (#1440).
+    // The first turn's prompt already says that its orientation card is from before the join (#778). So a seat with a spawn
+    // prompt gets nothing more here: that turn may still be open, and then Jcode refuses a no-reply message or leaves it
+    // unanswered, while the Manager waits for this start to finish.
     const joinNotice = `You are now connected to the Cotal mesh as "${config.displayName ?? config.name}". The earlier cotal_orientation result was captured before this join; use cotal_orientation again for live context.`;
-    if (bootPrompt) {
-      try {
-        await hostState.client.sendMessage(hostState.sessionId, joinNotice, { noReply: true });
-      } catch (notice) {
-        writeJcodeDiagnostic(`[cotal-jcode] post-join notice not delivered: ${(notice as Error).message}\n`);
-      }
-    } else if (!target) {
+    if (!bootPrompt && !target) {
       // No spawn prompt means nothing else schedules a turn after join: a persona that subscribes
       // to nothing would otherwise sit on this notice as an unread append forever, never woken
       // except by a directed mesh message (#1199). Route it through the same pendingKickoff/
@@ -1069,6 +1054,7 @@ export async function runJcodeHost(): Promise<void> {
       // turn fails (drive()'s own catch logs it and schedules a retry) rather than killing the seat.
       hostState.pendingKickoff = joinNotice;
     }
+    // drive() is gated on initialized, so a turn_done from the still-open proof cannot dispatch the kickoff before this (#1440).
     hostState.initialized = true;
     // The startup kickoff is the first requested turn after the pre-join readiness boundary. Bind
     // its durable journal before dispatch so its first output opens an AG-UI run rather than being
