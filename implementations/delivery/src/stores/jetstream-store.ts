@@ -280,7 +280,8 @@ export class ArtifactObjects implements ArtifactStoreSpace {
     },
     record: (digest) => this.provenRecord(digest),
     list: async () => {
-      // The caller sends no other block before block 0 landed (`StagingLedger.write`), so an upload that has any has it.
+      // The caller sends no other block before block 0 landed (`StagingLedger.write`) or after it is gone
+      // (`StagingLedger.ready`), so an upload that has any has it.
       const prefix = `$O.${artifactBucket(this.space)}.C.`;
       const info = await (await this.sweeperManager()).streams.info(objectStoreStream(artifactBucket(this.space)), { subjects_filter: `${prefix}*.*.0.0` });
       return Object.keys(info.state.subjects ?? {}).flatMap((subject) => {
@@ -298,7 +299,8 @@ export class ArtifactObjects implements ArtifactStoreSpace {
         if (Number.isSafeInteger(group)) last = Math.max(last, group);
       }
       // Groups whose first chunk never landed can follow that one. Fewer blocks than a group has are on their way at
-      // once, so each group before the last one holds some, and the first empty one ends the upload.
+      // once, and none is sent after one that is gone (`StagingLedger.ready`). So each group before the last one holds
+      // some, and the first empty one ends the upload.
       while ((await stored(uploadChunkFilter(this.space, digest, uploadId, last + 1))).length > 0) last++;
       for (let group = last; group >= 0; group--) {
         guard("the upload purge");

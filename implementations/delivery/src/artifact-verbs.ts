@@ -242,15 +242,17 @@ export class ArtifactVerbs {
     // part of its window (E18).
     const fence = writeFence(scope);
     fence.reply("staging the chunk");
-    const first = this.staging.afterFirst(own(), bytes.byteLength);
-    if (first !== undefined) {
-      await first;
+    const found = own();
+    this.staging.under(found, scope.incarnation);
+    const ready = this.staging.ready(found, bytes.byteLength, (block) => this.holdsBlock("put-chunk", found, block));
+    if (ready !== undefined) {
+      await ready;
       fence.reply("staging the chunk");
     }
     const s = own();
     if (s.streamed?.failure !== undefined) {
       this.staging.drop(args.uploadId);
-      throw notExecuted("unavailable", "put-chunk: the store did not take a chunk sent before this one; the upload is dead, begin a new one");
+      throw notExecuted("unavailable", "put-chunk: the store does not have every chunk sent before this one; the upload is dead, begin a new one");
     }
     // A failed chunk ends the upload and says so: there is no resume (plan section 8).
     const refused = this.staging.appendRefusal(s, args.seq, bytes, ARTIFACT_CHUNK_MAX);
@@ -264,17 +266,21 @@ export class ArtifactVerbs {
       };
       throw notExecuted("failed-precondition", `put-chunk: ${why[refused]}; the upload is dead, begin a new one`);
     }
-    this.staging.under(s, scope.incarnation);
     const full = this.staging.append(s, bytes), received = s.received;
     if (s.streamed !== undefined && full.length > 0) {
-      try { await this.staging.write(s, full, (block) => this.writeBlock(s, block, fence.guard)); }
-      catch (e) {
+      try {
+        await this.staging.write(s, full, async (block) => {
+          await this.writeBlock(s, block, fence.guard);
+          // Another files service may have removed the blocks before this one by the time it landed.
+          fence.reply("the landing of a block");
+        });
+        fence.reply("the chunk's reply");
+      } catch (e) {
         this.staging.drop(args.uploadId);
         // The blocks of this chunk are the request's writes: once one was sent, it may have landed.
         throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
           undefined, fence.wrote() ? "unknown" : "not-executed");
       }
-      fence.reply("the chunk's reply");
     }
     return { received };
   };
@@ -284,6 +290,14 @@ export class ArtifactVerbs {
     const { uploads } = this.stores("put-chunk").objects;
     if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
     await uploads.putBlock(s.digest, s.id, block.index, block.bytes, guard);
+  }
+
+  /** Whether the store still has block `index` of a streamed upload. No answer refuses, and leaves the upload as it is. */
+  private async holdsBlock(command: string, s: StagedUpload, index: number): Promise<boolean> {
+    const { uploads } = this.stores(command).objects;
+    if (uploads === undefined) throw notExecuted("unavailable", `${command}: the space's store changed during the upload`);
+    try { return await uploads.holdsBlock(s.digest, s.id, index); }
+    catch (e) { throw notExecuted("unavailable", `${command}: the store does not say whether it still has what was sent before (${(e as Error).message}); retry`); }
   }
 
   /** The digest of a complete upload. Every block of a streamed one is in the store after this. */
@@ -335,7 +349,7 @@ export class ArtifactVerbs {
         if (s.streamed !== undefined && objects.uploads === undefined)
           throw notExecuted("failed-precondition", "put-commit: the space's store changed during the upload; nothing was committed");
         for (const last of s.streamed?.before ?? [])
-          if (!await objects.uploads!.holdsBlock(s.digest, s.id, last))
+          if (!await this.holdsBlock("put-commit", s, last))
             throw notExecuted("failed-precondition", "put-commit: blocks sent earlier were removed while another files service held the space; nothing was committed, begin a new upload");
         // Commit order (plan section 6): reservation, chunks, meta, possession. A blob is never visible
         // to the sweep without a live reservation in front of it.

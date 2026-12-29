@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## A store of your own for large files
+
+`uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.
+When another file service held the space in between, the file service asks it before it goes on with an upload and before it commits one.
+A store of your own that has `uploads` no longer compiles without it. In plain JavaScript the file service refuses to go on with such an upload. A store without `uploads` needs no change.
+
 ## Files in a space that `cotal up` starts
 
 A new start of an authenticated space now also serves files, without `--serve artifacts`. A space that already runs does not change until you run `cotal down` and then `cotal up`.
