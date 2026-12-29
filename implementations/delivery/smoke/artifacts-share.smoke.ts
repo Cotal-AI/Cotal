@@ -782,9 +782,9 @@ async function run(kind: Kind): Promise<void> {
         const untilAnswered = async () => { between = (await sweepKv.attach.one(key))?.operation; decided(); await answer; };
         // The direct store's pass reads the attachments first, and the file's index rows right before it removes the file.
         // Once the file is attached, that read breaks off, and the sweep with it.
-        if (pass !== undefined) directPass = (now, locks) => {
+        if (pass !== undefined) directPass = (now, locks, over) => {
           sweepKv.attach.scan = async (filter, how) => { if (filter === digestIndexFilter(d)) { sweepKv.attach.scan = scanRows; await untilAnswered(); throw new Error("the scan broke off"); } return scanRows(filter, how); };
-          return pass(now, locks);
+          return pass(now, locks, over);
         };
         sweeping = sweep(lapsed, undefined, async (point, file) => { if (point === "reclaim-decided" && file === d) await untilAnswered(); }).finally(decided);
       });
