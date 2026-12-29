@@ -17,6 +17,8 @@
  *   6. a HUMAN turn still clears busy, then a second normal channel message MUST drive a turn
  *      (prompt_async #2) — the original wedge fix still holds;
  *   7. a user interrupt consumes the surfaced peer batch instead of redriving it;
+ *   7a. OpenCode closing the project ends neither the seat nor its messages: no prompt goes out until
+ *      the plugin is loaded again, and a turn cut with the project is retried;
  *   8. sustained failure exercises the error-retry backoff itself: the delay doubles, one timer
  *      exists at a time, a 30s ceiling holds, recovery resets the delay, and a stop landing while
  *      a retry is pending submits nothing.
@@ -33,6 +35,7 @@ import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parseP
 import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { connect as rawConnect } from "@nats-io/transport-node";
 import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { AgentProject } from "../src/agent-project.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await freePort();
@@ -55,7 +58,7 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 // A fake OpenCode HTTP server: hand the plugin a session id and record every turn it drives.
 const prompts: { id: string; body: unknown; at: number }[] = [];
 // The texts of the user messages the session keeps, a failed turn's among them, and whether it can be read.
-const session1 = { kept: [] as string[], readable: true };
+const session1 = { kept: [] as string[], readable: true, statusReads: 0 };
 const GO_ON = "is already in this conversation, so it is not repeated. Go on where it stopped.";
 const oc = createHttpServer((req, res) => {
   if (req.headers.authorization !== auth) {
@@ -81,6 +84,7 @@ const oc = createHttpServer((req, res) => {
         .end(JSON.stringify(session1.kept.map((text, i) => ({ info: { id: `msg_${i}`, role: "user" }, parts: [{ type: "text", text }] }))));
       return;
     }
+    if (req.url === "/session/status") session1.statusReads++;
     res.writeHead(404).end();
   });
 });
@@ -553,9 +557,61 @@ try {
   await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
   await sleep(300);
 
+  // OpenCode closes a project while its server runs on, and loads the plugin again for the next request that needs it.
+  // The order of the events is the one OpenCode 1.19.6 has: the abort of a cut turn, its idle, then the close, and for a
+  // turn that ran a tool one more idle after the plugin was loaded again.
+  const seats = () => pub.getRoster().filter((p) => p.card.name === "Otto" && p.status !== "offline").map((p) => p.card.id);
+  const idle = () => fire(hooks!, { type: "session.idle", properties: { sessionID: SID } });
+  const closeProject = async (of: Hooks): Promise<unknown[]> => {
+    const exit = process.exit, exits: unknown[] = [];
+    process.exit = ((code: unknown) => void exits.push(code)) as unknown as typeof process.exit;
+    try { await of.dispose!(); await sleep(300); } finally { process.exit = exit; }
+    return exits;
+  };
+  let base = prompts.length;
+  const seat = seats(), exits = await closeProject(hooks);
+  check("a closed project does not end the agent", exits.length === 0 && seat.length === 1 && seats().join() === seat.join(), { exits, seat, now: seats() });
+  await pub.unicast(ottoId, "dm for the closed project");
+  await sleep(700);
+  check("while the project is closed no prompt goes out, and OpenCode is asked to open it", prompts.length === base && session1.statusReads > 0, { sent: prompts.length - base, reads: session1.statusReads });
+  hooks = await bootPlugin();
+  await waitForPrompts(base + 1);
+  check("once the plugin is loaded again the waiting message is sent", prompts.length === base + 1 && promptText(prompts[base]).includes("dm for the closed project"), prompts.slice(base));
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  void fire(hooks, { type: "session.error", properties: { sessionID: SID, error: { name: "MessageAbortedError", data: { message: "Aborted" } } } });
+  void idle();
+  await sleep(10);
+  await closeProject(hooks);
+  hooks = await bootPlugin();
+  await idle();
+  await waitForPrompts(base + 2);
+  check("a turn cut with the project goes on afterwards, and its message is not repeated", prompts.length === base + 2 && promptText(prompts[base + 1]).includes(GO_ON) && !promptText(prompts[base + 1]).includes("dm for the closed project"), prompts.slice(base + 1));
+  await idle();
+  await errorOnce();
+  await waitForPrompts(base + 3);
+  check("the cut turn's late idle does not settle the turn after it", prompts.length === base + 3 && promptText(prompts[base + 2]).includes(GO_ON), prompts.slice(base + 2));
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  await idle();
+  base = prompts.length;
+  const otherExits = await closeProject(await bootPlugin("/another/project"));
+  await pub.unicast(ottoId, "dm after another project closed");
+  await waitForPrompts(base + 1);
+  check("closing another project of the same server changes nothing", otherExits.length === 0 && prompts.length === base + 1 && promptText(prompts[base]).includes("dm after another project closed"), { otherExits, sent: prompts.length - base });
+  await idle();
+  const gone = async (knock: () => Promise<unknown>, stopping = false): Promise<number> => {
+    let ends = 0;
+    const project = new AgentProject({ stopping: () => stopping, closed: () => {}, knock, opened: () => {}, gone: () => { ends++; } }, { knockMs: 5, goneMs: 60 });
+    await project.load({}, "/work").dispose!();
+    await sleep(250);
+    return ends;
+  };
+  const ends = [await gone(async () => ({})), await gone(async () => { throw new Error("no answer yet"); }), await gone(async () => ({}), true)];
+  check("a project that is open again without the plugin ends the agent once; one still opening, or a stop, does not", ends.join() === "1,0,0", ends);
+  await sleep(300);
+
   // Stop: a retry is now pending (delay back at 2s after this failure). A cooperative stop landing
   // while it is pending must cancel the timer and submit nothing — two guards hold this: the timer
-  // clear in dispose's teardown (`clearErrorRetry` in `quiesce`) and the `stopping` refusal in
+  // clear in the teardown (`clearErrorRetry` in `quiesce`) and the `stopping` refusal in
   // `drive`, so no single-site mutant reds this cell; it is asserted here rather than proved by
   // mutation.
   await errorOnce();
