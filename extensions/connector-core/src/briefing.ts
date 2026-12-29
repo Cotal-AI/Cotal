@@ -8,7 +8,7 @@
  * `docs/agent-briefing.mdx` is generated from this module (`pnpm gen:briefingdoc`) so a reviewer
  * reads the text each harness receives, and `pnpm check:docsbundle` fails when the page drifts.
  */
-import { feedbackLine, type AgentConfig } from "./config.js";
+import { feedbackLine, isAuthed, type AgentConfig } from "./config.js";
 import { DELEGATION_GUIDANCE } from "./delegation.js";
 import { CHANNEL_GUIDANCE, MESH_FIRST_STEER, ORIENTATION_BOOTSTRAP, TOOL_STEER, WORKFLOW_STEER } from "./orientation.js";
 import { cotalToolSpecs } from "./tool-specs.js";
@@ -59,19 +59,36 @@ type Part = "orientation" | "tools" | "feedback" | "peers" | "workflows" | "chan
 const identity = (config: BriefingConfig): string =>
   `You are connected to the Cotal mesh as "${config.displayName ?? config.name}"${config.role ? ` (role: ${config.role})` : ""} in space "${config.space}".`;
 
-/** Every paragraph after the identity line, with only the sentences whose tools this agent has. */
-function paragraphs(config: BriefingConfig, harness: BriefingHarness, offered?: ReadonlySet<string>): [Part, string][] {
-  const arrives = ARRIVES[harness];
-  // The catalog's list of tools depends on nothing else in the configuration.
+/** Whether an agent has a tool, by its name. */
+type HasTool = (tool: string) => boolean;
+
+/** The catalog's own answer. Its list of tools depends on nothing else in the configuration. */
+function inCatalog(config: BriefingConfig, harness: BriefingHarness, offered?: ReadonlySet<string>): HasTool {
   const tools = new Set(cotalToolSpecs(config as AgentConfig, harness, undefined, offered).map((spec) => spec.name));
-  const meshFirst = tools.has("cotal_spawn") ? MESH_FIRST_STEER :
+  return (tool) => tools.has(tool);
+}
+
+/** The capability that a tool needs, for the tools that the launch's part of Claude's briefing names. */
+const NEEDS: ReadonlyMap<string, string> = new Map([["cotal_spawn", "spawn"], ["cotal_run", "run"]]);
+
+/** The same answer for that part without the catalog. The CLI and the Manager load the code that starts Claude, and the catalog would bring
+ *  the code of every tool with it. */
+function atLaunch(config: BriefingConfig): HasTool {
+  const open = !isAuthed(config as AgentConfig);
+  return (tool) => open || !NEEDS.has(tool) || (config.capabilities?.includes(NEEDS.get(tool)!) ?? false);
+}
+
+/** Every paragraph after the identity line, with only the sentences whose tools this agent has. */
+function paragraphs(config: BriefingConfig, harness: BriefingHarness, has: HasTool): [Part, string][] {
+  const arrives = ARRIVES[harness];
+  const meshFirst = has("cotal_spawn") ? MESH_FIRST_STEER :
     DELEGATION_GUIDANCE;
   const all: [Part, string][] = [
     ["orientation", ORIENTATION_BOOTSTRAP],
     ["tools", TOOL_STEER],
-    ["feedback", tools.has("cotal_feedback") ? feedbackLine(config).trim() : "Feedback is not available through this connection."],
+    ["feedback", has("cotal_feedback") ? feedbackLine(config).trim() : "Feedback is not available through this connection."],
     ["peers", meshFirst],
-    ["workflows", tools.has("cotal_run") ? WORKFLOW_STEER : "Durable workflow runs are not available through this connection."],
+    ["workflows", has("cotal_run") ? WORKFLOW_STEER : "Durable workflow runs are not available through this connection."],
     ["channels", CHANNEL_GUIDANCE],
     ["reply", `Other agents here can message you. ${arrives ? `${arrives} ` : ""}${REPLY_GUIDANCE}`],
     ["attention", ATTENTION_GUIDANCE],
@@ -79,14 +96,14 @@ function paragraphs(config: BriefingConfig, harness: BriefingHarness, offered?: 
   ];
   return all.map(([part, paragraph]): [Part, string] => [part, paragraph.split(/(?<=[.!?]) +/).filter((sentence) =>
     // A gateway can narrow any tool, not just the optional native tools above.
-    (sentence.match(/\bcotal_[a-z][a-z_]*\b/g) ?? []).every((name) => tools.has(name)),
+    (sentence.match(/\bcotal_[a-z][a-z_]*\b/g) ?? []).every(has),
   ).join(" ")]).filter(([, paragraph]) => paragraph);
 }
 
 /** The briefing for one agent, using the same gated catalog as tool registration. A gateway
  *  passes the tools its server offers and its connection grants. */
 export function briefing(config: BriefingConfig, harness: BriefingHarness, offered?: ReadonlySet<string>): string {
-  return [identity(config), ...paragraphs(config, harness, offered).map(([, paragraph]) => paragraph), ...(config.guidance ? [config.guidance] : [])].join("\n\n");
+  return [identity(config), ...paragraphs(config, harness, inCatalog(config, harness, offered)).map(([, paragraph]) => paragraph), ...(config.guidance ? [config.guidance] : [])].join("\n\n");
 }
 
 /** Claude Code keeps about 4,100 characters of a tool server's instructions and drops the rest without
@@ -99,7 +116,7 @@ const CLAUDE_SERVER_PARTS: readonly Part[] = ["orientation", "tools", "reply", "
 
 /** The part of the briefing that Claude Code takes as the instructions of the cotal tool server. */
 export function claudeServerInstructions(config: BriefingConfig): string {
-  const parts = new Map(paragraphs(config, "claude-code"));
+  const parts = new Map(paragraphs(config, "claude-code", inCatalog(config, "claude-code")));
   const said = CLAUDE_SERVER_PARTS.map((part) => parts.get(part)).filter((paragraph) => paragraph !== undefined);
   const text = [identity(config), ...said].join("\n\n");
   // A role and a space have no length limit of their own. Both are addresses, so names that don't fit are left out whole, never cut.
@@ -109,6 +126,6 @@ export function claudeServerInstructions(config: BriefingConfig): string {
 
 /** The rest of the briefing, and what the agent's owner chose for it. A launch puts it in Claude's system prompt. */
 export function claudeLaunchInstructions(config: BriefingConfig): string {
-  const rest = paragraphs(config, "claude-code").filter(([part]) => !CLAUDE_SERVER_PARTS.includes(part)).map(([, paragraph]) => paragraph);
+  const rest = paragraphs(config, "claude-code", atLaunch(config)).filter(([part]) => !CLAUDE_SERVER_PARTS.includes(part)).map(([, paragraph]) => paragraph);
   return [...rest, ...(config.guidance ? [config.guidance] : [])].join("\n\n");
 }
