@@ -168,10 +168,10 @@ read, so a connected chat does not serve `checkpoints`, `tasks`, `settings`, `ac
 Hooks do not apply here either, as for a Manager seat. It offers no MCP, extension, setting or rule change: each would change what every session of
 the person's OpenCode shares, or replace a ruleset the person may be editing.
 
-OpenCode 2.4.3 and 2.5.1 can reload a repaired local plugin without restarting the server. The Extensions view
-refreshes. A managed Cotal seat reattaches to its original native session and history without
-replaying the launch prompt. If the original session is missing, Cotal refuses to create a
-replacement. Cotal does not offer a plugin reload action.
+OpenCode 2.x reloads a local plugin without restarting the server when the plugin's files or your list of
+plugins change. The Extensions view of 2.4.3 and 2.5.1 refreshes. A managed Cotal seat reattaches to its
+original native session and history without replaying the launch prompt. If the original session is
+missing, Cotal refuses to create a replacement. Cotal does not offer a plugin reload action.
 
 The private server keeps the seat's location loaded while idle. If OpenCode unloads the Cotal plugin
 and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
@@ -401,17 +401,45 @@ in-process plugin does everything.
   It runs only at the agent's terminal. The agent endpoint's `commands` list leaves it out, and a
   `command` that names it ends `refused` with `failed-precondition`, because a broken link never
   delivers it and a working one would drop the connection its answer needs.
-- Spawned agents run autonomously (`permission: "allow"`) so a supervised agent never stalls on a
-  tool-approval prompt, unless the launch sets `askPermissions` (see [prompts](#prompts)).
+- Agents Cotal starts run without asking, so a supervised agent never stalls on a tool-approval
+  prompt, unless the launch sets `askPermissions`. Your `deny` rules hold (see
+  [permissions](#permissions)).
 
 The generic tool surface and the inbound-message model are shared across connectors: see
 [mcp-tools.md](mcp-tools.mdx) and [connect-claude.md](connect-claude.mdx).
 
+## Permissions
+
+OpenCode applies the last permission rule that matches a call. For an agent Cotal starts, the rules
+stand in this order:
+
+1. OpenCode's own rules.
+2. Yours, from your OpenCode config and the project's.
+3. Those your files give to one agent.
+4. The launch's `launchOptions.permission`.
+
+Cotal adds no rule that allows every tool. In the first two groups it counts an `ask` as an `allow`,
+because nobody may be there to answer. It leaves the last two as they are. So a `deny` in your config
+or the project's holds, and so do the denials OpenCode gives its helper agents: `explore` can't edit
+a file. If you want questions, start the agent with `askPermissions` (see [prompts](#prompts)).
+
+- **Everything denied.** When your last rule for all tools is `"*": "deny"`, the agent keeps
+  `cotal_inbox`, `cotal_dm`, `cotal_send` and `cotal_yield`, so it can read messages, answer, post
+  and end its turn. OpenCode's helper agents don't get these four. Any other tool, `cotal_spawn`
+  included, needs an `allow` with its name after that rule. A `deny` that names a Cotal tool, also by
+  a pattern such as `*_dm`, holds wherever it stands. In `launchOptions.permission`, `"*": "deny"`
+  leaves the tools you name there and no others.
+- **A launch with `askPermissions`** puts its own rules after yours. A tool you deny then asks, or
+  runs if it is one of the tools that don't ask.
+- **An OpenCode older than the supported versions** that doesn't hand over its rules, such as 2.x
+  before 2.0.24, gets one line in the seat's log that says so. Your denials hold there. An `ask` rule
+  waits for an answer, and `"*": "deny"` takes the four tools above too.
+
 ## Prompts
 
-A seat launches with OpenCode's `permission` set to `allow`, so it asks nothing. A launch with
-[`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules
-instead: every tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
+By default an agent asks nothing (see [permissions](#permissions)). A launch with
+[`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules: every
+tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
 agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. Such a
 launch refuses a `permission` launch option, which would override those rules. A persona whose
 `launchOptions` set an asking permission, such as `{permission: {bash: ask}}`, also makes OpenCode
