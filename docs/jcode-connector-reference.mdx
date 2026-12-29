@@ -452,13 +452,11 @@ At launch the connector reads Jcode's runtime identity through the SDK, which re
 model, and routes and drops the effort. Cotal therefore records the accepted request and does not
 relabel it as an observed effect. A [switch](#switching-the-model) reads the effort Jcode reports.
 
-`--variant` is the session's **reasoning effort**, applied after the model and before the seat's
-first turn, so a seat never serves a turn at an effort nobody chose. A persona's `variant:` is the
-default and `--variant` overrides it, the same way `model:` and `--model` work:
-
-```bash
-cotal spawn --agent jcode --model gpt-5.6-sol --variant high
-```
+A variant is the session's **reasoning effort**. A new launch can't choose one: a launch refuses a
+variant that the catalog does not list for the model, and Jcode's catalog lists none. The connector
+gets a variant when the Manager starts a seat again whose effort was [switched](#switching-the-model).
+It applies the variant after the model and before the seat's first turn, so a seat never serves a turn
+at an effort nobody chose.
 
 Which tiers exist depends on the provider, profile, and model. The connector does not carry a copy
 of those rules. After model selection it uses the accepted session pin with Jcode's runtime provider
@@ -467,8 +465,8 @@ variant-only launch, where there is no requested pin, the runtime model identifi
 A duplicate model id on another route cannot receive the setting by accident. A rejected tier ends
 the launch with a safely parsed accepted ladder when Jcode supplies one. A verified route with no
 reasoning-effort surface also ends before the first turn, but reports unsupported capability instead
-of suggesting another tier. Arbitrary provider rejection text stays private. Omit `--variant` to
-keep Jcode's configured default.
+of suggesting another tier. Arbitrary provider rejection text stays private. Without a variant
+Jcode's configured default stays.
 
 If the mandatory readiness turn receives a provider `invalid_request` refusal for a model id or
 reasoning-effort value, the launch diagnostic names only the provider error code and rejected
