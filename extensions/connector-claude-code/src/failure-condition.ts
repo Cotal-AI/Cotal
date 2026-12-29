@@ -16,8 +16,8 @@ const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
 };
 
 /** The condition of a turn Claude Code says failed. `kind` is its own name for the failure, on the hook
- *  that reports the end or on the answer it writes in place of a refused call. It calls some refused
- *  calls `unknown`, and then the HTTP status decides. Any other name is a plain failure. */
+ *  that reports the end or on the answer it writes in place of a refused call. For a name that is not
+ *  in the list, such as `unknown`, the HTTP status decides, and without one it is a plain failure. */
 export function claudeFailure(kind: unknown, status?: unknown): ReturnType<typeof reportedCondition> {
   const code = typeof kind === "string" && Object.hasOwn(CLAUDE_FAILURE_CONDITIONS, kind) ? CLAUDE_FAILURE_CONDITIONS[kind] : statusCondition(status);
   return reportedCondition(code ?? "failed", { source: kind, status });

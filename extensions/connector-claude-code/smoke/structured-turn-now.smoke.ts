@@ -336,10 +336,12 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   check("a call Claude tries again shows while it still tries", said.join() === "retrying overloaded: The turn failed and is tried again (529).", said);
   claude.replay();
   seat.frame(answer);
+  await flush();
+  check("its answer clears that while the turn still runs", said.slice(1).join() === "no condition", said);
   seat.frame(answer);
   claude.result();
   await flush();
-  check("its answer clears that once, and the turn ends with no failure", said.slice(1).join() === "no condition,idle", said);
+  check("the next answer adds nothing, and the turn ends with no failure", said.slice(1).join() === "no condition,idle", said);
 }
 {
   const { claude, seat, said } = turnRig({ first: "hello" });
