@@ -1,5 +1,11 @@
 # @cotal-ai/connector-jcode
 
+## 0.248.0
+
+### Patch Changes
+
+- f5e1a97: Starts Jcode agents that get a first task also when the model takes its time. Before, such a start was refused with "session not ready" although the agent had already joined.
+
 ## 0.247.0
 
 No changes in this release.
