@@ -1,7 +1,7 @@
 import type { RemoteManagerAuthorityMaterial } from "@cotal-ai/core";
 import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority, remoteManagerClient as r, type ManagerOptions } from "../dist/index.js";
+import { agentExchangeUrl, exchangeAgentToken } from "../../auth/src/agent-exchange.js";
 import { remoteManagerRegistrationProof } from "../../auth/src/authority-client.js";
-import { cotalAuthProvider } from "../../auth/dist/index.js";
 
 /** Test composition only. Every duty/callback reaches the real auth-service protocol. */
 export async function nativeRemoteManager(args: {
@@ -44,7 +44,7 @@ export async function nativeRemoteManager(args: {
       const q = r.remoteManagedAgentEnrollmentRequest(state, "cli", proof, epoch, target, spawn, requestId);
       return r.remoteManagedAgentEnrollmentMaterial(await args.call(q), q);
     },
-    exchangeAgentToken: ({ exchangeUrl, ...body }) => cotalAuthProvider.exchangeAgentToken!({ exchangeUrl, space: args.space, ...body }),
+    exchangeAgentToken: ({ exchangeUrl, ...body }) => exchangeAgentToken({ exchangeUrl: agentExchangeUrl(exchangeUrl, "the exchange URL"), space: args.space, body }),
     authorizeParticipation: async (caller) => { const q = r.remoteManagerParticipationAuthorizationRequest(state, "cli", proof, epoch, caller); return r.remoteManagerParticipationAuthorized(await args.call(q), q, owner); },
     authorizeAdmin: async (caller) => { const q = r.remoteManagerAdminAuthorizationRequest(state, "cli", proof, epoch, caller); return r.remoteManagerAdminAuthorized(await args.call(q), q, owner); },
     ...(args.skills ? { ...r.remotePresenceKeeperAuthority({ state, owner, call: args.call, maintain: args.call }),
