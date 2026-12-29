@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { ensureDirNoSymlink, realDirNoSymlink } from "@cotal-ai/core";
 import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
-import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
+import { assertSystemdSource, assertSystemdSourceFile, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 import { programState } from "./program-state.js";
 import { leftoverChanged, removing, stopIncomplete } from "./install-native-run.js";
@@ -219,13 +219,14 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
     const result = run(LAUNCHCTL, args);
     if (result.status !== 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `launchctl ${args.join(" ")} did not confirm completion (${result.detail}); it was not retried`, { remedy: "inspect it with launchctl print, then remove the recorded plist with \`cotal daemon uninstall\`" });
   };
-  /** Whether the recorded job is loaded, refused unless it is this daemon's label and unchanged plist. */
-  const owned = (receipt: UnitReceipt): boolean => {
+  /** Whether the recorded job is loaded, refused unless it is this daemon's label and unchanged plist. A stop doesn't need a
+   *  folder that only this person can change. */
+  const owned = (receipt: UnitReceipt, stopping = false): boolean => {
     // A receipt names only the label and plist this daemon home derives, so it can never steer a
     // bootout at another job.
     const label = launchAgentLabel(receipt.daemonHome);
     if (receipt.unit !== label || receipt.unitPath !== join(libraryOf(uid()), "LaunchAgents", `${label}.plist`)) throw new CommandFailure("refused", "CONFLICT", `the recorded job ${receipt.unit} is not this daemon's LaunchAgent; nothing was removed`);
-    try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
+    try { (stopping ? assertSystemdSourceFile : assertSystemdSource)(receipt.unitPath, receipt.unitSha256); }
     catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the plist this daemon installed; nothing was removed`); }
     const isLoaded = loaded(uid(), label);
     if (isLoaded) {
@@ -252,6 +253,10 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       }
     }
     return isLoaded;
+  };
+  const enabled = (receipt: UnitReceipt, stopping = false): boolean => {
+    owned(receipt, stopping);
+    return readLaunchAgentEnabled(run, uid(), receipt.unit);
   };
   return {
     mechanism: "launchd-agent",
@@ -281,14 +286,12 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
     finishInstall(receipt) {
       if (!owned(receipt)) this.register(receipt);
     },
-    check(receipt: UnitReceipt) {
-      owned(receipt);
+    check(receipt: UnitReceipt, stopping = false) {
+      owned(receipt, stopping);
     },
     stopped(receipt) { return !owned(receipt); },
     isEnabled(receipt: UnitReceipt): boolean {
-      const id = uid();
-      owned(receipt);
-      return readLaunchAgentEnabled(run, id, receipt.unit);
+      return enabled(receipt);
     },
     start(receipt: UnitReceipt, resume = false) {
       const id = uid();
@@ -302,17 +305,17 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
     },
     prepareStop(receipt: UnitReceipt) {
       const id = uid();
-      owned(receipt);
+      owned(receipt, true);
       try { step(["disable", `gui/${id}/${receipt.unit}`]); }
       catch (error) { throw stopIncomplete("STOP_DISABLE_FAILED", "unknown", receipt.unit, error); }
-      let enabled: boolean;
-      try { enabled = this.isEnabled!(receipt); }
+      let stillOn: boolean;
+      try { stillOn = enabled(receipt, true); }
       catch (error) { throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "unknown", receipt.unit, error); }
-      if (enabled) throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "on", receipt.unit);
+      if (stillOn) throw stopIncomplete("STOP_DISABLE_UNCONFIRMED", "on", receipt.unit);
     },
     async finishStop(receipt: UnitReceipt) {
       const id = uid();
-      try { if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]); }
+      try { if (owned(receipt, true)) step(["bootout", `gui/${id}/${receipt.unit}`]); }
       catch (error) { throw stopIncomplete("STOP_END_UNCONFIRMED", "off", receipt.unit, error); }
     },
     restart(receipt: UnitReceipt, reload = false) {

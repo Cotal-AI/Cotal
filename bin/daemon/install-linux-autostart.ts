@@ -5,7 +5,7 @@ import { writeSecretFile } from "@cotal-ai/core";
 import { codeSpan, CommandFailure } from "@cotal-ai/workspace";
 import { daemonUnitName, daemonUserServiceEnv, type DaemonPaths } from "./endpoint.js";
 import { daemonCommandCopy } from "./guidance.js";
-import { assertSystemdSource, systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { assertSystemdSource, assertSystemdSourceFile, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import type { UnitReceipt } from "./install.js";
@@ -78,13 +78,14 @@ export function linuxAutostartWarning(paths: DaemonPaths, daemonHome?: string, s
   return null;
 }
 
-export function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, receipt: UnitReceipt): void {
+/** `stopping`: a person's stop needs the recorded file and not a folder that only they can change. */
+export function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, receipt: UnitReceipt, stopping = false): void {
   const unit = daemonUnitName(daemonHome);
   if (receipt.daemonHome !== daemonHome || receipt.unit !== unit || receipt.unitPath !== join(systemdUserUnitDirectory(daemonUserServiceEnv()), unit))
     throw new CommandFailure("refused", "CONFLICT", "the systemd receipt does not name this daemon home's unit in the user manager's unit directory; nothing was changed", {
       remedy: `inspect ${codeSpan(unitReceiptFile(paths))} and ${codeSpan(receipt.unitPath)}. If this receipt is stale, remove only ${codeSpan(unitReceiptFile(paths))} to forget it, then run ${codeSpan(daemonCommandCopy("install", daemonHome))}. For an owned installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome))} before reinstalling`,
     });
-  try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
+  try { (stopping ? assertSystemdSourceFile : assertSystemdSource)(receipt.unitPath, receipt.unitSha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the unit this daemon installed; nothing was removed`); }
 }
 

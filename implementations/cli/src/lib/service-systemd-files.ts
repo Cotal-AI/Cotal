@@ -62,6 +62,12 @@ export function createSystemdPrivateHome(unitDirectory: string, privateHome: str
  *  after creation; a failed or uncertain publication must be retained as an unknown step. */
 export function assertSystemdSource(path: string, sha256: string, privateState = false): void {
   ownedDirectory(dirname(path), privateState);
+  assertSystemdSourceFile(path, sha256);
+}
+
+/** The file alone: this account's own private file with exactly the recorded bytes, whoever else could replace it later.
+ *  Only a stop that a person asked for is satisfied with it. */
+export function assertSystemdSourceFile(path: string, sha256: string): void {
   const stat = lstatSync(path);
   const observed = readLocalRecordSource(path, 64 * 1024, true);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0 || !observed || createHash("sha256").update(observed).digest("hex") !== sha256) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the published native service source could not be verified against its exact recorded digest; no further native action was submitted");
