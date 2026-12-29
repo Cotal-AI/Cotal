@@ -9,13 +9,14 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { requestAccountMachine, saveIdpSession, signedInMachineAccounts } from "@cotal-ai/auth";
 import { bootIdentity, managerMachineId, osMachineId, type OsMachineId } from "@cotal-ai/workspace";
 import { accountHost } from "../daemon/account-host.js";
 import { pollAccountComputer } from "../daemon/account-retry.js";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_TELEMETRY") delete process.env[key];
+privateUserHome();
 const { check, finish } = createSuite(), HEX = /^[0-9a-f]{64}$/;
 const root = mkdtempSync(join(tmpdir(), "host-values-"));
 const me = { issuer: "https://one.example", sub: "owner" };
