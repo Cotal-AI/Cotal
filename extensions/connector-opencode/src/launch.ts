@@ -30,6 +30,7 @@ import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, seatSkillsForLine, withoutCredentialEnv } from "./seat-own-env.js";
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
+import { FILE_WATCHERS_USED_UP, fileWatchersUsedUp } from "./file-watchers.js";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { MODEL_REFUSALS, OPENCODE_SLOW_START_NOTICE, opencodeBootTimeoutMs, SEAT_ENDINGS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout, unqualifiedOpenCode2 } from "./opencode-line.js";
@@ -287,6 +288,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const line = opencodeLine(versionRaw, BIN);
   if (line === 2 && !supportsLocationIdleTimeout(versionRaw))
     throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
+  if (line === 2 && await fileWatchersUsedUp()) throw new Error(FILE_WATCHERS_USED_UP);
 
   const uid = process.getuid?.();
   const refusal = userAuth && credentialCustodyCause(userAuth, versionRaw, process.env, uid);
@@ -465,9 +467,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   probing.abort();
   if (!id) {
     bootFailed = true;
-    bootOutput(
-      `[cotal-connector] OpenCode session not ready after ${bootTimeoutMs / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.\n`,
-    );
+    const waited = `OpenCode session not ready after ${bootTimeoutMs / 1000}s: first-run dependencies or plugin/mesh setup did not finish. Check the retained boot log, then launch again.`;
+    bootOutput(`[cotal-connector] ${line === 2 && await fileWatchersUsedUp() ? FILE_WATCHERS_USED_UP : waited}\n`);
     await terminate(serve);
     return; // close drains both output pipes and exits with the recorded boot failure
   }
