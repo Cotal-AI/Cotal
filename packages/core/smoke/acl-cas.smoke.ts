@@ -8,9 +8,8 @@
  * commitAcl now CAS-overwrites a present-but-garbled row at its raw revision, and the exhausted
  * throw carries the last underlying KV error.
  *
- * The second half covers `narrowGrantedReads`: after an edit of a grant the record keeps only what its own
- * list, the committed grant and the ceiling share, whatever runs next to it, and only an accepted write
- * counts as confirmed.
+ * Grant edits use `narrowGrantedReads` to cut the existing list or `restoreGrantedReads` to give back
+ * reads within the mint-time ceiling. Both use the committed grant and require an accepted write.
  *
  * Run: pnpm smoke:acl-cas   (needs nats-server on PATH; part of smoke:ci)
  */
@@ -21,10 +20,11 @@ import { join } from "node:path";
 import { connect, headers } from "@nats-io/transport-node";
 import { jetstream } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
-import { isReachable, openAclRegistry, readAcl, commitAcl, reissueAcl, deleteAcl, fenceAcl, aclKey, intersectReadLists, narrowGrantedReads, provisionAgentDurables, readAclForAlias, AmbiguousAclAlias, type DurableProvisioner, type ProvisionDurablesOpts } from "../src/index.js";
+import { isReachable, openAclRegistry, readAcl, commitAcl, reissueAcl, deleteAcl, fenceAcl, aclKey, intersectReadLists, narrowGrantedReads, restoreGrantedReads, provisionAgentDurables, readAclForAlias, AmbiguousAclAlias, EpEnvelopeError, lifecycleBlockedDetail, type DurableProvisioner, type ProvisionDurablesOpts } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
+const EXPECTED_CELLS = 84;
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => {
   if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); }
@@ -164,9 +164,39 @@ try {
   }
   await issue(4, ["a.one"]);
   await fenceAcl(kv, "local.agent4", uid(4));
-  const fencedAt = (await record(4))!.revision;
-  await narrowGrantedReads(kv, agent(4), row(4, ["a.one"]));
-  c("a fenced record stays fenced, and the write that confirms it lands", (await record(4))!.revision === fencedAt + 1 && await lists(4) === JSON.stringify([[], ["a.one"]]), await lists(4));
+  const fencedRecord = await record(4);
+  const narrowedFence = await narrowGrantedReads(kv, agent(4), row(4, ["a.one"]));
+  const narrowedRecord = await record(4);
+  c("narrowing a fenced record writes and keeps the marker and ceiling",
+    narrowedFence === "narrowed" && fencedRecord?.retiring === true && narrowedRecord?.retiring === true
+    && narrowedRecord.revision === fencedRecord.revision + 1 && await lists(4) === '[[],["a.one"]]');
+  const fencedKey = aclKey("local.agent4", uid(4));
+  const beforeSecondFence = await kv.get(fencedKey);
+  const fencedAgain = await fenceAcl(kv, "local.agent4", uid(4));
+  c("a second fence does not rewrite a marked row", fencedAgain === "fenced" && beforeSecondFence !== null
+    && (await kv.get(fencedKey))?.revision === beforeSecondFence.revision);
+  for (const [n, write] of [[62, commitAcl], [63, reissueAcl]] as const) {
+    // Both calls can give a channel back to an unmarked row with this ceiling.
+    await issue(n, ["a.one"]);
+    await narrowGrantedReads(kv, agent(n), row(n, []));
+    const control = await write(kv, `local.agent${n}`, uid(n), ["a.one"]);
+    const before = await kv.get(fencedKey);
+    const refusal: unknown = await write(kv, "local.agent4", uid(4), ["a.one"]).then(() => undefined, (e: unknown) => e);
+    const after = await kv.get(fencedKey);
+    c(`${write.name} refuses to give back a read to a retiring lifecycle without touching the row`,
+      control.retiring === undefined && control.allowSubscribe.join() === "a.one"
+      && refusal instanceof EpEnvelopeError && refusal.code === "conflict" && refusal.outcome === "not-executed"
+      && refusal.message === `lifecycle ${uid(4)} for local.agent4 is being ended, so its reads stay closed; finish ending it, then start it again`
+      && JSON.stringify(refusal.details) === JSON.stringify([lifecycleBlockedDetail({ blockedOp: "retirement" })]) && before !== null && after !== null
+      && after.revision === before.revision && Buffer.from(after.value).equals(before.value));
+  }
+  await issue(64, ["a.one"]);
+  const liveCommit = await commitAcl(kv, "local.agent64", uid(64), []);
+  const emptyFence = await commitAcl(kv, "local.agent4", uid(4), []);
+  c("committing an empty list writes to both rows and preserves the retirement marker",
+    liveCommit.retiring === undefined && liveCommit.revision === 2 && await lists(64) === '[[],["a.one"]]'
+    && narrowedRecord !== undefined && emptyFence.revision === narrowedRecord.revision + 1
+    && emptyFence.retiring === true && (await record(4))?.retiring === true && await lists(4) === '[[],["a.one"]]');
 
   const twin = `twin${"0".repeat(22)}`;
   await issue(14, ["a.one", "a.two"]);
@@ -248,6 +278,123 @@ try {
   c("writes that land without an answer are unconfirmed too", /unconfirmed.*timeout/.test(await unconfirmed(true)) && (await record(12))?.allowSubscribe.join() === "a.one", await lists(12));
   c("the same call again confirms it", await narrowGrantedReads(kv, agent(12), row(12, ["a.one"])) === "narrowed" && (await record(12))?.allowSubscribe.join() === "a.one", await lists(12));
 
+  // ── restoring a committed grant within the original ceiling ──
+  await issue(50, ["a.one", "a.two"]);
+  const original = await lists(50);
+  await narrowGrantedReads(kv, agent(50), row(50, ["a.one"]));
+  const cut = await lists(50);
+  const restored = await restoreGrantedReads(kv, agent(50), row(50, ["a.one", "a.two"]));
+  c("a channel given back to the same lifecycle returns without changing its ceiling",
+    original === '[["a.one","a.two"],["a.one","a.two"]]' && cut === '[["a.one"],["a.one","a.two"]]'
+    && restored === "restored" && await lists(50) === original);
+
+  await issue(51, ["a.one"]);
+  await narrowGrantedReads(kv, agent(51), row(51, []));
+  const bounded = await restoreGrantedReads(kv, agent(51), row(51, ["a.one", "a.two"]));
+  c("restoring a grant opens a channel within the ceiling and leaves one above it out",
+    bounded === "restored" && await lists(51) === '[["a.one"],["a.one"]]');
+
+  await issue(52, ["a.one"]);
+  const successor = { ...agent(52), lifecycleUid: uid(53) };
+  await reissueAcl(kv, "local.agent52", successor.lifecycleUid, ["b.one"]);
+  const successorKey = aclKey("local.agent52", successor.lifecycleUid);
+  const successorBefore = await kv.get(successorKey);
+  const stale = await restoreGrantedReads(kv, agent(52), async () => ({ ...successor, allowSubscribe: ["b.one"] }))
+    .then(() => "returned", (e: Error) => e.message);
+  c("an old lifecycle refuses the successor's grant and writes neither record",
+    stale.includes("belongs to") && successorBefore !== null && successorBefore.string().includes('"b.one"')
+    && (await kv.get(successorKey))?.revision === successorBefore.revision && (await record(52))?.revision === 1);
+
+  const damagedKey = aclKey("local.agent54", uid(54));
+  const damagedAt = await kv.put(damagedKey, "not JSON");
+  const damaged = await restoreGrantedReads(kv, agent(54), row(54, ["a.one"])).then(() => "returned", (e: Error) => e.message);
+  const damagedAfter = await kv.get(damagedKey);
+  c("a damaged record refuses restoration and keeps the original bytes and revision",
+    /unconfirmed.*unreadable/.test(damaged) && damagedAfter?.revision === damagedAt && damagedAfter.string() === "not JSON");
+
+  const missingKey = aclKey("local.agent55", uid(55));
+  const missing = await restoreGrantedReads(kv, agent(55), row(55, ["a.one"]));
+  c("restoration does not create a missing record", missing === "absent" && await kv.get(missingKey) === null);
+  await issue(55, ["a.one"]);
+  await deleteAcl(kv, "local.agent55", uid(55));
+  const removed = await kv.get(missingKey);
+  const absent = await restoreGrantedReads(kv, agent(55), row(55, ["a.one"]));
+  c("restoration leaves a removal marker in place",
+    absent === "absent" && removed?.operation === "PURGE" && (await kv.get(missingKey))?.revision === removed.revision);
+
+  for (const [n, first, second] of [[56, restoreGrantedReads, narrowGrantedReads], [57, narrowGrantedReads, restoreGrantedReads]] as const) {
+    await issue(n, ["a.one", "a.two", "a.three"]);
+    await narrowGrantedReads(kv, agent(n), row(n, ["a.one", "a.two"]));
+    let grant = ["a.one", "a.two", "a.three"], attempts = 0;
+    const firstResult = await first(kv, agent(n), async () => {
+      const read = { ...agent(n), allowSubscribe: grant };
+      if (++attempts === 1) {
+        grant = ["a.one", "a.three"];
+        await second(kv, agent(n), row(n, grant));
+      }
+      return read;
+    });
+    c(`restoration and narrowing honor the last grant with ${firstResult} finishing last`, attempts === 2
+      && await lists(n) === '[["a.one","a.three"],["a.one","a.two","a.three"]]');
+  }
+
+  await issue(58, ["a.one"]);
+  await narrowGrantedReads(kv, agent(58), row(58, []));
+  const restore58 = (on: KV) => restoreGrantedReads(on, agent(58), row(58, ["a.one"]));
+  const lost = await restore58(losing(Infinity, true)).then(() => "returned", (e: Error) => e.message);
+  const lostRecord = await record(58);
+  c("a restored list without an accepted answer is unconfirmed",
+    /unconfirmed.*timeout/.test(lost) && lostRecord?.allowSubscribe.join() === "a.one");
+  const confirmed = await restore58(losing(1, true));
+  c("another accepted write confirms restoration after a lost answer",
+    confirmed === "restored" && lostRecord !== undefined && (await record(58))?.revision === lostRecord.revision + 2);
+
+  await issue(59, ["a.one"]);
+  await narrowGrantedReads(kv, agent(59), row(59, []));
+  const reopened = await restoreGrantedReads(kv, agent(59), row(59, ["a.one"]));
+  const liveLists = await lists(59);
+  const fenced = await fenceAcl(kv, "local.agent59", uid(59));
+  const restoreKey = aclKey("local.agent59", uid(59));
+  const beforeFenceCheck = await kv.get(restoreKey);
+  let fencedGrantReads = 0;
+  const retiring = await restoreGrantedReads(kv, agent(59), async () => {
+    fencedGrantReads++;
+    return row(59, ["a.one"])();
+  });
+  const afterFenceCheck = await kv.get(restoreKey);
+  c("a live grant restores an unmarked row but cannot change a fenced row",
+    reopened === "restored" && liveLists === '[["a.one"],["a.one"]]' && fenced === "fenced"
+    && retiring === "retiring" && fencedGrantReads === 0 && (await record(59))?.retiring === true && await lists(59) === '[[],["a.one"]]'
+    && beforeFenceCheck !== null && afterFenceCheck !== null && afterFenceCheck.revision === beforeFenceCheck.revision
+    && Buffer.from(afterFenceCheck.value).equals(beforeFenceCheck.value));
+
+  for (const [n, shouldFence] of [[60, false], [61, true]] as const) {
+    await issue(n, ["a.one"]);
+    await narrowGrantedReads(kv, agent(n), row(n, []));
+    const empty = await record(n);
+    let markRead = () => {};
+    const grantRead = new Promise<void>((resolve) => { markRead = resolve; });
+    let release = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let reads = 0;
+    const pending = restoreGrantedReads(kv, agent(n), async () => {
+      const current = await row(n, ["a.one"])();
+      reads++;
+      markRead();
+      await released;
+      return current;
+    });
+    await Promise.race([grantRead, pending.then(() => { throw new Error("restore answered before reading the grant"); })]);
+    try { if (shouldFence) await fenceAcl(kv, `local.agent${n}`, uid(n)); }
+    finally { release(); }
+    const answered = await pending;
+    const after = await record(n);
+    c(`restoration of an empty row ${shouldFence ? "loses to the fence" : "lands without a fence"}`,
+      empty !== undefined && after !== undefined && after.revision === empty.revision + 1 && reads === 1
+      && (shouldFence ? answered === "retiring" && after.retiring === true && await lists(n) === '[[],["a.one"]]'
+        : answered === "restored" && after.retiring === undefined && await lists(n) === '[["a.one"],["a.one"]]'));
+  }
+
   // ── provisioning on a committed grant: the record, the consumer and the boot list agree ──
   /** A provisioner over the real bucket that notes what it was asked for. `recording` leaves the grant out, as an older one does. */
   const provisioner = (recording: "with the grant" | "alone" = "with the grant") => {
@@ -298,8 +445,10 @@ try {
   }
 
   await nc.drain().catch(() => {});
-  console.log(`\nACL CAS SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${ok} passed, ${fail} failed)`);
-  if (fail > 0) process.exitCode = 1;
+  const complete = ok + fail === EXPECTED_CELLS;
+  if (!complete) console.error(`expected ${EXPECTED_CELLS} cells, ran ${ok + fail}`);
+  console.log(`\nACL CAS SMOKE ${fail === 0 && complete ? "OK ✅" : "FAILED ❌"}  (${ok} passed, ${fail} failed)`);
+  if (fail > 0 || !complete) process.exitCode = 1;
 } catch (e) {
   console.error("  ✗ scenario threw:", e);
   process.exitCode = 1;

@@ -93,7 +93,7 @@ export type ModAnswer =
   /** Claude Code's own figures: the context window, the input tokens of the last response over it,
    *  and the session's cost in US dollars. */
   | { id: RequestId; op: "usage"; window: number; tokens?: number; usd?: number }
-  /** What each main turn after the one running goes out on. */
+  /** What the next main model request runs on, including during a running turn. */
   | { id: RequestId; op: "model"; model: string; effort?: string }
   /** `turns` counts the main turns that started in the session, so two idle answers with the same
    *  count saw no turn between them. */

@@ -4,7 +4,7 @@ import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, resumeAgentSchema, retainConnectorSeat, windowsAgentPath } from "@cotal-ai/workspace";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
@@ -40,6 +40,16 @@ function inProcessSeat(runtime: ExecutionRuntime, spec: LaunchSpec, once: boolea
   return once && !spec.headless ? "once" : undefined;
 }
 
+/** Use the copied environment's spelling so Windows receives only one PATH entry. */
+function withLaunchPath(spec: LaunchSpec, path: string | undefined): LaunchSpec {
+  if (!spec.env) return spec;
+  const key = Object.keys(spec.env).find(name => name.toLowerCase() === "path" && spec.env?.[name] !== undefined);
+  if (key === undefined) return spec;
+  const value = spec.env[key]!;
+  const launch = windowsAgentPath(path ?? value);
+  return launch === value ? spec : { ...spec, env: { ...spec.env, [key]: launch } };
+}
+
 /** Keep launch provenance independent of status and runtime wire contracts. */
 export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
@@ -53,6 +63,7 @@ export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<Return
 export interface SeatCustodyDeps {
   /** The PATH a resolved program runs with: the connector inventory's `launchPath`. */
   launchPath: () => string | undefined;
+  placementRefusal: () => string | undefined;
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
@@ -78,6 +89,7 @@ export interface SeatCustodyDeps {
 export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
   return {
     launchPath: () => m["parts"].connectorInventory.launchPath,
+    placementRefusal: () => m["leaseStopping"] || m["maintenanceState"] !== "active" ? m["maintenanceError"]() : undefined,
     staticAuth: () => !!m["auth"] && !m["userMode"],
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
@@ -135,6 +147,11 @@ export class SeatCustody {
 
   /** Clear just the reservation from a wake proved not to have started a process. */
   async clearRefusedWakeCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference): Promise<void> {
+    return this.restoreRefusedCustody(a, reserved);
+  }
+
+  /** Restore the predecessor only if the active slot still holds this unlaunched reservation. */
+  async restoreRefusedCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference, previous?: RuntimeReference): Promise<void> {
     if (!this.deps.staticAuth()) return;
     const pin = { owner: DEV_OWNER, actor: a.id, lifecycleUid: a.lifecycleUid, alias: a.name };
     const clear = async (t: LifecycleStateTransport) => {
@@ -142,7 +159,7 @@ export class SeatCustody {
       const ref = slot?.row.runtime;
       if (!slot || slot.row.lifecycleUid !== a.lifecycleUid || ref?.kind !== reserved.kind || ref.id !== reserved.id) return;
       if (slot.row.phase !== "active") throw new Error(`the static slot for ${a.name} is ${slot.row.phase}`);
-      await casStaticSlot(t, { ...slot.row, runtime: undefined }, slot.revision);
+      await casStaticSlot(t, { ...slot.row, runtime: previous }, slot.revision);
     };
     try {
       await this.deps.withLifecycleExecutor(pin, clear);
@@ -159,21 +176,31 @@ export class SeatCustody {
     return isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   }
 
+  assertPlacementAllowed(launch?: { name: string; spec: LaunchSpec }): void {
+    const refusal = this.deps.placementRefusal();
+    if (refusal !== undefined) {
+      if (launch) removeOwned(launch.name, ownedLaunchArtifactDirs(launch.spec.artifacts));
+      throw new SpawnRefused(refusal);
+    }
+  }
+
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false, connector?: string, once = false): Promise<AgentHandle> {
-    let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
+    let holder: Awaited<ReturnType<typeof retainConnectorSeat>> | undefined;
     try {
+      this.assertPlacementAllowed();
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+      this.assertPlacementAllowed();
     } catch (error) {
+      holder?.ended();
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
       throw new SpawnRefused(rejectionText(error));
     }
     if (connector !== undefined && pinsSession(connector)) recordLaunchPin(spec);
     // A program runs with the PATH it was found on, so what it starts by name from its own folder is there too.
-    const path = this.deps.launchPath();
-    if (path !== undefined && spec.env?.PATH !== undefined) spec = { ...spec, env: { ...spec.env, PATH: path } };
+    spec = withLaunchPath(spec, this.deps.launchPath());
     let handle: AgentHandle;
     // A hosted runtime starts a seat it cannot hold in this process, as the built-in pty runtime does;
     // that handle has no custody reference, and the reservation names nothing.

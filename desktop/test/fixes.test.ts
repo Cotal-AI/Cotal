@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
+import { account, CLOUD, connected, host, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const FOLDER = "/home/operator/.config";
@@ -45,7 +45,7 @@ test("Linux asks about the exact folder before changing write access and refresh
 for (const refusedPress of [false, true]) test(`Windows folder repair ${refusedPress ? "refused approval" : "consent and restore"}`, async context => {
   const found = "The Cotal folder C:\\Users\\Ada\\Cotal lets Users write.";
   const digest = "b".repeat(64), lead = "To restore the saved access list, run in PowerShell:", command = "& { the old list }", restore = `${lead}\n${command}`;
-  const repair = step({ step: "folder-permissions", consent: "fix-file-access", digest, found, change: `${found} Other accounts lose read and write access there, except where a file has its own entry.` });
+  const repair = step({ step: "folder-permissions", consent: "fix-file-access", digest, found, change: `${found} Other accounts lose read and write access there, except where a file or folder has its own entry.` });
   const manual = step({ step: "cotal-home", outcome: "needs-you", found: `${found}\nicacls ...` });
   const it = await started(context, working(), it => {
     it.commands.app_platform = () => "win32";
@@ -67,7 +67,7 @@ for (const refusedPress of [false, true]) test(`Windows folder repair ${refusedP
   assert.deepEqual(it.sent("repair-apply"), [{ op: "repair-apply", digest, consent: ["fix-file-access"] }]);
   if (refusedPress) {
     assert.deepEqual(it.app.fixes.of()?.found, [manual.found]);
-    assert.ok(it.app.window.get().notices.some(notice => notice.text === "The folder or its permissions changed, the folder is in use, or this question is more than 10 minutes old. Check again. Nothing was changed."));
+    assert.ok(it.app.window.get().notices.some(notice => notice.text === "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed."));
   } else assert.deepEqual(it.app.window.get().notices.map(({ text, command }) => ({ text, command })), [{ text: lead, command }]);
   const unconfirmed = planOutcome({ steps: [{ ...repair, changed: restore, failed: "Cotal couldn't confirm the folder's permissions. Check again." }], repaired: false });
   assert.equal(unconfirmed.unchecked, true);
@@ -87,7 +87,7 @@ test("a folder question that counts for nothing any more says so on Linux, and a
   assert.equal(it.sent("repair-apply").length, 0);
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
-  assert.ok(it.app.window.get().notices.some(notice => notice.text === "The folder or its permissions changed, or this question is more than 10 minutes old. Check again. Nothing was changed."));
+  assert.ok(it.app.window.get().notices.some(notice => notice.text === "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed."));
 });
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
@@ -153,6 +153,19 @@ test("everything that only the person can do has a button of its own", () => {
 
 test("only what somebody has to act on is said, and once", () => {
   assert.deepEqual(findings([step(), step(), step({ outcome: "ok", found: "Fine." }), step({ outcome: "unchecked", found: "Not looked at." }), step({ outcome: "cannot", found: "No." })]), ["The background service is stopped.", "No."]);
+});
+
+const noApps = step({ step: "agent-apps", found: "The background service has not found your agent apps.", change: "Let the background service find your agent apps." });
+test("a computer without an agent app isn't told that something is wrong with the service", async context => {
+  const it = await started(context, working({ managers: [host("acme", { connectors: [] })] }), it => { it.replies["repair-plan"] = plan(noApps); });
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [1, undefined], "the look by itself");
+  it.app.open("settings");
+  await settle();
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [2, undefined], "and the one for Settings");
+  it.replies["repair-plan"] = plan(noApps, step());
+  await it.app.fixes.check();
+  assert.deepEqual(it.app.fixes.of()?.found, ["The background service is stopped."], "real trouble still has its card");
+  assert.deepEqual(it.app.fixes.of()?.question?.[0]?.items, [noApps.change, "Restart background service."], "and its question names every change that goes along");
 });
 
 test("moving the service to this app says which agents stop", () => {

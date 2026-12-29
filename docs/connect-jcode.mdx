@@ -80,7 +80,8 @@ cotal spawn --harness jcode --prompt "Review the current change."
 A terminal launch opens Jcode's TUI on the managed session.
 Piped output leaves the connector headless.
 `COTAL_JCODE_TUI=1` forces the TUI, and `COTAL_JCODE_TUI=0` disables it.
-Set this variable in the process that builds the launch, which is the manager for managed launches.
+Set this variable in the process that builds the launch, which is the manager for managed launches:
+`COTAL_JCODE_TUI=0 cotal up --detach`.
 Invalid boolean values are refused.
 
 To prefer Jcode when no flag or persona chooses another connector, set `COTAL_DEFAULT_AGENT=jcode`.

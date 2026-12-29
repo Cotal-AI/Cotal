@@ -166,6 +166,20 @@ async function missingHermesAssignment(root: string, space: string, sessionId: s
     check("a missing Hermes profile names its manifest continuity assignment", !reply.ok &&
       (reply.error?.includes("cotal-profile-session.json is missing or unreadable") ?? false) &&
       (reply.error?.includes(`remove ${path}`) ?? false), reply.error);
+
+    const managedBuild = hermesConnector.buildManagedLaunch;
+    const stopping = new Manager({ space, servers: undefined, runtime: "pty", workspaceRoot: root });
+    Object.assign(stopping, { runtime: { kind: "fake", spawn: () => { throw new Error("must refuse before spawn"); } }, ep: fakeEp({}, undefined, stopping) });
+    hermesConnector.buildManagedLaunch = async opts => {
+      if (opts.reopenSession !== sessionId) throw new Error("fixture expected exact reopen");
+      stopping["leaseStopping"] = true;
+      return { command: "true", args: [] };
+    };
+    try {
+      const refused = await stopping.startAgent(launchAgentToStartOpts(resolved, persona));
+      check("a stop after Hermes was built refuses without telling the operator to discard continuity",
+        !refused.ok && refused.error === "manager is stopping; new lifecycle/control work is fenced", refused.error);
+    } finally { hermesConnector.buildManagedLaunch = managedBuild; }
   } finally {
     if (savedPath === undefined) delete process.env.PATH;
     else process.env.PATH = savedPath;

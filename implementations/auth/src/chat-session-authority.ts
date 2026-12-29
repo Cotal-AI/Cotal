@@ -78,7 +78,7 @@ import {
   type LifecycleRegistry,
 } from "./lifecycle-registry.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import type { AclResolver } from "./permissions.js";
+import type { AclResolver, ResolvedAcl } from "./permissions.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { serializedFor } from "./serialized.js";
 import { MAX_TOKEN_TTL_SEC, type ValidatedUserToken } from "./token.js";
@@ -1061,6 +1061,10 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
   };
 }
 
+export function projectChatAcl(row: ChatSessionRow): ResolvedAcl {
+  return { allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish], lifecycleUid: row.lifecycleUid, scope: [] };
+}
+
 /**
  * The callout's ACL resolver, chat-aware. A chat principal resolves from its closed row only: the
  * session's read and post lists, its UID, and an empty capability set, so core mints exactly the
@@ -1079,6 +1083,6 @@ export function chatAwareAclResolver(dir: string, base: AclResolver): AclResolve
     const parent = `${t.owner}.${CHAT_PARENT_ACTOR}`;
     const reads = eventReadAcl((owner, actor) => owner === t.owner && actor === CHAT_PARENT_ACTOR
       ? findInteractiveActor(dir, owner, actor) : findActorUnified(dir, owner, actor), { ...rec.row, parent, allowSubscribe: [...rec.row.allowSubscribe] });
-    return { ...reads, allowPublish: [...rec.row.allowPublish], lifecycleUid: rec.row.lifecycleUid, scope: [] };
+    return { ...projectChatAcl(rec.row), ...reads };
   };
 }

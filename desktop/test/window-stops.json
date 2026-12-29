@@ -7,6 +7,7 @@
     {"op": "update-latest"},
     {"op": "update-policy"},
     {"op": "agent-apps"},
+    {"op": "agent-app-sign-out", "name": "claude", "check": true},
     {"op": "log"},
     {"op": "repair-plan"},
     {"op": "full-access"},
@@ -28,6 +29,9 @@
     {"op": "agent-app-install", "name": "claude"},
     {"op": "agent-app-install", "name": "codex", "replace": true},
     {"op": "agent-app-sign-in", "name": "claude"},
+    {"op": "agent-app-update", "name": "codex"},
+    {"op": "agent-app-remove", "name": "codex"},
+    {"op": "agent-app-sign-out", "name": "codex", "stop": [{"space": "acme", "lifecycleUid": "uid-writer"}]},
     {"op": "agent-app-setup", "name": "codex"},
     {"op": "agent-app-setup", "name": "codex", "space": "acme"}
   ]

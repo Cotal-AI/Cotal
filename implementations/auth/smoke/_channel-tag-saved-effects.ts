@@ -151,7 +151,8 @@ async function controllerAdmission(broker: HostedAuthFixture, account: HostedAut
 }
 
 // Auth sources that reach the private tag files and do not carry their prefix. They are private too: only a private source may import one.
-const privateNames = ["cut-fence-reads"];
+const privateNames = ["cut-agent-authority", "cut-fence-reads", "cut-standing", "policy-change-document", "policy-head-write", "policy-lifecycle-run",
+  "policy-store-broker"];
 const privatePath = new RegExp(`(?:^|/)(?:_?channel-tag-[^/]+|(?:${privateNames.join("|")})(?:\\.[^/]+)?)$`);
 
 type Loads = { literals: string[]; computed: string[] };
@@ -247,6 +248,7 @@ const refused: Record<string, string> = {
   "implementations/manager/src/created.ts": 'import { createRequire } from "node:module"; export const x = createRequire(import.meta.url)("../../auth/src/channel-tag-policy.js");',
   "implementations/auth/src/channel-tag-loads.ts": "export const load = (name: string) => import(name);",
   "implementations/auth/src/provider.ts": 'export * from "./cut-fence-reads.js";',
+  "implementations/auth/src/agent-bearer.ts": 'export { policyLifecycle } from "./policy-lifecycle-run.js";',
 };
 const passing: Record<string, string> = {
   "implementations/auth/src/clean.ts": 'import { x } from "./store.js"; export const y = x; export const z = import("./store.js");',
@@ -256,6 +258,7 @@ const passing: Record<string, string> = {
   "implementations/auth/src/channel-tag-own.ts": 'export * from "./channel-tag-policy.js";',
   "implementations/auth/src/channel-tag-own-load.ts": 'export const load = () => import("./channel-tag-policy.js");',
   "implementations/auth/src/cut-fence-reads.ts": 'import { x } from "./channel-tag-policy.js"; export const y = x;',
+  "implementations/auth/src/policy-lifecycle-run.ts": 'import type { X } from "./policy-change-document.js"; export type Y = X;',
   "implementations/auth/smoke/own.smoke.ts": 'import "../src/channel-tag-policy.js"; import "./_channel-tag-join.js";',
 };
 
@@ -264,7 +267,7 @@ function assertSamples() {
     "./provider": { types: "./dist/provider.d.ts", import: "./dist/channel-tag-policy.js" } } },
   "implementations/manager/package.json": { bin: { x: "../auth/dist/channel-tag-entry.js" } },
   "implementations/web/package.json": { main: "./dist/index.js", scripts: { smoke: "tsx smoke/_channel-tag-join.ts" } } };
-  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 15, reaches: [
+  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 16, reaches: [
     "implementations/auth/src/dynamic.ts -> ./x/channel-tag-policy.js",
     "implementations/auth/src/index.ts -> ./channel-tag-save-records.js",
     "implementations/manager/src/legacy.cjs -> ./channel-tag-entry",
@@ -281,6 +284,7 @@ function assertSamples() {
     "implementations/manager/src/created.ts -> ../../auth/src/channel-tag-policy.js",
     "implementations/auth/src/channel-tag-loads.ts -> non-literal load",
     "implementations/auth/src/provider.ts -> ./cut-fence-reads.js",
+    "implementations/auth/src/agent-bearer.ts -> ./policy-lifecycle-run.js",
     "implementations/auth/package.json -> ./dist/channel-tag-policy.js",
     "implementations/manager/package.json -> ../auth/dist/channel-tag-entry.js",
   ] });

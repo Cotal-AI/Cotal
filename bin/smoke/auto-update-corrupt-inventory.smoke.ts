@@ -163,7 +163,7 @@ else if (args.includes('--version')) console.log('10.9.2');
 else if (args[0] === 'install' && args.includes('--install-links')) {
   const path = require('node:path');
   const prefix = args[args.indexOf('--prefix') + 1];
-  const source = args[args.indexOf('--install-links') + 1];
+  const source = args.slice(args.indexOf('--install-links') + 1).find((arg) => !arg.startsWith('--'));
   const meta = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
   const target = path.join(prefix, 'node_modules', meta.name);
   fs.mkdirSync(path.dirname(target), {recursive:true});

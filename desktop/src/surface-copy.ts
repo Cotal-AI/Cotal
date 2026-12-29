@@ -72,7 +72,7 @@ export const SURFACE_COPY: Record<SurfaceCause, { word: SurfaceWord; title: stri
   "sign-in": { word: "Needs you", title: "Sign in to keep this computer connected", description: "Approve this computer in your browser to keep managing its spaces.", mark: "Sign in" },
   "computer-removed": { word: "Needs you", title: "Sign in to keep this computer connected", description: "This computer was removed from your account. Sign in to add it back.", mark: "Sign in" },
   stopped: { word: "Needs you", title: "The background service is stopped", description: "Start it to manage agents on this computer.", mark: "stopped" },
-  "not-set-up": { word: "Needs you", title: "Connect this computer", description: "Sign in, and your spaces can run agents on this computer." },
+  "not-set-up": { word: "Needs you", title: "Connect this computer", description: "Sign in, and agents such as Claude Code and Codex can work on this computer for your spaces. A space is where you and your team work with agents." },
   "signed-out": { word: "Needs you", title: "You signed out", description: "Sign in to use this computer from your spaces again." },
   "spaces-need-you": { word: "Needs you", title: "Can't connect to your spaces", description: "Each space below shows what happened." },
   "needs-fix": { word: "Needs you", title: "The background service needs you", description: "It can't run your agents until this is settled.", mark: "needs you" },
@@ -97,6 +97,15 @@ export function spacesNeedYouTitle(count: number, working: boolean): string {
 export const NOT_ALL_CONNECTED = {
   "no-app": "Your spaces need an agent app on this computer, like Claude Code or Codex, before they can run agents here. Each space below shows how it stands.",
   "apps-failed": "No agent can run here yet. Each space below shows how it stands.",
+} as const;
+
+export const APP_RETRY_COPY = {
+  running: "Setting up agent apps…",
+  title: "Trying to get your agent apps ready",
+  description: "Cotal is reconnecting a space to try setting up its agent apps again.",
+  failed: "Your agent apps still aren't ready",
+  stillFailed: "Cotal tried setting up the agent apps again, but they still can't run agents here.",
+  waitsForWorkflow: "A workflow is running in this space, so Cotal hasn't set up the agent apps again. Try again when the workflow has finished.",
 } as const;
 
 /** The title when some spaces are not connected yet and the others are. */
@@ -130,6 +139,7 @@ export const ROW_COPY = {
   updatingConnected: "Cotal is updating. This space is connected.",
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
   unlisted: "The background service doesn't say whether this space is on this computer. Restart it to find out.",
+  spacesUnreadable: "Some of your spaces couldn't be read on this computer, so there may be more than these.",
   waitsForService: "Waiting for the background service.",
   serviceStopped: "No agent can run here while the background service is stopped.",
   serviceNotSetUp: "No agent can run here until the background service is set up.",

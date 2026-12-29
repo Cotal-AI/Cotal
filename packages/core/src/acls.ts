@@ -16,6 +16,7 @@
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import { aclBucket, aclKey, aclAliasFilter, intersectReadLists, parseLifecycleSubjectKey, patternInAllow, principalKey } from "./subjects.js";
 import { classifyChannel } from "./plugin-channel-route.js";
+import { lifecycleBlocked } from "./endpoint-envelope.js";
 import type { AclRecord } from "./types.js";
 import { liveKvEntries } from "./kv-scan.js";
 
@@ -178,6 +179,7 @@ async function enumerateLiveAclRows(
  * have missed. A call that stops in between leaves the agent closed. `pluginChannelsEnabled` then also
  * says what the two lists share ({@link intersectReadLists}).
  *
+ * While the record carries the retirement mark, a write that would open reads is refused. Once the record is gone, nothing here refuses it.
  * Returns the record this call's accepted write holds. A later writer can have replaced it by then.
  */
 export async function reissueAcl(
@@ -193,8 +195,8 @@ export async function reissueAcl(
 
 /**
  * Write the live read ACL. Never raises the mint-time ceiling: create sets ceiling = allow;
- * updates that exceed the ceiling throw. For a legitimate broaden that also remints the JWT, use
- * {@link reissueAcl} from the provisioning path only.
+ * updates that exceed the ceiling throw. A retiring row accepts only an empty read list. For a
+ * broaden that also remints the JWT, use {@link reissueAcl} from the provisioning path only.
  */
 export async function commitAcl(
   kv: KV,
@@ -214,8 +216,9 @@ export async function commitAcl(
  * effect: writing the same `allowSubscribe` is harmless. Use `allowSubscribe: []` to revoke all reads
  * (the reader then DROPS the owner's entries) — distinct from {@link deleteAcl}, which removes the row.
  *
- * The shared write both {@link commitAcl} and {@link reissueAcl} delegate to; they differ only in
- * whether the mint-time ceiling may rise, which is `opts.reissue`.
+ * The shared write both {@link commitAcl} and {@link reissueAcl} delegate to. Only `opts.reissue`
+ * can raise the mint-time ceiling. Both refuse a nonempty write to a retiring row and preserve its
+ * marker on an empty write.
  */
 async function writeAcl(
   kv: KV,
@@ -232,6 +235,10 @@ async function writeAcl(
     const cur = usableRecord(entry);
     const current = await opts.currentReads?.();
     const allow = current ? intersectReadLists(cur ? allowSubscribe : [], current, opts.pluginChannelsEnabled) : allowSubscribe;
+    const retiring = cur?.record.retiring === true;
+    if (retiring && allow.length > 0)
+      throw lifecycleBlocked("conflict", `lifecycle ${lifecycleUid} for ${owner} is being ended, so its reads stay closed; finish ending it, then start it again`,
+        { blockedOp: "retirement" }, "not-executed");
     // Ceiling is writable ONLY by create and by reissueAcl (provision/remint). Plain commitAcl
     // MUST NOT raise it. Legacy rows missing the field treat their then-current allowSubscribe
     // as the ceiling.
@@ -255,6 +262,7 @@ async function writeAcl(
       revision: (cur?.record.revision ?? 0) + 1,
       updatedAt: Date.now(),
     };
+    if (retiring) next.retiring = true;
     const data = new TextEncoder().encode(JSON.stringify(next));
     try {
       // A present but garbled row is replaced whole at its raw revision. `readAcl` reports it like an
@@ -278,8 +286,9 @@ async function writeAcl(
 }
 
 /**
- * Fence a retiring lifecycle: narrow its read-ACL row to `allowSubscribe: []`, keeping the mint-time
- * ceiling. A compare-and-set update of the existing row at the revision just read, retried when the
+ * Fence a retiring lifecycle: set `retiring: true` and `allowSubscribe: []`, keeping the mint-time
+ * ceiling. Marking even an empty row makes a restore that read it before the fence lose its write.
+ * A compare-and-set update of the existing row at the revision just read, retried when the
  * revision moved; it NEVER creates a row. Returns `"absent"` when there is no usable row (never written,
  * deleted, purged or garbled): a durable join re-reads this exact row and refuses on any of those, so
  * the lifecycle is already closed to new membership rows. Throws when the update keeps losing.
@@ -290,10 +299,11 @@ export async function fenceAcl(kv: KV, owner: string, lifecycleUid: string): Pro
   for (let attempt = 0; attempt < 5; attempt++) {
     const cur = await readAcl(kv, owner, lifecycleUid);
     if (!cur) return "absent";
-    if (cur.record.allowSubscribe.length === 0) return "fenced";
+    if (cur.record.retiring === true) return "fenced";
     const next: AclRecord = {
       allowSubscribe: [],
       issuedAllowSubscribe: [...(cur.record.issuedAllowSubscribe ?? cur.record.allowSubscribe)],
+      retiring: true,
       revision: (cur.record.revision ?? 0) + 1,
       updatedAt: Date.now(),
     };
@@ -312,7 +322,7 @@ export async function fenceAcl(kv: KV, owner: string, lifecycleUid: string): Pro
 
 const isNameList = (value: unknown): value is string[] => Array.isArray(value) && value.every((name) => typeof name === "string");
 
-/** The committed grant {@link narrowGrantedReads} cuts a record down to. */
+/** The committed grant used by {@link narrowGrantedReads} and {@link restoreGrantedReads}. */
 export interface ReadGrant {
   owner: string;
   actor: string;
@@ -334,8 +344,8 @@ export interface ReadGrant {
  * removed channel back.
  *
  * It only takes away. A channel missing from the record stays out, also when the grant names it
- * again: giving a channel is provisioning's work. It never creates a record, never changes the
- * ceiling, and touches no consumer.
+ * again. Use {@link restoreGrantedReads} to give it back within the ceiling. This call never creates
+ * a record, never raises the ceiling, and touches no consumer.
  *
  * `kv` MUST come from {@link openAclRegistry} without `create`, so that the stream's leader answers its
  * reads. `readGrant` MUST read the committed row, not a cache or a replica. It is called after the record was
@@ -356,32 +366,71 @@ export async function narrowGrantedReads(
   kv: KV,
   target: { owner: string; actor: string; lifecycleUid: string },
   readGrant: () => Promise<ReadGrant>,
-  { pluginChannelsEnabled }: { pluginChannelsEnabled?: boolean } = {},
+  opts: { pluginChannelsEnabled?: boolean } = {},
 ): Promise<"narrowed" | "absent"> {
+  return updateGrantedReads<"narrowed">(kv, target, readGrant, opts, "narrowed");
+}
+
+/**
+ * Set a living agent's read record to what the committed grant and its mint-time ceiling share. This
+ * can give back channels within that ceiling. It never creates a record or provisions a consumer.
+ * Trusted readers see the new list on their next check; the broker follows at the next connect.
+ *
+ * As with {@link narrowGrantedReads}, `readGrant` must read the committed row for the named owner,
+ * actor and lifecycle from the authority, never from a cache or replica.
+ *
+ * Returns `"restored"` on an accepted write or `"absent"` when the record is missing or removed.
+ * A retiring lifecycle is never opened again by this call: `"retiring"` is final, so do not retry.
+ * A record that was closed without the marker reads like an agent whose reads were all taken away, so
+ * call this only for a lifecycle whose retirement has not begun, by the host's own records.
+ * A throw means unconfirmed. Keep the edit pending and call again with the current grant.
+ */
+export async function restoreGrantedReads(
+  kv: KV,
+  target: { owner: string; actor: string; lifecycleUid: string },
+  readGrant: () => Promise<ReadGrant>,
+  opts: { pluginChannelsEnabled?: boolean } = {},
+): Promise<"restored" | "absent" | "retiring"> {
+  return updateGrantedReads(kv, target, readGrant, opts, "restored", "retiring");
+}
+
+async function updateGrantedReads<Result extends "narrowed" | "restored", Fenced extends "retiring" = never>(
+  kv: KV,
+  target: { owner: string; actor: string; lifecycleUid: string },
+  readGrant: () => Promise<ReadGrant>,
+  { pluginChannelsEnabled }: { pluginChannelsEnabled?: boolean },
+  accepted: Result,
+  fenced?: Fenced,
+): Promise<Result | Fenced | "absent"> {
   const { owner, actor, lifecycleUid } = target;
   const principal = principalKey(owner, actor).key;
   const key = aclKey(principal, lifecycleUid);
-  const unconfirmed = `read narrowing is unconfirmed for ${principal} uid ${lifecycleUid}`;
+  const action = accepted === "narrowed" ? "narrowing" : "restoration";
+  const unconfirmed = `read ${action} is unconfirmed for ${principal} uid ${lifecycleUid}`;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 5; attempt++) {
     const entry = await kv.get(key);
     if (!entry || removed(entry)) return "absent";
     const cur = entry.operation === "PUT" ? usableRecord(entry) : undefined;
+    if (fenced !== undefined && cur?.record.retiring === true) return fenced;
     if (!cur || !isNameList(cur.record.allowSubscribe) || !isNameList(cur.record.issuedAllowSubscribe ?? []))
       throw new Error(`${unconfirmed}: its record is unreadable`);
     const grant = await readGrant();
     if (grant.owner !== owner || grant.actor !== actor || grant.lifecycleUid !== lifecycleUid)
       throw new Error(`the grant read for ${principal} uid ${lifecycleUid} belongs to ${grant.owner}.${grant.actor} uid ${grant.lifecycleUid}`);
     const ceiling = cur.record.issuedAllowSubscribe ?? cur.record.allowSubscribe;
+    const granted = accepted === "restored" ? grant.allowSubscribe
+      : intersectReadLists(cur.record.allowSubscribe, grant.allowSubscribe, pluginChannelsEnabled);
     const next: AclRecord = {
-      allowSubscribe: intersectReadLists(intersectReadLists(cur.record.allowSubscribe, grant.allowSubscribe, pluginChannelsEnabled), ceiling, pluginChannelsEnabled),
+      allowSubscribe: intersectReadLists(granted, ceiling, pluginChannelsEnabled),
       issuedAllowSubscribe: [...ceiling],
       revision: (cur.record.revision ?? 0) + 1,
       updatedAt: Date.now(),
     };
+    if (cur.record.retiring === true) next.retiring = true;
     try {
       await kv.update(key, new TextEncoder().encode(JSON.stringify(next)), cur.revision);
-      return "narrowed";
+      return accepted;
     } catch (e) {
       lastErr = e; // the row moved, or the answer was lost: only an accepted write confirms, so start over
     }

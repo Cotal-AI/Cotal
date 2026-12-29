@@ -428,9 +428,9 @@ A trusted host can remove rights from an ordinary, attested or linked managed gr
 `narrowManagedActor(dir, target, expected, restriction)` from `@cotal-ai/auth`.
 It requires the full current row and the exact owner, actor and lifecycle UID. The host authorizes
 the change before calling it. A cut does not recheck the starter chain. Omitted fields stay as they
-are; `role: null` removes the role. The edit refuses any increase, including a mix of removed and
-added rights. A concrete event channel owned by someone else must already appear in the read list
-as written. A wildcard does not grant its structured payloads. The existing
+are; `role: null` removes the role. `narrowManagedActor` refuses any increase, including an edit that
+adds and removes rights. A concrete event channel owned by someone else must already appear in the
+read list as written. A wildcard does not grant its structured payloads. The existing
 `narrowAttestedManagedChild` entry point remains available for unlinked attested grants.
 For ordinary, linked and attested grants, every scope kept by a cut must already appear word for
 word in the stored row. A cut can replace `artifacts` with `artifacts-read`.
@@ -442,6 +442,11 @@ Before using `narrowManagedActor` or making a pinned reduction through `grantMan
 every reader of the ledger. Both paths record the restriction revision, including on an ordinary
 managed grant. Older readers can refuse such rows during lookup, listing and revocation. Keep a
 version that supports these rows as the rollback floor.
+For an ordinary managed grant, `grantManagedActor` checks the whole proposed row against the starter
+when a pinned edit both adds and removes rights. A write that adds rights starts a new grant
+occurrence. If the starter check refuses the addition, the edit writes nothing, and the host can
+send the removal alone without rechecking the starter. An edit pinned to the current grant of the
+same lifecycle and starter keeps a stored `eventPayloads: false` when the field is omitted.
 `grantManagedActor` still rechecks the starter when a channel edit reduces access only in the
 space's current routing mode, or when adding `spawn` to a grant that holds only `admin` or `run`
 as its authority to spawn. An explicit `spawn` adds owner-mode grants.

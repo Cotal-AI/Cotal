@@ -9,6 +9,7 @@ import {
   resolveAuthProvider,
   GOAL_ENTITY_RUNNING_DETAIL_KIND,
   EP_UNDECLARED_ARG,
+  EP_LAUNCH_DEPENDENCY,
   seatCapFrom,
   transferBucket,
   writeTransfer,
@@ -354,6 +355,8 @@ export async function launchManagedPersona(
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `no connector "${absent}" is installed on ${answered ? await managerNamed(seat ? undefined : flags, t, answered) : "the manager"}; nothing was launched`, { target, native,
         remedy: missingManagerConnectorRemedy(absent) });
     }
+    if (reply.details?.some(detail => detail.kind === EP_LAUNCH_DEPENDENCY))
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", reply.error ?? "a launch dependency on the Manager could not start", { target, native });
     if (reply.nativeOutcome === "not-executed" && code) {
       // A manager without the persona: it is created on that manager's host, or the spawn goes to
       // another live manager whose catalog has it.

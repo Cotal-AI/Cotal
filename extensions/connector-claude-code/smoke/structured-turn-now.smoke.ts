@@ -9,8 +9,8 @@
  * the interrupt names no later turn. A stop Claude refuses leaves the words queued behind the running
  * turn, and they start when it ends. With no turn running nothing is stopped. The launch's first message
  * is sent once the seat has joined, ahead of waiting mail. A once task is handed over at most once, marked
- * taken when Claude replays it, given back when it never does, and its end carries Claude's words when the
- * turn fails.
+ * taken when Claude starts on it, however long the model's first answer takes, given back when it never
+ * does, and its end carries Claude's words when the turn fails.
  *
  * On a real mesh agent, whose endpoint and Manager are scripted: a run turn that ended or passed its deadline
  * before the seat could send it is not sent, one that came meanwhile is, and the end of a turn is yielded for
@@ -54,6 +54,8 @@ class FakeClaude {
   }
   last(): string { return String(this.sent.filter((f) => f.type === "user").at(-1)?.uuid); }
   replay(uuid = this.last()): void { this.seat.frame({ type: "user", uuid, isReplay: true, session_id: THREAD, parent_tool_use_id: null }); }
+  /** What Claude Code says about a message before the model has answered. */
+  lifecycle(state: string, uuid = this.last()): void { this.seat.frame({ type: "command_lifecycle", command_uuid: uuid, state, uuid: `l-${Math.random()}`, session_id: THREAD }); }
   result(subtype = "success", more: object = {}): void { this.seat.frame({ type: "result", subtype, uuid: `r-${Math.random()}`, session_id: THREAD, parent_tool_use_id: null, ...more }); }
 }
 
@@ -254,6 +256,41 @@ const turn = (lane: CommandLane, text: string) => handler(lane, "turn")(ctx({ te
   const { claude, said } = turnRig({ goal: "g5", permit: false });
   await flush();
   check("a once task another caller holds is not sent", claude.users().length === 0 && said.join() === "claim g5", { users: claude.users(), said });
+}
+{
+  const { claude, seat, said } = turnRig({ goal: "g7" });
+  await flush();
+  claude.lifecycle("queued");
+  claude.lifecycle("started", "another-message");
+  await flush();
+  check("a queued message, or another one that started, is not taken yet", said.join() === "claim g7" && seat.running() === undefined, said);
+  claude.lifecycle("started");
+  await flush();
+  check("Claude's word that it started takes the message before the model answers", said.join() === "claim g7,taken g7,working" && seat.running() === claude.last(), said);
+  claude.replay();
+  claude.result();
+  await flush();
+  check("its copy of the message, which comes with the answer, takes nothing twice", said.join() === "claim g7,taken g7,working,idle", said);
+}
+{
+  // The model's first answer takes longer than the seat waits for Claude to take the message.
+  const { claude, seat, fatals } = turnRig({ goal: "g8" });
+  // Another seat's message waits for a turn that Claude runs of its own, as after a background command ended.
+  const waiting = turnRig({ goal: "g9" });
+  await flush();
+  waiting.claude.lifecycle("queued");
+  claude.lifecycle("queued");
+  claude.lifecycle("started");
+  await new Promise((resolve) => setTimeout(resolve, 8_500));
+  check("a first answer that takes longer than eight seconds does not end the seat", fatals() === 0 && seat.running() === claude.last(), { fatals: fatals() });
+  check("nor does a message that waits longer for Claude's own turn to end", waiting.fatals() === 0 && waiting.said.join() === "claim g9", { fatals: waiting.fatals(), said: waiting.said });
+  waiting.claude.lifecycle("started");
+  waiting.claude.replay();
+  waiting.claude.result();
+  claude.replay();
+  claude.result();
+  await flush();
+  check("and it is taken and answered after that turn", waiting.said.join() === "claim g9,taken g9,working,idle", waiting.said);
 }
 {
   const { seat, said, fatals } = turnRig({ goal: "g6" });
