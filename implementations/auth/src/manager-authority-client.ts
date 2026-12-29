@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { EpEnvelopeError, retryAfterSeconds } from "@cotal-ai/core";
+import { EpEnvelopeError, retryAfterSeconds, RUN_NOT_HOSTED_DETAIL_KIND, RunReadRefused } from "@cotal-ai/core";
 import { fetchIdpJwt, requireIdpSession } from "./login.js";
 import { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 import { isGatewayOutage } from "./remote-exchange.js";
@@ -81,6 +81,15 @@ export function dedicatedManagerRefusal(error: unknown, space: string, subject: 
   const code = body.code;
   if (code !== "permission-denied" && code !== "unavailable" && code !== "deadline-exceeded" && code !== "conflict") return undefined;
   return new EpEnvelopeError(code, error.message, undefined, "not-executed");
+}
+
+/** The host's refusal of a run's channel read itself (SPEC 14.8). A host that could not read, that is full, or that
+ *  refused this manager's own sign-in or registration has not answered for the read. */
+export function runReadRefusal(error: unknown): RunReadRefused | undefined {
+  if (!(error instanceof ManagerAuthorityRefusal)) return undefined;
+  const { code, details } = (error.body ?? {}) as { code?: unknown; details?: unknown };
+  const elsewhere = code === "permission-denied" && Array.isArray(details) && details.some((d: { kind?: unknown } | null) => d?.kind === RUN_NOT_HOSTED_DETAIL_KIND);
+  return elsewhere || code === "failed-precondition" || code === "bad-request" ? new RunReadRefused(code as "permission-denied" | "failed-precondition" | "bad-request", error.message) : undefined;
 }
 
 /** A manager-authority refusal, with the host's reason verbatim. The protocol is closed, so a host

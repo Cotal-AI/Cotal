@@ -12,6 +12,7 @@ import { assertLabelsOn, labelPermissionDenied, labelRequestCaller, readDisplayL
 import { channelExists, labelChannelNotFound, labelListHandler, labelReadFailure } from "./display-label-list.js";
 import { labelPurgeHandler } from "./display-label-purge.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
+import { streamStateReader } from "./run-channel-reader.js";
 import { registerSelfAuthorizedInstance } from "./service-registration.js";
 import { claimAuthInstanceIdentity } from "./store.js";
 
@@ -90,7 +91,7 @@ export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsC
       [DISPLAY_LABEL_LIST_MANY]: labelListHandler(deps, labels, true),
       [DISPLAY_LABEL_PURGE]: labelPurgeHandler(deps, client.nc),
     };
-    return { handlers, close: client.close, closeClass: client.closeClass };
+    return { handlers, readStream: streamStateReader(records), close: client.close, closeClass: client.closeClass };
   } catch (error) { await client.close(); throw error; }
 }
 

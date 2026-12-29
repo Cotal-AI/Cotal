@@ -291,6 +291,7 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   issuer: mintOf("issuer"),
   "registry-reader": mintOf("registry-reader"),
   "run-admitter": mintOf("run-admitter", { runAdmitter: { endpoint: "manager", runId: "run-sweep" } }),
+  "run-channel-reader": mintOf("run-channel-reader", { runChannelReader: { stream: `CHAT_${F2_SPACE}`, consumer: `wfr_${"0".repeat(32)}`, subject: `cotal.${F2_SPACE}.chat.*.*.sweep` } }),
   "transfer-writer": mintOf("transfer-writer", { transferWriter: { instanceId: F2_IID, hex: "0".repeat(64) } }),
   "transfer-reader": mintOf("transfer-reader", { transferReader: { instanceId: F2_IID } }),
   "artifact-data": mintOf("artifact-data"),

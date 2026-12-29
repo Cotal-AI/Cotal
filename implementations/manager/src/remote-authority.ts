@@ -52,6 +52,8 @@ import {
   type RemoteRunAdmissionResult,
   type RemoteRunAttemptRequest,
   type RemoteRunAttemptResult,
+  type RemoteRunReadRequest,
+  type RemoteRunReadResult,
   type RunAdmission,
   type RetainedAgentAuthority,
   sessionTransferOf,
@@ -123,6 +125,28 @@ export function remoteRunAdmission(result: RemoteRunAdmissionResult, request: Re
   return admission;
 }
 
+/** No host result can answer for another request, run or channel, or bring messages without a yes. */
+export function remoteRunRead(result: RemoteRunReadResult, request: RemoteRunReadRequest): Pick<RemoteRunReadResult, "authorized" | "messages" | "after" | "gap"> {
+  const authorized = result?.authorized === true;
+  exactKeys(result, ["v", "kind", "requestId", "runId", "channel", "authorized", ...(authorized ? ["messages", "after", ...(result.gap === true ? ["gap"] : [])] : [])], "manager run read");
+  if (result.v !== 1 || result.kind !== request.kind || result.requestId !== request.requestId || result.runId !== request.read.runId ||
+      result.channel !== request.read.channel || typeof result.authorized !== "boolean")
+    throw new Error("manager run read returned different request, run or channel coordinates");
+  if (!authorized) return { authorized };
+  const { messages, after, gap } = result;
+  if (!Array.isArray(messages) || !isSequence(after)) throw new Error("manager run read returned no messages or no place");
+  for (const message of messages) {
+    exactKeys(message, ["sequence", "subject", "data"], "manager run read message");
+    if (!isSequence(message.sequence) || typeof message.subject !== "string" || typeof message.data !== "string")
+      throw new Error("manager run read returned an incomplete message");
+  }
+  return { authorized, messages, after, ...(gap ? { gap } : {}) };
+}
+
+function isSequence(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
 /** Materialize a complete, bounded JWT pair or exactly one operator JWT for held local nkeys. */
 export function remoteRunAttemptCredentials(
   result: RemoteRunAttemptResult, request: RemoteRunAttemptRequest, owner: string,
@@ -177,8 +201,11 @@ export function remoteRunHosting(args: {
   requestRunAttempt: (request: RemoteRunAttemptRequest) => Promise<RemoteRunAttemptResult>;
   requestRunRevoke?: (request: RemoteRunRevokeRequest) => Promise<RemoteRunRevokeResult>;
   requestRunCancel?: (request: RemoteRunCancelRequest) => Promise<RemoteRunCancelResult>;
+  requestRunRead?: (request: RemoteRunReadRequest) => Promise<RemoteRunReadResult>;
+  /** Whether the newest manager-service answer of the host says that it serves these reads. */
+  runReadsListed?: () => boolean;
   call: (request: RemoteManagerAuthorityRequest) => Promise<RemoteManagerAuthorityMaterial>;
-}): Required<Pick<RunHostingContext, "admitRun" | "issueAttempt" | "issueOperator" | "renewRun" | "revokeRun">> & Pick<RunHostingContext, "submitRun" | "cancelRun"> {
+}): Required<Pick<RunHostingContext, "admitRun" | "issueAttempt" | "issueOperator" | "renewRun" | "revokeRun">> & Pick<RunHostingContext, "submitRun" | "cancelRun" | "channelReads"> {
   const { state, owner, registrationProof, accountPublicKey, processEpoch } = args;
   return {
     submitRun: async ({ subject }) => {
@@ -250,6 +277,14 @@ export function remoteRunHosting(args: {
         run: { runId, holder, takeoverId, epoch, fencingToken, driverId: driver.id, mediatorId: mediator.id },
       };
       return remoteRunRenewalCredentials(await args.call(request), request, owner, driver, mediator);
+    },
+    channelReads: {
+      listed: () => args.requestRunRead !== undefined && args.runReadsListed?.() === true,
+      read: async (read) => {
+        if (args.requestRunRead === undefined) throw new Error("the issuing host supplies no channel reads for hosted runs");
+        const request: RemoteRunReadRequest = { ...runRequestBase(state, registrationProof, accountPublicKey, processEpoch), kind: "manager-run-read", read };
+        return remoteRunRead(await args.requestRunRead(request), request);
+      },
     },
   };
 }

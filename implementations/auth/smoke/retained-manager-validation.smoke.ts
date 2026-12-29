@@ -510,12 +510,12 @@ await cell("every shared provider method decodes manager-authority answers from 
     assert.equal(provider, cotalAuthProvider);
     const methods = [
       "managerServiceAuthority", "maintainRemoteManager", "scanRemoteManagerGoalIndex", "authorizeRemoteManagerAdmin",
-      "validateRemoteRetainedAgent", "requestRemoteRunAdmission", "requestRemoteRunAttempt", "requestRemoteRunRevoke",
+      "validateRemoteRetainedAgent", "requestRemoteRunAdmission", "requestRemoteRunAttempt", "requestRemoteRunRead", "requestRemoteRunRevoke",
       "enrollRemoteManagedAgent", "prepareRemoteManagedAgentRetirement", "requestRemoteManagedAgentRuntime",
     ] as const;
     // One request serves every method. A run admission names its run when it is refused, so the
-    // request carries one, as every real admission request does.
-    const request = { space, run: { runId: "run-1", subject: "served.request.subject" } } as never;
+    // request carries one, as every real admission request does. A channel read says how long it may wait.
+    const request = { space, run: { runId: "run-1", subject: "served.request.subject" }, read: {} } as never;
     const outcomes = (next: Partial<typeof answer>) => {
       answer = { status: 200, type: "application/json", body: "{}", location: "", ...next };
       return Promise.all(methods.map((method) => (provider[method]!({ store: workspaceSecretStore(root), dir: userAuthStateDir(root, space), request }) as Promise<unknown>)

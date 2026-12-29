@@ -16,6 +16,7 @@ import type { KV } from "@nats-io/kv";
 import type { Extension } from "./registry.js";
 import type { RunSpecValue, RunStatusValue } from "./run-record.js";
 import type { RunAdmissionView } from "./run-admission.js";
+import type { RemoteRunReadResult } from "./run-read.js";
 
 /** The kind every run host registers under. */
 export const RUN_HOST_KIND = "run-host";
@@ -73,6 +74,9 @@ export interface RunHostDriveRequest {
    *  every channel effect. A drive without one performs no channel effect: the host refuses at
    *  the boundary rather than running the effect under the mediator's own authority. */
   readonly admission: RunAdmissionView;
+  /** How the run reads channels on a user-auth mesh (SPEC 14.8): the issuing host reads them. Absent on a static or
+   *  open mesh, where the mediator's connection reads them within the admission's ceiling. */
+  readonly reads?: RunChannelReads;
   /** The host's observed local cancellation intent. Classification only: this does not signal
    *  the root or replace the current-holder check before calling the drive's cancel handle. */
   readonly cancellationObserved?: () => string | undefined;
@@ -84,6 +88,23 @@ export interface RunHostDriveRequest {
    *  log line, so this is the only place it goes. A resumed run replays its program and writes its
    *  earlier lines again. */
   readonly onLog?: (text: string) => void;
+}
+
+/** One run's channel reads through the issuing host. */
+export interface RunChannelReads {
+  /** Whether the newest answer of the host says that it serves these reads. */
+  listed(): boolean;
+  /** Rejects with `RunReadRefused` when the host refuses the read itself, and with any other error when there is no
+   *  answer. */
+  read(read: RunChannelRead): Promise<Pick<RemoteRunReadResult, "authorized" | "messages" | "after" | "gap">>;
+}
+
+export interface RunChannelRead {
+  readonly channel: string;
+  /** The stream sequence to read behind. Absent, the answer holds only the place behind the stream's last message. */
+  readonly after?: number;
+  readonly waitMs?: number;
+  readonly limit?: number;
 }
 
 /** How a drive attempt ended. `released` is the driver saying the run is not its to continue (a

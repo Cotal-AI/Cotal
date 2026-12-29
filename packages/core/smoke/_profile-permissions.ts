@@ -109,6 +109,7 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   issuer: via("issuer"),
   "registry-reader": via("registry-reader"),
   "run-admitter": via("run-admitter", { runAdmitter: { endpoint: EP, runId: "run-sweep" } }),
+  "run-channel-reader": via("run-channel-reader", { runChannelReader: { stream: `CHAT_${SPACE}`, consumer: `wfr_${"0".repeat(32)}`, subject: `cotal.${SPACE}.chat.*.*.sweep` } }),
   "transfer-writer": via("transfer-writer", { transferWriter: { instanceId: IID, hex: "0".repeat(64) } }),
   "transfer-reader": via("transfer-reader", { transferReader: { instanceId: IID } }),
   "artifact-data": via("artifact-data"),

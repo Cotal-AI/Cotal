@@ -316,6 +316,33 @@ A wait with no `from` is satisfied by a message from any principal that can post
 participant sets `from`. `from` names a principal, not one seat: a seat the same owner respawns
 under the same name has the same principal, so its messages still match.
 
+A message posted before the wait opens is not seen, also when an earlier step of the same run caused
+it. An answer that comes at once can be missed that way. A `turn` or an `ask` brings its answer back
+without a wait. Starting the wait beside the other step in a `parallel` opens it earlier, which does
+not promise that it opens first.
+
+With a `timeout` the wait resolves `null` when the time is over. That says that no matching message
+reached the run in time, not that nobody posted one.
+
+In a space where people sign in, the auth service reads the channel for the run. The wait opens with
+its first answer.
+
+- The channel must be one that whoever started the run could read then and can still read now. When
+  that right is taken away, no more messages reach the run and the step fails with the reason.
+- While the auth service does not answer, the wait keeps its place and goes on afterwards. A
+  `timeout` still ends it on time, and the step's record then holds the time of the last answer. A
+  wait for an idle channel does not end while nobody can read the channel.
+- A wait fails when messages may have been removed by the space's history limit before the run read
+  them. The step says so. With a very small number of messages kept for each sender, a wait can also
+  fail when nothing was lost. [`cotal history limit`](cli-messaging-reference.mdx) shows and sets the
+  limit.
+- When an operator removes the messages of one channel by hand, the space keeps no trace of that. A
+  wait does not notice it and goes on.
+- A plugin channel whose posts are stored apart from the space's other channels cannot be waited on
+  yet. The step fails with that reason.
+- An auth service that does not read channels for runs yet refuses the wait. Update the auth service
+  first, then the Manager.
+
 
 ## Cancellation [#cancellation]
 

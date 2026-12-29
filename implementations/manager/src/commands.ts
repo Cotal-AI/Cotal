@@ -26,6 +26,7 @@ import {
   type Command,
   type FlagSpec,
   type ParsedArgs,
+  type RemoteManagerAuthorityRequest,
   type RemoteManagerMaintenanceRequest,
   type CommandExample,
   rejectionText,
@@ -530,16 +531,23 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       });
       const retainedRegistrationProof = currentRegistrationProof(activate);
       const supervisorCreds = materialCredential(material, "supervisor", state.identities.supervisor);
+      // Whether the host reads channels for workflow runs, as the newest of its answers says (SPEC 14.8).
+      let runReadsListed = activate.managerRunReadVersion === 1;
+      const standingCall = async (standingRequest: RemoteManagerAuthorityRequest) => {
+        const answer = await provider.managerServiceAuthority!({ ...providerCall, request: standingRequest });
+        runReadsListed = answer.managerRunReadVersion === 1;
+        return answer;
+      };
       // The closed all-duty family renewal over the same registration, proof and store. Without it
       // the manager renews its executor alone and the serve, goal-writer and session-ledger
       // connections die at their expiry.
       const standing = remoteStandingBundleRenewal({
         state, owner: material.owner, registrationProof: retainedRegistrationProof, supervisorCreds,
-        call: (renewalRequest) => provider.managerServiceAuthority!({ ...providerCall, request: renewalRequest }),
+        call: standingCall,
       });
       const keeperAuthority = remotePresenceKeeperAuthority({
         state, owner: material.owner,
-        call: (keeperRequest) => provider.managerServiceAuthority!({ ...providerCall, request: keeperRequest }),
+        call: standingCall,
         maintain: (maintenanceRequest) => provider.maintainRemoteManager!({ ...providerCall, request: maintenanceRequest }),
       });
       remoteAuthority = {
@@ -559,10 +567,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           }) } : {}),
         executorCreds: materialCredential(material, "executor", state.identities.executor),
         renewExecutor: async () => {
-          const renewed = await provider.managerServiceAuthority!({
-            ...providerCall,
-            request: remoteManagerAuthorityRequest(state, "cli", "renew", { registrationProof: retainedRegistrationProof }),
-          });
+          const renewed = await standingCall(remoteManagerAuthorityRequest(state, "cli", "renew", { registrationProof: retainedRegistrationProof }));
           return materialCredential(renewed, "executor", state.identities.executor);
         },
         serveCreds: materialCredential(activate, "serve", state.identities.serve),
@@ -586,7 +591,9 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
             if (provider.requestRemoteRunRevoke === undefined) throw new Error(`the registered auth provider "${provider.name}" does not implement closed hosted-run revoke`);
             return provider.requestRemoteRunRevoke({ ...providerCall, request });
           },
-          call: (request) => provider.managerServiceAuthority!({ ...providerCall, request }),
+          requestRunRead: provider.requestRemoteRunRead && ((request) => provider.requestRemoteRunRead!({ ...providerCall, request })),
+          runReadsListed: () => runReadsListed,
+          call: standingCall,
         }),
         serveGrant: registered.serveGrant,
         agentBearerExchangeUrl,

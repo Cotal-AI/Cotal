@@ -274,7 +274,8 @@ The host checks the journal's current activation and step identity before dispat
 pause and wait authority again at each operation. Cancellation cleanup also admits losing steps
 named by a settled parent whose `cancel.issued` is still false. That permission allows cleanup;
 it cannot mint or rearm a cancelled pause. Wait acknowledgements consume host-held delivery
-receipts. A recorded match can be reread only at its bound sequence and channel. A conclave's
+receipts. A recorded match can be reread only at its bound sequence and channel. When that message is gone, the
+step fails and takes no other message in its place. A conclave's
 recorded ownership flag must match its step-derived channel before registry writes or cleanup.
 
 The mediator retains endpoint-wide checkpoint rights and stream-wide leader reads as trusted
@@ -302,7 +303,9 @@ This split confines broker credentials; it is not process isolation for injected
 The runtime and its effect host share the manager process. A run's channel reach is the admitted
 ceiling ([SPEC §14.8](../SPEC.md#148-run-admission)): the starting caller's issued channel scope,
 recorded once in `cotal_admission_<space>` under a per-run `run-admitter` credential the driver
-never holds, and re-read by the host before every channel effect. On a static mesh every spawn
+never holds, and re-read by the host before every channel effect. In a space where people sign in,
+the auth service does the run's channel reads: the Manager asks it for each one, and it checks what
+the starter may read before it reads and again before it answers. On a static mesh every spawn
 the run makes is bounded by that ceiling too; turn keeps its own delegated check, and `notify`
 writes agent-addressed notices and is not channel publication. Treat
 `run` as program-execution authority bounded by that ceiling, not as sandboxing of the program.

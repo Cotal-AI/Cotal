@@ -371,7 +371,7 @@ const A = await driver(RUN_A, TK_A);
     await ctx.bind({ waitChannel: CHANNEL, chatSeq: message.sequence });
     const saved = await host.messageAt(ctx.requestId, message.sequence);
     c("the host rereads the bound message without exposing a stream reader",
-      Buffer.from(saved).equals(Buffer.from(message.data)));
+      Buffer.from(saved!).equals(Buffer.from(message.data)));
     const fake = JSON.parse(JSON.stringify(message.receipt));
     const forged = await host.ack(ctx.requestId, fake).then(() => "allowed", (e: Error) => e.message);
     c("a serialized copy of a receipt cannot acknowledge a delivery", forged.includes("no live delivery"), forged);
@@ -411,7 +411,7 @@ const A = await driver(RUN_A, TK_A);
   const nextAuthority = createRunScopeAuthority(successor.hostPlanes, runId, nextLease);
   const nextHost = createRunWaitHost(successor.hostPlanes, nextAuthority, admissionOf(successor.hostPlanes, runId));
   const recovered = await nextHost.messageAt(waited.requestId!, waited.external!.chatSeq as number);
-  c("the current host can recover the same recorded match", recovered.length > 0);
+  c("the current host can recover the same recorded match", (recovered?.length ?? 0) > 0);
 
   // SPEC 14.8: the admitted ceiling, not the mediator's own reach, is what a wait may read.
   const admitDenied = async (action: () => Promise<unknown>) => action().then(() => "allowed", (e) => e instanceof RunAdmissionDenied ? "denied" : short(e));

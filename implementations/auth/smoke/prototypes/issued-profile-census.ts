@@ -97,6 +97,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     issuer: () => one("issuer"),
     "registry-reader": () => one("registry-reader"),
     "run-admitter": () => one("run-admitter", { runAdmitter: { endpoint: "manager", runId: "census-run" } }),
+    "run-channel-reader": () => one("run-channel-reader", { runChannelReader: { stream: `CHAT_${space}`, consumer: `wfr_${"0".repeat(32)}`, subject: `cotal.${space}.chat.*.*.public` } }),
     "transfer-writer": () => one("transfer-writer", { transferWriter: { instanceId: instance, hex: "0".repeat(64) } }),
     "transfer-reader": () => one("transfer-reader", { transferReader: { instanceId: instance } }),
     "artifact-data": () => one("artifact-data"),
@@ -282,6 +283,8 @@ export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   "lifecycle-executor", "endpoint-serve-executor", "endpoint-serve", "control-caller-privileged",
   "control-caller-admin", "backup", "restore", "endpoint-evictor", "retirement-requester",
   "issuer", "run-admitter", "transfer-writer", "transfer-reader",
+  // The auth service's own login for one channel read of a hosted run. It never leaves that service.
+  "run-channel-reader",
   // The sleeping agent's presence heartbeat: one exact key, minted by the holding manager, so
   // never a peer's credential.
   "presence-keeper",

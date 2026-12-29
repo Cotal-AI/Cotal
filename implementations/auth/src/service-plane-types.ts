@@ -121,6 +121,8 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   cancelManagerRun: (args: ManagerAuthorityHolder & { request: unknown }) => Promise<import("@cotal-ai/core").RemoteRunCancelResult>;
   /** Revoke under the authenticated holder and the recorded admission owner. */
   revokeManagerRun: (args: ManagerAuthorityHolder & { request: unknown }) => Promise<import("@cotal-ai/core").RemoteRunRevokeResult>;
+  /** One channel read for a run hosted on the asking manager: whether its starter may read it now, and what is on it (SPEC 14.8). */
+  answerManagerRunRead: (args: ManagerAuthorityHolder & { request: unknown }) => Promise<import("@cotal-ai/core").RemoteRunReadResult>;
   /** First-attempt/resume or operator issuance for one hosted run, asked by a registered signerless manager.
    *  The plane authenticates the registration, derives coordinates from native admission/records/checkpoints,
    *  and signs ONLY the returned fixed grant args. JWT responses contain no seeds. */

@@ -6083,6 +6083,8 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Resume transfer write (§8) | the `transfer-writer` principal (one-shot, 5 min, per `cotal spawn --resume --detach --on` call after the CLI hashes the transcript: minted by the operator holding the space signer, or on a user-auth space exchanged as the `transfer-writer` view, §10) | publish exactly `$O.cotal_xfer_<space>_<instanceId>.C.<hex>` and `$O.cotal_xfer_<space>_<instanceId>.M.<name>` (one object of one instance's bucket), plus `$JS.API.DIRECT.GET.OBJ_cotal_xfer_<space>_<instanceId>.` followed by each of those two subjects; no consumer, no stream API, no other object | direct; object-pinned |
 | Resume transfer read (§8) | the `transfer-reader` principal (one-shot, 5 min, minted per `transcript-receive` or sweep by the receiving manager from the space signer, or issued to a remote manager by the host's `transferReader` authority operation for that manager's own instance) | `STREAM.CREATE`, `STREAM.INFO`, `STREAM.MSG.GET`, `STREAM.PURGE` and `CONSUMER.CREATE` on its own `OBJ_cotal_xfer_<space>_<instanceId>` only, publish `$O.cotal_xfer_<space>_<instanceId>.M.>` (the stock delete marker), `$JS.API.INFO`, and that stream's `$JS.FC.OBJ_cotal_xfer_<space>_<instanceId>.>` flow control. The authority host checks an instance's transfer stream over a connection of its own, labelled `cotal:transfer-store-create:<space>`. It opens one for each check: before it issues a remote reader, and when a Manager's service has just been activated and its transfer store is prepared. That connection may publish `$JS.API.STREAM.INFO.OBJ_cotal_xfer_<space>_<instanceId>`. It may also publish `$JS.API.STREAM.CREATE.OBJ_cotal_xfer_<space>_<instanceId>` when the check is allowed to create a missing stream, which a legacy proof is not. It subscribes its own `_INBOX_<connId>.>` and holds no other row. It does not reconnect, it is closed when the check ends, and its JWT expires after 15 minutes. The host hands this login to nobody. The `teardown` login holds the rows Appendix B lists on the transfer streams named at its mint. Four kinds of credential hold a row that names a transfer stream or its object subjects: this connection, `teardown`, an instance's transfer reader and the transfer writer. The reader's rows name only its own instance's stream. The writer's rows name only the chunk and meta subjects of the one object it was minted for, and the direct reads of those two. No other credential holds a row that names `OBJ_cotal_xfer_` or `$O.cotal_xfer_`: not a seat, not the spawn capability, not the supervisor and not the provisioner. The general flow-control row `$JS.FC.>`, which ordinary credentials hold, also covers the flow-control subjects of these streams. A publish there can only answer the open flow-control request of a consumer on that stream: that consumer goes on, and one created with the flow-control ack policy also records an acknowledgement. It reads no stored message, writes no object and purges nothing. | mediated; instance-pinned |
 | Run admission read (§14.8) | the `run-mediator` and `run-operator` principals | `STREAM.MSG.GET` on `KV_cotal_admission_<space>` (leader-served; body-selected, stream-wide, the same residual as every records reader); the `run-driver` holds NO row on this store | mediated read; fail-closed |
+| Run channel read (§14.8) | the `run-channel-reader` principal (one-shot, at most 60 s, minted for each request by the issuing host and held by it) | `$JS.API.CONSUMER.CREATE.<stream>.<consumer>.<the channel's live read subject>`, and `$JS.API.CONSUMER.INFO.<stream>.<consumer>`, `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` and `$JS.API.CONSUMER.DELETE.<stream>.<consumer>` of the one consumer named at its mint, on `CHAT_<space>`; its own `_INBOX_<connId>.>`; nothing else | mediated; consumer- and filter-pinned |
+| Stream state for a run channel read (§14.8) | the auth service's standing display label login (§13.24), held by the service alone | `$JS.API.STREAM.INFO.CHAT_<space>`, a row it held before | metadata only: first and last sequence, limits and the number of messages for each subject, never a payload |
 | Journal submission append | capability holder | `epj.<endpoint>.<command>[.<mode>[.<target tokens per mode>]].<cO>.<cA>.<cUid>` | direct, explicitly untrusted input |
 | Canonicalizer consume | the endpoint's canonicalizer principal (singleton, §13.4) | its durable on `EPJ_<space>`: `$JS.API.CONSUMER.CREATE.EPJ_<space>.<canonD>.cotal.<space>.epj.<endpoint>.>` (full-tail single filter), `$JS.API.CONSUMER.INFO.EPJ_<space>.<canonD>`, `$JS.API.CONSUMER.MSG.NEXT.EPJ_<space>.<canonD>`, plus `$JS.ACK.EPJ_<space>.<canonD>.>` (ack/term after durable decision only, and, for pool-admitted acceptances, after the enqueue, §13.4) | mediated |
 | Canonical decisions + quarantine + goal-bind | the endpoint's canonicalizer principal | publish `epf.<endpoint>.dec.>`, `epf.<endpoint>.quar.>`, and `epf.<endpoint>.goal.*.*.*.*.bind` (the per-goal first-wins bind, §13.4, create-only CAS per subject; the `.bind` leaf is disjoint from the commit principal's `goal….result`/status writes, so no writer overlap) | mediated |
@@ -10672,7 +10674,10 @@ A conformant driver (v0.5) MUST:
 
 A hosted run performs channel effects on a caller's behalf. What it may do in channels is the
 **admitted ceiling**: the caller's issued permission ceiling (§13.15) as resolved at admission,
-recorded once per run, and never widened afterwards.
+recorded once per run, and never widened afterwards. The evidence of a `manager-caller` view, which a
+person's terminal and an agent's run tool get on a user-auth mesh, carries no channel rows. On such
+a mesh the ceiling for the channel reads of every run is therefore the `allowSubscribe` of the
+recorded `delegation`, whatever the evidence holds.
 
 **The record.** Before the driver is launched and before a successful start reply, the hosting
 endpoint writes `admission.v1.<endpoint>.<runId>` in `cotal_admission_<space>`, create-only,
@@ -10694,7 +10699,12 @@ effect: opening a wait, each fetch on it, each re-read of a recorded match, and 
 channel writes. A concrete channel is checked against the ceiling with the §3 matcher: a
 publish requires `chat.<owner>.<actor>.<channel>` under the caller's own triple to be allowed by
 `ceiling.publish`; a read requires every subject `chat.*.*.<channel>` matches to be covered by
-`ceiling.subscribe`. Deny wins; an explicit `none` is deny-all; a generated channel name is
+`ceiling.subscribe`. On a user-auth mesh a read of any run instead requires the channel to lie within
+`delegation.allowSubscribe` and within what the starter's current ledger row may read, both by the
+§3 matcher and whatever scope either holds. The issuing host answers for the current row. An
+admission without `delegation` and a starter without a current row admit no channel read. When the
+current row cannot be read, the read returns no bytes and keeps its place.
+Deny wins; an explicit `none` is deny-all; a generated channel name is
 checked after it is derived and no wildcard is invented to admit it. `notify` writes agent-
 addressed notices and is not channel publication; turn keeps its separately checked delegated
 authority.
@@ -10787,11 +10797,103 @@ the existing marker, including its original attribution and time, without an ove
 | `manager-run-attempt` | one `attempt` or `operator` | fixed JWTs for manager-held public nkeys |
 | `manager-run-revoke` | `revoke: { runId, reason }`, with non-empty reason | `{ v: 1, kind, requestId, runId, revocation }`, naming the stored marker |
 | `manager-run-cancel` | `stage: "inspect"` or `"commit"`, `subject`, `cancel: { runId, reason }` | `{ v: 1, kind, requestId, runId, stage }` plus `authority` for inspect or `result` for commit |
+| `manager-run-read` | `read: { runId, channel, after?, waitMs?, limit? }`, with one concrete channel | `{ v: 1, kind, requestId, runId, channel, authorized, messages?, after?, gap? }`, with a boolean `authorized`; `messages` and `after` are present exactly when it is true, and `gap: true` only then, when messages may be missing (§14.8) |
 
 Each request carries the same registered-manager envelope: `v`, `kind`, `space`, `actor`,
 `instanceId`, `managerLifecycleUid`, `requestId`, `registrationProof`, `accountPublicKey`,
 `processEpoch` and public `identities`. Unknown fields refuse. These are issuing-host requests,
 not endpoint commands. CLI and MCP revoke verbs require a separate served-command path.
+
+**Channel reads of a run on a user-auth mesh.** There the issuing host reads the channel for a run.
+The hosting manager asks it with the closed `manager-run-read` request, and no credential of the
+manager or of the run gets a row for that. The host reads the admission itself and takes the starter
+from it. The read is authorized only when the run is not revoked, `delegation.allowSubscribe` admits
+the channel, and the channel reads the host would issue to that starter now admit it too, bounded by
+every starter above it and by live restrictions. An unknown run, a run admitted on another manager
+instance and a run of another owner get the same `permission-denied`, with the one detail
+`{ kind: "ai.cotal.run.not-hosted" }`. A run whose record does not say that it is running gets
+`failed-precondition`. A host that cannot read the admission, the run's record, the ledger, the
+starter's lifecycle or the stream's state answers `unavailable` and never `authorized: false`, and
+never an answer without `gap` in place of one it could not check.
+
+An authorized read brings the channel's messages behind the stream sequence `after`. The host
+answers as soon as there is one, and otherwise after `waitMs`, which is 0 when absent and at most
+10,000. A request without `after` only asks for a place: the host answers it at once and without
+messages, and `after` in the answer is then the sequence of the last message in the stream that
+stores the channel.
+`messages` holds them in stream order as `{ sequence, subject, data }`: the stream sequence, the
+subject the message was published on, and its payload in base64. It holds at most `limit` of them,
+from 1 to 16 and 16 when absent, and at most 1 MiB of payload, except that the first one is always
+whole. A message with stored-message headers (§5) is left out. `after` in the answer is the sequence
+behind which the next request goes on: that of the last message the host looked at, or the stream's
+last sequence at the start of the read when nothing was behind the place. It is only a place in the
+channel, never a right to it. A request may name any earlier place, and the answer then still holds
+nothing that the run's starter could not read from this channel's history at that moment. The same
+request brings the same messages again, so a lost answer loses nothing.
+
+**Messages removed before the read.** The stream drops entries past its history limit (§8), read or
+not. An authorized answer carries `gap: true` when the host cannot rule out that messages of this
+channel behind the request's `after` were removed before this answer, and no `gap` otherwise. That
+is so when the stream had not reached `after` when the read began, because the place is then not one
+of this stream. It is also so when the answer passes sequences at which it found no message of the
+channel, and either the oldest entry the stream holds lies further on than the sequence right behind
+`after`, or the stream holds, of one sender on the channel, at least as many messages behind `after`
+as the limit's count keeps. With a very small count the last case can also stand where nothing was
+lost. An answer to a request without `after` never carries a `gap`.
+The host reads the stream's last sequence before the first message, and its oldest entry, its limit
+and its count for each sender after the last one, from `STREAM.INFO`. That count is of all the
+stream holds, so for a sender that has reached the limit the host opens its one consumer again
+behind `after` with that sender's subject alone, and takes the number from there. An entry that an
+operator removes on its own, as when a channel is removed with its history, leaves no trace, and no
+`gap` reports it.
+
+Directly before the answer, after the last message was read, the host MUST make all these checks
+again and answer as they then say. Only an authorized answer holds messages and a place. The host
+MUST bound the requests it holds open at once per run and per owner, and MUST answer
+`resource-exhausted` above either bound. An owner that reaches its bound does not stop another
+owner's reads.
+
+The host reads with a login of its own, the `run-channel-reader` (§13.9). It mints one for each
+request, for at most 60 seconds, and the credential never leaves the host. It holds create, info,
+next and delete of one consumer, whose filter is at most the channel's live read subject for every
+sender (§3). The host deletes that consumer once it has read, and a minute without use removes one
+that is left. The stream's state it reads over its standing display label login (§13.24), which
+holds that row on `CHAT_<space>` already.
+A plugin channel whose posts are stored in `EXT_<space>` (§7.1) is not read for a run. The host
+answers `failed-precondition`, says why, and reads nothing.
+
+The first request of a wait has no `after`. The manager records the place in its answer with the
+step before it sends the next one, and only then does the wait begin: a wait without an authorized
+answer has no place in the channel yet. Each later request names the place of the last answer, and
+the manager drops a message whose sequence it had before. An attempt that takes the wait up again
+starts behind the recorded place, so it can look a second time at a message that did not match. The
+manager SHOULD record a later place with the step from time to time, once it has looked at every
+message up to it, so that a wait taken up again does not name a place the history has left behind. A
+recorded match is read again with `after` one below its sequence and `limit` 1. When that answer
+does not hold the recorded sequence, the message is gone: the manager fails the step and MUST NOT
+take another message in its place. When the answer holds it, the step goes on with it, also beside a
+`gap`.
+
+After any other answer with `gap` the manager fails the step and says that messages were removed
+before the run could read them. It takes no message from that answer, does not call the channel idle
+and does not go on waiting.
+
+After `authorized: false` the manager fails the step. `unavailable`, `resource-exhausted` and a
+refusal of the manager's own sign-in or registration are no answer to the read, and neither is
+silence: the wait keeps its place and the manager asks again. Any other refusal fails the step.
+
+A wait for an idle channel counts its window from the time it got its place at the earliest, and
+ends only when a later request, made after the window ended, brought no message.
+A wait with a time limit of its own ends on time, also when no host answers. Its result then says
+only that the time ran out, never that no message came, and the step's record holds the time of the
+last answered request, or none when no request of that attempt was answered. Until the run has a
+message, nothing of it goes into a log, the journal or an error.
+
+A host that serves the request says so with `managerRunReadVersion: 1` in its manager-service
+answers. The manager looks at the newest of these answers once, when it opens a wait, and MUST NOT
+conclude anything about it from a failed request. It MUST refuse a new wait at a host that does not
+list the request. A wait that was opened through the request stays with it: while no host answers it,
+it is one without an answer.
 
 **Cooperative cancellation.** The ephemeral, untargeted `manager.run` command `run-cancel` accepts
 only `{ runId, reason }`. The reason MUST be well-formed Unicode encoding to 1 through 512 UTF-8
@@ -13520,6 +13622,9 @@ single-function profiles, each granting only the verbs its function needs and no
   A write in flight when the connection is lost has an unknown outcome and is never sent again.
 - `run-admitter`: one run's admission record or revocation marker (§14.8), minted per run for
   60 seconds; two exact keys and nothing else.
+- `run-channel-reader`: the issuing host's own login for one channel read of a run on a user-auth mesh
+  (§14.8), minted for each request for at most 60 seconds; create with at most the channel's filter,
+  info, next and delete of one consumer on `CHAT_<space>`. It never leaves the host.
 - `transfer-writer`: one carried resume transcript (§8), minted per CLI call for five minutes, or on
   a user-auth space exchanged per call as the `transfer-writer` view; the object's chunk and meta
   subjects in one instance's transfer bucket and a last-message direct get on each.
@@ -13614,6 +13719,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-29 | **Channel reads of a hosted run on a user-auth mesh (§14.8, §13.9, Appendix B), additive.** A run may wait on a channel that lies within its admission's `delegation` and within what its starter may read now. The issuing host reads the channel for the run through the new closed `manager-run-read` request and checks the starter's rights before it reads and again before it answers. Every such wait was refused before, because the evidence of a `manager-caller` view carries no channel rows. |
 | 2026-12-29 | **A download link of a direct store lasts 30 seconds (§13.23).** It was 5 minutes. This holds on a store that can end a link then and tells its time. A link handed out before its caller lost the right to the artifact still works until it is over. Upload links keep their 5 minutes. |
 | 2026-12-29 | **A shared file opens by its digest alone (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 6. `fetch-begin` takes a `digest` with neither `channel` nor `ref` and opens, for the recipient's lifecycle and the sharing one only, the share of that digest that lapses last. The answer names its `ref`, which `fetch-chunk` takes as before. A file that a client from before revision 5 showed without its `ref` can so be opened after an update. No command and no capability is added, and the two earlier forms are unchanged. |
 | 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |

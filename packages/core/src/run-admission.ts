@@ -36,7 +36,7 @@ import {
   type IssuedAuthorityRef,
   type IssuedSubjectPermissions,
 } from "./issued-authority.js";
-import { chatSubject, isDerivedOwner, token } from "./subjects.js";
+import { channelInAllow, chatSubject, isDerivedOwner, token } from "./subjects.js";
 import { readStream } from "./stream-read.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { spaceResourceCreationConfig } from "./space-resource-creation.js";
@@ -383,6 +383,13 @@ export function assertAdmittedSubscribe(view: RunAdmissionView, channel: string,
   const { space } = view.admission;
   const subject = pluginChannelsEnabled ? channelRoute(space, "*", "*", channel, "isolated").subject : chatSubject(space, "*", "*", channel);
   if (!issuedPermitsPattern(view.admission.ceiling.subscribe, subject)) throw new RunAdmissionDenied(view.admission.runId, "read", channel);
+}
+
+/** The read check on a user-auth mesh, where the ceiling of a channel read is the admission's `delegation`. What the
+ *  starter may read now is the issuing host's to answer (SPEC 14.8). */
+export function assertDelegatedSubscribe(view: RunAdmissionView, channel: string): void {
+  assertNotRevoked(view);
+  if (!channelInAllow(view.admission.delegation?.allowSubscribe ?? [], channel)) throw new RunAdmissionDenied(view.admission.runId, "read", channel);
 }
 
 export function assertNotRevoked(view: RunAdmissionView): void {

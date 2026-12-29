@@ -558,6 +558,7 @@ export class ManagerBoot {
         issueAttempt: remoteRuns.issueAttempt,
         issueOperator: remoteRuns.issueOperator,
         renewRun: remoteRuns.renewRun,
+        channelReads: remoteRuns.channelReads,
       });
       void this.runHosting.reconcile().catch((e) => console.error(`! workflow-run boot reconcile failed: ${rejectionText(e)}`));
     } else if (!this.remoteAuthority && !this.userMode) {

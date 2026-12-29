@@ -57,6 +57,7 @@ export const L7_RECORDED: readonly L7Recorded[] = [
   { key: "profile issuer", was: "profile issuer", digest: "d4856dfe9edc1f0bdc57a2bb32372e4b90abc2adcd15929a4cb6eb263ef0358f" },
   { key: "profile registry-reader", was: "profile registry-reader", digest: "27666e6e598f2328535f4b542e675ce402f38b921aed36b682815266bf072bf3" },
   { key: "profile run-admitter", was: "profile run-admitter", digest: "3d13d54028d59d1aa6aedc920e22e860c9a683fcf6ee2ac5cc23beda79880df3" },
+  { key: "profile run-channel-reader", was: "profile run-channel-reader", digest: "21d7d0bdaa5489569797dca191cc16c7f42757565c0efc4ac361845835c7e10a" },
   { key: "profile transfer-writer", was: "profile transfer-writer", digest: "de0e08ba38479e9ce091e7ffcb1cc2bf4a5d6580fd458afbb667849aa10e3f3f" },
   { key: "profile transfer-reader", was: "profile transfer-reader", digest: "93ad1c5e73c11d10ca8f0f8fb6880a70d34428495a232af8a254ea5d0e7b671e" },
   { key: "profile artifact-data", was: "profile artifact-data", digest: "1c9036b69bf998bace3185fc60a9851d62be8279363efca176df2c30a951943f" },

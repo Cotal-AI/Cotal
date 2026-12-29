@@ -334,6 +334,13 @@ export interface AuthProvider extends Extension {
     dir: string;
     request: import("./remote-manager-authority.js").RemoteRunRevokeRequest;
   }): Promise<import("./remote-manager-authority.js").RemoteRunRevokeResult>;
+  /** One channel read of a hosted run by the issuing host (SPEC 14.8). It rejects with `RunReadRefused` when
+   *  the host refuses the read itself, and with any other error when there is no answer. */
+  requestRemoteRunRead?(opts: {
+    store: SecretStore;
+    dir: string;
+    request: import("./run-read.js").RemoteRunReadRequest;
+  }): Promise<import("./run-read.js").RemoteRunReadResult>;
   /** Host-owned registration maintenance for a remote manager. The provider must scope eviction to
    * the caller instance's credential family and guard reconciliation with affirmative liveness. */
   maintainRemoteManager?(opts: {

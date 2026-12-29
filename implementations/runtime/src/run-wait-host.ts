@@ -4,7 +4,7 @@ import { assertAdmittedSubscribe, chatStream, chatSubject, hasStoredOrigin, isCo
 import { RunScopeAuthority, RunScopeDenied, WaitReceipts, type WaitReceipt } from "./run-scope-authority.js";
 import { Cancelled } from "@cotal-ai/lang";
 
-interface RunWaitMessage {
+export interface RunWaitMessage {
   readonly sequence: number;
   /** The subject the broker delivered the message on. Its sender tokens are the publishing
    *  principal, which the matcher compares with the payload's `from.id`. */
@@ -18,9 +18,19 @@ interface RunWaitMessage {
 export interface RunWaitHost {
   open(requestId: string, channel: string): Promise<void>;
   fetch(requestId: string): Promise<readonly RunWaitMessage[]>;
+  /** The stream sequence behind which a later attempt at the step goes on, for the step to record. The program has
+   *  looked at everything up to it. `undefined` where the wait's own consumer keeps its place, and until the place is
+   *  known. */
+  place(requestId: string): number | undefined;
+  /** Whether the channel is known to have been quiet for the whole of an idle window that has ended now. Silence
+   *  proves nothing while nobody could read the channel. */
+  quiet(requestId: string, windowMs: number): boolean;
+  /** The clock time of the last read that got an answer, where the wait has no consumer of its own. */
+  readAt(requestId: string): number | undefined;
   ack(requestId: string, receipt: WaitReceipt): Promise<void>;
   close(requestId: string): Promise<void>;
-  messageAt(requestId: string, sequence: number): Promise<Uint8Array>;
+  /** The recorded match, or `undefined` while it cannot be read. The caller asks again. */
+  messageAt(requestId: string, sequence: number): Promise<Uint8Array | undefined>;
 }
 
 export function createRunWaitHost(
@@ -90,6 +100,9 @@ export function createRunWaitHost(
       if (messages.length > 0) await admitted(channel);
       return messages;
     },
+    place: () => undefined,
+    quiet: () => true,
+    readAt: () => undefined,
     async ack(requestId: string, receipt: WaitReceipt): Promise<void> {
       await authority.wait(requestId, "ack");
       await receipts.ack(requestId, receipt);

@@ -19,7 +19,7 @@ const options: MintOpts = {
   boundaryTarget: { principal: `${owner}.sample`, lifecycleUid },
   retirementRequester: { owner, actor: "sample", uid: lifecycleUid, target }, presenceKeeper: target,
   remoteManager: { instanceId, owner, actor: actors.supervisor },
-  runAdmitter: run, runDriver: run, runMediator: { ...run, placement: { instanceId } }, runOperator: run,
+  runAdmitter: run, runChannelReader: { stream: `CHAT_${space}`, consumer: `wfr_${"a".repeat(32)}`, subject: `cotal.${space}.chat.*.*.sample` }, runDriver: run, runMediator: { ...run, placement: { instanceId } }, runOperator: run,
   transferWriter: { instanceId, hex: "a".repeat(64) }, transferReader: { instanceId },
   lifecycleExecutor: { ...target, alias: "sample" }, endpointServeExecutor: { endpoint: "manager", instanceId },
   goalWriter: { endpoint: "manager" }, backup: { operation: "plugin-state" }, restore: { operation: "inventory" },

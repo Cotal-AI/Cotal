@@ -14,6 +14,7 @@ import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIF
 import { acceptedReadGrant, issuedHorizon } from "./issued-authority.js";
 import { REGISTRY_ENDPOINTS_GRANT, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 import { runDriverGrants, runMediatorGrants, runOperatorGrants } from "./run-driver-grants.js";
+import { runChannelReaderPermissions } from "./run-read.js";
 import { transferReaderGrants, transferWriterGrants } from "./transfer.js";
 import { artifactDataPermissions, artifactSweeperPermissions } from "./artifact-permissions.js";
 import { environmentManagerPermissions, isEnvironmentManagerProfile } from "./environment-manager-grants.js";
@@ -133,6 +134,9 @@ export type Profile =
   // over. Creates that ONE run's admission record and, later, its revocation marker. The driver
   // holds nothing on this store; the mediator reads it.
   | "run-admitter"
+  // The RUN CHANNEL READER (SPEC 14.8): the issuing host's own one-shot login for one channel read
+  // of a hosted run on a user-auth mesh. It never leaves the host.
+  | "run-channel-reader"
   // A carried resume's TRANSFER WRITER (docs/design/resume-transfer.md section 6): the operator's
   // per-call instrument for ONE object in ONE manager instance's transfer bucket, minted after the
   // CLI has hashed the transcript ({@link transferWriterGrants}).
@@ -458,6 +462,10 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "run-admitter") {
     if (!opts.runAdmitter) throw new Error("permissionsFor: run-admitter requires opts.runAdmitter ({endpoint, runId} of the ONE run it admits)");
     return runAdmitterPermissions(space, pr, opts.runAdmitter);
+  }
+  if (profile === "run-channel-reader") {
+    if (!opts.runChannelReader) throw new Error("permissionsFor: run-channel-reader requires opts.runChannelReader ({stream, consumer, subject} of the ONE read)");
+    return runChannelReaderPermissions(pr.connId, opts.runChannelReader);
   }
   if (profile === "transfer-writer") {
     if (!opts.transferWriter) throw new Error("permissionsFor: transfer-writer requires opts.transferWriter ({instanceId, hex} of the ONE object it writes)");
