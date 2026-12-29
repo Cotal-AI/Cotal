@@ -1,10 +1,16 @@
 {
   "expected": {
-    "total": 1332,
+    "total": 1333,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1082
+    "non-render/control": 1083
+  },
+  "grantOutputs": {
+    "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
+    "extensions/connector-core/src/orientation.ts": "The capability line reports current grant unavailable when the revision read cannot be verified.",
+    "extensions/connector-core/src/session-capabilities.ts": "A fixed tool catalog refuses calls when the current grant is unavailable or missing the required capability.",
+    "extensions/connector-core/src/tool-specs-rights.ts": "The request result reports only the current session's own request status."
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -273,7 +279,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "status-token",
-      "anchor": "one.\n      if (prev === \"working\" && status === \"idle\") t",
+      "anchor": "one.\n      if (prev === \"working\" && (status === \"idle\" |",
       "class": "non-render/control"
     },
     {
@@ -281,6 +287,27 @@
       "kind": "status-token",
       "anchor": "\"idle\"",
       "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/connected-turns.ts",
+      "kind": "status-token",
+      "anchor": "\"idle\"",
+      "class": "non-render/control",
+      "rationale": "The status that a connected chat publishes when its turn ends."
+    },
+    {
+      "path": "extensions/connector-core/src/connected-turns.ts",
+      "kind": "status-token",
+      "anchor": "Status(ended ? \"idle\" : \"working\"));\n  };\n  // A publishe",
+      "class": "non-render/control",
+      "rationale": "The status that a connected chat publishes for a turn's start and end."
+    },
+    {
+      "path": "extensions/connector-core/src/connected-turns.ts",
+      "kind": "status-token",
+      "anchor": "  write(agent.setStatus(\"working\"));\n  return (edge) => {",
+      "class": "non-render/control",
+      "rationale": "The status that a chat publishes when it connects, which it does inside a turn."
     },
     {
       "path": "extensions/connector-core/src/orientation.ts",
@@ -7008,28 +7035,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "    const probe = await resolveControlTarget(flags, \"control-caller-privileged\", on, { onRefusal: \"throw\" });\n    const pin = on ?? ",
-      "class": "non-render/control",
-      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
-      "kind": "derived-output",
-      "anchor": "refuseUnregisteredManager(probe.space, probe.server, probe.auth, pin, pinAdvice)",
-      "class": "non-render/control",
-      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
-      "kind": "derived-output",
-      "anchor": "managerSelection(values, pin, probe)",
-      "class": "non-render/control",
-      "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
-    },
-    {
-      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
-      "kind": "derived-output",
-      "anchor": "askLaunchFolder(selection, flags, pin)",
+      "anchor": "launchFolder(values, flags, on, pinAdvice)",
       "class": "non-render/control",
       "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
     },
@@ -7113,7 +7119,7 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "settleHeldName(flags, start, (o) => \"value\" in o && !o.value.ok && o.value.nativeOutcome === \"not-executed\"\n      ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? \"\" }, values.name) : undefined, meshRelease(mesh))",
+      "anchor": "settleHeldName(flags, startOnce, (o) => \"value\" in o && !o.value.ok && o.value.nativeOutcome === \"not-executed\"\n      ? heldAnswer({ code: o.value.code, details: o.value.details, message: o.value.error ?? \"\" }, values.name) : undefined, meshRelease(mesh))",
       "class": "non-render/control",
       "rationale": "Launch placement, folder selection, or launch diagnostics. These values concern the selected Manager and request, not peer work progress."
     },
@@ -9436,6 +9442,13 @@
       "anchor": ";\n          unmanaged = observed.roster.filter(cutOff);\n        }\n        // A",
       "class": "non-render/control",
       "rationale": "Preserve control flow: finds the endpoints that refuse the cut; the refusal text is its own entry."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-supervision.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "An offline roster entry does not confirm that an accepted spawn joined."
     }
   ]
 }

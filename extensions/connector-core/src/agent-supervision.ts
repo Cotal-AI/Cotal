@@ -11,6 +11,7 @@ import {
   ARTIFACTS_CAPABILITY,
   ARTIFACTS_READ_CAPABILITY,
   mayFetchArtifacts,
+  patternInAllow,
   refusesFilePermission,
   type EpAttributedReply,
   type RegistryEndpointsInput,
@@ -114,28 +115,37 @@ export class AgentSupervision {
     if (this.config.userAuth && instance !== undefined && this.config.managerInstanceId !== undefined && instance !== this.config.managerInstanceId)
       return { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only start helpers on its ${this.config.turnRelay === false ? "" : "launching "}Manager (${this.config.managerInstanceId}). For another computer, select it in Cotal Cloud or use the CLI on the target computer.` };
     const isolated = this.port.read.channelRoutingMode() === "isolated";
+    const live = this.port.call.ownLiveRights();
     // A family this agent may use only partly is not handed on.
     const callerAcl = {
-      allowSubscribe: access.read.filter((channel) => access.canRead(channel, isolated)),
-      allowPublish: access.post.filter((channel) => access.canPost(channel, isolated)),
+      allowSubscribe: access.read.filter(channel => access.canRead(channel, isolated) &&
+        (!live || live === "unavailable" || patternInAllow(live.allowSubscribe, channel, isolated))),
+      allowPublish: access.post.filter(channel => access.canPost(channel, isolated) &&
+        (!live || live === "unavailable" || patternInAllow(live.allowPublish, channel, isolated))),
     };
     const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl, once: opts?.once };
-    // P2 item 2 (2b): spawn is an ACTION — follow the acceptance to the terminal so cotal_spawn
-    // stays synchronous (the MCP reply carries the live outcome, not the pre-launch acceptance).
+    // Follow readiness when the caller has the progress rail. Otherwise retain the acceptance.
     const key = canonicalJson(JSON.parse(JSON.stringify({ ...args, instance, caller: this.port.read.principal(), lifecycleUid: this.config.lifecycleUid })));
     const previous = this.pendingSpawns.get(key);
     if (previous) {
       const pending = await previous;
-      const allocation = pending.data as { name?: string; uid?: string } | undefined;
+      const allocation = pending.data as { name?: string; uid?: string; owner?: string; actor?: string } | undefined;
       // Only an exact-incarnation join or confirmed absence releases this retry claim. A failed
       // read is not evidence that the previous launch vanished.
       if (allocation?.name && allocation.uid) {
-        const inspected = await this.managerInvoke("ps", undefined, pending.instanceId ? { instanceId: pending.instanceId } : {});
-        const rows = Array.isArray(inspected.data) ? inspected.data as Array<{ name?: string; lifecycleUid?: string; presenceIdentityVerified?: boolean; status?: string }> : undefined;
-        const row = rows?.find(r => r.name === allocation.name);
-        if (inspected.ok && rows && (!row || typeof row.lifecycleUid === "string" && row.lifecycleUid !== allocation.uid || row.lifecycleUid === allocation.uid && (row.presenceIdentityVerified === true || row.status === "exited"))) {
+        if (pending.details?.some(detail => detail.kind === "live-spawn-accepted")) {
+          const roster = await this.port.read.readRoster().catch(() => undefined);
+          if (!roster?.some(row => row.card.id === `${allocation.owner}.${allocation.actor}` && row.lifecycleUid === allocation.uid && row.status !== "offline"))
+            return pending;
           if (this.pendingSpawns.get(key) === previous) this.pendingSpawns.delete(key);
-        } else return pending;
+        } else {
+          const inspected = await this.managerInvoke("ps", undefined, pending.instanceId ? { instanceId: pending.instanceId } : {});
+          const rows = Array.isArray(inspected.data) ? inspected.data as Array<{ name?: string; lifecycleUid?: string; presenceIdentityVerified?: boolean; status?: string }> : undefined;
+          const row = rows?.find(r => r.name === allocation.name);
+          if (inspected.ok && rows && (!row || typeof row.lifecycleUid === "string" && row.lifecycleUid !== allocation.uid || row.lifecycleUid === allocation.uid && (row.presenceIdentityVerified === true || row.status === "exited"))) {
+            if (this.pendingSpawns.get(key) === previous) this.pendingSpawns.delete(key);
+          } else return pending;
+        }
       } else return pending;
     }
     const invoking = this.invokeSpawn(args, { deadlineMs: SPAWN_TIMEOUT_MS, follow: true, ...(instance !== undefined ? { instanceId: instance } : {}) });
@@ -147,6 +157,7 @@ export class AgentSupervision {
     // There is no allocated name to inspect before acceptance. Preserve the submission's goal
     // rather than auditing the requested persona alias and discarding the unknown result.
     if ((reply.data as { submissionUnknown?: boolean } | undefined)?.submissionUnknown || !reply.ok && reply.outcome === "unknown") return reply;
+    if (!reply.ok && reply.outcome === "not-executed" && this.config.mediatedManagerIngress) return reply;
     // The record is forwarded as written and the manager records its model as written, so the
     // inline model is audited as sent.
     const pinned = requested || opts?.persona?.model;

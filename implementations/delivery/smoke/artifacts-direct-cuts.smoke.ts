@@ -42,7 +42,8 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT,
-  artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams, type EpServeContext, type SecretStore,
+  artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, artifactsClusterArtifacts, EpEnvelopeError, isReachable, principalKey, setupSpaceStreams,
+  type ArtifactStoreGuard, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import { readDirectMaterialSnapshot, snapshotMaterialReader } from "@cotal-ai/workspace";
 import { referenceDirectStore, referenceServer, stopReferenceServers, type ReferenceDirect } from "@cotal-ai/reference-direct-store";
@@ -56,13 +57,13 @@ import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
-import { currentGeneration, directPutCommit, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
+import { currentGeneration, directPutCommit, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
 import { attachmentIndexKey, attachmentKey, directGenerationKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 58;
+const EXPECTED_CELLS = 62;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -151,9 +152,9 @@ try {
   });
   const binder = new DaemonEndpointBinder({ space, servers: "nats://127.0.0.1:1", tls: false,
     endpoint: { endpoint: ARTIFACTS_ENDPOINT, cluster: artifactsClusterArtifacts(), defs: () => [] }, log: () => {} });
-  const live = (binder as unknown as { live: Set<number> }).live;
+  const live = (binder as unknown as { live: Map<number, number> }).live;
   let generation = 0;
-  const scope = (): ServeScope => { binder.leaseRegained(); live.add(++generation); return { generation, fence: binder.fence }; };
+  const scope = (): ServeScope => { binder.leaseRegained(); live.set(++generation, Number.MAX_SAFE_INTEGER / 1000); return { generation, incarnation: (binder as unknown as { incarnation: number }).incarnation, fence: binder.fence }; };
   const s = scope();
   const ctx = (c: Caller, args: Record<string, unknown>) => ({
     identity: {}, subject: { caller: c }, request: { args },
@@ -376,6 +377,49 @@ try {
   }
 
   // ---- a removal claimed and crashed before its row cleanup; Phase 0 finishes; a new upload under a new epoch ----
+  {
+    const sender = who("cut_sender", "d");
+    for (const point of ["after-copy", "after-intent"] as const) {
+      const bytes = randomBytes(1000), digest = sha(bytes);
+      const b = await begin(sender, bytes);
+      const sent = await send(b, bytes);
+      let permitted = true;
+      const checkIntent = async () => {
+        if (!permitted) throw new EpEnvelopeError("permission-denied", "the current file right does not permit the intent", undefined, "not-executed");
+      };
+      const cut = arm(point);
+      const committing = refusal(directPutCommit(direct, sender, b.uploadId, checkIntent,
+        (d, work) => locks.run(d, work), { checkIntent, lease: unfenced.guard }));
+      await cut.reached;
+      permitted = false;
+      const copied = (await keys(`objects/${seg}/`)).filter(k => k.endsWith(b.uploadId));
+      if (point === "after-copy") {
+        cut.release();
+        const answer = await committing;
+        const ended = await row(b.uploadId);
+        clock = (await row(b.uploadId))!.deadline + RECOVERY_WINDOW_MS + 1;
+        await dsweep();
+        check("removing the right after the copy prevents the intent and the sweep discards the copy and charge",
+          sent === 200 && copied.length === 1 && /permission-denied/.test(answer) && ended?.state === "failed" && (await pointer(digest)) === undefined &&
+          (await callerRows(digest, sender)).possession.value === undefined && (await row(b.uploadId))?.state === "failed" &&
+          !(await keys(`objects/${seg}/`)).includes(copied[0]!) && charges.countOf(sender) === 0);
+      } else {
+        const intent = await row(b.uploadId);
+        cut.crash();
+        await committing;
+        clock += RECONCILE_AFTER_MS + 1;
+        await dsweep();
+        const once = await pointer(digest);
+        const receipt = (await row(b.uploadId))?.receipt;
+        await dsweep();
+        const fetched = await refusal(verbs.fetchBegin(s)(ctx(bob, { digest, channel: "team.r" })));
+        check("removing the right after the intent leaves one committed copy and grants no new access",
+          sent === 200 && intent?.state === "publishing" && once?.uploadId === b.uploadId && (await pointer(digest))?.epoch === once?.epoch &&
+          receipt?.digest === digest && (await keys(`objects/${seg}/`)).filter(k => k.endsWith(b.uploadId)).length === 1 && /not-found/.test(fetched));
+      }
+    }
+  }
+
   let removedDigest = "";
   {
     const bytes = randomBytes(10_000);
@@ -1117,13 +1161,13 @@ try {
     const origProve = ref.prove.bind(ref);
     (ref as unknown as { prove: typeof origProve }).prove = async () => { throw new Error("the store refused"); };
     const hook = directSweepFor(setLike, state, () => {}, () => {});
-    await hook.direct!(clock, new DigestLocks());
-    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks());
+    await hook.direct!(clock, new DigestLocks(), undefined);
+    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks(), undefined);
     const failedNow = state.proofFailedFor === ref.configId;
     // What serveState reports for this bound set, through the function it uses.
     const reportedFailed = proofFailedOf(referenceDirectStore, objects, state);
     (ref as unknown as { prove: typeof origProve }).prove = origProve;
-    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks());
+    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks(), undefined);
     const reportedCleared = proofFailedOf(referenceDirectStore, objects, state);
     check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
       failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,
@@ -1224,6 +1268,67 @@ try {
       kept === 1 && await copies() === 0, { kept, after: await copies() });
   }
 
+  {
+    const bytes = randomBytes(1024);
+    const staging = await begin(alice, bytes);
+    const sent = await send(staging, bytes);
+    if (sent !== 200) throw new Error(`direct guard fixture upload returned ${sent}`);
+    const ending = await begin(alice, bytes);
+    if (await send(ending, bytes) !== 200) throw new Error("direct race fixture did not stage its file");
+    const guards: string[] = [];
+    let promised = 0, wrote = false, authorized = false, cleanupAuthorized = true;
+    const lease = () => { wrote = true; };
+    const callerGate = () => Promise.resolve().then(() => { authorized = true; });
+    const guard = () => wrote ? lease() : callerGate().then(lease);
+    const inspect = (name: string, storeGuard: ArtifactStoreGuard): ArtifactStoreGuard => step => {
+      guards.push(name);
+      const result = (storeGuard as (what: string) => void | Promise<void>)(step);
+      if (result !== undefined) promised++;
+      return result;
+    };
+    const at = ref.at.bind(ref);
+    const readUpload = dindex.upload.bind(dindex);
+    const originalClock = clock;
+    const commitWithGuard = (id: string) => directPutCommit(direct, alice, id, guard, (digest, work) => locks.run(digest, work),
+      { checkIntent: callerGate, lease });
+    ref.at = generation => {
+      const store = at(generation);
+      return { ...store,
+        copy: (id, digest, etag, g) => store.copy(id, digest, etag, inspect("copy", g)),
+        emptyStaged: (id, g) => { cleanupAuthorized &&= authorized; return store.emptyStaged(id, inspect("empty", g)); },
+        removeStaged: (id, g) => { cleanupAuthorized &&= authorized; return store.removeStaged(id, inspect("remove staged", g)); },
+        removeDurable: (digest, id, g) => store.removeDurable(digest, id, inspect("remove durable", g)),
+      };
+    };
+    try {
+      const receipt = await commitWithGuard(staging.uploadId);
+      check("live direct file commit gives the reference store only synchronous guards", receipt.digest === sha(bytes) &&
+        guards.includes("copy") && guards.includes("empty") && promised === 0, { guards, promised });
+
+      guards.length = 0;
+      promised = 0;
+      wrote = false;
+      authorized = false;
+      cleanupAuthorized = true;
+      const before = await readUpload(ending.uploadId);
+      if (!before.value) throw new Error("direct race fixture lost its upload row");
+      clock = before.value.deadline + 1;
+      let reads = 0, ended = false;
+      dindex.upload = async id => {
+        const read = await readUpload(id);
+        if (id !== ending.uploadId || ++reads !== 2 || read.value?.state !== "open") return read;
+        ended = (await dindex.writeUpload(id, read, { ...read.value, state: "failed", endedAt: clock, left: true }, () => {},
+          "another daemon ending the upload")) !== undefined;
+        return read;
+      };
+      const refusalText = await refusal(commitWithGuard(ending.uploadId));
+      const after = await readUpload(ending.uploadId);
+      check("a direct upload ended by another daemon before failRow reads it uses only a synchronous cleanup guard",
+        ended && /failed-precondition/.test(refusalText) && after.value?.state === "failed" && after.value.left === undefined &&
+        guards.some(name => name === "empty" || name === "remove staged") && promised === 0 && cleanupAuthorized,
+        { ended, reads, refusalText, guards, promised, cleanupAuthorized, left: after.value?.left });
+    } finally { ref.at = at; dindex.upload = readUpload; clock = originalClock; }
+  }
 } catch (e) {
   check("the cell ran to completion", false, (e as Error).stack ?? String(e));
 } finally {

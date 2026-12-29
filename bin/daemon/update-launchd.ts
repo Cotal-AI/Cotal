@@ -12,6 +12,7 @@ import { daemonPaths } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { xmlText } from "./install-darwin.js";
 import { handoffDeadline, handoffExpired, UPDATE_HANDOFF_LIMIT_MS, UPDATE_HANDOFF_TIMEOUT, UPDATE_RETRY_SUFFIX, validHandoffLimit } from "./update-handoff-limit.js";
+import { handoffAttemptResult } from "./update-handoff-attempt.js";
 
 interface LaunchUpdate {
   label: string;
@@ -163,7 +164,8 @@ export function cleanLaunchUpdate(): "pending" | "failed" | "completed" | "absen
     const counted = attempt.failures > recorded.failures && typeof attempt.result === "string" && Number.isFinite(attempt.next);
     if (!counted) {
       const failures = launchUpdateFailureCount(attempt.failures, recorded.failures);
-      writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures, result: expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+      const result = expired ? UPDATE_HANDOFF_TIMEOUT : `launchd updater exited without confirming completion${UPDATE_RETRY_SUFFIX}`;
+      writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...handoffAttemptResult(attempt, result, false), failures, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
     }
   }
   assertSystemdSource(recorded.source, recorded.sha256, true);

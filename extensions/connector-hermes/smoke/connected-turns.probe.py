@@ -2,7 +2,7 @@
 fires them and print what it tells its host, one JSON list per step.
 
 Invoked by `connected-presence.smoke.ts`. Hermes is not installed in CI, so the probe stubs the two names the
-plugin imports from it, and the lookup that says which chat is connected.
+plugin imports from it, its mark of a turn of its own, and the lookup that says which chat is connected.
 """
 import importlib.util
 import json
@@ -18,6 +18,10 @@ plugin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)
 CHAT = sys.argv[2]
 plugin.bound_journal = lambda home, journals, session: ("journal", False) if session == CHAT else None
+
+reviewing = []
+sys.modules["tools"] = types.ModuleType("tools")
+sys.modules["tools.skill_provenance"] = types.SimpleNamespace(is_background_review=lambda: bool(reviewing))
 
 hooks, told = {}, []
 plugin.register_turns(types.SimpleNamespace(register_hook=hooks.__setitem__), None, None, told.append)
@@ -45,4 +49,9 @@ step("next start", "pre_llm_call")
 refused("last try", 503, "server_error", True, 2)
 step("goes on", "post_api_request")
 step("last end", "on_session_end", completed=True, interrupted=False)
+reviewing.append(True)
+step("own review starts", "pre_llm_call")
+refused("own review is refused", 401, "auth", False, 0)
+step("own review ends", "on_session_end", completed=True, interrupted=False)
+reviewing.clear()
 refused("another chat", 401, "auth", False, 0, session="another-chat")

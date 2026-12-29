@@ -312,6 +312,7 @@ export class AgentMessaging {
   }
 
   private defaultSendTarget(access: ChannelAccess): string | undefined {
+    if (this.port.read.mediatedChannels?.()) return this.port.read.joinedChannels().find(isConcreteChannel);
     const target = defaultPostChannel(access, this.port.read.joinedChannels(), this.port.read.channelRoutingMode());
     if (target === undefined && access.state !== "open")
       throw new Error(`no default channel you may post to; name a channel explicitly.${channelAccessNotice(access)}`);
@@ -319,7 +320,7 @@ export class AgentMessaging {
   }
 
   private requirePostChannel(channel: string, access: ChannelAccess): void {
-    if (access.state === "open") return;
+    if (access.state === "open" || this.port.read.mediatedChannels?.()) return;
     const route = this.port.read.channelRoutingMode();
     if (hasPluginRoot(channel) && route === undefined) throw new PostRefused(ROUTING_UNKNOWN);
     if (!access.canPost(channel, route === "isolated"))

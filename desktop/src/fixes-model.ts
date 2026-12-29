@@ -7,7 +7,7 @@ import type { Part } from "./question.js";
 
 const CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
 type Consent = (typeof CONSENTS)[number];
-export interface PlanStep { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; /** The old registration is gone, and this didn't finish after it. */ afterRemoval?: "start" | "disconnect"; detail?: string; consent?: Consent; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; removed?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
+export interface PlanStep { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; digest?: string; change?: string; changed?: string; failed?: string; failureReason?: string; /** The old registration is gone, and this didn't finish after it. */ afterRemoval?: "start" | "disconnect"; detail?: string; consent?: Consent; access?: AccessTarget; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; keepsAgents?: true; resumesMove?: true; removed?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface Plan { digest: string; steps: PlanStep[] }
 export type Handover = { target: string; until: number };
 
@@ -19,7 +19,7 @@ export function readPlan(value: Record<string, unknown>, platform?: string): Pla
 
 const isText = (value: unknown): boolean => typeof value === "string", isYes = (value: unknown): boolean => value === true, among = (...known: string[]) => (value: unknown): boolean => known.includes(value as string);
 /** What the window reads of a step, and what each of it looks like. What is left out is fine. */
-const FIELDS: { readonly [K in Exclude<keyof PlanStep, "step" | "outcome" | "found" | "access">]-?: (value: unknown) => boolean } = {
+const FIELDS: { readonly [K in Exclude<keyof PlanStep, "step" | "outcome" | "found" | "access" | "digest">]-?: (value: unknown) => boolean } = {
   change: isText, changed: isText, failed: isText, failureReason: isText, detail: isText, space: isText,
   afterRemoval: among("start", "disconnect"), consent: among(...CONSENTS), action: among("update", "reinstall", "move"),
   spaces: value => Array.isArray(value) && value.every(isText),
@@ -36,6 +36,11 @@ function readable(item: unknown): item is PlanStep {
 export function readSteps(value: readonly unknown[], platform?: string): PlanStep[] {
   return value.map(raw => {
     if (!readable(raw)) throw new Error("The background service returned an unsupported check.");
+    if (raw.step === "folder-permissions") {
+      if ((platform !== "linux" && platform !== "win32") || raw.outcome !== "fix" || raw.consent !== "fix-file-access" || raw.access !== undefined || !raw.change || typeof raw.digest !== "string" || !/^[0-9a-f]{64}$/.test(raw.digest))
+        throw new Error("The background service returned an unsupported folder permissions step.");
+      return raw;
+    }
     if (Object.hasOwn(raw, "access") || raw.consent === "fix-file-access") {
       const access = readAccessTarget(raw.access);
       if (!access || raw.step !== "sign-out-cleanup" || raw.outcome !== "fix" || raw.consent !== "fix-file-access"
@@ -50,7 +55,8 @@ const CLOSED_FILE = "Cotal can’t open an item it needs to finish cleaning up a
 export const planRequest = (space?: string, handover?: Handover): Request => ({ op: "repair-plan", ...(space ? { space } : {}), ...(handover ? { handover } : {}) });
 export const applyRequest = (plan: Plan, space?: string, handover?: Handover): Request => ({ op: "repair-apply", digest: plan.digest, consent: consents(plan), ...(space ? { space } : {}), ...(handover ? { handover } : {}) });
 
-const fixes = (plan: Plan) => plan.steps.filter(step => step.outcome === "fix");
+export const folderStep = (plan: Plan): PlanStep | undefined => plan.steps.find(step => step.step === "folder-permissions");
+const fixes = (plan: Plan) => plan.steps.filter(step => step.outcome === "fix" && step.step !== "folder-permissions");
 export const consents = (plan: Plan): Consent[] => [...new Set(fixes(plan).flatMap(step => step.consent ? [step.consent] : []))];
 
 type Name = (space: string) => string;
@@ -59,16 +65,23 @@ const spacesOf = (step: PlanStep, name: Name): string[] => (step.spaces ?? (step
 /** These steps are about a space, and their sentence doesn't always say which. */
 const IN_SPACES = ["stale-registration", "service-registration", "space-reconnect", "spaces"];
 
+/** A space that finds no agent app is no trouble with the service: most often none is installed. The Agent apps page lists them, and its
+ *  Check again lets the service look for them too. */
+const noTrouble = (step: PlanStep): boolean => step.step === "agent-apps" && step.outcome === "fix";
+
 /** What the check found that somebody has to act on, in the service's own plain words. */
 export function findings(steps: readonly PlanStep[], name = asIs): string[] {
-  return [...new Set(steps.filter(step => step.outcome !== "ok" && step.outcome !== "unchecked").map(step => {
+  return [...new Set(steps.filter(step => step.outcome !== "ok" && step.outcome !== "unchecked" && !noTrouble(step)).map(step => {
     const unsaid = IN_SPACES.includes(step.step) && !spacesOf(step, asIs).some(space => step.found.includes(space)) ? spacesOf(step, name) : [];
     return unsaid.length ? `${unsaid.join(", ")}: ${step.found}` : step.found;
   }))];
 }
 
 /** Something else changes the service now, so nothing could be checked. The check says what it waits for, and nothing is wrong yet. */
-export function waitsFor({ steps }: Plan): string | undefined { return steps.length === 1 && steps[0]!.outcome === "unchecked" ? steps[0]!.found : undefined; }
+export function waitsFor({ steps }: Plan): string | undefined {
+  const checks = steps.filter(step => step.step !== "cotal-home" && step.step !== "folder-permissions");
+  return checks.length === 1 && checks[0]!.outcome === "unchecked" ? checks[0]!.found : undefined;
+}
 
 /** Whether Home says all of this in its place already, each with a button of its own: a space's row, the sign-in, the connectors and a
  *  service that doesn't run at the top, the row of an older service. Another copy of Cotal that runs a service which works is the person's
@@ -79,13 +92,17 @@ const saidOnHome = ({ steps }: Plan, { working, connectors }: { working: boolean
 
 /** Whether what was found has its card on Home, or the page says it already. A question that is open always has it. */
 export const cardOnHome = (found: { readonly plan: Plan; readonly asking: boolean; readonly waits?: true }, at: { working: boolean; connectors: boolean }): boolean =>
-  found.asking || !(found.waits ? at.working : saidOnHome(found.plan, at));
+  found.asking || !(found.waits ? at.working && !folderStep(found.plan) : saidOnHome(found.plan, at));
 
 /** `doing` is what the row says while the change runs, and `confirm` is what the question's own button says where it is another word. */
-export interface PlanButton { label: string; doing: string; act: "apply" | "sign-in" | "update" | "reinstall" | "move"; confirm?: string; provider?: string }
+export interface PlanButton { label: string; doing: string; act: "folder" | "apply" | "sign-in" | "update" | "reinstall" | "move"; confirm?: string; provider?: string }
 
 /** What one change is called. */
-function called(step: PlanStep): { label: string; doing: string } {
+export const folderAction = (platform?: string) => platform === "win32"
+  ? { label: "Fix folder permissions", doing: "Limiting access…", confirm: "Limit access" }
+  : { label: "Fix folder permissions", doing: "Removing write access…", confirm: "Remove write access" };
+
+function called(step: PlanStep): { label: string; doing: string; confirm?: string } {
   const say = (label: string, doing: string) => ({ label, doing });
   switch (step.consent) {
     case "takeover": return step.resumesMove ? say("Finish the move", "Finishing the move…") : say("Use this app", "Moving the background service to this app…");
@@ -122,13 +139,15 @@ function accountsToSignIn(plan: Plan): string[] {
 
 /** The buttons for what was found. What Cotal can change itself has one, named after the change, or it opens the list where there are changes of
  *  more than one kind. What only the person can do has one for each account and each way out. */
-export function planButtons(plan: Plan): PlanButton[] {
+export function planButtons(plan: Plan, platform?: string): PlanButton[] {
   const [first, ...others] = fixes(plan).map(called), accounts = accountsToSignIn(plan);
+  const folder = folderStep(plan);
   const ways = new Set(plan.steps.flatMap(step => step.outcome === "cannot" && step.action ? [step.action] : []));
   return [
     ...first ? [others.every(other => other.label === first.label) ? { act: "apply" as const, ...first } : { act: "apply" as const, label: "Review changes", doing: "Making the changes…", confirm: "Make these changes" }] : [],
     ...accounts.map(provider => ({ act: "sign-in" as const, label: accounts.length > 1 ? `Sign in to ${hostOf(provider)}` : "Sign in", doing: "", provider })),
     ...[...ways].map(act => ({ act, label: OTHERWISE[act], doing: "" })),
+    ...(folder ? [{ act: "folder" as const, ...folderAction(platform) }] : []),
   ];
 }
 export const planButton = (plan: Plan): PlanButton | undefined => planButtons(plan)[0];
@@ -175,6 +194,7 @@ const REMOVAL_REASONS: Record<string, string> = {
 };
 
 function stepFailure(failed: PlanStep, name: Name): string {
+  if (failed.step === "folder-permissions") return failed.failed ?? "Cotal couldn't confirm the folder's permissions. Check again.";
   const reason = failed.failureReason ? REMOVAL_REASONS[failed.failureReason] : undefined, space = name(failed.space ?? ""), said = ownWords(failed.detail ?? "");
   // The old registration is called removed only where the service says that it is.
   if (failed.afterRemoval === "disconnect") return `Cotal removed the old registration in ${space}, but couldn't finish disconnecting the space.`;
@@ -186,7 +206,7 @@ function stepFailure(failed: PlanStep, name: Name): string {
 /** The steps a change ran, or what a check after it found. How each of them ended stays with it, also where files were opened. */
 function ranSteps(value: readonly unknown[]): PlanStep[] {
   if (!value.every(readable)) throw new DaemonRefusal("OPERATION_UNKNOWN", "The background service answered in a form this app doesn't know, so Cotal can't tell what was changed.");
-  return value.map(({ access, ...step }) => access || step.consent === "fix-file-access" ? { ...step, found: CLOSED_FILE } : step);
+  return value.map(({ access, ...step }) => access || step.consent === "fix-file-access" && step.step === "sign-out-cleanup" ? { ...step, found: CLOSED_FILE } : step);
 }
 
 export interface PlanOutcome {

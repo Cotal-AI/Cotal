@@ -27,6 +27,9 @@ import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-op
 import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 import { signInLinkObstacle, signInLinkRefusal } from "./sign-in-link.js";
 import { linkCodexSkills } from "./seat-skills.js";
+import { checkLinuxSandbox, linuxSandboxObstacle } from "./linux-sandbox.js";
+import { checkWindowsSandbox } from "./windows-sandbox-preflight.js";
+import { WINDOWS_SANDBOX, WINDOWS_TABLE } from "./windows-sandbox.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -167,6 +170,16 @@ function refuseUnsupported(opts: LaunchOpts): void {
   if (unlinked) throw new Error(unlinked);
 }
 
+function codexLaunchOptions(options: LaunchOpts["launchOptions"]): [string, unknown][] {
+  const { [WINDOWS_SANDBOX]: backend, ...other } = options ?? {};
+  const entries = connectorLaunchOptions("codex", other);
+  if (Object.hasOwn(options ?? {}, WINDOWS_SANDBOX)) {
+    if (Object.hasOwn(other, WINDOWS_TABLE)) throw new Error("codex connector: set windows.sandbox only once");
+    entries.push([WINDOWS_SANDBOX, backend]);
+  }
+  return entries;
+}
+
 export const codexConnector: Connector = {
   kind: "connector",
   name: "codex",
@@ -189,6 +202,11 @@ export const codexConnector: Connector = {
       elsewhere: { kind: "device-code", argv: ["codex", "app-server", "--listen", "stdio://"] } },
     update: {
       darwin: { kind: "installer" }, linux: { kind: "installer" }, win32: { kind: "installer" },
+    },
+    remove: {
+      darwin: { kind: "paths", paths: ["~/.local/bin/codex", "~/.local/bin/codex-code-mode-host", "~/.codex/packages/standalone"] },
+      linux: { kind: "paths", paths: ["~/.local/bin/codex", "~/.codex/packages/standalone"] },
+      win32: { kind: "paths", paths: ["%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin", "%USERPROFILE%\\.codex\\packages\\standalone"] },
     },
   },
   readinessTimeoutMs: 35_000, // leave room for the app-server's 30s listen timeout and teardown
@@ -222,9 +240,11 @@ export const codexConnector: Connector = {
   fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
+  preflightLaunch: (opts, cwd) => (process.platform === "win32" ? checkWindowsSandbox : checkLinuxSandbox)(opts, cwd,
+    () => codexConnector.buildLaunch({ ...opts, validateOnly: true }).env ?? {}),
   // `cotal setup` asks without a launch. It sets up the plugin for the person's own conversations, which need no link.
   launchUnavailable: (opts) => opts && signInLinkRefusal(),
-  launchObstacle: signInLinkObstacle,
+  launchObstacle: found => process.platform === "linux" ? linuxSandboxObstacle(found) : signInLinkObstacle(),
   // A live seat can be forked into a new one through the Manager (fork-source.ts, approved-fork.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   // The operator's saved conversations, which a launch forks through the same approved path
@@ -239,7 +259,8 @@ export const codexConnector: Connector = {
     // child has exited.
     const artifacts: string[] = [];
     const env: Record<string, string> = {
-      ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow }),
+      // The Linux sandbox check needs the refreshed PATH that custody gives the seat at spawn.
+      ...launchEnv({ providerKeys: CODEX_ENV_KEYS, envAllow: opts.envAllow, ...(process.platform === "linux" && { path: opts.resolvedPath }) }),
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts), ...skillsEnv(opts.skills),
@@ -319,14 +340,14 @@ export const codexConnector: Connector = {
     if (tier) env.COTAL_CODEX_SERVICE_TIER = tier;
     // Opaque connector options → codex `-c key=value` config overrides on the app-server child,
     // RAW passthrough (the spawn capability is the trust boundary, not the key set — see
-    // connectorLaunchOptions). The key-shape guard admits top-level config keys only (no dotted
-    // paths). The host appends its autonomy defaults (approval_policy, sandbox_mode) and the
+    // connectorLaunchOptions). Only the Windows sandbox selector may use a dotted key.
+    // The host appends its autonomy defaults (approval_policy, sandbox_mode) and the
     // model and effort selectors ONLY for keys the operator didn't set, so an explicit --opt wins.
     // The service tier is the exception: the fast mode and an operator service_tier both choose
     // it, and either winning would run a tier the other asked against, so the mix is refused.
     const overrides: Record<string, unknown> = {};
     let hasOverrides = false;
-    for (const [k, v] of connectorLaunchOptions("codex", opts.launchOptions)) {
+    for (const [k, v] of codexLaunchOptions(opts.launchOptions)) {
       // A `-c` value is TOML text. Scalars render faithfully (`String(v)`); an object/array from
       // a persona's launchOptions mapping would render "[object Object]" — a silently garbled
       // override — so non-scalars are refused (write the TOML inline-table text yourself if you
@@ -339,7 +360,7 @@ export const codexConnector: Connector = {
         );
       // `mcp_servers` is where this agent's own mesh voice is wired up. The host refuses it too,
       // but refusing HERE is what the operator actually sees: at spawn, instead of an agent that
-      // launches and dies. (Dotted keys can't reach this loop — the key grammar rejects `.` — so
+      // launches and dies. (The Windows sandbox selector is the only dotted key that reaches this loop, so
       // a top-level inline table is the shape that would otherwise merge against ours.)
       if (k === "mcp_servers" || k.startsWith("mcp_servers."))
         throw new Error(
@@ -354,7 +375,7 @@ export const codexConnector: Connector = {
     if (tier && "service_tier" in overrides) throw new Error(TIER_CONFLICT);
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
-    if (opts.validateOnly) return { command: "", args: [] };
+    if (opts.validateOnly) return { command: "", args: [], env };
     if (opts.skills) linkCodexSkills(opts, opts.skills.view);
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket

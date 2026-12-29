@@ -1,5 +1,57 @@
 # @cotal-ai/connector-opencode
 
+## 0.249.2
+
+### Patch Changes
+
+- 47d13e7: The first OpenCode 1 agent on a computer gets up to 400 seconds to start, also while OpenCode's server answers nothing. OpenCode 1.19.6 installs its own dependencies first and is silent while it does, so a start that needed more than two minutes was stopped, and the next one began the installation again.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
+## 0.248.0
+
+### Patch Changes
+
+- 5f056ae: An agent can clear old channel posts from its inbox without reading them: `cotal_inbox` with `discard: "history"`, and `channel` for one channel. The answer shows none of them: it says how many were cleared, names up to five of their channels, and counts what still waits. Direct messages, role requests and new posts stay. The agent's start card now counts old posts apart from new messages, for example `unread: 0 new, 200 history`.
+- 2f06b16: An OpenCode 1.x agent goes on when OpenCode closes and reopens its project. OpenCode does that when someone signs in to a provider with `/connect` in the agent's terminal, or when a global setting changes. Until now the agent ended there. OpenCode cancels a turn that was running. The agent reports that turn as failed and goes on with its messages afterwards. A turn that a person or the agent's first prompt started is not repeated.
+- f0fccc2: A `deny` rule in your OpenCode config or a project's now holds for the agents Cotal starts. Until now a launch allowed every tool and overrode it, on OpenCode 1.x and 2.x. Some agents can therefore do less after this update. An `ask` rule in your config or a project's still counts as `allow`, so agents don't stop to ask. One that you give to a single agent, or in `launchOptions.permission`, still asks. OpenCode's helper agents keep their own limits too: `explore` can no longer edit files or use Cotal tools. With `"*": "deny"` as your last rule for all tools in your config or a project's, an agent keeps the four tools it needs to read messages, answer, post and end its turn; name any other tool it should have. In `launchOptions.permission`, or in the rules of a single agent, `"*": "deny"` takes those four too, unless you name them there. `launchOptions.permission` and `askPermissions` work as before. This needs a supported OpenCode: 1.16 or later in 1.x, 2.1.2 or later in 2.x.
+- 16dfc7b: When OpenCode ends while its agent is running, Cotal now says so and says why where it knows: the last line of the agent's boot log under `.cotal/opencode-boot` has OpenCode's exit code, and the reason when the agent ended because OpenCode had unloaded the Cotal plugin. Until now an agent in a terminal left no line at all, and one without a terminal said that OpenCode had ended before the session was ready.
+- 7ff47c7: An agent on OpenCode 2.6.7 no longer ends when your list of OpenCode plugins changes, or when the Cotal plugin's files change while it runs. OpenCode sets its plugins up again then, and the agent goes on in the same session. Until now that worked on OpenCode 2.4.3 and 2.5.1 only; on 2.6.7 the agent left the mesh and ended with exit code 1.
+- f854a18: On Linux and macOS, `cotal setup` installs the OpenCode plugin while another user of the computer has OpenCode open. It asks you to close OpenCode only when one of your own OpenCode programs runs.
+- b7da370: Switching a running OpenCode 1 agent to a model of a provider without a sign-in is now refused, and the answer says what to do. Before, the switch went through and the next turn failed.
+
+## 0.247.0
+
+### Patch Changes
+
+- f831a90: A Codex or OpenCode chat you connected with `cotal_connect` shows as working while it runs a turn. When a turn fails, the roster names the kind of failure, such as a used-up quota or a refused key, until the next turn starts. Until now it always showed as idle.
+
+## 0.246.0
+
+### Patch Changes
+
+- 466435c: A workflow step whose agent's turn failed, such as one the model provider refused, now ends as `blocked` with the reason for Codex and OpenCode agents too. A Codex or OpenCode agent reported such a step as `done`, so the workflow went on as if the work had happened. The same holds for the one task of a `once` helper.
+
+## 0.245.0
+
+### Patch Changes
+
+- b3194c9: The roster names the kind of work an agent does. A Codex agent that runs a command shows "shell command" instead of the command, and an agent that waits for an answer shows "question", "input" or "permission".
+- 74f55da: The condition of a failed turn no longer holds the model provider's own text. It has a fixed sentence, which names the cause when the agent's application reports one, such as "The model provider refused the sign-in (401).". ACP clients show the sentence, and the roster shows the short code, such as `auth`. For a Codex error that is not tried again, an HTTP status from 400 to 599 now decides the code.
+- 7d1eb10: The experimental shared headless host now supports OpenCode 2.6.7 on Linux. It still requires explicit configuration and keeps the existing shared-seat limits.
+- f93b202: A first start of an OpenCode 1 agent can avoid a minute spent waiting for a dependency lock, and it can keep running while OpenCode sets itself up. When you choose only a model for OpenCode 1, Cotal checks it in the starting session before the agent joins, and refuses a model of a provider that OpenCode isn't signed in to.
+- f93b202: On Windows, Cotal now starts the OpenCode program behind the command file that npm installs. Before, the setup check, the list of models and agents started by the background service failed with an OpenCode that came from npm. For agents that a Manager starts, Claude Code, Codex and OpenCode run by their full path. Unless you chose another program, the first one on PATH decides, so a program of the same name in the project folder isn't started instead.
+
 ## 0.244.0
 
 ### Patch Changes

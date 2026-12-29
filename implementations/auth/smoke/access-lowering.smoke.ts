@@ -47,6 +47,7 @@ import { historyLiveCells } from "./_access-history-live.js";
 import { callLiveCells, callRowCells } from "./_access-call-cells.js";
 import { censusCell } from "./_access-call-census.js";
 import { compileCells } from "./_access-compile-cells.js";
+import { cutEffectCells } from "./_cut-effect-cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
   NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
@@ -709,7 +710,7 @@ const L7_SITES: readonly (readonly [string, () => Promise<unknown>])[] = [
 
 await cell("L7 no policy, byte-identical credentials", async ck => {
   const profiles = Object.entries(PROFILE_MINTS);
-  ck.eq("every Profile member has a digest", profiles.length, 54);
+  ck.eq("every Profile member has a digest", profiles.length, 55);
   ck.eq("and every call site", L7_SITES.length, 13);
   const digests = new Map<string, string>();
   const put = (key: string, first: string, again: string): void => {
@@ -729,9 +730,9 @@ await cell("L7 no policy, byte-identical credentials", async ck => {
   for (const line of lines) console.log(`    L7 ${line}`);
   console.log(`    L7 ordered sha256 ${sha(lines)}`);
   console.log(`    L7 checked ${lines.length + 1} digests`);
-  ck.eq("54 profiles, 13 sites", lines.length, 67);
+  ck.eq("55 profiles, 13 sites", lines.length, 68);
   const recorded = new Map(L7_RECORDED.map(({ key, digest }): [string, string] => [key, digest]));
-  ck.eq("the recorded table holds 67 distinct keys", recorded.size, 67);
+  ck.eq("the recorded table holds 68 distinct keys", recorded.size, 68);
   const diff = keyedDiff(recorded, digests);
   for (const key of diff.different) console.log(`    L7 different: ${key}`);
   ck.eq("no recorded key is missing", diff.missing, []);
@@ -769,5 +770,6 @@ await historyRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, opt
 await callRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
 await censusCell(cell);
 await compileCells(cell);
+await cutEffectCells(cell);
 
 finish();

@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { CommandEntry, CommandTarget, ModelChoice, SetModelOutput } from "@cotal-ai/core";
+import { reportedCondition, type CommandEntry, type CommandTarget, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
-import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
+import { claudeFailure } from "./failure-condition.js";
+import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
@@ -11,7 +12,10 @@ import { structuredSkills } from "./structured-skills.js";
 const ACK_MS = 8_000;
 const TERMINAL_MS = 8_000;
 const COMPACT_MS = 90_000;
+/** What the messages of one turn may add up to. A larger message gets a turn of its own. */
 const INBOX_MAX_CHARS = 16_000;
+/** Whether Claude Code's input takes a text. The rest of its frame stays far under 1 KB. */
+const fitsFrame = (text: string): boolean => Buffer.byteLength(JSON.stringify(text)) <= STRUCTURED_FRAME_BYTES - 1_024;
 const MAX_CHECKPOINT_INPUTS = 256;
 type Frame = Record<string, unknown>;
 type Compact = { manual: boolean; finish(output: string | undefined): void };
@@ -28,10 +32,20 @@ type Turn = {
   interrupted: boolean;
   ack: { resolve(): void; reject(error: Error): void };
   timer?: NodeJS.Timeout;
-  /** Claude Code's own words for a turn that failed. */
-  failure?: string;
+  /** Claude Code's name for a refused model call, on the answer it writes in the call's place. */
+  refusal?: unknown;
+  /** Why the turn failed, or why Claude Code is trying a call again. */
+  condition?: ReturnType<typeof reportedCondition>;
   stopped?: () => void;
 };
+
+/** Whether this frame says that Claude Code took the message. It reports the message as `started` at once.
+ *  The copy of the message that it writes too comes only when the model's first answer begins, which can
+ *  take minutes. */
+function took(frame: Frame, uuid: string): boolean {
+  return frame.type === "command_lifecycle" ? frame.command_uuid === uuid && frame.state === "started"
+    : frame.type === "user" && frame.uuid === uuid && frame.isReplay === true;
+}
 
 /** Exactly one native foreground turn, including the interval between stop ack and terminal. */
 export class StructuredSeat implements CommandDispatcher {
@@ -226,14 +240,22 @@ export class StructuredSeat implements CommandDispatcher {
       target.compact.manual = true;
       return;
     }
-    if (frame.type === "user" && frame.uuid === target.uuid && frame.isReplay === true && !target.acknowledged) {
+    // Claude Code has the message, and starts it when a turn that it runs of its own ends.
+    if (frame.type === "command_lifecycle" && frame.command_uuid === target.uuid && frame.state === "queued") {
+      clearTimeout(target.timer);
+      return;
+    }
+    if (!target.acknowledged && took(frame, target.uuid)) {
       this.accept(target);
       return;
     }
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
-    if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
-    if (frame.is_error === true && typeof frame.result === "string") target.failure = frame.result.trim() || undefined;
+    if (frame.type !== "result") {
+      this.progress(target, frame);
+      target.event?.frame(frame, this.agent.config.reasoningEvents === true);
+      return;
+    }
     if (target.compact && frame.local_command !== "compact") return;
     if (typeof frame.uuid === "string") {
       if (this.terminals.has(frame.uuid)) return;
@@ -242,7 +264,26 @@ export class StructuredSeat implements CommandDispatcher {
     }
     target.terminal = true;
     if (target.interrupted) target.stopped?.();
-    else this.finish(target, frame.subtype === "success" && frame.is_error !== true ? "success" : "failed");
+    else if (frame.subtype === "success" && frame.is_error !== true) this.finish(target, "success");
+    else {
+      this.explain(target, claudeFailure(target.refusal, frame.api_error_status));
+      this.finish(target, "failed");
+    }
+  }
+
+  /** A model call the provider refused, from the frames Claude Code writes while the turn runs: each
+   *  time it tries again, and the answer that ends the trying. */
+  private progress(target: Turn, frame: Frame): void {
+    if (frame.type === "system" && frame.subtype === "api_retry") this.explain(target, reportedCondition("retrying", { source: frame.error, status: frame.error_status }));
+    else if (frame.type === "assistant" && frame.error !== undefined) target.refusal = frame.error;
+    else if (target.condition && (frame.type === "assistant" || frame.type === "stream_event")) this.explain(target, undefined);
+  }
+
+  /** Presence keeps conditions and statuses in the order they were written, so one written before the
+   *  turn's end is there when the seat reads `idle`. */
+  private explain(target: Turn, condition: Turn["condition"]): void {
+    target.condition = condition;
+    void this.agent.setCondition(condition ?? null).catch(() => {});
   }
 
   close(): void {
@@ -317,8 +358,9 @@ export class StructuredSeat implements CommandDispatcher {
       this.nativeChanged();
     }
     if (!this.dead) {
+      if (target.condition && outcome !== "failed") this.explain(target, undefined);
       // A turn that did not end well yields its run turns blocked with the reason, not done.
-      const why = outcome === "success" ? undefined : outcome === "interrupted" ? "The turn was stopped." : target.failure ?? "Claude Code ended the turn with an error.";
+      const why = outcome === "success" ? undefined : outcome === "interrupted" ? "The turn was stopped." : target.condition?.message ?? "Claude Code ended the turn with an error.";
       this.ending = true;
       void this.agent.setStatus("idle", undefined, why).catch(() => {}).finally(() => { this.ending = false; this.kick(); });
     }
@@ -340,19 +382,31 @@ export class StructuredSeat implements CommandDispatcher {
     await this.skills?.beforeTurn();
     if (this.first !== undefined && !await this.startFirst()) return false;
     if (this.turnState || this.dead || (!this.pullHint && !this.agent.pendingWake())) return false;
+    let behind = false;
     const items = await this.agent.takeChosen("automatic", (pending) => {
       const fitting: InboxItem[] = [];
       for (const item of pending) {
         const text = formatInjection([...fitting, item]);
-        if (text && text.length <= INBOX_MAX_CHARS) fitting.push(item);
+        if (!text) continue;
+        if (text.length > INBOX_MAX_CHARS) {
+          // One that Claude Code's input cannot take at all stays queued, and nothing waits for it.
+          if (!fitsFrame(formatInjection([item]) ?? "")) continue;
+          // It goes alone, after the smaller messages before it and the run turns, and everything behind it waits too.
+          behind = fitting.length > 0 || this.agent.peekPendingTurns() !== undefined;
+          if (behind) break;
+        }
+        fitting.push(item);
       }
       return fitting;
     });
-    // Read once nothing is waited for any more: a run turn can end or pass its deadline during the wait above.
-    const turns = this.agent.peekPendingTurns();
+    const messages = formatInjection(items) ?? "";
+    // Read once nothing is waited for any more: a run turn can come, end or pass its deadline during the wait above.
+    // A large message that was taken goes now, alone, so a run turn that came meanwhile has the next turn.
+    const turns = messages.length > INBOX_MAX_CHARS ? undefined : this.agent.peekPendingTurns();
     const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
-    const text = [turns?.text, formatInjection(items), hint].filter(Boolean).join("\n\n");
-    if (!text || this.turnState || this.dead) return false;
+    const text = [turns?.text, messages, hint].filter(Boolean).join("\n\n");
+    // What a large message waited for can be gone by now. Nothing else would ask for it again.
+    if (!text || this.turnState || this.dead) return behind;
     const keys = items.map((item) => item.recvKey);
     if (!this.agent.holdInFlight(keys)) return false;
     // A once task is handed over at most once, so its permit is taken right before the send.

@@ -29,7 +29,7 @@
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
 import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, newShareHoldKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, newShareHoldKey, parseAttachmentKey, principalDigestKey, shareRef } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
@@ -75,7 +75,7 @@ async function live<T>(kv: IndexRows, key: string): Promise<{ value: T; revision
 /** Delete the index row of an attachment at `revision`, unless an attachment stands in its place when the delete
  *  lands, or a value that cannot be read. An index row written since belongs to an attachment being made, and stays.
  *  `read` reads the latest message of one key. */
-export async function dropIndexRow(attach: IndexRows, read: (key: string) => Promise<IndexEntry | null | undefined>, place: string, digest: string, revision: number, guard: () => void): Promise<void> {
+export async function dropIndexRow(attach: IndexRows, read: (key: string) => Promise<IndexEntry | null | undefined>, place: string, digest: string, revision: number, guard: () => void | Promise<void>): Promise<void> {
   const only = async () => {
     const e = await read(attachmentKey(place, digest)) ?? undefined;
     return !isStored(e) || (e.operation === "PUT" && e.json<AttachmentRow>().state === "expired");
@@ -127,11 +127,17 @@ export async function attachedFrom(attach: IndexRows, digest: string, reservatio
   return found.some((e) => e.operation === "REFUSED") ? undefined : false;
 }
 
+/** The shares of `digest` that this service wrote, ended ones included, by a scan on `attach`. More than `atMost`
+ *  records under the digest throw `TooManyIndexRows`, so an answer is never a part of them. */
+export async function sharesOf(attach: IndexRows, digest: string, atMost: number): Promise<{ ref: string; row: AttachmentRow }[]> {
+  return (await attach.live(digestSharesFilter(digest), { atMost })).map((e) => ({ ref: shareRef(parseAttachmentKey(e.key).place), row: e.json<AttachmentRow>() }));
+}
+
 /** The revisions of an attachment this service wrote: its row's and its index row's. */
 export interface Attached { row: number; index: number }
 
 /** Called immediately before one write; throws to stop it. */
-export type WriteGuard = (what: string) => void;
+export type WriteGuard = (what: string) => void | Promise<void>;
 
 /** The index stores over one `artifact-data` connection's three bound handles. */
 export class ArtifactIndex {
@@ -254,7 +260,7 @@ export class ArtifactIndex {
   }
 
   /** {@link dropIndexRow}, where there was one. */
-  async dropIndexRow(place: string, digest: string, revision: number | undefined, guard: () => void): Promise<void> {
+  async dropIndexRow(place: string, digest: string, revision: number | undefined, guard: () => void | Promise<void>): Promise<void> {
     if (revision !== undefined) await dropIndexRow(this.kv.attach, (key) => this.kv.attach.get(key), place, digest, revision, guard);
   }
 

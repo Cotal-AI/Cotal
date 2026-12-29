@@ -63,6 +63,14 @@ const relayStub: Connector = {
   kind: "connector", name: "once-stub", requires: ["node"], supportsPrompt: true, supportsTurnRelay: true,
   buildLaunch: (o): LaunchSpec => { kickoffs.set(o.name, o.prompt); return { command: "node", args: [STUB], env: envFor(o) }; },
 };
+const providerFailureSeat = (line: "1x" | "2x"): Connector => ({
+  ...relayStub, name: `once-provider-${line}`,
+  buildLaunch: (o) => ({
+    command: process.execPath,
+    args: ["--import", import.meta.resolve("tsx"), join(repoRoot, "extensions/connector-opencode/smoke/_once-provider-failure-seat.ts"), line],
+    env: { ...envFor(o), COTAL_WORKSPACE_ROOT: workspaceRoot, ...(o.acceptedToken ? { COTAL_ACCEPTED_TOKEN: o.acceptedToken } : {}) },
+  }),
+});
 // Joins presence only after a delay, so a deadline can elapse before the readiness verdict.
 const lateStub: Connector = {
   kind: "connector", name: "once-late-stub", requires: ["node"], supportsPrompt: true, supportsTurnRelay: true,
@@ -134,7 +142,7 @@ const confirmStub: Connector = {
     confirm: "LOAD THE CHANNEL", confirmNotice: "THE CHANNEL IS LIVE", confirmReady: ["input ready"],
   }),
 };
-for (const c of [relayStub, lateStub, silentStub, noRelayStub, retireStub, slowRetireStub, confirmStub]) registry.register(c);
+for (const c of [relayStub, lateStub, silentStub, noRelayStub, retireStub, slowRetireStub, confirmStub, providerFailureSeat("1x"), providerFailureSeat("2x")]) registry.register(c);
 
 let manager: Manager | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
@@ -295,6 +303,17 @@ try {
   check("the spawn goal keeps its succeeded outcome: the once stop never cancels it", (await readGoalResult(actx, refOf(s1.id)))?.state === "succeeded");
   const read1 = await call("goal-result", { goalId: s1.once!.goalId });
   check("the spawner reads the task's outcome with goal-result", read1.ok === true && (read1.data as { result?: { state?: string } } | undefined)?.result?.state === "succeeded", read1);
+
+  for (const line of ["1x", "2x"]) {
+    const spawn = await spawnOnce({ agent: `once-provider-${line}`, prompt: "hit the provider concurrency limit", once: {} });
+    const task = spawn.once && await resultOf(spawn.once.goalId, 20_000);
+    const answer = task?.data as { status?: string; note?: string } | undefined;
+    check(`OpenCode ${line}: a provider failure after confirmed handoff records a blocked once task`,
+      spawn.terminal?.state === "succeeded" && task?.state === "succeeded" && answer?.status === "blocked" && typeof answer.note === "string" && answer.note.length > 0,
+      { spawn: spawn.terminal?.state, task: task?.state, answer });
+    check(`OpenCode ${line}: the Manager stops that once seat and clears its debt`,
+      spawn.name !== undefined && spawn.seat !== undefined && spawn.once !== undefined && await gone(spawn.name, spawn.seat.handle) && await debtCleared(spawn.once.goalId));
+  }
 
   console.log("\n5. the deadline: a task nobody yields fails `turn-deadline` and its seat is stopped");
   const s2 = await spawnOnce({ prompt: "never answered", once: { deadlineMs: 4_000 } });
@@ -599,7 +618,7 @@ try {
   await broker.stop().catch(() => {});
 }
 
-const EXPECTED_CELLS = 78;
+const EXPECTED_CELLS = 82;
 console.log(`\n${fail === 0 && pass === EXPECTED_CELLS ? "SPAWN ONCE SMOKE OK ✅" : "SPAWN ONCE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);

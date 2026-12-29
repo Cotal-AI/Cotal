@@ -48,6 +48,9 @@ interface Options {
   /** What a compaction beneath the mod comes to. A throw fails it. */
   compacted?: () => SessionCompactResult | Promise<SessionCompactResult>
   model?: string
+  session?: () => string
+  modelState?: { session: string; model?: string; effort?: string }
+  refuseModelState?: boolean
   /** The prompt the session is on, read at each call. */
   promptId?: () => string
   /** Claude refuses the mod's rows with this reason. */
@@ -73,7 +76,7 @@ function seat(on: On, options: Options = {}) {
   on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
     ? { value: JSON.stringify({ mcpServers: { cotal: { command: options.node ?? 'node' } } }) }
     : options.nativeBinding ? { value: JSON.stringify({ argv: [options.node ?? 'node'] }) } : { deny: 'this test has no CLI record' })
-  on('session.id', () => ({ value: 'sdk-session' }))
+  on('session.id', () => ({ value: options.session?.() ?? 'sdk-session' }))
   on('ui.log', ($, e) => {
     record.logs.push(String((e as { text?: unknown }).text ?? ''))
     return { value: undefined }
@@ -98,6 +101,13 @@ function seat(on: On, options: Options = {}) {
   on('session.start', () => ({ cwd: '/work' }))
   on('session.version', () => ({ value: { version: options.version ?? '2.1.330' } }))
   on('state.get', { plugin: 'engine' }, ($, e) => ({ value: { value: options.engine?.[e.key], version: options.engine ? 1 : 0 } }))
+  let modelState = options.modelState
+  on('state.get', { plugin: 'cotal', key: 'modelSwitch' }, () => ({ value: { value: modelState, version: modelState ? 1 : 0 } }))
+  on('state.set', { plugin: 'cotal', key: 'modelSwitch' }, ($, e) => {
+    if (options.refuseModelState) return { deny: 'state unavailable' }
+    modelState = e.value as typeof modelState
+    return { value: undefined }
+  })
   on('process.spawn', async function* ($, e) {
     if (e.argv.includes('--native')) await new Promise<void>(() => {})
     record.reader.push([...e.argv])
@@ -1120,17 +1130,63 @@ describe('rewind', () => {
 })
 
 describe('model', () => {
-  test('a switch applies from the next main turn, at every step, and the running turn keeps its model', async ($, on) => {
+  test('an effort-only switch leaves the native model of each request alone', async ($, on) => {
+    let session = 'sdk-session'
+    const { ask, record } = seat(on, { session: () => session, model: 'sonnet' })
+    await start($)
+    await step($, 't0')
+    expect(await ask({ op: 'model', effort: 'medium' })).toEqual({ id: 'r1', op: 'model', model: 'sonnet', effort: 'medium' })
+    await step($, 't0')
+    await step($, 't0', 'a1')
+    session = 'another-session'
+    await step($, 't2')
+    expect(record.steps).toEqual([
+      ['t0', 'main', 'claude-opus-5-5', 'high'], ['t0', 'main', 'claude-opus-5-5', 'medium'],
+      ['t0', 'a1', 'claude-opus-5-5', 'high'], ['t2', 'main', 'claude-opus-5-5', 'high'],
+    ])
+  })
+  for (const command of ['model', 'effort']) {
+    test(`a local /${command} clears an effort-only override`, async ($, on) => {
+      const { ask, record } = seat(on, { model: 'sonnet' })
+      await start($)
+      await ask({ op: 'model', effort: 'medium' })
+      await step($, 't1')
+      await $.command.run({ command, args: command === 'model' ? 'sonnet' : 'high', origin: { kind: 'composer' }, presentation: PRESENTATION })
+      await step($, 't1')
+      expect(record.steps).toEqual([['t1', 'main', 'claude-opus-5-5', 'medium'], ['t1', 'main', 'claude-opus-5-5', 'high']])
+    })
+  }
+  test('a switch applies at the next main request, including in the turn already running', async ($, on) => {
     const { ask, record } = seat(on)
     await start($)
     await $.turn.start({ text: 'hi', turnId: 't1' })
+    await step($, 't1')
     expect(await ask({ op: 'model', model: 'haiku', effort: 'low' })).toEqual({ id: 'r1', op: 'model', model: 'haiku', effort: 'low' })
     await step($, 't1')
     await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: false, reason: 'answer' })
     await $.turn.start({ text: 'again', turnId: 't2' })
     await step($, 't2')
     await step($, 't2')
-    expect(record.steps).toEqual([['t1', 'main', 'claude-opus-5-5', 'high'], ['t2', 'main', 'haiku', 'low'], ['t2', 'main', 'haiku', 'low']])
+    expect(record.steps).toEqual([['t1', 'main', 'claude-opus-5-5', 'high'], ['t1', 'main', 'haiku', 'low'], ['t2', 'main', 'haiku', 'low'], ['t2', 'main', 'haiku', 'low']])
+  })
+  test('a fresh mod reads a saved switch only for its own session', async ($, on) => {
+    let session = 'sdk-session'
+    const { record } = seat(on, { session: () => session, modelState: { session, model: 'haiku', effort: 'low' } })
+    await start($)
+    await $.turn.start({ text: 'first', turnId: 't1' })
+    await step($, 't1')
+    session = 'another-session'
+    await $.turn.start({ text: 'second', turnId: 't2' })
+    await step($, 't2')
+    expect(record.steps).toEqual([['t1', 'main', 'haiku', 'low'], ['t2', 'main', 'claude-opus-5-5', 'high']])
+  })
+  test('a model switch whose saved state write refuses leaves the previous selection in force', async ($, on) => {
+    const { ask, record } = seat(on, { modelState: { session: 'sdk-session', model: 'haiku', effort: 'low' }, refuseModelState: true })
+    await start($)
+    expect(await ask({ op: 'model', model: 'sonnet' })).toMatchObject({ op: 'error' })
+    await $.turn.start({ text: 'first', turnId: 't1' })
+    await step($, 't1')
+    expect(record.steps).toEqual([['t1', 'main', 'haiku', 'low']])
   })
   test('a subagent\'s steps keep the model Claude picks', async ($, on) => {
     const { ask, record } = seat(on)
@@ -1143,12 +1199,15 @@ describe('model', () => {
     expect(record.steps).toEqual([['t2', 'a1', 'claude-opus-5-5', 'high'], ['t1', 'main', 'haiku', 'high']])
   })
   test('an effort alone keeps the model in force, and a model alone drops a switched effort', async ($, on) => {
-    const { ask } = seat(on, { model: 'sonnet' })
+    const { ask, record } = seat(on, { model: 'sonnet' })
     await start($)
     expect(await ask({ op: 'model', effort: 'low' })).toEqual({ id: 'r1', op: 'model', model: 'sonnet', effort: 'low' })
     expect(await ask({ op: 'model', model: 'haiku', effort: 'max' })).toEqual({ id: 'r2', op: 'model', model: 'haiku', effort: 'max' })
     expect(await ask({ op: 'model', effort: 'medium' })).toEqual({ id: 'r3', op: 'model', model: 'haiku', effort: 'medium' })
+    await step($, 't1')
     expect(await ask({ op: 'model', model: 'opus' })).toEqual({ id: 'r4', op: 'model', model: 'opus' })
+    await step($, 't1')
+    expect(record.steps).toEqual([['t1', 'main', 'haiku', 'medium'], ['t1', 'main', 'opus', 'high']])
   })
   test('a /model run at the seat ends the switch from the next turn', async ($, on) => {
     const { ask, record } = seat(on)

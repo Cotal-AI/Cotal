@@ -11,7 +11,9 @@
  * bucket). The KEY GRAMMAR + row parsers stay in `lifecycle-state.ts`; this module is the CAS
  * operations over them.
  */
-import { scanKvEntries, walkKvLatest } from "./kv-scan.js";
+import { nextKvEntry, scanKvEntries, walkKvLatest } from "./kv-scan.js";
+import { ARTIFACTS_ENDPOINT } from "./artifacts-contract.js";
+import { EP_AUTH_MARKER_TTL_MS } from "./endpoint-binding.js";
 import { contractDigest } from "./canonical.js";
 import { Bucket } from "@nats-io/kv/internal";
 import { familyCopyServerId, familyWitness, readEndpointFamilyCopy, type EndpointFamilyCopy, type EndpointFamilyCopyStore, type EndpointFamilyRead, type FamilyEntry } from "./endpoint-family-copy.js";
@@ -21,11 +23,60 @@ import type { KV, KvEntry } from "@nats-io/kv";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { isCasLoss as isRawCasLoss, writeRefusal } from "./endpoint-records.js";
 import { assertLifecycleToken } from "./endpoint-subjects.js";
-import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
+import { ARTIFACTS_SERVE_DEADLINE_KEY, epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
 import type { EpGateState, EpGateSuccessor, EpIssuanceGate, EpServeLedgerRow } from "./endpoint-service.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+export type ArtifactsServeDeadline = number | "none";
+export interface ArtifactsServeDeadlineState { revision: number; serveUntil: ArtifactsServeDeadline }
+export const ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS = 5;
+
+function deadlineBytes(serveUntil: ArtifactsServeDeadline): Uint8Array {
+  if (serveUntil !== "none" && (!Number.isSafeInteger(serveUntil) || serveUntil <= 0))
+    throw new EpEnvelopeError("bad-request", "artifacts serveUntil must be a positive whole Unix second or none");
+  return enc.encode(JSON.stringify({ serveUntil }));
+}
+
+export function parseArtifactsServeDeadline(bytes: Uint8Array): ArtifactsServeDeadline {
+  let row: unknown;
+  try { row = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { /* refused below, as every other shape */ }
+  if (!row || typeof row !== "object" || Object.keys(row).length !== 1 || !("serveUntil" in row) ||
+      (row.serveUntil !== "none" && (typeof row.serveUntil !== "number" || !Number.isSafeInteger(row.serveUntil) || row.serveUntil <= 0)))
+    throw new EpEnvelopeError("failed-precondition", "artifacts serve deadline is malformed");
+  return row.serveUntil;
+}
+
+export async function readArtifactsServeDeadline(kv: KV): Promise<ArtifactsServeDeadlineState> {
+  const entry = await kv.get(ARTIFACTS_SERVE_DEADLINE_KEY);
+  if (!entry) return { revision: 0, serveUntil: "none" };
+  if (entry.operation !== "PUT") throw new EpEnvelopeError("failed-precondition", "artifacts serve deadline is deleted, not absent");
+  return { revision: entry.revision, serveUntil: parseArtifactsServeDeadline(entry.value) };
+}
+
+/** First registration records what the host gave it, a deadline or "none", without replacing any existing policy. It is recorded
+ *  before anything is registered, so a registration that was given a deadline and breaks off leaves that deadline. */
+export async function initializeArtifactsServeDeadline(kv: KV, serveUntil: ArtifactsServeDeadline): Promise<ArtifactsServeDeadlineState> {
+  try {
+    await kv.put(ARTIFACTS_SERVE_DEADLINE_KEY, deadlineBytes(serveUntil), { previousSeq: 0 });
+  } catch (error) {
+    if (!isRawCasLoss(error)) throw error;
+  }
+  const policy = await readArtifactsServeDeadline(kv);
+  if (!policy.revision) throw new EpEnvelopeError("failed-precondition", "artifacts deadline initialization did not read back");
+  return policy;
+}
+
+/** Mark the gate before changing policy; any crash between the two leaves it fail-closed. */
+export async function markArtifactsDeadlineGate(kv: KV, instanceId: string): Promise<void> {
+  const key = epgateKey("artifacts", instanceId);
+  const current = await readEndpointGate(kv, key);
+  if (!current || current.row.state !== "open" || current.row.authorityFamily !== undefined)
+    throw new EpEnvelopeError("failed-precondition", "artifacts deadline requires an open daemon registration gate");
+  if (current.row.deadlinePolicy === true) return;
+  await kv.update(key, enc.encode(JSON.stringify({ ...current.row, deadlinePolicy: true })), current.revision);
+}
 
 /** Create a credential-ledger row CREATE-ONLY, idempotent iff BYTE-IDENTICAL: staging a key that
  *  already exists succeeds only when the stored bytes match (a retry of the SAME issuance), and
@@ -101,13 +152,14 @@ export async function recordLedgerRowKey(kv: KV, key: string, credentialKey: str
 
 /** Read and parse the endpoint gate at `key`: `null` when absent, and a DEL marker THROWS. The one
  *  read of an `epgate` row in this module, so the mint fence, the registration barrier and the
- *  generation reader cannot refuse or parse the key two ways. */
-async function readEndpointGate(kv: KV, key: string): Promise<{ row: EndpointGateRow; revision: number } | null> {
+ *  generation reader cannot refuse or parse the key two ways. `writtenAt` is the broker's clock at the
+ *  row's last write, in seconds. */
+async function readEndpointGate(kv: KV, key: string): Promise<{ row: EndpointGateRow; revision: number; writtenAt: number } | null> {
   const entry = await kv.get(key);
   if (!entry) return null;
   if (entry.operation !== "PUT")
     throw new EpEnvelopeError("failed-precondition", `the endpoint gate ${key} carries a ${entry.operation} marker; a gate is never deleted (corruption, not absence, SPEC 13.12)`);
-  return { row: parseEndpointGate(entry.value, key), revision: entry.revision };
+  return { row: parseEndpointGate(entry.value, key), revision: entry.revision, writtenAt: Math.floor(entry.created.getTime() / 1000) };
 }
 
 /** The endpoint gate as the `EpGateState` both {@link EpIssuanceGate.observe} and
@@ -152,10 +204,13 @@ export async function readEndpointGateGeneration(
  *  and the manager's endpoint-serve wiring drive ONE fence; the auth `kvServeIssuanceGate` wraps
  *  this by unwrapping its branded `SessionAuthStore` to `(kv, space)`. `space` is carried on the
  *  observed gate for the core mint's space-bond defense (the KV IS the space bucket). */
-export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: string; instanceId: string }): EpIssuanceGate {
+export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: string; instanceId: string;
+  artifactsDeadline?: ArtifactsServeDeadlineState & { replacement?: ArtifactsServeDeadline } }): EpIssuanceGate {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
   const key = epgateKey(endpoint, instanceId);
+  let stagedExpiry: number | undefined;
+  const deadline = args.artifactsDeadline;
   return {
     // No gate => null, and the core mint refuses a null observe (fails closed). The state carries
     // the registered serving principal, so the core mint fence binds the minted owner.actor to it
@@ -168,6 +223,7 @@ export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: str
         throw new EpEnvelopeError("failed-precondition", `the staged serve row names ${row.endpoint}/${row.lifecycleUid} but this gate serves ${endpoint}/${instanceId}; a row never crosses families (SPEC 13.1)`);
       if (typeof row.exp !== "number")
         throw new EpEnvelopeError("failed-precondition", `the staged serve row for ${endpoint}/${instanceId} carries no expiry; the normative ledger row requires one (SPEC 13.1)`);
+      stagedExpiry = row.exp;
       const current = await readEndpointGate(kv, key);
       if (current?.row.serviceAuthority && (current.row.state !== "open"
         || !current.row.serviceAuthority.activationIssued
@@ -208,15 +264,33 @@ export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: str
       if (!entry || entry.operation !== "PUT" || entry.revision !== expectedRevision) return false;
       const current = parseEndpointGate(entry.value, key);
       if (current.state !== "open") return false;
+      const policy = endpoint === "artifacts" ? await readArtifactsServeDeadline(kv) : undefined;
+      if (deadline && (!policy || policy.revision !== deadline.revision))
+        throw new EpEnvelopeError("conflict", "artifacts serve deadline revision changed; no credential released");
+      if (current.deadlinePolicy && !policy?.revision && deadline?.replacement === undefined)
+        throw new EpEnvelopeError("failed-precondition", "artifacts serve deadline is missing from its marked registration");
+      const effective = deadline?.replacement ?? policy?.serveUntil;
+      if (typeof effective === "number" && (stagedExpiry === undefined || stagedExpiry > effective - ARTIFACTS_SERVE_DEADLINE_MARGIN_SECONDS || stagedExpiry * 1000 <= Date.now()))
+        throw new EpEnvelopeError("expired", "artifacts serving credential exceeds or has reached its deadline");
       if (current.serviceAuthority && (!current.serviceAuthority.activationIssued
         || !serviceGateApprovalLive(current.serviceAuthority, Math.floor(Date.now() / 1000)))) return false;
       try {
         await kv.update(key, entry.value, expectedRevision);
-        return true;
       } catch (e) {
         if (isRawCasLoss(e)) return false; // a barrier froze/reopened since observation; the mint loses
         throw writeRefusal(e, key, `the serve-issuance gate touch for ${key} is ambiguous; the mint fails closed (SPEC 13.1)`);
       }
+      if (policy && deadline?.replacement !== undefined) {
+        try {
+          await kv.put(ARTIFACTS_SERVE_DEADLINE_KEY, deadlineBytes(effective!), { previousSeq: policy.revision });
+        } catch (e) {
+          if (isRawCasLoss(e)) throw new EpEnvelopeError("conflict", "artifacts serve deadline revision changed; no credential released");
+          throw writeRefusal(e, ARTIFACTS_SERVE_DEADLINE_KEY, "artifacts deadline CAS did not settle; no credential released");
+        }
+      } else if (policy && (await readArtifactsServeDeadline(kv)).revision !== policy.revision) {
+        throw new EpEnvelopeError("conflict", "artifacts deadline changed during issuance; no credential released");
+      }
+      return true;
     },
     revoke: async (row: EpServeLedgerRow) => {
       // `revoke` runs ONLY after a successful `stage` (finalizeServeIssuance's non-win cleanup), so
@@ -317,6 +391,40 @@ export async function commitSiblingIssuance(
     pin = now.revision; // a concurrent sibling mint's identical-bytes touch; re-pin and retry
   }
   return refuse(`the issuance gate for "${at}" stayed contended across every retry; this mint released nothing (SPEC 13.1)`, "unavailable");
+}
+
+/** How long a credential row of the `artifacts` endpoint stays after its credential expired (SPEC 13.1). That endpoint's
+ *  credentials can live minutes, so its family would otherwise grow with every renewal for the life of the space. The age
+ *  is measured by the broker's clock at the gate's last write, a mint or a freeze, never by the host's: a credential the
+ *  broker still accepts must stay in the barrier. */
+const ARTIFACTS_ROW_RETENTION_SECONDS = 24 * 60 * 60;
+/** A barrier leaves such a row out one hour before a mint may remove it, so no barrier holds a row that goes under it. */
+const ARTIFACTS_ROW_BARRIER_SECONDS = ARTIFACTS_ROW_RETENTION_SECONDS - 60 * 60;
+
+/** Remove an instance's `artifacts` credential rows whose retention has passed, oldest written first and at most `limit`,
+ *  and say how many went. It stops at the first row that is not due, so one behind it that expired earlier waits for a later
+ *  mint. Every mint calls it, so a family that grew before is worked off over the next mints. The row is the only index to
+ *  what a host keeps for the row's key, so `release` runs before the row goes; a key it holds back keeps its row and does
+ *  not count, so held rows cannot keep the later ones. */
+export async function removeExpiredArtifactsRows(kv: KV, instanceId: string, release: (credentialKey: string) => Promise<boolean>,
+  limit = 32): Promise<number> {
+  const gate = await readEndpointGate(kv, epgateKey(ARTIFACTS_ENDPOINT, instanceId));
+  if (gate === null) return 0;
+  const family = `${epcredFamilyPrefix(ARTIFACTS_ENDPOINT, instanceId)}.>`;
+  let removed = 0;
+  for (let from = 1; removed < limit;) {
+    const entry = await nextKvEntry(kv, family, from);
+    if (entry === null) break;
+    from = entry.revision + 1;
+    if (entry.operation !== "PUT") continue;
+    const row = parseLedgerRow(entry.value, entry.key);
+    if (row.exp + ARTIFACTS_ROW_RETENTION_SECONDS >= gate.writtenAt) break;
+    if ((await kv.get(entry.key))?.revision !== entry.revision) continue; // a bucket may keep older revisions: the current one decides
+    if (row.credentialKey !== undefined && !(await release(row.credentialKey))) continue;
+    await kv.purge(entry.key, { previousSeq: entry.revision, ttl: `${EP_AUTH_MARKER_TTL_MS / 1000}s` });
+    removed++;
+  }
+  return removed;
 }
 
 export async function loadEndpointRepairCursor(
@@ -457,12 +565,12 @@ function barrierLedgerRow(led: CredentialLedgerRow, endpoint: string, instanceId
   };
 }
 
-async function enumerateEndpointFamily(kv: KV, coords: { endpoint: string; instanceId: string }, active: Map<string, FamilyEntry>,
+async function enumerateEndpointFamily(kv: KV, coords: { endpoint: string; instanceId: string; gateWrittenAt: number }, active: Map<string, FamilyEntry>,
   onProgress: Parameters<import("./endpoint-service.js").EpIssuanceBarrier["enumerate"]>[0],
   cache?: { store: EndpointFamilyCopyStore; freezeToken: number },
   onRead?: (read: EndpointFamilyRead) => void,
 ): Promise<{ rows: EpServeLedgerRow[]; copy?: Omit<EndpointFamilyCopy, "witness"> }> {
-  const { endpoint, instanceId } = coords;
+  const { endpoint, instanceId, gateWrittenAt } = coords;
   const prefix = `${epcredFamilyPrefix(endpoint, instanceId)}.`;
   const serverId = cache && kv instanceof Bucket ? familyCopyServerId(kv) : undefined;
   const warm = cache && serverId && kv instanceof Bucket
@@ -477,6 +585,7 @@ async function enumerateEndpointFamily(kv: KV, coords: { endpoint: string; insta
   for (const entry of entries) {
     if (!entry.key.startsWith(prefix) || entry.operation === "DEL" || entry.operation === "PURGE") continue;
     const led = parseLedgerRow(entry.value, entry.key);
+    if (endpoint === ARTIFACTS_ENDPOINT && led.exp + ARTIFACTS_ROW_BARRIER_SECONDS < gateWrittenAt) continue;
     if (warm && entry.revision <= warm.through) fromCopy++;
     if (led.state === "active") active.set(entry.key, entry);
     rows.push(barrierLedgerRow(led, endpoint, instanceId));
@@ -582,7 +691,7 @@ export function endpointRegistrationBarrier(
       }
       const cache = current?.row.state === "frozen" && current.row.op.kind === "registration" && current.row.op.opId === opId && args.familyCopy
         ? { store: args.familyCopy, freezeToken: current.revision } : undefined;
-      const { rows, copy } = await enumerateEndpointFamily(kv, { endpoint, instanceId }, enumerated, onProgress, cache, args.onFamilyReadComplete);
+      const { rows, copy } = await enumerateEndpointFamily(kv, { endpoint, instanceId, gateWrittenAt: current?.writtenAt ?? 0 }, enumerated, onProgress, cache, args.onFamilyReadComplete);
       if (cache && copy) pendingCopy = { freezeToken: cache.freezeToken, copy };
       return rows;
     },

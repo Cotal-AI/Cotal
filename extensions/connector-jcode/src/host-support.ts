@@ -7,11 +7,11 @@ import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError } from "@1jehuang/jcode-sdk";
-import { hardenPrivate, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
+import { hardenPrivate, reportedCondition, type PresenceCondition, type PresenceConditionCode } from "@cotal-ai/core";
 import { jcodeSeatHome } from "./session-fork.js";
 import { JcodeProjectMcpConfig, PROJECT_MCP_FILES, writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
-import { GATEWAY_FILE_TOOLS, MeshAgent, briefing, parseToolArgs, cotalToolSpecs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { GATEWAY_FILE_TOOLS, MeshAgent, briefing, parseToolArgs, cotalToolSpecs, fixedToolCatalogConfig, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_RELAY_BYTES = 4 * 1024 * 1024;
 
@@ -107,14 +107,15 @@ const PRESENCE_CONDITION_CODES: ReadonlySet<string> = new Set<PresenceConditionC
 ]);
 
 /** A failed turn's condition, relayed from the Harness's own error code. Only a `HarnessError` is
- *  relayed: it is what the Harness reported. A code outside the closed set reads `failed`, with
- *  the native code kept as `source`. Without this the seat read `waiting` with the error only in
+ *  relayed: it is what the Harness reported. Its message holds the provider's whole answer and stays
+ *  in this computer's log. A code outside the closed set reads `failed`, with the native code kept as
+ *  `source`. Without this the seat read `waiting` with the error only in
  *  its private log (#618). */
 export function jcodeTurnCondition(error: unknown, since = Date.now()): PresenceCondition | undefined {
   if (!(error instanceof HarnessError)) return undefined;
   const source = String(error.code);
   const code = (PRESENCE_CONDITION_CODES.has(source) ? source : "failed") as PresenceConditionCode;
-  return { code, source, message: error.message, since };
+  return reportedCondition(code, { source, since });
 }
 
 /** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed
@@ -147,9 +148,8 @@ function publicConfig(config: AgentConfig): AgentConfig {
   // bearer material, join tokens, broker coordinates, feedback keys, or the launch-material
   // pointer on the child rail.
   return {
-    ...config,
-    // Keep the catalog's authenticated-mode gate without exposing either credential shape.
-    // Clearing both markers makes a user-mode child advertise tools its host refuses.
+    ...fixedToolCatalogConfig(config),
+    // Keep the catalog's authenticated-mode marker without exposing either credential shape.
     creds: config.creds || config.userAuth ? "managed" : undefined,
     userAuth: undefined,
     token: undefined,
@@ -262,8 +262,8 @@ function constantTokenMatches(presented: unknown, expected: string): boolean {
 export async function startRelay(
   agent: MeshAgent, config: AgentConfig, endpoint: RelayEndpoint, folders: Pick<NodeJS.ProcessEnv, "COTAL_WORKSPACE_ROOT" | "COTAL_SEAT_CWD">,
 ): Promise<Server> {
-  const specs = new Map(cotalToolSpecs(config, "jcode").map((spec) => [spec.name, spec]));
-  for (const spec of cotalToolSpecs(config, "jcode", folders)) if (GATEWAY_FILE_TOOLS.has(spec.name)) specs.set(spec.name, spec);
+  const specs = new Map(cotalToolSpecs(config, "jcode", undefined, undefined, undefined, undefined, true).map((spec) => [spec.name, spec]));
+  for (const spec of cotalToolSpecs(config, "jcode", folders, undefined, undefined, undefined, true)) if (GATEWAY_FILE_TOOLS.has(spec.name)) specs.set(spec.name, spec);
   ensureRelayDirectory(endpoint);
   if (process.platform !== "win32" && existsSync(endpoint.path)) rmSync(endpoint.path, { force: true });
   const server = createServer((socket) => {

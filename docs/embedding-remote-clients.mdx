@@ -144,7 +144,7 @@ waiting.
 
 ### HTTP adapter
 
-`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, waitSeconds? })`
+`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, hostTools?, waitSeconds? })`
 serves one HTTP request to the endpoint with the package's own MCP server, so the embedding service
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
@@ -190,6 +190,34 @@ The file tools, `cotal_artifact_send`, `cotal_artifact_fetch` and `cotal_artifac
 `GatewayConnection.files` that names the folder to save under and the folder to send from. Set it only
 in a host that runs on the computer the conversation works on. A connection without it is not offered
 the file tools, so a hosted gateway never reads or writes its own disk for a caller.
+
+### Tools of your own [#gateway-host-tools]
+
+A hosted service can offer tools that only it can serve. Pass `hostTools` with each request:
+
+```ts
+await handleGatewayRequest(host, { req, res, auth, hostTools: (z): readonly GatewayHostTool[] => [{
+  name: "ticket_status", title: "Ticket status", description: "Read the status of a ticket.",
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  schema: { ticket: z.string() },
+  run: async (connection, { ticket }, { signal }) =>
+    ({ content: [{ type: "text", text: await statusFor(connection, String(ticket), signal) }] }),
+}] });
+```
+
+Build the schema with the `z` that the function receives, because the gateway checks calls with that zod version.
+The gateway adds `connection_id`, authenticates the account and finds the connection as for its own tools. It then
+runs the tool only if `GatewayConnection.tools` names it. A connection without `tools` gets none of them. The gateway
+does not check what the tool does. If the tool calls the mesh, call it through `connection.agent`, so that
+the connection's own grant decides.
+
+- A name has lowercase letters, digits and underscores. `cotal_` names are refused.
+- Clients store the tool list. Return the same tools for every account, and don't rename a published one.
+- An answer has text and image blocks. Put text from somebody else in a block of its own.
+- To refuse a call, answer with `isError: true` and say why. If the tool throws, the caller only learns that it
+  failed. The log gets the tool's name and the error's class, because an error message can hold a private address.
+- `signal` aborts when the client goes away or after `waitSeconds`. At that limit the caller gets an answer
+  even if the tool has not stopped, and the log names the tool and the time limit.
 
 ### Stdio adapter
 
@@ -362,7 +390,8 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
 lists every owner's. A person's own view that carries `spawn` also carries
-[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+[`harness-sessions`](control-discovery.mdx#harness-sessions) and the two commands of a
+[session transfer](control-discovery.mdx#session-transfer) there, which no managed agent's or
 operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
@@ -371,11 +400,11 @@ on its own; `reopen` acquires again and re-checks every pin.
 
 A person's own signed-in web or terminal session can use every one of these commands under the
 conditions this page gives. A Manager-started agent can list and edit labels with its own credential
-using `cotal_tags` or a direct Auth call. Every start in its chain must be an issued spawn up to a
-live, signed-in session of the same owner. The agent and each link need `tags` and channel read
-access. A batch omits channels the agent or a link cannot read and refuses the whole call if the
-chain fails or a link lacks `tags`. A started agent cannot use `label-purge`. Connected chats and
-agents started by a run cannot use these commands.
+using `cotal_tags` or a direct Auth call. Every start in its chain must be an issued spawn or a start by
+a workflow run, up to a live, signed-in session of the same owner. The agent and each link need
+`tags` and channel read access. A batch omits channels the agent or a link cannot read and refuses
+the whole call if the chain fails or a link lacks `tags`. A started agent cannot use `label-purge`.
+Connected chats cannot use these commands.
 
 For a person's own session, use the signed-in person's own user-auth exchange bearer, the space's
 sentinel credential, and the registered broker and TLS settings. A started agent connects with its own

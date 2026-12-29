@@ -16,7 +16,7 @@ const CODES: Readonly<Record<string, NextStep>> = {
   // Nothing in this app can change these two, so no button is offered.
   PEER_UID_MISMATCH: "none", RUNNING_WITHOUT_UNIT: "none",
   // About a sign-in.
-  DENIED: "retry", EXPIRED: "retry", SIGN_IN_UNREACHABLE: "retry", AUTHORIZATION_REFUSED: "retry", LOGIN_IN_PROGRESS: "retry", CREDENTIAL_EXPIRED: "sign-in", AUTH_REQUIRED: "sign-in", NOT_SIGNED_IN: "sign-in",
+  DENIED: "retry", EXPIRED: "retry", SIGN_IN_UNREACHABLE: "retry", ADDRESS_UNREACHABLE: "retry", NOT_COTAL: "retry", AUTHORIZATION_REFUSED: "retry", LOGIN_IN_PROGRESS: "retry", CREDENTIAL_EXPIRED: "sign-in", AUTH_REQUIRED: "sign-in", NOT_SIGNED_IN: "sign-in",
   // About agents, spaces and the network.
   SEATS_ACTIVE: "retry", SERVICE_MANAGER_SILENT: "retry", MANAGER_START_NOT_ADMITTED: "retry", SPACE_ACCESS_UNCONFIRMED: "retry", UNREACHABLE: "retry", SPACE_UNREACHABLE: "retry", OFFLINE: "retry",
   // About this copy of the app and where it runs from.
@@ -44,7 +44,7 @@ test("every refusal has a title, a sentence for a person, and a button that says
       }
     }
   }
-  assert.equal(Object.keys(CODES).length, 74);
+  assert.equal(Object.keys(CODES).length, 76);
 });
 
 test("a cause the window knows wins over the general code around it", () => {

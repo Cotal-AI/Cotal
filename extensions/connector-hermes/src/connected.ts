@@ -134,6 +134,6 @@ export function connectedHermesHost(config: z.infer<typeof configuration>, readN
   });
   /** A turn the plugin saw start or end in a chat. One of a chat that is not connected changes nothing. */
   const showTurn = ({ turn, at, ended, reason, status }: z.infer<typeof turnEdge>) =>
-    turns.get(turn)?.({ at, ended, ...(reason !== undefined && { failure: requestFailure({ reason, status }, at) }) });
+    turns.get(turn)?.({ at, ended, ...(reason !== undefined && { failure: requestFailure({ source: reason, status, since: at }) }) });
   return { host, current, showTurn, close: () => host.closeAll() };
 }

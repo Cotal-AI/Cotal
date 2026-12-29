@@ -125,6 +125,18 @@ fn close_windows_app() -> Result<usize, String> {
     Err("Cotal processes kept starting from this installation, so it was not removed".into())
 }
 
+/// When a process started, or None where Windows doesn't tell.
+#[cfg(windows)]
+fn began(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let read = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    unsafe { let _ = CloseHandle(process); }
+    read.ok().map(|_| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 /// One pass over the process list: end each process of this user whose program is inside
 /// `directory`, except this one and the processes that started it (an uninstaller run in place
 /// lives in the same folder), and wait for it to exit. Returns how many it ended.
@@ -143,18 +155,17 @@ fn end_installation_processes(directory: &std::path::Path) -> Result<usize, Stri
         next = unsafe { Process32NextW(snapshot, &mut entry) };
     }
     unsafe { let _ = CloseHandle(snapshot); }
-    let mut spared = std::collections::HashSet::new();
-    let mut pid = unsafe { GetCurrentProcessId() };
-    while pid != 0 && spared.insert(pid) { pid = parents.get(&pid).copied().unwrap_or(0); }
+    let spared = cotal_desktop::started_by::started_by(unsafe { GetCurrentProcessId() }, &parents, began);
     let mut ended = 0;
     for &pid in parents.keys().filter(|pid| !spared.contains(pid)) {
         // A process of another user, or one already gone, cannot be opened and is not this user's to end.
         let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) }) else { continue };
         let mut buffer = vec![0u16; 32768];
         let mut length = buffer.len() as u32;
-        let image = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length) }
-            .ok()
-            .and_then(|_| std::fs::canonicalize(String::from_utf16_lossy(&buffer[..length as usize])).ok());
+        let named = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut length) }.is_ok();
+        // Windows doesn't name the program of a process that is ending, and that program may still be in use. So this waits for its end.
+        if !named && unsafe { WaitForSingleObject(process, 10_000) } == WAIT_OBJECT_0 { ended += 1; }
+        let image = if named { std::fs::canonicalize(String::from_utf16_lossy(&buffer[..length as usize])).ok() } else { None };
         let result = match image {
             Some(image) if image.starts_with(directory) => {
                 // Windows refuses this for a process that is ending by itself, as a reader does once its app is gone, so only the wait counts.

@@ -6,7 +6,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { jetstream, jetstreamManager, JetStreamApiCodes, type JetStreamPublishOptions } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
-import { openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
+import { aclRetired, openAclRegistry, readAcl, readAclForAlias, AmbiguousAclAlias, commitAcl as writeAclRecord, narrowGrantedReads, restoreGrantedReads, reissueAcl as writeAclReissue, type ReadGrant } from "./acls.js";
 import { effectiveDeliveryClass, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -72,12 +72,23 @@ export class EndpointDurableBackstop {
     return narrowGrantedReads(await this.aclRegistry(), target, readGrant, opts);
   }
 
+  /** Privileged: restore reads within the mint-time ceiling. See {@link restoreGrantedReads}. */
+  async restoreGrantedReads(target: { owner: string; actor: string; lifecycleUid: string }, readGrant: () => Promise<ReadGrant>, opts?: { pluginChannelsEnabled?: boolean }): Promise<"restored" | "absent" | "retiring"> {
+    return restoreGrantedReads(await this.aclRegistry(), target, readGrant, opts);
+  }
+
   /** The server-side delivery daemon's fresh-per-entry ACL read: one LIFECYCLE's current read ACL
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
   async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
     return (await readAcl(await this.aclRegistry(), owner, lifecycleUid))?.record.allowSubscribe;
+  }
+
+  /** Whether retirement removed the row of this lifecycle, so that it has ended for good (`aclRetired`). A row that
+   *  is missing, that can't be read or that stands says no. */
+  async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
+    return aclRetired(await this.aclRegistry(), owner, lifecycleUid);
   }
 
   /** Resolve an ALIAS to its single live lifecycle-keyed ACL row (`readAclForAlias`): the daemon's
@@ -88,6 +99,7 @@ export class EndpointDurableBackstop {
     allowSubscribe: string[];
     issuedAllowSubscribe: string[];
     lifecycleUid: string;
+    fileSharer?: true;
   } | undefined> {
     const row = await readAclForAlias(await this.aclRegistry(), principal);
     if (row === undefined) return undefined;
@@ -95,7 +107,8 @@ export class EndpointDurableBackstop {
     // Legacy rows predate the ceiling field: treat missing as equal to allowSubscribe so behaviour
     // matches what that row already exposed. New rows always carry an explicit ceiling.
     const issued = row.record.issuedAllowSubscribe ?? allow;
-    return { allowSubscribe: allow, issuedAllowSubscribe: issued, lifecycleUid: row.lifecycleUid };
+    return { allowSubscribe: allow, issuedAllowSubscribe: issued, lifecycleUid: row.lifecycleUid,
+      ...(row.record.fileSharer === true ? { fileSharer: true } : {}) };
   }
 
   /** Ensure + bind the manager singleton-lease bucket. Mirrors the presence-bucket pattern (connectAndBind):

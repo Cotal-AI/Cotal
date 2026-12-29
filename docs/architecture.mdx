@@ -55,11 +55,13 @@ A direct message goes to the recipient's inbox, even if the agent has gone offli
 
 ## Large payloads travel as artifacts
 
-For files too large for a message, enable [artifacts](artifacts.mdx) with `cotal up --serve artifacts` in an authenticated space. The message carries the file's name, media type, size, and SHA-256 digest. The reader fetches the bytes separately and checks the digest.
+For files too large for a message, an authenticated space serves [artifacts](artifacts.mdx). The message carries the file's name, media type, size, and SHA-256 digest. The reader fetches the bytes separately and checks the digest.
 
 ## Endpoints expose commands
 
 An [endpoint](endpoints.mdx) advertises commands. For example, the Manager exposes commands to inspect, attach to, or stop an agent. A caller needs permission to invoke a command even if it can discover the endpoint.
+
+A deployment that enables the Manager's dedicated live ingress can start an agent or workflow on the caller's existing connection. The Manager verifies the caller's broker connection and active lifecycle, and reads the current right again before starting work. A helper still receives only what the starter can delegate from its base grant.
 
 The [wire specification](../SPEC.md) defines message formats, subjects, delivery rules, and authorization.
 

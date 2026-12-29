@@ -15,7 +15,8 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PresenceCondition, PresenceConditionCode, PresenceStatus } from "@cotal-ai/core";
+import { reportedCondition, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
+import { claudeFailure } from "./failure-condition.js";
 import {
   formatInjection,
   READ_TAKE_ROUNDS,
@@ -233,10 +234,8 @@ function stopFailure(ev: HookEvent): { message: string; code?: string } | undefi
   };
 }
 
-/** The note a failed turn's run turns yield `blocked` with: claude's code, then its words. */
-function failureNote(failed: { message: string; code?: string }): string {
-  return failed.code && !failed.message.includes(failed.code) ? `${failed.code}: ${failed.message}` : failed.message;
-}
+/** The note a failed turn's run turns yield `blocked` with: claude's code, then the condition's sentence. */
+const failureNote = ({ source, message }: PresenceCondition): string => source ? `${source}: ${message}` : `${message}`;
 
 /** Claude's own words for a failed turn. Its hook schema names `error_details`, and 2.1.340 sends the
  *  text of a `model_not_found` in `last_assistant_message` with no `error_details`. */
@@ -246,32 +245,10 @@ function failureText(ev: HookEvent): string | undefined {
   return undefined;
 }
 
-const CLAUDE_FAILURE_CONDITIONS: Record<string, PresenceConditionCode> = {
-  rate_limit: "rate_limit",
-  overloaded: "overloaded",
-  authentication_failed: "auth",
-  oauth_org_not_allowed: "auth",
-  cloud_credential_error: "auth",
-  account_on_hold: "billing",
-  billing_error: "billing",
-  invalid_request: "request",
-  model_not_found: "model",
-  server_error: "server",
-  max_output_tokens: "context",
-  unknown: "failed",
-};
-
 /** Relay Claude Code's closed StopFailure vocabulary without reclassifying absent or unknown input. */
 function failureCondition(ev: HookEvent): PresenceCondition | undefined {
   if (ev.hook_event_name !== "StopFailure") return undefined;
-  const source = typeof ev.error === "string" && ev.error ? ev.error : undefined;
-  const message = failureText(ev);
-  return {
-    code: source === undefined ? "failed" : (CLAUDE_FAILURE_CONDITIONS[source] ?? "failed"),
-    ...(source ? { source } : {}),
-    ...(message ? { message } : {}),
-    since: Date.now(),
-  };
+  return claudeFailure(ev.error);
 }
 
 /** The condition a Notification raises: approval for a permission prompt, input when Claude needs an
@@ -279,11 +256,7 @@ function failureCondition(ev: HookEvent): PresenceCondition | undefined {
 function notificationCondition(ev: HookEvent): PresenceCondition | undefined {
   const notificationType = typeof ev.notification_type === "string" ? ev.notification_type : undefined;
   if (notificationType !== "permission_prompt" && notificationType !== "agent_needs_input") return undefined;
-  return {
-    code: notificationType === "permission_prompt" ? "approval" : "input",
-    source: notificationType,
-    since: Date.now(),
-  };
+  return reportedCondition(notificationType === "permission_prompt" ? "approval" : "input", { source: notificationType });
 }
 
 /** Presence is advisory — never let a failed publish skip the delivery work around it. */
@@ -697,8 +670,9 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       // second terminal to follow it.
       const failed = stopFailure(ev);
       if (position !== null) await closeEvents(stoppedAt, failed, position);
-      if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
-      await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
+      const condition = failureCondition(ev);
+      if (condition) await safeCondition(agent, condition);
+      await safeStatus(agent, "idle", undefined, condition && failureNote(condition));
       // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
       // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
       // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus

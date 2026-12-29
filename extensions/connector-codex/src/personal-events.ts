@@ -19,28 +19,22 @@ const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
 export type { CodexPersonalEvents } from "@cotal-ai/connector-core";
 
-/** Reads the turn a rollout record starts or ends, or undefined for any other record, for one with no
- *  readable time, and for an end when that turn is not running. A rollout line can hold any JSON value.
- *  The rollout names an error's kind in snake case, where the app-server uses camel case. */
-function rolloutTurns(): (record: CodexRecord | null) => ConnectedTurnEdge | undefined {
-  // The running turn's id, or "" for a turn whose id is not known, as for the one that connects the chat.
-  let running: string | undefined = "";
-  return (record) => {
-    const { type, turn_id, error } = (record?.payload ?? {}) as { type?: string; turn_id?: unknown; error?: { codex_error_info?: unknown } | null };
-    if (record?.type !== "event_msg" || (type !== "task_started" && type !== "task_complete" && type !== "turn_aborted")) return undefined;
+/** The turn a rollout record starts or ends, read from the run events the mapper made of it, so presence and
+ *  the published activity agree on which turn runs. The time is the record's own: an event without one carries
+ *  the time of the record before it. The rollout names an error's kind in snake case, where the app-server
+ *  uses camel case. */
+function turnEdge(record: CodexRecord, mapped: ReturnType<CodexMapper["map"]> | undefined): ConnectedTurnEdge | undefined {
+  for (const event of mapped?.events ?? []) {
     const at = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
-    if (!Number.isFinite(at)) return undefined;
-    const turn = typeof turn_id === "string" ? turn_id : "";
-    if (type === "task_started") {
-      running = turn;
-      return { at, ended: false };
+    if (event.type === "RUN_STARTED") return { at, ended: false };
+    if (event.type === "RUN_FINISHED") return { at, ended: true };
+    if (event.type === "RUN_ERROR") {
+      const { error } = record.payload as { error?: { codex_error_info?: unknown } };
+      const kind = JSON.stringify(error?.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+      return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };
     }
-    if (running === undefined || (running && turn && turn !== running)) return undefined;
-    running = undefined;
-    if (!error) return { at, ended: true };
-    const kind = JSON.stringify(error.codex_error_info ?? null).replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
-    return { at, ended: true, failure: codexCondition({ codexErrorInfo: JSON.parse(kind) as unknown }) };
-  };
+  }
+  return undefined;
 }
 
 /** Publish the thread's rollout from `start`, a position taken from the file itself. Codex appends
@@ -49,7 +43,10 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
   threadId: string, rollout: string, start: string): CodexPersonalEvents {
   let mapper: CodexMapper | undefined;
   const show = showConnectedTurns(agent);
-  const turnOf = rolloutTurns();
+  // The turn that connects the chat began before `start`, so the publisher's mapper holds no run for it. This one
+  // does, and is read until the first edge. It takes any end for that turn's, as the publisher's does for a run it
+  // resumes: a thread runs one turn at a time, so an end with no start before it belongs to the turn that was running.
+  let connecting: CodexMapper | undefined = createCodexMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: threadId });
   const events = new AguiEmitterHolder<CodexRecord>(async (path: string) => {
     await agent.whenConnected(20_000);
     const workspaceRoot = resolveEventsStateRoot(env);
@@ -65,9 +62,13 @@ export function startCodexPersonalEvents(agent: MeshAgent, config: AgentConfig, 
     const emitter = await AguiEmitter.start<CodexRecord>({
       endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source,
       map: (record) => {
-        const turn = turnOf(record);
-        if (turn) show(turn);
-        return map(record);
+        const mapped = map(record);
+        const turn = turnEdge(record, mapped) ?? turnEdge(record, connecting?.map(record));
+        if (turn) {
+          connecting = undefined;
+          show(turn);
+        }
+        return mapped;
       },
       onUnreadable: (gap) => log(`AG-UI source: skipped an unreadable rollout record at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
     });

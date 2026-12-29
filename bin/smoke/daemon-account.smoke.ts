@@ -173,6 +173,8 @@ await checkRecordIsolation();
 isolatedHosts.clear();
 await checkQueuedIntent();
 isolatedHosts.clear();
+await checkWhatLeavesASpace();
+isolatedHosts.clear();
 await checkUnreadableSavedAccounts();
 isolatedHosts.clear();
 await checkWorkerStatusFrames();
@@ -303,6 +305,58 @@ async function checkQueuedIntent(): Promise<void> {
     assert.equal(account.status().desiredRevision, earlier);
     console.log("ok a list that couldn't be applied gives way to the earlier list when the host has that again");
   } finally { await account.close(); process.env.COTAL_HOME = previous; }
+}
+
+/** Leaving a space ends its agents here. Only the account's own list, or this computer's folder of spaces once it was read, may do that. */
+async function checkWhatLeavesASpace(): Promise<void> {
+  const previous = process.env.COTAL_HOME, left: Record<string, number> = {}, wanted: Record<string, number> = {};
+  let refusals = 0;
+  const refusing = (status: number, refusal = {}, only?: string) => (host: ReturnType<typeof recordIsolationHost>) => {
+    host.refusal = refusal;
+    host.refuse = req => { if (only && req.method !== only) return undefined; refusals++; return status; };
+  };
+  const cases: [string, 0 | 1, "host" | "refused" | "here", (host: ReturnType<typeof recordIsolationHost>, space: string) => void][] = [
+    ["nothing changed", 0, "host", () => {}],
+    ["the host refuses the list", 0, "refused", refusing(503, {}, "GET")],
+    ["the host refuses the sign-in", 0, "refused", refusing(401)],
+    ["the host has removed this computer", 0, "refused", refusing(401, { code: "computer-removed" })],
+    ["the connection breaks off", 0, "refused", host => { host.refuse = req => { refusals++; req.socket.destroy(); return 503; }; }],
+    ["the record of one space can't be read", 0, "here", () => writeFileSync(join(meshesDir(), "stray.json"), "{")],
+    ["the folder of spaces is missing", 0, "here", () => renameSync(meshesDir(), `${meshesDir()}-aside`)],
+    ["the folder of spaces can't be read", 0, "here", () => { renameSync(meshesDir(), `${meshesDir()}-aside`); writeFileSync(meshesDir(), ""); }],
+    ["the account's list is without the space", 1, "host", host => { host.desired = false; host.revision++; }],
+    ["the folder was read and is without the space", 1, "host", (_host, space) => { removeMesh(space); }],
+  ];
+  try {
+    for (const [index, [name, times, seen, change]] of cases.entries()) {
+      const home = mkdtempSync(join(root, "leaves-")), sub = `leaves-${index}`, owner = createHash("sha256").update(`${issuer}\0${sub}`).digest("hex");
+      process.env.COTAL_HOME = home;
+      const host = Object.assign(recordIsolationHost(), { issuer, idpUrl, sub }), logs: string[] = [], disconnected: string[] = [];
+      isolatedHosts.set(`Bearer fixture-${sub}`, host);
+      saveIdpSession(home, idpUrl, { token: `fixture-${sub}`, sub, expiresAt: Date.now() / 1000 + 3600 });
+      recordMesh({ space: sub, server: "nats://127.0.0.1:4222", root: home, mode: "user", origin: "catalog", ts: new Date().toISOString(), catalogId: "fixture-space",
+        catalogRoot: home, catalogOwner: owner, userAuth: { provider: "cotal", idp: { url: idpUrl, issuer, audience: "fixture" } } });
+      mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [sub]: { owner, id: "fixture-space", revision: 1 } } }));
+      const managers = { ...createHostedManagers(home), disconnect: async (space: string) => { disconnected.push(space); return undefined; } };
+      const account = createAccountComputer(home, "0.157.2", createAccountReconciler(home, createServiceConnections(home), managers), undefined, undefined, undefined, line => logs.push(line));
+      try {
+        await account.start();
+        assert.deepEqual([host.gets, disconnected], [1, []], `${name}: the space was held before`);
+        change(host, sub);
+        refusals = 0;
+        account.signedIn();
+        await account.pause();
+        if (seen === "refused") assert.ok(refusals > 0, `${name}: the host was asked`);
+        else assert.equal(host.gets, 2, `${name}: the list was read`);
+        assert.equal(logs.some(line => line.includes("can't apply its spaces")), seen === "here", `${name}: ${JSON.stringify(logs)}`);
+        left[name] = disconnected.filter(space => space === sub).length;
+        wanted[name] = times;
+      } finally { await account.close(); }
+    }
+    assert.deepEqual(left, wanted);
+    console.log(`ok a space is left when the account's list or this computer's own folder is without it, and for nothing else (${cases.length} cases)`);
+  } finally { process.env.COTAL_HOME = previous; }
 }
 
 /** A saved file that can't be read neither ends the service nor changes what an account's host said. */
@@ -438,7 +492,7 @@ async function checkUnreadableSavedAccounts(): Promise<void> {
     await waitFor(() => account().cloud?.state === "retrying", "the host refuses again");
     assert.equal(account().message, undefined, "a first refusal shows no notice");
     Date.now = () => clock() + ACCOUNT_CLOUD_QUIET_MS;
-    await waitFor(() => account().message?.startsWith("Cotal Cloud refused this computer.") === true, "the notice comes after a minute of refusals");
+    await waitFor(() => account().message?.startsWith(`${new URL(idpUrl).host} answered with an error.`) === true, "the notice comes after a minute of refusals");
     const { unchanged } = host;
     host.refuse = undefined;
     await waitFor(() => host.unchanged > unchanged && account().cloud === undefined, "the host answers again");
@@ -736,7 +790,7 @@ async function disconnectWithDamagedRegistration(): Promise<void> {
   const own = mkdtempSync(join(root, "damaged-registration-"));
   process.env.COTAL_HOME = own;
   const closed: string[] = [];
-  const managers = { agents: async () => [], hasLiveChild: () => false, endStart: async () => {}, status: (space: string) => ({ space, state: "stopped", restarts: 0 }),
+  const managers = { agents: async () => [], agentsLeft: async () => false, hasLiveChild: () => false, endStart: async () => {}, status: (space: string) => ({ space, state: "stopped", restarts: 0 }),
     disconnect: async (space: string) => { closed.push(`manager ${space}`); } } as unknown as ReturnType<typeof createHostedManagers>;
   const services = { status: (space: string) => ({ space, state: "connected" }),
     disconnect: async (space: string) => { closed.push(`service ${space}`); return { space, state: "disconnected" }; } } as unknown as Parameters<typeof createAccountReconciler>[1];
@@ -1031,7 +1085,7 @@ try {
   const quiet = asked();
   await sleep(70_000);
   assert.ok(asked() > quiet, "the refusal keeps being asked during the quiet minute");
-  const outage = "Cotal Cloud refused this computer. Cotal asks again by itself.";
+  const server = new URL(idpUrl).host, outage = `${server} answered with an error. Cotal asks again by itself.`;
   assert.equal(daemon.status().account?.cloud?.notice, outage);
   assert.equal(daemon.status().account?.message, outage);
   // The host asks for a 45 second wait, and the daemon sends nothing of its own until that is over. So a request that
@@ -1048,14 +1102,14 @@ try {
   mode = 304; retryAfter = undefined; const recovered = gets;
   await until(() => gets > recovered && daemon.status().account?.cloud === undefined && daemon.status().account?.message === undefined, "a later unchanged poll clears the retry", 460_000);
   assert.ok(askedAt[refusals]! - askedAt[refusals - 1]! >= hostWait, "a status read reports the held state and does not ask the host");
-  assert.match(heldStatus, /Cotal Cloud asked this computer to wait\. Cotal asks again by itself\./);
+  assert.ok(heldStatus.includes(`${server} asked this computer to wait. Cotal asks again by itself.`), heldStatus);
   console.log("ok a quiet minute names the outage and a status read waits");
   mode = 401; const denied = asked(); const deniedTokens = tokens; const deniedAt = Date.now();
   await until(() => asked() > denied && tokens > deniedTokens && daemon.status().account?.cloud?.state === "retrying" && daemon.status().account?.mode === "account", "one bare 401 keeps the account and checks the session");
   assert.equal(daemon.status().account!.cloud?.reason, "refused");
   const ten = asked();
   await until(() => asked() >= ten + 9 && tokens >= deniedTokens + 10 && daemon.status().account?.mode === "account" && daemon.status().account?.cloud?.state === "retrying", "ten bare refusals keep a confirmed session signed in", 720_000);
-  const notice = "Cotal Cloud refused this computer. Cotal asks again by itself.";
+  const notice = `${server} answered with an error. Cotal asks again by itself.`;
   assert.equal(daemon.status().account?.cloud?.notice, notice, "the notice is shown after the quiet minute");
   assert.equal(daemon.status().account?.message, notice);
   const tokenRequests = tokens - deniedTokens;

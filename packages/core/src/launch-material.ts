@@ -230,7 +230,7 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
     const u = raw.userAuth;
     if (typeof u !== "object" || u === null || Array.isArray(u))
       throw new Error(`launch material: ${path} has a userAuth that is not an object`);
-    const { owner, actor, sentinelCredsPath, bearerCmd, managerOwnerMatch } = u as Record<string, unknown>;
+    const { owner, actor, sentinelCredsPath, bearerCmd, managerOwnerMatch, mediatedManagerIngress, mediatedArtifacts } = u as Record<string, unknown>;
     const named = { owner, actor, sentinelCredsPath };
     for (const [k, v] of Object.entries(named))
       if (typeof v !== "string" || !v.trim())
@@ -239,13 +239,19 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
       throw new Error(`launch material: ${path} has a userAuth.bearerCmd that is not a non-empty array of strings`);
     if (managerOwnerMatch !== undefined && typeof managerOwnerMatch !== "boolean")
       throw new Error(`launch material: ${path} has a userAuth.managerOwnerMatch that is not a boolean`);
+    if (mediatedManagerIngress !== undefined && mediatedManagerIngress !== true)
+      throw new Error(`launch material: ${path} has a userAuth.mediatedManagerIngress that is not true`);
+    if (mediatedArtifacts !== undefined && mediatedArtifacts !== true)
+      throw new Error(`launch material: ${path} has a userAuth.mediatedArtifacts that is not true`);
     material.userAuth = {
       owner: owner as string,
       actor: actor as string,
       sentinelCredsPath: sentinelCredsPath as string,
       bearerCmd: bearerCmd as string[],
       ...(managerOwnerMatch === undefined ? {} : { managerOwnerMatch }),
-    } satisfies Omit<Required<UserAuthLaunch>, "managerOwnerMatch"> & Pick<UserAuthLaunch, "managerOwnerMatch">;
+      ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
+      ...(mediatedArtifacts === true ? { mediatedArtifacts } : {}),
+    } satisfies UserAuthLaunch;
   }
   if (Object.keys(material).length === 0)
     throw new Error(

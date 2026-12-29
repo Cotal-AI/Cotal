@@ -2,6 +2,7 @@
 import "./service-adapter.js"; // self-registers native service metadata and guarded lifecycle hooks
 export { runMachineManager } from "./commands.js"; // also registers the control-plane commands
 export type { ApplicationPathRead } from "./connector-inventory.js";
+export type { LiveManagerAuthority } from "./live-ingress-authority.js";
 
 export {
   Manager,
@@ -30,7 +31,7 @@ export {
   type ResumeControlArgs,
 } from "./resume.js";
 export { SPAWN_INPUT_KEYS, type ManagerStaticReconciliationSweep } from "./manager-service-contract.js";
-export { managerBrowserContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
+export { managerBrowserContractSource, managerClusterArtifacts, managerGrantPolicyFor } from "./manager-service-contract.js";
 export type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 export { measureManagerVitals, MANAGER_VITALS_MAX_MOUNTS, MANAGER_VITALS_MAX_MOUNT_BYTES } from "./vitals.js";
 export type { ManagerVitals, ManagerVitalsDeps, ComputerVitals, ComputerVitalsDeps } from "./vitals.js";

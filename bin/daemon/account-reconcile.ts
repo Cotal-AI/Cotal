@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import type { ServiceConnections } from "./service.js";
 import { isDaemonSpaceName, type HostedManager } from "./protocol.js";
-import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isMeshRegistryError, keepPrivateDir, keepSecretFile, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { checkIdpUrl, cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, isCommandFailure, isMeshRegistryError, keepPrivateDir, keepSecretFile, meshesDir, MeshRegistryError, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts, signedInMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
@@ -14,7 +14,7 @@ import { SpaceQueue } from "./space-queue.js";
 import { SpaceSwitches } from "./space-switch.js";
 import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
-import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
+import { clearWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
 import { afterRemovalUnfinished, type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
@@ -479,7 +479,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
    *  took it away, or right then where no turn did. */
   const localAddition = (space: string, owner?: string) => {
     if (owner) desiredByOwner.set(owner, new Set([...(desiredByOwner.get(owner) ?? []), space]));
-    clearCompletedLocalWithdrawal(home, space);
+    clearWithdrawal(home, space);
     const state = saved.spaces[space];
     if (state && (owner === undefined || state.owner === owner)) { delete state.removedAt; delete state.removalAttempt; persist(); holds.clear(space); }
   };
@@ -544,6 +544,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       await removeUndesired(space, state, signal);
     }
+    assertSpacesFolder(saved);
     await reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
       refusals, holds, managers, switches, queue, desiredByOwner, home, observe, connectedHere, disconnect, log });
   });
@@ -617,6 +618,15 @@ function staysRemoved(prior: ManagedSpace, removedAt: number, revision: number, 
   return false;
 }
 
+/** Turning a space off here ends its agents, and a space whose record is gone from this computer's folder of spaces counts as turned off. A
+ *  folder that is missing or can't be read says that of none. The list is applied once it can be read again. */
+function assertSpacesFolder(saved: Saved): void {
+  if (Object.values(saved.spaces).every(state => state.removedAt !== undefined)) return;
+  const folder = meshesDir();
+  try { readdirSync(folder); }
+  catch (cause) { throw new MeshRegistryError(folder, `the folder with this computer's spaces, ${folder}, can't be read, so Cotal can't tell whether one of them was removed here`, { cause }); }
+}
+
 async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
   refusals, holds, managers, switches, queue, desiredByOwner, home, observe, connectedHere, disconnect, log }: {
   account: AuthSpaceCatalogAccount; snapshot: SpaceCatalogSnapshot; bindingRevisions: Record<string, number>; fresh: boolean; signal?: AbortSignal;
@@ -656,7 +666,9 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
       // One for what an earlier list said counts for nothing from here on. This one starts once that one has ended.
       const earlier = queue.drop(row.slug);
       const failed = (error: unknown) => {
-        const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
+        const safe = isCommandFailure(error) && error.native?.code === "HOME_WRITE_PROTECTION"
+          ? "Cotal couldn't save the space list. Run cotal status to see what to do."
+          : error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
         const previous = refusals.get(row.slug);
         refusals.set(row.slug, safe); holds.set(row.slug, signature);
         if (!managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));

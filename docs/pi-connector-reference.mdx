@@ -94,15 +94,15 @@ proves continuation the same way an externally-triggered one does. A clean termi
 attempt commits the retained work as usual. Once the attempts are spent, the driver holds with a
 presence that names the state as needing intervention, states the attempt count, and says what the
 intervention is: start a new turn in the session, or replace the seat. When Pi reported an error for
-the turn, each held presence repeats it in parentheses after the stop reason, on one line and cut to
-300 characters, so a cause such as `Unknown provider: unknown` is visible. User abort never retries; it
+the turn, the notice in Pi's terminal repeats it, on one line and cut to 300 characters, so a cause
+such as `Unknown provider: unknown` is visible there. Presence names only the stop reason. User abort never retries; it
 is identified from the `AbortSignal` captured while the turn is active and stays a plain hold, since
 the person who aborted is the party who continues. Non-aborted `stop`, `toolUse`, and positive-output
 `length` are locally provable terminal boundaries and may commit confirmed work. A turn that carried
 no Cotal batch returns to `idle` when it ends, whether it finished, failed or was aborted. A turn
-that ended on `error` also sets the presence condition `failed`, with `source` `error` and Pi's error
-as `message` (the same bounded line), whether it is held as `waiting` or returns to `idle`. Pi's
-error is free text, so the connector does not classify it further. An aborted turn sets none, and
+that ended on `error` also sets the presence condition `failed`, with `source` `error` and a fixed
+sentence as `message`, whether it is held as `waiting` or returns to `idle`. Pi's
+error is free text, so the connector neither classifies nor publishes it. An aborted turn sets none, and
 the next turn's start clears it.
 
 `session_before_compact { reason: "overflow", willRetry: true }` identifies the overflow path but is
@@ -121,13 +121,17 @@ DMs waiting during a reload remain queued and can commit after a clean terminal 
 
 A personal connection belongs to the native session that called `cotal_connect`.
 `/new`, `/resume`, `/fork`, `/reload`, and quitting close that connection. A replacement session starts disconnected and must connect for itself.
+After an update of Cotal, reopen Pi before you connect again. `/reload` keeps the Cotal program that Pi has already loaded, and an older one can't make a new connection.
 Approval handles and connection IDs from the outgoing session cannot be used in the replacement. After quitting or reloading, the same saved chat can reconnect using its existing proof. The binding includes the native session ID, directory, transcript path and file identity. A copied or replaced transcript needs a new approval.
 
 For managed PTY seats, `cotal spawn --harness pi --detach --resume <pi-session-id>` forks that transcript into
 a new meshed Pi session (`pi --fork`; the source is untouched). After readiness, the manager binds
 the exact current Pi session through the authenticated local control socket. Automatic recovery
 requires runtime proof that all prior local work ended, including tools in other sessions or process
-groups. The built-in PTY runtime has no such proof and retires a crashed seat without restarting it.
+groups. The built-in PTY runtime has no such proof and does not restart a crashed seat. In a space with
+authentication, the Manager keeps the seat when its conversation can be reopened, and
+[`cotal wake <name>`](cli-agents.mdx#sleep-and-wake) starts it again in that conversation. Otherwise it
+retires the seat.
 A runtime that proves closure may reopen the same session and lifecycle, with three restarts in a
 rolling two-minute window. Missing, failed or timed-out proof refuses recovery. Surviving tools and
 remote effects remain unknown; retirement does not cancel those effects. A deliberate stop, despawn

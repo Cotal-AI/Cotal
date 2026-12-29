@@ -29,6 +29,7 @@
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
+ *   manager.sessions.transfer chat-receive / chat-send       (as above)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
@@ -42,6 +43,7 @@ import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
 import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
 import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
 import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
@@ -84,7 +86,7 @@ import {
   type CompiledContract,
   type ContractClosureManifest,
   type EpAuthzMode,
-  type EpCommandDef,
+  MANAGER_GRANT_POLICIES, type EpCommandDef, type ManagerGrantPolicy,
   type EpServeContext,
 } from "@cotal-ai/core";
 
@@ -159,20 +161,37 @@ const AGENT_APPS_OUTPUT_SCHEMA = {
   } } },
 } as const;
 
+// Every reading is either present or named unavailable. The CPU schema also requires complete tuples.
+const VITALS_READING_LOCATIONS = {
+  cpuCount: { properties: { cpu: { required: ["logicalCount"] } } },
+  cpuUtilisation: { properties: { cpu: { required: ["utilisationPercent"] } } },
+  loadAverage: { properties: { cpu: { required: ["load1"] } } },
+  memory: { required: ["memory"] },
+  filesystems: { required: ["filesystems"] },
+} as const;
+
 const VITALS_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["sampledAt", "cpu", "memory", "filesystems"],
+  required: ["sampledAt", "cpu"],
+  allOf: Object.entries(VITALS_READING_LOCATIONS).map(([field, reading]) => ({
+    oneOf: [reading, { required: ["unavailable"], properties: { unavailable: { required: [field] } } }],
+  })),
   properties: {
     sampledAt: { type: "string", format: "date-time" },
     cpu: {
       type: "object", additionalProperties: false,
-      required: ["logicalCount", "load1", "load5", "load15"],
       properties: {
         logicalCount: { type: "integer", minimum: 1 },
+        utilisationPercent: { type: "number", minimum: 0, maximum: 100 },
+        intervalMs: { type: "integer", minimum: 1 },
         load1: { type: "number", minimum: 0 },
         load5: { type: "number", minimum: 0 },
         load15: { type: "number", minimum: 0 },
+      },
+      dependentRequired: {
+        utilisationPercent: ["intervalMs", "logicalCount"], intervalMs: ["utilisationPercent"],
+        load1: ["load5", "load15"], load5: ["load1", "load15"], load15: ["load1", "load5"],
       },
     },
     memory: {
@@ -193,6 +212,16 @@ const VITALS_OUTPUT_SCHEMA = {
           totalBytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
           freeBytes: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
         },
+      },
+    },
+    unavailable: {
+      type: "object", additionalProperties: false, minProperties: 1,
+      properties: {
+        cpuCount: { enum: ["unmeasurable"] },
+        cpuUtilisation: { enum: ["unmeasurable"] },
+        loadAverage: { enum: ["unsupported"] },
+        memory: { enum: ["unmeasurable"] },
+        filesystems: { enum: ["unmeasurable"] },
       },
     },
   },
@@ -876,6 +905,7 @@ const ATTEMPT_STATE_OUTPUT_SCHEMA = {
 interface CommandRow {
   name: string;
   capability: string;
+  grantPolicy: ManagerGrantPolicy;
   input: unknown;
   output: unknown;
   targeted: boolean;
@@ -893,78 +923,86 @@ const SET_LIMITS_OUTPUT = {
 } as const;
 
 const ROWS: CommandRow[] = [
-  { name: "agent-apps", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
-  { name: "skill-packages", capability: "manager.skills.read", input: SKILL_PACKAGES_INPUT, output: SKILL_PACKAGES_OUTPUT, targeted: false, handler: "skillPackages" },
-  { name: "add-skill-package", capability: "manager.skills.write", input: ADD_SKILL_PACKAGE_INPUT, output: ADD_SKILL_PACKAGE_OUTPUT, targeted: false, handler: "addSkillPackage" },
-  { name: "agent-skills", capability: "manager.skills.read", input: AGENT_SKILLS_INPUT, output: AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "agentSkills" },
-  { name: "change-agent-skills", capability: "manager.skills.write", input: CHANGE_AGENT_SKILLS_INPUT, output: CHANGE_AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "changeAgentSkills" },
-  { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
-  { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
-  { name: "ps", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
-  { name: "inspect", capability: "manager.read", input: INSPECT_INPUT_SCHEMA, output: AGENT_ROW_SCHEMA, targeted: false, handler: "inspect" },
-  { name: "slots", capability: "manager.read", input: SLOTS_INPUT_SCHEMA, output: SLOTS_OUTPUT_SCHEMA, targeted: false, handler: "slots" },
-  { name: "models", capability: "manager.read", input: MODELS_INPUT_SCHEMA, output: MODELS_OUTPUT_SCHEMA, targeted: false, handler: "models" },
-  { name: "list-dir", capability: "manager.spawn", input: LIST_DIR_INPUT_SCHEMA, output: LIST_DIR_OUTPUT_SCHEMA, targeted: false, handler: "listDir" },
-  { name: "resolve-cwd", capability: "manager.spawn", input: RESOLVE_CWD_INPUT_SCHEMA, output: RESOLVE_CWD_OUTPUT_SCHEMA, targeted: false, handler: "resolveCwd" },
-  { name: "resolve-agent", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
-  { name: "harness-commands", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
-  { name: "harness-sessions", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
-  { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
+  { name: "agent-apps", grantPolicy: "current-grant", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
+  { name: "skill-packages", grantPolicy: "existing", capability: "manager.skills.read", input: SKILL_PACKAGES_INPUT, output: SKILL_PACKAGES_OUTPUT, targeted: false, handler: "skillPackages" },
+  { name: "add-skill-package", grantPolicy: "existing", capability: "manager.skills.write", input: ADD_SKILL_PACKAGE_INPUT, output: ADD_SKILL_PACKAGE_OUTPUT, targeted: false, handler: "addSkillPackage" },
+  { name: "agent-skills", grantPolicy: "existing", capability: "manager.skills.read", input: AGENT_SKILLS_INPUT, output: AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "agentSkills" },
+  { name: "change-agent-skills", grantPolicy: "existing", capability: "manager.skills.write", input: CHANGE_AGENT_SKILLS_INPUT, output: CHANGE_AGENT_SKILLS_OUTPUT, targeted: true, modes: ["owner"], handler: "changeAgentSkills" },
+  { name: "vitals", grantPolicy: "current-grant", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
+  { name: "status", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
+  { name: "ps", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
+  { name: "inspect", grantPolicy: "current-grant", capability: "manager.read", input: INSPECT_INPUT_SCHEMA, output: AGENT_ROW_SCHEMA, targeted: false, handler: "inspect" },
+  { name: "slots", grantPolicy: "existing", capability: "manager.read", input: SLOTS_INPUT_SCHEMA, output: SLOTS_OUTPUT_SCHEMA, targeted: false, handler: "slots" },
+  { name: "models", grantPolicy: "current-grant", capability: "manager.read", input: MODELS_INPUT_SCHEMA, output: MODELS_OUTPUT_SCHEMA, targeted: false, handler: "models" },
+  { name: "list-dir", grantPolicy: "current-grant", capability: "manager.spawn", input: LIST_DIR_INPUT_SCHEMA, output: LIST_DIR_OUTPUT_SCHEMA, targeted: false, handler: "listDir" },
+  { name: "resolve-cwd", grantPolicy: "current-grant", capability: "manager.spawn", input: RESOLVE_CWD_INPUT_SCHEMA, output: RESOLVE_CWD_OUTPUT_SCHEMA, targeted: false, handler: "resolveCwd" },
+  { name: "resolve-agent", grantPolicy: "current-grant", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
+  { name: "harness-commands", grantPolicy: "current-grant", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
+  { name: "harness-sessions", grantPolicy: "current-grant", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
+  { name: "chat-receive", grantPolicy: "existing", capability: "manager.sessions.transfer", input: CHAT_RECEIVE_INPUT_SCHEMA, output: CHAT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "chatReceive" },
+  { name: "chat-send", grantPolicy: "existing", capability: "manager.sessions.transfer", input: CHAT_SEND_INPUT_SCHEMA, output: CHAT_SEND_OUTPUT_SCHEMA, targeted: false, handler: "chatSend" },
+  { name: "spawn", grantPolicy: "current-grant", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
-  { name: "despawn", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
-  { name: "sleep", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
-  { name: "wake", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
-  { name: "attach", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
+  { name: "despawn", grantPolicy: "current-grant", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
+  { name: "sleep", grantPolicy: "current-grant", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
+  { name: "wake", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
+  { name: "attach", grantPolicy: "current-grant", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
   // `input` rides the SAME row shape as `attach` (capability, targeted, both modes) because it
   // rides the same authorization: writing into a seat's terminal is what an attach session already
   // lets its holder do. One row, one policy, no second tier to keep in step.
-  { name: "input", capability: "manager.lifecycle", input: INPUT_INPUT_SCHEMA, output: INPUT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "input" },
-  { name: "interrupt", capability: "manager.lifecycle", input: VOID_SCHEMA, output: INTERRUPT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "interrupt" },
+  { name: "input", grantPolicy: "current-grant", capability: "manager.lifecycle", input: INPUT_INPUT_SCHEMA, output: INPUT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "input" },
+  { name: "interrupt", grantPolicy: "current-grant", capability: "manager.lifecycle", input: VOID_SCHEMA, output: INTERRUPT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "interrupt" },
   // The turn relay family rides the SAME authorization tiers already minted: driving a seat for a
   // turn is `manager.lifecycle` at owner/any exactly as `input` is (writing into a seat is what an
   // attach holder can already do), and a seat pulling or yielding ITS OWN turns is `manager.self`
   // at mode self exactly as `stop` is — so no cred anywhere gains a capability it did not have.
-  { name: "turn", capability: "manager.lifecycle", input: TURN_INPUT_SCHEMA, output: TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "turn" },
-  { name: "turn-participate", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PARTICIPATE_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnParticipate" },
-  { name: "turn-pending", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PENDING_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnPending" },
-  { name: "turn-yield", capability: "manager.self", input: TURN_YIELD_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnYield" },
-  { name: "turn-unconfirmed", capability: "manager.self", input: TURN_UNCONFIRMED_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnUnconfirmed" },
-  { name: "cancel", capability: "manager.lifecycle", input: CANCEL_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: false, handler: "cancel" },
-  { name: "stop", capability: "manager.self", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "stopSelf" },
+  { name: "turn", grantPolicy: "current-grant", capability: "manager.lifecycle", input: TURN_INPUT_SCHEMA, output: TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "turn" },
+  { name: "turn-participate", grantPolicy: "existing", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PARTICIPATE_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnParticipate" },
+  { name: "turn-pending", grantPolicy: "existing", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PENDING_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnPending" },
+  { name: "turn-yield", grantPolicy: "existing", capability: "manager.self", input: TURN_YIELD_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnYield" },
+  { name: "turn-unconfirmed", grantPolicy: "existing", capability: "manager.self", input: TURN_UNCONFIRMED_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnUnconfirmed" },
+  { name: "cancel", grantPolicy: "existing", capability: "manager.lifecycle", input: CANCEL_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: false, handler: "cancel" },
+  { name: "stop", grantPolicy: "existing", capability: "manager.self", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "stopSelf" },
   // The workflow-run family (SPEC 14.3): untargeted, a run is not an agent. The writes ride the
   // `manager.run` class (minted by the `run` capability and the privileged instrument); the reads
   // ride `manager.read` beside every other read.
-  { name: "run-start", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runStart" },
-  { name: "run-start-keyed", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runStartKeyed" },
-  { name: "run-submission-status", capability: "manager.run", input: RUN_SUBMISSION_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runSubmissionStatus" },
-  { name: "run-resume", capability: "manager.run", input: RUN_RESUME_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runResume" },
-  { name: "run-cancel", capability: "manager.run", input: RUN_CANCEL_INPUT_SCHEMA, output: RUN_CANCEL_OUTPUT_SCHEMA, targeted: false, handler: "runCancel" },
-  { name: "run-answer", capability: "manager.run", input: RUN_ANSWER_INPUT_SCHEMA, output: RUN_ANSWER_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "runAnswer" },
-  { name: "run-status", capability: "manager.read", input: RUN_STATUS_INPUT_SCHEMA, output: RUN_STATUS_OUTPUT_SCHEMA, targeted: false, handler: "runStatus" },
-  { name: "run-ps", capability: "manager.read", input: RUN_PS_INPUT_SCHEMA, output: RUN_PS_OUTPUT_SCHEMA, targeted: false, handler: "runPs" },
-  { name: "goal-result", capability: "manager.read", input: GOAL_RESULT_INPUT_SCHEMA, output: GOAL_RESULT_OUTPUT_SCHEMA, targeted: false, handler: "goalResult" },
-  { name: "define-persona", capability: "manager.persona", input: PERSONA_INPUT_SCHEMA, output: PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "definePersona" },
-  { name: "remove-persona", capability: "manager.persona", input: REMOVE_PERSONA_INPUT_SCHEMA, output: REMOVE_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "removePersona" },
+  { name: "run-start", grantPolicy: "run-start", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runStart" },
+  { name: "run-start-keyed", grantPolicy: "run-start", capability: "manager.run", input: RUN_START_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runStartKeyed" },
+  { name: "run-submission-status", grantPolicy: "current-grant", capability: "manager.run", input: RUN_SUBMISSION_INPUT_SCHEMA, output: RUN_SUBMISSION_OUTPUT_SCHEMA, targeted: false, handler: "runSubmissionStatus" },
+  { name: "run-resume", grantPolicy: "current-grant", capability: "manager.run", input: RUN_RESUME_INPUT_SCHEMA, output: RUN_ID_OUTPUT_SCHEMA, targeted: false, handler: "runResume" },
+  { name: "run-cancel", grantPolicy: "current-grant", capability: "manager.run", input: RUN_CANCEL_INPUT_SCHEMA, output: RUN_CANCEL_OUTPUT_SCHEMA, targeted: false, handler: "runCancel" },
+  { name: "run-answer", grantPolicy: "run-answer", capability: "manager.run", input: RUN_ANSWER_INPUT_SCHEMA, output: RUN_ANSWER_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "runAnswer" },
+  { name: "run-status", grantPolicy: "run-read", capability: "manager.read", input: RUN_STATUS_INPUT_SCHEMA, output: RUN_STATUS_OUTPUT_SCHEMA, targeted: false, handler: "runStatus" },
+  { name: "run-ps", grantPolicy: "run-read", capability: "manager.read", input: RUN_PS_INPUT_SCHEMA, output: RUN_PS_OUTPUT_SCHEMA, targeted: false, handler: "runPs" },
+  { name: "goal-result", grantPolicy: "existing", capability: "manager.read", input: GOAL_RESULT_INPUT_SCHEMA, output: GOAL_RESULT_OUTPUT_SCHEMA, targeted: false, handler: "goalResult" },
+  { name: "define-persona", grantPolicy: "current-grant", capability: "manager.persona", input: PERSONA_INPUT_SCHEMA, output: PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "definePersona" },
+  { name: "remove-persona", grantPolicy: "current-grant", capability: "manager.persona", input: REMOVE_PERSONA_INPUT_SCHEMA, output: REMOVE_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "removePersona" },
   // A static chat session's open and retire: untargeted, because the session does not exist before
   // open and retire names it by its own slot. Minted into operator instruments only.
-  { name: "chat-session-open", capability: "manager.chat", input: CHAT_SESSION_OPEN_INPUT_SCHEMA, output: CHAT_SESSION_OPEN_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionOpen" },
-  { name: "chat-session-retire", capability: "manager.chat", input: CHAT_SESSION_RETIRE_INPUT_SCHEMA, output: CHAT_SESSION_RETIRE_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionRetire" },
-  { name: "list-personas", capability: "manager.read", input: VOID_SCHEMA, output: LIST_PERSONAS_OUTPUT_SCHEMA, targeted: false, handler: "listPersonas" },
-  { name: "show-persona", capability: "manager.read", input: SHOW_PERSONA_INPUT_SCHEMA, output: SHOW_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "showPersona" },
-  { name: "purge", capability: "manager.admin", input: PURGE_INPUT_SCHEMA, output: PURGE_OUTPUT_SCHEMA, targeted: false, handler: "purge" },
-  { name: MANAGER_SET_LIMITS_COMMAND, capability: "manager.admin", input: SET_LIMITS_INPUT, output: SET_LIMITS_OUTPUT, targeted: false, handler: "setLimits" },
-  { name: "launch", capability: "manager.admin", input: LAUNCH_INPUT_SCHEMA, output: LAUNCH_OUTPUT_SCHEMA, targeted: false, handler: "launch" },
-  { name: "resume-preserved", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
-  { name: "commit-resume", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
-  { name: "finalize-resume", capability: "manager.admin", input: FINALIZE_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "finalizeResume" },
-  { name: "prepare-preservation", capability: "manager.admin", input: PRESERVATION_PREPARE_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
-  { name: "commit-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "commitPreservation" },
-  { name: "abort-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "abortPreservation" },
-  { name: "transcript-receive", capability: "manager.admin", input: TRANSCRIPT_RECEIVE_INPUT_SCHEMA, output: TRANSCRIPT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "transcriptReceive" },
+  { name: "chat-session-open", grantPolicy: "existing", capability: "manager.chat", input: CHAT_SESSION_OPEN_INPUT_SCHEMA, output: CHAT_SESSION_OPEN_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionOpen" },
+  { name: "chat-session-retire", grantPolicy: "existing", capability: "manager.chat", input: CHAT_SESSION_RETIRE_INPUT_SCHEMA, output: CHAT_SESSION_RETIRE_OUTPUT_SCHEMA, targeted: false, handler: "chatSessionRetire" },
+  { name: "list-personas", grantPolicy: "current-grant", capability: "manager.read", input: VOID_SCHEMA, output: LIST_PERSONAS_OUTPUT_SCHEMA, targeted: false, handler: "listPersonas" },
+  { name: "show-persona", grantPolicy: "current-grant", capability: "manager.read", input: SHOW_PERSONA_INPUT_SCHEMA, output: SHOW_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "showPersona" },
+  { name: "purge", grantPolicy: "existing", capability: "manager.admin", input: PURGE_INPUT_SCHEMA, output: PURGE_OUTPUT_SCHEMA, targeted: false, handler: "purge" },
+  { name: MANAGER_SET_LIMITS_COMMAND, grantPolicy: "existing", capability: "manager.admin", input: SET_LIMITS_INPUT, output: SET_LIMITS_OUTPUT, targeted: false, handler: "setLimits" },
+  { name: "launch", grantPolicy: "current-grant", capability: "manager.admin", input: LAUNCH_INPUT_SCHEMA, output: LAUNCH_OUTPUT_SCHEMA, targeted: false, handler: "launch" },
+  { name: "resume-preserved", grantPolicy: "existing", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
+  { name: "commit-resume", grantPolicy: "existing", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
+  { name: "finalize-resume", grantPolicy: "existing", capability: "manager.admin", input: FINALIZE_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "finalizeResume" },
+  { name: "prepare-preservation", grantPolicy: "existing", capability: "manager.admin", input: PRESERVATION_PREPARE_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
+  { name: "commit-preservation", grantPolicy: "existing", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "commitPreservation" },
+  { name: "abort-preservation", grantPolicy: "existing", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "abortPreservation" },
+  { name: "transcript-receive", grantPolicy: "existing", capability: "manager.admin", input: TRANSCRIPT_RECEIVE_INPUT_SCHEMA, output: TRANSCRIPT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "transcriptReceive" },
 ];
+
+/** Local policy for the command the authority verified in the registered surface. */
+export function managerGrantPolicyFor(command: string): Exclude<ManagerGrantPolicy, "existing"> | undefined {
+  const policy = ROWS.find(row => row.name === command)?.grantPolicy;
+  return policy === "existing" ? undefined : policy;
+}
 
 // WHEN THE COMPILE HAPPENS (#1323): every CLI invocation loads this module before its verb is
 // read (`bin/run.ts` self-registers the manager), and compiling the 41 distinct schema roots cost
@@ -1217,9 +1255,17 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  the field.
  *
  *  72 = `spawn` takes `files`, and `false` starts the agent without a file permission. An earlier contract
- *  rejects the field. */
+ *  rejects the field.
+ *
+ *  73 = `vitals` reports host CPU utilisation over a measured interval and supports partial Windows samples.
+ *
+ *  74 = `chat-receive` and `chat-send` move a saved session of the person this Manager runs for to another of their
+ *  computers. New served commands cannot fold into 73.
+ *
+ *  75 = selected Manager commands check the caller's current grant; dedicated live requests use
+ *  the same command contracts. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 72, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 75, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1284,6 +1330,8 @@ interface ManagerServiceHandlers {
   models(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessCommands(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessSessions(ctx: EpServeContext): unknown | Promise<unknown>;
+  chatReceive(ctx: EpServeContext): unknown | Promise<unknown>;
+  chatSend(ctx: EpServeContext): unknown | Promise<unknown>;
   listDir(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
@@ -1330,12 +1378,16 @@ interface ManagerServiceHandlers {
 
 /** Build the `EpCommandDef[]` `serveEndpoint` consumes: each command's provenance-branded compiled
  *  contracts (matching the document's pinned digests exactly) plus its handler. */
-export function managerCommandDefs(handlers: ManagerServiceHandlers): EpCommandDef[] {
+export function managerCommandDefs(handlers: ManagerServiceHandlers): (EpCommandDef & { grantPolicy: ManagerGrantPolicy })[] {
   // Reading a pair compiles it (the table is lazy), so a compile failure surfaces here, at
   // registration, where serve needs the validators.
-  return ROWS.map((r) => ({
-    command: r.name,
-    contract: MANAGER_CONTRACTS[r.name],
-    handler: (ctx: EpServeContext) => handlers[r.handler](ctx),
-  }));
+  return ROWS.map((r) => {
+    if (!MANAGER_GRANT_POLICIES.includes(r.grantPolicy)) throw new Error(`manager: no grant policy for ${r.name}`);
+    return {
+      command: r.name,
+      contract: MANAGER_CONTRACTS[r.name],
+      handler: (ctx: EpServeContext) => handlers[r.handler](ctx),
+      grantPolicy: r.grantPolicy,
+    };
+  });
 }

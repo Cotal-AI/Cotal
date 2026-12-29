@@ -170,6 +170,23 @@ async function skillsOnlyCases(owner: SkillsView, id: string, target: SkillTarge
   console.log("skills-only row: no other Manager command, no other sign-in, refused at the next request after its removal");
 }
 
+/** The sign-in service does not answer within the five seconds that one check may take, so nothing is known about the person. */
+async function unansweredChecks(view: SkillsView, seat: SkillTarget) {
+  const held = async (check: number, ask: () => ReturnType<SkillsView["ask"]>, outcome?: string) => {
+    const pause = fixture.pauseIdp(check);
+    try { assert.match(refused(await ask(), "unavailable", undefined, outcome).message, /could not check with the sign-in service/); }
+    finally { pause.release(); }
+  };
+  const change = (text: string) => view.ask("change-agent-skills", { from: 0, change: { limits: [{ text }] } }, seat);
+  const revision = async () => successful(await view.ask("agent-skills", {}, seat)).selection.revision;
+  await held(1, () => view.ask("skill-packages"));
+  await held(1, () => change("Not written"));
+  assert.equal(await revision(), 0);
+  await held(4, () => change("Written"), "executed");
+  assert.equal(await revision(), 1);
+  console.log("unanswered check: a read and a change are refused as unavailable, and a written change says that it was written");
+}
+
 const fixture = await skillsFixture(home);
 const { space } = fixture;
 const scopes = ["agent-skills"];
@@ -309,9 +326,10 @@ try {
   assert.notEqual(successor.lifecycleUid, target.lifecycleUid);
   refused(await change(3, { remove: [{ package: pin.package }] }, target), "expired");
   assert.equal(successful(await live.ask("agent-skills", {}, successor)).selection.revision, 0);
+  await fixture.command(["host", "skills", "allow"]);
+  await unansweredChecks(await fixture.view("skills", id), successor);
   await seat.stop();
   console.log("selection: damaged list, closed report, retired lifecycle and same-name replacement");
-  await fixture.command(["host", "skills", "allow"]);
   await releasedUploadSlot(await fixture.view("skills", id), "stored");
   await releasedUploadSlot(await fixture.view("skills", id), "already-exists");
   await keptUpload(await fixture.view("skills", id));

@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
@@ -32,7 +32,7 @@ import { heldMoveSpaces, movesInPlace, planRetainedMove, resumeRetainedServiceMo
 import { pendingNativeInstall } from "./install-native-intent.js";
 import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
-import { desktopAppRequest } from "./desktop-app-routing.js";
+import { pickUpAgentApps } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
 import { repairLockHeld, withServiceChange } from "./agent-app-admission.js";
@@ -44,7 +44,7 @@ import { readDesktopHandover } from "./desktop-handover.js";
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
 
-export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account";
+export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account" | "cotal-home";
 export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration", "fix-file-access"] as const;
 const cleanupAccess = new WeakMap<RepairStep, { planned: PlannedFileAccess; changed: boolean }>();
 export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
@@ -358,8 +358,10 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
 }
 
 /** What the person reads after the move. Where the copy was removed it says what was done, that their choices stayed, and the way back: Remove in
- *  Settings takes the service away and keeps the sign-in and the spaces. */
-export function movedSaid(removed: boolean, kept: string): string {
+ *  Settings takes the service away and keeps the sign-in and the spaces. The number is what the service named before it stopped: one that didn't
+ *  answer named none, and its spaces are kept all the same. */
+export function movedSaid(removed: boolean, spaces: number, held = ""): string {
+  const kept = `${spaces === 0 ? "Your spaces were" : spaces === 1 ? "1 space was" : `${spaces} spaces were`} kept.${held}`;
   return removed ? `The copy of Cotal that ran the background service was removed, so this app runs it now. ${kept} Your settings stay as they were. If you don't want that, choose Remove under Background service in Settings.`
     : `This app now runs the background service. ${kept}`;
 }
@@ -371,6 +373,7 @@ function runningStep(status: DaemonStatus | undefined, version: string, owner: R
   if (owner.outcome !== "ok") return unchecked("service-running", "Not checked yet: the background service must be set up first.");
   // The person may have stopped it, so starting it asks first.
   if (!status) return { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is not running.", change: "Start the background service." };
+  if ((compareVersions(status.version, version) ?? 0) > 0) return { step: "service-running", outcome: "ok", found: "The background service runs a newer version than this app." };
   if (status.version !== version) return { step: "service-running", outcome: "fix", found: "The background service runs a different version than this app.", change: "Restart the background service when no agent is running." };
   return { step: "service-running", outcome: "ok", found: "The background service is running." };
 }
@@ -539,10 +542,12 @@ function scopeSpaces(all: readonly RepairStep[], scope: RepairScope): RepairStep
  *  hold it back: a connector repair writes a new copy beside the one they run from. */
 export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
   const failed = connectorFailures.get(plan);
-  const firstSpaces = plan.steps.findIndex(step => step.step === "spaces" && (step.spaces || stateRow(step)));
-  const steps = plan.steps.flatMap((step, index): RepairStep[] => {
+  // The finding about the Cotal home is no account's, and no digest covers it.
+  const all = plan.steps.filter(step => step.step !== "cotal-home");
+  const firstSpaces = all.findIndex(step => step.step === "spaces" && (step.spaces || stateRow(step)));
+  const steps = all.flatMap((step, index): RepairStep[] => {
     if (step.step === "service-registration" || step.step === "sign-out-cleanup") return [];
-    if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(plan.steps, scope) : [];
+    if (step.step === "spaces" && (step.spaces || stateRow(step))) return index === firstSpaces ? scopeSpaces(all, scope) : [];
     if (step.step === "stale-registration" || step.step === "space-reconnect") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
     if (step.step === "account") return step.space === scope.idpUrl || step.outcome === "cannot" ? [step] : [];
     if (step.step === "connectors" && step.outcome === "fix") {
@@ -551,7 +556,8 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     }
     return [step];
   });
-  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps, steps.some(step => step.keepsAgents) ? plan.digest : undefined), steps };
+  const narrowed = steps.length !== all.length || steps.some((step, index) => step !== all[index]);
+  return { digest: narrowed ? digestOf(steps, steps.some(step => step.keepsAgents) ? plan.digest : undefined) : plan.digest, steps };
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
@@ -585,7 +591,14 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
   return repairPlanFor(opts, await probeRepair(opts));
 }
 
+/** The plan and what it finds about the Cotal home. That finding has no repair action, so it does not change the digest of the actions the person approved. */
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+  const plan = actionsFor(opts, probe);
+  const home = opts.repairSpace === undefined && windowsHomeWriteProblem(homeCotalDir());
+  return home ? recordConnectorFailures({ ...plan, steps: [...plan.steps, { step: "cotal-home", outcome: "needs-you", found: home.message }] }, probe.status) : plan;
+}
+
+function actionsFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
   if (probe.handoverPending || probe.changeRunning || probe.retainedMoveBusy) return plan;
   if (opts.repairSpace === undefined) {
@@ -797,7 +810,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
       stopped ||= current?.stopped === true;
     }
     const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, stopped, removed: step.removed, ...(step.keepsAgents ? { retain } : {}) }, line => opts.report?.(line));
-    return movedSaid(step.removed === true, `${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.${heldMoveSpaces(moved.heldSpaces ?? [])}`);
+    return movedSaid(step.removed === true, moved.spaces.length, heldMoveSpaces(moved.heldSpaces ?? []));
   }
   if (step.step === "service-owner") {
     await applyInstall(opts.paths, opts.daemonHome);
@@ -823,7 +836,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
   }
   if (step.step === "agent-apps") {
     // The agent-app routing's pickup entry takes the agent-app admission itself, so no gate wraps it here.
-    return pickupOutcome(await desktopAppRequest({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, { op: "agent-apps", refresh: true }, line => opts.report?.(line)));
+    return pickupOutcome(await pickUpAgentApps({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, line => opts.report?.(line)));
   }
   if (step.step === "connectors") {
     // For one account, the service repairs as one step with its launches: while it runs, that account's launches

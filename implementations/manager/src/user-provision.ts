@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import {
   DEFAULT_SERVER, MANAGED_HANDOFF_KIND, assertLifecycleToken, canonicalJson, parsePrincipalKey, principalKey,
-  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures,
+  provisionAgentDurables, resolveAuthProvider, runAgentBearer, rejectionText, attemptCleanup, describeCleanupFailures, lifecycleBlockedFrom,
   type CleanupFailure, type CotalEndpoint, type EpCaller, type EpErrorCode, type EpErrorDetail,
   type ManagedLifecycleHandoff, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult,
   type UserAuthLaunch,
@@ -237,7 +237,9 @@ export class UserProvision {
       await attemptCleanup(failed, "deprovision", () =>
         this.deps.deprovision({ id: principalKey(owner, name).key, name, lifecycleUid: opts.lifecycleUid, userOwner: owner, secretPaths: files }));
       const leftover = failed.length ? `; cleanup failed: ${describeCleanupFailures(failed)}` : "";
-      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}` };
+      const refusal = caughtEnvelope(e);
+      return { error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}`,
+        ...(failed.length === 0 && refusal?.code === "permission-denied" && refusal.outcome === "not-executed" ? { refused: refusal.code } : {}) };
     }
   }
 
@@ -376,7 +378,9 @@ export class UserProvision {
       }
       const retained = pending && !discard;
       const leftover = unshredded.length ? `; cleanup failed: ${describeCleanupFailures(unshredded)}` : "";
-      const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment. Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority` : "";
+      const replay = lifecycleBlockedFrom(rejected)?.blockedOp === "retirement"
+        ? ". Once that agent has ended, start it exactly as the first time, or use another name" : ". Retry this persona with the same caller to replay it. Once it launches, stop it before changing its authority";
+      const remedy = retained ? `; the name "${name}" is held by this manager's earlier enrollment${replay}` : "";
       const refusal = !retained && material === undefined && !unshredded.length ? rejected : undefined;
       return {
         error: `agent auth preflight failed for "${name}": ${rejectionText(e)}${leftover}${remedy}`,

@@ -585,6 +585,12 @@ async function namedFailures(): Promise<void> {
   const saved = join(root, "label-stream.saved");
   cpSync(labelDir, saved, { recursive: true });
   rmSync(labelDir, { recursive: true });
+  writeFileSync(labelDir, "not a directory");
+  const unreadable = invoke(["up"]);
+  const reason = `${name}: could not establish read-only restore storage: the stopped label store could not be read: display label store could not be read: expected a directory at ${labelDir}; nothing was started`;
+  assert.ok(unreadable.status !== 0 && output(unreadable).includes(reason), output(unreadable));
+  unlinkSync(labelDir);
+  pass("the refusal to read the stopped label store names the stream and gives the cause");
   const preload = join(root, "fail-stop.cjs");
   writeFileSync(preload, `
     const fs = require('node:fs');
@@ -1000,6 +1006,23 @@ async function orphanRecordEdges(): Promise<void> {
   assert.equal(existsSync(leftover), false, "with the live record gone the same leftover is cleared");
   assert.equal(notice(cleared.stderr).length, 1);
   pass("an old empty record beside a record that names a live process is refused with the hand step and kept, and is cleared once the live one is gone");
+
+  must("down", "--yes");
+  const vanished = leave("restore-vanished.pids", "", false);
+  const preload = join(root, "vanish-before-stat.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const stat = fs.lstatSync;
+    let removed = false;
+    fs.lstatSync = (path, ...args) => {
+      if (!removed && path === ${JSON.stringify(vanished)}) { removed = true; fs.unlinkSync(path); }
+      return stat(path, ...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const restarted = invoke(["up", "--detach"], {}, preload);
+  assert.deepEqual([restarted.status, existsSync(vanished), notice(restarted.stderr).length], [0, false, 0], output(restarted));
+  pass("a maintenance broker record that vanishes before stat does not block the restore from starting");
 }
 
 /** An active journal that records a label state and no cut is a half-written or edited record, not an earlier release's. */
@@ -1152,7 +1175,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-watchdog-only": [orderWatchdogAlive, 1],
   "--degraded-only": [degradedRestores, 2],
   "--active-restart-only": [activeRestarts, 2],
-  "--named-failures-only": [namedFailures, 2],
+  "--named-failures-only": [namedFailures, 3],
   "--adoption-receipt-only": [adoptionReceipt, 1],
   "--adopted-owes-seal-only": [adoptedOwesSeal, 2],
   "--adopted-unsealed-empty-only": [adoptedUnsealedEmpty, 2],
@@ -1167,7 +1190,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--orphan-record-cleared-only": [orphanRecordCleared, 9],
   "--state-without-cut-only": [stateWithoutCut, 2],
   "--orphan-record-json-only": [orphanRecordJson, 1],
-  "--orphan-record-edges-only": [orphanRecordEdges, 2],
+  "--orphan-record-edges-only": [orphanRecordEdges, 3],
   "--orphan-future-only": [orphanRecordFuture, 1],
   "--orphan-future-link-only": [orphanRecordFutureLink, 1],
   "--orphan-young-recover-only": [orphanRecordYoungRecover, 1],

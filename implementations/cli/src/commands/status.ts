@@ -14,6 +14,7 @@ import {
 } from "@cotal-ai/core";
 import {
   UnreadableConnectorSelection, retainedConnectorNotes,
+  automaticUpdatePauseNotes,
   stackRunsUnderOtherHome,
   accountInventory,
   authDir,
@@ -50,8 +51,10 @@ import {
   stackJournalPath,
   readRenewalRecord,
   recordOperationSpace,
+  recordOperationWarning,
   resolveMeshTarget,
   writeResult,
+  windowsHomeWriteProblem,
   preferencesPath,
   preferencesFolderWarning,
   cotalDirLink,
@@ -209,6 +212,8 @@ function readFailedSeed(gaps: Gaps): ReturnType<typeof readCursor> {
 export async function status(args: ParsedArgs): Promise<void> {
   validateStatusArguments(args);
   if (args.positionals.length) return agentStatus(args);
+  const homeProblem = windowsHomeWriteProblem(homeCotalDir());
+  if (homeProblem) recordOperationWarning(homeProblem, { echo: !args.values.json });
   const values = args.values as FlagValues<typeof statusFlags>;
   const presentation = presentationOf(values);
   const cwd = process.cwd();
@@ -230,7 +235,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
   const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
-  hints.push(...machineHints);
+  hints.push(...machineHints, ...automaticUpdatePauseNotes());
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
   const seed = readFailedSeed(gaps);

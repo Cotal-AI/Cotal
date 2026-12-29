@@ -68,9 +68,9 @@ has a choice of its own there.
 
 | Choice | Who can start such an agent |
 | --- | --- |
-| **Not decided** | An agent or a workflow run that Cotal started on this computer. A start by you, by anyone else, or by an agent Cotal can't check is refused with the command that allows it. This is how every computer begins. |
+| **Not decided** | Agents and workflows that Cotal started on this computer can already start Claude Code with Full access. Any other start with Full access, yours included, needs `cotal host full-access allow` first. This is how every computer begins. |
 | **Allowed** | Everyone who may start agents on this computer. That includes people in your spaces who have that right, their agents, workflow runs and schedules. |
-| **Never** | Nobody. A start that is under way and not yet through its last check is refused too. |
+| **Never** | Nobody. An agent that is starting right now may be stopped too. |
 
 `allow` shows the whole text and needs a yes that you type in a terminal on this computer. There is no
 flag for that yes, and an agent can't give it. In the app, **Review and allow** shows the same text, and
@@ -966,7 +966,7 @@ records under `COTAL_SEAT_ROOT` (default `~/.cotal/seats`), one line per seat:
 |---|---|
 | `live-child` | The agent process still runs. The seat is never signalled, and a manager can still adopt it |
 | `held` | A Manager released the agent and its custodian keeps it running for the next start of that Manager. `--drain` skips it |
-| `ended` | `--stop-held` ended a held agent. Its record stays, shown as `ended; its authority awaits retirement by the next start of Manager <instance-id>`, until that Manager's next start retires its authority and removes it. `--drain` leaves it to that start |
+| `ended` | `--stop-held` ended a held agent, or its space was turned off on this computer. Its record stays, shown as `ended; its authority awaits retirement by the next start of Manager <instance-id>`, until that Manager's next start retires its authority and removes it. `--drain` leaves it to that start |
 | `childless` | The agent has exited, or the record comes from an earlier boot. `--drain` retires the seat |
 | `drained` | `--drain` proved the custodian and the agent gone and removed the record |
 | `refused` | The record cannot be read, carries no start or boot identity, this host publishes no boot identity, or the reap could not prove the processes gone. The record stays on disk |

@@ -58,7 +58,7 @@ const ANNOTATIONS = {
       "Serves the version-exact docs bundled with this release (offline). The connector builds the docs and their search index when the tool is first called. `refresh: true` adds an opt-in pull from docs.cotal.ai that is version-gated, so it can never return docs for a different version.",
   },
   cotal_inbox: {
-    effect: "clears only the messages it returns (nothing at all when peek is true)",
+    effect: "clears only the messages it returns, nothing at all when `peek` is true, and with `discard` the old channel posts it counts",
     availability: "always",
     notes:
       "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent, automatic traffic remains connector-owned: without `peek`, the call returns and clears only buffered quiet ambient. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
@@ -99,7 +99,7 @@ const ANNOTATIONS = {
   cotal_tags: {
     effect: "reads or changes channel tags",
     availability: "requires the `tags` capability and a user-auth mesh that serves channel tags",
-    notes: "A Manager-started agent can list and edit tags when its chain of issued spawns ends at a signed-in session of the same owner and the agent and each link hold `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats and agents started by a workflow run cannot use it. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
+    notes: "A Manager-started agent can list and edit tags. Every start in its chain must be an issued spawn or a start by a workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags` and channel read access. A batch omits channels the agent or a link cannot read. Connected chats cannot use these commands. If a change is unconfirmed, check the tags with a session that can read them before attempting another change.",
   },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
@@ -115,7 +115,7 @@ const ANNOTATIONS = {
   cotal_spawn: {
     effect: "starts a new agent process via the manager",
     availability:
-      "capability-gated: injected only for personas declaring `capabilities: [spawn]` (auth mode); open mode is permissive",
+      "requires `spawn` in auth mode. Open mode is permissive",
     notes:
       "Failure modes are distinct: a permission denial names the missing capability; an unreachable manager is reported as such; a lifecycle barrier that already holds the actor (frozen issuance gate, retiring alias) names the blocked op, head state, opId, and the remedy when one exists, rather than a wait-timeout. A started seat's result names it, any `join` channels, and the next move: `Started <name> on #<channel> (<runtime>). Post the brief there, and mention it only when it must act. Despawn it when its job is done.` A once seat is not told to be despawned, since its manager stops it. Without `join`, the result says the seat starts only on the channels its persona lists, which may be none, and names `join`. The result never names a persona's own channels, which the caller may not be allowed to read. A seat waiting at an operator screen, such as Claude's session picker, is reported as not yet on the mesh. A launch that has not joined the mesh within its readiness window returns a pending result instead of an error: it names the allocated agent, its id, and its manager, and says to watch the roster, because spawning again starts a second agent. A launch whose requested `model` pin cannot be read back returns a partial result: the pin read failed or timed out, or the manager answered without reporting a pin. The result names the seat, its id, manager and runtime, and says the pin is unaudited; its structured content carries the same facts. If the seat has joined, it is running and another spawn would start a second agent. While the seat is still starting, an identical retry in the same session returns the same goal. Inspect the seat with `cotal_invoke` on the manager endpoint instead of spawning with different options. A named inspect requires live presence and caller authorization. A recorded pin that differs from the request, or no recorded pin, is still refused.",
   },
@@ -139,7 +139,7 @@ const ANNOTATIONS = {
   cotal_run: {
     effect: "starts, resumes, or answers a durable workflow run hosted by the manager; `status`/`ps` are read-only",
     availability:
-      "capability-gated: injected only for personas declaring `capabilities: [run]` (auth mode). Hosted runs require issued caller authority and an execution-capable manager. Managed user-auth agents use their own bearer command and selected participant manager, with current child and direct-parent `run` grants. Open meshes and execution-free control managers refuse execution ([workflow setup](workflows.md#from-an-agent-session))",
+      "requires `run` in auth mode. Hosted runs require issued caller authority and an execution-capable manager. Managed user-auth agents use their own bearer command and selected participant manager, with current child and direct-parent `run` grants. Open meshes and execution-free control managers refuse execution ([workflow setup](workflows.md#from-an-agent-session))",
     notes:
       "`start` sends the program source inline and returns the run id at once; the manager validates first and a refusal lists every problem with its line, cause, and fix. The run continues on the manager after your session ends and is taken back after a manager restart. `answer` records you as the answerer: the manager takes your name from your credential, and the tool sends none.",
   },
@@ -181,7 +181,7 @@ const ANNOTATIONS = {
   cotal_artifact_fetch: {
     effect: "saves a file in your workspace",
     availability:
-      "capability-gated: only for an agent that holds `artifacts` or `artifacts-read`, from its persona's `capabilities` or, when the persona names none, from the agent or person that started it, with no open-mode exception, since open mode serves no [artifacts](artifacts.mdx) endpoint. A session started outside a manager has no workspace root, so the tool refuses there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts` or `artifacts-read`",
+      "requires `artifacts` or `artifacts-read`. An agent can get it from its persona or its starter. The dedicated live route checks current access. Open mode serves no [artifacts](artifacts.mdx) endpoint. A managed agent saves in its workspace; a connected chat needs its host to provide an attachment folder and its approved access to cover the read",
     notes:
       "The file lands at `<workspace>/.cotal/attachments/<hex>/<name>`, where `<hex>` is the digest without its `sha256:` prefix and `<name>` is the artifact's name reduced to one safe file name. The workspace is the root the manager launched you in, usually your project folder. For a chat it is the Cotal home, `~/.cotal`. The attachments folder carries its own `.gitignore`, so `git add -A` does not pick up fetched files. Fetching the same artifact again writes the same file. An image of up to 2 MiB comes back as an image in Claude Code, Codex, Jcode and pi; other hosts, and larger images, give only the path.",
   },
@@ -192,7 +192,7 @@ const ANNOTATIONS = {
   },
   cotal_artifact_unshare: {
     effect: "ends one share of a file",
-    availability: "requires the `artifacts` capability. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
+    availability: "on the dedicated live file route, either participant can end the share without a current file right. On the native route, the tool requires a credential with `artifacts`",
     notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days, unless the space moved to another store. A file attached in a channel has no `ref` and stays until its attachment lapses.",
   },
 };
@@ -264,7 +264,11 @@ lines.push(
 );
 lines.push("");
 lines.push(
-  "`cotal_orientation` is the entry point. The card it returns reflects the same gated tool list the connector exposes; it never claims a tool the agent can't call. In auth mode the manager-op tools (`cotal_spawn`, `cotal_persona`, `cotal_personas`) are injected only for personas declaring `capabilities: [spawn]`, and `cotal_run` only for `capabilities: [run]` ([identity & auth](identity-authority.mdx)).",
+  "`cotal_orientation` is the entry point. Its card lists the capabilities and tools available to the session. On a user-auth mesh with live rights, the session watches its own grant and reports when the current grant is unavailable. Without live rights, or with an older delivery service, the tool list follows the sign-in and changes when its credential renews. Where a new capability needs broker permissions, the session continues while its connection renews. A host whose tool catalog stays fixed lists the file, spawn and workflow tools when the session opens and refuses a call if the session lacks the capability. The service still checks whether each call is allowed ([identity & auth](identity-authority.mdx)).",
+  "",
+  "When the delivery service offers access requests, `cotal_ask_right` takes one `right` and a short `reason`, or an `askId` from a request made by this session. A pending request changes no access. The status shows the decision state without naming the reviewer.",
+  "",
+  "A session admitted to dedicated Manager starts can gain or lose spawn and workflow start in place. The Manager checks the live grant on the existing connection. A spawn accepted on that route reports its goal and leaves readiness to the roster. Persona operations and other workflow verbs still need their standing credential permissions. Hosts that admit this profile set `userAuth.mediatedManagerIngress` in private launch material.",
 );
 lines.push("");
 lines.push(
@@ -295,7 +299,7 @@ for (const s of specs) {
   lines.push("");
   if (s.name === "cotal_inbox") {
     lines.push(
-      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried.",
+      "**Connector variants:** Claude Code reads the whole local inbox, one receivable window per call. On OpenCode, Codex, Hermes, Pi, Jcode and a structured Claude Code agent the call pulls only buffered quiet ambient, leaving automatic traffic to the connector; normal focus recall shown with it remains read-only. With `peek`, it shows the queued automatic messages there too and clears nothing. On every variant the call clears only what that response actually carried, and `discard: \"history\"` clears the old channel posts it counts.",
     );
     lines.push("");
   }

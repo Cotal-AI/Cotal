@@ -54,7 +54,7 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 235 : process.platform === "darwin" ? 225 : 214;
+const EXPECTED_CELLS = process.platform === "linux" ? 236 : process.platform === "darwin" ? 226 : 215;
 const EXPECTED_WINDOWS_CELLS = 33;
 
 if (process.platform === "win32") {
@@ -523,6 +523,7 @@ delete process.env.COTAL_EVENTS;
 const mgdSet = mkdtempSync(join(tmpdir(), "cotal-hermes-managed-set-"));
 setupProfile(mgdSet, { model: "vendor/some-model", config: mgdConfig });
 assert.match(readFileSync(join(mgdSet, "config.yaml"), "utf8"), /^model: "vendor\/some-model"$/m, "a resolved model is written as a quoted scalar");
+assert.match(readFileSync(join(mgdSet, "config.yaml"), "utf8"), /^gateway:\n  standalone: true\n  platforms:\n    cotal:\n      enabled: true$/m, "the profile runs a gateway of its own");
 assert.match(readFileSync(join(mgdSet, "config.yaml"), "utf8"), /^display:\n  busy_ack_enabled: false\n  platforms:\n    cotal:\n      long_running_notifications: false$/m,
   "the profile turns off the gateway's notices that it is busy or still working, which would each reach a peer as a message");
 assert.doesNotMatch(readFileSync(join(mgdSet, "config.yaml"), "utf8"), /^streaming:/m, "with no event plane to stream to, the profile leaves Hermes's streaming off");

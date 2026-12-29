@@ -138,6 +138,9 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     eventPayloadsWithheld: options.eventPayloadsWithheld,
     ...(interactiveManagerSelection !== undefined ? { interactiveManagerSelection } : {}),
     ...(options.runCancelLimits !== undefined ? { runCancelLimits: options.runCancelLimits } : {}),
+    ...(options.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: options.liveRightsChannelPolicy } : {}),
+    ...(options.liveChannelAdmission !== undefined ? { liveChannelAdmission: options.liveChannelAdmission } : {}),
+    ...(options.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: options.liveManagerAdmissionSource } : {}),
     ...(registry !== undefined ? { registry } : {}),
     ...(options.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: options.registryCredentialTtlSeconds } : {}),
     ...(limits !== undefined ? { calloutLimits: limits } : {}),
@@ -237,6 +240,9 @@ async function openAuthServiceLane(o: {
     eventPayloadsWithheld: o.runtime.eventPayloadsWithheld,
     ...(selection !== undefined ? { interactiveManagerSelection: selection } : {}),
     ...(o.runtime.runCancelLimits !== undefined ? { runCancelLimits: o.runtime.runCancelLimits } : {}),
+    ...(o.runtime.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.runtime.liveRightsChannelPolicy } : {}),
+    ...(o.runtime.liveChannelAdmission !== undefined ? { liveChannelAdmission: o.runtime.liveChannelAdmission } : {}),
+    ...(o.runtime.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: o.runtime.liveManagerAdmissionSource } : {}),
     ...(registry !== undefined ? { registry, ...(o.runtime.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.runtime.registryCredentialTtlSeconds } : {}) } : {}),
     ...(o.limits !== undefined ? { calloutLimits: o.limits } : {}),
     log,
@@ -315,6 +321,8 @@ async function runAuthServiceHost(args: { manifest: string; server: string; root
 /** An embedded auth-service context: what `runAuthService` writes to `auth-service.json` (the
  *  loopback URL, the public URL and the capability) plus the hosted lifecycle handle. */
 export interface AuthServiceHandle extends HostedServiceHandle {
+  /** Trusted in-process surface; the embedding host verifies the reviewer's sign-in. */
+  liveRights?: AuthAuthorityPlane["liveRights"];
   /** Leader-served routing state for host-side delegated launch admission. */
   resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   /** Trusted host door. The embedder authenticates the space operator or same-account owner. */
@@ -428,6 +436,11 @@ export async function startAuthService(inputs: HostedContextInputs & {
   toolResultConsents?: ToolResultConsentSignerOptions;
   /** Default off. Forwarded unchanged to {@link openAuthAuthorityPlane}. No CLI flag sets it. */
   serviceEndpoints?: OpenAuthAuthorityPlaneOptions["serviceEndpoints"];
+  liveRightsChannelPolicy?: AuthServiceRuntimeOptions["liveRightsChannelPolicy"];
+  liveChannelAdmission?: AuthServiceRuntimeOptions["liveChannelAdmission"];
+  liveManagerAdmissionSource?: AuthServiceRuntimeOptions["liveManagerAdmissionSource"];
+  /** Enables the Manager v1 freshness handshake for this account and space. */
+  managerCapabilityAuthority?: OpenAuthAuthorityPlaneOptions["managerCapabilityAuthority"];
   /** Default off. Auth hosts this registry using this context's own assigned secret store. */
   registry?: RegistryService;
   /** Trusted-host-only credential lifetime for registry renewal rehearsal, 5..900 seconds. */
@@ -491,6 +504,10 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.issuerSessionTtlSeconds !== undefined ? { issuerSessionTtlSeconds: inputs.issuerSessionTtlSeconds } : {}),
     ...(inputs.toolResultConsents !== undefined ? { toolResultConsents: inputs.toolResultConsents } : {}),
     ...(inputs.serviceEndpoints !== undefined ? { serviceEndpoints: inputs.serviceEndpoints } : {}),
+    ...(inputs.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: inputs.liveRightsChannelPolicy } : {}),
+    ...(inputs.liveChannelAdmission !== undefined ? { liveChannelAdmission: inputs.liveChannelAdmission } : {}),
+    ...(inputs.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: inputs.liveManagerAdmissionSource } : {}),
+    ...(inputs.managerCapabilityAuthority !== undefined ? { managerCapabilityAuthority: inputs.managerCapabilityAuthority } : {}),
     ...(inputs.registry !== undefined ? { registry: inputs.registry } : {}),
     ...(inputs.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: inputs.registryCredentialTtlSeconds } : {}),
     ...(inputs.calloutLimits !== undefined ? { calloutLimits: inputs.calloutLimits } : {}),
@@ -530,10 +547,22 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   standingRenewableTtlSeconds?: number;
   issuerSessionTtlSeconds?: number;
   serviceEndpoints?: OpenAuthAuthorityPlaneOptions["serviceEndpoints"];
+  managerCapabilityAuthority?: OpenAuthAuthorityPlaneOptions["managerCapabilityAuthority"];
   calloutLimits?: AuthCalloutLimits;
   connectLimits?: Partial<ConnectLimits>;
   /** Diagnostics sink. Default `console.error`. */
   log?: (line: string) => void;
+}
+
+/** Stop HTTP admission and let accepted requests settle before closing idle or stuck connections. */
+async function closeServer(srv: ReturnType<typeof createServer> | undefined): Promise<void> {
+  if (srv === undefined || !srv.listening) return;
+  const closed = new Promise<void>((resolve) => srv.close(() => resolve()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([closed, new Promise<void>((resolve) => { timer = setTimeout(resolve, PUBLIC_DEADLINE_MS); })]); }
+  finally { clearTimeout(timer); }
+  srv.closeAllConnections();
+  await closed;
 }
 
 function drainingCallout(
@@ -594,6 +623,10 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     ...(o.standingRenewableTtlSeconds !== undefined ? { standingRenewableTtlSeconds: o.standingRenewableTtlSeconds } : {}),
     ...(o.issuerSessionTtlSeconds !== undefined ? { issuerSessionTtlSeconds: o.issuerSessionTtlSeconds } : {}),
     ...(o.serviceEndpoints !== undefined ? { serviceEndpoints: o.serviceEndpoints } : {}),
+    ...(o.liveRightsChannelPolicy !== undefined ? { liveRightsChannelPolicy: o.liveRightsChannelPolicy } : {}),
+    ...(o.liveChannelAdmission !== undefined ? { liveChannelAdmission: o.liveChannelAdmission } : {}),
+    ...(o.liveManagerAdmissionSource !== undefined ? { liveManagerAdmissionSource: o.liveManagerAdmissionSource } : {}),
+    ...(o.managerCapabilityAuthority !== undefined ? { managerCapabilityAuthority: o.managerCapabilityAuthority } : {}),
     sessionCalloutTimeoutMs: o.calloutLimits?.authTimeoutMs ?? 2000,
     ...(o.sessionSweepMs !== undefined ? { sessionSweepMs: o.sessionSweepMs } : {}),
     ...(o.registry !== undefined ? { registry: o.registry, registryStore: secrets } : {}),
@@ -604,17 +637,6 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;
   let publicHttp: ReturnType<typeof createServer> | undefined;
-  // Stop admission, let accepted requests settle within the public request deadline, then cut
-  // whatever is still open so a stuck client cannot hold this context's close forever.
-  const closeServer = async (srv: ReturnType<typeof createServer> | undefined): Promise<void> => {
-    if (srv === undefined || !srv.listening) return;
-    const closed = new Promise<void>((r) => srv.close(() => r()));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([closed, new Promise<void>((r) => { timer = setTimeout(r, PUBLIC_DEADLINE_MS); })]);
-    clearTimeout(timer);
-    srv.closeAllConnections();
-    await closed;
-  };
   try {
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
@@ -635,6 +657,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
       issuer,
       hooks: plane,
+      liveChannelAdmission: o.liveChannelAdmission,
       ...(serviceCallout !== undefined ? { serviceAuthority: serviceCallout } : {}),
       connectLimiter,
       ...(o.calloutLimits !== undefined ? { limits: o.calloutLimits } : {}),
@@ -669,6 +692,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const serviceEngine = plane.serviceEndpointHost !== undefined ? serviceHostEngineOf(plane.serviceEndpointHost) : undefined;
     const ctx: HandlerCtx = {
       connectLimiter,
+      ...(plane.liveRights !== undefined ? { liveRights: plane.liveRights } : {}),
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
       ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer,
         ...(plane.admitServiceRequest ? { admitRequest: plane.admitServiceRequest } : {}) } } : {}),
@@ -696,6 +720,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,
       scanManagerGoalIndex: plane.scanManagerGoalIndex,
       authorizeManagerAdmin: plane.authorizeManagerAdmin,
+      authorizeManagerCapability: plane.authorizeManagerCapability,
       authorizeManagerSkills: plane.authorizeManagerSkills,
       authorizeManagerParticipation: plane.authorizeManagerParticipation,
       admitManagerRun: plane.admitManagerRun,
@@ -868,6 +893,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       closed: owned.closed,
       connections: () => owned.connections(),
       ...(plane.serviceEndpointHost !== undefined ? { serviceEndpointHost: hostedServiceEndpoints(plane.serviceEndpointHost, refuseUnlessReady) } : {}),
+      ...(plane.liveRights !== undefined ? { liveRights: plane.liveRights } : {}),
       ...(o.platformSupervisor !== undefined ? {
         platformSupervisorAuthority: async (owner: string) => {
           refuseUnlessReady();

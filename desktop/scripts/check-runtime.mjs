@@ -146,6 +146,27 @@ function checkWrittenLauncher() {
   console.log('PASS the launcher script that Cotal writes starts its program and removes its folder');
 }
 
+// Of these packages the runtime has one form only. Whoever asks for one of them finds the file.
+function checkAskedForms() {
+  const script = String.raw`import { existsSync, readFileSync, readdirSync } from 'node:fs'; import { createRequire } from 'node:module'; import { join } from 'node:path'; import { fileURLToPath, pathToFileURL } from 'node:url';
+    const asks = /(?:\brequire\(|\bfrom|\bimport\(?)\s*["']((?:zod|hono|@hono\/node-server|yaml|zod-to-json-schema|es-toolkit)(?:\/[^"']+)?)["']/g, missing = []; let found = 0;
+    for (const entry of readdirSync(process.argv[1], { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile() || !/\.[cm]?js$/.test(entry.name)) continue;
+      const path = join(entry.parentPath, entry.name);
+      for (const [text, name] of readFileSync(path, 'utf8').replace(/^\s*(?:\/\/|\*|\/\*).*$/gm, '').matchAll(asks)) {
+        let file; try { file = text.startsWith('require') ? createRequire(path).resolve(name) : fileURLToPath(import.meta.resolve(name, pathToFileURL(path).href)); } catch { /* It is named below. */ }
+        if (file && existsSync(file)) found++; else missing.push(path + ' asks for ' + name);
+      }
+    }
+    console.log(JSON.stringify({ found, missing }));`;
+  const looked = spawnSync(node, ['--experimental-import-meta-resolve', '--input-type=module', '--eval', script, relocated], { cwd: scratch, env, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(looked.status, 0, looked.stderr);
+  const { found, missing } = JSON.parse(looked.stdout);
+  assert.deepEqual(missing, []);
+  assert.ok(found > 20, `only ${found} places ask for one of them`);
+  console.log(`PASS all ${found} places that ask for a package with one form find its file`);
+}
+
 // While Cotal updates itself, a helper ends a program that hangs. It gets the function for that as text.
 function checkEndedByHelper() {
   if (process.platform !== 'win32') return;
@@ -169,6 +190,29 @@ function checkLoadedFiles(cli) {
   const loaded = readFileSync(list, 'utf8').split('\n').filter((url) => url.startsWith('file:')).length;
   assert.ok(loaded > 0 && loaded < 400, `a request of the window loads ${loaded} files`);
   console.log(`PASS a request of the window loads ${loaded} files`);
+}
+
+// Every folder that `cotal library` looks in holds what the source holds, and the library reads each package in it.
+function checkSkillPackages(run) {
+  const source = join(root, '../../packages/workspace'), packed = join(relocated, 'node_modules/@cotal-ai/workspace');
+  const contents = (dir) => Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name))
+    .map((path) => [relative(dir, path).split(sep).join('/'), createHash('sha256').update(readFileSync(path)).digest('hex')]).sort());
+  const names = [];
+  for (const folder of ['skill-packages', 'stacks']) {
+    const files = contents(join(source, folder)), there = contents(join(packed, folder)), found = readdirSync(join(source, folder));
+    assert.ok(found.length > 0, `the source has no package in ${folder}`);
+    const wrong = Object.keys({ ...files, ...there }).filter((path) => files[path] !== there[path]);
+    assert.equal(wrong.length, 0, `${wrong.length} files of ${folder} are missing or changed in the runtime: ${wrong.join(', ')}`);
+    // A package has one checksum on every system, and line endings are part of it.
+    for (const path of Object.keys(files)) assert.equal(readFileSync(join(packed, folder, path)).includes('\r'), false, `${folder}/${path} has Windows line endings`);
+    names.push(...found.map((name) => JSON.parse(readFileSync(join(source, folder, name, 'plugin.json'), 'utf8')).name));
+    console.log(`PASS the runtime holds all ${Object.keys(files).length} files of ${folder} unchanged, for ${found.length} packages`);
+  }
+  const library = run(['library', '--json']);
+  assert.equal(library.status, 0, library.stderr || library.stdout);
+  const { packages } = JSON.parse(library.stdout).result;
+  assert.deepEqual(packages.map((entry) => entry.package.name).sort(), names.sort());
+  console.log(`PASS cotal library reads all ${packages.length} packages: ${packages.map((entry) => `${entry.package.name} ${entry.package.version}`).join(', ')}`);
 }
 
 function filesUnder(dir) {
@@ -212,9 +256,11 @@ try {
   console.log('PASS relocated desktop bridge runs with bundled Node');
   checkLoadedFiles(cli);
   checkCrashNames();
+  checkAskedForms();
   checkSetupModules();
   checkWrittenLauncher();
   checkEndedByHelper();
+  checkSkillPackages(run);
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });
@@ -290,6 +336,9 @@ try {
     'seeded-connectors/opencode/dist/serve.js',
     'seeded-connectors/opencode/dist/launch.js',
     'seeded-connectors/pi/dist/standalone.js',
+    'seeded-connectors/pi/dist/spawn-entry.js',
+    'seeded-connectors/pi/dist/entry.js',
+    'seeded-connectors/pi/dist/personal-entry.js',
     'seeded-connectors/web/dist/web/index.html',
     'seeded-connectors/web/dist/web/theme-boot.js',
     'seeded-connectors/web/dist/web/bundle-licenses.json',

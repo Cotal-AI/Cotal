@@ -8,6 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
@@ -17,7 +18,7 @@ import type { StatusStream } from "../src/endpoint-publish-denial.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import {
   compileContract, createSpaceAuth, describeEndpoint, DEV_OWNER, EpEnvelopeError, epCall, epCast,
-  epProbeInstanceInterest, invokeCommand, isReachable, mintCreds, mintLifecycleUid, newIdentity, serverConfig,
+  epProbeInstanceInterest, invokeCommand, isPublishPermissionDenied, isReachable, mintCreds, mintLifecycleUid, newIdentity, serverConfig,
   standaloneConnectOpts, unansweredRequest, CotalEndpoint, setupSpaceStreams,
   serviceContractTable, singleDocumentClosure, contractStoreContext, publishContractArtifact, contractArtifactCanonicalBytes,
   parseEpSubject, deriveReplySubject, epServeFilter, epInstanceServeFilter, epClassQueueGroup, epeSubject, goalProgressTopic,
@@ -167,6 +168,27 @@ try {
   const after2 = listeners();
   console.log(`   listeners before=${before2} after ${ROUNDS} denied casts and ${ROUNDS} denied probes=${after2}`);
   check(`${ROUNDS} denied casts and ${ROUNDS} denied probes leave the listener count where they found it`, after2 === before2, { before: before2, after: after2 });
+
+  console.log("5b. a connection made with the CommonJS build of the NATS client is refused the same way");
+  // The client ships two builds with a class each, and a program that loads it with `require` hands core the other one.
+  const cjs = createRequire(import.meta.url)("@nats-io/transport-node") as typeof import("@nats-io/transport-node");
+  check("the two builds have a class each (else these cells prove nothing)", cjs.PermissionViolationError !== PermissionViolationError);
+  const cjsNc = await cjs.connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+  const pinnedRail = { mode: "inst", instanceId: IID } as const;
+  const op = { endpoint: "manager", command: "status", contract: { input: empty, output: empty }, caller };
+  for (const [verb, run] of [
+    ["describe", () => describeEndpoint(cjsNc, space, "manager", caller, { deadlineMs: DEADLINE_MS, instanceId: IID })],
+    ["invoke", () => invokeCommand(cjsNc, space, service, "status", undefined, { deadlineMs: DEADLINE_MS })],
+    ["cast", () => epCast(cjsNc, space, pinnedRail, op, { deadlineMs: DEADLINE_MS })],
+    ["probe", () => epProbeInstanceInterest(cjsNc, space, "manager", IID, caller, { deadlineMs: DEADLINE_MS })],
+  ] as const) {
+    const refused = await caught(run);
+    check(`a refused ${verb} on that connection is permission-denied, not a deadline`,
+      refused.code === "permission-denied" && refused.elapsed < DEADLINE_MS / 2, refused);
+  }
+  const request = await caught(() => cjsNc.request(`cotal.${space}.nobody.may`, "", { timeout: DEADLINE_MS }));
+  check("a refused request on that connection counts as a refused publish", isPublishPermissionDenied(request.err), request);
+  await cjsNc.close();
 
   console.log("6. permission recovery holds the entire follow setup, but not an accepted goal");
   // Wire fixture, not a Manager: real broker-enforced caller rows, published contract artifacts,

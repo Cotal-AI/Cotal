@@ -44,6 +44,23 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
 });
 
+test("an update is over on a computer where no agent app is ready, because no update brings one back", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const frame = (manager: Record<string, unknown>) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [{ space: "team", hostingIntent: true, instanceId: "team-1", state: "answering", ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "connected" }] },
+  });
+  const none: [string, unknown[]][] = [["none is installed", []], ["the one that is known isn't installed", [{ agent: "claude", state: "unavailable" }]], ["the one that is installed couldn't be made ready", [{ agent: "claude", state: "unavailable", reason: "setup failed: no answer" }]]];
+  for (const [name, connectors] of none) {
+    assert.equal(appliedUpdateProgress(receipt, frame({ connectors })), undefined, name);
+    assert.equal(appliedUpdateSummary(receipt, "0.164.9", frame({ connectors })), "Updated to Cotal 0.164.9.", name);
+  }
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...frame({ connectors: [] }), managers: [{ state: "answering", connectors: [] }], account: undefined }), "Updated to Cotal 0.164.9.", "where no account lists the space");
+  for (const [name, manager] of [["the agent host still starts", { state: "starting" }], ["it hasn't said which apps it found", {}]] as const)
+    assert.equal(appliedUpdateProgress(receipt, frame(manager))?.text, "Starting team…", name);
+});
+
 test("a space whose broker cannot be reached is offline after an update, not a step the update waits on", () => {
   const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
   const answering = (space: string, connection?: { state: string; reason: string }) => ({ space, state: "answering", instanceId: `${space}-1`, hostingIntent: true, connectors: [{ state: "available" }], ...(connection ? { connection } : {}) });
@@ -309,7 +326,7 @@ test("Linux unsupported says for each reason what is missing and what the person
     "no-systemd": /needs systemd and its systemctl tool.*couldn’t find both.*install the newest Cotal package/,
     "no-polkit": /needs polkit.*An administrator can install it/,
     "no-apt": /needs APT.*An administrator can install it/,
-    "no-dnf": /needs DNF.*An administrator can install it/,
+    "no-dnf": /needs DNF 4\.20 or newer.*install the newest Cotal package/,
     "unknown-format": /couldn’t tell how it was installed.*Install the newest Cotal package/,
   };
   assert.deepEqual(resultWords.unsupportedReasons, Object.keys(says), "every reason has its row here");
@@ -522,10 +539,7 @@ test("Linux boundary accepts the closed result contract, policy word, and each r
   assert.deepEqual(parse({ phase: "unconfigured", reason: "This Linux build cannot update itself." }, "linux"), { phase: "unconfigured", reason: "This Linux build cannot update itself." });
 });
 
-// An earlier install whose result was never confirmed pauses automatic installs: the worker refuses `unresolved`. The reader
-// marks exactly that state `unresolved: true` (the gate's own predicate, display only); the phase stays 'unconfirmed'. Only
-// then does the window say the updates are paused, in every setting, and offer "Install as administrator", which
-// starts the administrator unit. An 'unconfirmed' without the field (a run stopped before the install command) is not paused.
+// The worker's pause answer controls the pause sentence and administrator action independently of the run phase.
 const PAUSED = resultWords.pausedSentences.on!;
 async function resolveAction(): Promise<(state: AppUpdate) => { label: string; mode: string } | undefined> {
   const module = await appUpdateModule();
@@ -534,8 +548,8 @@ async function resolveAction(): Promise<(state: AppUpdate) => { label: string; m
 }
 test("Linux says automatic updates are paused, and offers Install as administrator, only when the result is unresolved", async () => {
   const parse = await linuxBoundary();
-  const pending = parse({ phase: "unconfirmed", unresolved: true, policy: "on" }, "linux");
-  assert.ok(pending, "the boundary accepts unconfirmed with unresolved true");
+  const pending = parse({ phase: "unconfirmed", installPause: "paused", policy: "on" }, "linux");
+  assert.ok(pending, "the boundary accepts the worker pause answer");
   assert.deepEqual(renderLinux(pending), { text: PAUSED, state: "unconfirmed" });
   assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
 });
@@ -544,7 +558,7 @@ test("Linux says updates are paused, with the same administrator install, when a
   const parse = await linuxBoundary();
   const resolve = await resolveAction();
   for (const policy of ["off", "unknown"]) {
-    const pending = parse({ phase: "unconfirmed", unresolved: true, policy }, "linux");
+    const pending = parse({ phase: "unconfirmed", installPause: "paused", policy }, "linux");
     assert.ok(pending, policy);
     const view = renderLinux(pending);
     assert.deepEqual(view, { text: resultWords.pausedSentences[policy], state: "unconfirmed" }, policy);
@@ -562,7 +576,7 @@ test("control: an unconfirmed result that is not unresolved offers no administra
   assert.ok(plain);
   assert.equal(resolve(plain!), undefined);
   assert.notEqual(renderLinux(plain).text, PAUSED);
-  assert.equal(parse({ phase: "unconfirmed", unresolved: "yes", policy: "on" }, "linux"), undefined, "unresolved is a boolean or absent");
+  assert.equal(parse({ phase: "unconfirmed", installPause: "yes", policy: "on" }, "linux"), undefined, "pause answer is a closed word or absent");
   for (const phase of ["available", "current", "idle", "failed", "installing", "ready"] as const)
     assert.equal(resolve({ phase, version: "0.207.0", reason: "network" } as AppUpdate), undefined, phase);
 });

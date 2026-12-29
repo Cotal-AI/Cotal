@@ -2,6 +2,7 @@ import { fromPublic } from "@nats-io/nkeys";
 import { rawDigest, canonicalJson, isContractDigest } from "./canonical.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { isAccountNkey, isUserNkey } from "./identity.js";
+import type { SessionTransferReceiver } from "./session-transfer.js";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidOwnerToken, principalKey } from "./subjects.js";
 
 /** The manager-service authority operations. The request type and the host parser both read this
@@ -67,6 +68,8 @@ export interface RemoteManagerAuthorityRequest {
    * client. The host publishes exactly these after re-hashing and derives the registered surface;
    * arbitrary extra contracts are refused by closed artifact count/digest checks. */
   contractArtifacts?: unknown[];
+  /** Activate only, in response to the host's v1 capability-authorization advertisement. */
+  managerCapabilityAuthorizationVersion?: 1;
   identities: {
     supervisor: { id: string };
     executor: { id: string };
@@ -120,6 +123,8 @@ export interface RemoteManagerAuthorityMaterial {
   identities: RemoteManagerAuthorityRequest["identities"];
   /** Prepare returns the deterministic proof that the host will require on activate/renew. */
   nextRegistrationProof?: string;
+  /** An offer on prepare; a confirmation of the requested version on activate. */
+  managerCapabilityAuthorizationVersion?: 1;
   /** `prepare` returns the supervisor; `activate` returns serve+goal/session; `renew` may
    * return every credential. An absent key is absent authority, never an implicit fallback. */
   credentials: Partial<{
@@ -442,6 +447,8 @@ export interface RemoteManagedAgentEnrollmentResult {
     agentBearerExchangeUrl: string;
     /** Epoch milliseconds. A lower bound on the incarnation root expiry. An older host omits it. */
     rootExpiresAt?: number;
+    /** With the source's name of a session transfer only: the receiver the host recorded (SPEC 13.22). */
+    receiver?: SessionTransferReceiver;
   };
   /** Display-only note that the host reserved a hosted runtime intent for this agent. Older hosts
    *  omit it. It authorizes nothing: a runtime create or status is decided by its own door. */

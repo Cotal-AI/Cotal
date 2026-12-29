@@ -79,6 +79,8 @@ try {
   await shows("a request that failed at its last try ends the turn", "last try", { status: "idle", code: "server", source: "server_error" });
   await shows("the turn shows as working again when Hermes goes on after all", "goes on", { status: "working" });
   await shows("and as idle when it ends", "last end", { status: "idle" });
+  check("Hermes's own review of the chat, refused or not, is no turn of the chat",
+    ["own review starts", "own review is refused", "own review ends"].every((step) => steps.get(step)!.length === 0), probe.stdout);
   check("a chat that is not connected tells the host nothing", steps.get("another chat")!.length === 0, probe.stdout);
 } catch (error) {
   check("the connected chat ran to completion", false, (error as Error).stack ?? String(error));

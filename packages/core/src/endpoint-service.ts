@@ -380,13 +380,15 @@ export async function registerServiceInstance(
     const gov = await readEndpointGovernance(kv, spec.endpoint);
     let holdsSlot = false;
     if (gov.provisional) {
-      if (resuming) {
-        if (gov.provisional.instanceId !== args.instanceId || gov.provisional.generation !== obs.generation)
+      // A resumed registration that finds another one here never took the slot under this freeze: while its gate stays frozen,
+      // nobody can take the slot from it. So it waits or reclaims like a first attempt, and its gate stays frozen meanwhile.
+      if (gov.provisional.instanceId !== args.instanceId)
+        await assertForeignSlotIsOrphaned(gov.provisional, spec.endpoint, args.observeHolderGeneration);
+      else if (resuming) {
+        if (gov.provisional.generation !== obs.generation)
           throw new EpEnvelopeError("unavailable", `the resumed registration no longer holds endpoint "${spec.endpoint}" governance at generation ${obs.generation}; the gate stays frozen for reconciliation (SPEC 13.7/13.1)`);
         holdsSlot = true;
-      } else if (gov.provisional.instanceId !== args.instanceId)
-        await assertForeignSlotIsOrphaned(gov.provisional, spec.endpoint, args.observeHolderGeneration);
-      else if (gov.provisional.generation >= obs.generation)
+      } else if (gov.provisional.generation >= obs.generation)
         throw new EpEnvelopeError("internal", `the governance slot for endpoint "${spec.endpoint}" is held by this very instance at generation ${gov.provisional.generation} while its gate is frozen at ${obs.generation}; a live slot under a re-frozen gate cannot exist (every retry freezes at an advanced generation); reconcile the head before registering (SPEC 13.7)`);
       // else: this instance's OWN orphan from an aborted earlier attempt (the gate has reopened
       // past its stamp since) — the slot-take below replaces it.

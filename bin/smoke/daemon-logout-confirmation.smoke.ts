@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,13 +11,15 @@ import { loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
 import { spawn as spawnPty } from "@lydell/node-pty";
 import { registry, type Command } from "@cotal-ai/core";
 import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { isCommandFailure, shellPath } from "@cotal-ai/workspace";
+import { isCommandFailure, recordMesh, shellPath, type ConversationSignOut } from "@cotal-ai/workspace";
 import { logoutReviewViaDaemon, logoutViaDaemon, serviceViaDaemon } from "../daemon/client.js";
 import { createDiskFullState } from "../daemon/disk-state.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
+import { pendingLogoutCleanups } from "../daemon/logout-cleanup.js";
 import "../daemon/logout-entry.js";
 import { readStoppedDaemonLogoutReview, runStoppedDaemonLogout } from "../daemon/logout-computer.js";
+import { AgentsStillRun } from "../daemon/left-agents.js";
 import { createHostedManagers } from "../daemon/manager.js";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { listenUnixManager } from "../daemon/manager-host-unix.js";
@@ -73,7 +75,7 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
   setAccount("initial-owner");
   const spaces = new Map(initial);
   const effects = { stops: 0, disconnects: 0, requests: 0, reviews: 0 };
-  const hooks: { preflight?: () => Promise<void>; reviewed?: (review: LogoutReview) => void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
+  const hooks: { preflight?: () => Promise<void>; managers?: () => Promise<string[]>; reviewed?: (review: LogoutReview) => void; disconnect?: (local: boolean) => { registrationMayStay: true } | void; old?: "UNKNOWN_OP" | "UNKNOWN_FIELD"; sent?: ReviewedLogout; inventory?: () => Promise<void>; disconnectReview?: () => void; damage?: (review: Record<string, unknown>) => Record<string, unknown> } = {};
   /** Change the space's list on its way out, in the answer and in a refusal alike. */
   const damaged = (frame: DaemonResponse): DaemonResponse => {
     const copy = structuredClone(frame) as { result?: Record<string, unknown>; error?: { review?: Record<string, unknown> } };
@@ -93,18 +95,19 @@ async function startFixture(root: string, initial: [string, HostedAgent[] | null
       createManagers(...args) {
         const base = createHostedManagers(...args);
         return { ...base,
-          managerSpaces: async () => [...spaces.keys()],
+          managerSpaces: async () => hooks.managers ? hooks.managers() : [...spaces.keys()],
           status: space => spaces.has(space) ? { space, state: "answering", restarts: 0 } : base.status(space),
           hasLiveChild: space => spaces.has(space),
           agents: async () => { await hooks.inventory?.(); return [...spaces].map(([space, agents]): HostedAgents => agents === null
             ? { space, state: "unreadable", observedAt, message: "unavailable" }
             : { space, state: "read", observedAt, agents }); },
           preflightDisconnect: async () => { await hooks.preflight?.(); },
-          async disconnect(space) {
+          async disconnect(space, options) {
+            const left = hooks.disconnect?.(options?.local === true);
             effects.disconnects++;
             effects.stops += spaces.get(space)?.length ?? 0;
             spaces.delete(space);
-            return undefined;
+            return left || undefined;
           },
         };
       },
@@ -370,6 +373,102 @@ await cell("bridge sends only review fields and passes fresh rows", async () => 
       assert.equal(f.effects.requests, 2);
     }
     result += `; control ${counts(f)}`;
+  });
+  return result;
+});
+
+await cell("a Manager nobody was asked about doesn't keep the sign-in where the server is gone, and the answer says that something is left", async () => {
+  let result = "";
+  const unread = async (): Promise<string[]> => { throw new Error("Cannot verify the retained Managers' sign-ins"); };
+  for (const [left, managers] of [[true, async () => ["alpha"]], [true, unread], [false, async () => []]] as const) await fixture([["alpha", []]], async f => {
+    f.hooks.managers = managers;
+    const answer = await askBridge(f, { op: "logout", idp, stopAgents: true, reviewed: consent((await askBridge(f, { op: "logout-review", idp })).result) });
+    assert.equal(f.signedIn(), false); assert.equal(f.effects.disconnects, 0);
+    if (left) assert.deepEqual([answer.ok, answer.error.code, answer.error.changed, pendingLogoutCleanups(f.home).length], [false, "OPERATION_PARTIAL", [{ kind: "local-login", idp, cleared: true }], 1]);
+    else assert.deepEqual([answer.ok, answer.result.serverRevoked, pendingLogoutCleanups(f.home).length], [true, false, 0]);
+    result += `${left ? "left" : "control"} ${counts(f)}; `;
+  });
+  return result;
+});
+
+await cell("an unfinished sign-out hands the window the spaces and conversations that didn't confirm it", async () => {
+  let result = "";
+  for (const unfinished of [true, false]) await fixture([["alpha", []]], async f => {
+    process.env.COTAL_HOME = f.home;
+    recordMesh({ space: "alpha", server: "nats://127.0.0.1:1", root: f.home, mode: "user", origin: "catalog", catalogRole: "member", catalogOwner: createHash("sha256").update(`${new URL(idp).origin}\0initial-owner`).digest("hex"),
+      userAuth: { provider: "cotal", idp: { url: idp, issuer: idp, audience: "cotal" } }, ts: observedAt });
+    f.hooks.managers = async () => unfinished ? ["alpha", "beta"] : ["alpha"];
+    f.hooks.disconnect = () => ({ registrationMayStay: true });
+    const chat: ConversationSignOut = { kind: "conversation-sign-out", name: "unfinished-sign-out", retire: async () => [{ label: "private name", space: "alpha" }] };
+    registry.register(chat);
+    try {
+      const answer = await askBridge(f, { op: "logout", idp, stopAgents: true, reviewed: consent((await askBridge(f, { op: "logout-review", idp })).result) });
+      assert.deepEqual([f.signedIn(), f.effects.disconnects, answer.ok], [false, 1, !unfinished]);
+      const { unconfirmedSpaces, unconfirmedConversationCount, unconfirmedConversationsAllMemberSpaces } = unfinished ? answer.error.detail : answer.result;
+      assert.deepEqual([unconfirmedSpaces, unconfirmedConversationCount, unconfirmedConversationsAllMemberSpaces], [["alpha"], 1, true]);
+      if (unfinished) assert.deepEqual([answer.error.code, answer.error.changed], ["OPERATION_PARTIAL", [{ kind: "local-login", idp, cleared: true }]]);
+      assert.ok(!JSON.stringify(answer).includes("private name"));
+    } finally { registry.unregister(chat.kind, chat.name); }
+    result += `${unfinished ? "unfinished" : "control"} ${counts(f)}; `;
+  });
+  return result;
+});
+
+await cell("a Manager that isn't confirmed stopped keeps the sign-in where the server is gone", async () => {
+  let result = "";
+  await fixture([["alpha", []]], async f => {
+    const bridge = async (body: Record<string, unknown>) => {
+      const output = new PassThrough();
+      let raw = "";
+      output.on("data", chunk => { raw += String(chunk); });
+      await runDesktopBridge({ version: "0.221.0", resolveTarget: () => ({ paths: f.paths, home: f.home }), input: Readable.from([JSON.stringify({ idp, ...body }) + "\n"]), output });
+      return JSON.parse(raw.trim().split("\n").at(-1)!);
+    };
+    const signOut = async () => bridge({ op: "logout", stopAgents: true, reviewed: consent((await bridge({ op: "logout-review" })).result) });
+    const asked: boolean[] = [];
+    f.hooks.preflight = async () => { throw new Error("could not reach the server"); };
+    f.hooks.disconnect = local => { asked.push(local); throw new Error("the Manager is still running"); };
+    process.env.COTAL_HOME = f.home;
+    recordMesh({ space: "alpha", server: "nats://127.0.0.1:1", root: f.home, mode: "user", origin: "catalog", catalogOwner: createHash("sha256").update(`${new URL(idp).origin} initial-owner`).digest("hex"),
+      userAuth: { provider: "cotal", idp: { url: idp, issuer: idp, audience: "cotal" } }, ts: observedAt });
+    // Neither way of the look before the stop answers, so nothing is stopped.
+    const unlooked = await signOut();
+    assert.equal(unlooked.ok, false); assert.match(unlooked.error.message, /couldn't disconnect alpha/); assert.equal(f.signedIn(), true); assert.equal(asked.length, 0);
+    let first = true;
+    f.hooks.preflight = async () => { if (first) { first = false; throw new Error("could not reach the server"); } };
+    const running = await signOut();
+    assert.equal(running.ok, false); assert.match(running.error.message, /couldn't disconnect alpha, so it stopped signing out/); assert.equal(f.signedIn(), true); assert.deepEqual(asked, [true]);
+    first = true;
+    f.hooks.disconnect = local => { asked.push(local); };
+    const done = await signOut();
+    assert.equal(done.ok, true); assert.deepEqual([done.result.serverRevoked, done.result.localLoginCleared, f.signedIn()], [false, true, false]); assert.deepEqual(asked, [true, true]);
+    // A server that didn't answer isn't offered for the next sign-in, so its row goes with the account.
+    const { account } = (await bridge({ op: "status", idp: undefined })).result; assert.equal(account.mode, "signed-out"); assert.equal(account.idpUrl, undefined);
+    assert.equal(existsSync(join(f.home, "daemon", "signed-out-account.json")), false);
+    result = counts(f);
+  });
+  return result;
+});
+
+await cell("a space whose agents go on keeps the sign-in, the other spaces are left, and another try finishes without the server", async () => {
+  let result = "";
+  for (const localOnly of [false, true]) await fixture([["alpha", [agent("life-1")]], ["beta", [agent("life-2")]]], async f => {
+    process.env.COTAL_HOME = f.home;
+    for (const space of ["alpha", "beta"]) recordMesh({ space, server: "nats://127.0.0.1:1", root: f.home, mode: "user", origin: "catalog", catalogOwner: createHash("sha256").update(`${new URL(idp).origin}\0initial-owner`).digest("hex"),
+      userAuth: { provider: "cotal", idp: { url: idp, issuer: idp, audience: "cotal" } }, ts: observedAt });
+    // What the window's sign-out on this computer only is for.
+    if (localOnly) writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
+    const mode = localOnly ? { localOnly } : {};
+    const signOut = async () => askBridge(f, { op: "logout", idp, ...mode, stopAgents: true, reviewed: consent((await askBridge(f, { op: "logout-review", idp, ...mode })).result) });
+    let first = true;
+    f.hooks.disconnect = () => { if (first) { first = false; throw new AgentsStillRun("MANAGER_UNAVAILABLE", "1 agent of this space is still running", "try again"); } };
+    const { ok, error } = await signOut();
+    assert.deepEqual([ok, f.signedIn(), [...f.spaces.keys()]], [false, true, ["alpha"]]);
+    if (localOnly) { assert.deepEqual([error.code, error.detail.localOnlyFailed], ["OPERATION_PARTIAL", true]); assert.match(error.message, /\(alpha: 1 agent of this space is still running\)/); }
+    else assert.deepEqual([error.detail.failedSpace, error.detail.stillConnectedSpaces, error.detail.stoppedAgents.map((row: { space: string }) => row.space), error.detail.rawReason], ["alpha", [], ["beta"], "1 agent of this space is still running"]);
+    const done = await signOut();
+    assert.deepEqual([done.ok, f.signedIn(), f.spaces.size], [true, false, 0]);
+    result += `${localOnly ? "this computer only" : "window"} ${counts(f)}; `;
   });
   return result;
 });

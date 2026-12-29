@@ -93,7 +93,8 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   cannot share a retry budget across broker copies. An unknown terminal
   outcome (a missing or unrecognized status) leaves the batch un-acked with no retry of its own. If
   the app-server dies during a turn, the host keeps its mesh identity, credential and durable
-  consumer. It retries the unacknowledged batch on the resumed thread. More than three crashes in
+  consumer. It retries the unacknowledged batch on the resumed thread. A run turn that the dead turn
+  carried yields `blocked`, with "The turn failed." as the note. More than three crashes in
   two minutes stop the seat. A retirement (the host shutting itself down)
   interrupts any live turn too, but that batch stays un-acked and redelivery to it is not promised:
   a later same-name spawn is a successor with its own delivery frontier.
@@ -156,20 +157,24 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
 - **Presence from events.** working/idle/waiting are derived from the app-server event stream;
   a user-input request's temporary waiting presence does not end the host turn. A completed
   native turn still yields `done` for its surfaced workflow turn after the host answers a
-  user-input request, even if no later command or MCP item runs. Explicit `blocked` and
+  user-input request, even if no later command or MCP item runs. A failed native turn yields
+  `blocked`, with the sentence of its condition as the note. Explicit `blocked` and
   `handoff` yields remain unchanged.
   Approval requests relay an `approval` condition. A failed turn maps its native
   `codexErrorInfo` into the closed condition vocabulary and preserves that value in
-  `condition.source`. Presence writes leave the host in the order the events arrived, so a
+  `condition.source`. `condition.message` is a fixed sentence for the code, with the HTTP status
+  when Codex reports one. Codex's own error text goes to the host log. Presence writes leave the host in the order the events arrived, so a
   turn that fails or asks for approval in the tick it started keeps its condition until the
   next turn starts. The model id is reported from the started thread.
 
   `contextWindowExceeded` maps to `context`; `sessionBudgetExceeded` to `budget`;
   `usageLimitExceeded` to `billing`; `rateLimitExceeded` to `rate_limit`;
-  `serverOverloaded` to `overloaded`; `internalServerError` and `httpConnectionFailed` to
-  `server`; `unauthorized` to `auth`; `badRequest`, `cyberPolicy`, and
-  `misalignmentPolicyViolation` to `request`; and rollback, sandbox, `other`, or an unrecognized
-  value to `failed`. An error marked `willRetry` maps to `retrying` while keeping its native source.
+  `serverOverloaded` to `overloaded`; `internalServerError` to `server`; `unauthorized` to `auth`;
+  `badRequest`, `cyberPolicy`, and `misalignmentPolicyViolation` to `request`; and rollback, sandbox,
+  `other`, or an unrecognized value to `failed`. Two things go before that kind. An error marked
+  `willRetry` is always `retrying`. For any other error, an HTTP status from 400 to 599 decides: 401 is
+  `auth`, 402 is `billing`, 429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. The
+  native source stays.
 
 `--opt k=v` launch options render as codex `-c k=v` config overrides on the app-server child
 (top-level keys, scalar values; write TOML inline-table text yourself for nested values). The

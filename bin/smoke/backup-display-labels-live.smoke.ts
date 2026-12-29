@@ -662,7 +662,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--order-watchdog-only"], 1, RECOVERY_SMOKE],
   [["--degraded-only"], 2, RECOVERY_SMOKE],
   [["--active-restart-only"], 2, RECOVERY_SMOKE],
-  [["--named-failures-only"], 2, RECOVERY_SMOKE],
+  [["--named-failures-only"], 3, RECOVERY_SMOKE],
   [["--adoption-receipt-only"], 1, RECOVERY_SMOKE],
   [["--adopted-owes-seal-only"], 2, RECOVERY_SMOKE],
   [["--degraded-cleanup-only"], 1, RECOVERY_SMOKE],
@@ -675,7 +675,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--orphan-record-cleared-only"], 9, RECOVERY_SMOKE],
   [["--state-without-cut-only"], 2, RECOVERY_SMOKE],
   [["--orphan-record-json-only"], 1, RECOVERY_SMOKE],
-  [["--orphan-record-edges-only"], 2, RECOVERY_SMOKE],
+  [["--orphan-record-edges-only"], 3, RECOVERY_SMOKE],
   [["--orphan-future-only"], 1, RECOVERY_SMOKE],
   [["--orphan-future-link-only"], 1, RECOVERY_SMOKE],
   [["--orphan-young-recover-only"], 1, RECOVERY_SMOKE],
@@ -874,8 +874,8 @@ try {
     assert.equal(cells, 62);
     runFocusedModes();
     assert.equal(FOCUSED_MODES.length, 113);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 176);
-    assert.equal(counted(), 62 + 176);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 178);
+    assert.equal(counted(), 62 + 178);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {

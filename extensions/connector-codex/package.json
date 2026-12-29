@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/connector-codex",
   "description": "Cotal connector for OpenAI Codex: a host-mode peer driving codex app-server, and a plugin that connects your own Codex conversations to local or signed-in meshes.",
-  "version": "0.244.0",
+  "version": "0.249.2",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -38,6 +38,7 @@
     "@types/ws": "^8.18.1",
     "esbuild": "^0.28.0",
     "jose": "^6.2.3",
+    "toml": "4.1.1",
     "tsx": "^4.22.4",
     "ws": "^8.23.4",
     "zod": "^4.6.7"

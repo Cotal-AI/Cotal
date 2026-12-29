@@ -440,8 +440,9 @@ input that is not valid refuses the same way, naming each field and why: the act
 `artifacts`, `artifacts-read`, `run`, `spawn`, `supervise`, `tags` and `role:<r>`. Nothing is written. A channel needs no creation, so a grant may name one
 that has no message or registry entry yet.
 You can grant `tags` to an agent. A Manager-started agent can list and edit display labels with its
-own credential using `cotal_tags`. Every start in its chain must be an issued spawn up to a live,
-signed-in session of the same owner. The agent and each link need `tags` and channel read access.
+own credential using `cotal_tags`. Every start in its chain must be an issued spawn or a start by a
+workflow run, up to a live, signed-in session of the same owner. The agent and each link need `tags`
+and channel read access.
 A started agent reads the tool details of another person's agent only when every starter, up to an administrator or the top of its chain, holds that exact event channel.
 Where it gets the activity alone, `actor list` and `auth grants` mark the channel `(activity only)`, and JSON names it in `activityOnlySubscribe`.
 When you start an agent in a terminal, on a space this computer hosts with sign-in, the command also names the channels that give it only the activity.
@@ -669,6 +670,10 @@ confirmed server outcome. `logout --local` clears this machine's cached login an
 discovered registry entries without asking the provider to revoke the session, for a provider that is down or does
 not confirm sign-out. It leaves saved conversations at their space authorities. The provider
 session stays valid until it expires or is revoked at the provider, and the receipt says so.
+Without `--local`, sign-out marks the account's saved conversations before it contacts a server. A marked one
+doesn't connect again without a new approval, also where its space never confirmed the end. A chat that is connecting at
+that moment looks for the mark before it counts as connected. **Sign out** in the
+desktop app asks the same servers and also ends the login on this computer when they don't confirm.
 `logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 

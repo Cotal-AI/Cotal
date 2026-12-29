@@ -14,14 +14,24 @@ export interface AgentApp {
   desktopApp?: string;
   /** Why Cotal can't tell whether that copy is there: what of the desktop app's folder can't be read. */
   unread?: string;
-  /** What keeps its agents from starting on this computer. With `setting` that is certain, and without it nobody could tell. */
-  obstacle?: { reason: string; setting?: "windows-developer-mode" };
+  /** What keeps its agents from starting on this computer. With `setting` or `command` that is certain, and otherwise the reason alone tells.
+   *  An administrator can run `command` to take it away and `undo` to have it back. */
+  obstacle?: { reason: string; setting?: "windows-developer-mode"; command?: { run: string; effect: string; undo: string } };
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
+  signOut?: true;
+  update?: true;
+  remove?: true;
+  /** This copy changed since Cotal installed it. An update here brings Remove back. */
+  removeAfterUpdate?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
   /** The connector's own setup provider: its words and status rows. Absent when the connector declares none. */
   chats?: { title: string; explain?: string; rows?: ChatRow[]; setup?: true };
 }
+/** An agent that runs with an app's sign-in, by the space it is in and the id of its run. */
+export interface SignInAgent { readonly space: string; readonly lifecycleUid: string }
+/** What the service found after a sign-out: what still has the sign-in, and the agents that may keep what they already read. */
+export interface SignOutResult { readonly remaining: readonly string[]; readonly running: readonly SignInAgent[]; readonly inventoryUnknown: boolean; readonly inventoryNotice?: string }
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
 /** Where a maker offers its app when Cotal has no installer for this system. */
 export const DOWNLOADS: Record<string, string> = {
@@ -36,12 +46,19 @@ export function orderedApps(apps: readonly AgentApp[]): AgentApp[] {
   return [...apps].sort((a, b) => rank(a.name) - rank(b.name) || a.title.localeCompare(b.title));
 }
 
+/** OpenCode's own uninstaller can leave its program behind, so no removal is offered for Cotal's own OpenCode connector. */
+function offered(app: AgentApp): AgentApp {
+  if (app.name !== "opencode" || app.package) return app;
+  const { remove: _remove, removeAfterUpdate: _afterUpdate, ...kept } = app;
+  return kept;
+}
+
 export function parseApps(result: Record<string, unknown>): AgentApp[] {
   if (!Array.isArray(result.apps)) throw new Error("The agent app list is unsupported.");
   return result.apps.map(raw => {
     const app = raw as AgentApp;
     if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "auth-unknown", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
-    return app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app;
+    return offered(app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app);
   });
 }
 
@@ -88,7 +105,7 @@ export interface AppStatus {
  *  makes that question needless, unless the person had already said yes to it (`agreed`) and it didn't work. */
 export function appStatus(app: AgentApp, platform: string, replace?: string, agreed = false): AppStatus {
   // Installing it here would lead nowhere, so nothing is offered, also where it is installed.
-  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, Cotal can't start ${app.title} agents. Start them yourself in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}.` };
+  if (app.unmanaged) return { tone: "off", text: app.unmanaged === "terminal" ? `On ${systemName(platform)}, Cotal can't start ${app.title} agents. Start them yourself in a terminal.` : `Cotal can't run ${app.title} agents on ${systemName(platform)}. The other apps in this list don't need it.` };
   const version = app.version ? `, version ${app.version}` : "";
   // The person already agreed to this one. Trying again only checks the new copy where the installer had put it in place.
   if (app.pendingCodexUpdate) return { tone: "warn", text: "The Codex update isn't finished.", note: app.pendingCodexUpdate, action: { kind: "replace", label: "Try again" } };
@@ -99,8 +116,8 @@ export function appStatus(app: AgentApp, platform: string, replace?: string, agr
   // That Cotal can't tell is worth a line only beside that button.
   const chats = chatsState(app), own = chats && chats !== "unknown" ? { note: OWN_CHATS[chats] } : {};
   const more: Pick<AppStatus, "note" | "action"> = app.chats?.setup === true && chats && chats !== "set-up" ? { note: OWN_CHATS[chats], action: { kind: "chats", label: "Set up chats" } } : own;
-  // The one setting the row can lead to is a page of Windows. Anything else is told by its reason alone.
-  const known = platform === "win32" && app.obstacle?.setting === "windows-developer-mode";
+  // The one setting the row can lead to is a page of Windows, and a command is shown to be copied. Anything else is told by its reason alone.
+  const known = platform === "win32" && app.obstacle?.setting === "windows-developer-mode" || app.obstacle?.command !== undefined;
   const obstacle = app.obstacle && !known ? { reason: app.obstacle.reason } : app.obstacle, stands = { ...copy, ...(obstacle ? { obstacle } : {}) };
   switch (app.state) {
     // A sign-in that its agents can't use, or that nobody could check for them, isn't ready.
@@ -149,41 +166,29 @@ export const appManagementRefusals: Partial<Record<string, AppManagement>> = {
   APP_OTHER_COPY: "other-copy", APP_VERSION_CONFLICT: "version-conflict", APP_OLDER_SERVICE: "older-service",
   APP_FOREGROUND: "foreground", APP_UNRECORDED_SERVICE: "unrecorded-service", APP_NO_USER_SERVICES: "no-user-services", APP_OWNER_CHECKING: "checking",
 };
-/** Why the background service can't use every app that is installed yet. */
-export type PickupWait = "agents-running" | "unconfirmed" | "apps-changing";
-/** What the service said about finding the apps. Nothing where it didn't say. */
-export function pickupOf(value: unknown): { readonly wait?: PickupWait } | undefined {
-  const { state, reason } = (value ?? {}) as { state?: unknown; reason?: unknown };
-  if (state === "refreshed") return {};
-  return state === "pending" ? { wait: reason === "agents-running" || reason === "apps-changing" ? reason : "unconfirmed" } : undefined;
-}
-
 /** What a change to an app ended with. What the row says about it is worked out anew from what is known now. */
 export interface Done {
-  readonly did: "installed" | "updated" | "signed in" | "chats";
+  readonly did: "installed" | "updated" | "signed in" | "chats" | "maintenance-update" | "removed";
+  readonly version?: string;
   /** The file that its folder was added to PATH in. */
   readonly pathAdded?: string;
   /** The space that the person's chats were set up for. */
   readonly space?: string;
-  /** The service said that it can use the app, after the install or later. */
-  readonly found?: boolean;
 }
 
 /** What a row says for as long as the app stays what it was when the change ended. */
-export function finishedMessage(app: AgentApp, { did, pathAdded, space, found }: Done, { management, owner, wait }: { management?: AppManagement; owner?: ServiceOwner; wait?: PickupWait } = {}): string {
+export function finishedMessage(app: AgentApp, { did, pathAdded, space, version }: Done, { management, owner, usable }: { management?: AppManagement; owner?: ServiceOwner; usable?: boolean } = {}): string {
   const { title } = app, uv = usesUv(app);
+  if (did === "maintenance-update") return `${title} is now at version ${version}.`;
+  if (did === "removed") return `${title} was removed from this computer.`;
   // The setup's own rows say that it is there. Whether the space lets those chats in shows only in one of them.
   if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
   if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });
-  const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to PATH in ${pathAdded}.` : "";
+  const said = uv ? "uv is installed." : `${title} is ${did}.`, path = pathAdded ? ` Cotal added its folder to ${pathAdded === "your user PATH" ? pathAdded : `PATH in ${pathAdded}`}.` : "";
   // Its row says what is in the way of its agents, so nothing is promised here.
   if (app.obstacle) return `${said}${path}`;
-  const waits = management === "service" ? wait : undefined;
-  if (waits === "agents-running") return `${said} ${uv ? "The background service can’t pick it up while agents are running." : "Your spaces can use it once the running agents finish."}${path}`;
-  if (waits === "apps-changing") return `${said} Your spaces can use it once Cotal is done with the other agent apps.${path}`;
-  if (waits) return `${said} Cotal couldn't confirm that the background service can use it. Choose Check again.${path}`;
-  // A sign-in shows the account and not the service, so only what this app's own service said of the app can add that it is ready.
-  return `${did === "signed in" && (management === "local" || management === "service" && found) ? `${title} is ready.` : said}${path}`;
+  // A sign-in shows the account and not the spaces, so only what the agent hosts here say of the app can add that it is ready.
+  return `${did === "signed in" && (management === "local" || management === "service" && usable) ? `${title} is ready.` : said}${path}`;
 }
 
 /** Where Install downloads from, said before the click: the executables when they are not the app's

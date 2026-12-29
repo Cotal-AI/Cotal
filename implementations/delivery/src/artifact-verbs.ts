@@ -32,15 +32,17 @@ import {
   type ArtifactsFetchChunkReply, type ArtifactsPinInput, type ArtifactsPutBeginInput, type ArtifactsPutBeginOutput,
   type ArtifactsPutChunkInput, type ArtifactsPutChunkOutput, type ArtifactsPutCommitInput, type ArtifactsPutCommitOutput,
   type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsUnshareInput,
-  type ArtifactStoreSpace, type EpCaller, type EpServeContext,
+  type ArtifactStoreGuard, type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
-import { madeFor, type ArtifactIndex, type AttachmentRow, type Caller, type ShareEnds, type WriteGuard } from "./artifact-index.js";
+import { madeFor, sharesOf, type ArtifactIndex, type AttachmentRow, type Caller, type ShareEnds, type WriteGuard } from "./artifact-index.js";
 import { concreteChannel, sharePlace } from "./artifact-keys.js";
+import { TooManyIndexRows, type IndexRows } from "./artifact-index-rows.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
-import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
+import { stagedBlocks, StagingLedger, STREAM_WINDOW_BYTES, type AppendRefusal, type StagedUpload, type StreamedBlock } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
 import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
+import { liveArtifactCheck, recheckFileResourceBeforeReply } from "./live-artifact-ingress.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted" | "conflict" | "expired";
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
@@ -81,15 +83,19 @@ export class DigestLocks {
 
 /** One request's view of the serve fence: checks before each write, and says `unknown` once any write
  *  of the request has started (E18). */
-function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void; refusals: <T>(run: () => Promise<T>) => Promise<T> } {
+function writeFence(scope: ServeScope, ctx: EpServeContext) {
   let wrote = false;
+  const check = liveArtifactCheck(ctx);
+  const mark = (what: string) => { scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"); wrote = true; };
   return {
     /** Run `run`, whose refusals say `not-executed` of themselves: after a write of this request they say `unknown`. */
-    refusals: (run) => run().catch((e: unknown) => {
+    refusals: <T>(run: () => Promise<T>) => run().catch((e: unknown) => {
       throw wrote && e instanceof EpEnvelopeError && e.outcome === "not-executed" ? new EpEnvelopeError(e.code, e.message, e.details, "unknown") : e;
     }),
-    guard: (what) => { scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"); wrote = true; },
-    reply: (what) => scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"),
+    guard: (what: string) => check && !wrote ? check().then(() => mark(what)) : mark(what),
+    leaseWrite: mark,
+    reply: (what: string) => scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"),
+    wrote: () => wrote,
   };
 }
 
@@ -98,10 +104,14 @@ function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: strin
 export interface VerbDeps {
   space: string;
   stores: () => { index: ArtifactIndex; objects: ArtifactStoreSpace } | undefined;
+  /** The attachment rows on a connection that may list them. The one behind `stores` reads only a key it knows. */
+  scan?: () => IndexRows | undefined;
   /** The caller's live lifecycle (S5): refuses unless the ACL row for the caller's alias is this uid. */
   fenceCaller: (caller: EpCaller, command: string) => Promise<Caller>;
   /** The channel read gate (S7), run before any digest-dependent branch. */
   mayReadChannel: (caller: EpCaller, channel: string, command: string) => Promise<void>;
+  /** Hosted mediated reads prove the exact broker-attributed admission on each release. */
+  authorizeChannelRead?: (context: EpServeContext, channel: string, guard: () => void) => Promise<boolean>;
   readChatEntry: (seq: number) => Promise<ChatEntryForConfirm | undefined>;
   /** The lifecycle that `peer` runs now, by the row the caller fence reads, or undefined when it runs none. */
   liveLifecycle: (peer: { owner: string; actor: string }, command: string) => Promise<string | undefined>;
@@ -112,6 +122,8 @@ export interface VerbDeps {
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
   now?: () => number;
+  /** The most bytes of uploads held in memory until their commits, for all callers together. Absent: {@link ARTIFACT_MAX_BYTES}. */
+  heldBytes?: number;
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
   hold?: (point: "commit-locked" | "confirm-locked" | "fetch-gated" | "fetch-read") => Promise<void>;
@@ -119,6 +131,12 @@ export interface VerbDeps {
 
 /** The one answer for a ref that opens nothing for the caller: unknown, someone else's, withdrawn or lapsed. */
 const SHARE_CLOSED = "nothing is shared with you under that ref";
+
+/** The one answer for a digest alone that opens nothing for the caller, whatever the reason. */
+const DIGEST_CLOSED = "nothing is shared with you under that digest";
+
+/** The most records of a digest's shares that one lookup reads. */
+export const SHARE_LOOKUP_MAX = 1000;
 
 /** The one answer of `share` for a file that the caller does not hold, whatever stands under its ref. */
 const notYourFile = () => notExecuted("permission-denied", "share: not authorized for that file");
@@ -144,6 +162,9 @@ function endOf(row: AttachmentRow, caller: Caller): "from" | "to" | undefined {
   return same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller) ? "from" : undefined;
 }
 
+/** Whether the share `row` stands at `now` with `caller` as one of its ends. Its bytes are judged apart from this. */
+const standsFor = (row: AttachmentRow, caller: Caller, now: number): boolean => endOf(row, caller) !== undefined && row.state === "attached" && row.expiresAt > now;
+
 /** Run one handler, and fence its REFUSALS at the reply boundary as its successes are fenced (E18): a
  *  handler whose generation ended while it ran answers `unavailable` instead of a stale answer such as
  *  `unknown digest`. The fence refusal keeps `not-executed` only when the handler's own refusal said
@@ -162,6 +183,8 @@ const fenced = <O>(raw: HandlerFactory<O>): HandlerFactory<O> => (scope) => (sct
  *  ever committed under the generation the commit request arrives on. */
 export class ArtifactVerbs {
   readonly staging = new StagingLedger();
+  /** One lookup by a digest alone at a time for each caller. */
+  private readonly lookups = new DigestLocks();
   constructor(private readonly deps: VerbDeps) {
     // Every handler's refusals pass the serve fence at the reply boundary (E18).
     this.putBegin = fenced(this.putBegin);
@@ -194,28 +217,43 @@ export class ArtifactVerbs {
     this.staging.dropAll();
   }
 
+  /** A verified rights refusal ends only the caller's own open upload. */
+  discardStaged(scope: ServeScope, ctx: EpServeContext): void {
+    const { uploadId } = ctx.request.args as unknown as ArtifactsPutCommitInput;
+    if (this.staging.own(uploadId, ctx.subject.caller) === undefined) return;
+    scope.fence.check(scope.generation, "discarding the refused upload");
+    this.staging.drop(uploadId);
+  }
+
   putBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutBeginOutput> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-begin");
     const args = sctx.request.args as unknown as ArtifactsPutBeginInput;
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
     const { objects } = this.stores("put-begin");
     const direct = this.deps.direct?.();
-    // Without a direct store the upload is held in this process until its commit.
-    if (direct === undefined && args.size > ARTIFACT_MAX_BYTES) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
+    const mayHold = this.deps.heldBytes ?? ARTIFACT_MAX_BYTES;
+    if (direct === undefined && objects.uploads === undefined && args.size > mayHold) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${mayHold}-byte artifact limit; nothing was staged`);
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
     if (direct !== undefined) directPutChecks(args, sctx.replyFits !== undefined);
     const begin = async (): Promise<ArtifactsPutBeginOutput> => {
+      const check = liveArtifactCheck(sctx);
       if (direct !== undefined) {
-        const fence = writeFence(scope);
-        return directPutBegin(direct, caller, args, fence.guard, fence.reply, (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING));
+        const fence = writeFence(scope, sctx);
+        const notAfter = scope.deadlineRequired || direct.objects.direct.supportsUploadLinkDeadline ? scope.expiresAt : undefined;
+        return fence.refusals(() => directPutBegin(direct, caller, args, fence.guard, fence.reply,
+          (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING), { checkAccess: check, notAfter }));
       }
-      // The staging bound is checked and charged in one step.
-      const over = this.staging.refusal(caller, args.size);
+      if (check) await check();
+      // Without a direct store an upload is held in this process until its commit while all held ones together fit,
+      // and goes to the store block by block when they don't. The staging bound is checked and charged in one step.
+      const streamed = this.staging.heldBytes() + args.size > mayHold;
+      if (streamed && objects.uploads === undefined) throw notExecuted("resource-exhausted", "put-begin: the uploads under way take all the memory for them; nothing was staged, try again later");
+      const over = this.staging.refusal(caller, args.size, streamed);
       if (over !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${over}`);
       scope.fence.check(scope.generation, "staging the upload");
       const uploadId = randomBytes(16).toString("hex");
-      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes });
+      this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes }, streamed ? scope.incarnation : undefined);
       return { uploadId };
     };
     return this.deps.admit === undefined ? begin() : this.deps.admit(caller, args.digest, args.size, begin);
@@ -225,51 +263,115 @@ export class ArtifactVerbs {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-chunk");
     const args = sctx.request.args as unknown as ArtifactsPutChunkInput;
     if (this.deps.direct?.() !== undefined) throw notExecuted("failed-precondition", DIRECT.noChunks);
-    const s = this.staging.own(args.uploadId, caller);
-    if (s === undefined) throw notExecuted("not-found", `put-chunk: no upload ${args.uploadId} is staged for you; begin a new one`);
-    // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it (E18).
-    scope.fence.check(scope.generation, "staging the chunk");
+    const check = liveArtifactCheck(sctx);
+    if (check) await check();
+    const own = (): StagedUpload => {
+      const found = this.staging.own(args.uploadId, caller);
+      if (found === undefined) throw notExecuted("not-found", `put-chunk: no upload ${args.uploadId} is staged for you; begin a new one`);
+      return found;
+    };
     const bytes = Buffer.from(args.data, "base64");
+    // Fenced before anything touches the upload: a stale handler neither appends to it nor ends it, and takes no
+    // part of its window (E18).
+    const fence = writeFence(scope, sctx);
+    fence.reply("staging the chunk");
+    const found = own();
+    this.staging.under(found, scope.incarnation);
+    const ready = this.staging.ready(found, bytes.byteLength, (block) => this.holdsBlock("put-chunk", found, block));
+    if (ready !== undefined) {
+      await ready;
+      if (check) await check();
+      fence.reply("staging the chunk");
+    }
+    const s = own();
+    if (s.streamed?.failure !== undefined) {
+      this.staging.drop(args.uploadId);
+      throw notExecuted("unavailable", "put-chunk: the store does not have every chunk sent before this one; the upload is dead, begin a new one");
+    }
     // A failed chunk ends the upload and says so: there is no resume (plan section 8).
     const refused = this.staging.appendRefusal(s, args.seq, bytes, ARTIFACT_CHUNK_MAX);
     if (refused !== undefined) {
       this.staging.drop(args.uploadId);
-      throw notExecuted("failed-precondition", refused === "out-of-order"
-        ? `put-chunk: expected chunk ${s.nextSeq}, got ${args.seq}; the upload is dead, begin a new one`
-        : refused === "empty"
-          ? "put-chunk: the chunk carries no byte, so the upload makes no progress; the upload is dead, begin a new one"
-          : `put-chunk: the chunk would take the upload past its declared ${s.size} bytes (or over ${ARTIFACT_CHUNK_MAX} per chunk); the upload is dead, begin a new one`);
+      const why: Record<AppendRefusal, string> = {
+        "out-of-order": `expected chunk ${s.nextSeq}, got ${args.seq}`,
+        "empty": "the chunk carries no byte, so the upload makes no progress",
+        "too-large": `the chunk would take the upload past its declared ${s.size} bytes (or over ${ARTIFACT_CHUNK_MAX} per chunk)`,
+        "too-fast": `the store has yet to take ${STREAM_WINDOW_BYTES} bytes sent before; send a chunk after the answer to the one before it`,
+      };
+      throw notExecuted("failed-precondition", `put-chunk: ${why[refused]}; the upload is dead, begin a new one`);
     }
-    this.staging.append(s, bytes);
-    return { received: s.received };
+    const full = this.staging.append(s, bytes), received = s.received;
+    if (s.streamed !== undefined && full.length > 0) {
+      try {
+        await this.staging.write(s, full, async (block) => {
+          // A later right cut refuses the next chunk; this chunk passed its check above.
+          await this.writeBlock(s, block, fence.leaseWrite);
+          // Another files service may have removed the blocks before this one by the time it landed.
+          fence.reply("the landing of a block");
+        });
+        fence.reply("the chunk's reply");
+      } catch (e) {
+        this.staging.drop(args.uploadId);
+        // The blocks of this chunk are the request's writes: once one was sent, it may have landed.
+        throw new EpEnvelopeError("unavailable", `put-chunk: the store did not take the bytes (${(e as Error).message}); the upload is dead, begin a new one`,
+          undefined, fence.wrote() ? "unknown" : "not-executed");
+      }
+    }
+    return { received };
   };
+
+  /** Write one block of a streamed upload to the store. */
+  private async writeBlock(s: StagedUpload, block: StreamedBlock, guard: ArtifactStoreGuard): Promise<void> {
+    const { uploads } = this.stores("put-chunk").objects;
+    if (uploads === undefined) throw notExecuted("unavailable", "the space's store changed during the upload");
+    await uploads.putBlock(s.digest, s.id, block.index, block.bytes, guard, s.endsAt);
+  }
+
+  /** Whether the store still has block `index` of a streamed upload. No answer refuses, and leaves the upload as it is. */
+  private async holdsBlock(command: string, s: StagedUpload, index: number): Promise<boolean> {
+    const { uploads } = this.stores(command).objects;
+    if (uploads === undefined) throw notExecuted("unavailable", `${command}: the space's store changed during the upload`);
+    try { return await uploads.holdsBlock(s.digest, s.id, index); }
+    catch (e) { throw notExecuted("unavailable", `${command}: the store does not say whether it still has what was sent before (${(e as Error).message}); retry`); }
+  }
+
+  /** The digest of a complete upload. Every block of a streamed one is in the store after this. */
+  private async settleBytes(s: StagedUpload): Promise<string> {
+    if (s.streamed === undefined) {
+      const hash = createHash("sha256");
+      for (const b of stagedBlocks(s)) hash.update(b);
+      return `sha256:${hash.digest("hex")}`;
+    }
+    if (!await this.staging.landed(s.streamed)) throw notExecuted("failed-precondition", "put-commit: the store did not take every block of the upload; nothing was committed");
+    return `sha256:${s.streamed.hash.copy().digest("hex")}`;
+  }
 
   putCommit = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutCommitOutput> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-commit");
     const args = sctx.request.args as unknown as ArtifactsPutCommitInput;
     const direct = this.deps.direct?.();
     if (direct !== undefined) {
-      const fence = writeFence(scope);
-      const out = await directPutCommit(direct, caller, args.uploadId, fence.guard, (d, work) => this.deps.locks.run(d, work));
+      const fence = writeFence(scope, sctx);
+      const checkIntent = liveArtifactCheck(sctx);
+      const out = await fence.refusals(() => directPutCommit(direct, caller, args.uploadId, fence.guard,
+        (d, work) => this.deps.locks.run(d, work), checkIntent ? { checkIntent, lease: fence.leaseWrite } : undefined));
       fence.reply("the commit reply");
       return out;
     }
     if (this.staging.own(args.uploadId, caller) === undefined)
       throw notExecuted("not-found", `put-commit: no upload ${args.uploadId} is staged for you; begin a new one`);
-    const fence = writeFence(scope);
+    const fence = writeFence(scope, sctx);
     // Fenced before the upload is taken, and a fence refusal raised before any write puts the same
     // upload back, so a stale handler never consumes what the next generation should commit (E18).
     scope.fence.check(scope.generation, "taking the upload for commit");
     // The upload stays charged until this settles (E20).
     const committed = await this.staging.commit(args.uploadId, async (s) => {
+      this.staging.under(s, scope.incarnation);
       if (s.received !== s.size)
         throw notExecuted("failed-precondition", `put-commit: ${s.received} of the declared ${s.size} bytes arrived; nothing was committed`);
-      const blocks = stagedBlocks(s);
-      // Hash before anything is written (S2): the meta record is only ever written for bytes this
-      // service hashed to the digest the caller declared.
-      const hash = createHash("sha256");
-      for (const b of blocks) hash.update(b);
-      const digest = `sha256:${hash.digest("hex")}`;
+      // Hash before the commit record is written (S2): it is only ever written for bytes this service hashed
+      // to the digest the caller declared.
+      const digest = await this.settleBytes(s);
       if (digest !== s.digest) throw notExecuted("failed-precondition", `put-commit: the bytes hash to ${digest}, not the declared ${s.digest}; nothing was committed`);
       const { index, objects } = this.stores("put-commit");
       await this.deps.locks.run(digest, async () => {
@@ -281,12 +383,24 @@ export class ArtifactVerbs {
         // since put-begin, or while this commit waited for the digest (E23).
         const tooSmall = objects.admits(s.size);
         if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-commit: ${tooSmall}; nothing was committed`);
+        if (s.streamed !== undefined && objects.uploads === undefined)
+          throw notExecuted("failed-precondition", "put-commit: the space's store changed during the upload; nothing was committed");
+        for (const last of s.streamed?.before ?? [])
+          if (!await this.holdsBlock("put-commit", s, last))
+            throw notExecuted("failed-precondition", "put-commit: blocks sent earlier were removed while another files service held the space; nothing was committed, begin a new upload");
         // Commit order (plan section 6): reservation, chunks, meta, possession. A blob is never visible
         // to the sweep without a live reservation in front of it.
         const reservationId = randomUUID();
         await index.writeReservation(digest, caller, { deadline: this.now() + ARTIFACT_RESERVATION_TTL_MS, reservationId }, fence.guard);
-        const meta = await objects.put({ digest, name: s.name, mediaType: s.mediaType }, blocks, fence.guard);
+        const record = { digest, name: s.name, mediaType: s.mediaType };
+        const meta = s.streamed === undefined
+          ? await objects.put(record, stagedBlocks(s), fence.leaseWrite)
+          : await objects.uploads!.keep({ ...record, size: s.size, blocks: s.streamed.written }, s.id, fence.leaseWrite);
         await index.writePossession(digest, caller, { size: meta.size, name: s.name, mediaType: s.mediaType, committedAt: this.now(), reservationId }, fence.guard);
+      }).catch((e: unknown) => {
+        // Any other error before the first write left nothing behind, whatever failed (the index stream, the store, a lock), so the upload stays.
+        if (fence.wrote() || e instanceof EpEnvelopeError) throw e;
+        throw notExecuted("unavailable", `put-commit: the commit failed before anything was written (${(e as Error).message}); retry`);
       });
       return { digest, size: s.size };
     }, (e) => e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed");
@@ -295,13 +409,14 @@ export class ArtifactVerbs {
   };
 
   /** Fetch's gate and digest answer, re-run on every chunk (S7). Returns the attachment's metadata. */
-  private async fetchGate(sctx: EpServeContext, command: string, digest: string, from: ArtifactsFetchFrom) {
+  private async fetchGate(scope: ServeScope, sctx: EpServeContext, command: string, digest: string, from: ArtifactsFetchFrom) {
     if ("ref" in from) return this.shareGate(sctx, command, digest, from.ref);
     let channel: string;
     try { channel = concreteChannel(from.channel); } catch (e) { throw notExecuted("bad-request", `${command}: ${(e as Error).message}`); }
     await this.deps.fenceCaller(sctx.subject.caller, command);
     // The read gate first: nothing digest-dependent is read before it.
-    await this.deps.mayReadChannel(sctx.subject.caller, channel, command);
+    if (!liveArtifactCheck(sctx) && !await this.deps.authorizeChannelRead?.(sctx, channel, () => scope.fence.check(scope.generation, `${command}: release`)))
+      await this.deps.mayReadChannel(sctx.subject.caller, channel, command);
     await this.deps.hold?.("fetch-gated");
     const { index, objects } = this.stores(command);
     await this.owned(command);
@@ -321,30 +436,72 @@ export class ArtifactVerbs {
   private async shareGate(sctx: EpServeContext, command: string, digest: string, ref: string) {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, command);
     await this.deps.hold?.("fetch-gated");
-    const { index, objects } = this.stores(command);
+    const at = this.stores(command);
     await this.owned(command);
     const gone = () => notExecuted("not-found", `${command}: ${SHARE_CLOSED}`);
+    const open = await this.openShare(sctx, at, caller, digest, ref, gone);
+    if (open === undefined) throw gone();
+    return open;
+  }
+
+  /** The share under `ref` as it opens for `caller` now, or undefined when it does not. */
+  private async openShare(sctx: EpServeContext, { index, objects }: { index: ArtifactIndex; objects: ArtifactStoreSpace }, caller: Caller, digest: string, ref: string, gone: () => EpEnvelopeError) {
     const row = await index.readAttachment(sharePlace(ref), digest);
-    if (row === undefined || endOf(row.value, caller) === undefined || row.value.state !== "attached" || row.value.expiresAt <= this.now()) throw gone();
+    if (row === undefined || !standsFor(row.value, caller, this.now())) return undefined;
     const meta = await objects.stat(digest);
-    if (meta === undefined || !madeFor(row.value, meta)) throw gone();
+    if (meta === undefined || !madeFor(row.value, meta)) return undefined;
+    recheckFileResourceBeforeReply(sctx, async () => {
+      const current = await index.readAttachment(sharePlace(ref), digest);
+      if (!current || current.revision !== row.revision || current.value.state !== "attached" || current.value.expiresAt <= this.now()) throw gone();
+    });
     return { row: row.value, meta, objects, gone };
   }
 
+  /** What a digest alone opens: of the shares that open for the caller the one that lapses last, and of equal ones the
+   *  one with the lowest ref, so that asked again it is the same. The scan only names candidates. Each is then
+   *  read and judged as a fetch with its ref is, so one that ended since is passed over. */
+  private async digestGate(scope: ServeScope, sctx: EpServeContext, command: string, digest: string) {
+    const caller = await this.deps.fenceCaller(sctx.subject.caller, command);
+    await this.deps.hold?.("fetch-gated");
+    const at = this.stores(command), rows = this.deps.scan?.();
+    if (rows === undefined) throw notExecuted("unavailable", `${command}: the artifacts store connection is not open; retry`);
+    await this.owned(command);
+    const shares = await this.lookups.run(`${caller.owner}.${caller.actor}.${caller.uid}`, () => {
+      scope.fence.check(scope.generation, "the share lookup");
+      return sharesOf(rows, digest, SHARE_LOOKUP_MAX);
+    }).catch((e: unknown) => {
+      throw e instanceof TooManyIndexRows ? notExecuted("unavailable", `${command}: that file was shared too often to look yours up by its digest; ask again with the file's ref`) : e;
+    });
+    const gone = () => notExecuted("not-found", `${command}: ${DIGEST_CLOSED}`);
+    const mine = shares.filter(({ row }) => standsFor(row, caller, this.now()));
+    const meta = mine.length === 0 ? undefined : await at.objects.stat(digest);
+    if (meta === undefined) throw gone();
+    const fitting = mine.filter(({ row }) => madeFor(row, meta)).sort((a, b) => b.row.expiresAt - a.row.expiresAt || (a.ref < b.ref ? -1 : 1));
+    for (const { ref } of fitting) {
+      const open = await this.openShare(sctx, at, caller, digest, ref, gone);
+      if (open !== undefined) return { ...open, ref };
+    }
+    throw gone();
+  }
+
   fetchBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchBeginOutput> => {
-    const args = sctx.request.args as unknown as ArtifactsFetchBeginInput;
-    const { row, meta } = await this.fetchGate(sctx, "fetch-begin", args.digest, args);
+    const { digest, channel, ref }: { digest: string; channel?: string; ref?: string } = sctx.request.args as unknown as ArtifactsFetchBeginInput;
+    const from = ref !== undefined ? { ref } : channel !== undefined ? { channel } : undefined;
+    const found = from === undefined ? await this.digestGate(scope, sctx, "fetch-begin", digest) : undefined;
+    const { row, meta } = found ?? await this.fetchGate(scope, sctx, "fetch-begin", digest, from!);
     scope.fence.check(scope.generation, "the fetch-begin reply");
-    return { name: row.name, mediaType: row.mediaType, size: meta.size };
+    return { name: row.name, mediaType: row.mediaType, size: meta.size, ...(found === undefined ? {} : { ref: found.ref }) };
   };
 
   fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkReply> => {
     const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
-    const { row, meta, objects, gone } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args);
+    const { row, meta, objects, gone } = await this.fetchGate(scope, sctx, "fetch-chunk", args.digest, args);
     const direct = this.deps.direct?.();
-    if (direct !== undefined)
+    if (direct !== undefined) {
+      const notAfter = scope.deadlineRequired || direct.objects.direct.supportsRangeLinkDeadline ? scope.expiresAt : undefined;
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
-        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined) as Promise<ArtifactsFetchChunkReply>;
+        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined, notAfter) as Promise<ArtifactsFetchChunkReply>;
+    }
     if (args.offset > meta.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${meta.size}-byte artifact`);
     if (!sctx.replyFits) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no chunk is sent");
     const fits = sctx.replyFits;
@@ -370,11 +527,12 @@ export class ArtifactVerbs {
     }
     const entry = await this.deps.readChatEntry(args.seq);
     const sender = principalKey(caller.owner, caller.actor).key;
-    if (entry === undefined || entry.subject.sender !== sender || entry.subject.rest !== channel || !entry.artifactDigests.includes(args.digest))
+    if (entry === undefined || entry.subject.sender !== sender || entry.subject.rest !== channel || !entry.artifactDigests.includes(args.digest) ||
+      (liveArtifactCheck(sctx) && entry.mediatedLifecycleUid !== caller.uid))
       throw confirmRefused();
-    const fence = writeFence(scope);
-    await this.locked("confirm-attach", args.digest, async () =>
-      this.attach("confirm-attach", caller, args.digest, channel, await this.possessed("confirm-attach", caller, args.digest, confirmRefused), confirmRefused, fence.guard));
+    const fence = writeFence(scope, sctx);
+    await fence.refusals(() => this.locked("confirm-attach", args.digest, async () =>
+      this.attach("confirm-attach", caller, args.digest, channel, await this.possessed("confirm-attach", caller, args.digest, confirmRefused), confirmRefused, fence.guard)));
     fence.reply("the confirm reply");
     return {};
   };
@@ -475,7 +633,7 @@ export class ArtifactVerbs {
     const args = sctx.request.args as unknown as ArtifactsShareInput;
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "share");
     const { index } = this.stores("share");
-    const fence = writeFence(scope);
+    const fence = writeFence(scope, sctx);
     const expiresAt = await fence.refusals(() => this.locked("share", args.digest, async () => {
       // First, so a caller without the file never learns what stands under a ref.
       const held = await this.possessed("share", caller, args.digest, notYourFile);
@@ -497,7 +655,7 @@ export class ArtifactVerbs {
     const args = sctx.request.args as unknown as ArtifactsUnshareInput;
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "unshare");
     const { index } = this.stores("unshare");
-    const fence = writeFence(scope);
+    const fence = writeFence(scope, sctx);
     await this.locked("unshare", args.digest, async () => {
       const place = sharePlace(args.ref);
       // Only for the clean-up below, which the sweep does where this fails.
@@ -507,7 +665,9 @@ export class ArtifactVerbs {
       if (row.value.state === "attached") await index.end(place, args.digest, row, this.now(), fence.guard);
       // Also when the share had ended: the request that ended it may have stopped before this. The share is over
       // whether or not this works, and the sweep does it again.
-      await index.dropIndexRow(place, args.digest, indexed, () => fence.guard("the ended share's index row")).catch(() => {});
+      await index.dropIndexRow(place, args.digest, indexed, () => fence.guard("the ended share's index row")).catch(error => {
+        if (error instanceof EpEnvelopeError && liveArtifactCheck(sctx)) throw error;
+      });
     });
     fence.reply("the unshare reply");
     return {};
@@ -520,7 +680,7 @@ export class ArtifactVerbs {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "pin");
     const refused = () => notExecuted("permission-denied", "pin: not authorized for that artifact");
     const { index } = this.stores("pin");
-    const fence = writeFence(scope);
+    const fence = writeFence(scope, sctx);
     await this.deps.locks.run(args.digest, async () => {
       await this.owned("pin");
       const row = await index.readAttachment(channel, args.digest);
