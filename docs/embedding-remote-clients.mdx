@@ -214,10 +214,32 @@ the connection's own grant decides.
 - A name has lowercase letters, digits and underscores. `cotal_` names are refused.
 - Clients store the tool list. Return the same tools for every account, and don't rename a published one.
 - An answer has text and image blocks. Put text from somebody else in a block of its own.
+- When messages are waiting for the connection, the gateway adds a text block that says so after your blocks, as it
+  does for its own tools.
 - To refuse a call, answer with `isError: true` and say why. If the tool throws, the caller only learns that it
   failed. The log gets the tool's name and the error's class, because an error message can hold a private address.
 - `signal` aborts when the client goes away or after `waitSeconds`. At that limit the caller gets an answer
   even if the tool has not stopped, and the log names the tool and the time limit.
+- `meta` becomes the declaration's `_meta`, for a chat app that reads something there. The gateway does not read it.
+
+To send a file from such a tool, call `sendFile` with bytes the service holds. It does what
+`cotal_artifact_send` does, with the same checks and answers, as the connection's agent:
+
+```ts
+import { endFileShare, sendFile } from "@cotal-ai/connector-core";
+
+const tools = { send: "files_send", unshare: "files_unshare" };
+await sendFile(connection, { size, read }, { channel: "work.reports" }, { name: "chart.png", mediaType: "image/png", text }, tools, signal);
+await endFileShare(connection, { digest, ref }, tools.unshare);
+```
+
+- The target is `{ channel }` or `{ to }`, one peer by its name or instance id. A file for a peer is shared with it.
+  If something goes wrong after that, the answer tells the agent to end the share with the tool that `unshare`
+  names, so offer both tools. If your connections can call `cotal_ask_right`, name it as `ask`, and a refused post
+  points to it.
+- `read(offset, length)` returns that many bytes. The file is read twice, first for its digest. What `read` throws
+  is not shown to the caller.
+- `signal` ends the send while the file is read. A message that is going out by then is not taken back.
 
 ### Stdio adapter
 

@@ -33,17 +33,11 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
-  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, EpEnvelopeError, mayFetchArtifacts,
-  checkLiveChannelPost, confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, giveArtifact, hardenPrivate, isConcreteChannel,
-  OfflineAddressChanged, putArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
+  AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, EpEnvelopeError, mayFetchArtifacts, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, hardenPrivate,
 } from "@cotal-ai/core";
-import type { MeshAgent } from "./agent.js";
-import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
-import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
-import { PeerStartedAgain } from "./agent-messaging.js";
-import { logicPortOf } from "./agent-port-held.js";
-import { sessionUsesMediatedArtifacts } from "./session-capabilities.js";
-import { awayNotice, err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+import { artifactsCaller, endShare, sendFrom, type OpenFile } from "./file-send.js";
+import { LIVE_RIGHT_ASK_TOOL } from "./session-capabilities.js";
+import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
 /** The largest image `cotal_artifact_fetch` also returns as image content; a larger one is saved only. Its
  *  base64 with the reply text stays under the 4 MiB a host relay carries in one reply. */
@@ -123,15 +117,6 @@ export function attachmentPath(root: string, digest: string, name: string): { pa
   return { path: join(dir, attachmentFileName(name)), beforeWrite: () => assertContained(root, dir, ".cotal", "attachments", hex) };
 }
 
-/** The artifacts calls this tool makes, on the agent's own credential. */
-function caller(agent: MeshAgent, space: string): ArtifactsCaller {
-  if (sessionUsesMediatedArtifacts(agent)) {
-    const { invokeService, invokeLiveArtifact } = logicPortOf(agent).call;
-    return { space, mediatedArtifacts: true, invokeService, invokeLiveArtifact };
-  }
-  return { space, invokeService: (endpoint, command, args, opts) => agent.invokeEndpoint(endpoint, command, args, opts) };
-}
-
 /** The tools whose commands only `artifacts` covers. */
 const SENDING_TOOLS: ReadonlySet<string> = new Set(["cotal_artifact_send", "cotal_artifact_unshare"]);
 
@@ -170,7 +155,7 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined, folders?: 
       const image: Uint8Array[] = [];
       let head: Awaited<ReturnType<typeof fetchArtifactTo>>;
       try {
-        head = await fetchArtifactTo(caller(agent, config.space), digest, from, ({ name, mediaType, size }) => {
+        head = await fetchArtifactTo(artifactsCaller(agent, config.space), digest, from, ({ name, mediaType, size }) => {
           const target = attachmentPath(root, digest, name);
           target.beforeWrite();
           const file = createPrivateFileParts(target.path);
@@ -224,11 +209,9 @@ function requireWorkspaceFile({ workspace, seat, home }: SendFolders, path: stri
     throw new Error("the file is in a .cotal folder, which can hold a sign-in for this computer; only files in .cotal/attachments of your workspace are sent from there");
 }
 
-/** The checked file, read through one descriptor that stays open until {@link WorkspaceFile.close}. */
-interface WorkspaceFile extends ArtifactSource { close(): Promise<void> }
-
-/** Open the file to send. A relative path starts at `seat`, or at the workspace where there is none. */
-async function openWorkspaceFile(from: SendFolders, path: string): Promise<WorkspaceFile> {
+/** Open the file to send, read through one descriptor that stays open until it is closed. A relative path starts at
+ *  `seat`, or at the workspace where there is none. */
+async function openWorkspaceFile(from: SendFolders, path: string): Promise<OpenFile> {
   const folders: SendFolders = { workspace: await realpath(from.workspace),
     ...(from.seat === undefined ? {} : { seat: await realpath(from.seat) }), ...(from.home === undefined ? {} : { home: await realpath(from.home) }) };
   const target = await realpath(isAbsolute(path) ? path : `${folders.seat ?? folders.workspace}${sep}${path}`);
@@ -252,7 +235,7 @@ async function openWorkspaceFile(from: SendFolders, path: string): Promise<Works
 }
 
 /** The first `size` bytes of an open file. The first read that reaches their end refuses a file that grew. */
-function fileSource(file: FileHandle, size: number): WorkspaceFile {
+function fileSource(file: FileHandle, size: number): OpenFile {
   let whole = false;
   const readAt = async (offset: number, length: number): Promise<Buffer> => {
     const bytes = Buffer.allocUnsafe(length);
@@ -278,36 +261,6 @@ function fileSource(file: FileHandle, size: number): WorkspaceFile {
   };
 }
 
-/** Send one peer a file: upload it once the peer is known, share it with the peer as it runs now, then send the
- *  message that names the share. The share gives access by itself, so a message that did not go out is
- *  reported beside a share that stands or may stand, with the `ref` that ends it. */
-async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: string, text: string | undefined, file: ArtifactSource, as: { name: string; mediaType: string }): Promise<ToolResult> {
-  let shared: { digest: string; ref: string; expiresAt: number } | undefined;
-  try {
-    const { recipient, recipientStatusAtSend } = await agent.dm(to, text ?? "", { parts: async (peer) => {
-      const { part, expiresAt } = await giveArtifact(endpoint, file, as, peer);
-      shared = { digest: part.digest, ref: part.ref, expiresAt };
-      return [...(text === undefined ? [] : [{ kind: "text" as const, text }]), part];
-    } });
-    const { digest, ref, expiresAt } = shared!;
-    const who = recipient.name.trim() || recipient.id, notice = awayNotice(who, recipientStatusAtSend);
-    return { text: `Sent ${digest} to ${who} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).${notice}`,
-      structured: { to: recipient.id, digest, ref, expiresAt, ...(notice ? { notice: notice.trim() } : {}) } };
-  } catch (e) {
-    const why = (e as Error).message;
-    if (e instanceof ShareUnconfirmed) {
-      const { digest, ref } = e.share;
-      return { ...err(`cotal_artifact_send: no message was sent, and it is not known whether ${digest} was shared with ${to} (ref ${ref}). End that share with cotal_artifact_unshare; if it says that nothing is shared with you under the ref, it found no share of yours at that moment, and one still being made can complete after it. Sending the file again makes a new share: ${why}`), structured: { digest, ref } };
-    }
-    if (shared === undefined) return err(`cotal_artifact_send: no message was sent: ${why}`);
-    if (e instanceof OfflineAddressChanged)
-      return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but no message was sent. The share stands. End it with cotal_artifact_unshare. Sending the file again makes a new share: ${why}`), structured: shared };
-    if (e instanceof PeerStartedAgain)
-      return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but no message was sent. The share stands, for the run that ended. End it with cotal_artifact_unshare. Sending the file again makes a new share for the run that is up now: ${why}`), structured: shared };
-    return { ...err(`Shared ${shared.digest} with ${to} (ref ${shared.ref}), but the direct message has no receipt, so ${to} may have it. The share stands. End it with cotal_artifact_unshare, or ask ${to} before you send again, which makes a new share and another message: ${why}`), structured: shared };
-  }
-}
-
 /** The tool that ends a share, for either of its two ends. */
 export function artifactUnshareSpec(): CotalToolSpecDecl {
   return {
@@ -322,9 +275,7 @@ export function artifactUnshareSpec(): CotalToolSpecDecl {
       ref: z.string().regex(REF).describe("The ref of the share, from the reply to cotal_artifact_send or from the message."),
     },
     async run(agent, config, { digest, ref }: { digest: string; ref: string }): Promise<ToolResult> {
-      try { await unshareArtifact(caller(agent, config.space), { digest, ref }); }
-      catch (e) { return err(`cotal_artifact_unshare: ${(e as Error).message}`); }
-      return { text: `Ended the share of ${digest} (ref ${ref}).`, structured: { digest, ref } };
+      return endShare({ agent, config }, { digest, ref }, "cotal_artifact_unshare");
     },
   };
 }
@@ -356,57 +307,8 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       const workspace = folders ? workspaceRoot({ COTAL_WORKSPACE_ROOT: folders.send }) : workspaceRoot(launch);
       const seat = folders ? undefined : absolute(launch.COTAL_SEAT_CWD);
       if (workspace === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
-      const endpoint = caller(agent, config.space);
-      let upload: Awaited<ReturnType<typeof putArtifact>>;
-      let file: WorkspaceFile | undefined;
-      try {
-        const checkPost = async (channel: string) => {
-          const access = await agent.settledChannelAccess();
-          if (hasPluginRoot(channel) && access.state !== "open") {
-            const route = logicPortOf(agent).read.channelRoutingMode();
-            if (route === undefined) throw new Error(ROUTING_UNKNOWN);
-            if (route === "isolated") throw new Error("attachments must be posted to chat channels");
-          }
-          if (access.canPost(channel)) return;
-          const mediated = endpoint.mediatedArtifacts === true;
-          if (mediated && await checkLiveChannelPost(logicPortOf(agent).call, channel, call?.signal).catch(() => false)) return;
-          const ask = mediated ? ` Ask for the post right on #${channel} with cotal_ask_right, or ask your signed-in owner.` : "";
-          throw new Error(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}${ask}`);
-        };
-        if (channel !== undefined) {
-          assertValidChannel(channel);
-          if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
-          await checkPost(channel);
-        }
-        file = await openWorkspaceFile({ workspace, seat, home: folders?.save }, path);
-        if (channel === undefined) {
-          await agent.whenConnected();
-          return await sendToPeer(agent, endpoint, to!, text, file, { name, mediaType });
-        }
-        await checkPost(channel);
-        upload = await putArtifact(endpoint, file, { name, mediaType });
-      } catch (e) {
-        return err(`cotal_artifact_send: no post attempted: ${(e as Error).message}`);
-      } finally {
-        // The file was only read, so a failed close must not take the place of the reply.
-        await file?.close().catch(() => {});
-      }
-
-      const { digest, size } = upload;
-      const parts: Part[] = [{ kind: "artifact", name, mediaType, digest, size }];
-      if (text !== undefined) parts.unshift({ kind: "text", text });
-      let seq: number;
-      try { seq = await agent.sendChatParts(channel, text ?? "", parts); }
-      catch (e) {
-        return err(`Uploaded ${digest}, but did not get a post receipt for #${channel}. Check the channel before sending again: ${(e as Error).message}`);
-      }
-
-      const receipt = { digest, channel, seq };
-      try { await confirmAttach(endpoint, receipt); }
-      catch (e) {
-        return { ...err(`Posted ${digest} to #${channel} at seq ${seq}. Do not send it again, that would create another post. Attachment confirmation failed: ${(e as Error).message}`), structured: receipt };
-      }
-      return { text: `Attached ${digest} to #${channel} at seq ${seq}.`, structured: receipt };
+      return sendFrom({ agent, config }, () => openWorkspaceFile({ workspace, seat, home: folders?.save }, path),
+        channel === undefined ? { to: to! } : { channel }, { text, name, mediaType }, { send: "cotal_artifact_send", unshare: "cotal_artifact_unshare", ask: LIVE_RIGHT_ASK_TOOL }, call?.signal);
     },
   };
 }

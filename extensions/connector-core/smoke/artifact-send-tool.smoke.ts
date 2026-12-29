@@ -21,8 +21,8 @@ import {
 } from "../../../packages/workspace/dist/index.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../../../implementations/delivery/dist/index.js";
 import {
-  GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, MeshAgent, NATIVE_GATEWAY_TOOLS, cotalToolSpecs, registerCotalGatewayTools,
-  type AgentConfig, type AttachmentFolders, type GatewayConnection, type GatewayHost,
+  GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, MeshAgent, NATIVE_GATEWAY_TOOLS, cotalToolSpecs, endFileShare, registerCotalGatewayTools, sendFile,
+  type AgentConfig, type AttachmentFolders, type FileTarget, type GatewayConnection, type GatewayHost, type GatewayHostTool, type GatewayOptions,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 
@@ -32,6 +32,7 @@ const channel = "work.files.reports";
 const deniedChannel = "work.readonly";
 const chatChannel = "work.files.chat";
 const seatChannel = "work.files.seat";
+const hostedChannel = "work.files.hosted";
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
 const auth = await createSpaceAuth(space);
@@ -78,7 +79,7 @@ async function serveDelivery(endpoints: string[]): Promise<DeliveryServiceHandle
 async function startAgent(prov: CotalEndpoint, name: string, allowPublish: string[], root: string): Promise<MeshAgent> {
   const identity = newIdentity();
   const grant = {
-    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel, chatChannel, seatChannel],
+    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel, chatChannel, seatChannel, hostedChannel],
     allowPublish, capabilities: [ARTIFACTS_CAPABILITY],
   };
   const creds = await provisionAgent(prov, auth, identity, grant);
@@ -409,6 +410,28 @@ async function toAnOfflinePeer(sender: MeshAgent, gone: MeshAgent, workspace: st
     [unread, left].every((r) => !r.isError && told(r) === "The message is stored; delivery is not confirmed."), { unread, left });
 }
 
+/** A real MCP client of the gateway, over the connections of one person. */
+async function gatewayClient(connections: ReadonlyMap<string, GatewayConnection>, options: GatewayOptions) {
+  const host: GatewayHost = {
+    account: () => "person",
+    open: () => Promise.reject(new Error("no connect in this cell")),
+    find: async (_account, id) => connections.get(id),
+    close: async () => false,
+  };
+  const server = new McpServer({ name: "smoke", version: "0.0.0" }), client = new Client({ name: "smoke", version: "0.0.0" });
+  registerCotalGatewayTools(server, host, "smoke", options);
+  const [near, far] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(far), client.connect(near)]);
+  return {
+    client,
+    async call(name: string, id: string, args: Record<string, unknown>) {
+      const r = await client.callTool({ name, arguments: { connection_id: id, ...args } }) as { content: { text?: string }[]; isError?: boolean };
+      return { text: r.content.map((part) => part.text ?? "").join("\n"), isError: r.isError === true };
+    },
+    async close() { await client.close(); await server.close(); },
+  };
+}
+
 /** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
  *  connection it names. The host stands in for the app's, whose folders its own suite checks. */
 async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
@@ -425,20 +448,8 @@ async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
   connection("chat", chat, { save: home, send: project });
   connection("reader", reader, { save: readerHome, send: readerHome });
   connection("hosted", chat);
-  const host: GatewayHost = {
-    account: () => "person",
-    open: () => Promise.reject(new Error("no connect in this cell")),
-    find: async (_account, id) => connections.get(id),
-    close: async () => false,
-  };
-  const server = new McpServer({ name: "smoke", version: "0.0.0" }), client = new Client({ name: "smoke", version: "0.0.0" });
-  registerCotalGatewayTools(server, host, "smoke", { tools: NATIVE_GATEWAY_TOOLS });
-  const [near, far] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(far), client.connect(near)]);
-  const call = async (name: string, id: string, args: Record<string, unknown>) => {
-    const r = await client.callTool({ name, arguments: { connection_id: id, channel: chatChannel, ...args } }) as { content: { text?: string }[]; isError?: boolean };
-    return { text: r.content.map((part) => part.text ?? "").join("\n"), isError: r.isError === true };
-  };
+  const chats = await gatewayClient(connections, { tools: NATIVE_GATEWAY_TOOLS });
+  const call = (name: string, id: string, args: Record<string, unknown>) => chats.call(name, id, { channel: chatChannel, ...args });
   const posts = async () => {
     const read = await reader.ep.recallChannel(chatChannel, 0);
     assert.ok(!read.unanswered, "the channel answered");
@@ -471,8 +482,77 @@ async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
         linked.isError && linked.text.includes("holds the sign-in for this computer") && await posts() === 2, linked);
     }
   } finally {
-    await client.close();
-    await server.close();
+    await chats.close();
+  }
+}
+
+/** A service without a disk for its callers sends bytes that it holds itself, with tools of its own beside Cotal's. */
+async function hostedService(chat: MeshAgent, reader: MeshAgent, readerRoot: string): Promise<void> {
+  const bytes = Buffer.from([137, 80, 0, 255, 26]), secret = "https://app.example/file?signature=must-not-be-seen";
+  let puts = 0;
+  const invoke = chat.invokeEndpoint.bind(chat);
+  chat.invokeEndpoint = (endpoint, command, input, opts) => { if (command === ARTIFACTS_PUT_BEGIN_COMMAND) puts++; return invoke(endpoint, command, input, opts); };
+  const stop = new AbortController();
+  const read: Record<string, (offset: number, length: number) => Promise<Uint8Array>> = {
+    whole: async (offset, length) => bytes.subarray(offset, offset + length),
+    asking: async (offset, length) => bytes.subarray(offset, offset + length),
+    broken: () => Promise.reject(new Error(`no answer from ${secret}`)),
+    stopped: async (offset, length) => { stop.abort(); return bytes.subarray(offset, offset + length); },
+  };
+  const own: readonly GatewayHostTool[] = [
+    {
+      name: "files_send", title: "Send a file", description: "Send a file.", annotations: { readOnlyHint: false }, meta: { "app/fileParams": ["file"] }, schema: {},
+      run: (from, { channel, to, how }, { signal }) => sendFile(from, { size: bytes.length, read: read[String(how)]! }, (to === undefined ? { channel } : { to }) as FileTarget,
+        { name: "picture.png", mediaType: "image/png", text: "A picture." }, { send: "files_send", unshare: "files_unshare", ...(how === "asking" ? { ask: "cotal_ask_right" } : {}) }, AbortSignal.any([signal, stop.signal])),
+    },
+    { name: "files_unshare", title: "End a share", description: "End a share.", annotations: { readOnlyHint: false }, schema: {}, run: (from, share) => endFileShare(from, share as { digest: string; ref: string }, "files_unshare") },
+  ];
+  const connections = new Map<string, GatewayConnection>([["hosted", { id: "hosted", agent: chat, config: chat.config, tools: new Set([...GATEWAY_TOOLS, "files_send", "files_unshare"]) }]]);
+  const service = await gatewayClient(connections, { hostTools: (zod) => own.map((tool): GatewayHostTool => ({ ...tool, schema: tool.name === "files_send"
+    ? { channel: zod.string().optional(), to: zod.string().optional(), how: zod.string() } : { digest: zod.string(), ref: zod.string() } })) });
+  const fetch = toolFor(reader, { COTAL_WORKSPACE_ROOT: readerRoot }, "cotal_artifact_fetch");
+  const same = async (args: Record<string, unknown>) => { const got = await fetch(args); return !got.isError && readFileSync((got.structured as { path: string }).path).equals(bytes); };
+  const posts = async () => (await reader.ep.recallChannel(hostedChannel, 0)).messages;
+  try {
+    const listed = (await service.client.listTools()).tools;
+    check("a tool's _meta reaches the client, and a tool without one has none",
+      JSON.stringify(listed.find((tool) => tool.name === "files_send")?._meta) === '{"app/fileParams":["file"]}' && listed.find((tool) => tool.name === "files_unshare")?._meta === undefined, listed.map((tool) => [tool.name, tool._meta]));
+
+    const posted = await service.call("files_send", "hosted", { channel: hostedChannel, how: "whole" });
+    const digest = /sha256:[0-9a-f]{64}/.exec(posted.text)?.[0] ?? "", [post] = await posts();
+    check("bytes that the service holds are posted in a channel as a file, with its name, type and text, and a reader fetches the same bytes",
+      !posted.isError && posted.text.startsWith(`Attached ${digest} to #${hostedChannel} at seq `) && JSON.stringify(post?.parts) === JSON.stringify([{ kind: "text", text: "A picture." }, { kind: "artifact", name: "picture.png", mediaType: "image/png", digest, size: bytes.length }])
+        && await same({ channel: hostedChannel, digest }), { posted, post });
+
+    for (let i = 0; i < 50 && chat.resolvePeer("reader") === undefined; i++) await new Promise((r) => setTimeout(r, 100));
+    const given = await service.call("files_send", "hosted", { to: "reader", how: "whole" }), ref = /\(ref ([0-9a-f]{32}),/.exec(given.text)?.[1] ?? "";
+    const opened = await same({ digest, ref }), ended = await service.call("files_unshare", "hosted", { digest, ref }), after = await fetch({ digest, ref });
+    check("they go to one peer under a ref, and the service's own tool ends that share",
+      !given.isError && opened && !ended.isError && ended.text.startsWith(`Ended the share of ${digest} (ref ${ref}).`) && after.isError === true && /nothing is shared with you under that ref/.test(after.text), { given, opened, ended, after });
+
+    const before = puts, none = await service.call("files_unshare", "hosted", { digest, ref: "5".repeat(32) });
+    const denied = await service.call("files_send", "hosted", { channel: deniedChannel, how: "whole" }), nobody = await service.call("files_send", "hosted", { to: "nobody-here", how: "whole" });
+    check("a refusal is worded as for Cotal's own tool and names the service's tools; nothing is uploaded",
+      denied.isError && denied.text.startsWith(`files_send: no post attempted: you may not post to #${deniedChannel}`) && nobody.isError && nobody.text.startsWith("files_send: no message was sent: ") && none.isError && none.text.startsWith("files_unshare: ")
+        && ![denied, nobody, none].some((r) => r.text.includes("cotal_artifact")) && puts === before, { denied, nobody, none });
+
+    // As on a signed-in connection, whose person can be asked for a right.
+    const session = Symbol.for("cotal.session-capabilities"), signedIn = chat as unknown as Record<symbol, unknown>, was = signedIn[session];
+    signedIn[session] = { mediatedArtifacts: true };
+    const [silent, asking] = [await service.call("files_send", "hosted", { channel: deniedChannel, how: "whole" }), await service.call("files_send", "hosted", { channel: deniedChannel, how: "asking" })];
+    signedIn[session] = was;
+    check("a refused post points to cotal_ask_right only where the service says that the agent has it",
+      silent.isError && silent.text.startsWith(`files_send: no post attempted: you may not post to #${deniedChannel}`) && !silent.text.includes("cotal_ask_right")
+        && asking.isError && asking.text.includes(`Ask for the post right on #${deniedChannel} with cotal_ask_right, or ask your signed-in owner.`) && puts === before, { silent, asking });
+
+    const broken = await service.call("files_send", "hosted", { channel: hostedChannel, how: "broken" });
+    const stopped = await service.call("files_send", "hosted", { channel: hostedChannel, how: "stopped" });
+    check("what the service's file throws is not shown, and a stopped call ends while the file is read; neither posts anything",
+      broken.isError && broken.text.startsWith("files_send: no post attempted: the file could not be read") && !broken.text.includes("app.example")
+        && stopped.isError && stopped.text.startsWith("files_send: no post attempted: the call was stopped while the file was read") && (await posts()).length === 1, { broken, stopped });
+  } finally {
+    chat.invokeEndpoint = invoke;
+    await service.close();
   }
 }
 
@@ -497,6 +577,7 @@ try {
   await sendFolders(writer, reader, workspace, readerRoot);
   await toOnePeer(writer, reader, await startAgent(provisioner, "stranger", [], readerRoot), workspace, readerRoot);
   await toAnOfflinePeer(writer, await startAgent(provisioner, "gone", [], readerRoot), workspace);
+  await hostedService(writer, reader, readerRoot);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));

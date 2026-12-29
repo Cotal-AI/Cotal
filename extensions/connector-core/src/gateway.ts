@@ -606,6 +606,7 @@ function registerHostTools(server: GatewayToolServer, host: GatewayHost, tools: 
       {
         title: tool.title,
         annotations: tool.annotations,
+        ...(tool.meta ? { _meta: tool.meta } : {}),
         description: `${tool.description} Requires this conversation's connection_id from cotal_connect.`,
         inputSchema: z.strictObject({ ...tool.schema, connection_id: CONNECTION_ID }),
       },
