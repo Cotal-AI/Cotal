@@ -11,13 +11,14 @@ import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
+import { createAccountWatches } from "./account-watch.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 import { askAccount, changedSince, SwitchKept, type SwitchOn } from "./space-switch.js";
 
 const ACCOUNT_POLL_MS = 5_000;
 const COMPUTER_RECORD_UNAVAILABLE = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
-type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead };
+type AccountContext = { state: AccountComputerStatus; recordError?: string; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentName?: string; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; reading?: AccountRead; watch?: boolean };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -318,6 +319,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   let vitalsError: string | undefined;
   let sampling: Promise<void> | undefined;
   const sample = () => sampling ??= measureComputerVitals().then(value => { vitals = value; vitalsError = undefined; }).catch(() => { vitalsError = "Computer vitals could not be measured; no new sample was sent."; }).finally(() => { sampling = undefined; });
+  const watches = createAccountWatches(home, () => vitals, log);
   let name: string;
   let nameWarning: string | undefined;
   try { name = readComputerName(home, observe); }
@@ -364,7 +366,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
       const hooks = { beginRetry, finishRetry, requireSignIn, log };
-      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); }).catch((error: unknown) => {
+      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { pollEnded(context, reconciler, account.ownerKey, polled.transient); if (!polled.transient && !paused && !stopped) watches.follow(context); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted || saved.threw(error)) return;
         // An unreadable list of spaces is not the host's refusal: its answer stands. So does a sign-in the host asked for meanwhile.
         if (isMeshRegistryError(error)) { if (context.reading?.status !== undefined && context.state.mode !== "sign-in-required") { finishRetry(context); delete context.state.message; reconciler.accountHealth(account.ownerKey, true); } context.retryAt = 0; noteCloud(context, `can't apply its spaces: ${oneLine(error.message)}`); return; }
@@ -416,7 +418,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); await reconciler.settled(); if (!vitals && !vitalsError) void sample(); }, intent,
-    async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async pause() { paused = true; clearTimeout(timer); await watches.stop(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
     retainStopBusy: () => work !== undefined || tasks.size !== 0 || reconciler.queue.busy(),
     resume() { paused = false; run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
@@ -463,6 +465,6 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
     status: () => computerStatus(state, contexts, reconciler, saved.unread()),
-    async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    async close() { stopped = true; if (timer) clearTimeout(timer); await watches.stop(); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };
 }
