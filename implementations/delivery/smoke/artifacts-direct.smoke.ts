@@ -13,7 +13,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
@@ -23,14 +23,18 @@ import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_LINK_MAX_TTL_SECONDS, composeSpaceAuth, confirmAttach, CotalEndpoint,
   ARTIFACT_MAX_BYTES, ARTIFACT_STAGE_TTL_MS, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, fetchArtifactTo, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
-  beginPut, commitPut, principalKey, type SecretStore,
+  ARTIFACTS_SERVE_DEADLINE_KEY, EpEnvelopeError, parseArtifactsServeDeadline, readArtifactsServeDeadline, authorizeServeGrant, beginPut, commitPut, credsClaims, principalKey, serveIssuanceGateKv, withEndpointServeExecutorSession,
+  type ArtifactStoreLink, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
-  daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readArtifactStoreProof, readDirectMaterialSnapshot, renewDaemonEndpoint, snapshotMaterialReader,
+  DAEMON_ENDPOINT_SERVE_CREDS_KIND, askArtifactsEndpoint, credentialFingerprint, daemonEndpointKey, deliveryCredsKey,
+  loadOrCreateDaemonEndpointInstanceId, loadOrCreateDaemonEndpointServeIdentity, membershipObserverCredsKey, membershipRwCredsKey,
+  remintDaemonEndpointServe, remintDaemonEndpointServeWithDeadline,
+  readArtifactStoreProof, readDirectMaterialSnapshot, renewDaemonEndpoint, snapshotMaterialReader, withScopedEndpoint,
   type ArtifactStoreProofRecord,
 } from "@cotal-ai/workspace";
-import { REFERENCE_MAX_OBJECT_BYTES, referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
+import { ReferenceDirect, REFERENCE_MAX_OBJECT_BYTES, referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
@@ -42,7 +46,8 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 34;
+const releasedWorkspace = process.env.ARTIFACTS_RELEASED_WORKSPACE;
+const EXPECTED_CELLS = releasedWorkspace ? 48 : 47;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -116,11 +121,12 @@ try {
   await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
   await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
   await bindReference(store, space, settings);
+  const startService = () => startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: `artdir-ctx-${Date.now()}` },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
   const start = async () => {
-    const h = await startDeliveryService({
-      context: { accountPublicKey: account.account.pub, lifecycleUid: `artdir-ctx-${Date.now()}` },
-      space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
-    });
+    const h = await startService();
     await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
     return h;
   };
@@ -481,6 +487,222 @@ try {
         && bounded && stillHonoured === 206 && lapsed.status === 403 && lapsedBody === "the link has expired" && restored,
       { listedBefore, readBefore, inlineBefore, after, bounded, exp: claims.exp, receivedAt, stillHonoured, lapsed: lapsed.status, lapsedBody, restored });
   }
+
+  // ---- a signed direct GET must end with the endpoint's serving credential ----
+  {
+    const bytes = randomBytes(513);
+    const file = await share(alice, bytes, "serve-expiry.bin");
+    const readLink = async () => (await raw(bob, ARTIFACTS_FETCH_CHUNK_COMMAND,
+      { digest: file.digest, channel, offset: 0, accept: ["link"] })).link as ArtifactStoreLink;
+    const get = async (link: ArtifactStoreLink) => {
+      const response = await fetch(link.url, { headers: link.headers, redirect: "error", signal: AbortSignal.timeout(5_000) });
+      return { status: response.status, exactBytes: sha(new Uint8Array(await response.arrayBuffer())) === file.digest };
+    };
+    // The ordinary control link is signed on the original, default-lifetime generation.
+    const ordinary = await readLink();
+    const ordinaryPutBytes = randomBytes(41);
+    const ordinaryPut = await raw(alice, ARTIFACTS_PUT_BEGIN_COMMAND,
+      { name: "ordinary-put", mediaType: "application/octet-stream", size: ordinaryPutBytes.length, digest: sha(ordinaryPutBytes), accept: ["link"] });
+    const endpoint = ARTIFACTS_ENDPOINT;
+    const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, endpoint);
+    const signer = await loadOrCreateDaemonEndpointServeIdentity(store, space, endpoint);
+    const contract = DAEMON_ENDPOINT_BOOTSTRAPS[endpoint]!();
+    const serveUntil = Math.floor(Date.now() / 1000) + 10;
+    const mintOver = async (recordsKv: Parameters<typeof authorizeServeGrant>[0], issuance: ReturnType<typeof serveIssuanceGateKv>, expiresAt: number) => {
+        const gate = await issuance.observe();
+        if (!gate || gate.state !== "open") throw new Error("fixture expected a committed registration");
+        const grant = await authorizeServeGrant(recordsKv, {
+          space, endpoint, instanceId, epoch: gate.processEpoch, holder: { owner: DEV_OWNER },
+          authority: { authorize: (name, owner) => ({ authorized: name === endpoint && owner === DEV_OWNER, revision: 0 }) },
+          readClusterArtifact: digest => digest === contract.cluster.closureDigest ? contract.cluster.manifest :
+            digest === contract.cluster.rootDigest ? contract.cluster.document : undefined,
+          readProcessEpoch: async () => (await issuance.observe())?.processEpoch ?? -1,
+        });
+        return mintCreds(auth, newIdentity(), "endpoint-serve", { principal: { owner: DEV_OWNER, actor: signer.id },
+          endpointServe: grant, serveIssuance: issuance, expiresAt });
+      };
+    const creds = await withEndpointServeExecutorSession({ auth, servers, space, tls: false }, { endpoint, instanceId },
+      ({ recordsKv, authKv }) => mintOver(recordsKv, serveIssuanceGateKv(authKv, space, { endpoint, instanceId }), serveUntil));
+    if (credsClaims(creds).exp !== serveUntil) throw new Error("fixture did not mint the requested native JWT expiry");
+    await store.put(daemonEndpointKey(space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND), creds);
+    const adoptionOpId = mintLifecycleUid();
+    const adopted = await withScopedEndpoint({ auth, servers, space }, "endpoint-evictor", "artifact-expiry-smoke",
+      ep => ep.requestDeliveryAdmin("adoptEndpointCreds", { endpoint, adoptionOpId }, 5_000));
+    if (!adopted.ok) throw new Error("fixture could not adopt the short serving JWT");
+    const bounded = await readLink();
+    const boundedPutBytes = randomBytes(42);
+    const boundedPut = await raw(alice, ARTIFACTS_PUT_BEGIN_COMMAND,
+      { name: "bounded-put", mediaType: "application/octet-stream", size: boundedPutBytes.length, digest: sha(boundedPutBytes), accept: ["link"] });
+    const send = async (value: unknown, body: Buffer) => {
+      const link = value as ArtifactStoreLink;
+      const response = await fetch(link.url, { method: "PUT", headers: putHeaders(link.headers), body: new Uint8Array(body),
+        redirect: "error", signal: AbortSignal.timeout(5_000) });
+      await response.arrayBuffer();
+      return response.status;
+    };
+    const state = await askArtifactsEndpoint({ auth, servers, space }, "serveState") as {
+      bound: boolean; state?: { credentialFingerprint: string; adoptionOpId: string };
+    };
+    if (!state.bound || state.state?.credentialFingerprint !== credentialFingerprint(creds) || state.state.adoptionOpId !== adoptionOpId)
+      throw new Error("fixture fetched from a different serving generation");
+    const before = await get(bounded);
+    if (Date.now() >= serveUntil * 1000) throw new Error("fixture did not fetch before the native JWT expiry");
+    await wait(Math.max(0, serveUntil * 1000 - Date.now()));
+    const nativeLimit = Date.now() + 8_000;
+    let boundAfter = true;
+    do {
+      const state = await askArtifactsEndpoint({ auth, servers, space }, "serveState") as { bound: boolean };
+      boundAfter = state.bound;
+      if (boundAfter) await wait(100);
+    } while (boundAfter && Date.now() < nativeLimit);
+    // The broker validates an integer JWT expiry; test a new CONNECT in the next whole second.
+    await wait(Math.max(0, (serveUntil + 1) * 1000 - Date.now()));
+    const nativeExpired = await dial(servers, creds).then(async nc => { await nc.close(); return false; }, (error: Error) => {
+      if (!/expired|authorization|authentication/i.test(error.message)) throw error;
+      return true;
+    });
+    const [after, control] = await Promise.all([get(bounded), get(ordinary)]);
+    const [uploadAfter, uploadControl] = await Promise.all([send(boundedPut.upload, boundedPutBytes), send(ordinaryPut.upload, ordinaryPutBytes)]);
+    check("a held direct GET ends with its serving credential while an ordinary link still reads",
+      before.status === 206 && before.exactBytes && nativeExpired && !boundAfter &&
+        after.status === 403 && !after.exactBytes && control.status === 206 && control.exactBytes && uploadAfter === 403 && uploadControl === 200,
+      { before, nativeExpired, boundAfter, after, control, uploadAfter, uploadControl });
+
+    // Rebind once to qualify the actual direct adapter, then exercise the stored policy through the host APIs.
+    const target = { auth, servers, space, store, serveIdentity: signer, instanceId, log: () => {} };
+    const until = Math.floor(Date.now() / 1000) + 60;
+    const readPolicy = () => withEndpointServeExecutorSession({ auth, servers, space, tls: false }, { endpoint, instanceId },
+      ({ authKv }) => authKv.get(ARTIFACTS_SERVE_DEADLINE_KEY));
+    const firstPolicy = await readPolicy();
+    check("a new registration records none at a positive revision", firstPolicy?.operation === "PUT" && firstPolicy.revision > 0 &&
+      firstPolicy.json<{ serveUntil: string }>().serveUntil === "none");
+    const initial = await remintDaemonEndpointServeWithDeadline(target, contract, { serveUntil: until, expectedRevision: firstPolicy!.revision });
+    const stale = await refusal(remintDaemonEndpointServeWithDeadline(target, contract, { serveUntil: until + 30, expectedRevision: firstPolicy!.revision }));
+    const inherited = await remintDaemonEndpointServe(target, contract);
+    const shorter = await remintDaemonEndpointServe({ ...target, lifetimeSeconds: 10 }, contract);
+    const initialExpiry = credsClaims(initial.creds).exp;
+    const inheritedExpiry = credsClaims(inherited.creds).exp;
+    const shorterClaims = credsClaims(shorter.creds);
+    check("the host moves the deadline by revision; ordinary renewals inherit it and a shorter request only narrows it",
+      initialExpiry === until - 5 && inheritedExpiry === initialExpiry && /revision changed/.test(stale) &&
+        shorterClaims.exp !== undefined && shorterClaims.iat !== undefined && shorterClaims.exp - shorterClaims.iat <= 10,
+      { initialExpiry, inheritedExpiry, stale, shortLifetime: shorterClaims.exp! - shorterClaims.iat! });
+    const revision = (await readPolicy())?.revision;
+    const denied = await withEndpointServeExecutorSession({ auth, servers, space, tls: false }, { endpoint, instanceId },
+      async ({ authKv }) => Promise.all([until + 60, "none"].map(serveUntil =>
+        refusal(authKv.put(ARTIFACTS_SERVE_DEADLINE_KEY, new TextEncoder().encode(JSON.stringify({ serveUntil })), { previousSeq: revision! })))));
+    check("a renewal-only executor cannot extend or clear the deadline at the broker",
+      denied.every(answer => /permission/i.test(answer)), denied);
+    const cleared = await remintDaemonEndpointServeWithDeadline(target, contract, { serveUntil: "none", expectedRevision: revision! });
+    const clearedClaims = credsClaims(cleared.creds);
+    check("explicit none restores the normal lifetime, but omission did not clear it",
+      clearedClaims.exp !== undefined && clearedClaims.iat !== undefined && clearedClaims.exp - clearedClaims.iat <= 86_400 &&
+        clearedClaims.exp - clearedClaims.iat >= 86_399);
+    // Another host's write of the deadline lands during a mint here: right before this one's own write of it, or right
+    // after this one's commit at the gate. `rows` is what the credential ledger says of the mint afterwards.
+    const racedMint = (at: "own write" | "gate commit") => withEndpointServeExecutorSession({ auth, servers, space, tls: false }, { endpoint, instanceId, changeArtifactsDeadline: true }, async ({ recordsKv, authKv }) => {
+      const policy = await readArtifactsServeDeadline(authKv), none = new TextEncoder().encode(JSON.stringify({ serveUntil: "none" })), staged: string[] = [];
+      const other = () => authKv.put(ARTIFACTS_SERVE_DEADLINE_KEY, none, { previousSeq: policy.revision });
+      const second = new Proxy(authKv, { get: (kv, name) => {
+        const own: unknown = Reflect.get(kv, name);
+        if (name === "put") return async (...args: Parameters<typeof kv.put>) => {
+          if (args[0].startsWith("epcred.")) staged.push(args[0]);
+          if (at === "own write" && args[0] === ARTIFACTS_SERVE_DEADLINE_KEY) await other();
+          return kv.put(...args);
+        };
+        if (name === "update") return async (...args: Parameters<typeof kv.update>) => {
+          const revision = await kv.update(...args);
+          if (at === "gate commit" && args[0].startsWith("epgate.")) await other();
+          return revision;
+        };
+        return typeof own === "function" ? own.bind(kv) : own;
+      } });
+      const issuance = serveIssuanceGateKv(second, space, { endpoint, instanceId, artifactsDeadline: at === "own write" ? { ...policy, replacement: "none" } : policy });
+      const answer = await mintOver(recordsKv, issuance, Math.floor(Date.now() / 1000) + 60).then(() => "minted", (e: Error) => e);
+      return { answer, rows: await Promise.all(staged.map(async (key) => (await authKv.get(key))?.json<{ state: string }>().state)) };
+    });
+    const refused = ({ answer, rows }: Awaited<ReturnType<typeof racedMint>>, why: RegExp) =>
+      answer instanceof EpEnvelopeError && answer.code === "conflict" && why.test(answer.message) && rows.join() === "revoked";
+    const lostWrite = await racedMint("own write"), movedAfter = await racedMint("gate commit");
+    check("a host whose write of the deadline loses to another host's gets a conflict and no credential, not an unsettled write, and the ledger has the credential revoked",
+      refused(lostWrite, /deadline revision changed; no credential released/), { answer: String(lostWrite.answer), rows: lostWrite.rows });
+    check("an ordinary mint whose deadline another host moves after the commit at the gate gets a conflict and no credential, and the ledger has it revoked",
+      refused(movedAfter, /deadline changed during issuance; no credential released/), { answer: String(movedAfter.answer), rows: movedAfter.rows });
+    if (releasedWorkspace) {
+      const old = await import(releasedWorkspace) as { remintDaemonEndpointServe: typeof remintDaemonEndpointServe };
+      const oldResult = await refusal(old.remintDaemonEndpointServe(target, contract));
+      check("released Manager's workspace remint refuses the marked gate before mint", /unknown field.*deadlinePolicy/.test(oldResult));
+    }
+
+    // ---- a credential minted under an end, taken over by the daemon ----
+    const endAt = async (serveUntil: number) => remintDaemonEndpointServeWithDeadline(target, contract, { serveUntil, expectedRevision: (await readPolicy())!.revision });
+    const takeOver = async (creds: string) => {
+      await store.put(daemonEndpointKey(space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND), creds);
+      const answer = await withScopedEndpoint({ auth, servers, space }, "endpoint-evictor", "artifact-deadline-smoke",
+        ep => ep.requestDeliveryAdmin("adoptEndpointCreds", { endpoint, adoptionOpId: mintLifecycleUid() }, 10_000));
+      if (!answer.ok) throw new Error(`the daemon did not take the credential over: ${answer.error}`);
+      return credsClaims(creds).exp! * 1000;
+    };
+    const serving = () => askArtifactsEndpoint({ auth, servers, space }, "serveState") as Promise<{ bound: boolean; signedLinkDeadlines?: boolean; state?: { credentialFingerprint: string } }>;
+    const uploadLink = async (size: number) => (await raw(alice, ARTIFACTS_PUT_BEGIN_COMMAND,
+      { name: "under-an-end", mediaType: "application/octet-stream", size, digest: sha(randomBytes(size)), accept: ["link"] })).upload as ArtifactStoreLink;
+    const policies: string[] = [];
+    const seen = async () => { policies.push(String((await readPolicy())!.json<{ serveUntil: unknown }>().serveUntil)); };
+    const cleared2 = await takeOver(cleared.creds), longLinks = [await readLink(), await uploadLink(43)].map(link => Date.parse(link.expiresAt));
+    const soon = Math.floor(Date.now() / 1000) + 20;
+    const soonEnd = await takeOver((await endAt(soon)).creds), shortLinks = [await readLink(), await uploadLink(44)].map(link => Date.parse(link.expiresAt));
+    await seen();
+    check("an upload and a download link of a credential taken over under an end stop when it does (control: without an end they last longer)",
+      soonEnd === (soon - 5) * 1000 && shortLinks.every(end => end === soonEnd) && longLinks.every(end => end > soonEnd && end < cleared2), { soonEnd, shortLinks, longLinks });
+
+    const rangeLink = ReferenceDirect.prototype.rangeLink;
+    ReferenceDirect.prototype.rangeLink = () => { throw new Error("reference-direct-store: too little time left to sign a link"); };
+    const unsigned = await refusal(readLink());
+    ReferenceDirect.prototype.rangeLink = rangeLink;
+    check("a download link the store does not sign is refused with nothing done, and the caller may ask again",
+      /"code":"unavailable"/.test(unsigned) && /could not sign a download link; retry/.test(unsigned) && /"outcome":"not-executed"/.test(unsigned), unsigned);
+
+    // ---- the end has passed, and the service restarts ----
+    await wait(Math.max(0, soon * 1000 - Date.now()));
+    await handle.close();
+    handle = await startService();
+    const stopped = await serving(), renewal = await refusal(remintDaemonEndpointServe(target, contract));
+    await seen();
+    const later = Math.floor(Date.now() / 1000) + 3_600, extended = await endAt(later);
+    await seen();
+    const laterEnd = await takeOver(extended.creds), again = await serving(), read = await get(await readLink());
+    check("after a restart past the end nothing serves and a renewal is refused; the host sets a later end, and it serves again without a time that had no end",
+      !stopped.bound && /deadline has passed/.test(renewal) && laterEnd === (later - 5) * 1000 && again.bound && again.state?.credentialFingerprint === credentialFingerprint(extended.creds)
+        && read.status === 206 && read.exactBytes && policies.join() === [soon, soon, later].join(), { stopped, renewal, laterEnd, again, read, policies });
+
+    const near = await refusal(endAt(Math.floor(Date.now() / 1000) + 4)), garbled = (() => { try { parseArtifactsServeDeadline(new TextEncoder().encode("{")); return "read"; } catch (e) { return (e as Error).message; } })();
+    const kept = (await readPolicy())!.revision, blind = await refusal(remintDaemonEndpointServeWithDeadline(target, contract, { serveUntil: "none" } as never));
+    check("an end within the next 5 seconds, clearing the end without the revision that was read, and a row that is no JSON are refused in their own words",
+      /more than 5 seconds from now/.test(near) && /requires the revision that was read/.test(blind) && (await readPolicy())!.revision === kept && garbled === "artifacts serve deadline is malformed", { near, blind, garbled });
+
+    // ---- a store that cannot end a link at a set time ----
+    const open = referenceDirectStore.open;
+    referenceDirectStore.open = (...args: Parameters<typeof open>) => {
+      const opened = open.apply(referenceDirectStore, args), direct = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(opened), "direct")!.get!;
+      Object.defineProperty(opened, "direct", { get: () => { const facet = direct.call(opened) as object | undefined; return facet && Object.assign(facet, { supportsUploadLinkDeadline: undefined, supportsRangeLinkDeadline: undefined }); } });
+      return opened;
+    };
+    await handle.close();
+    handle = await startService();
+    await takeOver((await endAt(later + 60)).creds);
+    const without = await serving(), noUpload = await refusal(uploadLink(45)), noDownload = await refusal(readLink()), moved = await refusal(endAt(later + 120));
+    referenceDirectStore.open = open;
+    check("a store that cannot end a link at a set time gives none under an end, and both the caller and the host are told that it is the store",
+      without.bound && without.signedLinkDeadlines === false && /cannot sign a bounded upload link/.test(noUpload) && /cannot sign a bounded download link/.test(noDownload) && /the store this space serves from cannot end/.test(moved),
+      { without, noUpload, noDownload, moved });
+  }
+
+  const shipped = ["packages/core/src", "packages/workspace/src", "implementations"].flatMap(root =>
+    readdirSync(new URL(`../../../${root}`, import.meta.url), { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith(".ts") && !entry.parentPath.includes("/smoke"))
+      .map(entry => join(entry.parentPath, entry.name)));
+  const deadlineDeletes = shipped.filter(path => /\b(?:delete|purge|remove)\s*\(\s*(?:ARTIFACTS_SERVE_DEADLINE_KEY|["'`]epdeadline\.artifacts)/.test(readFileSync(path, "utf8")));
+  check("shipped code has no delete or purge of the artifacts deadline key", deadlineDeletes.length === 0, deadlineDeletes);
 
   // ---- no link anywhere ----
   const all = daemonLog.join("\n");

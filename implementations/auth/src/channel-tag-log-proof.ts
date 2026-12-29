@@ -19,7 +19,7 @@ export interface RequestLogWitness {
 }
 
 export type RequestLogCut = Readonly<{
-  kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control" | "checkpoint";
+  kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control" | "checkpoint" | "policy";
   epoch: number; at: number | null; floor: number; row?: Readonly<Registration>; checked?: Readonly<TagPrerequisiteGenerations>;
   audit?: RegistrationAudit;
 }>;

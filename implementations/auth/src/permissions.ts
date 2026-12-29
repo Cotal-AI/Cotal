@@ -5,7 +5,7 @@
  * enforces the token-specific invariants (derived owner, `act.scope` as the single capability authority)
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
-import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation } from "@cotal-ai/core";
+import { capabilityRole, isSessionTransferGrant, sessionTransferActor, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation, type SessionTransferSide } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE, assertViewServesScope } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
 import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
@@ -59,6 +59,7 @@ export type ListingIssuer = (args: {
   seeActivation: SeeActivation;
   defer?: boolean;
   mint: (listing?: ListingBinding) => Record<string, unknown>;
+  mintEndpointCalls?: ((listing: ListingBinding) => Record<string, unknown>) | undefined;
 }) => Promise<Record<string, unknown> | DeferredPermissions>;
 
 function deferred(answer: Record<string, unknown> | DeferredPermissions): DeferredPermissions {
@@ -88,17 +89,36 @@ export type AclResolver = (
 ) => ResolvedAcl | Promise<ResolvedAcl>;
 
 /** What an {@link AclResolver} answers for one bearer. */
-export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
+export type ResolvedAcl = Pick<MintOpts, "allowSubscribe" | "literalSubscribe" | "allowPublish" | "role" | "lifecycleUid" | "eventPayloads"> & {
   /** The actor's CURRENT capability grant (the row's scope), so the mint can re-contain the
    *  bearer's capabilities against the row AS OF THE MINT, not only as of the connect gate. */
   scope: string[];
   /** The row space the actor was found in. */
   kind?: "interactive" | "managed-agent";
+  /** The side of a session's transfer that the row records (SPEC 13.22). */
+  sessionTransfer?: { transfer: string; side: SessionTransferSide };
   /** Fresh direct-parent grant, independently of the child's persona-derived scope. An admin
    *  parent's containment bypass does not imply this grant (SPEC 13.15). */
   parentHasRun?: boolean;
   grantOccurrence?: ParentAdmissionEvidence;
 };
+
+/** What the actor's row grants now, after a check that it still holds all that the bearer claims. */
+function currentCapabilities(acl: ResolvedAcl, caps: string[]): Set<string> {
+  const current = new Set(acl.scope);
+  for (const s of caps) if (!current.has(s))
+    throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
+  return current;
+}
+
+/** One side of a saved session's transfer (SPEC 13.22) runs no agent, so it gets its side's rows and never an agent's.
+ *  The row says that it is one, and the name alone does not. */
+function transferPermissions(t: ValidatedUserToken, acl: ResolvedAcl, transfer: NonNullable<ResolvedAcl["sessionTransfer"]>, principal: MintPrincipal): Record<string, unknown> {
+  const { scope = [], allowSubscribe = [], allowPublish = [], role, kind } = acl;
+  if (t.act.view !== undefined || kind !== "managed-agent" || sessionTransferActor(transfer.transfer, transfer.side) !== t.act.actor || !isSessionTransferGrant(transfer.side, { scope, allowSubscribe, allowPublish, role }))
+    throw new Error("callout permissions: a session transfer's name signs in only as its own side of that transfer");
+  return corePermissionsFor("session-transfer", t.space, { ...principal, lifecycleUid: acl.lifecycleUid }, {});
+}
 
 /**
  * Build the callout's `permissionsFor` hook. Maps `ValidatedUserToken` → `MintPrincipal` → core's
@@ -192,10 +212,9 @@ export function calloutPermissions(
     const acl = answer;
     if (acl.lifecycleUid !== t.act.lifecycleUid)
       throw new Error("callout permissions: the current row's lifecycle is not the bearer's - the alias was re-granted during connect; re-exchange for a fresh bearer");
-    const current = new Set(acl.scope);
-    for (const s of caps) if (!current.has(s))
-      throw new Error(`callout permissions: bearer capability "${s}" is no longer in the actor's CURRENT grant - re-exchange for a fresh bearer`);
+    const current = currentCapabilities(acl, caps);
     assertViewServesScope(t.act.view, acl.scope, caps);
+    if (acl.sessionTransfer !== undefined) return transferPermissions(t, acl, acl.sessionTransfer, principal);
     if (t.act.view !== undefined) {
       // ELEVATED VIEW: the exchange already ledger-authorized it, the connect gate fresh-read
       // the row, and the containment above re-checked the CURRENT row at the mint. The LAST
@@ -273,18 +292,18 @@ export function calloutPermissions(
     // The principal-route rows key on the row's kind, never a scope token (SPEC 13.21): a parent can
     // hand its scope tokens to the agents it spawns, and it cannot hand them its row kind. A
     // principal found in no ledger row space, such as a chat session, carries no kind and gets none.
-    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding) => mintPermissionsFor(
+    const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], listing?: ListingBinding, listingEndpointCalls?: true) => mintPermissionsFor(
       "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
       { ...aclOpts, capabilities: minted, endpointCapabilities, ...(listing ? { listing } : {}), ...(kind !== undefined ? { ledgerKind: kind } : {}),
         ...(listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
         ...(listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
+        ...(listingEndpointCalls === true ? { listingEndpointCalls } : {}),
         ...(pluginChannelsEnabled ? { pluginChannelsEnabled } : {}), seeActivation },
     );
-    // The listing generation is decided on the complete set this connection is minted, endpoint
-    // caller rights included, so its evidence is that set.
     function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
       if (!issueListing) return mint(endpointCapabilities);
-      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: (listing) => mint(endpointCapabilities, listing) });
+      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: listing => mint(endpointCapabilities, listing),
+        mintEndpointCalls: kind && endpointCapabilities?.length ? listing => mint(endpointCapabilities, listing, true) : undefined });
       return resolvePluginChannelState ? deferredRows(answer) : answer;
     }
     if (!resolveEndpointCaller) return issue();

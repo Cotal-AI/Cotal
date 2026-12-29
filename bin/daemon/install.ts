@@ -73,6 +73,7 @@ export interface UnitReceipt {
 import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
+import { recordedPackageRemoved } from "./recorded-program.js";
 export { clearPersonStop, personStopped, serviceToStop, startInstalled, stopInstalled } from "./service-stop.js";
 
 interface RenderedUnit {
@@ -1064,12 +1065,9 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
   const owner = readLifetimeRecord(paths.lock);
   const priorOwner = startOnly ? undefined : owner;
   let phase = "prepare";
-  let pauseAttempted = false;
-  let stopCommitted = false;
-  let startAttempted = false;
+  let pauseAttempted = false, stopCommitted = false, startAttempted = false;
   const progress = (detail: string) => { phase = detail; report?.(detail); };
-  const startedAt = Date.now();
-  const heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
+  const startedAt = Date.now(), heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   let startGate: number | undefined;
   const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit);
@@ -1077,6 +1075,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
     let version = expectedVersion;
     if (socket && (!startOnly || (owner?.start && before?.pid === owner.pid && before.start === owner.start && processBirth(owner.pid) === owner.start))) {
     if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed while opening its endpoint");
+    phase = "read-status";
     const initial = await request("status");
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
@@ -1085,6 +1084,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
       return plan;
     }
+    phase = "prepare";
     version ??= initial.version;
     await request("daemon-stop");
     progress("pausing the owned scheduled task and confirming native instances stopped");
@@ -1167,6 +1167,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
     }
   } catch (error) {
     if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase);
+    if (phase === "read-status" && error instanceof CommandFailure && error.native) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "Cotal couldn't read the background service's status, so nothing was restarted.", { native: { code: "RESTART_FAILED" }, cause: error });
     let recovery = "ownership is ambiguous; the task was not enabled";
     try {
       if (!pauseAttempted) throw new Error("no task pause was attempted");
@@ -1407,11 +1408,9 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * move refuses `MOVE_ROLLED_BACK`. If that restore fails too, it refuses `MOVE_RESTORE_FAILED`: no
  * service may run, and the next Repair finds the service not set up or not running and offers to fix it.
  *
- * The restore covers a failure this process sees. A process that dies after the previous unit is
- * removed and before this one is published leaves no unit; the next Repair finds the service not
- * set up and offers to set it up.
+ * If this process dies between removing the old unit and publishing the new one, Repair offers setup.
  */
-export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean }, report?: (detail: string) => void): Promise<MoveResult> {
+export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean; removed?: boolean }, report?: (detail: string) => void): Promise<MoveResult> {
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
@@ -1420,6 +1419,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
+    if (expected.removed && (personStopped(paths) || !recordedPackageRemoved(paths))) throw changed("the recorded package or stop state changed since it was checked");
     if (expected.retain) return await moveServiceInPlace(paths, daemonHome, before.receipt, identity.installed, expected.version, expected.retain);
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];

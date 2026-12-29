@@ -1558,6 +1558,57 @@ async function checkAgainAfterSeat() {
   }
 }
 
+/** Remove and Sign out go to a service that this version can answer for. In every other state they say which, and nothing is sent. */
+async function serviceForRemoval() {
+  const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
+  const row = { name: "claude", title: "Claude Code", state: "signed-in", version: "1.0.0", update: true, remove: true };
+  for (const [kind, version] of [["own", own], ["older", "0.240.0"], ["newer", "99.0.0"], ["foreground", own]] as const) {
+    const target = isolated(`removal-${kind}`), native = fakeSystemd(target);
+    const paths = kind === "foreground" ? daemonPaths(target.env, target.env.COTAL_HOME) : recordService(target).paths;
+    for (const dir of [paths.state, paths.dir!]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const lifetime = holdLifetime(paths.lock), requests: string[] = [];
+    const daemon = createServer(peer => {
+      let buffer = "";
+      peer.setEncoding("utf8").on("data", (chunk: string) => {
+        buffer += chunk;
+        const newline = buffer.indexOf("\n");
+        if (newline === -1) return;
+        const { id, v, op } = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        requests.push(op);
+        const result = op === "agent-apps" ? { apps: [row], management: "service", serviceAppPickup: true }
+          : op === "agent-app-update" ? { app: { ...row, version: "2.0.0" } } : op === "agent-app-remove" ? { app: { name: "claude", title: "Claude Code", state: "missing" } }
+          : { state: "ready", protocol: 1, version, pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 0 };
+        peer.write(`${JSON.stringify({ id, v, ok: true, result })}\n`);
+      });
+    });
+    await new Promise<void>(resolve => daemon.listen(paths.socket, resolve));
+    chmodSync(paths.socket, 0o600);
+    lifetime.publishing(generationOf(paths.socket));
+    try {
+      if (kind !== "foreground") {
+        native.setState("active");
+        const listed = appsOf(await request(target, { op: "agent-apps" })) as (App & { update?: true; remove?: true })[];
+        assert.deepEqual(listed.map(({ name, update, remove }) => [name, update, remove]), [["claude", true, kind === "own" ? true : undefined]], `the list of the ${kind} service`); checks++;
+        const updated = resultOf(await request(target, { op: "agent-app-update", name: "claude" })), app = updated.result?.app as (App & { remove?: true }) | undefined;
+        assert.deepEqual([app?.version, app?.remove], ["2.0.0", kind === "own" ? true : undefined], `an update through the ${kind} service: ${JSON.stringify(updated)}`); checks++;
+      }
+      const removed = resultOf(await request(target, { op: "agent-app-remove", name: "claude" }));
+      if (kind === "own") check(removed.ok && requests.includes("agent-app-remove"), `the service of this version removes: ${JSON.stringify(removed)}`);
+      else assert.deepEqual([removed.error?.code, removed.error?.native?.code, requests.includes("agent-app-remove")],
+        ["LIFECYCLE_BLOCKED", { older: "APP_OLDER_SERVICE", newer: "APP_VERSION_CONFLICT", foreground: "APP_FOREGROUND" }[kind], false], `the ${kind} service is named and gets no removal: ${JSON.stringify(removed)}`), checks++;
+      if (kind === "foreground") {
+        target.env.COTAL_DESKTOP_MAIN_WINDOW = "1";
+        const signedOut = resultOf(await request(target, { op: "agent-app-sign-out", name: "claude", stop: [] }));
+        assert.deepEqual([signedOut.error?.code, signedOut.error?.native?.code, requests.includes("agent-app-sign-out")], ["LIFECYCLE_BLOCKED", "APP_FOREGROUND", false], JSON.stringify(signedOut)); checks++;
+      }
+    } finally {
+      await new Promise<void>(resolve => { daemon.close(() => resolve()); });
+      lifetime.release();
+    }
+  }
+}
+
 async function startupDuringInstall() {
   const target = isolated("startup-during-install");
   target.env.PATH += `:${join(target.home, ".local", "bin")}`;
@@ -1844,7 +1895,7 @@ function spawnFailureCells() {
 }
 
 const focused = new Map([
-  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat],
+  ["--owned-install", ownedInstall], ["--deferred-pickup", checkAgainAfterSeat], ["--removal-service", serviceForRemoval],
   ["--startup-during-install", startupDuringInstall], ["--bridge-crash", bridgeDeathDuringInstall],
 ]).get(process.argv[2] ?? "");
 
@@ -2482,6 +2533,7 @@ async function standardCells() {
     await startedByHand();
     await ownedInstall();
     await checkAgainAfterSeat();
+    await serviceForRemoval();
     await startupDuringInstall();
     await bridgeDeathDuringInstall();
     await managerLaunchDropsProviderNames();

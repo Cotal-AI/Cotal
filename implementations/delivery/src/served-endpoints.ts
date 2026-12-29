@@ -38,8 +38,8 @@ export interface ServedEndpointContext {
   servers: string;
   tls: boolean;
   store: SecretStore;
-  /** The daemon's delivery endpoint: the live read ACL by alias rides its connection. */
-  delivery: Pick<CotalEndpoint, "aclForAlias">;
+  /** The daemon's delivery endpoint: the live read ACL by alias, and whether a lifecycle was retired, ride its connection. */
+  delivery: Pick<CotalEndpoint, "aclForAlias" | "lifecycleRetired">;
   /** The daemon's delivery connection's JetStream manager, for the leader reads the delivery
    *  credential holds (confirm-attach's chat entry). Throws before the first adoption. */
   deliveryJsm: () => JetStreamManager;
@@ -112,7 +112,7 @@ export class ServedEndpoints {
     catalog: ServedEndpointCatalog;
     /** The store the signer holder writes each endpoint's material to: the delivery cred's store. */
     store: SecretStore;
-    delivery: Pick<CotalEndpoint, "aclForAlias">;
+    delivery: ServedEndpointContext["delivery"];
     log: (line: string) => void;
   }) {
     const ctx: ServedEndpointContext = {

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -14,11 +15,13 @@ process.env.COTAL_TELEMETRY = 'off';
 const directory = join(process.env.LOCALAPPDATA, 'CotalSetup');
 mkdirSync(directory, { recursive: true });
 let lastStep = 'entry';
+// How long the look at the new files took, for the log.
+let checkedMs;
 process.on('exit', code => {
   try {
     const file = join(directory, 'helper.log');
     const lines = existsSync(file) ? readFileSync(file, 'utf8').trimEnd().split('\n').slice(-199) : [];
-    lines.push(JSON.stringify({ mode, code, step: lastStep }));
+    lines.push(JSON.stringify({ mode, code, step: lastStep, ms: Math.round(performance.now()), checkedMs }));
     writeFileSync(file, `${lines.join('\n')}\n`);
   } catch { /* Diagnostics must not replace the helper's actual exit status. */ }
 });
@@ -321,6 +324,27 @@ function rollbackSentence(result) {
   if (result === 'unconfirmed') return ' The previous version is still installed. Its background service was started, but did not confirm it was ready.';
   return ' The previous version is still installed. Its background service was not running before the update, so it was left off.';
 }
+// Every file is compared with the list. A virus scanner reads a new file when it is first opened, and that is most of the time here: four
+// files at once take about half as long as one after the other, and more than four gain nothing.
+async function checkFiles(files) {
+  const began = Date.now();
+  let next = 0;
+  const check = async () => {
+    while (next < files.length) {
+      if (Date.now() >= began + 120_000) throw new Error('Checking the new files took longer than 2 minutes. Run the installer again.');
+      const file = files[next++];
+      if (typeof file.path !== 'string' || file.path.split(/[\\/]/).includes('..') || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error('The replacement runtime inventory contains an invalid path or digest.');
+      const bytes = await readFile(join(root, 'runtime', file.path));
+      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`The replacement runtime is incomplete at ${file.path}. Run the installer again.`);
+    }
+  };
+  try { await Promise.all(Array.from({ length: 4 }, check)); }
+  finally {
+    // The first problem ends the others too.
+    next = files.length;
+    checkedMs = Date.now() - began;
+  }
+}
 /** `quiet` returns what happened instead of writing a result, for a caller that writes its own. */
 async function finish(rollback = false, quiet = false) {
   lastStep = rollback ? 'rollback' : 'finish';
@@ -335,13 +359,7 @@ async function finish(rollback = false, quiet = false) {
   if (!rollback) {
     const manifest = JSON.parse(readFileSync(join(root, 'runtime', 'desktop-runtime.json'), 'utf8'));
     if (manifest.version !== targetVersion || !Array.isArray(manifest.files) || manifest.files.length === 0) throw new Error('The replacement runtime inventory is invalid. Run the installer again.');
-    const hashDeadline = Date.now() + 120_000;
-    for (const file of manifest.files) {
-      if (Date.now() >= hashDeadline) throw new Error('Runtime verification exceeded 120 seconds. Run the installer again.');
-      if (typeof file.path !== 'string' || file.path.split(/[\\/]/).includes('..') || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error('The replacement runtime inventory contains an invalid path or digest.');
-      const bytes = readFileSync(join(root, 'runtime', file.path));
-      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`The replacement runtime is incomplete at ${file.path}. Run the installer again.`);
-    }
+    await checkFiles(manifest.files);
   }
   state.phase = 'ready';
   write(stateFile, state);

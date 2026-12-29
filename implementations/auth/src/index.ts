@@ -1,5 +1,6 @@
 /** @module index */
-export { checkRecordedReads, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage } from "./recorded-reads.js";
+export { checkRecordedReads, readChatRights, type CheckRecordedReadsOptions, type RecordedReadResult, type RecordedReadsPage,
+  type ReadChatRightsOptions, type ChatRightsObservation } from "./recorded-reads.js";
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
 export { managerAuthorityDenialKind, type ManagerAuthorityDenialKind } from "./manager-authority-denial.js";
 export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
@@ -97,6 +98,7 @@ export {
   IdpLoginCancelled,
   IdpUnreachableError,
   IdpDeviceAuthorizationRefusedError,
+  isNotCotal,
   IdpSessionRejectedError,
   SavedAccountsUnreadableError,
   IdpRateLimitedError,
@@ -149,6 +151,7 @@ export {
   findActorUnified,
   grantActor,
   grantManagedActor,
+  narrowManagedActor,
   narrowAttestedManagedChild,
   restoreAttestedManagedChannels,
   StoredGrantChanged,
@@ -168,6 +171,7 @@ export {
   type ActorRow,
 } from "./ledger.js";
 export type { AttestedGrantRestriction } from "./managed-attested-restriction.js";
+export { unsupportedEventReads } from "./managed-event-reads.js";
 export {
   snapshotManagedGrantSubtree,
   commitManagedGrantSubtreeRevoke,
@@ -233,6 +237,7 @@ export { cotalAuthProvider, closeRemoteServiceRegistration } from "./provider.js
 export { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "./service-registration-repair.js";
 import "./service-adapter.js"; // self-registers the native auth service preset and child
 export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
+export { mcpAfterSignIn } from "./kept-sign-ins.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry
 // NB: writeEndpointGate (the D14 endpoint-registration stand-in) is deliberately NOT
 // re-exported here (import it directly from the module in smokes/provisioning). The public

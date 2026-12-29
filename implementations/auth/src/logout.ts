@@ -62,11 +62,17 @@ export function conversationLogoutWarnings(result: ConversationCleanupResult): s
   ];
 }
 
-/** Revoke or locally forget one provider session and remove its discovered spaces. */
-export async function signOutIdpSession({ dir, idp, local, onCredentialKept, onConversationCleanup }: {
+/** How long the provider is asked to end a sign-in that ends on this computer in any case. */
+const PROVIDER_LIMIT_MS = 5_000;
+
+/** Revoke or locally forget one provider session and remove its discovered spaces. With `finishHere` the saved conversations are
+ *  asked until that signal and the provider for its own time after them, and the sign-in ends on this computer also where the
+ *  provider doesn't confirm it. */
+export async function signOutIdpSession({ dir, idp, local, finishHere, onCredentialKept, onConversationCleanup }: {
   dir: string;
   idp: string;
   local: boolean;
+  finishHere?: AbortSignal;
   onCredentialKept?: (credential: KeptCatalogCredential) => void;
   onConversationCleanup?: () => void;
 }): Promise<SignOutIdpSessionResult> {
@@ -78,22 +84,29 @@ export async function signOutIdpSession({ dir, idp, local, onCredentialKept, onC
   if (!local) {
     let reported = false;
     const onProgress = () => { if (!reported) { reported = true; onConversationCleanup?.(); } };
-    const signal = AbortSignal.timeout(12_000);
-    conversations = await retireConversations(dir, idp, session, { onProgress, signal });
+    // Each pass has its own time, so a space that doesn't answer in the first one is asked again in the second. With `finishHere` both share that
+    // limit, and the second one has what is left.
+    const pass = () => retireConversations(dir, idp, session!, { onProgress, signal: AbortSignal.any([AbortSignal.timeout(12_000), ...(finishHere ? [finishHere] : [])]) });
+    conversations = await pass();
     if (conversations.unconfirmedConversations?.length || conversations.conversationCheck) {
-      conversations = await retireConversations(dir, idp, session, { onProgress, signal });
+      if (!finishHere?.aborted) conversations = await pass();
       const pending = conversations.unconfirmedConversations;
       if (pending?.length && pending.every(item => item.retryAtSignIn)) conversations.conversationCleanupRetried = true;
     }
   }
+  let revoked = false;
   if (!local) {
-    try { await revokeIdpSession(idp, session.token); }
-    catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }
+    try { await revokeIdpSession(idp, session.token, finishHere && AbortSignal.timeout(PROVIDER_LIMIT_MS)); revoked = true; }
+    catch { if (!finishHere) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }
   }
+  const provider = local ? "the provider was not contacted" : "the provider did not confirm the sign-out";
+  // Only a sign-out that ends here in any case hands on which conversations it left open. The command line keeps its answer.
+  const open = finishHere ? { native: { detail: conversations } } : {};
   const skippedServices: string[] = [];
   clearSharedServiceSessions(dir, idp, session, skippedServices);
   let localCleared = false;
   let removed: string[] = [];
+  let credentialsKept: readonly KeptCatalogCredential[] = [];
   try {
     withIdpSessionLock(dir, () => {
       const current = loadIdpSession(dir, idp);
@@ -103,13 +116,17 @@ export async function signOutIdpSession({ dir, idp, local, onCredentialKept, onC
       if (session!.sub) {
         const cleanup = removeCatalogAccount(deleteIdpSpaceCatalog(dir, idp, session!.sub));
         removed = cleanup.removed;
-        cleanup.credentialsKept.forEach(credential => onCredentialKept?.(credential));
+        credentialsKept = cleanup.credentialsKept;
+        credentialsKept.forEach(credential => onCredentialKept?.(credential));
       }
     });
   } catch {
-    if (local && !localCleared) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the cached login could not be confirmed cleared; the provider was not contacted", { target: { idp } });
-    if (local) throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but discovered-space cleanup was not confirmed; the provider was not contacted", { target: { idp }, changed: [{ kind: "local-login", idp, cleared: true }] });
-    throw new CommandFailure("partial", "OPERATION_PARTIAL", localCleared ? "the server session was revoked and the cached login cleared, but discovered-space cleanup was not confirmed" : "the server session was revoked, but local cleanup was not confirmed", { target: { idp }, changed: [{ kind: "idp-session", idp, revoked: true }, ...(localCleared ? [{ kind: "local-login", idp, cleared: true }] : [])] });
+    if (!revoked && !localCleared) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the cached login could not be confirmed cleared; ${provider}`, { target: { idp } });
+    if (!revoked) throw new CommandFailure("partial", "OPERATION_PARTIAL", `the cached login was cleared, but discovered-space cleanup was not confirmed; ${provider}`, { target: { idp }, ...open, changed: [{ kind: "local-login", idp, cleared: true }] });
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", localCleared ? "the server session was revoked and the cached login cleared, but discovered-space cleanup was not confirmed" : "the server session was revoked, but local cleanup was not confirmed", { target: { idp }, ...open, changed: [{ kind: "idp-session", idp, revoked: true }, ...(localCleared ? [{ kind: "local-login", idp, cleared: true }] : [])] });
   }
-  return { kind: "logout", serverRevoked: !local, localLoginCleared: localCleared, removedRegistrations: removed, skippedServices, ...conversations };
+  // Where the provider didn't end the sign-in, a copy or credential left here still counts.
+  if (finishHere && !revoked && localCleared && (skippedServices.length || credentialsKept.length))
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", `the cached login was cleared, but some of its copies or credentials on this computer were not; ${provider}`, { target: { idp }, ...open, changed: [{ kind: "local-login", idp, cleared: true }] });
+  return { kind: "logout", serverRevoked: revoked, localLoginCleared: localCleared, removedRegistrations: removed, skippedServices, ...conversations };
 }

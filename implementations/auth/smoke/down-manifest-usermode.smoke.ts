@@ -35,7 +35,7 @@ import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalLocalProcessPath, MANAGER_PIDFILE } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, MANAGER_PIDFILE, seatRecordPath } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, recordSmokeSandbox, createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
@@ -212,6 +212,11 @@ agents:
   check("manager is dead", (() => { try { process.kill(mgrPid, 0); return false; } catch { return true; } })());
   check("secrets still standing after the crash",
     existsSync(incFile("worker", "actor-token")) && existsSync(incFile("worker", "sentinel.creds")));
+  // A replacement manager keeps a crashed manager's agent by its seat record, and stopping it there
+  // removes the secrets. The release that wrote such a ledger left no seat record.
+  const seatRecord = seatRecordPath(root, SPACE, "worker");
+  check("the worker's seat record is taken away, as the older release left none", existsSync(seatRecord));
+  rmSync(seatRecord, { force: true });
 
   console.log("5) fresh supervisor (empty roster) answers control");
   // The crashed holder's lease key lingers until the bucket TTL (MANAGER_LEASE_TTL_MS = 10s) and

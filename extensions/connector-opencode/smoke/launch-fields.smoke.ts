@@ -3,7 +3,10 @@
  * config it renders into `OPENCODE_CONFIG_CONTENT`, the only place OpenCode learns its permission
  * rules.
  *
- * `askPermissions` swaps the launch's allow-everything rules for T3 Code's approval-required ones:
+ * Without `askPermissions` a launch writes no rule for any tool, only the mark the plugin finds the
+ * person's rules by (`smoke:opencode-permission-rules` grades what it does with them).
+ *
+ * `askPermissions` writes T3 Code's approval-required rules instead:
  * every tool asks, except the ones T3 always allows and the agent's own `cotal_*` tools, and reading
  * an `.env` file asks. OpenCode applies the last rule that matches, so the catch-all must come first.
  *
@@ -17,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LAUNCH_MATERIAL_ENV, discardLaunchMaterial, readLaunchMaterial } from "@cotal-ai/core";
 import { opencodeConnector } from "../src/extension.js";
+import { RULES_END } from "../src/permission-rules.js";
 
 let pass = 0;
 let fail = 0;
@@ -44,8 +48,10 @@ const refusalFor = (extra: Record<string, unknown>): string | null => {
   }
 };
 
-check("control:a launch without askPermissions allows every tool", config({}).permission === "allow", config({}).permission);
-check("control:askPermissions false allows every tool", config({ askPermissions: false }).permission === "allow");
+const mark = JSON.stringify({ [RULES_END]: "allow" });
+check("control:a launch without askPermissions writes no rule for a tool, so none of the person's loses to it",
+  JSON.stringify(config({}).permission) === mark, config({}).permission);
+check("control:askPermissions false is the same", JSON.stringify(config({ askPermissions: false }).permission) === mark);
 check("supports:the connector declares askPermissions, so the Manager passes it on",
   opencodeConnector.supportsAskPermissions === true, opencodeConnector.supportsAskPermissions);
 
@@ -70,7 +76,7 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     const asking = config({ askPermissions: true, skills }).permission as Record<string, unknown>;
     check("ask:an asking launch opens the folder of the agent's chosen skills and still asks for every other folder outside the project",
       JSON.stringify(Object.entries(asking.external_directory ?? {})) === JSON.stringify([["*", "ask"], [join(dir, "links", "*"), "allow"]]) && Object.keys(asking)[0] === "*", asking);
-    check("control:chosen skills change nothing for a launch that allows every tool", config({ skills }).permission === "allow");
+    check("control:chosen skills change nothing for a launch that asks nothing", JSON.stringify(config({ skills }).permission) === mark);
     if (process.platform !== "win32") {
       const wide = config({ askPermissions: true, skills: { ...skills, dir: join(dir, "seat*") } }).permission as Record<string, unknown>;
       check("ask:a folder of links whose path would match other folders as a pattern is not opened", typeof wide === "object" && wide.external_directory === undefined, wide);

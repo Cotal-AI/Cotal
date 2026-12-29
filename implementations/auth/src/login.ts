@@ -36,7 +36,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
-import { isCredentialTransportUrl, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
+import { isCredentialTransportUrl, keptSignInKey, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
 import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl, inspectLock, keepPrivateDir } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
@@ -126,26 +126,32 @@ export function normalizeIdpUrl(idpUrl: string): string {
 
 /** Stable within an IdP, without saving the provider's raw subject in conversation records. */
 export function conversationAccountKey(idp: string, subject: string | undefined): string | undefined {
-  return subject ? createHash("sha256").update(JSON.stringify([normalizeIdpUrl(idp), subject])).digest("hex") : undefined;
+  return subject ? keptSignInKey(normalizeIdpUrl(idp), subject) : undefined;
 }
 
 interface OAuthError {
   error?: string;
   error_description?: string;
+  /** The answer was read, and it names no reason the way a sign-in server does. */
+  unnamed?: true;
 }
-async function oauthError(res: Response, cancel?: AbortSignal): Promise<OAuthError> {
+async function oauthError(url: string, res: Response, cancel?: AbortSignal): Promise<OAuthError> {
   try {
     const body: unknown = await res.json();
-    if (body === null || typeof body !== "object" || Array.isArray(body)) return {};
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return { unnamed: true };
     const fields = body as Record<string, unknown>;
+    // OAuth names a reason in `error`, the sign-in library beside it in `code`.
+    const named = [fields.error, fields.code].some(reason => typeof reason === "string" && reason);
     return {
-      ...(typeof fields.error === "string" ? { error: fields.error } : {}),
+      ...(typeof fields.error === "string" && fields.error ? { error: fields.error } : {}),
       ...(typeof fields.error_description === "string" ? { error_description: fields.error_description } : {}),
+      ...(named ? {} : { unnamed: true }),
     };
-  } catch {
-    // An unreadable error body is treated as "no detail", unless the caller cancelled mid-read.
+  } catch (error) {
+    // An unreadable error body is treated as "no detail", unless the caller cancelled mid-read. One that never ends is no answer.
     throwIfCancelled(cancel);
-    return {};
+    if (error instanceof DOMException && error.name === "TimeoutError") throw new IdpRequestTimeoutError(stalledBody(url));
+    return error instanceof SyntaxError ? { unnamed: true } : {};
   }
 }
 
@@ -171,7 +177,7 @@ export class IdpUnreachableError extends Error {
   readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
 }
 
-/** The HTTP request deadline elapsed before the provider sent response headers. */
+/** The HTTP request deadline elapsed before the provider's answer was complete. */
 class IdpRequestTimeoutError extends IdpUnreachableError {}
 
 /** The IdP answered a token request with a server error. */
@@ -179,6 +185,10 @@ export class IdpTokenServerError extends Error {}
 
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
+
+const NOT_COTAL = "not-cotal";
+/** Whether the address did answer a sign-in, but not the way a Cotal server does: with a redirect, another page or no such route. */
+export const isNotCotal = (error: unknown): boolean => error instanceof Error && error.cause === NOT_COTAL;
 
 /** The provider explicitly denied this device approval. */
 export class IdpDeviceApprovalDeniedError extends Error {}
@@ -258,18 +268,21 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
   }
 }
 
+const stalledBody = (url: string): string => `idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`;
+
 /** Read a JSON body under the SAME normalization as {@link idpFetch}. The request timeout can fire
  *  DURING the body read (an IdP that flushes headers then stalls or truncates the body), and that
  *  abort is raised from `res.json()` — outside idpFetch's catch — so without this it would leak a
- *  raw DOMException/parse error instead of the legible "idp request to …" sentence. */
-async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal): Promise<T> {
+ *  raw DOMException/parse error instead of the legible "idp request to …" sentence. `notJson` marks
+ *  the error for an answer that is complete and isn't JSON. */
+async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal, notJson?: typeof NOT_COTAL): Promise<T> {
   try {
     return (await res.json()) as T;
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
-      throw new IdpUnreachableError(`idp request to ${url} timed out reading the response body - the IdP flushed headers then stalled`);
-    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`);
+      throw new IdpUnreachableError(stalledBody(url));
+    throw new Error(`idp request to ${url} returned an unreadable response body: ${e instanceof Error ? e.message : String(e)}`, notJson && e instanceof SyntaxError ? { cause: notJson } : undefined);
   }
 }
 
@@ -331,15 +344,17 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
-  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message));
+  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message, { cause: NOT_COTAL }));
   if (res.status >= 500) {
     await res.body?.cancel().catch(() => {});
     throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
   }
   if (!res.ok) {
-    const e = await oauthError(res, opts.signal);
+    const e = await oauthError(`${base}/device/code`, res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
       `idp login: ${base} refused the device authorization (${e.error ?? `HTTP ${res.status}`}: ${e.error_description ?? "no detail"})`,
+      // A Cotal server has this route and names its reason. Whatever stands before it may ask to wait.
+      res.status === 404 || res.status === 405 || (e.unnamed && res.status !== 408 && res.status !== 429) ? { cause: NOT_COTAL } : undefined,
     );
   }
   const grant = await idpJson<{
@@ -349,7 +364,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     verification_uri_complete: string;
     expires_in: number;
     interval: number;
-  }>(`${base}/device/code`, res, opts.signal);
+  }>(`${base}/device/code`, res, opts.signal, NOT_COTAL);
   // The WHOLE grant is shape-checked before anything is shown or polled — the timing fields
   // especially: a malicious IdP handing back `interval: "abc"` or a non-finite/absurd
   // `expires_in` would otherwise turn the poll loop into a tight (setTimeout coerces garbage to
@@ -357,14 +372,14 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   // is not a sane grant — refuse, don't clamp.
   const sane = (v: unknown, max: number): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= max;
   if (
-    typeof grant.device_code !== "string" || !grant.device_code ||
+    !grant || typeof grant.device_code !== "string" || !grant.device_code ||
     typeof grant.user_code !== "string" || !grant.user_code ||
     typeof grant.verification_uri !== "string" || !grant.verification_uri ||
     typeof grant.verification_uri_complete !== "string" || !grant.verification_uri_complete ||
     !sane(grant.expires_in, 86_400) ||
     (grant.interval !== undefined && !sane(grant.interval, 300))
   )
-    throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`);
+    throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`, { cause: NOT_COTAL });
   const retry = opts.migrationFrom === undefined ? "repeat your original login command with the same provider and options" : `run \`cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}\` again`;
   const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - ${retry}`;
   // The code's lifetime runs from the grant, so a prompt that never settles fails the login at
@@ -394,6 +409,12 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   // still unreachable then, that is the refusal, not an expiry the person could not have caused.
   let intervalSec = Math.max(1, grant.interval || 5);
   let unanswered: IdpUnreachableError | undefined;
+  const noAnswer = (error: unknown): void => {
+    if (!(error instanceof IdpUnreachableError)) throw error;
+    // RFC 8628 §3.5 requires slower polling after a connection timeout.
+    if (error instanceof IdpRequestTimeoutError) intervalSec *= 2;
+    unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${error.message}`);
+  };
   for (;;) {
     const remaining = Math.max(0, deadline - Date.now());
     const interval = intervalSec * 1000;
@@ -412,13 +433,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
           client_id: opts.clientId,
         }),
       }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
-    } catch (e) {
-      if (!(e instanceof IdpUnreachableError)) throw e;
-      // RFC 8628 §3.5 requires slower polling after a connection timeout.
-      if (e instanceof IdpRequestTimeoutError) intervalSec *= 2;
-      unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
-      continue;
-    }
+    } catch (error) { noAnswer(error); continue; }
     await refuseRedirect(poll, `${base}/device/token`);
     if (poll.status >= 500) {
       await poll.body?.cancel().catch(() => {});
@@ -433,12 +448,12 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       continue;
     }
     if (poll.ok) {
-      const tok = await idpJson<{ access_token: string; expires_in: number }>(`${base}/device/token`, poll, opts.signal);
+      const tok = await idpJson<{ access_token: string; expires_in: number } | null>(`${base}/device/token`, poll, opts.signal);
       // Bound the session lifetime like the device grant's timing fields above (finite, positive,
       // not past a year). `expiresAt` is advisory only — the server is the revocation authority —
       // so this is a legibility/symmetry guard, not a security boundary: it refuses a hostile
       // `expires_in: 1e12` rather than caching it and printing "Session cached … until <year 33000>".
-      if (typeof tok.access_token !== "string" || !tok.access_token || !sane(tok.expires_in, 31_536_000))
+      if (!tok || typeof tok.access_token !== "string" || !tok.access_token || !sane(tok.expires_in, 31_536_000))
         throw new Error(`idp login: ${base} returned a malformed token response`);
       // Defense-in-depth for the revocation model: we cache the OPAQUE session handle precisely so
       // that IdP revocation bites at the next /token fetch. A JWT outlives its session, so if a
@@ -448,7 +463,9 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
         throw new Error(`idp login: ${base} returned a JWT as the device access token - the session token must be an opaque revocable handle, refusing to cache it; re-run \`cotal login\` after fixing the IdP`);
       return { token: tok.access_token, expiresAt: Math.floor(Date.now() / 1000) + tok.expires_in };
     }
-    const e = await oauthError(poll, opts.signal);
+    let e: OAuthError;
+    try { e = await oauthError(`${base}/device/token`, poll, opts.signal); }
+    catch (error) { noAnswer(error); continue; }
     if (e.error === "authorization_pending") continue;
     if (e.error === "slow_down") {
       intervalSec += 5;
@@ -949,6 +966,27 @@ export function prepareIdpSpaceCatalogs(opts: PrepareCatalogOpts): Promise<AuthS
   return work;
 }
 
+async function proveLegacyCatalogSignIn(idpUrl: string, session: IdpSession) {
+  try {
+    const token = await fetchIdpJwtResponse(idpUrl, session.token);
+    let claims: ReturnType<typeof decodeJwt>;
+    try { claims = decodeJwt(token.jwt); }
+    catch { throw new Error(`idp session: ${idpUrl} returned a token that is not a decodable JWT - run \`${loginRecoveryCommand(idpUrl)}\` again`); }
+    const { iss, sub } = claims;
+    if (typeof sub !== "string" || !sub)
+      throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
+    return { ok: true as const, iss, sub, link: token.response.headers.get("link") };
+  } catch (error) {
+    // A report without a proved owner never reaches the catalog consumer.
+    return { ok: false as const, failure: {
+      account: { idpUrl, issuer: new URL(idpUrl).origin, sub: "", ownerKey: "" },
+      state: "failed",
+      error: error instanceof Error ? error.message : String(error),
+      ...(error instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
+    } satisfies AuthSpaceCatalogResult };
+  }
+}
+
 async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<AuthSpaceCatalogResult[]> {
   const requested = opts.idpUrl ? normalizeIdpUrl(opts.idpUrl) : undefined;
   // No account means no catalog work. Do not create a control directory just to lock an empty
@@ -976,13 +1014,11 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       // Signed out by another process since the lock was taken, for example while an account before this one was refreshed.
       if (!session) { if (requested) throw signedOut(); continue; }
       if (!session.sub) {
-        const tokenResult = await fetchIdpJwtResponse(idpUrl, session.token);
-        const claims = decodeJwt(tokenResult.jwt);
-        if (typeof claims.sub !== "string" || !claims.sub)
-          throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
-        session = { ...session, sub: claims.sub };
+        const proof = await proveLegacyCatalogSignIn(idpUrl, session);
+        if (!proof.ok) { results.push(proof.failure); continue; }
+        session = { ...session, sub: proof.sub };
         saveIdpSession(opts.dir, idpUrl, session);
-        saveCatalogAdvertisement(opts.dir, idpUrl, claims.iss, claims.sub, tokenResult.response.headers.get("link"));
+        saveCatalogAdvertisement(opts.dir, idpUrl, proof.iss, proof.sub, proof.link);
         file = readCatalogsFile(opts.dir);
       }
       const sub = session.sub;
@@ -997,14 +1033,16 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       };
       try {
         const advertisementFresh = typeof state.advertisementCheckedAt === "string" && Date.now() - Date.parse(state.advertisementCheckedAt) < CATALOG_FRESH_MS;
-        if (!state.advertised || (!state.catalogUrl && (opts.force || !advertisementFresh))) {
+        const ask = !state.advertised || (!state.catalogUrl && (opts.force || !advertisementFresh));
+        if (ask) {
           state = await discoverAdvertisement(state, session);
           file.accounts[key] = state;
           changed = true;
         }
         const catalogUrl = state.catalogUrl;
         if (!catalogUrl) {
-          if (state.failing) {
+          // Only an answer ends an outage. A command that didn't ask leaves the mark, so the next one stays quiet.
+          if (ask && state.failing) {
             state = { ...state, failing: undefined };
             file.accounts[key] = state;
             changed = true;
@@ -1116,7 +1154,7 @@ export function hasIdpSpaceCatalog(dir: string, idpUrl: string, sub: string): bo
 /** Revoke the session server-side (sign out). A 401 back means the session is already dead —
  *  the goal state, treated as success; any other failure is thrown because a still-live
  *  server-side session is a real leak the operator must hear about. */
-export async function revokeIdpSession(idpUrl: string, sessionToken: string): Promise<void> {
+export async function revokeIdpSession(idpUrl: string, sessionToken: string, cancel?: AbortSignal): Promise<void> {
   const base = normalizeIdpUrl(idpUrl);
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
@@ -1124,7 +1162,7 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
     redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
-  });
+  }, cancel);
   if (!res.ok && res.status !== 401) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);
@@ -1136,7 +1174,7 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
 // the directory (`homeCotalDir()`); nothing here discovers paths ambiently. One file, all IdPs,
 // keyed by normalized base URL; 0700 dir / 0600 file via core's secret-file helpers.
 
-const SESSIONS_FILE = "idp-sessions.json";
+export const SESSIONS_FILE = "idp-sessions.json";
 const SESSIONS_VER = 1;
 
 interface SessionsFile {

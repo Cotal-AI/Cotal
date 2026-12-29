@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
@@ -238,7 +239,7 @@ test('helper exit diagnostics retain only 200 private-safe run summaries and pre
   let failWrite = false;
   runInNewContext(source.slice(start, end), {
     process: { on: (event: string, handler: (code: number) => void) => { assert.equal(event, 'exit'); exit = handler; } },
-    directory: 'handover', mode: 'prepare', lastStep: 'request:daemon-stop:true',
+    directory: 'handover', mode: 'finish', lastStep: 'outcome:0', checkedMs: 1234, performance: { now: () => 5678.9 },
     join: (directory: string, name: string) => `${directory}/${name}`,
     existsSync: () => true, readFileSync: () => log,
     writeFileSync: (path: string, text: string) => { if (failWrite) throw new Error('read-only diagnostic file'); assert.equal(path, 'handover/helper.log'); log = text; writes++; },
@@ -248,10 +249,56 @@ test('helper exit diagnostics retain only 200 private-safe run summaries and pre
   const rows = log.trimEnd().split('\n').map(line => JSON.parse(line));
   assert.equal(rows.length, 200);
   assert.equal(rows[0].code, 51);
-  assert.deepEqual(rows.at(-1), { mode: 'prepare', code: 13, step: 'request:daemon-stop:true' });
+  assert.deepEqual(rows.at(-1), { mode: 'finish', code: 13, step: 'outcome:0', ms: 5679, checkedMs: 1234 });
   assert.equal(writes, 1);
   failWrite = true;
   assert.doesNotThrow(() => exit!(13));
+});
+
+test('setup compares every new file with the list, four at a time, and the first problem ends it', async () => {
+  const source = readText('service-update.mjs');
+  const start = source.indexOf('async function checkFiles('), end = source.indexOf('async function finish(', start);
+  assert.ok(start > 0 && end > start);
+  assert.match(source.slice(end), /\n    await checkFiles\(manifest\.files\);\n/, 'the last step uses it');
+  const sha256 = (path: string) => createHash('sha256').update(path).digest('hex');
+  const list = Array.from({ length: 40 }, (_, i) => ({ path: `dist/${i}.js`, sha256: sha256(`dist/${i}.js`) }));
+  /** Runs the shipped function. A file holds its own path, except where `content` says something else. */
+  async function run(files: unknown[], content: Record<string, string> = {}, clock = () => 0) {
+    const read: string[] = [];
+    let open = 0, most = 0;
+    const checkFiles = runInNewContext(`let checkedMs;\n${source.slice(start, end)}\ncheckFiles;`, {
+      createHash, Date: { now: clock }, root: 'C:/Cotal', join: (...parts: string[]) => parts.join('/'),
+      readFile: async (path: string) => {
+        const name = path.slice('C:/Cotal/runtime/'.length);
+        read.push(name); most = Math.max(most, ++open);
+        await new Promise(resolve => setTimeout(resolve, 1));
+        open--;
+        return Buffer.from(content[name] ?? name);
+      },
+    }) as (files: unknown[]) => Promise<void>;
+    const problem = await checkFiles(files).then(() => undefined, (error: Error) => error.message);
+    // Reads that had begun may end; no other one may begin.
+    const began = read.length;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(read.length, began, 'nothing is read after the answer');
+    return { problem, read, most };
+  }
+  const all = await run(list);
+  assert.deepEqual([all.problem, all.most, [...all.read].sort()], [undefined, 4, list.map(file => file.path).sort()]);
+  assert.deepEqual((await run(list.slice(0, 2))).read, ['dist/0.js', 'dist/1.js'], 'a list shorter than four');
+  const last = await run(list, { 'dist/39.js': 'cut off' });
+  assert.equal(last.problem, 'The replacement runtime is incomplete at dist/39.js. Run the installer again.');
+  const early = await run(list, { 'dist/3.js': 'cut off' });
+  assert.equal(early.problem, 'The replacement runtime is incomplete at dist/3.js. Run the installer again.');
+  assert.ok(early.read.length <= 8, `${early.read.length} files were read`);
+  for (const wrong of [{ path: '../cotal.js', sha256: sha256('a') }, { path: 'dist\\..\\..\\a.js', sha256: sha256('a') }, { path: 5, sha256: sha256('a') }, { path: 'a.js', sha256: 'short' }]) {
+    const refused = await run([wrong]);
+    assert.deepEqual([refused.problem, refused.read], ['The replacement runtime inventory contains an invalid path or digest.', []]);
+  }
+  let now = 0;
+  const slow = await run(list, {}, () => now += 5_000);
+  assert.equal(slow.problem, 'Checking the new files took longer than 2 minutes. Run the installer again.');
+  assert.ok(slow.read.length > 4 && slow.read.length < list.length, `${slow.read.length} files were read`);
 });
 
 test('setup inventory skips service bookkeeping and names any other file that disappears', () => {
@@ -395,8 +442,11 @@ test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
   // The program behind the question about Full access is given to the same job. This holds the order in the source, not that Windows takes it.
   assert.match(readText('../src/full_access.rs'), /\.spawn\(\)[^\n]*\n[^\n]*map_err[^\n]*\n *#\[cfg\(windows\)\]\n *app::bridge_job::adopt\(program\.pid\(\)\);\n[\s\S]*frame\(&mut says\)/);
-  const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
+  // The program that gets the request: one that was loaded before, or one that starts now.
+  const spawn = app.indexOf('let Bridge { mut events, mut child } = match waiting {');
   const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
+  const started = app.indexOf('command.args(bridge_words(&runtime)).spawn()', spawn);
+  assert.ok(started > spawn && started < adopt);
   const contained = app.indexOf('let (read, cancelled)', spawn);
   const installerBinding = app.indexOf('let _installer_job = {', contained);
   const installer = app.indexOf('bridge_job::installer(watch_pid)', installerBinding);

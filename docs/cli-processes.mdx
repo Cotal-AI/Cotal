@@ -638,6 +638,16 @@ without treating an option's value as another command word.
 
 ## daemon [#daemon]
 
+On Linux and Windows the service keeps a folder for Node's [module compile
+cache](https://nodejs.org/docs/latest-v22.x/api/module.html#modulenablecompilecachecachedir), so that
+later `cotal` commands don't compile the program again: `~/.cotal/compile-cache/cotal-<version>`
+(`%LOCALAPPDATA%\Cotal\compile-cache\cotal-<version>` on Windows). Only the service makes this folder. It
+keeps those of the last three versions and removes older ones. A command uses the folder only while
+nobody but your account can write to it, and on Windows only when Cotal is installed in your own
+profile. In any other case, with `COTAL_HOME` set to another folder, and on macOS, a command starts
+without it. `NODE_DISABLE_COMPILE_CACHE=1` turns it off, `NODE_COMPILE_CACHE` names a folder of your
+own instead, and you can delete the folder at any time.
+
 Daemon command discovery does not load the Manager implementation. Computer vitals sampling and
 hosted Manager registration cleanup load their Manager helpers when those operations run.
 
@@ -661,7 +671,9 @@ automatic updates.
 
 `cotal daemon status` includes an Updates section in human output and an optional `update`
 object in JSON and desktop status replies. Its fields are `current`, `latest`, `lastCheck`,
-`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. The channel is `npm` for
+`lastResult`, `nextAttempt`, `automatic`, `notify`, `failures` and `channel`. `nextAttempt` is there
+only while automatic updates are on. On Windows, `windowsPause`
+is there while an interrupted update pauses automatic updates, with that update's `version`. The channel is `npm` for
 standalone installations and `desktop` for the app's bundled runtime. Desktop runtimes keep registry
 checks, report `automatic` as false and say in `lastResult` that Cotal Desktop updates the service.
 During native service verification, status reports enabled automatic updates as on and names the
@@ -694,7 +706,7 @@ account, mode, spaces, and lifecycle IDs from the review in `reviewed`. A change
 `REVIEW_REQUIRED` with the current review before stopping agents or disconnecting spaces. A
 `fixPermissions: true` request is refused without changing file permissions. Sign-out disconnects each of
 the account's spaces on this computer while still signed in (stopping before session revocation if
-a disconnect cannot finish), and then runs the same session revocation and cached sign-in cleanup as
+a disconnect cannot finish, unless `finishHere` is sent), and then runs the same session revocation and cached sign-in cleanup as
 `cotal logout` in the daemon's login directory (`local: true` skips provider revocation and remote
 Manager deregistration). If a newer login was kept (`localLoginCleared: false`), the daemon keeps
 the saved account space records and does not mark the provider as signed out. Over the desktop
@@ -702,9 +714,15 @@ bridge, `logout` also disconnects this computer's spaces and clears login in-pro
 background service is stopped, without starting the service or
 clearing its stopped marker. When local records are damaged or unreadable, `localOnly: true`
 can clear this computer's saved sign-in without moving files or contacting the provider. An active
-sign-in or sign-out prevents another review or sign-out. An unconfirmed provider
-response keeps the local login and reports an unknown outcome. Local cleanup failures report
-partial progress. The desktop's separate disconnect action uses `service-disconnect` for each
+sign-in or sign-out prevents another review or sign-out. Without `finishHere`, an unconfirmed
+provider response keeps the local login and reports an unknown outcome. Local cleanup failures report
+partial progress. With `finishHere: true`, which the desktop app sends, the service asks the spaces and the saved
+conversations for at most 15 seconds, then the provider for at most 5, and finishes on this computer whatever they
+answer. The result says `serverRevoked: false` where the provider didn't confirm, and `unconfirmedSpaces` names the
+spaces that may still list this computer's Manager. A Manager that can't be confirmed stopped still
+keeps the sign-in. If a Manager of this sign-in may run in a space the review didn't list, and the provider didn't confirm
+either, the sign-in is cleared and the answer is `OPERATION_PARTIAL`. A service from before this field refuses it with `UNKNOWN_FIELD` and changes nothing, and
+the app asks once more without it. The desktop's separate disconnect action uses `service-disconnect` for each
 named space and reports incomplete outcomes per space without signing out. **Turn off spaces** beside an
 account sends one such request after another with that account's `provider` and the reviewed `custody`. A space
 that another account holds by then is refused with cause `DISCONNECT_ACCOUNT_CHANGED` and stays.
@@ -967,9 +985,24 @@ needs it, and asking changes nothing. It shows what was found and one button tha
 **Use this app**, **Start background service** or **Register again**. Where agents stop or file access changes, the button
 asks first and lists them. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
+On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it blocks agent app startup. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. Other folder problems still need to be fixed outside the app.
+
+On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.
+
+On Linux and Windows, when the package that the recorded service starts was removed, for example after `npm uninstall -g cotal-ai`, and the service is down and was not stopped by you,
+the bridge's `status` refusal carries `detail.programRemoved: true`. A package is removed only when nothing stands at its path, not even a link, while the runtime
+that starts it is there and the folder that held it, `node_modules` for an npm install, is still there and can be read. A missing volume, a folder that is not
+mounted yet, a path that can't be searched, a folder where the program was, a link and a package that npm is
+replacing at that moment all read as can't be told, and nothing changes then. The app moves the
+service to itself without asking, once for each time it is opened, only when nothing else about the service is wrong, no agent stops with it and no change to
+the service is running. It then says what was done and that **Remove** in Settings takes the service away again. To go back
+to the npm copy, choose **Remove**, install it again and run `cotal daemon install` from it. On Windows npm refuses to
+install Cotal beside the app, so uninstall the app first. Your choices about MCP servers, skills and updates stay as they were,
+because the move writes only the service's unit or task and its record. Otherwise the card with **Use this app** stays. The plan's step carries `removed: true`
+for such a service. On macOS, Repair asks before moving a service. The plan still marks a program that is not found as one to move by hand, with your yes, as it does for a copy on an ejected disk image.
 When the daemon does not answer, desktop status and watch use the local service receipt to tell a
 stopped service from one that has not been set up. Start and a fix check the native service when
 you choose them.
@@ -1240,7 +1273,7 @@ reported beside it in `machineService`, for example `connected`, `disconnected`,
 changes how the space reads, and the account neither asks for its approval again nor removes it. `service-connect`
 connects it, and `service-disconnect` or turning the space off closes it.
 A host without the route reports account computers unsupported and keeps per-space behavior.
-A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud refused this computer." A rate limit says "Cotal Cloud asked this computer to wait." Each adds " Running agents keep running." while a space on this computer is connected, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
+A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud answered with an error." A rate limit says "Cotal Cloud asked this computer to wait." For another server, the sentence names its address, for example "Can't reach cotal.example.com." Each adds " Running agents keep running." while a space of that account is connected on this computer, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
 Status names the holding account's sign-in address when the retained identity is known.
 The app's space row does not show that address. It says "This space is set up under another
@@ -1382,7 +1415,7 @@ with a fresh `.invalid.<number>` suffix, opens with defaults, and reports the sa
 Recovery leaves Open at login unchanged until the person chooses that setting explicitly.
 On Windows, Open at login applies only to the current user, even when the desktop app runs as an administrator.
 Its window has three pages, **Home**, **Agent apps** and **Settings**, which open at any time. On a new computer
-Home offers **Sign in**, and **Use another Cotal host** for a custom one. Signing in sets up the background
+Home offers **Sign in**, and **Use another server** for a custom one. Signing in sets up the background
 service and opens browser approval. Home then lists the account's spaces, each with a switch. Turning one on runs the setup below for
 it, with its steps on that space's row, and turning it off disconnects it. A connection link shows a sign-in for its
 host and marks its space without starting anything. The app reports This computer is connected only with an

@@ -1,12 +1,61 @@
 # Upgrading a running deployment
 
-## The file permission of a helper
+## A store of your own for large files
+
+`uploads` of an `ArtifactStore` from `@cotal-ai/core` now has `holdsBlock(digest, uploadId, index)`. It resolves `true` while that block of that upload is stored, and it has to read where the store writes, never a copy that may be behind.
+When another file service held the space in between, the file service asks it before it goes on with an upload and before it commits one.
+A store of your own that has `uploads` no longer compiles without it. In plain JavaScript the file service refuses to go on with such an upload. A store without `uploads` needs no change.
+
+## Files in a space that `cotal up` starts
+
+A new start of an authenticated space now also serves files, without `--serve artifacts`. A space that already runs does not change until you run `cotal down` and then `cotal up`.
+No agent gets a new permission from this: only an agent that holds `artifacts` or `artifacts-read` can use files.
+To keep a space without files, start it with `cotal up --serve none`. That choice also holds for later starts.
+A space that cannot serve files, because its nats-server is older than 2.12.6 or its folder holds no system signing seed, starts as before. `cotal up` says why files are off.
+If you started a space with `--serve artifacts` in an earlier release and want such a start to fail instead, run `cotal down` and then `cotal up --serve artifacts` once.
+
+## Write access to the Cotal folder on Windows
+
+If another account or a company group can write to `%LOCALAPPDATA%\Cotal`, Cotal leaves the folder as it is and shows the repair command when it refuses to save the space list or selection, skills or their settings, trusted projects, prepared spaces, remembered chats, or other protected records. Other writers still remove grants to Everyone, Authenticated Users and Users when they secure their files and folders, as before. Agents that already run go on.
+
+The PowerShell repair limits access to the folder and items that inherit its permissions. Files and folders already inside keep their own access entries.
+
+A Cotal folder that is a link or a junction is refused as well, also one that worked before. No command repairs that. Stop your agents and Cotal's background service, remove the link, move the real folder to its place, and start Cotal again.
+
+## The file permission of a new agent
 
 After the Manager and the agent's connector are updated, a helper that an agent starts with `cotal_spawn` gets that agent's file permission when its persona names no `capabilities`. Before, it got none.
-To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before.
+To start a helper without it, write `capabilities: []` in its persona. A persona that lists capabilities gets the same as before, unless it has `fileAccess: starter`, as the shipped default persona now does.
 Earlier releases did not keep an empty list when `cotal_persona` or `save: true` wrote the file, so such a persona has no list on disk. Write `capabilities: []` in it again to keep its helpers without files.
 Where a mesh refuses to hand the permission on and the helper starts with less, `cotal_spawn` says so in its answer.
 Agents that already run keep what they have. With an older Manager or an older connector the helper gets no file permission, and the start still works.
+
+The same holds for an agent that you start with `cotal spawn`: it gets your own file permission when its persona names no `capabilities`, and with the shipped default persona, which now has `fileAccess: starter`. An untouched copy of the earlier default persona is updated. An edited one stays as it is; add the line to it if you want the same.
+`cotal spawn --no-files` starts an agent without the permission. A Manager of an earlier release refuses that switch, and it ignores `fileAccess`.
+
+An agent in a [team file](manifest.mdx) gets your file permission too, when neither the team file nor its persona names `capabilities`. With `personaPermissions: include`, so does one whose persona has `fileAccess: starter` beside a list that is not empty, unless the team file lists `capabilities` for it. Write `capabilities: []` for that agent to start it without. The team keeps what it got at its start, also when your own permission is taken away later. A team that already runs keeps what it has, and this makes none of its agents stale.
+
+A helper that a [workflow](workflows.mdx) starts normally gets the file permission of the run's starter, under the same condition. The [specification](../SPEC.md#1323-the-artifacts-endpoint) has the exact rule for each kind of mesh. Write `capabilities: []` in its persona to start it without.
+
+On a space with its own sign-in, `cotal auth grant <name> --full` now also gives `artifacts`, so the person and the agents they start can send and open files. A grant from before stays as it is until you grant it again. With `--full` that adds the file permission, also when you grant again for another reason. To keep files out, name the list yourself with `--scope`.
+
+A third-party `AuthProvider` must return `kind` from `actorGrant`: `interactive` for a person's own row, `managed-agent` for an agent's. Without it, an agent that a person starts gets no file permission from that person on a mesh that runs its own sign-in. A hosted mesh does not ask the provider for it.
+
+## MCP servers from Cloud after 0.244.0
+
+Until 0.244.0 a computer accepted MCP servers from Cloud only after `cotal host mcp allow`. Now your own
+agents accept them on a computer you registered for yourself. The update says so once in its output, and
+`cotal host mcp` shows the setting at any time.
+
+- To keep them off, run `cotal host mcp deny`. If you ran it before, they stay off.
+- After a `deny`, `cotal host mcp reset` turns them on again for your own agents only. `cotal host mcp allow`
+  turns them on for every agent that a Manager starts there.
+- Where more than one account is signed in on the same computer account, no agent accepts them, even if
+  you ran `cotal host mcp allow` before. Sign the other account out with `cotal logout`, then restart the
+  agent.
+
+An agent that already runs keeps what it was started with, until you restart it. Once it was started by
+this version, a `deny` and another account that signs in also count for it at once.
 
 ## The default persona's channel access
 
@@ -64,6 +113,14 @@ client can verify the listing generation's resolve permission from its own crede
 `cotal_describe` can display the registry's command contracts without a pinned describe.
 `cotal_invoke` still requires a supported instance that answers a pinned `describe`.
 Explicit instance routes and reserved endpoints keep their direct discovery paths.
+
+## Changing the service request admission setting
+
+When a host enables service request admission, an existing connection keeps its listing and its
+recorded permissions until the caller obtains a new generation. When the host switches it off or
+returns to stock that predates it, a same-name reconnect can lose its listing or be refused if a
+listing is required; the managed endpoint rebuilds with a fresh connection name after a terminal
+close, while a client that keeps reusing the old name should open a fresh connection.
 
 ## Terminal sessions verified against the manager's signing key
 
@@ -430,6 +487,18 @@ unless you pass a mode, and then it asks nothing.
 The Manager cluster advances to revision 52. Every `status.connectors` row carries `prompts`, and
 the closed status schema of revision 51 rejects such a row. Upgrade Managers and their callers
 together.
+
+## Tool details of another person's agent
+
+An agent or signed-in chat session gets the tool inputs and results of another person's agent only
+when that agent's exact event channel is granted at every step of its starter chain, up to an
+administrator or the top of the chain. Otherwise it reads the agent's activity: messages, tool
+names, times and status. The auth callout decides this at each connection, so an agent keeps what
+it has until it reconnects. No start is refused and no stored grant changes.
+
+For user-auth spaces, update and restart the auth callout. If an agent should have the details and
+shows only activity, grant the exact event channel to its starter and to any non-administrator
+starters above it. `cotal actor list` marks such a channel `(activity only)`.
 
 ## Participant payload history after 0.168.0
 

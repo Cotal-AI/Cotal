@@ -39,6 +39,7 @@ import { clearUpload, currentGeneration, endedRow, inOtherStore, LATE_ARRIVAL_MS
 import { ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
 import type { DirectObjects } from "./artifact-direct-objects.js";
 import type { DigestLocks } from "./artifact-verbs.js";
+import type { SweepDeps } from "./artifact-sweep.js";
 
 export interface DirectSweepDeps {
   objects: DirectObjects;
@@ -51,6 +52,8 @@ export interface DirectSweepDeps {
   fence: (what: string) => void;
   now: number;
   log: (line: string) => void;
+  /** Whether what this lifecycle holds ends now: its open uploads are failed without waiting for their time. */
+  over?: SweepDeps["over"];
   /** Ordered test barriers, awaited at named points. Absent in a running daemon. */
   hold?: (point: "claimed" | "rows-scanned" | "before-object-delete", digest: string) => Promise<void>;
   /** A smaller {@link STRAY_BATCH}, for a test. Absent in a running daemon. */
@@ -184,7 +187,7 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
       if ((await deps.locks.ifFree(row.digest, () => publish({ ...clearing, clearsLater: true, hold: deps.publishHold }, callerOf(row), id, guard))) === undefined) continue;
       await clear();
       report.reconciled++;
-    } else if ((row.state === "open" || row.state === "finalizing") && deps.now >= row.deadline + RECOVERY_WINDOW_MS) {
+    } else if ((row.state === "open" || row.state === "finalizing") && (deps.now >= row.deadline + RECOVERY_WINDOW_MS || await deps.over?.(callerOf(row)))) {
       const r = await deps.index.upload(id);
       if (r.value !== undefined && (r.value.state === "open" || r.value.state === "finalizing")
         && (await deps.index.writeUpload(id, r, { ...r.value, state: "failed", endedAt: deps.now, left: true }, guard, "expiring the upload")) !== undefined) {

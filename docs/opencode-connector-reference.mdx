@@ -11,8 +11,8 @@ An attached OpenCode TUI uses the session that the plugin drives.
 
 ## Shared headless hosts
 
-The experimental `withSharedOpenCode` entry lets an embedded Linux Manager use one
-OpenCode 2 server for a group of headless seats. The host owns the server, its storage
+The opt-in, experimental `withSharedOpenCode` entry lets an embedded Linux Manager use one
+OpenCode 2.4.3, 2.5.1, or 2.6.7 server for a group of headless seats. The host owns the server, its storage
 and the allowed working directories. Each seat keeps its own mesh connection. Native
 tools and events reach a seat through its working directory and original session ID.
 
@@ -168,10 +168,10 @@ read, so a connected chat does not serve `checkpoints`, `tasks`, `settings`, `ac
 Hooks do not apply here either, as for a Manager seat. It offers no MCP, extension, setting or rule change: each would change what every session of
 the person's OpenCode shares, or replace a ruleset the person may be editing.
 
-OpenCode 2.4.3 and 2.5.1 can reload a repaired local plugin without restarting the server. The Extensions view
-refreshes. A managed Cotal seat reattaches to its original native session and history without
-replaying the launch prompt. If the original session is missing, Cotal refuses to create a
-replacement. Cotal does not offer a plugin reload action.
+OpenCode 2.x reloads a local plugin without restarting the server when the plugin's files or your list of
+plugins change. The Extensions view of 2.4.3 and 2.5.1 refreshes. A managed Cotal seat reattaches to its
+original native session and history without replaying the launch prompt. If the original session is
+missing, Cotal refuses to create a replacement. Cotal does not offer a plugin reload action.
 
 The private server keeps the seat's location loaded while idle. If OpenCode unloads the Cotal plugin
 and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
@@ -345,6 +345,13 @@ in-process plugin does everything.
   example after its link was down for longer than the ack wait, and the broker may then
   redeliver it. Delivery stays at-least-once: see
   [Durable transport](presence-and-delivery.mdx#durable-transport).
+- **A failed turn does not repeat its messages.** OpenCode keeps a prompt it took in the session,
+  also when the model then fails. So the next prompt, whether the connector sends it or you type it,
+  tells the agent to go on where it stopped. The connector reads the session's user messages first
+  and sends in full only a message the session does not hold, as after `/new`. While the session
+  cannot be read, those messages wait and no role request is taken. An owner's command still runs.
+  On 1.x the connector tries again after 1 second, doubling to 30 seconds. On 2.x the next try comes
+  with the broker's redelivery, after one ack wait, or with a new message.
 - **An unanswered direct message gets one reminder on 2.x.** When a turn that carried a live
   direct message, role request or `@mention` ends cleanly and no `cotal_dm`, `cotal_send` or
   `cotal_anycast` call succeeded in it, the connector submits one short turn. That turn reminds the
@@ -394,17 +401,45 @@ in-process plugin does everything.
   It runs only at the agent's terminal. The agent endpoint's `commands` list leaves it out, and a
   `command` that names it ends `refused` with `failed-precondition`, because a broken link never
   delivers it and a working one would drop the connection its answer needs.
-- Spawned agents run autonomously (`permission: "allow"`) so a supervised agent never stalls on a
-  tool-approval prompt, unless the launch sets `askPermissions` (see [prompts](#prompts)).
+- Agents Cotal starts run without asking, so a supervised agent never stalls on a tool-approval
+  prompt, unless the launch sets `askPermissions`. Your `deny` rules hold (see
+  [permissions](#permissions)).
 
 The generic tool surface and the inbound-message model are shared across connectors: see
 [mcp-tools.md](mcp-tools.mdx) and [connect-claude.md](connect-claude.mdx).
 
+## Permissions
+
+OpenCode applies the last permission rule that matches a call. For an agent Cotal starts, the rules
+stand in this order:
+
+1. OpenCode's own rules.
+2. Yours, from your OpenCode config and the project's.
+3. Those your files give to one agent.
+4. The launch's `launchOptions.permission`.
+
+Cotal adds no rule that allows every tool. In the first two groups it counts an `ask` as an `allow`,
+because nobody may be there to answer. It leaves the last two as they are. So a `deny` in your config
+or the project's holds, and so do the denials OpenCode gives its helper agents: `explore` can't edit
+a file. If you want questions, start the agent with `askPermissions` (see [prompts](#prompts)).
+
+- **Everything denied.** When your last rule for all tools is `"*": "deny"`, the agent keeps
+  `cotal_inbox`, `cotal_dm`, `cotal_send` and `cotal_yield`, so it can read messages, answer, post
+  and end its turn. OpenCode's helper agents don't get these four. Any other tool, `cotal_spawn`
+  included, needs an `allow` with its name after that rule. A `deny` that names a Cotal tool, also by
+  a pattern such as `*_dm`, holds wherever it stands. In `launchOptions.permission`, `"*": "deny"`
+  leaves the tools you name there and no others.
+- **A launch with `askPermissions`** puts its own rules after yours. A tool you deny then asks, or
+  runs if it is one of the tools that don't ask.
+- **An OpenCode older than the supported versions** that doesn't hand over its rules, such as 2.x
+  before 2.0.24, gets one line in the seat's log that says so. Your denials hold there. An `ask` rule
+  waits for an answer, and `"*": "deny"` takes the four tools above too.
+
 ## Prompts
 
-A seat launches with OpenCode's `permission` set to `allow`, so it asks nothing. A launch with
-[`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules
-instead: every tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
+By default an agent asks nothing (see [permissions](#permissions)). A launch with
+[`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules: every
+tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
 agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. A file
 outside the project asks too, except in the folder of the agent's chosen skills. When the path of
 your project folder contains `*` or `?`, the files of the chosen skills ask as well, because OpenCode
@@ -438,7 +473,8 @@ subagent in the background stays open after the agent's own turn.
 ## Startup diagnostics
 
 The launcher waits 120 seconds for the plugin's session handshake and keeps poking the server throughout that window.
-The manager waits 125 seconds so a timed-out launcher can stop its server and report the failure.
+On 1.x it waits longer while the server answers its health check: until 10 seconds after the last answer, and at most 400 seconds.
+The manager waits 405 seconds so a timed-out launcher can stop its server and report the failure.
 OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks left by a first model-catalog lookup before loading the plugin.
 Cotal does not modify those locks.
 
@@ -490,13 +526,19 @@ For an explicit model pin, the connector checks the running OpenCode server's `/
 listing before joining the mesh. If that server does not list the model, launch refuses with
 the id and names both the server listing and the `opencode models --pure --verbose` CLI catalog.
 The CLI catalog alone does not prove that the server serving this session has the model.
+OpenCode 1 also refuses a model of a provider that OpenCode isn't signed in to. Run `opencode auth login`, then start the agent again.
+A provider key from your own shell, such as `GEMINI_API_KEY`, reaches an agent only when Cotal passes that name by default or
+[`spawn.env`](config-reference.mdx#launcher-variables) lists it.
 On 2.x the check reads `GET /api/model` once the server's plugins have loaded, and refuses when
 they have not loaded within 10 seconds, because the list is incomplete until then.
 OpenCode's cold server bootstrap can take longer than the generic 30-second manager check;
-the connector declares a two-minute readiness window for this check and the mesh join.
+the connector declares a longer readiness window for this check and the mesh join:
+two minutes on 2.x and 405 seconds on 1.x.
 
-On 2.x the connector also stores the pinned model, with its variant, on the session it creates, and
-on a session it continues, reopens or forks that stores none. OpenCode ends a turn on a stored model
+On 2.x the connector stores the pinned model and variant on a new session. It also restores that
+pin when it continues, reopens, or forks a session that stores no model. A plugin reload that ends
+the old setup before reattaching restores a missing pin too. If the setups overlap, the new setup
+takes over the running seat and leaves its session as it is. OpenCode ends a turn on a stored model
 that it does not list with Model unavailable, and the agent shows a model condition. The naming
 request's session stores the same model. These limits apply:
 
@@ -688,10 +730,13 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   are leaving is flushed and its open run is closed, so a reader never holds a run that never ends.
   On 2.x the connector does not follow `/new`, so only the session it launched is published.
 - **Failed turns set a presence condition.** A turn that failed reads `idle` with a `condition`, so
-  no observer reads it as a turn that finished. `condition.source` is OpenCode's own error kind,
+  no observer reads it as a turn that finished, and its workflow turn yields `blocked`, with
+  `condition.message` as the note. `condition.source` is OpenCode's own error kind,
   verbatim: the 1.x `session.error` name (`ProviderAuthError`, `APIError`, ...) or the 2.x
-  `session.execution.failed` type (`provider.auth`, ...). `condition.message` is OpenCode's message,
-  on one line and cut to 500 characters. The provider's raw response body is not relayed. Only kinds
+  `session.execution.failed` type (`provider.auth`, ...). `condition.message` is a fixed sentence
+  for the code, with the HTTP status when OpenCode reports one. OpenCode's own message stays in its
+  session and in its log, `log/opencode.log` in OpenCode's data folder, for as long as that folder
+  exists: a managed agent's own data folder is removed when the agent is stopped or retired. Only kinds
   that name one category get a specific code: `ProviderAuthError` and `provider.auth` are `auth`,
   `MessageOutputLengthError` is `context`, `provider.rate-limit` is `rate_limit`,
   `provider.budget-limit` and `provider.model-budget-limit` are `budget`, `provider.invalid-request`

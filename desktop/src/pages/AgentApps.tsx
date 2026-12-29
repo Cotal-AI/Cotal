@@ -6,6 +6,8 @@ import opencode from "../../../assets/agents/opencode.svg";
 import pi from "../../../assets/agents/pi.svg";
 import { CommandLineIcon } from "@hugeicons/core-free-icons";
 import { cn } from "cn";
+import { useState } from "react";
+import { applicationName, shownAgentName } from "../agents";
 import { suggestedApp, usesUv, type AgentApp } from "../agent-apps-model";
 import { Ask } from "../components/Ask";
 import { FixCard } from "../components/FixCard";
@@ -39,7 +41,7 @@ export function AgentApps() {
         {check?.state === "failed" || !check ? <Button id="check-apps" size="sm" variant="outline" onClick={() => void app.apps.check()}>Check again</Button> : null}
       </header>
       <p className="mt-2 max-w-[60ch] text-muted-foreground">{platform === "win32"
-        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. On Windows it doesn't use the ChatGPT desktop app yet."
+        ? "Your spaces run agents in these command-line apps. If Claude Code isn't installed, Cotal uses the one inside the Claude desktop app. If Codex isn't installed, install it below. Cotal can't use the ChatGPT desktop app on Windows yet."
         : "Your spaces run agents in these command-line apps. If Claude Code or Codex isn't installed, Cotal uses the one inside the Claude or ChatGPT desktop app."}</p>
       {check && <Group label="Checking"><Row name="Agent apps" title="Looking at this computer" operation={check} /></Group>}
       {notice && (
@@ -68,14 +70,45 @@ function Logo({ item }: { item: AgentApp }) {
 }
 
 function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
-  const app = useApp(), { replace, pages, choose } = useStore(app.apps), operation = useOperation(appKey(item.name));
+  const app = useApp(), { replace, pages, choose, signedOut } = useStore(app.apps), operation = useOperation(appKey(item.name));
   useStore(app.facts);
+  const { phase } = useStore(app.service);
   // The spaces to choose from are the ones on Home at this moment.
   useStore(app.home);
   const { tone, text, copy, obstacle, note, action } = app.apps.status(item), { name, title } = item, finished = app.apps.finished(item), older = replace[name] || item.pendingCodexUpdate;
+  const [review, setReview] = useState<ReturnType<typeof app.agents.review>>();
+  const [more, setMore] = useState(false);
+  const [reviewing, setReviewing] = useState<"sign-out" | "remove">();
+  const [checkingReview, setCheckingReview] = useState(false);
+  const checked = signedOut[name];
+  const result = item.state === "signed-in" && !checked?.remaining.length ? undefined : checked;
+  const visible = app.agents.inventory();
+  const reviewed = reviewing === "remove" ? app.agents.review(applicationName(name)) : review;
+  const targets = reviewed?.agents.filter(agent => agent.application === applicationName(name) && agent.state === "running") ?? [];
+  const reviewUnreadable = !reviewed || !reviewed.available || (reviewing === "remove" && phase !== "ready")
+    || reviewed.unreadable.length > 0 || reviewed.starting.length > 0 || (reviewing === "sign-out" && targets.some(agent => !agent.lifecycleUid));
+  const leftRunning = visible?.agents.filter(agent => result?.running.some(target => target.space === agent.space && target.lifecycleUid === agent.lifecycleUid)) ?? [];
+  const installed = item.state !== "missing" && !item.desktopApp;
+  const canSignOut = item.signOut === true && installed;
+  const offerSignOut = canSignOut && item.state !== "signed-out";
+  const canUpdate = installed && item.update === true && !item.unmanaged, canRemove = installed && item.remove === true;
+  const hasMore = offerSignOut || canUpdate || canRemove;
+  const activeReview = reviewing === "remove" ? canRemove : reviewing === "sign-out" && offerSignOut;
+  const controls = `app-${name}-actions`;
+  const closeMore = () => { setMore(false); setReviewing(undefined); setReview(undefined); };
+  const askSignOut = () => {
+    setReviewing("sign-out");
+    setReview(app.agents.review(applicationName(name)));
+  };
+  const checkReview = async () => {
+    setCheckingReview(true);
+    try { if (await app.service.read() && reviewing === "sign-out") setReview(current => current && app.agents.review(applicationName(name))); }
+    finally { setCheckingReview(false); }
+  };
   const spaces = !operation && choose[name] && action?.kind === "chats" ? app.apps.spaces(item).list : [];
   const run = operation !== undefined && operation.state !== "failed", failed = operation?.state === "failed", folder = operation?.error instanceof DaemonRefusal && operation.error.detail?.recovery === "folder";
   const act = () => {
+    closeMore();
     switch (action?.kind) {
       case "install": return void app.apps.install(item);
       case "replace": return void app.apps.install(item, true);
@@ -91,9 +124,40 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
   return (
     <Row name={title} id={`app-${name}`} title={<>{title}{item.maker && <span className="ml-2 font-normal text-muted-foreground">{item.maker}</span>}</>} media={<Logo item={item} />} operation={operation}
       instead={folder && <Button size="sm" onClick={() => void app.apps.openCodexFolder(item)}>Open folder</Button> || undefined}
-      actions={action && !asks && !spaces.length && <Button size="sm" variant={first || action.kind === "sign-in" || action.kind === "replace" ? "default" : "outline"} aria-label={`${action.label}: ${title}`} onClick={act}>{action.label}</Button>}
-      below={asks ? <Ask confirm="Update Codex" harmless onConfirm={act} onCancel={() => app.apps.clear(name)}>{note ? `The older Codex is in ${note}.` : "Then this computer has one Codex again."}</Ask>
+      actions={!asks && !spaces.length && <>
+        {action && <Button key={action.kind} size="sm" variant={first || action.kind === "sign-in" || action.kind === "replace" ? "default" : "outline"} aria-label={`${action.label}: ${title}`} onClick={act}>{action.label}</Button>}
+        {hasMore && !activeReview && !operation && <Button size="sm" variant="ghost" aria-label={`More: ${title}`} aria-expanded={more} aria-controls={more ? controls : undefined} onClick={() => more ? closeMore() : setMore(true)}>More</Button>}
+        {canSignOut && !activeReview && !operation && result && (result.remaining.length > 0 || result.inventoryUnknown || result.running.length > 0) && <Button size="sm" variant="outline" onClick={() => void app.apps.signOut(item)}>Check again</Button>}
+      </>}
+      below={!operation && activeReview ? reviewUnreadable ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
+          <p className="min-w-0 flex-1 basis-56">Cotal can't confirm which agents are running, so it can't {reviewing === "remove" ? `remove ${title}` : "sign out"} yet.</p>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" disabled={checkingReview} onClick={() => void checkReview()}>{checkingReview ? "Checking…" : "Check again"}</Button>
+            <Button size="sm" variant="outline" onClick={closeMore}>Close</Button>
+          </div>
+        </div>
+        : reviewing === "remove" ? targets.length ? <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5">
+          <p className="min-w-0 flex-1 basis-56">Stop {targets.map(agent => shownAgentName(agent.name)).join(", ")} first, then remove {title}.</p>
+          <Button size="sm" variant="outline" onClick={closeMore}>Close</Button>
+        </div> : <Ask lead={`Remove ${title} from this computer?`} confirm="Remove" onConfirm={() => {
+          closeMore();
+          void app.apps.maintain(item, "remove");
+        }} onCancel={closeMore}>If {title} is open in a terminal, close it first. Your sign-in, settings and chats stay.</Ask>
+        : <Ask lead={`Sign out of ${title} on this computer?`} confirm={targets.length > 1 ? "Stop the agents and sign out" : targets.length ? "Stop the agent and sign out" : "Sign out"} onConfirm={() => {
+          closeMore();
+          void app.apps.signOut(item, targets.map(({ space, lifecycleUid }) => ({ space, lifecycleUid: lifecycleUid! })));
+        }} onCancel={closeMore}>
+          This also signs you out in your own terminal. {targets.length ? `Cotal will stop ${targets.map(agent => shownAgentName(agent.name)).join(", ")} before signing out. ` : ""}{name === "codex" ? "Sign-ins for tools you added to Codex stay. " : ""}To use another account, sign in again afterwards.
+        </Ask>
+        : asks ? <Ask confirm="Update Codex" harmless onConfirm={act} onCancel={() => app.apps.clear(name)}>{note ? `The older Codex is in ${note}.` : "Then this computer has one Codex again."}</Ask>
         : spaces.length ? <Ask lead={`Which space should your chats in ${title} use?`} choices={spaces.map(({ space, label }) => ({ value: space, label }))} confirm="Set up chats" harmless onConfirm={chosen => void app.apps.setUpChats(item, chosen)} onCancel={() => app.apps.clear(name)} />
+        : more && hasMore && !operation ? <div id={controls} role="group" aria-label={`${title} actions`} className="flex flex-wrap gap-2 rounded-lg bg-muted px-3 py-2.5" onKeyDown={event => { if (event.key === "Escape") closeMore(); }}>
+          {canUpdate && <Button size="sm" variant="outline" aria-label={`Update: ${title}`} onClick={() => { closeMore(); void app.apps.maintain(item, "update"); }}>Update</Button>}
+          {offerSignOut && <Button size="sm" variant="outline" aria-label={`Sign out: ${title}`} onClick={askSignOut}>Sign out</Button>}
+          {canRemove && <Button size="sm" variant="outline" aria-label={`Remove: ${title}`} onClick={() => setReviewing("remove")}>Remove</Button>}
+          <Button size="sm" variant="outline" onClick={closeMore}>Close</Button>
+          {canUpdate && item.removeAfterUpdate && <p className="basis-full text-muted-foreground">{title} changed since Cotal installed it. After an update here, you can also remove it.</p>}
+        </div>
         : failed && older ? <p className="text-muted-foreground break-words">The older Codex is in {older}.</p>
         : run && pages[name] ? <div className="flex flex-wrap items-center gap-3 rounded-lg bg-muted px-3 py-2.5"><p className="min-w-0 flex-1 basis-56">Your browser opened its sign-in page.</p><Button size="sm" variant="outline" onClick={() => app.apps.openPage(name)}>Open it again</Button></div>
         : blocked ? (
@@ -109,7 +173,20 @@ function AppRow({ item, first }: { item: AgentApp; first: boolean }) {
         <Mark tone={TONES[tone]!} className="mt-0.5" />
         <div className="min-w-0">
           {finished && <p className="text-foreground">{finished}</p>}
-          {[text, copy, blocked ? undefined : obstacle?.reason, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
+          {item.desktopApp && item.state === "signed-in" && <p>To sign out, use the {item.desktopApp} desktop app.</p>}
+          {result && <div role="status">
+            <p>{result.remaining.length || result.inventoryUnknown || result.running.length ? "Sign-out is incomplete." : "Signed out here."}</p>
+            {result.remaining.map(label => <p key={label}>Still signed in or unconfirmed: {label}.</p>)}
+            {result.inventoryUnknown && <p>{result.inventoryNotice ?? "Cotal couldn't confirm which agents are still running."}</p>}
+            {leftRunning.map(agent => (
+              <div key={agent.lifecycleUid} className="flex flex-wrap items-center gap-3">
+                <p className="min-w-0 flex-1 basis-56">{shownAgentName(agent.name)} is still running and may keep the sign-in it already read.</p>
+                <Button size="sm" variant="outline" aria-label={`Stop ${shownAgentName(agent.name)}`} onClick={() => void app.agents.stop(agent)}>Stop</Button>
+              </div>
+            ))}
+            {leftRunning.length < result.running.length && <p>An agent may still have the sign-in it already read. Check the agents on this computer.</p>}
+          </div>}
+          {[result && !result.remaining.length && !result.running.length && !result.inventoryUnknown ? undefined : text, copy, blocked ? undefined : obstacle?.reason, asks ? undefined : note, usesUv(item) && item.state !== "missing" && !item.unmanaged ? "Cotal uses uv to set up Hermes when you start an agent." : undefined].map(line => line && <p key={line} className="break-words">{line}</p>)}
         </div>
       </div>
     </Row>

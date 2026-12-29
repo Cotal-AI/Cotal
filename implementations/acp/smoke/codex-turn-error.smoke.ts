@@ -36,7 +36,8 @@ const dir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}acp-turn-error-`));
 process.env.COTAL_HOME = join(dir, "home");
 const space = "acpturnerror";
 const name = "codexseat";
-const usage = "You've hit your usage limit. Upgrade to Pro or try again at Nov 28th, 2026 9:00 AM.";
+/** Core's sentence for the code. The fake Codex's own text stays in the host's log. */
+const usage = "The quota is used up or a payment is due.";
 
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
@@ -124,9 +125,9 @@ try {
   ]) as { code?: number; message?: string; data?: unknown; answered?: unknown; timedOut?: true };
   console.log(`  the ACP prompt's answer: ${JSON.stringify({ code: error.code, message: error.message, data: error.data, answered: error.answered, timedOut: error.timedOut })}`);
   const condition = (error.data as { condition?: { code?: string; source?: string; message?: string } } | undefined)?.condition;
-  check("the prompt fails with Codex's own usage-limit text and its kind, not \"run failed\"",
+  check("the prompt fails with the billing sentence and Codex's kind, not \"run failed\"",
     error.code === -32603 && error.message === `${name}'s turn failed: ${usage} (usageLimitExceeded)`, { error, host: hostLog.join("").slice(-3000) });
-  check("the error's data carries the seat's condition: billing, Codex's codexErrorInfo, and its text",
+  check("the error's data carries the seat's condition: billing, Codex's codexErrorInfo, and the sentence",
     condition?.code === "billing" && condition.source === "usageLimitExceeded" && condition.message === usage, error.data);
   conn.close();
 } finally {

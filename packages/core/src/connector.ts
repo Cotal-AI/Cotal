@@ -33,9 +33,13 @@ export interface LaunchSkills {
 
 /** Identity + mesh coordinates the manager hands a connector to launch an agent. */
 export interface LaunchOpts {
+  /** Manager-owned choice for an existing seat, or permission to choose the first-run mode for a new one. */
+  claudeSeatMode?: ClaudeSeatMode | "choose-first-run";
   /** Validate options without creating launch files or changing session state. The returned spec
    * is not executable. Only set when the connector declares {@link Connector.supportsLaunchValidation}. */
   validateOnly?: boolean;
+  /** The host's durable Node executable for a seat that needs to run a package CLI directly. */
+  seatNode?: () => string;
   space: string;
   name: string;
   /** The display name the seat starts with, when `set-name` (SPEC 13.22) gave it one other than
@@ -214,7 +218,7 @@ export interface LaunchOpts {
    *  native discovery uses this intent to retain its host's per-spawn isolation policy. */
   mcpServersExclusive?: boolean;
   /** Whether this computer's user allows MCP servers from Cloud, as the Manager read it for this
-   *  launch (`cotal host mcp allow`). A connector passes saved servers from Cloud only when it is true.
+   *  launch (`cotal host mcp`). A connector passes saved servers from Cloud only when it is true.
    *  Absent for a launch with no Manager. */
   mcpFromCloud?: boolean;
   /** This launch may start in the mode where its harness asks for nothing, as the Manager decided it
@@ -261,7 +265,10 @@ export interface OnceSeat {
 
 /** What {@link Connector.needsFullAccess} is asked about. The Manager also asks before the start, when a
  *  {@link LaunchOpts.carried} conversation has no home of its own yet. */
-export type FullAccessLaunch = Pick<LaunchOpts, "cwd" | "launchOptions"> & { carried?: Omit<NonNullable<LaunchOpts["carried"]>, "home"> };
+export type ClaudeSeatMode = "structured" | "first-run-structured";
+export const CLAUDE_FIRST_RUN_NOTICE = "This agent runs without Claude Code's screen because Claude Code's first setup wasn't finished when it started. New agents get a terminal once you run claude in one and finish that setup.";
+
+export type FullAccessLaunch = Pick<LaunchOpts, "cwd" | "launchOptions" | "claudeSeatMode"> & { carried?: Omit<NonNullable<LaunchOpts["carried"]>, "home"> };
 
 /** A recipe for starting an agent as a mesh node — command, args, and extra env. */
 export interface LaunchSpec {
@@ -270,6 +277,8 @@ export interface LaunchSpec {
   env?: Record<string, string>;
   /** Run a connector-owned controller on pipes, without an attachable terminal. */
   headless?: true;
+  /** The Claude seat mode selected for this launch, retained for this same agent. */
+  claudeSeatMode?: ClaudeSeatMode;
   /** Auto-clear a one-time spawn prompt: when this text appears in the agent's
    *  early output, the runtime presses Enter once so a supervised launch stays
    *  non-interactive. Matched after stripping ANSI + whitespace (TUIs position
@@ -461,6 +470,9 @@ export interface SavedSessionInfo {
    *  is unchanged, a different one after any write to it. It stays on the Manager's host. A Manager
    *  binds a handle to it and refuses the fork when the record's revision changed since the listing. */
   revision: string;
+  /** The bytes that {@link ConnectorSessions.exportFile} writes for the session at this revision. A row without it
+   *  can't move to another computer. No listing shows it: a Manager answers it to a person who asks to send it. */
+  size?: number;
   state: "saved" | "active" | "archived" | "unknown";
 }
 
@@ -482,6 +494,18 @@ export interface SavedSessionSource {
   /** Optional exact local export approved at this revision. One-shot launch input, not a request,
    * transport payload, or retained launch field. */
   readonly snapshot?: Uint8Array;
+  /** One-shot live capture held open by the Manager until buildLaunch finishes. Never serialized. */
+  readonly snapshotFile?: LocalForkSnapshotFile;
+  /** For a session that another computer sent: the folder there, which its messages name in place of {@link cwd}. It
+   *  stays on the Manager's host. */
+  readonly recordedCwd?: string;
+}
+
+export interface LocalForkSnapshotFile {
+  /** Read with an explicit position. Closing the descriptor belongs to the Manager. */
+  readonly fd: number;
+  readonly size: number;
+  close(): void;
 }
 
 /** The host's rule for who may write a local folder: why another account could write the folder open as
@@ -490,8 +514,21 @@ export interface SavedSessionSource {
  *  Throws, with text of the same form, when it could not read that evidence. */
 export type FolderWriterCheck = (fd: number) => string | undefined;
 
-/** Largest raw snapshot carried through the local fork-source operation. */
+/** Largest raw snapshot returned inline by the local fork-source operation. */
 export const LOCAL_FORK_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
+
+/** Local file captures need room for the Manager's stage and the connector's independent copy.
+ * Bound each capture's disk footprint even when the host still has room for a larger transcript. */
+export const LOCAL_FORK_FILE_MAX_BYTES = 256 * 1024 * 1024;
+
+/** Host-only route negotiated by `fork-source`; a capture name is never a path. */
+export const LOCAL_FORK_FILE_TOKEN = /^fork-[a-f0-9]{32}$/;
+
+/** Fixed directory under the real user's home, independent of the seat's environment. */
+export const LOCAL_FORK_FILE_DIR = ".cotal-live-forks";
+
+/** Maximum UTF-8 byte length of one JSONL row verified for a local file fork. */
+export const LOCAL_FORK_ROW_MAX_BYTES = 64 * 1024 * 1024;
 
 export interface SavedSessionListOpts {
   /** The canonical directory whose sessions are listed. A connector lists only sessions recorded for
@@ -527,7 +564,34 @@ export interface ConnectorSessions {
    *  No launch or source write is allowed here. The Manager passes the captured source to the
    *  connector as one-shot launch input, with the same custody as a saved-session handle. */
   captureResume?(opts: SavedSessionListOpts & { id: string }): Promise<SavedSessionSource>;
+  /** Copy one listed session, at the store and revision it was listed at, byte for byte into an open
+   *  empty file, for a move to another computer. Reads the session in pieces and gives way to the
+   *  Manager's other work. Starts no model and changes no saved state. Rejects as {@link capture} does,
+   *  and when it can't read the session whole. */
+  exportFile?(opts: SavedSessionExportOpts): Promise<SavedSessionFile>;
+  /** Read a session file that another computer sent, whole, before anything is offered from it. Rejects one
+   *  that is not a whole session of this harness. A connector with it also launches a fork of that file: the
+   *  Manager hands it over as {@link SavedSessionSource.snapshotFile} under {@link RECEIVED_SESSION_STORE}. */
+  readReceived?(file: { fd: number; size: number; signal?: AbortSignal }): Promise<ReceivedSession>;
 }
+
+/** The store that a received session is listed at: this and the ID of its transfer. No harness has such a store. */
+export const RECEIVED_SESSION_STORE = "received:";
+
+export interface SavedSessionExportOpts extends SavedSessionCaptureOpts {
+  /** Where the bytes go: open for writing, empty and private. Closing it belongs to the Manager. */
+  fd: number;
+  /** Told how many bytes there are before the first one is written. A throw from it ends the copy. */
+  begin?: (size: number) => void;
+  signal?: AbortSignal;
+}
+
+/** The copy that {@link ConnectorSessions.exportFile} wrote: its size in bytes and its SHA-256 in hexadecimal digits. */
+export interface SavedSessionFile { size: number; sha256: string }
+
+/** What a received session file holds: the session's native id, the revision its launch checks the file against, and
+ *  the folder of the other computer that its messages name. */
+export interface ReceivedSession { sessionId: string; revision: string; recordedCwd: string }
 
 /** The listed session {@link ConnectorSessions.capture} reads. */
 export interface SavedSessionCaptureOpts extends SavedSessionListOpts {
@@ -572,7 +636,7 @@ export interface HarnessInstall {
   };
   /** The maker's documented update for each operating system. */
   readonly update?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessUpdate>>>;
-  /** The maker's documented removal for each operating system. */
+  /** The maker's documented removal or paths created by its installer, by operating system. */
   readonly remove?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessRemove>>>;
 }
 
@@ -645,6 +709,12 @@ export interface Connector extends Extension {
    *  in the way. It is no permission, and {@link launchUnavailable} still decides. */
   launchObstacle?(): LaunchObstacle | undefined;
   buildLaunch(opts: LaunchOpts): LaunchSpec;
+  /** Optional nonblocking builder for a Manager. It receives the same trusted input and honors
+   *  `validateOnly`; direct launchers still use {@link buildLaunch}. */
+  buildManagedLaunch?(opts: LaunchOpts): LaunchSpec | Promise<LaunchSpec>;
+  /** Check a dependency on the execution host before a real launch builds, reserves or accepts anything. It leaves nothing behind, and a
+   *  refusal is an {@link EpEnvelopeError} that says `not-executed`. Never used for previews. */
+  preflightLaunch?(opts: LaunchOpts, cwd: string): Promise<void>;
   /** Whether this launch starts in a mode where the harness asks for nothing, and has no terminal to
    *  show its own warning about that in. The Manager then decides whether it may, and `buildLaunch`
    *  must refuse such a launch without {@link LaunchOpts.fullAccess}. Absent: no launch does. */
@@ -668,6 +738,8 @@ export interface Connector extends Extension {
    *  one before anything is provisioned. A value other than the first is refused on a runtime that
    *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
   seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
+  /** Resolve the default for a managed launch before its permission decision. */
+  chooseClaudeSeatMode?(opts: LaunchOpts): ClaudeSeatMode | undefined;
   /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
    *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} or
    *  {@link supportsSnapshotFork} offers them; one that sets only the second forks a listed row
@@ -676,6 +748,8 @@ export interface Connector extends Extension {
   /** Can capture a process-pinned local fork source and accept its approved snapshot at launch.
    * Does not enable raw-ID resume. A closed store is listed only through {@link sessions}. */
   readonly supportsSnapshotFork?: true;
+  /** This local connector can redeem and launch an authenticated live `fork-source` file capture. */
+  readonly supportsFileSnapshotFork?: true;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and
    *  asking for `events` from one that does not FAILS LOUD in the manager rather than minting a
@@ -818,6 +892,8 @@ export interface Connector extends Extension {
    * not an application-health promise: presence still means only that the seat joined the mesh.
    */
   readonly readinessTimeoutMs?: number;
+  /** Whether to leave model-only launch validation to the harness's starting session. */
+  deferModelOnlyPreflight?(opts: ModelCatalogOpts): boolean | Promise<boolean>;
   /** One short clause telling the operator what to expect on a FOREGROUND spawn, appended to the
    *  "spawning <name> on the mesh" line. What happens next differs per harness — one opens on an
    *  interactive gate, another paints a full-screen UI after a pause — and a hint naming the wrong

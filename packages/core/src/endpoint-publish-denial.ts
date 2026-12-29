@@ -25,8 +25,14 @@
  * cancels that timer and closes the subscription without calling back, so the
  * wait would otherwise never settle (#7370).
  */
-import { PermissionViolationError, type NatsConnection } from "@nats-io/nats-core";
+import type { NatsConnection, PermissionViolationError } from "@nats-io/nats-core";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
+
+/** Whether `e` is the NATS client's permission violation. Read by name: the client ships an ES module and a
+ *  CommonJS build with a class each, and a caller may hand core a connection made with either one. */
+export function isPermissionViolation(e: unknown): e is PermissionViolationError {
+  return e instanceof Error && e.name === "PermissionViolationError";
+}
 
 /** Only a typed publish violation proves the broker did not store the message.
  * A subscription violation can come from the acknowledgment inbox after a successful publish.
@@ -38,12 +44,8 @@ export function isPublishPermissionDenied(e: unknown): boolean {
 /** The typed publish violation behind `e`, itself or its `cause`; the same proof as
  *  {@link isPublishPermissionDenied}, for a caller that also needs the denied subject. */
 export function publishViolation(e: unknown): PermissionViolationError | undefined {
-  const typed =
-    e instanceof PermissionViolationError
-      ? e
-      : (e as { cause?: unknown } | null)?.cause instanceof PermissionViolationError
-        ? ((e as { cause: PermissionViolationError }).cause)
-        : undefined;
+  const cause = (e as { cause?: unknown } | null)?.cause;
+  const typed = isPermissionViolation(e) ? e : isPermissionViolation(cause) ? cause : undefined;
   return typed?.operation === "publish" ? typed : undefined;
 }
 
@@ -83,7 +85,7 @@ export function openPublishDenialWatch(
           return;
         }
         if (s.type !== "error") continue;
-        if (s.error instanceof PermissionViolationError && s.error.subject === subject) {
+        if (isPermissionViolation(s.error) && s.error.subject === subject) {
           reject(refusal(s.error));
           return;
         }

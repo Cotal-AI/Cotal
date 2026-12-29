@@ -16,8 +16,8 @@ const endedByUpdate = (body: Request): boolean => body.op === "status-watch" || 
 
 const READS: ReadonlySet<string> = new Set(["about", "full-access", "log", "logout-review", "repair-plan", "service", "service-disconnect-review", "status", "status-watch", "update-latest", "update-policy", "update-release"]);
 /** Whether a request that this window sends leaves everything as it was. The app sorts these the same way (`changes_nothing` in lib.rs). */
-const changesNothing = ({ op, refresh, choice, auto, notify }: Request): boolean =>
-  op === "agent-apps" || op === "spaces" ? refresh !== true : READS.has(op) && choice === undefined && auto === undefined && notify === undefined;
+const changesNothing = ({ op, refresh, choice, auto, notify, check }: Request): boolean =>
+  op === "agent-apps" || op === "spaces" ? refresh !== true : op === "agent-app-sign-out" ? check === true : READS.has(op) && choice === undefined && auto === undefined && notify === undefined;
 
 /** Requests to the background service. Every one runs by itself and can be stopped by itself. */
 export class Bridge {

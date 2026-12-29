@@ -8,7 +8,7 @@ import { privateUserHome } from "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,7 +24,7 @@ const { canonicalJson, conversationSelection, eventChannel, mintLifecycleUid } =
 const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace");
 await import("@cotal-ai/auth");
 const { saveIdpSession, deleteIdpSession } = await import("../../auth/src/login.js");
-const { provisionUserApp, retireUserApp } = await import("../src/lib/app-user-identity.js");
+const { provisionUserApp, retireUserApp, retireUserAppSession } = await import("../src/lib/app-user-identity.js");
 const { appIdentity } = await import("../src/commands/app-identity.js");
 const { remoteUserEntry } = await import("../src/commands/meshes-add.js");
 
@@ -40,7 +40,7 @@ type Approval = { id: string; url: string; expiresAt: string; state: "pending" |
 let base = "", advertise: "v1" | "absent" | "old" = "v1", tamper = "";
 let authenticated = 0, issued = 0, deletes = 0;
 let failure: { status: number; body: unknown } | undefined;
-let nonJsonFailure = false;
+let nonJsonFailure = false, retirementsFail = false;
 const capAnswer = (requestId: string) => ({ v: 1, requestId, status: "refused", error: "agent-cap", cap: "agents",
   message: "server prose is not a display contract", tier: "team", limit: 50, current: 75,
   upgradeUrl: `${base}/pricing`, agentsUrl: `${base}/agents?space=fixture-id&status=offline` });
@@ -150,6 +150,7 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
     return send(status, answer);
   }
   if (req.method === "DELETE") {
+    if (retirementsFail) return send(503, {});
     deletes++;
     const exact = [...approvals.values()].find((a) => a.material?.retire.url === `${base}${req.url}`);
     assert(exact, "retirement must name one issued lifecycle");
@@ -699,6 +700,51 @@ try {
     await retireUserApp(holder.retire.dir);
     enforceNames = false;
   });
+  /** A conversation with a first approval and a second one that replaced it. The second one is ending, as after a disconnect that got no answer. */
+  const replaced = async (which: string) => {
+    const session = `session-third-${which}`, name = `third_${which}`, ask = (label = name) => provisionUserApp(target, label, session, true);
+    const issue = async (label: string) => { decide((await pendingOf(ask(label))).requestId, { approve: EMPTY }); return (await connected(ask(label))).retire.dir; };
+    const one = await issue(`${name}_before`), two = await issue(name), file = join(two, "identity.json");
+    assert.notEqual(two, one, "the second approval has a folder of its own");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), state: "retiring" }), { mode: 0o600 });
+    return { session, name, one, two, ask, issue };
+  };
+  for (const first of ["gone", "kept"] as const) await check(`the request that follows an ended second approval is found again, with the first one ${first}`, async () => {
+    const { session, one, two, ask } = await replaced(first);
+    if (first === "gone") await retireUserApp(one);
+    const before = deletes, asked = await pendingOf(ask());
+    assert.equal(deletes, before + 1, "the second approval was ended");
+    assert.equal((await pendingOf(ask())).requestId, asked.requestId, "the second connect asks for nothing new");
+    decide(asked.requestId, { approve: EMPTY });
+    const issued = await connected(ask()), again = await connected(ask());
+    assert.deepEqual([again.env.COTAL_ACTOR, again.retire.dir], [issued.env.COTAL_ACTOR, issued.retire.dir], "and its approval is used again");
+    assert.equal(issued.retire.dir, first === "gone" ? one : two);
+    await retireUserAppSession(session);
+    assert.deepEqual([one, two].filter(existsSync), []);
+  });
+  await check("a second approval whose end isn't confirmed stops the connect, and nothing new is saved", async () => {
+    const { session, one, two, ask } = await replaced("unconfirmed");
+    await retireUserApp(one);
+    const [saved, sent] = [identities().length, posts.length];
+    retirementsFail = true;
+    await assert.rejects(ask(), /this conversation's previous identity is still retiring: .*Connect again to retry it/);
+    retirementsFail = false;
+    assert.deepEqual([existsSync(one), existsSync(two), identities().length, posts.length], [false, true, saved, sent]);
+    await retireUserAppSession(session);
+    assert.equal(existsSync(two), false);
+  });
+  await check("an approval left in the folder of an ended one isn't used by a connect, and a disconnect ends it", async () => {
+    const { session, name, one, two, ask, issue } = await replaced("misplaced");
+    await retireUserApp(one);
+    await retireUserApp(two);
+    assert.equal(await issue(name), one);
+    renameSync(one, two); // Where an older version saved it.
+    const left = JSON.parse(readFileSync(join(two, "identity.json"), "utf8")), asked = await pendingOf(ask());
+    assert.notEqual(asked.requestId, left.requestId, "a connect asks for an approval of its own");
+    const before = deletes;
+    await retireUserAppSession(session);
+    assert.deepEqual([existsSync(one), existsSync(two), deletes, retiredActors.has(left.remote.material.actor)], [false, false, before + 1, true]);
+  });
   await check("a legacy retiring identity recovers matching original pins and reconnects under the same name", async () => {
     recordMesh(remoteUserEntry(SPACE, target.server, target.root, bundle(), false, false));
     const registeredTarget = await resolveTargetOrThrow({ space: SPACE });
@@ -883,7 +929,7 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
     enforceNames = false;
   });
-  assert.equal(assertions, 56);
+  assert.equal(assertions, 60);
   console.log(`conversation-approval-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { otherSpaceMessage } from "../../bin/daemon/account-state.ts";
 import { accountsHere, spaceRows, type SpaceRow } from "../src/space-rows.ts";
+import { Hidden, type Keeper } from "../src/state/hidden.ts";
 import { account, agent, CLOUD, connected, host, listed, Lost, nothingSetUp, refused, seats, settle, silent, stage, started, stoppedByYou, working, NOW, type Stage } from "./stage.ts";
 
 /** What setup says right before it switches a space on. */
@@ -23,6 +24,46 @@ const open = (context: Parameters<typeof started>[0], status?: Parameters<typeof
 test("every space of the account is on one list, in use ones first", async context => {
   const it = await open(context);
   assert.deepEqual(it.app.home.get().rows.map(item => [item.label, item.group, item.word]), [["Acme Research", "using", "Working"], ["Launch week", "other", undefined], ["The lab", "other", undefined]]);
+});
+
+/** The window's storage, as one computer keeps it between two starts of the app. */
+const storage = (saved: Record<string, string> = {}): Keeper => ({ getItem: key => saved[key] ?? null, setItem: (key, value) => { saved[key] = value; } });
+
+test("a space that is off can be hidden, and stays hidden after a restart of the app", async context => {
+  const it = await open(context), keeper = storage(), hidden = new Hidden(it.app, keeper);
+  assert.equal(hidden.has(row(it, "launch")), false);
+  hidden.hide(row(it, "launch"));
+  assert.deepEqual([hidden.has(row(it, "launch")), hidden.has(row(it, "lab")), hidden.has(row(it, "acme"))], [true, false, false]);
+  const later = new Hidden(it.app, keeper);
+  assert.deepEqual([later.has(row(it, "launch")), later.has(row(it, "lab"))], [true, false]);
+  assert.equal(later.has({ ...row(it, "launch"), provider: SELF }), false, "the same short name under another sign-in is another space");
+  assert.equal(later.has({ ...row(it, "launch"), catalogId: "another" }), false, "and so is one that was made anew");
+  later.toggle();
+  later.show(row(it, "launch"));
+  assert.deepEqual([later.has(row(it, "launch")), later.get().open, new Hidden(it.app, keeper).get().spaces], [false, false, []]);
+  assert.deepEqual(it.asked.filter(item => ["setup", "service-disconnect"].includes(item.body.op)), [], "nothing is asked of the service for it");
+});
+
+test("a hidden space that is in use here is on the list again, also after it was turned off", async context => {
+  const it = await open(context), { hidden } = it.app;
+  hidden.hide(row(it, "launch"));
+  hidden.hide(row(it, "lab"));
+  it.status = working({ account: account([connected("acme"), connected("launch")]), managers: [host("acme"), host("launch")] });
+  await it.app.service.read();
+  await settle();
+  assert.deepEqual([row(it, "launch").group, hidden.has(row(it, "launch")), hidden.has(row(it, "lab"))], ["using", false, true]);
+  it.status = working();
+  await it.app.service.read();
+  await settle();
+  assert.deepEqual([row(it, "launch").group, hidden.has(row(it, "launch")), hidden.has(row(it, "lab"))], ["other", false, true]);
+});
+
+test("hidden spaces that can't be saved are said, and a saved text that makes no sense hides nothing", async context => {
+  const it = await open(context), full = new Hidden(it.app, { getItem: () => null, setItem: () => { throw new Error("full"); } });
+  full.hide(row(it, "launch"));
+  assert.equal(full.has(row(it, "launch")), true, "it goes from the list all the same");
+  assert.match(it.app.window.get().notices.at(-1)?.text ?? "", /couldn't save which spaces are hidden/);
+  for (const text of ["{", "null", "{}", "[null, 1, {\"space\": 2}]"]) assert.deepEqual(new Hidden(it.app, storage({ "hidden-spaces": text })).get().spaces, [], text);
 });
 
 test("several spaces are added at once, each with its own progress and its own Cancel", async context => {
@@ -1127,7 +1168,7 @@ test("a list that can't be read or has gaps takes no space away, and is never ca
   it.replies.spaces = { spaces: [listed("acme", "Acme Research"), null, { space: 3 }], unreadable: 1 };
   await spaces.load(false);
   assert.deepEqual([names(), spaces.get().partial], [["Acme Research", "Launch week", "The lab"], true]);
-  assert.equal(spaces.get().notice, NOT_REFRESHED, "a plain read doesn't take back that the refresh failed");
+  assert.equal(spaces.get().notice, `${NOT_REFRESHED} Some of your spaces couldn't be read on this computer, so there may be more than these.`, "a plain read doesn't take back that the refresh failed");
   await spaces.refresh();
   assert.match(spaces.get().notice, /^Some of your spaces couldn't be read/, "a refresh of such a list says so");
   it.replies.spaces = { spaces: [listed("acme", "Acme Research")] };

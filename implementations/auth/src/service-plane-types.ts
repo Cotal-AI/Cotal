@@ -66,7 +66,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
     owner: string;
     scope: string[];
     request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest;
-  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string; attested: boolean }>;
+  }) => Promise<{ request: import("@cotal-ai/core").RemoteManagedAgentEnrollmentRequest; parent: string; attested: boolean; receiver?: import("@cotal-ai/core").SessionTransferReceiver }>;
   /** The commit of one attested enrollment (the verify door with `commit`): the attested write and nothing else. It answers the write's result or throws its refusal, which carries the attempt state. */
   commitManagedAgentEnrollment: (args: import("./managed-attested-write.js").AttestedWriteArgs) => Promise<import("./managed-attested-write.js").AttestedWriteResult>;
   /** Authorize one host-owned managed-agent terminal release preparation (#1972 phase P0/P1). */
@@ -142,6 +142,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
    *  create-only name binding and the operation and proposal reads). Trusted embedder only: the
    *  caller must authenticate the granter it passes. */
   serviceEndpointHost?: ServiceEndpointHost;
+  admitServiceRequest?: import("./service-request-admission.js").ServiceRequestAdmission;
   /** Clean close (SPEC 13.13). Rejects when the plane did not release its claim; the barrier and
    *  the remaining clients still close. */
   close(): Promise<void>;

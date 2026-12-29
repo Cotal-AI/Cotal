@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { buildExecutionLaunch } from "./execution-connector.js";
 import { removeRetainedControlRecord, writeRetainedControlRecord } from "./control-custody.js";
 import {
   SpawnRefused,
@@ -43,6 +44,7 @@ import type { RetainedAccess } from "./retained-access.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
+import { otherPerson } from "./other-person.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
@@ -526,6 +528,7 @@ async function resolveWakeLaunchSpec(
     modes: wakeEntry.launch.modes,
     skills: prepareSeatSkills({ workspaceRoot: deps.config.workspaceRoot, lifecycleUid: wakeEntry.identity.lifecycleUid, agent: wakeEntry.name, space: wakeEntry.space, choice: skillChoice }),
     launchOptions,
+    claudeSeatMode: wakeEntry.launch.seatMode,
     reopenSession: retainedSession,
     ...authority.access,
     endpoints: copyPersonaEndpoints(wakeEntry.launch.endpoints) ?? [],
@@ -538,9 +541,9 @@ async function resolveWakeLaunchSpec(
     ...deps.m["hostLaunchFields"](config, wakeEntry.launch.connector, wakeEntry.launch.shareTools, harness),
   };
   // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
-  const consent = decideLaunchConsent(launchOpts);
+  const consent = decideLaunchConsent(launchOpts, otherPerson(deps.config.remoteAuthority));
   consent.opts.fullAccess = await decideFullAccess(deps.m, connector, consent.opts, { caller: deps.caller });
-  const spec = await connector.buildLaunch(consent.opts);
+  const spec = await buildExecutionLaunch(connector, { ...consent.opts, cwd: wakeEntry.launch.cwd });
   return { ok: true as const, connector, runtime, launchOpts: { ...consent.opts, ...authority.access }, consentEnv: consent.env, spec, retainedSession, config };
 }
 
@@ -556,6 +559,7 @@ async function prepareWakeStart(
     const built = await resolveWakeLaunchSpec(deps, record, wakeEntry);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, hideWakeFile(built.error, record.sleep.sessionFile), record.sleep.sessionId);
     spec = built.spec;
+    deps.m["seatCustody"].assertPlacementAllowed();
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), ...built.consentEnv };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
     const joinedAfter = deps.m["ep"].getRoster()
@@ -693,6 +697,7 @@ async function spawnWokenProcess(
       forkSource: record.agent.launch.forkSource,
       ...(record.agent.launch.resumed ? { resumed: record.agent.launch.resumed } : {}),
       sessionId: retainedSession,
+      seatMode: wakeEntry.launch.seatMode,
     },
     ...(record.supervise || spec.sessionStatePath
       ? {

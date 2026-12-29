@@ -67,7 +67,7 @@ export interface ApprovalAuthority {
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
-  readonly availability: { resume: boolean; retirement: boolean; retirementFailures?: number; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
+  readonly availability: { resume: boolean; retirement: boolean; retirementFailures?: number; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string }; heldIssue?: Promise<void> };
   /** Serve a mesh's discovery and identities, and record it in the workspace as a signed-in mesh.
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
@@ -236,7 +236,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
         if (row.state === "denied") return send(403, { status: "denied" });
         if (row.state === "expired") return send(410, { status: "expired" });
         let status = 200;
-        if (row.state === "approved") { await issue(row, mesh); status = 201; }
+        if (row.state === "approved") { await availability.heldIssue; await issue(row, mesh); status = 201; }
         return send(status, row.material);
       }
       if (req.method === "DELETE" && route[2]) {

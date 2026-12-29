@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { appStatus, type AgentApp } from "../src/agent-apps-model.ts";
 import { failureOf } from "../src/failures.ts";
 import { DaemonRefusal } from "../src/model.ts";
-import { agent, refused, seats, settle, started, working, type Stage } from "./stage.ts";
+import { account, agent, CLOUD, refused, seats, settle, started, working, type Stage } from "./stage.ts";
 
 const app = (name: string, title: string, state: AgentApp["state"], more: Partial<AgentApp> = {}): AgentApp => ({ name, title, state, install: { source: `${name}.example` }, ...more });
 const claude = app("claude", "Claude Code", "missing"), codex = app("codex", "Codex", "missing"), pi = app("pi", "pi", "missing");
@@ -16,6 +16,49 @@ const heard = (it: Stage) => it.app.operations.get().said?.text;
 const lists = (it: Stage, from = 0) => it.sent("agent-apps").slice(from).map(body => body.refresh ? "pick up" : "read");
 const states = (it: Stage) => Object.fromEntries((it.app.apps.get().apps ?? []).map(item => [item.name, item.state]));
 const installing = (it: Stage, name: string) => it.asked.find(item => item.body.op === "agent-app-install" && item.body.name === name && !item.answered)!;
+
+test("maintenance reports the verified version and cancellation leaves another row alone", async context => {
+  const installed = { ...codex, state: "signed-in", update: true, remove: true, version: "1.0.0" } as const;
+  const it = await open(context, claude, installed), { apps, operations } = it.app;
+  it.replies["agent-app-install"] = it.replies["agent-app-update"] = undefined;
+  void apps.install(claude);
+  const update = apps.maintain(installed, "update");
+  await settle();
+  const asked = it.last("agent-app-update");
+  operations.end("app:codex");
+  await update;
+  assert.equal(asked.stopped, true);
+  assert.equal(it.state("app:claude"), "running");
+  assert.equal(said(it, "codex"), undefined);
+
+  it.replies["agent-app-update"] = { app: installed };
+  await apps.maintain(installed, "update");
+  assert.equal(said(it, "codex"), "Codex is now at version 1.0.0.");
+  const updated = { ...installed, version: "1.1.0" };
+  it.replies["agent-app-update"] = { app: updated };
+  it.replies["agent-apps"] = list(claude, updated);
+  await apps.maintain(installed, "update");
+  assert.equal(said(it, "codex"), "Codex is now at version 1.1.0.");
+  it.replies["agent-app-remove"] = { app: codex };
+  it.replies["agent-apps"] = list(claude, codex);
+  await apps.maintain(updated, "remove");
+  assert.deepEqual(it.sent("agent-app-remove"), [{ op: "agent-app-remove", name: "codex" }]);
+  assert.equal(said(it, "codex"), "Codex was removed from this computer.");
+});
+
+test("OpenCode can be updated, and neither the list nor the answer to an update offers its removal", async context => {
+  const maintained = (item: AgentApp) => ({ ...item, state: "installed", update: true, remove: true, version: "2.1.2" }) as const;
+  const opencode = maintained(app("opencode", "OpenCode", "missing")), other = maintained(codex);
+  const it = await open(context, claude, opencode, other), { apps } = it.app;
+  const offers = () => [row(it, "opencode"), row(it, "codex")].map(item => [item?.update, item?.remove]);
+  assert.deepEqual(offers(), [[true, undefined], [true, true]]);
+  const updated = { ...opencode, version: "2.1.3" };
+  it.replies["agent-app-update"] = { app: updated };
+  it.replies["agent-apps"] = list(claude, updated, other);
+  await apps.maintain(row(it, "opencode")!, "update");
+  assert.equal(said(it, "opencode"), "OpenCode is now at version 2.1.3.");
+  assert.deepEqual(offers(), [[true, undefined], [true, true]]);
+});
 
 test("three apps install at once, each on its own row, and one that is cancelled leaves the others alone", async context => {
   const it = await open(context, claude, codex, pi), { apps, operations } = it.app;
@@ -339,6 +382,70 @@ test("a sign-in that ends without one is a failure", async context => {
   it.replies["agent-apps"] = { ...list({ ...out, state: "signed-in" }), management: "local" };
   await it.app.apps.signIn(out);
   assert.equal(said(it, "claude"), "Claude Code is ready.", "without a service there is nobody to find it");
+});
+
+test("an agent app's sign-in notice belongs to the Cotal sign-in that started it", async context => {
+  const out = { ...claude, state: "signed-out" as const }, signedIn = { ...out, state: "signed-in" as const };
+  const it = await open(context, out), { apps } = it.app;
+  const person = (sub: string) => working({ account: account([], { sub }), managers: [], agents: [] });
+  await it.say(person("ada"));
+  it.replies["agent-app-sign-in"] = { app: signedIn };
+  it.replies["agent-apps"] = list(signedIn);
+  await apps.signIn(out);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await it.say(person("ada"));
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await it.say(person("bea"));
+  assert.equal(said(it, "claude"), undefined);
+  await it.say(person("ada"));
+  assert.equal(said(it, "claude"), undefined, "the former notice doesn't come back with the account");
+});
+
+test("an agent app's sign-in notice survives an account missing from one reading", async context => {
+  const out = { ...claude, state: "signed-out" as const }, signedIn = { ...out, state: "signed-in" as const };
+  const it = await open(context, out), { apps } = it.app;
+  const machineId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const other = account([], { idpUrl: "https://example.test/api/auth", sub: "guest", machineId });
+  const ada = account([], { sub: "ada", machineId });
+  const guestSession = { idpUrl: other.idpUrl, sub: "guest", mode: "account" };
+  const session = (sub: string) => ({ idpUrl: CLOUD, sub, mode: "account" });
+  const say = async (accounts: Record<string, unknown>[], sessions?: Record<string, unknown>[]) => {
+    await it.say(working({ account: { ...other, accounts, ...(sessions ? { sessions } : {}) }, managers: [], agents: [] }));
+  };
+  await say([other, { ...ada, machineId: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb" }]);
+  it.replies["agent-app-sign-in"] = { app: signedIn };
+  it.replies["agent-apps"] = list(signedIn);
+  await apps.signIn(out);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await say([other], [guestSession, session("ada")]);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await say([other]);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.", "an older service may not list sessions");
+  await say([other], [guestSession, session("ada")]);
+  assert.equal(said(it, "claude"), "Claude Code is signed in.");
+  await say([other], [guestSession, session("bea")]);
+  assert.equal(said(it, "claude"), undefined, "the sessions can name a different person even when the computer list omits their provider");
+});
+
+test("an agent app's sign-in notice ends with another person at the same sign-in service, however its address is written", async context => {
+  const out = { ...claude, state: "signed-out" as const }, signedIn = { ...out, state: "signed-in" as const }, other = "https://cloud.cotal.ai/api/auth", local = "http://127.0.0.2:4000/api/auth";
+  for (const [name, before, after, stays] of [
+    ["Cotal Cloud's other address, another person", [[CLOUD, "ada"]], [[other, "bea"]], false],
+    ["Cotal Cloud's other address, the same person", [[CLOUD, "ada"]], [[other, "ada"]], true],
+    ["one more person at the other address", [[CLOUD, "ada"]], [[CLOUD, "ada"], [other, "bea"]], true],
+    ["a service on this computer, another person", [[local, "ada"]], [[local, "bea"]], false],
+    ["a service on this computer, the same person", [[local, "ada"]], [[`${local}/`, "ada"]], true],
+  ] as const) await context.test(name, async each => {
+    const it = await open(each, out), { apps } = it.app;
+    const say = (people: readonly (readonly [string, string])[]) => it.say(working({ account: account([], { idpUrl: people[0]![0], sub: people[0]![1], sessions: people.map(([idpUrl, sub]) => ({ idpUrl, sub, mode: "account" })) }), managers: [], agents: [] }));
+    await say(before);
+    it.replies["agent-app-sign-in"] = { app: signedIn };
+    it.replies["agent-apps"] = list(signedIn);
+    await apps.signIn(out);
+    assert.equal(said(it, "claude"), "Claude Code is signed in.");
+    await say(after);
+    assert.equal(said(it, "claude"), stays ? "Claude Code is signed in." : undefined);
+  });
 });
 
 test("a sign-in right after an install says that the app is ready where the service found it", async context => {

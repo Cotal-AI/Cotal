@@ -340,3 +340,23 @@ W127's full line:
 
 W124, W125, W126, W129 and W130 are unchanged, as is every other COUNT line. EXPECTED_CELLS stays 135. Predicted:
 `linux-package-worker.smoke: 135 passed, 0 failed, 0 not reached`.
+
+### W131-W136: DNF4 from 4.20
+
+The worker takes a second DNF: `dnf` resolving to dnf-3 from a package of 4.20 or newer, the one in Enterprise Linux 10. The
+stand-in's words are the ones DNF 4.20.0 printed on AlmaLinux 10 for the updater's own questions, asked of the published
+repository on a hosted runner: an offered upgrade, an offered reinstall, and "No match for argument" with "Error: No packages
+marked for upgrade." for a locked and for an excluded version alike.
+
+| cell | setup | expected | control |
+| --- | --- | --- | --- |
+| W51 | dnf-3 from a 4.14.0 package | exit 1; failed, unsupported, check, changed no; one version read, no dnf call | W131 |
+| W131 | dnf-3 from a 4.20.0 package | installed once; four dnf calls, all with the run's own folder as logdir; no `--version`; one download into that folder with the repository's gpgcheck off | W51 |
+| W132 | a versionlock entry for cotal | refused, held, check, changed no; three dnf calls, no download | W134 |
+| W133 | `excludepkgs=cotal` | as W132 | W131 |
+| W134 | a versionlock entry for another package | as W131 | W132 |
+| W135 | STANDIN_DNF4_GONE=1: the version isn't offered under any policy | exit 1; failed, metadata, check, changed no; three dnf calls, no download | W131 |
+| W136 | W91 on dnf-3 | the administrator unit reinstalls once and ends the pause | a plain check of the same state ends none |
+
+EXPECTED_CELLS goes from 149 to 155. Predicted: `linux-package-worker.smoke: 155 passed, 0 failed, 0 not reached`, with every other
+COUNT line as at the base except W51's, whose label and one version read are new.

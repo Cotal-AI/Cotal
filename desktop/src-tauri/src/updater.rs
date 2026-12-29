@@ -60,6 +60,7 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
     let before = snapshot(&version).await?;
     if !explicit { return Ok(before); }
     // An unread policy sends nothing; the view carries it, and the window says it couldn't confirm the switch.
+    if matches!(before.install_pause, Some("paused" | "running")) { return Ok(before); }
     let Some(mode) = apply_request(before.phase, policy()) else { return Ok(before) };
     let result = request(mode).await;
     let after = snapshot(&version).await?;
@@ -67,9 +68,7 @@ pub async fn app_update_apply(app: tauri::AppHandle, explicit: bool) -> Result<U
     Ok(after)
 }
 
-/// The one way out of paused Linux installs: ask the system updater for the administrator install, which always asks for an
-/// administrator. It takes nothing from the window, so no other mode can be named through it, and it starts nothing unless the
-/// updater's own view, read first, says installs are paused.
+/// Request the administrator install for a pause, an unreadable result, or an unconfirmed run with an unknown pause answer.
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_resolve(app: tauri::AppHandle) -> Result<UpdateView, String> {
@@ -963,6 +962,7 @@ mod configured {
         }
         let activity = app.state::<Activity>();
         let replacement = activity.replace()?;
+        crate::app::end_waiting_bridge(&app);
         #[cfg(target_os = "windows")]
         let mut reason_code = None;
         #[cfg(not(target_os = "windows"))]
@@ -1042,20 +1042,22 @@ mod configured {
                     }
                 }
             }
+            // On Windows the window stays until setup shows its own, and this process ends then.
+            #[cfg(not(windows))]
             if explicit { windows(&app, true).await?; }
             let (update, bytes) = with_pending(state, |pending| {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
             crate::app::end_own_programs(&app);
             let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: (explicit && !quiet) || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
-            #[cfg(target_os = "windows")]
-            let update = {
-                let quit = activity.finish()?;
+            #[cfg(windows)]
+            let quit = activity.finish()?;
+            #[cfg(windows)]
+            {
                 receipt.reopen = !quit && (receipt.reopen || activity.take_show_request()?);
                 receipt.relaunch_pending = !quit;
                 clear_setup_result();
-                update.restart_after_install(!quit)
-            };
+            }
             {
                 // A new install starts: the outcome a window was offered belonged to an attempt that is over.
                 let mut delivery = state.delivery.lock().map_err(|_| "Desktop update result is unavailable.")?;
@@ -1067,7 +1069,18 @@ mod configured {
             // Windows setup replaces this process, so the record says the installer took over before it starts.
             let handed_off = if cfg!(target_os = "windows") { "handed-off" } else { "installing" };
             record(&app, state, |run| run.phase = handed_off.into());
+            #[cfg(not(windows))]
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
+            #[cfg(windows)]
+            let install = {
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || -> Result<(), Error> {
+                    update.verify(&bytes)?;
+                    crate::setup_start::start(&handle.package_info().name, &update.version, &bytes, !quit)?;
+                    handle.cleanup_before_exit();
+                    std::process::exit(0)
+                }).await.map_err(|error| error.to_string())?
+            };
             if let Err(error) = install {
                 receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
                 write_receipt(&app, &receipt)?;
