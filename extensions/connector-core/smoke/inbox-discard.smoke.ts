@@ -92,6 +92,17 @@ const everything = (): MeshAgent => {
 }
 
 {
+  const agent = new MeshAgent(cfg);
+  send(agent, message("held-old-time", { ts: Date.now() - HOUR }), { backlog: true });
+  send(agent, message("held-new-time"), { backlog: true });
+  const wakes = agent.inboxPending("automatic").map((i) => i.id).join();
+  const { text } = await call(agent, { discard: "history" });
+  check("a stored copy with an old sender time goes, and one with a fresh sender time stays", text.startsWith("Cleared 1 old channel post ") && waiting(agent) === "held-new-time", { text, left: waiting(agent) });
+  check("...and the one that stays waits where messages wake the session, before the discard and after it",
+    wakes === "held-new-time" && agent.inboxPending("automatic").map((i) => i.id).join() === "held-new-time", { wakes });
+}
+
+{
   const agent = everything();
   const reading = call(agent, { peek: true }), clearing = call(agent, { discard: "history" });
   replayed(agent, "arrives-later");

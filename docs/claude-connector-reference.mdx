@@ -685,9 +685,11 @@ replay with it, so the largest payload and the least expendable message arrive i
 
 `cotal_inbox` with `discard: "history"` clears the old channel posts from the inbox without showing
 them, and answers with counts. With `channel` it clears those of one channel. Old posts are those
-replayed for a join and those the broker had stored for more than five minutes when they arrived.
-The sender's own time plays no part. Direct messages, role requests, newer posts and anything that
-arrives after the call stay. The answer counts the posts that mentioned the agent separately. The
+replayed for a join and those the broker had stored for more than five minutes when they arrived,
+measured against this computer's clock. The sender's own time can't make a post old. A stored post
+with a newer sender time counts as new and stays. On a computer whose clock runs more than five
+minutes ahead, a post that has just arrived can count as old. Direct messages, role requests, newer
+posts and anything that arrives after the call stay. The answer counts the posts that mentioned the agent separately. The
 posts stay in the channel's history as long as the channel keeps them. The start card counts them
 apart: its unread line then reads `<count> new, <count> history`.
 
