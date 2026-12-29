@@ -399,7 +399,8 @@ other change. If every step is `true` or `false`, the refusal is terminal for th
 nothing, release the reservation and start again with a new spawn. A `state` that is missing or
 malformed counts as unknown. A refusal with `code: "unavailable"` answers 503. A claim, consume or
 write that did not complete leaves its step `"unknown"`, and a host with no child handoff store leaves
-every step `false`. If the first read of the run's admission fails, the door also answers 503.
+every step `false`. If the store doesn't answer the first read of the run's admission, the door also
+answers 503 (a missing or damaged admission answers 403).
 Without `commit`, the body is `{ error }` and the spawn stays reserved for this helper: ask again
 with the same `target.actor` and `target.tokenHash`, because the door refuses any other. With `commit`,
 `observationTaken` is `"unknown"`, so retry once with the same request and `lifecycleUid`. With `commit`,
