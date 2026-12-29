@@ -132,11 +132,11 @@ const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> 
   switch: "Cotal couldn’t confirm whether automatic updates are on.",
   check: "Cotal couldn’t check for updates.",
 };
-/** The system didn't allow the start, so nothing ran. Mostly nobody entered an administrator's password, but a computer that is shutting
- *  down says the same, so the sentence names no cause. */
+/** The system didn't take this start. Mostly nobody entered an administrator's password, but a start during a shutdown, or beside another
+ *  run of the same unit, can end the same way. So the sentence names no cause, and says nothing about what that other run changes. */
 const LINUX_REQUEST_REFUSED: Record<"install" | "switch" | "check", string> = {
-  install: "The update didn’t start, and nothing was changed. If the system asks for a password, it needs an administrator’s.",
-  switch: "Automatic updates weren’t changed. If the system asks for a password, it needs an administrator’s.",
+  install: "The update didn’t start. If the system asks for a password, it needs an administrator’s.",
+  switch: "This change to automatic updates didn’t start. If the system asks for a password, it needs an administrator’s.",
   check: LINUX_REQUEST_UNCONFIRMED.check,
 };
 const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
