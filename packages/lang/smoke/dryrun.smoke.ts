@@ -71,6 +71,11 @@ const realMs = Date.now() - realStart;
   ok("and the worktree they would bind", planner?.worktree === "wt-1", planner?.worktree);
   ok("and the channels they would join", JSON.stringify(planner?.joins) === '["feat-auth"]', planner?.joins);
 
+  const named = await dryRun('await spawn("reviewer", { agent: "opencode" });\nawait spawn("builder");\n', {});
+  ok("and the agent program a spawn names, where it names one",
+    JSON.stringify(named.agents) === '[{"persona":"reviewer","agent":"opencode","joins":[]},{"persona":"builder","joins":[]}]', named.agents);
+  ok("and the printed plan shows that program", /^ {2}reviewer {3}agent opencode$/m.test(renderReport(named)) && /^ {2}builder$/m.test(renderReport(named)), renderReport(named));
+
   // The point of the feature: a run that stops for a person at 3am is a fact worth having first.
   ok("it lists the checkpoints a person would face", report.checkpoints.length === 1, report.checkpoints);
   const cp = report.checkpoints[0];
