@@ -1,0 +1,3 @@
+# Claude Code's questions on the seat without a terminal: in plan the agent still reads and answers Cotal messages, every other
+# tool, reason, source and mode asks the owner, and the roster names the tool that waits, never its input.
+smoke:claude-structured-questions

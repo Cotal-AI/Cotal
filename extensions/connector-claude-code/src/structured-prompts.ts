@@ -1,13 +1,32 @@
-import type { PromptContent } from "@cotal-ai/core";
+import { reportedCondition, type PromptContent } from "@cotal-ai/core";
 import type { MeshAgent, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
 import { answeredInput, questionContent, submitted } from "./question-prompt.js";
+import { readMode } from "./structured-launch.js";
 import { record, type ClaudeStructuredTransport } from "./structured-transport.js";
 
 const DENIED = "Permission denied by the seat owner.";
 const WAITING_MAX = 32;
 const USED_MAX = 4096;
 type Frame = Record<string, unknown>;
-type Hold = { prompt: PromptHold; toolId: string; handed: boolean; allow?: boolean };
+type Hold = { prompt: PromptHold; tool: string; toolId: string; handed: boolean; allow?: boolean };
+
+const COTAL_TOOL = "mcp__cotal__";
+/** The Cotal tools that run without a question in "plan". There Claude Code asks for every tool that may change something, also for the ones
+ *  the launch allows. These read, answer, or change only what the agent itself listens to. Any other tool asks, one added later too. */
+export const PLAN_TOOLS: ReadonlySet<string> = new Set([
+  "cotal_inbox", "cotal_roster", "cotal_overview", "cotal_orientation", "cotal_docs", "cotal_channels", "cotal_channel_info", "cotal_personas",
+  "cotal_endpoints", "cotal_describe", "cotal_connection_status",
+  "cotal_send", "cotal_dm", "cotal_anycast", "cotal_status", "cotal_yield",
+  "cotal_join", "cotal_leave", "cotal_channel_mode",
+]);
+
+/** Whether Claude Code asks about one of {@link PLAN_TOOLS} only because of its mode. A person's own rule is another reason, and a project's
+ *  own server of the same name has another source. A reason or source this version doesn't know is a question too. */
+function asksForItsMode(request: Frame | undefined): boolean {
+  const server = record(request?.mcp_server), tool = request?.tool_name;
+  return request?.subtype === "can_use_tool" && request.decision_reason_type === "mode" && server?.name === "cotal" && server.source === "dynamic"
+    && typeof tool === "string" && tool.startsWith(COTAL_TOOL) && PLAN_TOOLS.has(tool.slice(COTAL_TOOL.length));
+}
 
 function contentFor(tool: string, input: Frame, toolId: string): PromptContent | undefined {
   if (tool === "ExitPlanMode" || tool === "EnterPlanMode") return undefined;
@@ -28,6 +47,10 @@ function contentFor(tool: string, input: Frame, toolId: string): PromptContent |
 export class StructuredPrompts {
   private readonly open = new Map<string, Hold>();
   private readonly used = new Set<string>();
+  /** Requests that wait to hear which mode Claude Code is in. */
+  private readonly looking = new Set<string>();
+  /** The tool the roster says this seat waits for. */
+  private shown?: string;
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport, private readonly fatal: () => void) {}
 
@@ -37,9 +60,20 @@ export class StructuredPrompts {
     if (this.used.size >= USED_MAX) { this.fatal(); return; }
     this.used.add(id);
     const request = record(frame.request);
+    const input = record(request?.input);
+    if (!active || !input || !asksForItsMode(request)) { this.ask(id, request, input, active); return; }
+    // The request names its mode as the reason and doesn't say which mode that is.
+    this.looking.add(id);
+    void this.transport.ask({ subtype: "initialize" }).catch(() => undefined).then((reply) => {
+      if (!this.looking.delete(id)) return;
+      if (readMode(reply?.current_permission_mode) === "plan") void this.reply(id, true, input).catch(this.fatal);
+      else this.ask(id, request, input, true);
+    });
+  }
+
+  private ask(id: string, request: Frame | undefined, input: Frame | undefined, active: boolean): void {
     const tool = request?.tool_name;
     const toolId = request?.tool_use_id;
-    const input = record(request?.input);
     const desk = this.agent.prompts;
     const content = active && request?.subtype === "can_use_tool" && typeof tool === "string" && typeof toolId === "string" && input
       ? contentFor(tool, input, toolId) : undefined;
@@ -60,26 +94,42 @@ export class StructuredPrompts {
           const allow = decision(verdict);
           hold.handed = true;
           hold.allow = allow;
+          this.showWaiting();
           await this.reply(id, allow, tool === "AskUserQuestion" && allow ? answeredInput(input, verdict.values) : input);
           return { kind: "delivered" };
         },
         end: ({ attempted }) => {
           const hold = this.open.get(id);
           this.open.delete(id);
+          this.showWaiting();
           if (hold && !attempted) void this.reply(id, false).catch(this.fatal);
         },
       });
-      this.open.set(id, { prompt, toolId, handed: false });
+      this.open.set(id, { prompt, tool, toolId, handed: false });
     } catch {
       void this.reply(id, false).catch(this.fatal);
+      return;
     }
+    this.showWaiting();
+  }
+
+  /** Everyone in the space reads presence, so it names the tool that waits for an answer and never its input. A turn that goes on is `working`
+   *  again: from `waiting`, its end would not count as the end of a turn. */
+  private showWaiting(): void {
+    const tool = [...this.open.values()].find((hold) => !hold.handed)?.tool;
+    if (tool === this.shown) return;
+    this.shown = tool;
+    void this.agent.setStatus(tool ? "waiting" : "working", tool).catch(() => {});
+    if (tool) void this.agent.setCondition(reportedCondition(tool === "AskUserQuestion" ? "input" : "approval", { source: "can_use_tool" })).catch(() => {});
   }
 
   cancel(id: unknown): void {
     if (typeof id !== "string") return;
+    this.looking.delete(id);
     const hold = this.open.get(id);
     this.open.delete(id);
     hold?.prompt.settle({ kind: "withdrawn" });
+    this.showWaiting();
   }
 
   observed(frame: Frame): void {
@@ -98,7 +148,7 @@ export class StructuredPrompts {
   }
 
   finish(): void {
-    for (const id of [...this.open.keys()]) this.cancel(id);
+    for (const id of [...this.looking, ...this.open.keys()]) this.cancel(id);
   }
 
   private reply(id: string, allow: boolean, input?: Frame): Promise<void> {
