@@ -5,7 +5,7 @@ import {
   bindGoal, createGoal, recordGoalIndex, clearGoalIndex, readGoalResult, readGoalStatus,
   readGoalSpec, commitGoalResult, requestGoalCancel, goalAlreadyTerminal, transitionGoal,
   settleGoalUncertain, GOAL_TERMINAL_STATES, MAX_SCHEDULE_MS, mintCheckpoint,
-  resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, expireCheckpoint, throughOutages,
+  resumeCheckpoint, readCheckpointSettle, readCheckpointSpec, readCheckpointStatus, expireCheckpoint, throughOutages,
   type ActionContext, type GoalRef, type GoalIndexEntry, type GoalResultFact,
   type CheckpointSettleFact, type EpServeContext, type Connector,
 } from "@cotal-ai/core";
@@ -976,15 +976,19 @@ export class TurnRelay {
       // An inherited once task is served again only once its seat is bound to this incarnation.
       ...(parsed.once ? { once: { deliverable: false } } : {}),
     };
-    // The hold is the relay's bounded ending, minted AFTER the index entry and the goal record,
-    // so a crash between them leaves a goal with no hold: nothing could ever settle it, and the
-    // sweep would report the same missing pause every tick. Left unsettled, said once.
-    if (p.holdToken !== undefined && (await readCheckpointSpec(gw.ctx.kv, { endpoint: p.ref.endpoint, token: p.holdToken })) === undefined) {
-      // A once task's hold is minted before its seat launches, so without one no seat ever ran it:
-      // the task is cancelled and its entry dropped, with nothing launched to prove gone.
-      if (parsed.once) { await this.settleOnceTurn(p.ref, "launch-failed"); return; }
-      console.error(`turn reconcile ${p.goalId}: its deadline hold was never minted (the accept crashed before it); left unsettled`);
-      return;
+    // Mint writes the spec before the status. Owner expiry needs the status to settle the hold.
+    if (p.holdToken !== undefined) {
+      const hold = { endpoint: p.ref.endpoint, token: p.holdToken };
+      if ((await readCheckpointSpec(gw.ctx.kv, hold)) === undefined) {
+        // A once task's hold is minted before its seat launches, so without one no seat ever ran it.
+        if (parsed.once) { await this.settleOnceTurn(p.ref, "launch-failed"); return; }
+        console.error(`turn reconcile ${p.goalId}: its deadline hold has no checkpoint spec; left unsettled`);
+        return;
+      }
+      if (!parsed.once && (await readCheckpointStatus(gw.ctx.kv, hold)) === undefined) {
+        console.error(`turn reconcile ${p.goalId}: its deadline hold has no checkpoint status; left unsettled`);
+        return;
+      }
     }
     // A once task whose spawn has no succeeded terminal was never served, whatever seat exists:
     // it is cancelled, its row is not rebuilt so a later pull finds nothing, and its seat is
