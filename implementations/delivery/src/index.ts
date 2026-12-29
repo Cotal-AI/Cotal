@@ -113,7 +113,9 @@ const registered = new Set<Extension>(registry.all());
 registry.register(...[...commands, deliver, nativeIntake, feedbackIntakePreset, feedbackIntakeProcess, nativeDeliveryCommand, deliveryPreset, deliveryService].filter((entry) => !registered.has(entry)));
 
 export { assertUninjectedCredsSharesCwdRoot, DELIVERY_CREDS_KIND, deliveryCredsKey, openDeliveryLane, reloadStoreIdentityFromCredsPath, reloadStoreIdentityOf, runDelivery, startDeliveryService, type DeliveryLane, type DeliveryLaneOptions, type DeliveryLog, type DeliveryNativeConnection, type DeliveryServiceHandle };
+export type { ArtifactGrantReader } from "./served-endpoints.js";
 export { deliveryLaneSettings, parseDeliveryHostManifest, runDeliveryHost, type DeliveryLaneSettings } from "./delivery-host.js";
 export { hostKickAuthority, type KickAuthority, type KickRequest } from "./kick-authority.js";
 export { retainedBrokerSeed, type RetainedBrokerSeed } from "./sys-creds.js";
 export { runFeedbackIntake };
+export type { LiveArtifactIngress } from "./live-artifact-ingress.js";

@@ -169,8 +169,11 @@ async function checkOlderManager(root: string, space: string, servers: string) {
   symlinkSync(join(repoRoot, "implementations", "manager", "node_modules"), join(variant, "node_modules"), "dir");
   const contractFile = join(dist, "manager-service-contract.js");
   const source = readFileSync(contractFile, "utf8");
-  const old = source.replace(/^\s*\{ name: "(?:sleep|wake)", capability:.*\n/gm, "");
-  assert.equal((source.match(/^\s*\{ name: "(?:sleep|wake)", capability:/gm) ?? []).length, 2);
+  const lifecycleRows = /^\s*\{ name: "(?:sleep|wake)",.*\n/gm;
+  assert.equal((source.match(lifecycleRows) ?? []).length, 2);
+  // The copied implementation requires a local dispatch policy. Use its existing path for
+  // the old commands; grantPolicy is local metadata and is not part of the cluster document.
+  const old = source.replace(lifecycleRows, "").replace(/grantPolicy: "(?:current-grant|run-start|run-read|run-answer)"/g, 'grantPolicy: "existing"');
   const revision = /buildClusterDocument\(MANAGER_CLUSTER_URN, \d+, ROWS\)/;
   assert.match(source, revision);
   writeFileSync(contractFile, old.replace(revision, "buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS)"));

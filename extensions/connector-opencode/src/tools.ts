@@ -15,7 +15,7 @@
  * silently. A type-only import keeps the bundle self-contained.
  */
 import type { ToolDefinition } from "@opencode-ai/plugin";
-import { cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
+import { currentToolConfig, cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
 import { CODE_MODE_WITHHELD, type OpenCode2ToolEditor } from "./opencode2-types.js";
 
 export const INBOX_DESCRIPTION =
@@ -24,7 +24,7 @@ export const INBOX_DESCRIPTION =
 /** Build the cotal_* tool map wired to one mesh agent, rendered from the shared specs. */
 export function buildCotalTools(agent: MeshAgent, config: AgentConfig): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {};
-  for (const spec of cotalToolSpecs(config, "opencode")) {
+  for (const spec of cotalToolSpecs(config, "opencode", undefined, undefined, undefined, undefined, true)) {
     if (spec.name === "cotal_inbox") {
       tools.cotal_inbox = {
         description: INBOX_DESCRIPTION,
@@ -83,7 +83,7 @@ export function buildCotalTools2(
   succeeded: (tool: string) => void,
 ): Parameters<OpenCode2ToolEditor["add"]>[0][] {
   const defs: Parameters<OpenCode2ToolEditor["add"]>[0][] = [];
-  for (const spec of cotalToolSpecs(config, "opencode")) {
+  for (const spec of cotalToolSpecs(currentToolConfig(agent, config), "opencode")) {
     if (spec.name === "cotal_inbox") {
       defs.push({
         name: "cotal_inbox",

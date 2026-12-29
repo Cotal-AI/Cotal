@@ -37,7 +37,7 @@ import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PA
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
 import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
-import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
+import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, MEDIATED_ARTIFACT_ADMISSION, MEDIATED_CHANNEL_ADMISSION, MEDIATED_CHANNEL_RECHECK, MEDIATED_MANAGER_ADMISSION, NATIVE_GRANTED_GENERATION, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
@@ -589,13 +589,16 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       // signed deny.
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
       const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck,
-        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, ...perms } =
+        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, [MEDIATED_CHANNEL_ADMISSION]: mediatedChannels, [MEDIATED_CHANNEL_RECHECK]: liveChannelRecheck,
+        [MEDIATED_MANAGER_ADMISSION]: mediatedManagerIngress, [MEDIATED_ARTIFACT_ADMISSION]: mediatedArtifactIngress, [NATIVE_GRANTED_GENERATION]: generation, ...perms } =
         await step(c, "policy", () => preparePermissionRows(opts, preparedPermissions, validated, connId, readerId));
       // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
       // and only when the permission builder vouched for it from the live session row.
       const exp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
       if (typeof exp === "number" && exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: endpoint caller authority expired before signing");
       if (typeof exp !== "number" || !Number.isSafeInteger(exp)) throw new Error("callout: no bound expiry for this connection");
+      if ((mediatedManagerIngress === true || mediatedArtifactIngress === true) && (mediatedChannels !== true || typeof generation !== "string"))
+        throw new Error("Dedicated ingress requires an issued connection.");
       // Stamp the principal into the minted JWT so the live identity is recoverable server-side: the
       // connection's `user_nkey` is a per-connect ephemeral the SERVER generated, not the principal,
       // so CONNZ-based attribution (the membership feed, live eviction) needs owner+actor carried
@@ -616,9 +619,19 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
         return { userJwt: jwt, iat: signedIat(jwt) };
       });
       await step(c, "ledger", () => opts.recordIssuance({ userNkey: req.user_nkey, token: validated, connId, iat, exp,
+        ...(mediatedChannels === true ? { mediatedChannels } : {}),
+        ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
+        ...(mediatedArtifactIngress === true ? { mediatedArtifactIngress } : {}),
+        ...(typeof generation === "string" ? { generation } : {}),
         connection: { serverId: req.server_id.id, cid: req.client_info!.id! },
       }));
-      const check = () => finalCheck(c, exp, pluginChannelRecheck, endpointRecheck);
+      const check = async () => {
+        if (mediatedChannels === true) {
+          if (typeof liveChannelRecheck !== "function") throw new Error("The mediated channel admission has no release check.");
+          await liveChannelRecheck();
+        }
+        await finalCheck(c, exp, pluginChannelRecheck, endpointRecheck);
+      };
       await step(c, "policy", () => preparedPermissions.release(check));
       await check();
       const sealed = await seal(c, { jwt: userJwt }); // local signing and sealing only; no broker await after the release gate
@@ -666,29 +679,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   // Awaiting one ledger or issuer must not consume every other client's broker auth deadline, and
   // a request the broker will have given up on must not take a slot or the CPU from one it has not.
-  const pump = (async () => {
-    for await (const msg of sub) {
-      if (stopped) break;
-      const arrivedAt = performance.now();
-      const c = admit(msg, arrivedAt);
-      if (!c) continue;
-      const left = budgetMs - (performance.now() - arrivedAt);
-      c.deadline = setTimeout(() => {
-        const queued = queue.indexOf(c);
-        if (queued >= 0) queue.splice(queued, 1);
-        void refuse(c, "timeout", ` at=${c.phase}`);
-      }, left);
-      // While the oldest request still waiting for a slot has waited more than half the budget, the
-      // queue is not draining in time, and a new request is refused at once instead of joining it.
-      const waited = queue.length ? performance.now() - queue[0].queuedAt : 0;
-      if (waited > budgetMs / 2) {
-        void refuse(c, "shed", ` waited_ms=${Math.round(waited)} ahead=${running.size + queue.length}`);
-        continue;
-      }
-      queue.push(c);
-      drain();
-    }
-  })();
+  const pump = pumpCalloutRequests(sub, budgetMs, queue, running, () => stopped, admit, refuse, drain);
   // Requests admitted before the input ended are still answered: each finish starts the next queued.
   const done = Promise.race([pump, workerFailure]).finally(async () => {
     while (running.size || refusing.size) await Promise.all([...running, ...refusing]);
@@ -697,6 +688,31 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   });
 
   return { done, drain: () => drainCalloutSubscription(sub, done) };
+}
+
+async function pumpCalloutRequests(sub: AsyncIterable<CalloutMsg>, budgetMs: number, queue: Callout[], running: Set<Promise<void>>,
+  stopped: () => boolean, admit: (msg: CalloutMsg, arrivedAt: number) => Callout | undefined,
+  refuse: (c: Callout, outcome: "timeout" | "shed", extra: string) => void, drain: () => void): Promise<void> {
+  for await (const msg of sub) {
+    if (stopped()) break;
+    const arrivedAt = performance.now();
+    const c = admit(msg, arrivedAt);
+    if (!c) continue;
+    const left = budgetMs - (performance.now() - arrivedAt);
+    c.deadline = setTimeout(() => {
+      const queued = queue.indexOf(c);
+      if (queued >= 0) queue.splice(queued, 1);
+      refuse(c, "timeout", ` at=${c.phase}`);
+    }, left);
+    // Shed a new request when the queue has spent half of its oldest request's budget.
+    const waited = queue.length ? performance.now() - queue[0].queuedAt : 0;
+    if (waited > budgetMs / 2) {
+      refuse(c, "shed", ` waited_ms=${Math.round(waited)} ahead=${running.size + queue.length}`);
+      continue;
+    }
+    queue.push(c);
+    drain();
+  }
 }
 
 async function drainCalloutSubscription(sub: { drain?(): Promise<void> }, done: Promise<void>): Promise<void> {

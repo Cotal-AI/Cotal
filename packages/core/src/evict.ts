@@ -64,7 +64,7 @@ interface ConnzReply {
    *  the server's OWN topology declaration: set (config-named or dynamically generated) whenever
    *  clustering is configured, absent only for a standalone process — the plane-reclaim
    *  discriminator (SPEC 13.13) reads it, never inferring topology from who happened to reply. */
-  server?: { id?: string; cluster?: string };
+  server?: { id?: string; name?: string; cluster?: string };
   data?: { server_id?: string; total?: number; offset?: number; num_connections?: number; connections?: ConnzConn[] };
   /** `ServerAPIResponse.error` — a reply carrying it is a FAILED request, never an empty page. */
   error?: unknown;
@@ -528,6 +528,8 @@ export interface LivenessSweep {
   /** The one replying server's id, present exactly when {@link singleServerProven} is true. It comes from
    *  the reply envelope, so an account with no live connection still names its server. */
   provenServerId?: string;
+  /** The broker names and IDs reported by the successful account census replies. */
+  brokerNames: { serverId: string; name: string }[];
   /** That server's own clock in Unix seconds, the earliest its reply envelopes read; present only with
    *  {@link provenServerId} and when every reply carried a readable time. */
   provenServerNow?: number;
@@ -569,6 +571,8 @@ async function livenessSweep(
   let owed = new Set<string>();
   let lostPage = false;
   let serverNow: number | null | undefined;
+  const brokerNames = new Map<string, string>();
+  let namesComplete = true;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
@@ -594,6 +598,10 @@ async function livenessSweep(
       }
       const serverId = envId;
       repliers.add(serverId);
+      const name = r.server?.name;
+      const lastName = brokerNames.get(serverId);
+      if (typeof name !== "string" || !name || (lastName !== undefined && lastName !== name)) namesComplete = false;
+      else brokerNames.set(serverId, name);
       const rawTime = (r.server as { time?: unknown } | undefined)?.time;
       const time = typeof rawTime === "string" && ISO_DATE_TIME.test(rawTime) ? Date.parse(rawTime) : Number.NaN;
       serverNow = Number.isFinite(time) && time > 0 && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
@@ -638,6 +646,7 @@ async function livenessSweep(
   return {
     conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size, singleServerProven,
     ...(singleServerProven ? { provenServerId: [...repliers][0]! } : {}),
+    brokerNames: namesComplete ? [...brokerNames].map(([serverId, name]) => ({ serverId, name })) : [],
     ...(singleServerProven && typeof serverNow === "number" ? { provenServerNow: serverNow } : {}),
   };
 }
@@ -739,6 +748,21 @@ export async function observeAccountLivenessWithCreds(opts: {
     await drainAndClose(observer);
   }
 }
+
+/** Resolve the one account connection on the named broker. A deployment must verify its expected
+ *  server inventory: a reachable partition might not report an identically named server. */
+export function resolvePublisherServer(
+  sweep: LivenessSweep, expectedServerIds: ReadonlySet<string>, publisher: { serverName: string; cid: number; principal: string },
+): string | undefined {
+  if (!sweep.sweepComplete || expectedServerIds.size === 0 || sweep.brokerNames.length !== expectedServerIds.size ||
+      !sweep.brokerNames.every(({ serverId }) => expectedServerIds.has(serverId))) return undefined;
+  const matches = sweep.brokerNames.filter(({ name }) => name === publisher.serverName);
+  if (matches.length !== 1) return undefined;
+  const { serverId } = matches[0]!;
+  const rows = sweep.conns.filter((row) => row.serverId === serverId && row.cid === publisher.cid);
+  return rows.length === 1 && rows[0]!.principal === publisher.principal ? serverId : undefined;
+}
+
 
 export type AccountCensusResult = {
   accountId: string; expectedServerId: string; observedAt: number;

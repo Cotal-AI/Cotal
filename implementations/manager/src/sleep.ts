@@ -368,7 +368,7 @@ export class ManagerSleep {
       role: rec.role, agent: rec.launch.connector, id: seatIdOf(entry.record),
       lifecycleUid: rec.identity.lifecycleUid,
       userOwner: rec.identity.mode === "user" ? rec.identity.owner : undefined,
-      spawner: rec.spawner, authorityParent: rec.authorityParent,
+      spawner: rec.spawner, spawnerLifecycleUid: rec.spawnerLifecycleUid, authorityParent: rec.authorityParent,
       startedAt: Date.parse(rec.startedAt) || entry.record.sleep.at,
       handle: { kind: rec.launch.runtime, name: entry.name, status: () => "exited", stop: () => {}, interrupt: () => {}, attach: () => { throw new Error(`${entry.name} is asleep`); } },
       launch: { runtime: rec.launch.runtime, source: rec.launch.source, cwd: rec.launch.cwd, allowSubscribe: rec.launch.allowSubscribe, allowPublish: rec.launch.allowPublish, events: rec.launch.events },

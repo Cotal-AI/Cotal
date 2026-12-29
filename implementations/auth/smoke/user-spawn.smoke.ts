@@ -709,6 +709,13 @@ try {
   const alphaToken = readFileSync(incFiles("alpha").actorToken, "utf8").trim(); // capture for D + F
   // Witness the presence join on the OPERATOR's OWN user bearer (login → exchange → connect), watching the roster.
   const opCreds = await cotalAuthProvider.userCredentials({ store, dir, space: SPACE, actor: "cli" });
+  try {
+    const { localManagerCurrentGrant } = await import("./_local-manager-current-grant.js");
+    await localManagerCurrentGrant({ root, store, dir, space: SPACE, servers: SERVER, owner: OWNER, instanceId: loadManagerInstanceIdentity(root, SPACE)!.instanceId });
+    check("local Manager checks current grants on open connections and preserves independent and unsupported paths", true);
+  } catch (error) {
+    check("local Manager checks current grants on open connections and preserves independent and unsupported paths", false, error);
+  }
   observer = new CotalEndpoint({
     space: SPACE, servers: SERVER, bearer: opCreds.bearer, sentinelCreds: opCreds.sentinelCreds,
     channels: [], consume: false, registerPresence: false, watchPresence: true,
@@ -2333,7 +2340,7 @@ try {
   // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
   // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
   // 174 -> 177: ordinary renewal, refused-view no-movement, and renewed elevated-view coverage.
-  const EXPECTED = endpointCliFocus ? 85 : 179;
+  const EXPECTED = endpointCliFocus ? 86 : 180;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

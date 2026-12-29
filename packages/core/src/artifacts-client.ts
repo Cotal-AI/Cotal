@@ -44,6 +44,8 @@ import { getFromLink, putToLink } from "./artifacts-direct-client.js";
 /** What these methods need from a connected endpoint. `CotalEndpoint` satisfies it. */
 export interface ArtifactsCaller {
   readonly space: string;
+  readonly mediatedArtifacts?: boolean;
+  invokeLiveArtifact?(command: string, args: Record<string, unknown>, opts?: { fitArgs?: EpArgsFit; signal?: AbortSignal }): Promise<EpAttributedReply>;
   invokeService(endpoint: string, command: string, args?: Record<string, unknown>, opts?: { deadlineMs?: number; fitArgs?: EpArgsFit }): Promise<EpAttributedReply>;
 }
 
@@ -64,7 +66,10 @@ function describeSilence(e: unknown): unknown {
 
 async function call<T>(ep: ArtifactsCaller, command: string, args: Record<string, unknown>, fitArgs?: EpArgsFit, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
-  const pending = ep.invokeService(ARTIFACTS_ENDPOINT, command, args, fitArgs ? { fitArgs } : undefined).catch((e: unknown) => { throw describeSilence(e); });
+  if (ep.mediatedArtifacts && !ep.invokeLiveArtifact)
+    throw new EpEnvelopeError("unimplemented", "the dedicated file ingress is unavailable for this client", undefined, "not-executed");
+  const pending = (ep.mediatedArtifacts ? ep.invokeLiveArtifact!(command, args, { fitArgs, signal })
+    : ep.invokeService(ARTIFACTS_ENDPOINT, command, args, fitArgs ? { fitArgs } : undefined)).catch((e: unknown) => { throw describeSilence(e); });
   const { reply } = await (signal ? raceAbort(pending, signal) : pending);
   if (!reply.ok) {
     const err = reply.error;

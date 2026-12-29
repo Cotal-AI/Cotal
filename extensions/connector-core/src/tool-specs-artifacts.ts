@@ -34,7 +34,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACTS_CAPABILITY, assertValidChannel, mayFetchArtifacts,
-  confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, giveArtifact, hardenPrivate, isConcreteChannel,
+  checkLiveChannelPost, confirmAttach, createPrivateFileParts, createPrivateRecord, ensureDirNoSymlink, fetchArtifactTo, giveArtifact, hardenPrivate, isConcreteChannel,
   OfflineAddressChanged, putArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactSource, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
@@ -42,6 +42,7 @@ import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { PeerStartedAgain } from "./agent-messaging.js";
 import { logicPortOf } from "./agent-port-held.js";
+import { sessionUsesMediatedArtifacts } from "./session-capabilities.js";
 import { awayNotice, err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 
 /** The largest image `cotal_artifact_fetch` also returns as image content; a larger one is saved only. Its
@@ -124,6 +125,10 @@ export function attachmentPath(root: string, digest: string, name: string): { pa
 
 /** The artifacts calls this tool makes, on the agent's own credential. */
 function caller(agent: MeshAgent, space: string): ArtifactsCaller {
+  if (sessionUsesMediatedArtifacts(agent)) {
+    const { invokeService, invokeLiveArtifact } = logicPortOf(agent).call;
+    return { space, mediatedArtifacts: true, invokeService, invokeLiveArtifact };
+  }
   return { space, invokeService: (endpoint, command, args, opts) => agent.invokeEndpoint(endpoint, command, args, opts) };
 }
 
@@ -133,8 +138,9 @@ const SENDING_TOOLS: ReadonlySet<string> = new Set(["cotal_artifact_send", "cota
 /** Whether the tool `name` is offered to `config`: each file tool needs the grant of the commands it
  *  calls. `artifacts` covers them all, `artifacts-read` the one that opens a file. There is no open-mode exception: open mode
  *  serves no artifacts endpoint, so the tool would only ever refuse there. */
-export function artifactsOffered(config: { capabilities?: string[] }, name: string): boolean {
+export function artifactsOffered(config: { capabilities?: string[]; mediatedArtifacts?: true }, name: string): boolean {
   if (name === "cotal_artifact_fetch") return mayFetchArtifacts(config.capabilities);
+  if (name === "cotal_artifact_unshare" && config.mediatedArtifacts) return true;
   return !SENDING_TOOLS.has(name) || (config.capabilities?.includes(ARTIFACTS_CAPABILITY) ?? false);
 }
 
@@ -343,7 +349,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
       name: z.string().min(1).max(256).optional().describe("The attachment name. Defaults to the file name."),
       mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
     },
-    async run(agent, config, { channel, to, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs) {
+    async run(agent, config, { channel, to, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs, call) {
       if ((channel === undefined) === (to === undefined)) return err("cotal_artifact_send: give exactly one of channel and to; nothing was sent");
       const launch = env ?? process.env;
       const workspace = folders ? workspaceRoot({ COTAL_WORKSPACE_ROOT: folders.send }) : workspaceRoot(launch);
@@ -360,7 +366,11 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: A
             if (route === undefined) throw new Error(ROUTING_UNKNOWN);
             if (route === "isolated") throw new Error("attachments must be posted to chat channels");
           }
-          if (!access.canPost(channel)) throw new Error(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}`);
+          if (access.canPost(channel)) return;
+          const mediated = endpoint.mediatedArtifacts === true;
+          if (mediated && await checkLiveChannelPost(logicPortOf(agent).call, channel, call?.signal).catch(() => false)) return;
+          const ask = mediated ? ` Ask for the post right on #${channel} with cotal_ask_right, or ask your signed-in owner.` : "";
+          throw new Error(`you may not post to #${channel}: ${outsideChannelAccess("post", access)}.${channelAccessNotice(access)}${ask}`);
         };
         if (channel !== undefined) {
           assertValidChannel(channel);

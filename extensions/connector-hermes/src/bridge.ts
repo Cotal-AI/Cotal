@@ -330,7 +330,7 @@ function deskFrame(sock: Socket, frame: Record<string, unknown>, desk: ReturnTyp
  *  `cotal_inbox` takes the caller's arguments, and the bridge adds `scope: "pull-only"`: a pull of quiet
  *  traffic cannot race the connector's automatic per-turn delivery ack, and a peek clears nothing. */
 function bridgeTools(agent: MeshAgent, config: AgentConfig) {
-  const specs = new Map<string, CotalToolSpec>(cotalToolSpecs(config, "hermes").map((s) => [s.name, s]));
+  const specs = new Map<string, CotalToolSpec>(cotalToolSpecs(config, "hermes", undefined, undefined, undefined, undefined, true).map((s) => [s.name, s]));
   return async (name: string, args: Record<string, unknown>, correlation: Correlation): Promise<{ text: string; isError: boolean }> => {
     const spec = specs.get(name);
     if (!spec) throw new Error(`unknown cotal tool: ${name}`);

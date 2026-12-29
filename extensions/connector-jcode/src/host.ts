@@ -29,6 +29,7 @@ import {
   configFromEnv,
   controlFromEnv,
   cotalToolSpecs,
+  fixedToolCatalogConfig,
   envFlag,
   eventPlaneArmed,
   fmtChannel,
@@ -1019,7 +1020,7 @@ export async function runJcodeHost(): Promise<void> {
         "jcode connector: the cotal MCP bridge did not become callable during its two mandatory readiness turns — refusing to join a mesh seat without its tool surface",
       );
     }
-    hostState.cotalMcpTools = cotalToolSpecs(config, "jcode").length;
+    hostState.cotalMcpTools = cotalToolSpecs(fixedToolCatalogConfig(config), "jcode").length;
     writeJcodeDiagnostic(
       bootPrompt
         ? `[cotal-jcode] pre-join readiness outcome: orientation proved; joining, then submitting the spawn --prompt\n`

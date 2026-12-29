@@ -34,6 +34,8 @@
   "auth-http:/health": "pending:doctor auth",
   "auth-http:/interactive-lifecycle/retire": "current:actor revoke",
   "auth-http:/jwks": "internal:token verification key set the broker reads",
+  "auth-http:/live-rights/edit": "internal:hosted authority route for a signed-in owner to edit a lifecycle's live rights",
+  "auth-http:/live-rights/review": "internal:hosted authority route for a signed-in owner to review a lifecycle's live rights",
   "auth-http:/managed-lifecycle/retire": "internal:host route that finishes a managed lifecycle retirement",
   "auth-http:/managed-lifecycle/retained-expiry": "internal:loopback host route that validates expiry for a retained managed lifecycle",
   "auth-http:/managed-lifecycle/retained-status": "internal:loopback check for an expired retained grant without disclosing its deadline",
@@ -2071,6 +2073,10 @@
   "tool:cotal_anycast.role": "current:send",
   "tool:cotal_anycast.seq": "pending:send --seq",
   "tool:cotal_anycast.text": "current:send",
+  "tool:cotal_ask_right": "pending:access ask",
+  "tool:cotal_ask_right.askId": "pending:access ask-status",
+  "tool:cotal_ask_right.reason": "pending:access ask",
+  "tool:cotal_ask_right.right": "pending:access ask",
   "tool:cotal_channel_info": "current:channel show",
   "tool:cotal_channel_info.channel": "current:channel show",
   "tool:cotal_channel_mode": "current:chat",
@@ -2334,7 +2340,11 @@
   "env:COTAL_CLAUDE_EXE": "internal:managed once-seat executable identity for the native exit hook",
   "env:COTAL_JCODE_ONCE": "internal:managed Jcode once-task launch marker"
  },
- "checklist": {
+  "checklist": {
+   "connector:orientation current grant unavailable": "current:chat",
+   "connector:live spawn acceptance and readiness": "current:spawn --detach",
+   "connector:live workflow start and standing workflow refusal": "current:run",
+   "connector:tools fixed catalog current grant refusal": "current:chat",
   "spec:13.5 call": "current:invoke",
   "spec:13.5 cast": "pending:endpoint invoke --cast",
   "spec:13.5 scatter": "pending:endpoint invoke --all",

@@ -31,7 +31,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import { cotalToolSpecs, DOCS_VERSION, type CotalToolInput, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { currentToolConfig, cotalToolSpecs, DOCS_VERSION, type CotalToolInput, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 import { MCP_SERVER_NAME } from "./mcp-config.js";
 
 type RegisteredToolHandle = ReturnType<McpServer["registerTool"]>;
@@ -66,6 +66,7 @@ export interface DelegatedToolSpec {
 export interface McpToolDelegate {
   version: string;
   tools: readonly DelegatedToolSpec[];
+  watchTools?(onChange: () => void): () => void;
   run(name: string, args: Record<string, unknown>): Promise<ToolResult>;
 }
 
@@ -102,16 +103,20 @@ function unboundThreadResult(thread: string | undefined): ToolResult {
 
 /** Build a delegating tool surface backed by a single {@link MeshAgent}. */
 export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): McpToolDelegate {
-  const specs = cotalToolSpecs(config, "codex");
-  const byName = new Map(specs.map((spec) => [spec.name, spec]));
-  const tools: DelegatedToolSpec[] = specs.map((spec) =>
+  const visible = () => cotalToolSpecs(currentToolConfig(agent, config), "codex");
+  const byName = new Map(cotalToolSpecs({ ...config, liveRightsAsk: true }, "codex", undefined, undefined, undefined, undefined, true).map((spec) => [spec.name, spec]));
+  const tools = () => visible().map((spec): DelegatedToolSpec =>
     spec.name === "cotal_inbox"
       ? { name: spec.name, title: spec.title, description: CODEX_INBOX_DESCRIPTION, schema: spec.schema }
       : { name: spec.name, title: spec.title, description: spec.description, schema: spec.schema, annotations: spec.annotations },
   );
   return {
     version: DOCS_VERSION,
-    tools,
+    get tools() { return tools(); },
+    watchTools(onChange) {
+      agent.on("capabilities-changed", onChange);
+      return () => agent.off("capabilities-changed", onChange);
+    },
     async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
       const spec = byName.get(name);
       if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
@@ -146,6 +151,21 @@ type LiveMcpSession = {
   server: McpServer;
   tools: Map<string, RegisteredToolHandle>;
 };
+
+function reconcileTools(sessions: Iterable<LiveMcpSession>, specs: readonly DelegatedToolSpec[], register: (server: McpServer, spec: DelegatedToolSpec) => RegisteredToolHandle): void {
+  const nextNames = new Set(specs.map((spec) => spec.name));
+  for (const session of sessions) {
+    for (const [name, handle] of session.tools) {
+      if (!nextNames.has(name)) {
+        handle.remove();
+        session.tools.delete(name);
+      }
+    }
+    for (const spec of specs) {
+      if (!session.tools.has(spec.name)) session.tools.set(spec.name, register(session.server, spec));
+    }
+  }
+}
 
 async function readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<{ ok: true; body: unknown } | { ok: false }> {
   if (req.method !== "POST") return { ok: true, body: undefined };
@@ -222,6 +242,8 @@ export async function startDelegatedCotalMcp(
   };
 
   const sessions = new Map<string, LiveMcpSession>();
+  const refresh = () => reconcileTools(sessions.values(), delegate.tools, registerSpec);
+  let stopWatching = delegate.watchTools?.(refresh);
   const drop = (id: string): void => {
     const s = sessions.get(id);
     if (!s) return;
@@ -299,23 +321,13 @@ export async function startDelegatedCotalMcp(
       };
     },
     setDelegate(next: McpToolDelegate): void {
+      stopWatching?.();
       delegate = next;
-      const nextNames = new Set(next.tools.map((spec) => spec.name));
-      for (const session of sessions.values()) {
-        for (const [name, handle] of [...session.tools.entries()]) {
-          if (!nextNames.has(name)) {
-            handle.remove();
-            session.tools.delete(name);
-          }
-        }
-        for (const spec of next.tools) {
-          if (!session.tools.has(spec.name)) {
-            session.tools.set(spec.name, registerSpec(session.server, spec));
-          }
-        }
-      }
+      stopWatching = delegate.watchTools?.(refresh);
+      refresh();
     },
     async close(): Promise<void> {
+      stopWatching?.();
       for (const id of [...sessions.keys()]) drop(id);
       await new Promise<void>((res) => http.close(() => res()));
     },

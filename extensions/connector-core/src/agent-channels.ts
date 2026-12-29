@@ -237,6 +237,10 @@ export class AgentChannels {
   async joinChannel(
     channel: string,
   ): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }> {
+    if (this.port.read.mediatedChannels?.()) {
+      await this.requireConnected();
+      return this.port.call.joinChannel(channel);
+    }
     const access = await this.deps.settledChannelAccess();
     const route = this.port.read.channelRoutingMode();
     if (access.state !== "open" && hasPluginRoot(channel) && route === undefined) throw new Error(ROUTING_UNKNOWN);

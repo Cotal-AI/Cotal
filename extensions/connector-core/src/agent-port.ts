@@ -34,6 +34,7 @@ import type {
   SubmitAndFollowGoalOptions,
 } from "@cotal-ai/core";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
+import type { LiveRightsAskStatus, LiveRightsResult, RequestedRight } from "./live-rights-client.js";
 
 /** What a manager command answered. `unsentArg` names an argument that this process refused itself, with nothing
  *  sent, because the manager's contract does not declare it. A refusal the manager returned never sets it.
@@ -127,6 +128,7 @@ export interface LogicPort {
     chatFrontier(): Promise<number>;
     channelRoutingMode(): "legacy" | "isolated" | undefined;
     channelAccess(): import("@cotal-ai/core").ChannelAccess;
+    mediatedChannels?(): boolean;
     channelFrontier(channel: string): Promise<number>;
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */
@@ -134,6 +136,8 @@ export interface LogicPort {
   };
 
   readonly call: {
+    ownLiveRights(): LiveRightsResult;
+    askLiveRight(right: RequestedRight, reason: string, signal?: AbortSignal): Promise<LiveRightsAskStatus>;
     readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined>;
     joinChannel(channel: string): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }>;
     leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }>;
@@ -143,6 +147,7 @@ export interface LogicPort {
       args?: Record<string, unknown>,
       opts?: { target?: EpVerbTarget; deadlineMs?: number; follow?: boolean; signal?: AbortSignal; instanceId?: string; classInstanceId?: string; fitArgs?: EpArgsFit },
     ): Promise<EpAttributedReply>;
+    invokeLiveArtifact(command: string, args: Record<string, unknown>, opts?: { fitArgs?: EpArgsFit; signal?: AbortSignal }): Promise<EpAttributedReply>;
     displayLabels<Command extends SessionDisplayLabelCommand>(command: Command, args: Record<string, unknown>): Promise<SessionDisplayLabelReply<Command>>;
     followServiceGoal(
       endpoint: string,
