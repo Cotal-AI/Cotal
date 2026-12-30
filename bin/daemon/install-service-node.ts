@@ -6,6 +6,8 @@ import { checkDir, daemonUnitName, EndpointRefusal, type DaemonPaths } from "./e
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { processBirth, readLifetimeRecord } from "./lifetime.js";
+import { serviceConnectedSpaces } from "./service-records.js";
 import type { UnitReceipt } from "./install.js";
 import { isLinuxServiceNode, linuxServiceNodePath, matchingLinuxServiceNode, OTHER_SERVICE_NODE, retainLinuxServiceNode, serviceNodeProblem, verifyLinuxServiceNode } from "./service-node.js";
 
@@ -25,13 +27,18 @@ export function brokenServiceNode(state: string, receipt: UnitReceipt | undefine
   } catch { return undefined; }
   const problem = serviceNodeProblem(node);
   if (!problem?.sure) return undefined;
-  const remedy = `${OTHER_SERVICE_NODE}, then run ${codeSpan(`${daemonCommandCopy("uninstall", daemonHome, ["--yes"])} && ${daemonCommandCopy("install", daemonHome)}`)}.`;
+  // Uninstalling keeps the sign-in, the spaces this computer hosts and the records of their agents. Only a connection that was made by hand goes.
+  const again = serviceConnectedSpaces(daemonHome ?? dirname(state)).map(space => codeSpan(daemonCommandCopy("service-connect", daemonHome, [["--space", space]])));
+  const remedy = `${OTHER_SERVICE_NODE}, then run ${codeSpan(`${daemonCommandCopy("uninstall", daemonHome, ["--yes"])} && ${daemonCommandCopy("install", daemonHome)}`)}.${again.length ? ` That also removes the connection that was made by hand. Make it again with ${again.join(" and ")}.` : ""}`;
   return Object.assign(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `The background service can't start with the Node.js that it was set up with. ${problem.said}`, { remedy }), { remedy });
 }
 
-/** Refuse an installed service whose own Node doesn't run. It can't start, so calling it installed would be wrong. */
-export function assertServiceNodeRuns(state: string, receipt: UnitReceipt | undefined, daemonHome?: string): true {
-  const broken = brokenServiceNode(state, receipt, daemonHome);
+/** Refuse an installed service whose own Node doesn't run. It can't start, so calling it installed would be wrong. A service that runs proves more
+ *  than this look: the person can have told systemd where the libraries are. */
+export function assertServiceNodeRuns(paths: DaemonPaths, receipt: UnitReceipt | undefined, daemonHome?: string): true {
+  const live = readLifetimeRecord(paths.lock);
+  if (live?.start && processBirth(live.pid) === live.start) return true;
+  const broken = brokenServiceNode(paths.state, receipt, daemonHome);
   if (broken) throw broken;
   return true;
 }

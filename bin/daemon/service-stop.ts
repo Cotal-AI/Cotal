@@ -50,7 +50,7 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   const { receipt, plan } = recorded;
   const service = probe?.service ?? recorded.service;
   // It would only fail and be tried again and again, so nothing is turned on for it.
-  if (!service) assertServiceNodeRuns(paths.state, receipt, daemonHome);
+  if (!service) assertServiceNodeRuns(paths, receipt, daemonHome);
   let automaticOn = false;
   if (!service && resume && process.platform === "linux") {
     let state = resumeAccountInstall ? prepareLinuxAccountResume(recorded) : undefined;

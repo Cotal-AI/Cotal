@@ -51,7 +51,7 @@ export const OTHER_SERVICE_NODE = "Put a Node.js from https://nodejs.org or from
 
 export interface ServiceNodeProblem {
   readonly said: string;
-  /** False when the copy only didn't answer in time, as on a very busy computer. */
+  /** False when the copy only didn't answer in time, as on a very busy computer. That keeps a new copy out, and says nothing against one that is in use. */
   readonly sure: boolean;
 }
 
@@ -61,7 +61,7 @@ export function serviceNodeProblem(path: string, timeout = 20_000): ServiceNodeP
   const run = spawnSync(path, ["--version"], { cwd: "/", env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", windowsHide: true });
   if (run.status === 0 && /^v\d+\.\d+\.\d+/.test(run.stdout)) return undefined;
   const library = /error while loading shared libraries: ([^\s:]+):/.exec(run.stderr ?? "")?.[1], code = (run.error as NodeJS.ErrnoException | undefined)?.code;
-  if (library) return { said: `It needs a file that lies beside it (${library}).`, sure: true };
+  if (library) return { said: `It needs the file ${library}, which wasn't found.`, sure: true };
   if (code === "ETIMEDOUT") return { said: `A copy of it didn't answer in ${timeout / 1000} seconds.`, sure: false };
   return { said: run.status === 0 ? "A copy of it doesn't name its version." : `A copy of it doesn't start (${code ?? run.signal ?? `exit code ${run.status}`}).`, sure: true };
 }
@@ -79,7 +79,10 @@ export function retainLinuxServiceNode(state: string, path: string, problemOf: (
   let kept = true;
   try { verifyLinuxServiceNode(state, path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; kept = false; }
-  if (kept) return refuseServiceNode(problemOf(path));
+  if (kept) {
+    const problem = problemOf(path);
+    return refuseServiceNode(problem?.sure ? problem : undefined);
+  }
   const staging = mkdtempSync(join(store(state), ".node-"));
   try {
     const candidate = join(staging, "node");

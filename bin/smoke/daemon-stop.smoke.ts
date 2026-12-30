@@ -332,8 +332,17 @@ if (process.platform === "linux") {
   lonelyDone.push({ verb: "status", ...run("status") });
   writeFileSync(marker, "\n", { mode: 0o600 });
   check("a service whose own Node can't run by itself: start, install and status say so with the way out, nothing is turned on, and it stays stopped",
-    lonelyUnit !== goodUnit && lonelyDone.every(({ status, doc }) => status === 2 && doc?.error?.message?.includes("It needs a file that lies beside it (libnode.so.137).") === true && doc.error.remedy?.includes("not one from conda") === true)
+    lonelyUnit !== goodUnit && lonelyDone.every(({ status, doc }) => status === 2 && doc?.error?.message?.includes("It needs the file libnode.so.137, which wasn't found.") === true && doc.error.remedy?.includes("not one from conda") === true)
       && natives(beforeLonely) === "" && stillStopped, { lonelyDone, natives: natives(beforeLonely) });
+  // The same service while it runs, because the person told systemd where its libraries are.
+  const lock = join(resolvedHome, "daemon.lock"), noLock = existsSync(lock) ? readFileSync(lock) : undefined;
+  writeFileSync(lock, `${JSON.stringify({ v: 1, pid: process.pid, start: processBirth(process.pid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  const beforeRunning = operations().length, runningDone = (["install", "start"] as const).map(verb => ({ verb, ...run(verb) }));
+  check("the same service while it runs: install and start answer as they do for every other service",
+    runningDone.every(({ status }) => status === 0) && natives(beforeRunning).includes("start") && !existsSync(marker), { runningDone, natives: natives(beforeRunning) });
+  if (noLock) writeFileSync(lock, noLock, { mode: 0o600 }); else rmSync(lock);
+  writeFileSync(marker, "\n", { mode: 0o600 });
+  writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "disabled" })}\n`);
   rmSync(lonely);
   writeFileSync(unitPath, goodUnit);
   writeFileSync(receiptFile, goodReceipt, { mode: 0o600 });

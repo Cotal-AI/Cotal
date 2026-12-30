@@ -364,7 +364,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
   }
   const plan = planInstallRead(paths, daemonHome, held);
-  if (plan.alreadyInstalled && assertServiceNodeRuns(paths.state, readReceipt(paths), daemonHome)) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
+  if (plan.alreadyInstalled && assertServiceNodeRuns(paths, readReceipt(paths), daemonHome)) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   if (plan.recovered) {
     const receipt = recoveredLinuxUnit(daemonHome, undefined, held ?? { dryRun: true });
     if (!receipt || receipt.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed; no service record was restored");
