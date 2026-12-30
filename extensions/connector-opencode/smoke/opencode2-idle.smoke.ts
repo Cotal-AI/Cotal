@@ -26,6 +26,8 @@ import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKE
 import type { opencodeConnector as connectorType } from "../src/extension.js";
 import { compactOpenCode2 } from "../src/compact2.js";
 import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
+import { activeSessionsOf } from "../src/native-idle.js";
+import { openCodeLocation } from "../src/native-writes2.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { resolveOpencode2Root } from "../src/opencode2-launch.js";
@@ -602,7 +604,12 @@ process.once("exit", () => {
     await dm("IDLE_PROBE_RELOADED");
     await codeToolSendsNothing();
 
-    const response = await api(`/api/debug/location?directory=${encodeURIComponent(cwd)}`, "DELETE");
+    // The roster can still show the idle state from before the last turn. A turn that is running opens the removed location again, and the seat stays.
+    const turnRuns = async () => session in activeSessionsOf(await native("/api/session/active"))!;
+    const settling = Date.now();
+    while (await turnRuns()) { assert.ok(Date.now() < settling + 20_000, "OpenCode ended the last turn"); await sleep(100); }
+    console.log(`location removal: the last turn ended after another ${Date.now() - settling} ms`);
+    const response = await api(openCodeLocation("/api/debug/location", cwd), "DELETE");
     assert.equal(response.status, 204, "OpenCode must accept the explicit location eviction");
     await until(() => child.exitCode !== null && !row(), "explicit location disposal exits the seat and removes presence");
     assert.equal(child.exitCode, 1);
