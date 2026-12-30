@@ -1341,6 +1341,9 @@ hosting and service connections. A space removed while this computer was off doe
 again. If the account request fails, saved connection intents still resume. The local daemon
 endpoint remains available while this startup check runs.
 
+A space counts as turned on from the moment its start begins. When the daemon restarts during that start, it starts the space again
+afterwards. A start whose request got no answer in time goes on too, and `status` shows how it ended. Turning the space off takes it back.
+
 When a space is removed, the daemon also asks its governing authority to remove the recorded
 Manager registration after its child has exited. The authority checks ownership, requires the
 broker to affirm that instance gone, and deletes only the inspected registration revision.

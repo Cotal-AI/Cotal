@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { executionIdentity } from "@cotal-ai/workspace";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
@@ -11,6 +12,29 @@ export async function managerProgram(independent: boolean, retain: (source: stri
   const source = dirname(dirname(identity?.loadedEntry ?? entry));
   const kept = await retainedManagerRuntime(source, entry, identity?.logicalEntry, independent, existsSync(join(source, "desktop-runtime.json")), retain);
   return [kept?.node ?? node!, ...argv, kept?.entry ?? entry];
+}
+
+/** The copy is made in seconds, or in minutes on a slow disk. */
+const COPY_LIMIT_MS = 10 * 60_000;
+
+/** Makes and checks the copy of the program in a helper thread, one at a time. When that takes too long, the starts that wait for it fail, and what is
+ *  queued behind them goes on. The helper isn't ended: on a slow disk it still gets done, and one that hangs in the file system can't be ended. Until it
+ *  has finished, no second one begins beside it. */
+export function programCopies(home: string, helper = new URL("./manager-runtime-worker.js", import.meta.url), limit = COPY_LIMIT_MS) {
+  let task: Promise<string> | undefined, overdue = false;
+  const late = () => new Error("Cotal couldn't get the program that runs your agents ready in time. This computer's disk may be very slow or not answer");
+  return (source: string, logicalEntry?: string): Promise<string> => {
+    if (task) return task;
+    if (overdue) return Promise.reject(late());
+    let timer: ReturnType<typeof setTimeout>;
+    return task = new Promise<string>((resolve, reject) => {
+      const worker = new Worker(helper, { workerData: { home, source, logicalEntry, retainedPnpmRoot: executionIdentity()?.retainedPnpmRoot }, execArgv: [] });
+      timer = setTimeout(() => { overdue = true; reject(late()); }, limit);
+      worker.once("message", resolve);
+      worker.once("error", reject);
+      worker.once("exit", (code) => { overdue = false; reject(new Error(`desktop Manager runtime worker exited without a result (${code})`)); });
+    }).finally(() => { clearTimeout(timer); task = undefined; });
+  };
 }
 
 /** What a computer's first Manager waits for, done ahead: the connectors and the program. A start that comes meanwhile joins what runs. What

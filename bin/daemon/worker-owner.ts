@@ -35,7 +35,7 @@ type Pending = {
   managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
 
-const WORKER_DEADLINE = "the daemon worker did not confirm the request before its deadline";
+const WORKER_DEADLINE = "the background service didn't confirm this in time";
 const MANAGER_START_QUEUE_EXPIRED = "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.";
 
 type Generation = {

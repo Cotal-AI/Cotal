@@ -1213,8 +1213,10 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
 }
 
 function stoppedTransition(retryCmd: string): LogoutErrorEnvelope {
-  return { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "the background service is starting or stopping; sign-out stopped before changing anything", remedy: `wait a moment, then retry \`${retryCmd}\`` };
+  return { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "the background service is starting or stopping, so you're still signed in. If it stays like this, stop the service, then sign out again", remedy: `wait a moment, then retry \`${retryCmd}\`` };
 }
+const stoppedServiceUnread = (error: unknown, retryCmd: string): LogoutErrorEnvelope => ({ code: "DEPENDENCY_UNAVAILABLE", outcome: "refused",
+  message: `Cotal couldn't use the background service's settings folder (${(error as NodeJS.ErrnoException)?.code ?? "unknown reason"}), so you're still signed in`, remedy: `make sure your account can write to that folder, then retry \`${retryCmd}\`` });
 
 async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined, reviewing = false) {
   const { offlineManagerInventory, stopIndependentManager, finishIndependentWithdrawal } = await import("./manager-unit-offline.js");
@@ -1338,7 +1340,7 @@ export async function runStoppedDaemonLogout(opts: {
         if (mapped !== error && mapped instanceof EndpointRefusal) {
           return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: mapped.message, ...(mapped.remedy ? { remedy: mapped.remedy } : {}) } };
         }
-        return { ok: false, error: stoppedTransition(retryCmd) };
+        return { ok: false, error: stoppedServiceUnread(error, retryCmd) };
       }
       stateDirReady = false;
     }
@@ -1358,7 +1360,7 @@ export async function runStoppedDaemonLogout(opts: {
           if (mapped !== error && mapped instanceof EndpointRefusal) {
             return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: mapped.message, ...(mapped.remedy ? { remedy: mapped.remedy } : {}) } };
           }
-          return { ok: false, error: stoppedTransition(retryCmd) };
+          return { ok: false, error: stoppedServiceUnread(error, retryCmd) };
         }
         const recheckErr = await verifyStoppedDaemonQuiescence(paths, daemonHome, retryCmd);
         if (recheckErr) return { ok: false, error: recheckErr };
