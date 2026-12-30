@@ -486,7 +486,7 @@ async function run(kind: Kind) {
       replacedMeanwhile.startsWith("failed-precondition not-executed") && nothing === undefined && its === "ok" && forTheNewOne === closed("fetch-begin") && again.startsWith("conflict not-executed"), { replacedMeanwhile, nothing, its, forTheNewOne, again });
   }
   {
-    const LIMIT = 300, late = () => wait(2 * LIMIT);
+    const LIMIT = 300, late = async () => { await wait(2 * LIMIT); };
     const file = await put(ann, randomBytes(45)), o = op(file, ben);
     const inTime = (request = o) => refusal(verbs.share(scope)({ ...ctx(ann, request), receivedAtMonotonicMs: performance.now(), request: { args: request, deadlineMs: LIMIT } } as unknown as EpServeContext));
     const nothing = async () => await index.readShare(sharePlace(o.ref), file) === undefined;
