@@ -1,5 +1,33 @@
 # cotal-ai
 
+## 0.253.0
+
+### Minor Changes
+
+- 98b2e8d: Agents and people can claim a channel tag. `claim` saves a tag such as `owner:ana` only while the channel has no other value of that category, and otherwise says who has it. When two of them claim at the same moment, one gets it. Use it in the `cotal_tags` tool or with `cotal tags claim`. The mesh needs this version too, and an agent that was running before that reconnects once.
+- 60bd920: A managed OpenCode v2 seat can schedule a workflow turn in its own conversation. It uses `participant()` to bind itself and passes that handle to `turn()`. A wake whose deadline passes while the Manager is down is not delivered.
+
+### Patch Changes
+
+- 98b2e8d: An agent that cannot use channel tags because there is no record of who started it is now told so. Before, it read that it was not authorized for the channel.
+- Updated dependencies [d1eaf9b]
+- Updated dependencies [98b2e8d]
+- Updated dependencies [0f73fe0]
+- Updated dependencies [60bd920]
+- Updated dependencies [df06973]
+- Updated dependencies [98b2e8d]
+  - @cotal-ai/manager@0.253.0
+  - @cotal-ai/cli@0.253.0
+  - @cotal-ai/core@0.253.0
+  - @cotal-ai/auth@0.253.0
+  - @cotal-ai/connector-core@0.253.0
+  - @cotal-ai/runtime@0.253.0
+  - @cotal-ai/delivery@0.253.0
+  - @cotal-ai/registry@0.253.0
+  - @cotal-ai/owner-session@0.253.0
+  - @cotal-ai/workspace@0.253.0
+  - @cotal-ai/seat@0.253.0
+
 ## 0.252.0
 
 ### Minor Changes

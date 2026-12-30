@@ -1,5 +1,20 @@
 # @cotal-ai/runtime
 
+## 0.253.0
+
+### Minor Changes
+
+- 60bd920: A managed OpenCode v2 seat can schedule a workflow turn in its own conversation. It uses `participant()` to bind itself and passes that handle to `turn()`. A wake whose deadline passes while the Manager is down is not delivered.
+
+### Patch Changes
+
+- Updated dependencies [98b2e8d]
+- Updated dependencies [60bd920]
+- Updated dependencies [df06973]
+  - @cotal-ai/core@0.253.0
+  - @cotal-ai/lang@0.253.0
+  - @cotal-ai/workspace@0.253.0
+
 ## 0.252.0
 
 ### Patch Changes

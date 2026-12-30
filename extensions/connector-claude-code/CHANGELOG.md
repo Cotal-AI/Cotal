@@ -1,5 +1,14 @@
 # @cotal-ai/connector-claude-code
 
+## 0.253.0
+
+### Patch Changes
+
+- df06973: A reopened chat keeps its approval and uses its current access after an edit.
+  The connector keeps the same identity and inbox.
+  The connect result shows the access the space reported when the chat was reopened.
+  This applies to reopening a chat. It does not update access inside an already connected session.
+
 ## 0.252.0
 
 ### Minor Changes
