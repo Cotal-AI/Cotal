@@ -1,5 +1,28 @@
 # @cotal-ai/auth
 
+## 0.252.0
+
+### Patch Changes
+
+- 440c693: The auth service and a callout replica write the line of each answered connect to the `log` their host gives them. Until now that line went to standard error whatever `log` was set. The `cotal auth-service` command prints the same lines as before.
+- bcbe3f4: Prepares the check of memberships and access changes at every sign-in. Nothing uses it yet.
+- 5a5debf: When this computer's record for an account is damaged, `cotal daemon status` and the desktop app now say that signing out and in again solves it. A finished sign-out moves the record aside, and the next sign-in lists the computer as a new one with no space turned on. Signing out on this computer only leaves the record. Before, the account stayed unusable on this computer until somebody deleted the file by hand.
+- d954b31: Prepares the next step of changes to who may access what: the storage can now hold a record that is longer than one message, in several parts. No command uses it yet, so nothing changes for you.
+- 7d54739: Prepares the next step of changes to who may access what: a space can now record any number of removed permissions, where the storage held eight before. No command uses it yet, so nothing changes for you.
+- 5a5debf: A computer can now send its vitals to its account up to twice a second while somebody is looking at them there. It asks the account's server whether somebody looks, and only where the server says that it has this question. The numbers are the same as in the regular report, which still goes out about once a minute.
+- Updated dependencies [b210139]
+- Updated dependencies [70a4e79]
+- Updated dependencies [5a5debf]
+- Updated dependencies [2e48fdf]
+- Updated dependencies [83ca5d8]
+- Updated dependencies [5d489e4]
+- Updated dependencies [b75da0f]
+- Updated dependencies [4d7a24f]
+- Updated dependencies [5ca667a]
+  - @cotal-ai/core@0.252.0
+  - @cotal-ai/workspace@0.252.0
+  - @cotal-ai/lang@0.252.0
+
 ## 0.251.0
 
 ### Patch Changes
