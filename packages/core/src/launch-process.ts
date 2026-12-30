@@ -31,8 +31,9 @@ export interface PinnedProcess {
   readonly boot: string;
 }
 
-/** `ended` only on proof: the pid is free, a zombie, or another process's, and nothing runs in the group any more, or
- *  the computer has booted since. `left`: the process itself has ended, and something still runs in its group. */
+/** `ended` only on proof: the pid is free, a zombie with no thread left running, or another process's, and nothing runs
+ *  in the group any more, or the computer has booted since. `left`: the process itself has ended, and something still
+ *  runs in its group. */
 export type PinnedProcessState = "running" | "left" | "ended" | "unknown";
 
 const PROBE_MS = 2_000;

@@ -131,8 +131,9 @@ export type SignalOutcome = "terminated" | "killed" | "waiting" | "gone" | "star
  * and sends SIGKILL once that time plus GRACE_MS has passed. Until then the answer is "waiting".
  * A forced stop (`hard`) sends SIGKILL at once. A SIGKILL is not sent again within GRACE_MS.
  *
- * "gone" is a missing entry or a zombie, "start-changed" is a pid that now belongs to another
- * process (never signalled) and "refused" is a pid that may not be signalled or a refused signal.
+ * "gone" is a missing entry or a zombie with no thread left running, "start-changed" is a pid that
+ * now belongs to another process (never signalled) and "refused" is a pid that may not be signalled
+ * or a refused signal.
  * Between the read and the kill the pid can still be reused: node offers no handle that closes it.
  */
 export function signalRecorded(pair: RecordedPair, hard = false): SignalOutcome {

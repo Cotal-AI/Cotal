@@ -155,8 +155,9 @@ export function processGroupOf(pid: number): number | undefined {
   return parsePid(statFields(pid)?.[2] ?? "");
 }
 
-/** The live processes in process group `pgid`. A zombie has exited and holds nothing, so it is not
- *  one. Linux and macOS; elsewhere none. A macOS read that fails throws rather than read as empty. */
+/** The live processes in process group `pgid`. A zombie with no thread left running has exited and
+ *  holds nothing, so it is not one. Linux and macOS; elsewhere none. A macOS read that fails throws
+ *  rather than read as empty. */
 export function processGroupMembers(pgid: number, strict = false): number[] {
   if (process.platform === "darwin") {
     const members = darwinProcessBinding().groupMembers(pgid);

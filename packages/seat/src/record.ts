@@ -169,8 +169,9 @@ export function observeProcessStart(pid: number): ProcessStart | undefined {
 
 /** Whether the process recorded as `pid` with `recorded` start is the same living occurrence, is gone, or cannot be
  *  told. "gone" only on positive evidence: the kernel answering that no such process exists when its entry cannot be
- *  read, or, through this process's own view held before and after the read, a zombie or a start token that differs
- *  from a comparable recorded one. "same" only when a comparable recorded token equals one read the same way.
+ *  read, or, through this process's own view held before and after the read, a zombie with no thread left running or a
+ *  start token that differs from a comparable recorded one. "same" only when a comparable recorded token equals one
+ *  read the same way.
  *  Everything else is "unknown". */
 export function processIdentity(pid: number, recorded: ProcessStart): "same" | "gone" | "unknown" {
   if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
