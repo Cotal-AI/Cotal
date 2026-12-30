@@ -76,7 +76,12 @@ if (process.argv.includes("--resume")) {
     jcodeHome: process.env.JCODE_HOME ?? null,
     runtimeDir: process.env.JCODE_RUNTIME_DIR ?? null,
   });
-  process.on("SIGTERM", () => process.exit(0));
+  // With FAKE_JCODE_TUI_LAST_PROMPT_FILE a person sends a prompt just before the first close.
+  const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+  process.on("SIGTERM", () => {
+    if (lastPrompt && !existsSync(lastPrompt)) writeFileSync(lastPrompt, "running");
+    process.exit(0);
+  });
   setInterval(() => {}, 1_000);
   const quitFile = process.env.FAKE_JCODE_TUI_QUIT_FILE;
   if (quitFile) setInterval(() => { if (existsSync(quitFile)) process.exit(0); }, 50).unref();
@@ -847,9 +852,22 @@ const server = createServer((socket) => {
           runTurn(frame, socket);
           break;
         }
-        case "get_history":
+        case "get_history": {
+          // The turn of the terminal's last prompt: Jcode reports its phase, never a session_status. It ends when the
+          // smoke writes "finished".
+          const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+          const prompt = () => existsSync(lastPrompt) ? readFileSync(lastPrompt, "utf8") : "";
+          if (lastPrompt && prompt() === "running") {
+            event({ ev: "connection_phase", session_id: frame.session_id, phase: "sending request" });
+            const ended = setInterval(() => {
+              if (prompt() !== "finished") return;
+              clearInterval(ended);
+              event({ ev: "turn_done", session_id: frame.session_id });
+            }, 50);
+          }
           reply({ ev: "history", session_id: frame.session_id, messages: history });
           break;
+        }
         default:
           reply({ ev: "ok" });
       }

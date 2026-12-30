@@ -193,6 +193,30 @@ async function checkExitCheckpoints(sessionId: string): Promise<void> {
     await stopped(quitHost) === 0 && checkpointIs(quitHost, sessionId, "quit"));
 }
 
+const running = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/** Sleep and unquiesce a seat whose terminal is open, the first time with a prompt sent as the terminal closes. Returns
+ *  the last terminal's process. */
+async function sleepWithTerminal(seat: Seat, sessionId: string, lastPrompt: string): Promise<number> {
+  const terminals = () => seat.rows().flatMap((row) => row.ev === "tui" && row.pid ? [row.pid] : []);
+  const opened = (count: number) => waitFor(`terminal ${count}`, () => terminals()[count - 1], seat);
+  const first = await opened(1);
+  const refused = await waitFor("a sleep that meets the last prompt", async () => {
+    const answer = await control(seat.control, "quiesce");
+    return existsSync(lastPrompt) ? answer : undefined;
+  }, seat);
+  check("a prompt sent as the terminal closes refuses the sleep", !refused.ok && /turn is running/.test(refused.reason ?? ""), refused);
+  const second = await opened(2);
+  check("a refused sleep opens the terminal again", !running(first) && running(second) && seat.child.exitCode === null);
+  writeFileSync(lastPrompt, "finished");
+  const accepted = await idle(seat);
+  check("a sleep closes the terminal of an idle seat and names its session", accepted.ok && accepted.sessionId === sessionId && !running(second), accepted);
+  await sleep(350);
+  check("the terminal stays closed while the seat is quiesced", terminals().length === 2 && seat.child.exitCode === null);
+  check("an unquiesce opens the terminal again", (await control(seat.control, "unquiesce")).ok && running(await opened(3)));
+  return opened(3);
+}
+
 async function recoveryGate(sessionId: string): Promise<void> {
   const releaseAttach = join(root, "release-recovery");
   const seat = launch(base, {
@@ -243,16 +267,13 @@ try {
   await refuses({ ...base, reopenSession: session }, { FAKE_JCODE_REFUSE_MODEL: base.model }, /model_refused/, true);
   await refuses({ ...base, continueSession: session }, { FAKE_JCODE_REFUSE_EFFORT: base.variant }, /reasoning effort|effort refused/i, true);
 
-  const unnamed = launch(base, { COTAL_JCODE_TUI: "1", FAKE_JCODE_SESSIONS: JSON.stringify([
+  const lastPrompt = join(root, "last-prompt");
+  const unnamed = launch(base, { COTAL_JCODE_TUI: "1", FAKE_JCODE_TUI_LAST_PROMPT_FILE: lastPrompt, FAKE_JCODE_SESSIONS: JSON.stringify([
     candidate("small", cwd, false, 1), candidate("largest", cwd, false, 50), candidate("foreign", root, false, 100), candidate("retired", cwd, true, 200),
   ]) });
   check("the untargeted launch still chooses the largest eligible transcript", await ready(unnamed) === "largest");
-  const tui = await waitFor("the terminal to start", () => unnamed.rows().find((row) => row.ev === "tui"), unnamed);
-  await waitFor("quiesce to refuse the open terminal after the startup turn", async () =>
-    (await control(unnamed.control, "quiesce")).reason?.includes("terminal view is open") ? true : undefined, unnamed);
-  check("a running native terminal prevents quiesce", true);
-  assert(tui.pid);
-  process.kill(tui.pid, "SIGKILL");
+  const terminal = await sleepWithTerminal(unnamed, "largest", lastPrompt);
+  process.kill(terminal, "SIGKILL");
   check("a terminal killed by a signal exits nonzero and keeps the session restartable",
     await stopped(unnamed) === 1 && checkpointIs(unnamed, "largest", "running"));
   await recoveryGate(session);

@@ -78,8 +78,10 @@ Jcode must list it in that seat's private home for the same working directory. A
 or mismatched session refuses the launch. The launch applies its model and reasoning effort without
 sending the briefing or first prompt again.
 
-Ordinary sleep requires an idle host with no pending deliveries, recovery, or open Jcode terminal.
-After the host accepts quiesce, mesh deliveries cannot start a turn until the Manager lifts the gate.
+Ordinary sleep requires an idle host with no pending deliveries or recovery. The terminal talks to
+Jcode directly, so the host closes it first and then checks again that no turn runs. When that check
+refuses the sleep, or the Manager lifts the gate, the host opens the terminal again. After the host
+accepts quiesce, mesh deliveries cannot start a turn until the Manager lifts the gate.
 
 `cotal spawn --resume <id>` forks session `<id>` from your own Jcode home (`JCODE_HOME`, or the
 default Jcode home) into the seat's private home before the seat's instance starts. The Harness API
