@@ -230,9 +230,9 @@ function scheduleUpdateTick(tick: () => void): NodeJS.Timeout {
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; holdRetainStop(): () => void; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
-  const home = homeCotalDir();
+  const home = homeCotalDir(), asking = new AbortController();
   const file = join(home, "update-attempt.json");
-  const check = () => observeAsyncWrite(observe, home, () => checkInstalledRegistry(error => observe?.(error, home)));
+  const check = () => observeAsyncWrite(observe, home, () => checkInstalledRegistry(error => observe?.(error, home), asking.signal));
   let state: Attempt = { failures: 0, result: "not checked", next: Date.now() + Math.random() * UPDATE_HOUR_MS };
   let windowsPending = process.platform === "win32" && existsSync(join(homeCotalDir(), "update-windows.json"));
   let linuxPending = process.platform === "linux" && existsSync(linuxUpdateReceipt());
@@ -372,7 +372,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     owed.look(); busy = tick().catch(error => { host.report(`automatic update: ${String(error)}`); }).finally(() => { busy = undefined; });
   });
   return { status, async check() { await check(); return status(); }, updating, holdRetainStop: retainStop.hold, async close() {
-    closed = true; clearInterval(timer); owed.close();
+    closed = true; asking.abort(); clearInterval(timer); owed.close();
     if (child) {
       child.stdout?.destroy(); child.stderr?.destroy(); child.unref();
     } else await busy;

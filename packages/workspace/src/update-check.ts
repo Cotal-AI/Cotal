@@ -51,7 +51,11 @@ export async function observeUpdateVersion(version: string): Promise<number> {
 type NpmCommand = { file: string; args: string[]; cwd: string; env?: NodeJS.ProcessEnv };
 type NpmCommandFor = (args: string[]) => NpmCommand | Promise<NpmCommand>;
 
-async function queryRegistry(npmCommand?: NpmCommandFor): Promise<{ version?: string; error?: string }> {
+/** How long npm may take for its answer. Its first start on Windows takes up to 8 seconds. A program that asks the background service for a check
+ *  waits 15 seconds, so this stays below that. */
+const REGISTRY_ANSWER_MS = 12_000;
+
+async function queryRegistry(npmCommand?: NpmCommandFor, signal?: AbortSignal): Promise<{ version?: string; error?: string }> {
   const args = ["view", "cotal-ai@latest", "version", "--json", "--fetch-retries=0", "--fetch-timeout=3000", "--update-notifier=false"];
   try {
     const npm: NpmCommand = npmCommand ? await npmCommand(args) : { file: "npm", args, cwd: parse(homedir()).root };
@@ -59,25 +63,29 @@ async function queryRegistry(npmCommand?: NpmCommandFor): Promise<{ version?: st
     return await new Promise<{ version?: string; error?: string }>(resolve => {
       const child = spawn(command.file, command.args, { cwd: npm.cwd, env: npm.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments });
       let stdout = "";
-      const timeout = setTimeout(() => child.kill(), 4000);
+      const end = () => { child.kill(); child.stdout.destroy(); child.stderr.destroy(); child.unref(); settle({ error: "registry latest unavailable" }); };
+      const timeout = setTimeout(end, REGISTRY_ANSWER_MS);
+      const settle = (answer: { version?: string; error?: string }) => { clearTimeout(timeout); signal?.removeEventListener("abort", end); resolve(answer); };
+      signal?.addEventListener("abort", end, { once: true });
+      if (signal?.aborted) end();
       child.stdout.on("data", chunk => { stdout += chunk; if (stdout.length > 8192) child.kill(); });
       child.stderr.resume();
-      child.once("error", error => { clearTimeout(timeout); resolve({ error: error.message }); });
+      child.once("error", error => { settle({ error: error.message }); });
       child.once("close", code => {
-        clearTimeout(timeout);
         try {
           const payload: unknown = JSON.parse(stdout);
           const version = Array.isArray(payload) && payload.length === 1 ? payload[0] : payload;
           if (code !== 0 || typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("registry latest unavailable");
-          resolve({ version });
-        } catch { resolve({ error: "registry latest unavailable" }); }
+          settle({ version });
+        } catch { settle({ error: "registry latest unavailable" }); }
       });
     });
   } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
 }
 
-/** Use npm for registry, proxy and TLS configuration. Resolve the caller's command only when a check is due. */
-export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFailure?: (error: unknown) => void): Promise<UpdateCheck | undefined> {
+/** Use npm for registry, proxy and TLS configuration. Resolve the caller's command only when a check is due. A check that `signal` ends leaves no
+ *  record, so the next one doesn't wait for its hour. */
+export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFailure?: (error: unknown) => void, signal?: AbortSignal): Promise<UpdateCheck | undefined> {
   if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
   keepPrivateDir(homeCotalDir());
   let held;
@@ -90,7 +98,8 @@ export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFail
     const now = Date.now();
     const cached = readUpdateCheck();
     if (cached && now - (cached.checkedAt ?? 0) < UPDATE_DAY_MS && !cached.error || cached && now - cached.attemptedAt < UPDATE_HOUR_MS) return cached;
-    const result = await queryRegistry(npmCommand);
+    const result = await queryRegistry(npmCommand, signal);
+    if (signal?.aborted) return cached;
     if (result.version) return saveObservedVersion(result.version, cached, now);
     const next: UpdateCheck = { ...cached, v: 1, attemptedAt: now, error: result.error };
     writeSecretFileAtomic(join(homeCotalDir(), "update-check.json"), `${JSON.stringify(next)}\n`);
