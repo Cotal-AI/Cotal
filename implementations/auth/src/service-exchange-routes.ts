@@ -215,7 +215,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const reason = "exchange body must be a JSON object";
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an exchange: ${reason}`, 400, { error: reason });
   }
-  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume } = body as {
+  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume, conversationResumeGrant } = body as {
     idpToken?: unknown;
     actor?: unknown;
     actorToken?: unknown;
@@ -226,6 +226,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     sessionGrant?: unknown;
     transferWriter?: unknown;
     conversationResume?: unknown;
+    conversationResumeGrant?: unknown;
   };
   if ((view === "session-caller") !== (sessionGrant !== undefined))
     return send(res, 400, { error: 'view "session-caller" and sessionGrant come together or not at all' });
@@ -258,7 +259,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const readRouting = () => ctx.resolvePluginChannelState(ctx.space);
     if (req.headers["cotal-conversation-resume"] === "1") {
       if (view !== undefined || ttlSec !== undefined) return send(res, 400, { error: "conversation resume cannot mint a bearer" });
-      const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting);
+      const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting, conversationResumeGrant === true);
       if (answer.status === 401) return refuseExchange(res, ctx, policy, peer, peerThrottled, "refused an agent exchange: conversation resume was refused", 401, answer.body);
       if (answer.status === 503) console.error("auth-service: could not complete a verified conversation resume check");
       return send(res, answer.status, answer.body);

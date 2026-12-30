@@ -108,7 +108,7 @@ interface IdentityRecord {
  *  other error leaves the request saved for the next replay. `retryable: false` stops automatic
  *  polling without asserting that the identity was never issued. */
 export type AppIdentityReply =
-  | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
+  | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; accessChanged?: true }
   | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; taken: true }
   | { ok: false; error: string; refused?: ConversationRefusal["decision"]; retryable?: boolean };
