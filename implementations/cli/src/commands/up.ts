@@ -135,6 +135,7 @@ import {
   preservedSourceState,
   resumeInterruptedRestore,
   completeRestoreLabelRecovery,
+  completeRestoreGates,
   LabelRecoveryRefusal,
   assertActiveRestoreLabels,
   deferRestoreLabelSeal,
@@ -1380,6 +1381,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         return;
       }
       await completeRestoreLabelRecovery(restoredAttempt, startupLock);
+      await completeRestoreGates(restoredAttempt.root, restoredAttempt.attemptId, startupLock!);
       if (restoredAttempt.reentry) replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
       else rearmUnboundRestore(restoredAttempt, startupLock);
     }

@@ -5503,6 +5503,8 @@ endpoint's descriptor public, in which case no view is consulted and the answer 
 Descriptor visibility is never inferred from reachability of `describe` alone. A KV browse
 index (record kind `contracts`) is an advisory convenience copy; `describe` is authoritative.
 
+A full restore that brings back the spec record, a deletion included, of an instance that the restored root serves itself MUST create that instance's endpoint gate as one that has registered before. Its `registrationRevision` is the last store revision of the spec key in the restored store, a deletion included. Its `processEpoch` is higher than every epoch of that instance shown by the restored status record and, where they can be read, by the status record and the gate of the store it replaces. The next registration is then a later one.
+
 **Resolving under `see`.** In a space where `see` is activated (§15.7), a governed caller resolves an
 endpoint through the registry's `resolve` (§13.20), never through an endpoint's class `describe`.
 On every issue and every renewal, the issuer grants a governed caller the class form of the

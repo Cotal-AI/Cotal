@@ -1083,7 +1083,7 @@ export async function writeServiceStatus(
   if (!Number.isSafeInteger(current) || current < 0)
     throw new EpEnvelopeError("internal", `the authoritative mapping read returned ${JSON.stringify(current)}, not an unsigned processEpoch`);
   if (args.epoch !== current)
-    throw new EpEnvelopeError("expired", `status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
+    throw new EpEnvelopeError("expired", `${args.endpoint}/${args.instanceId}: status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
   const key = recordStatusKey(RECORD_KINDS.svc, [args.endpoint, iId]);
   const stored = await kv.get(key);
   if (args.expectedStatusRevision !== undefined) {
@@ -1101,7 +1101,7 @@ export async function writeServiceStatus(
     if (recorded.state === SERVICE_ESCALATED)
       throw new EpEnvelopeError("failed-precondition", `"${args.endpoint}/${args.instanceId}" is escalated; the state is terminal and a status write cannot clear it (SPEC 13.6)`);
     if (args.epoch < recorded.epoch)
-      throw new EpEnvelopeError("conflict", `status write from epoch ${args.epoch} is below the stored status epoch ${recorded.epoch} (SPEC 13.9)`);
+      throw new EpEnvelopeError("conflict", `${args.endpoint}/${args.instanceId}: status write from epoch ${args.epoch} is below the stored status epoch ${recorded.epoch} (SPEC 13.9)`);
     if (!bySupervisor) {
       // The supervisor-owned fields ride FORWARD through this instance-side write: they were
       // stripped above, so copy the stored values back (a successor's `ready` convergence
@@ -1343,12 +1343,12 @@ export async function freezeExpectedSet(jsm: JetStreamManager, space: string, en
  *  handle was opened, so the public reader seams do not depend on a caller passing a bind-only KV).
  *  `svc` records, unlike the never-deleted lifecycle families, MAY be deleted on deregistration
  *  (§13.5: a deleted spec is an explicit deregistration), so a DELETE/PURGE marker is reported as
- *  `{ deleted: true }`, never a corruption throw. Absent → `undefined`; malformed → loud. */
+ *  `{ deleted: true, revision }`. Absent → `undefined`; malformed → loud. */
 export async function readSvcRecordLeader(
   jsm: JetStreamManager,
   space: string,
   key: string,
-): Promise<{ value: unknown; revision: number } | { deleted: true } | undefined> {
+): Promise<{ value: unknown; revision: number } | { deleted: true; revision: number } | undefined> {
   const bucket = recordsBucket(space);
   let m;
   try {
@@ -1360,7 +1360,9 @@ export async function readSvcRecordLeader(
     throw wrapped;
   }
   if (!m) return undefined;
-  if (m.header?.get("KV-Operation")) return { deleted: true }; // a deregistration, not corruption (§13.5)
+  const operation = m.header?.get("KV-Operation");
+  if (operation === "DEL" || operation === "PURGE") return { deleted: true, revision: m.seq };
+  if (operation) throw new EpEnvelopeError("internal", `the service registry key ${key} has invalid KV operation ${operation}`);
   return { value: decodeRecordJson(m.data, key), revision: m.seq };
 }
 
@@ -1412,4 +1414,3 @@ export function serviceEpochReader(jsm: JetStreamManager, space: string, endpoin
     return parseServiceStatus(rec.value).epoch;
   };
 }
-
