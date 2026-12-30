@@ -132,6 +132,13 @@ const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> 
   switch: "Cotal couldn’t confirm whether automatic updates are on.",
   check: "Cotal couldn’t check for updates.",
 };
+/** The system didn't take this start. Mostly nobody entered an administrator's password, but a start during a shutdown, or beside another
+ *  run of the same unit, can end the same way. So the sentence names no cause, and says nothing about what that other run changes. */
+const LINUX_REQUEST_REFUSED: Record<"install" | "switch" | "check", string> = {
+  install: "The update didn’t start. If the system asks for a password, it needs an administrator’s.",
+  switch: "This change to automatic updates didn’t start. If the system asks for a password, it needs an administrator’s.",
+  check: LINUX_REQUEST_UNCONFIRMED.check,
+};
 const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
   scheduled: "Cotal checks for updates automatically.",
   "not-scheduled": "Automatic update checks aren’t scheduled.",
@@ -205,7 +212,7 @@ export function linuxRequestMessage(word: unknown, action: "install" | "switch" 
   if (value === "unsupported:unpackaged") return LINUX_UNPACKAGED_SENTENCE;
   const unsupported = value.startsWith("unsupported:") ? value.slice("unsupported:".length) : "";
   if (LINUX_UNSUPPORTED_REASONS.has(unsupported)) return LINUX_UNSUPPORTED_SENTENCES[unsupported]!;
-  return LINUX_REQUEST_UNCONFIRMED[action];
+  return (value === "request-refused" ? LINUX_REQUEST_REFUSED : LINUX_REQUEST_UNCONFIRMED)[action];
 }
 
 /** An administrator can ask the worker to recover a pause, an unreadable run result, or an unconfirmed run with an unknown pause answer. */
