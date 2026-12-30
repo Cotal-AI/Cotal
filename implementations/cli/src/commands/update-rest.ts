@@ -63,7 +63,7 @@ export interface RestDeps {
 }
 
 /** `asleep`: no agent runs on the Manager any more. `older`: the Manager cannot say whether an agent could
- *  sleep. `unread`: its list could not be read. `cannot`: agents that can never sleep, and nothing was changed.
+ *  sleep. `unread`: its list could not be read. `cannot`: agents that can never sleep.
  *  `busy`: agents or runs the update did not wait for any longer. */
 export type RestOutcome =
   | { readonly kind: "asleep" }
@@ -125,7 +125,7 @@ function restingWith(record: RestRecord, rows: unknown): RestingAgent[] {
 type Answer =
   | { readonly kind: "free"; readonly lifecycleUid: string; readonly blind: boolean; readonly parent: boolean }
   | { readonly kind: "busy" | "never"; readonly reason: string }
-  | { readonly kind: "gone" | "older" };
+  | { readonly kind: "older" };
 
 /** Ask, without changing anything, whether one agent could sleep now. */
 async function askAgent({ name, connector }: RunningAgent, host: RestHost, deps: RestDeps): Promise<Answer> {
@@ -140,8 +140,7 @@ async function askAgent({ name, connector }: RunningAgent, host: RestHost, deps:
     return { kind: "free", lifecycleUid, blind: check.background !== "none", parent: Array.isArray(check.children) && check.children.length > 0 };
   }
   // A Manager from before the question refuses the argument, and one from before sleep has no such command.
-  if (reply.code === "bad-request" || (reply.code === "unimplemented" && reply.preSubmitRefusal)) return { kind: "older" };
-  if (reply.code === "not-found") return { kind: "gone" };
+  if (reply.code === "bad-request" || (reply.code === "unimplemented" && reply.preSubmitRefusal) || unlisted(reply)) return { kind: "older" };
   return { kind: reply.code === "unimplemented" || reply.code === "permission-denied" ? "never" : "busy", reason: refusal(name, reply) };
 }
 
@@ -150,14 +149,20 @@ async function asked(deps: Pick<RestDeps, "ask">, command: string, args: Record<
   catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
 }
 
+/** Whether the Manager does not list a command the request needs, so nothing was sent. A name it does not know is
+ *  answered, or refused while the name is looked up. */
+const unlisted = (reply: ManagerReply): boolean => reply.code === "not-found" && !reply.answered && !reply.preSubmitRefusal;
+
 function refusal(name: string, reply: ManagerReply): string {
   const reason = oneLine(reply.error ?? "the agent host gave no reason");
   return reason.includes(name) ? reason : `${name}: ${reason}`;
 }
 
-/** Workflow runs in progress. A run whose next step asks a sleeping agent would fail. */
-async function liveRuns(deps: RestDeps): Promise<string[]> {
+/** Workflow runs in progress, or undefined where the Manager shows this sign-in none. A run whose next step asks a
+ *  sleeping agent would fail. */
+async function liveRuns(deps: RestDeps): Promise<string[] | undefined> {
   const reply = await asked(deps, "runPs", undefined, CHECK_MS);
+  if (unlisted(reply)) return undefined;
   if (reply.ok && Array.isArray(reply.data))
     return (reply.data as { runId?: unknown; state?: unknown }[]).filter((run) => run.state === "running").map((run) => `workflow run ${oneLine(String(run.runId))} is in progress`);
   return [`the workflow runs on the agent host could not be read: ${oneLine(reply.error ?? "no list")}`];
@@ -190,10 +195,15 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     const began = record.agents.length > 0;
     if (answers.some((answer) => answer.kind === "older")) return { kind: "older" };
     const never = answers.flatMap((answer) => answer.kind === "never" ? [{ agent: answer.name, reason: answer.reason, since: Date.now() }] : []);
-    if (never.length > 0 && !began) return { kind: "cannot", holders: never };
+    if (never.length > 0) {
+      // Waiting does not change it, so the update ends here also when others sleep already.
+      if (began) keep({ waitingFor: never });
+      return { kind: "cannot", holders: never };
+    }
     const busy = answers.flatMap((answer) => answer.kind === "busy" ? [{ agent: answer.name, reason: answer.reason }] : []);
     const free = answers.flatMap((answer) => answer.kind === "free" ? [answer] : []);
-    const holds = [...never, ...busy, ...refused.filter(({ agent }) => free.some(({ name }) => name === agent)), ...(await liveRuns(deps)).map((reason) => ({ reason }))];
+    const runs = await liveRuns(deps);
+    const holds = [...busy, ...refused.filter(({ agent }) => free.some(({ name }) => name === agent)), ...(runs ?? []).map((reason) => ({ reason }))];
     refused = [];
     if (holds.length > 0) {
       const holders = holds.map(({ agent, reason }: Omit<Holder, "since">): Holder => ({ ...(agent === undefined ? {} : { agent }), reason, since: record.waitingFor.find((before) => before.agent === agent && before.reason === reason)?.since ?? Date.now() }));
@@ -208,17 +218,14 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     }
     told = "";
     const blind = free.filter((answer) => answer.blind).map(({ name }) => name);
-    if (blind.length > 0 && !blindTold) {
-      deps.out(`The update cannot see whether ${named(blind)} ${blind.length > 1 ? "run" : "runs"} a command in the background. Such a command ends when the agent goes to sleep.`);
-      blindTold = true;
+    if (!blindTold) {
+      if (blind.length > 0) deps.out(`The update cannot see whether ${named(blind)} ${blind.length > 1 ? "run" : "runs"} a command in the background. Such a command ends when the agent goes to sleep.`);
+      if (!runs) deps.out("The update cannot see whether a workflow run is in progress there. A step that asks a sleeping agent fails.");
+      blindTold = blind.length > 0 || !runs;
     }
     // Each agent another one started sleeps first. Agents that name only each other sleep together.
     const childless = free.filter((answer) => !answer.parent);
     const next = childless.length > 0 ? childless : free;
-    if (next.length === 0) {
-      if (await deps.pause(REST_POLL_MS)) return { kind: "busy", holders: [] };
-      continue;
-    }
     const round = Math.max(0, ...record.agents.map((agent) => agent.round)) + 1, askedAt = Date.now();
     const others = (names: readonly string[]) => record.agents.filter((agent) => !names.includes(agent.name));
     keep({ waitingFor: [], agents: [...others(next.map(({ name }) => name)), ...next.map(({ name, lifecycleUid }) => ({ name, lifecycleUid, round, askedAt }))] });

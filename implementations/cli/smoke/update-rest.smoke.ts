@@ -37,7 +37,10 @@ class StandIn {
   readonly agents = new Map<string, Agent>();
   readonly order: string[] = [];
   runs: { runId: string; state: string }[] = [];
-  older = false;
+  /** What a Manager from before the question answers to it. */
+  older?: ManagerReply;
+  /** What it answers when asked for its workflow runs, in place of the list. */
+  runsAnswer?: ManagerReply;
   clock = 1_000;
   afterSleep: (name: string) => void = () => {};
 
@@ -68,7 +71,7 @@ class StandIn {
   }
   readonly ask: RestDeps["ask"] = async (command, args) => {
     if (command === "ps") return { ok: true, data: [...this.agents].map(([name, agent]) => ({ name, agent: "claude", mode: "pty", status: agent.status, lifecycleUid: agent.uid })) };
-    if (command === "runPs") return { ok: true, data: this.runs };
+    if (command === "runPs") return this.runsAnswer ?? { ok: true, data: this.runs };
     const name = String(args?.name), agent = this.agents.get(name);
     if (!agent) return { ok: false, code: "not-found", nativeOutcome: "not-executed", error: `no agent ${name} on this Manager` };
     if (command === "wake") {
@@ -79,7 +82,7 @@ class StandIn {
       return { ok: true, data: { name, lifecycleUid: agent.uid } };
     }
     if (args?.check !== true) return this.sleep(name);
-    if (this.older) return { ok: false, code: "bad-request", error: "args do not validate against the input schema: must NOT have additional properties: check" };
+    if (this.older) return this.older;
     if (agent.never) return { ok: false, code: "unimplemented", nativeOutcome: "not-executed", answered: true, error: `${name} ${agent.never}` };
     if (agent.busy) return { ok: false, code: "failed-precondition", nativeOutcome: "not-executed", answered: true, error: `${name} ${agent.busy}` };
     const children = this.children(name);
@@ -269,13 +272,34 @@ try {
     assert.ok(!asked.lines.some((line) => line.includes("Ctrl-C")));
     check("once an agent sleeps, an update nobody watches waits as well, and never ends a turn itself");
   }
+  for (const [what, older] of Object.entries<ManagerReply>({
+    "the question": { ok: false, code: "bad-request", nativeOutcome: "not-executed", error: "args do not validate against the input schema: must NOT have additional properties: check" },
+    sleep: { ok: false, code: "unimplemented", preSubmitRefusal: true, nativeOutcome: "not-executed", error: "Manager m does not support sleep. Update that Manager and try again." },
+    inspect: { ok: false, code: "not-found", nativeOutcome: "not-executed", error: "command \"inspect\" is not in manager's visible surface; describe lists ps, status" },
+  })) {
+    const manager = new StandIn();
+    manager.add("first");
+    manager.older = older;
+    assert.deepEqual(await restAgents(host(), deps(manager)), { kind: "older" });
+    assert.deepEqual(manager.order, []);
+    check(`a Manager that does not know ${what} is told from one whose agents could sleep`);
+  }
   {
     const manager = new StandIn();
     manager.add("first");
-    manager.older = true;
-    assert.deepEqual(await restAgents(host(), deps(manager)), { kind: "older" });
-    assert.deepEqual(manager.order, []);
-    check("a Manager that does not know the question is told from one whose agents could sleep");
+    const ask: RestDeps["ask"] = async (command, args, timeoutMs) => {
+      if (command !== "sleep" || !manager.agents.has("late")) return manager.ask(command, args, timeoutMs);
+      manager.agents.delete("late");
+      return { ok: false, code: "not-found", preSubmitRefusal: true, nativeOutcome: "not-executed", error: "could not resolve \"late\": no agent late" };
+    };
+    manager.add("late");
+    manager.runsAnswer = { ok: false, code: "not-found", nativeOutcome: "not-executed", error: "command \"run-ps\" is not in manager's visible surface; describe lists ps, sleep, status" };
+    const asked = deps(manager, () => {});
+    assert.deepEqual(await restAgents(host(), { ...asked, ask }), { kind: "asleep" });
+    assert.deepEqual(manager.order, ["sleep first"]);
+    check("an agent that ends while it is asked is not taken for an older Manager");
+    assert.equal(asked.lines.at(-1), "The update cannot see whether a workflow run is in progress there. A step that asks a sleeping agent fails.");
+    check("where the workflow runs are not shown, the update says so before the first sleep and goes on");
   }
   {
     const at = host(), manager = new StandIn();
@@ -287,6 +311,13 @@ try {
     assert.equal(restStayLines(staying(at), rest as Extract<typeof rest, { kind: "cannot" }>, undefined)[1], "  task is a once seat and cannot sleep; let its task finish or stop it instead");
     assert.equal((await restAgents(at, { ...deps(manager), reopens: async () => false })).kind, "cannot");
     check("one agent that can never sleep, or that the new version could not wake, keeps all awake");
+    delete manager.agents.get("task")!.never;
+    manager.add("child", { startedBy: "first" });
+    manager.afterSleep = () => { manager.agents.get("first")!.never = "was handed to another program and cannot sleep"; };
+    const later = await restAgents(at, deps(manager, undefined, false));
+    assert.equal(later.kind, "cannot");
+    assert.match(restStayLines(staying(at), later as Extract<typeof later, { kind: "cannot" }>, readRestRecord(at)).join("\n"), /put task and child to sleep .+\n  Waiting since .+: first was handed to another program and cannot sleep\n/);
+    check("an agent that can't sleep any more ends the update also after others went to sleep, and names all of them");
   }
   {
     const manager = new StandIn();
