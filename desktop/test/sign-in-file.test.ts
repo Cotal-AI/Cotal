@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SIGN_IN_FILE_OPERATION } from "../src/state/accounts.ts";
-import { CLOUD, refused, RUN, settle, silent, Stage, working } from "./stage.ts";
+import { CLOUD, refused, RUN, settle, silent, stage as makeStage, working } from "./stage.ts";
 
 const damaged = { kind: "damaged" as const, digest: "a".repeat(64), names: ["Ada"] };
 const unreadable = { ...working(), signInFile: damaged };
 const refuseDamage = refused("SCHEMA_INVALID", { detail: { signInFile: damaged } });
 
 test("the shared sign-in repair has a running operation while its logout is held", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, operations } = stage.app;
   accounts.askRepair(damaged, CLOUD, "sign-out");
   const deleting = accounts.confirmRepair();
@@ -22,7 +22,7 @@ test("the shared sign-in repair has a running operation while its logout is held
 });
 
 test("Cancelling an open recovery question sends neither deletion nor sign-in", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   await stage.app.service.read();
   const accounts = stage.app.accounts;
   accounts.askRepair(damaged, CLOUD, "sign-in");
@@ -34,7 +34,7 @@ test("Cancelling an open recovery question sends neither deletion nor sign-in", 
 });
 
 test("a refused sign-in offers recovery without opening its browser", async context => {
-  const stage = new Stage(context);
+  const stage = makeStage(context);
   await stage.app.service.read();
   stage.replies.login = refuseDamage;
   await stage.app.accounts.signIn(CLOUD);
@@ -44,7 +44,7 @@ test("a refused sign-in offers recovery without opening its browser", async cont
 });
 
 for (const local of [false, true]) test(`sign-out refusal offers deletion without reopening sign-in: ${local ? "here" : "ordinary"}`, async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   stage.replies["logout-review"] = refuseDamage;
   stage.replies.logout = () => { stage.status = working(); return { damagedSession: "deleted" }; };
   const accounts = stage.app.accounts;
@@ -57,7 +57,7 @@ for (const local of [false, true]) test(`sign-out refusal offers deletion withou
 });
 
 test("a file that only misses its end is kept: the way on is signing out on this computer only", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   await service.read();
   // The bridge's answer for such a file, as daemon-local-signout.smoke.ts gets it.
@@ -76,7 +76,7 @@ test("a file that only misses its end is kept: the way on is signing out on this
 });
 
 for (const damagedSession of ["deleted", "readable"]) test(`sign-in recovery follows the ${damagedSession} result`, async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   stage.replies.logout = () => { stage.status = working(); return { damagedSession }; };
   stage.replies.login = { outcome: "signed-in" };
   const accounts = stage.app.accounts;
@@ -94,7 +94,7 @@ for (const [code, detail, expected] of [
   ["OPERATION_UNKNOWN", undefined, "status"],
   ["NOT_RUNNING", undefined, "status"],
 ] as const) test(`deletion refused: ${code}`, async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   stage.replies.logout = refused(code, { detail });
   const accounts = stage.app.accounts;
   accounts.askRepair(damaged, CLOUD, "sign-in");
@@ -112,7 +112,7 @@ for (const [code, detail, expected] of [
 });
 
 test("a kept file stays on the card until a later read proves the file is readable", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   await service.read();
   stage.replies.logout = refused("DEPENDENCY_UNAVAILABLE", { detail: { damagedSessionKept: true } });
@@ -127,7 +127,7 @@ test("a kept file stays on the card until a later read proves the file is readab
 });
 
 for (const restarted of [true, false]) test(`a service too old to delete the file: ${restarted ? "a restart from anywhere brings the actions back" : "the same run keeps asking for the restart"}`, async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   await service.read();
   stage.replies.logout = refused("UNKNOWN_FIELD");
@@ -144,7 +144,7 @@ for (const restarted of [true, false]) test(`a service too old to delete the fil
 });
 
 test("a service replaced while it was asked doesn't leave a restart request behind", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   await service.read();
   stage.replies.logout = undefined;
@@ -161,7 +161,7 @@ test("a service replaced while it was asked doesn't leave a restart request behi
 });
 
 test("a replacement that was seen before the refusal ends the restart request, also when the service then falls silent", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   await service.read();
   stage.replies.logout = undefined;
@@ -179,7 +179,7 @@ test("a replacement that was seen before the refusal ends the restart request, a
 });
 
 test("a run first seen while it was asked stands for the one that refused", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   assert.equal(service.get().status, undefined, "nothing has been read yet");
   stage.replies.logout = undefined;
@@ -196,7 +196,7 @@ test("a run first seen while it was asked stands for the one that refused", asyn
 });
 
 test("a restart request ends with a restart also when nothing was known about the service before", async context => {
-  const stage = new Stage(context, unreadable);
+  const stage = makeStage(context, unreadable);
   const { accounts, service } = stage.app;
   assert.equal(service.get().status, undefined, "nothing has been read yet");
   stage.replies.logout = refused("UNKNOWN_FIELD");
@@ -210,7 +210,7 @@ test("a restart request ends with a restart also when nothing was known about th
 });
 
 test("a plain account status does not cancel a fresh sign-out or sign-in refusal", async context => {
-  const stage = new Stage(context);
+  const stage = makeStage(context);
   const { accounts, service } = stage.app;
   stage.replies.login = refuseDamage;
   stage.replies["logout-review"] = refuseDamage;
