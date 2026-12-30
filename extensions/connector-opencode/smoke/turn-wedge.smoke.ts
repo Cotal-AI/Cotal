@@ -35,6 +35,7 @@ import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parseP
 import { configFromEnv, cotalToolSpecs, MeshAgent } from "@cotal-ai/connector-core";
 import { connect as rawConnect } from "@nats-io/transport-node";
 import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { managedWakeYieldRetry } from "./_managed-wake-yield-retry.js";
 import { AgentProject } from "../src/agent-project.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -1104,6 +1105,15 @@ try {
     const statusTool = ctx2.addedTools.find((t) => t.name === "cotal_status");
     const out2 = statusTool ? String((await statusTool.execute({ text: "x", owner: "u_attacker" })).content) : "threw: no cotal_status tool";
     check("2.x: a {text, owner} call to a registered tool's execute is refused by name", out2.startsWith("⚠") && out2.includes("owner"), out2);
+    await dispose2?.();
+    dispose2 = undefined;
+    const replacement = await managedWakeYieldRetry(servers2, space2, dir2, "replace");
+    check("2.x: a new agent recovers while the stopped agent's history answer is held",
+      replacement.posts === 1 && replacement.refusals === 0 && replacement.accepted === 1 && replacement.idleResults === 0, replacement);
+    const receipt = await managedWakeYieldRetry(servers2, space2, dir2);
+    check("2.x: a refused managed wake yield keeps one native result without a second POST",
+      receipt.posts === 1 && receipt.refusals === 1 && receipt.accepted === 1 && receipt.idleResults === 0, receipt);
+    console.log(`managed wake yield retry: native-posts=${receipt.posts} refused-yields=${receipt.refusals} accepted-results=${receipt.accepted} idle-results=${receipt.idleResults}`);
   } finally {
     if (originalStderrWrite2) process.stderr.write = originalStderrWrite2;
     await dispose2?.();

@@ -120,6 +120,8 @@ The first hop still uses the installed updater. If the old updater cannot replac
 
 A manual update from 0.164.10 with a machine daemon can report a readiness failure after installing and starting the target. Check `cotal daemon status` for the target version before trying to repair or reinstall it.
 
+A Manager without managed self-participation does not continue a version 3 run or deliver its managed self-wake; a compatible Manager can resume the run, but a wake whose recorded delivery deadline has passed cannot be delivered.
+
 ## Restart the mesh
 
 Complete release-specific credential and state migrations first. Restart each component in the stated order, from its original root and supervisor with its recorded options. For a local background stack, use the original `cotal up` command from that project. Keep `--foreground` in foreground service definitions. Do not prepare a replacement space during an ordinary upgrade.

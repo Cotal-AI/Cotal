@@ -147,6 +147,7 @@ export function createRunEffectHost(
   cancellationObserved?: () => string | undefined,
   pause?: { readonly reason: string | undefined },
   resuming = false,
+  managedParticipant?: () => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"],
 ): RunEffectHost {
   const pinned = structuredClone(binding);
   const rawPauses = createRunPauseHost(broker, pinned, authority);
@@ -168,7 +169,7 @@ export function createRunEffectHost(
     rearm: () => rawPauses.rearm(),
   });
 
-  const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, { pauses, waits, authority, admission, ...(cancellationObserved !== undefined ? { cancellationObserved } : {}) });
+  const handler = new MeshHandler(broker.nc, broker.kv, broker.js, broker.jsm, pinned, new EpfSettleWatcher((ref) => pauses.pollSettle(ref.token)), Date.now, { pauses, waits, authority, admission, ...(managedParticipant !== undefined ? { managedParticipant } : {}), ...(cancellationObserved !== undefined ? { cancellationObserved } : {}) });
   const restore = <T>(operation: () => Promise<T>): Promise<T> => resuming ? authority.duringRestoration(operation) : operation();
 
   async function dispatch<R, T>(kind: string, req: R, ctx: EffectContext, call: (request: R, context: EffectContext) => Promise<T>): Promise<T> {

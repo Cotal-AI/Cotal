@@ -61,6 +61,15 @@ export const WALKER_LANGUAGE_VERSION = "1";
 /** The engine's language. See {@link WALKER_LANGUAGE_VERSION} for why these are two constants. */
 export const ENGINE_LANGUAGE_VERSION = "2";
 
+/** The compiled engine with managed participation on hosted runs. */
+export const MANAGED_PARTICIPATION_VERSION = "3";
+
+export type CompiledLanguageVersion = typeof ENGINE_LANGUAGE_VERSION | typeof MANAGED_PARTICIPATION_VERSION;
+
+export function isCompiledLanguageVersion(version: string): version is CompiledLanguageVersion {
+  return version === ENGINE_LANGUAGE_VERSION || version === MANAGED_PARTICIPATION_VERSION;
+}
+
 /**
  * THE CURRENT LANGUAGE: what a FRESH run gets, and the only thing a caller choosing no engine can
  * mean. It is the dispatcher's constant - it decides which engine a run with no recorded version is

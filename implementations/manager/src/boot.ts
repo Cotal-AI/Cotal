@@ -17,6 +17,7 @@ import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { RunHosting } from "./run-hosting.js";
+import { managedRunParticipant } from "./managed-run-participant.js";
 import { hostMachine } from "./status-and-models.js";
 import { TranscriptReceiver } from "./transcript-receive.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -46,6 +47,7 @@ export interface ManagerBootDeps {
   resumeCredRenewal: () => Manager["resumeCredRenewal"];
   setResumeCredRenewal: (value: Manager["resumeCredRenewal"]) => void;
   runHosting: () => Manager["runHosting"];
+  managedParticipant: (admission: import("@cotal-ai/core").RunAdmission) => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"];
   setRunHosting: (value: Manager["runHosting"]) => void;
   runtimeKind: () => Manager["runtimeKind"];
   staticLifecycle: () => Manager["staticLifecycle"];
@@ -88,6 +90,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     resumeCredRenewal: () => m["resumeCredRenewal"],
     setResumeCredRenewal: (value) => { m["resumeCredRenewal"] = value; },
     runHosting: () => m["runHosting"],
+    managedParticipant: (admission) => managedRunParticipant(m, admission),
     setRunHosting: (value) => { m["runHosting"] = value; },
     runtimeKind: () => m["runtimeKind"],
     staticLifecycle: () => m["staticLifecycle"],
@@ -558,6 +561,7 @@ export class ManagerBoot {
         issueAttempt: remoteRuns.issueAttempt,
         issueOperator: remoteRuns.issueOperator,
         renewRun: remoteRuns.renewRun,
+        managedParticipant: this.deps.managedParticipant,
       });
       void this.runHosting.reconcile().catch((e) => console.error(`! workflow-run boot reconcile failed: ${rejectionText(e)}`));
     } else if (!this.remoteAuthority && !this.userMode) {

@@ -8,10 +8,10 @@ import { requireManagerAuthorityHolder } from "./platform-control.js";
 import { handleRemoteRunCancel, parseRemoteRunCancelRequest, admitRemoteRun, handleRemoteRunSubmission, authorizeRemoteRunAttempt, parseRemoteRunAdmissionRequest, parseRemoteRunAttemptRequest, parseRemoteRunRevokeRequest, revokeRemoteRun, type ObservedRunRequest, type RemoteRunAttemptGrant } from "./manager-authority.js";
 import { authorizeRemoteManagerGoalIndexScan, completeRemoteManagerGoalIndexScan } from "./manager-goal-index.js";
 import { authorizeRemoteManagerAdmin } from "./manager-admin-authorization.js";
-import { authorizeRemoteManagerParticipation } from "./manager-participation-authorization.js";
+import { authorizeRemoteManagerParticipation, readParticipationLifecycle } from "./manager-participation-authorization.js";
 import { authorizeRemoteManagerSkills } from "./manager-skills-authorization.js";
 import { remoteManagerSurface } from "./manager-contract.js";
-import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
+import type { LifecycleRegistry } from "./lifecycle-registry.js";
 import type { RunCancelObservations } from "./run-cancel-observation.js";
 import { findActorUnified, withCurrentGrantRead } from "./ledger.js";
 import { liveCapabilityRestricted } from "./live-native-restriction.js";
@@ -106,7 +106,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
       return authorizeRemoteManagerParticipation({
         managerOwner: holder.owner, managerScope: holder.scope, proofSecret: dataAccount.signingSeed,
         space, request, dir: opts.dir, observeManagerGate: observeLegacyManagerGate,
-        readLifecycle: (owner, actor) => readLifecycleHeadForOperation(barrierReg, owner, actor),
+        readLifecycle: (owner, actor) => readParticipationLifecycle(barrierReg, owner, actor),
       });
     },
     authorizeManagerSkills: ({ owner, scope, request }) => {

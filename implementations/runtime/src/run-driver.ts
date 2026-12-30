@@ -60,9 +60,11 @@ import {
   resolvePins,
   RuntimeFault,
   ENGINE_LANGUAGE_VERSION,
+  MANAGED_PARTICIPATION_VERSION,
   WALKER_LANGUAGE_VERSION,
   journalEntryKeyString,
   type EffectHandler,
+  type CompiledLanguageVersion,
   type JournalEntry,
   type RunPins,
   type EffectCeilings,
@@ -111,8 +113,9 @@ interface HostedEngine {
 
 /** The compiled engine consumes the same request either way: pins plus the activated entries say
  *  whether this is a fresh run or a resume, exactly as they say it to the walker underneath. */
-const hostedEngineRun = (r: HostedEngineRequest): Promise<RunResult> =>
+const hostedEngineRun = (compiledVersion: CompiledLanguageVersion, r: HostedEngineRequest): Promise<RunResult> =>
   runOnHostedEngine({
+    compiledVersion,
     source: r.source,
     runId: r.options.runId,
     pins: r.options.pins,
@@ -131,29 +134,15 @@ const hostedEngineRun = (r: HostedEngineRequest): Promise<RunResult> =>
     ...(r.options.onLog !== undefined ? { onLog: r.options.onLog } : {}),
   });
 
-/**
- * THE LANGUAGE VERSIONS THIS BUILD'S DRIVER CAN HOST, most preferred first.
- *
- * This is a fact about the DRIVER, not about the language, and this build serves both: a fresh run
- * is stamped "2" and executes on the compiled engine — the transform runs here, the program runs in
- * a locked-down worker thread, and the effects and the durable journal stay in THIS process, bridged
- * over a MessagePort so no socket, client or credential enters the isolate that holds the program
- * (`engine-host.ts`) — and every version-1 record keeps routing to the walker, which is the
- * walker's whole job. What a run is stamped with must be the version of the engine that will
- * actually execute it: stamping "2" and calling the walker is REFUSED L5008, measured when this
- * table held one entry.
- *
- * ORDER IS THE PRECEDENCE and it is declared, never derived: a fresh run takes the first entry. A
- * sort over the keys would make "which version is preferred" a fact about string collation, which is
- * not a thing anyone decided.
- */
+/** Fresh runs default to V2. Only the trusted hosted admission can select V3. */
 const ENGINES: readonly HostedEngine[] = [
-  { version: ENGINE_LANGUAGE_VERSION, run: hostedEngineRun, resume: hostedEngineRun },
+  { version: ENGINE_LANGUAGE_VERSION, run: (r) => hostedEngineRun(ENGINE_LANGUAGE_VERSION, r), resume: (r) => hostedEngineRun(ENGINE_LANGUAGE_VERSION, r) },
   {
     version: WALKER_LANGUAGE_VERSION,
     run: (r) => runProgram(r.source, { ...r.options, journal: r.journal }),
     resume: (r) => resumeProgram(r.source, r.journal, r.options),
   },
+  { version: MANAGED_PARTICIPATION_VERSION, run: (r) => hostedEngineRun(MANAGED_PARTICIPATION_VERSION, r), resume: (r) => hostedEngineRun(MANAGED_PARTICIPATION_VERSION, r) },
 ];
 
 /**
@@ -227,8 +216,7 @@ function unservedLanguage(version: string | undefined): RuntimeFault {
   return new RuntimeFault(
     "L5023",
     `this run ${met} and this build serves ${ENGINES.map((e) => e.version).join(", ")}. `
-      + `A record replays only on an engine that speaks its language: version 1 is the tree-walker and version 2 is the engine, and they are `
-      + `different languages rather than two speeds of one.\n\n`
+      + `A record replays only on an engine that speaks its language.\n\n`
       + `Options\n  ${repair}\n  fork(run, <step>) start a new run on this build, keeping the prefix`,
   );
 }
@@ -297,6 +285,9 @@ export interface DriveRequest {
   readonly source: string;
   readonly lease: RunLease;
   readonly handler: EffectHandler;
+  readonly freshLanguageVersion?: CompiledLanguageVersion;
+  /** Select the host effect semantics before restoration can consume the journal. */
+  readonly onLanguageVersion?: (version: string) => void;
   /**
    * The records bucket. NOT optional, and deliberately so: the run record holds the pins a resume
    * must read back and the high-water ordinal that is the only thing able to see a truncated
@@ -572,7 +563,7 @@ async function drive(
       // statement: it was started, pinned, and those pins are not this attempt's to re-decide.
       return { status: "released", reason: new RunAlreadyStarted(req.runId, 0) };
     }
-    engine = ENGINES[0]!;
+    engine = ENGINES.find((entry) => entry.version === (req.freshLanguageVersion ?? ENGINE_LANGUAGE_VERSION))!;
     // Resolved ONCE, here, from the host clock read exactly once — from here on the epoch is a
     // recorded fact, and a second read could not be the same run's epoch.
     pins = resolvePins(
@@ -616,6 +607,7 @@ async function drive(
     engine = served;
   }
 
+  req.onLanguageVersion?.(engine.version);
   let appender, replayed = false;
   try {
     appender = await activateRun(js, jsm, {

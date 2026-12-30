@@ -30,6 +30,8 @@ import { compactOpenCode2 } from "../src/compact2.js";
 import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
 import { activeSessionsOf } from "../src/native-idle.js";
 import { openCodeLocation } from "../src/native-writes2.js";
+import { claimManagedWake, managedWakeResult } from "../src/managed-wake.js";
+import type { OpenCode2MessagePage } from "../src/agui-source2.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { resolveOpencode2Root } from "../src/opencode2-launch.js";
@@ -49,13 +51,14 @@ if (nativeHelperShell && expectedVersion !== "2.6.7" && expectedVersion !== "2.4
 const refuseInstructions = process.argv.includes("--instruction-404");
 const commandFirst = process.argv.includes("--command-first");
 const reloadModelPin = process.argv.includes("--reload-model-pin");
+const managedWakeReceipt = process.argv.includes("--managed-wake-receipt");
 const configWriteVariant = process.argv.find((arg) => arg.startsWith("--config-write-reload"))?.split("=")[1];
 const configWrite = process.argv.some((arg) => arg.startsWith("--config-write-reload"));
 if (configWrite && configWriteVariant !== undefined && !["same", "global", "project", "rename", "mcp", "plugins"].includes(configWriteVariant)) throw new Error("--config-write-reload takes no value, or =same, =global, =project, =rename, =mcp or =plugins");
 const locationReloadVariant = process.argv.find((arg) => arg.startsWith("--location-reload"))?.split("=")[1];
 const locationReload = process.argv.some((arg) => arg.startsWith("--location-reload"));
 if (locationReload && (configWrite || !["idle", "held"].includes(locationReloadVariant ?? ""))) throw new Error("--location-reload takes =idle or =held, and not with --config-write-reload");
-let result = configWrite || locationReload || reloadModelPin || nativeHelperShell ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
+let result = configWrite || locationReload || reloadModelPin || nativeHelperShell || managedWakeReceipt ? { passed: 0, failed: 0 } : { passed: refuseInstructions || commandFirst ? 1 : 7, failed: 0 };
 const personaMarker = "The violet compass points to Wednesday.";
 const defaultSystem = "You are an AI agent running in OpenCode, a coding agent harness.";
 const compactSummary = [
@@ -340,6 +343,24 @@ async function main(denyShell = false): Promise<void> {
       assert.equal(primary, expectedVerdict, "primary shell control");
       if (helper === expectedVerdict) result.passed++;
       else result.failed++;
+    } else if (managedWakeReceipt) {
+      const statePath = join(root, "receipt-state");
+      const goalId = "native-receipt-probe";
+      const claim = claimManagedWake(statePath, goalId);
+      assert.equal(claim.fresh, true);
+      const sent = await api(`/api/session/${session}/prompt`, "POST", { id: claim.messageId, text: "Complete this local receipt probe." });
+      assert.ok(sent.ok, `OpenCode native prompt: ${sent.status}`);
+      const reader = privateOpenCodeApi(`http://127.0.0.1:${servePort}`, auth);
+      const page = (next: string | undefined) => reader<OpenCode2MessagePage>(`/api/session/${session}/message?limit=200&${next === undefined ? "order=desc" : `cursor=${encodeURIComponent(next)}`}`);
+      const untilAt = Date.now() + 20_000;
+      while (await managedWakeResult(page, claim.messageId) !== "done") {
+        assert.ok(Date.now() < untilAt, "the real OpenCode session did not persist the goal-linked user message and its end");
+        await sleep(100);
+      }
+      assert.deepEqual(claimManagedWake(statePath, goalId), { messageId: claim.messageId, fresh: false });
+      assert.equal((await page(undefined)).data.filter((message) => message.type === "user" && message.id === claim.messageId).length, 1);
+      console.log(`  ✓ the real OpenCode session stores one native receipt for the retained goal claim (${claim.messageId})`);
+      result.passed++;
       return;
     }
     if (reloadModelPin) {

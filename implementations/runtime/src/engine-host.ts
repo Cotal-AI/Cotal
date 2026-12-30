@@ -77,6 +77,7 @@ import {
 const STOP_POLL_MS = 100;
 
 interface EngineHostRequest {
+  readonly compiledVersion?: import("@cotal-ai/lang").CompiledLanguageVersion;
   readonly source: string;
   readonly runId: string;
   readonly pins: RunPins;
@@ -186,6 +187,7 @@ export async function runOnHostedEngine(req: EngineHostRequest): Promise<RunResu
       module,
       runId: req.runId,
       handler: "bridged",
+      ...(req.compiledVersion !== undefined ? { compiledVersion: req.compiledVersion } : {}),
       pins: req.pins,
       entries: req.entries,
       ...(req.resultBytes !== undefined ? { resultBytes: req.resultBytes } : {}),

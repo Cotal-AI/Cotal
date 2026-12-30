@@ -148,6 +148,7 @@ export interface RunHostingContext {
   /** Issuing-host revoke under the authenticated holder, never the local by argument. */
   readonly revokeRun?: (args: { runId: string; reason: string }) => Promise<RunRevocation>;
   readonly cancelRun?: (args: { stage: "inspect" | "commit"; subject: string; cancel: import("@cotal-ai/core").RunCancelInput }) => Promise<import("@cotal-ai/core").RemoteRunCancelResult>;
+  readonly managedParticipant?: (admission: RunAdmission) => import("@cotal-ai/core").RunHostDriveRequest["managedParticipant"];
   /** Signerless host: one served read or answer's `run-operator` creds for a caller-held nkey (the
    *  callback combines the host JWT with the local seed, as `renewRun` does). */
   readonly issueOperator?: (args: { identity: Identity; takeoverId: string; runId?: string; answers?: { runId: string; stepKey: string; amend?: true };
@@ -489,18 +490,29 @@ export class RunHosting {
     }
   }
 
-  /** The admission a resume, takeover or reconcile continues under: the ORIGINAL record, with
-   *  its current revocation state. A new requester cannot widen it; a run with none was admitted
-   *  before SPEC 14.8 or by a host that never admitted it, and is not resumed here. */
-  private async admitted(runId: string): Promise<RunAdmissionView> {
+  /** Read the original admission and current revocation before each spawn, even from a run hosted elsewhere. */
+  async admission(runId: string): Promise<RunAdmissionView> {
     return await this.withOperator({ runId }, (planes) => readRunAdmission(planes.jsm, this.ctx.space, this.ctx.endpoint, runId));
   }
 
-  /** A run's admission and revocation marker, read leader-served as {@link admitted} reads them,
-   *  whether or not this manager hosts the run. The manager reads them before each of the run's
-   *  spawns, a spawn the run placed on this manager included (SPEC 14.8). */
-  async admission(runId: string): Promise<RunAdmissionView> {
-    return await this.admitted(runId);
+  async participantAdmission(runId: string, driver: EpCaller, target: EpCaller): Promise<RunAdmission | undefined> {
+    if (this.cancelPending(runId)) return undefined;
+    let view: RunAdmissionView;
+    try {
+      const read = (jsm: RunHostPlanes["jsm"]) => readCancellationAdmission(jsm, this.ctx.space, this.ctx.endpoint, runId);
+      const mediator = this.runs.get(runId)?.mediatorNc;
+      view = mediator === undefined ? await this.withOperator({ runId }, (planes) => read(planes.jsm)) : await read(await jetstreamManager(mediator));
+    } catch (error) {
+      if (error instanceof EpEnvelopeError && error.code === "permission-denied") return undefined;
+      throw new EpEnvelopeError("unavailable", "the run's current admission could not be read", undefined, "not-executed");
+    }
+    const { admission, revoked } = view;
+    if (this.cancelPending(runId) || revoked || admission.provenance.kind !== "issued" || admission.instanceId !== this.ctx.instanceId) return undefined;
+    const original = admission.caller;
+    const derived = runDriverCaller(runId, original.owner);
+    if (derived.owner !== driver.owner || derived.actor !== driver.actor || derived.uid !== driver.uid ||
+        original.owner !== target.owner || original.actor !== target.actor || original.uid !== target.uid) return undefined;
+    return admission;
   }
 
   /** Input precedes serving/reconciliation for cancellation, unlike the keyed commands. */
@@ -1116,26 +1128,21 @@ export class RunHosting {
     }));
   }
 
-  /** The admitted caller of the run this manager drives under `caller`, the run's own derived
-   *  caller (SPEC 14.8); `undefined` for any other caller. */
-  admittedCaller(caller: EpCaller): EpCaller | undefined {
+  private driverSlot(caller: EpCaller): HostedRun | undefined {
     for (const run of this.runs.values()) {
       if (run.caller === undefined) continue;
       const derived = runDriverCaller(run.runId, run.caller.owner);
-      if (derived.owner === caller.owner && derived.actor === caller.actor && derived.uid === caller.uid) return run.caller;
+      if (derived.owner === caller.owner && derived.actor === caller.actor && derived.uid === caller.uid) return run;
     }
     return undefined;
   }
 
-  /** The admission of the run this manager drives under `caller`, the run's own derived caller;
-   *  `undefined` for any other caller. A run's spawns are bounded by it (SPEC 14.8). */
-  runAdmission(caller: EpCaller): RunAdmission | undefined {
-    for (const run of this.runs.values()) {
-      if (run.admission === undefined) continue;
-      const derived = runDriverCaller(run.runId, run.admission.caller.owner);
-      if (derived.owner === caller.owner && derived.actor === caller.actor && derived.uid === caller.uid) return run.admission;
-    }
-    return undefined;
+  admittedCaller(caller: EpCaller): EpCaller | undefined { return this.driverSlot(caller)?.caller; }
+  runAdmission(caller: EpCaller): RunAdmission | undefined { return this.driverSlot(caller)?.admission; }
+
+  selfParticipantRun(caller: EpCaller, target: EpCaller): string | undefined {
+    const run = this.driverSlot(caller), original = run?.admission?.caller;
+    return original?.owner === target.owner && original.actor === target.actor && original.uid === target.uid ? run?.runId : undefined;
   }
 
   get liveRunId(): string | undefined { return this.runs.keys().next().value ?? this.recovering.values().next().value ?? [...this.launching.values()].find(id => id !== undefined); }
@@ -1284,6 +1291,7 @@ export class RunHosting {
     const restorationClose = new AbortController();
     let drive: RunHostDrive;
     try {
+      const managedParticipant = this.ctx.managedParticipant?.(req.admission.admission);
       drive = host.drive(planes, {
         mode: req.mode,
         endpoint: this.ctx.endpoint,
@@ -1296,6 +1304,7 @@ export class RunHosting {
         epoch: req.epoch,
         defaultCheckpointTimeout: req.timeout,
         admission: req.admission,
+        ...(managedParticipant !== undefined ? { managedParticipant } : {}),
         onJournalActivated: () => { journalActivated = true; },
         restorationCloseSignal: restorationClose.signal,
         cancellationObserved: () => this.runs.get(req.runId) === holder

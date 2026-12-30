@@ -1,9 +1,9 @@
 # Cotal Lang: the workflow language
 
-> **Status:** Draft, language version `2`, companion to [SPEC.md](../SPEC.md) §14 (v0.5). Version
-> `1` is the tree-walker and stays supported: it is the replay engine for every run recorded
-> under it, and §8.4 says what the two versions differ on. This
-> document is the normative reference for the language a Cotal workflow run executes: what a
+> **Status:** Draft, language versions `1`, `2`, and `3`, companion to [SPEC.md](../SPEC.md) §14 (v0.5).
+> Version `1` is the tree-walker and stays supported as the replay engine for runs recorded under it.
+> The differences between these versions are described in §8.4.
+> This document is the normative reference for the language a Cotal workflow run executes: what a
 > program may say, what it means, and what it writes into the step journal. SPEC.md §14 defines
 > the wire the journal and the run record travel on; this document defines their content and the
 > program that produces it. Where the reference implementation (`@cotal-ai/lang`) disagrees with
@@ -495,13 +495,16 @@ keys in a placement record are not projected, and key order never matters (§4.4
 
 ### 6.5 Semantics of each primitive
 
-- **`participant`** resolves the personal native session whose exact issued caller admitted the
-  hosted run and returns a handle with `kind: "participant"`. Program text cannot choose its owner,
-  actor, lifecycle or display name. The host reads those from the immutable run admission, requires
-  one exact live presence row, and journals the owner, actor, lifecycle, name and manager instance.
-  Resume rebuilds the run roster from that entry and never selects a successor lifecycle. It creates
-  no seat, worktree, permits or process custody. A host without an issued personal admission refuses
-  it as L4000; an absent exact live presence is L4002.
+- `participant({ name? })` returns a `kind: "participant"` handle for the admitted caller under SPEC
+  §14.3; `name` is only a step label, and the effect creates no seat, worktree, permits or process
+  custody. An unsupported or unissued admission reports L4000, and absent exact live presence reports
+  L4002. Hosted language versions 1 and 2 retain personal-only `participant`; version 3 also supports
+  the eligible managed caller in SPEC §14.3. A fresh hosted run for an issued managed caller MUST be
+  pinned to version 2 if a complete static examination of the validated source rules out calls to the
+  `participant` primitive, and to version 3 if a call is present or the host cannot rule one out.
+  Every other fresh hosted run MUST be pinned to version `2`. A host that does not serve the recorded
+  language version MUST release the run with L5023 before replay or dispatch and leave its recorded
+  pins and journal unchanged.
 - **`spawn`** brings an agent into the run and returns its handle. `permits` are budgets whose
   violation the handler reports as a catchable failure (L4001); `supervise` is a declarative
   restart policy; `onFork` is `"respawn"` (default) or `"adopt"` (§11.3); `events: false` starts the
@@ -857,15 +860,16 @@ Path and worktree policy remain host responsibilities.
 ### 8.4 Language version
 
 The **language version** is bumped when a revision changes what a program means: the PRNG, a
-builtin, numeric behaviour, or the scheduling of the walker. It is deliberately not the package
-version.
+builtin, numeric behaviour, the scheduling of the walker, or which callers a hosted effect accepts.
+It is deliberately not the package version.
 
-There are two versions, and they are two languages rather than two speeds of one:
+Three language versions are served by two engines:
 
 | Version | Engine | What differs |
 | --- | --- | --- |
 | `1` | the tree-walker | a step is one walker dispatch; `log` takes any value the walker can print |
 | `2` | the compiled engine | a step is one transformed-site hit; `log` is **data** and refuses code (L4016) |
+| `3` | the compiled engine | the same step unit and `log` rules as version `2`; hosted `participant` also supports eligible managed callers (§6.5) |
 
 Version `1` is not deprecated and does not expire: a run recorded under it has nowhere else to go,
 so the walker remains its replay engine for as long as its records exist.
@@ -885,10 +889,10 @@ now refused L4016 at that line, before any recorded entry is consumed. The state
 because they answer different questions: which engine serves a recorded version, and what that
 engine's current semantics are.
 
-The version is a property of the ENGINE that runs a program, not of this document. An engine MUST
-stamp the pins it resolves with **its own** version and MUST compare a recorded version against
-**its own**, never against a shared notion of "the current language": an engine that stamped one
-version and compared another would refuse its own records.
+An engine MUST stamp a fresh run's pins with the language version it is executing and MUST compare
+the recorded version against that same version before replay. An engine that serves more than one
+version MUST select the semantics of the pinned version and MUST NOT substitute its default version
+on resume.
 
 Two refusals divide the work, and the difference is what the operator does next:
 
@@ -1430,3 +1434,4 @@ answer; simulation is a tool, not part of this language, and this document does 
 | 2026-11-04 | An inline persona takes `endpoints`, a list of `{ endpoint, commands, instanceId? }` records naming the endpoint commands handed to the helper (§6.1). A malformed entry is refused with L3049 before the step key is minted, and the list is hashed with the rest of the definition (§6.4). |
 | 2026-11-17 | The free `map`, `filter`, `find`, `some` and `every` read the array's length once, before the first call, as their methods do (§5.2). Measured before it: a callback that pushed onto the array it walked was called for the appended element, so `map([1, 2], f)` with a push in the first call answered `[10, 20, 30]` where `xs.map(f)` answered `[10, 20]`, and a callback that pushed on every call ran until the run failed with L4013. |
 | 2026-11-29 | A fresh relay to an asleep agent is refused with L4030 when no wake trigger applies (§6.5). L4002 still means the agent is down. |
+| 2026-12-29 | Language version `3` adds hosted `participant` for eligible managed callers (§6.5), using the compiled engine (§8.4); fresh managed runs whose source rules out a `participant` call stay on version `2`, and older builds that do not serve version `3` leave its runs untouched (L5023). |

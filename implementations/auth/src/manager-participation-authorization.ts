@@ -11,6 +11,7 @@ import { withCurrentGrantRead } from "./ledger.js";
 import { liveCapabilityRestricted } from "./live-native-restriction.js";
 import type { ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { requireCurrentServeTimeManager } from "./manager-admin-authorization.js";
+import { observeGate, readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 
 const WHAT = "manager participation authorization";
 const bad = (message: string): never => { throw new EpEnvelopeError("bad-request", `${WHAT} request ${message}`); };
@@ -32,6 +33,14 @@ export function parseRemoteManagerParticipationAuthorizationRequest(raw: unknown
     caller: { owner: assertDerivedOwnerToken(caller.owner as string), actor: assertValidOwnerToken(caller.actor as string), lifecycleUid: assertLifecycleToken(caller.lifecycleUid as string, `${WHAT} caller lifecycleUid`) } };
 }
 
+export async function readParticipationLifecycle(registry: LifecycleRegistry, owner: string, actor: string) {
+  const head = await readLifecycleHeadForOperation(registry, owner, actor);
+  if (head?.mapping.state !== "active") return head;
+  const gate = await observeGate(registry, head.mapping.lifecycleUid);
+  if (!gate) throw new EpEnvelopeError("unavailable", "the active lifecycle has no readable issuance gate");
+  return gate.row.state === "open" ? head : undefined;
+}
+
 export async function authorizeRemoteManagerParticipation(args: {
   request: RemoteManagerParticipationAuthorizationRequest;
   space: string;
@@ -51,10 +60,14 @@ export async function authorizeRemoteManagerParticipation(args: {
       const lifecycle = await args.readLifecycle(owner, actor);
       authorized = await withCurrentGrantRead(args.dir, read => {
         const row = read(owner, actor);
-        return actor.startsWith("pa_") && row?.kind === "managed-agent" && row.lifecycleUid === uid &&
-          row.custody?.kind === "foreground" && row.scope.includes("run") &&
-          lifecycle?.mapping.state === "active" && lifecycle.mapping.lifecycleUid === uid &&
-          !liveCapabilityRestricted(args.dir, args.space, { owner, actor, uid }, row, "run", read);
+        if (row?.kind !== "managed-agent" || row.lifecycleUid !== uid ||
+            lifecycle?.mapping.state !== "active" || lifecycle.mapping.lifecycleUid !== uid) return false;
+        const custody = row.custody;
+        const permitted = custody?.kind === "foreground"
+          ? /^pa_[a-z2-7]{26}$/.test(actor) && row.scope.includes("run")
+          : custody?.kind === "remote-manager" && custody.instanceId === request.instanceId &&
+            (row.scope.includes("run") || row.scope.includes("admin"));
+        return permitted && !liveCapabilityRestricted(args.dir, args.space, { owner, actor, uid }, row, "run", read);
       });
     } catch (error) {
       if (error instanceof EpEnvelopeError && (error.code === "permission-denied" || error.code === "failed-precondition")) authorized = false;

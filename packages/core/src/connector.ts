@@ -862,6 +862,8 @@ export interface Connector extends Extension {
    *  only after a live check shows the harness doing all three; serving `turn-pending` is not
    *  enough. Default-deny. */
   readonly supportsTurnRelay?: boolean;
+  /** The managed self-wake path checks the current Manager before native dispatch and retains a dispatch claim. */
+  readonly supportsManagedParticipantRelay?: true;
   /** Why this connector cannot take a relayed turn, in a clause the manager appends to its
    *  refusal of a `once` spawn. Only meaningful without {@link supportsTurnRelay}. */
   readonly turnRelayRefusal?: string;

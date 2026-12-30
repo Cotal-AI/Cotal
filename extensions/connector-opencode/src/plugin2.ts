@@ -40,6 +40,7 @@ import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, t
 import { userTexts2 } from "./user-texts.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, ownerMessageId, withUserRunOpened } from "./sent-runs.js";
+import { confirmSessionIdle2, prepareManagedWake } from "./managed-wake.js";
 import { OpenCode2Compaction, afterCompaction, newestCompaction } from "./compaction2.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
 import { ForkNoticeRepair, REPAIR_ATTEMPTS } from "./fork-stuck2.js";
@@ -60,7 +61,6 @@ import { readSettledModels } from "./settled-models.js";
 import { OPENCODE_NOT_RECOVERED, OPENCODE_UNLOADED } from "./startup.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
-import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { clearOpencode2Launch, opencode2Launch, pinnedModelRef, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 import { createTakeover, type LoopGate, type Takeover } from "./seat-takeover.js";
 import { createPersonal, personalModeOn } from "./personal2.js";
@@ -404,6 +404,10 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   const opencodeApi = privateOpenCodeApi(serverUrl, serverAuth);
   const reattaching = launch.root !== undefined;
   const version = process.env.COTAL_OPENCODE_VERSION;
+  const presenceMeta = { ...config.meta };
+  delete presenceMeta["ai.cotal.managed-participant"];
+  config.meta = !bind && sessionStatePath && qualifiedOpenCode2Version(version)
+    ? { ...presenceMeta, "ai.cotal.managed-participant": "1" } : presenceMeta;
   let reloadNeedsIdle = reattaching;
   const launchPrompt = launch.bootSent ? undefined : process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
 
@@ -597,7 +601,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     let ids: string[] = [];
     let turnIds: string[] = [];
     let carried: InboxItem[] = [];
-    const turnPeek = agent.peekPendingTurns();
+    const turnPeek = agent.peekPendingTurns(true);
+    const managedTurn = turnPeek && agent.managedParticipantTurn(turnPeek.goalIds);
     if (boot !== undefined) {
       parts.push(boot);
     } else if (override !== undefined) {
@@ -624,15 +629,24 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     const brief = briefed ? undefined : agent.channelBriefing();
     if (brief) parts.unshift(brief);
     if (parts.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
-    // The last gate, with no await from here to the send: a turn end still deferred or being written
-    // holds the prompt, before anything is surfaced or claimed, and drives it once written. It holds
-    // here only if a whole execution started and ended during the take while a steer was in flight.
-    // A take cannot be handed back, so the items taken stay queued and are posted once the end is written.
+    // A deferred end holds the items already taken and drives them once it is written.
     if (idleGate.holdsEnd(() => void drive())) return;
+    if (managedTurn) {
+      if (!sessionStatePath || !await confirmSessionIdle2(opencodeApi, id).catch(() => false) ||
+          !await agent.confirmManagedParticipantTurn(managedTurn.goalId).catch(() => false)) return;
+      if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced || idleGate.sessionClosed ||
+          idleGate.holdsEnd(() => void drive()) || Date.now() >= managedTurn.deadlineAt) return;
+    }
     if (!batch.surface(ids)) return; // at the in-flight ceiling: the batch stays queued for a later turn
-    // The turns' permit, after the last gate and right before the send with no await between: a
-    // once task another dispatch already took is left out, and a submission left with nothing to
-    // say is not sent.
+    let managedMessageId: string | undefined;
+    if (managedTurn && sessionStatePath) {
+      const prepared = prepareManagedWake(sessionStatePath, managedTurn, () => sessionPage(id), agent,
+        () => controller.signal.aborted || quiescing || agent.quiesced, () => batch.abandon(), log);
+      if (!prepared) return;
+      if ("recovery" in prepared) { await prepared.recovery; return; }
+      managedMessageId = prepared.messageId;
+    }
+    // The fresh path does not await between the last gate, the turn permit and the POST.
     if (turnPeek && agent.claimTurns(turnPeek.goalIds)) {
       turnIds = turnPeek.goalIds;
       parts.push(turnPeek.text);
@@ -641,7 +655,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     if (check) parts.unshift(check.text);
     if (boot === undefined && override === undefined && ids.length === 0 && turnIds.length === 0 && !check) { batch.abandon(); return nothingToSend(); }
     const text = parts.join("\n\n");
-    const inboxId = ownerMessageId(randomUUID());
+    const inboxId = managedMessageId ?? ownerMessageId(randomUUID());
     let cancelledInFlight = false;
     replyCheck.submitted(carried);
     execution = "submitted";
@@ -781,25 +795,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     })();
   }
 
-  // Inbound mesh → drive (never interrupt a running turn). Mirrors plugin.ts's `agent.on`
-  // wiring, trimmed to this adapter's simpler single-session, no-swap scope (the event stream
-  // is what actually clears `execution`; these wakes only ask "is there anything to submit now").
-  agent.on("incoming", (item: { kind: string; mentionsMe?: boolean; recvKey: string }) => {
-    if (execution) return;
-    const automatic = agent.inboxScope(item.recvKey) === "automatic";
-    const directed = item.kind !== "channel" || item.mentionsMe;
-    if (automatic && (directed || agent.attention === "open")) void drive();
-  });
-  agent.on("mention-wake", () => {
-    pendingMention = ++mentions;
-    void drive();
-  });
-  agent.on("wake", () => {
-    if (!execution) void drive();
-  });
-  agent.on("command", () => {
-    if (!execution) void drive();
-  });
+  driveOnMeshEvents(agent, () => !!execution, () => { pendingMention = ++mentions; }, drive);
 
   // `e.prompt` is `DeepMutable` (measured) — mutate the text part directly, as 1.x's
   // `injectIntoPrompt` does, through the shared batch so the two callers can't drift. A role request
@@ -1005,13 +1001,25 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   return { teardown, takeover };
 }
 
-/** The 2.x idle proof, in the order upstream documents: the live active map first, then the
- *  session's own record. A transport failure on either route refuses (never reads as idle); a
- *  rejected `GET /api/session/:id` propagates so the gate answers it by name. */
-async function confirmSessionIdle2(opencodeApi: OpenCodeApi, id: string): Promise<boolean> {
-  const active = await opencodeApi<unknown>("/api/session/active", undefined, 10_000).catch(() => undefined);
-  const info = await opencodeApi<unknown>(`/api/session/${encodeURIComponent(id)}`, undefined, 10_000);
-  return sessionRecordIdle(activeSessionsOf(active), info, id);
+// Inbound mesh → drive (never interrupt a running turn). Mirrors plugin.ts's `agent.on`
+// wiring, trimmed to this adapter's single-session scope: the event stream clears execution.
+function driveOnMeshEvents(agent: MeshAgent, running: () => boolean, recordMention: () => void, drive: () => Promise<void>): void {
+  agent.on("incoming", (item: { kind: string; mentionsMe?: boolean; recvKey: string }) => {
+    if (running()) return;
+    const automatic = agent.inboxScope(item.recvKey) === "automatic";
+    const directed = item.kind !== "channel" || item.mentionsMe;
+    if (automatic && (directed || agent.attention === "open")) void drive();
+  });
+  agent.on("mention-wake", () => {
+    recordMention();
+    void drive();
+  });
+  agent.on("wake", () => {
+    if (!running()) void drive();
+  });
+  agent.on("command", () => {
+    if (!running()) void drive();
+  });
 }
 
 /** The authenticated control server 2.x never had. The shared gate wires the op set. This adapter
