@@ -106,7 +106,7 @@ interface ToConfirm { open: string[]; tabs: string | undefined }
 /** What an earlier boot of this stack leaves the operator to confirm before the team is started again: a file changed since,
  *  that boot left no record to compare, or its agents ran where a stop can leave them running. Another signed-in person is
  *  refused. */
-async function sinceEarlierBoot(plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<ToConfirm> {
+async function sinceEarlierBoot(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<ToConfirm> {
   const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs, plan.mode), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
   const open: string[] = [];
   if (!before) open.push("the last boot of this team left no record of the files it read");
@@ -130,7 +130,7 @@ async function sinceEarlierBoot(plan: FreshTeamBootPlan, earlierBoot: string, so
  *  every case. False when the operator declines. */
 async function agreed(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string | undefined, sources: Record<string, string>, left: readonly LeftAgent[]): Promise<boolean> {
   const target = { root: plan.root, space: plan.space, ...(earlierBoot !== undefined ? { deploymentId: earlierBoot } : {}) };
-  const { open, tabs }: ToConfirm = earlierBoot === undefined ? { open: [], tabs: undefined } : await sinceEarlierBoot(plan, earlierBoot, sources);
+  const { open, tabs }: ToConfirm = earlierBoot === undefined ? { open: [], tabs: undefined } : await sinceEarlierBoot(request, plan, earlierBoot, sources);
   for (const agent of left) {
     const message = leftAgentText(agent);
     open.push(message);
