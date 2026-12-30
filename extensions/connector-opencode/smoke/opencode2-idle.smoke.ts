@@ -64,7 +64,7 @@ async function until(predicate: () => unknown, label: string, ms = 20_000): Prom
   throw new Error(`Timed out: ${label}`);
 }
 
-// Invoke the real plugin tool on each DM, then finish the turn once the tool result comes back.
+// Invoke the real plugin tool on each DM, then finish the turn once the tool result comes back. On IDLE_PROBE_CODE, try the same tool from OpenCode's code tool.
 type ModelRequest = { model: string; messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] };
 
 function instructionContext({ messages }: ModelRequest): string {
@@ -88,14 +88,16 @@ function modelFixture(requests: ModelRequest[]) {
     const marker = /IDLE_PROBE_[A-Z]+/.exec(JSON.stringify(user ?? {}))?.[0];
     if (marker === "IDLE_PROBE_HELD") await heldGate;
     const compaction = isCompactionRequest(body);
+    const tool = marker === "IDLE_PROBE_CODE" ? "execute" : "cotal_dm";
     const reply = !compaction && marker && body.messages.at(-1)?.role === "user" &&
-      body.tools?.some((tool) => tool.function.name === "cotal_dm");
+      body.tools?.some((offered) => offered.function.name === tool);
     const system = instructionContext(body);
     const hasInstructions = system.includes(defaultSystem) && system.includes("You are connected to the Cotal mesh") &&
       system.split(personaMarker).length === 2;
     const args = JSON.stringify({ to: "observer", text: `ack ${marker}${hasInstructions && marker === "IDLE_PROBE_BEFORE" ? `: ${personaMarker}` : ""}` });
+    const code = `try { return "CODE_RAN:answered " + JSON.stringify(await tools.cotal_dm(${args})); } catch (error) { return "CODE_RAN:refused " + String(error); }`;
     const delta = reply ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${marker}`, type: "function",
-      function: { name: "cotal_dm", arguments: args } }] }
+      function: { name: tool, arguments: tool === "execute" ? JSON.stringify({ code }) : args } }] }
       : { role: "assistant", content: compaction ? compactSummary : "done" };
     const base = { id: "chatcmpl_idle_smoke", object: "chat.completion.chunk", created: 1, model: body.model };
     const frame = (part: unknown, finish_reason: string | null) =>
@@ -482,6 +484,21 @@ async function main(): Promise<void> {
       assert.ok(system.includes("You are connected to the Cotal mesh"), "the shared briefing reaches the model");
       assert.equal(system.split(personaMarker).length - 1, 1, "the persona reaches the model once before the user message");
     }
+    /** Every Cotal tool is kept out of OpenCode's code tool, so code that calls one is refused and nothing is sent. */
+    async function codeToolSendsNothing(): Promise<void> {
+      const { tools } = requests.findLast((request) => request.tools?.some((tool) => tool.function.name === "cotal_dm"))!;
+      if (!tools!.some((tool) => tool.function.name === "execute")) return console.log("code tool: OpenCode offers none, so no code can call a Cotal tool");
+      await observer.unicast(row()!.card.id, "IDLE_PROBE_CODE: Answer from the code tool.");
+      const answer = () => requests.find(({ messages }) => messages.at(-1)?.role === "tool" &&
+        JSON.stringify(messages.findLast((message) => message.role === "user")).includes("IDLE_PROBE_CODE"))?.messages.at(-1);
+      await until(answer, "the code tool answered");
+      await until(() => row()?.status === "idle", "code tool turn completed");
+      const text = JSON.stringify(answer());
+      console.log(`code tool: ${text}`);
+      assert.ok(text.includes("CODE_RAN:refused"), "the code ran and its call of cotal_dm was refused");
+      assert.ok(!replies.some((reply) => reply.includes("IDLE_PROBE_CODE")), "the code sent no message");
+      result.passed++;
+    }
     if (commandFirst) {
       const catalog = await api("/api/command");
       assert.ok(catalog.ok, `OpenCode returned the command catalog: ${catalog.status}`);
@@ -573,6 +590,7 @@ process.once("exit", () => {
     await sleep(6_000);
     assert.equal(child.exitCode, null, "reload must keep the original launcher alive");
     await dm("IDLE_PROBE_RELOADED");
+    await codeToolSendsNothing();
 
     const response = await api(`/api/debug/location?directory=${encodeURIComponent(cwd)}`, "DELETE");
     assert.equal(response.status, 204, "OpenCode must accept the explicit location eviction");
