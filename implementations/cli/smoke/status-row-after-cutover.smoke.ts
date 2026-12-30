@@ -657,8 +657,8 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
       finally { delete live.reported.fails; }
     };
     const before = await cut();
-    const asked = async (version: string, custody: ReportedStatus["custody"]) => {
-      Object.assign(live.reported, { version, custody });
+    const asked = async (reports: string, custody: ReportedStatus["custody"]) => {
+      Object.assign(live.reported, { version: reports, custody });
       return own.length === 1 && await updateMovesManager(own[0]!, { space: SPACE }, version);
     };
     const early = [await asked(SOURCE_VERSION, "custodied"), await asked(version, "legacy"), await asked(SOURCE_VERSION, "legacy")];
