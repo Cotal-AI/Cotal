@@ -109,7 +109,7 @@ import {
   shellPath,
 } from "@cotal-ai/workspace";
 import { startStackManagerRemedy } from "@cotal-ai/workspace/control";
-import { offlineWorkflow, sourceOf } from "./offline-command.js";
+import { channelTagRequests, channelTagRequestText, offlineWorkflow, sourceOf } from "./offline-command.js";
 import { seatTurnCommand } from "./seat-turn-command.js";
 import { openRequestKeys, printRunDetail, printRunList, runReceipt } from "./workflow-views.js";
 import { startRun, driveRun, type DriveOutcome } from "./run-driver.js";
@@ -308,6 +308,8 @@ async function start(values: RunValues): Promise<void> {
   const planes = await openPlanes(values, "run-driver", { runDriver: { endpoint, runId, takeoverId, instanceId: who.instanceId, epoch: 1 } });
   try {
     const admission = await admitLocal(values, planes, { endpoint, runId, who });
+    const channelTagEdits = channelTagRequests(source);
+    if (channelTagEdits.length) console.log(channelTagRequestText(channelTagEdits));
     await drive(values, planes, { endpoint, runId, source, who, epoch: 1, fencingToken: 1, takeoverId, mode: "new", admission });
   } finally {
     await planes.close();
@@ -1045,7 +1047,7 @@ async function hosted(values: RunValues, verb: string, a: string | undefined, b:
       file: values.file,
       ...(values.timeout !== undefined ? { timeout: values.timeout } : {}),
     }) as { runId: string };
-    runReceipt("start", space, started, values);
+    runReceipt("start", space, started, values, started.runId, undefined, channelTagRequests(source));
     return;
   }
   if (verb === "resume") {
