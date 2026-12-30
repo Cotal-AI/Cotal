@@ -221,6 +221,8 @@ when the model provider refuses the request, yields `blocked` instead, with the 
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
 A seat that is still in another host turn when the run's turn arrives may not have been shown it. A yield
 is then refused, and the refusal names the waiting turn and says that it is shown once that host turn ends.
+A host turn can also end while the seat's connection to the mesh is away. The seat then keeps the turn's result,
+or what its agent said with `cotal_yield`, and yields it once the connection is back, if the turn is still open.
 If a yield times out with an unknown outcome, it may already be recorded. After reconnecting,
 retry the same turn id and intended status. An already-settled reply confirms a terminal turn,
 not which attempt settled it. Success records a still-active turn, so this retry is not a

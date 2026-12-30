@@ -186,7 +186,16 @@ class FakeMesh {
     throw new Error(`FakeMesh: no turn was surfaced, so nothing can be committed: ${goalIds.join(",")}`);
   }
 
-  async setStatus(status: string, activity?: string): Promise<void> {
+  /** The run turns shown to the seat now, and those an `idle` ended. */
+  shown: string[] = [];
+  ends: string[] = [];
+
+  shownTurns(): string[] {
+    return this.shown;
+  }
+
+  async setStatus(status: string, activity?: string, _failure?: string, turns: readonly string[] = this.shown): Promise<void> {
+    if (status === "idle") this.ends.push(...turns);
     await new Promise((resolve) => setTimeout(resolve, status === "working" && activity === "thinking" ? 3 : 0));
     this.statuses.push({ status, activity });
   }
@@ -375,6 +384,23 @@ const savedMapper = (threadId: string) => {
   driver.onAgentEnd([{ role: "assistant", stopReason: "stop" }], ctx);
   ok(mesh.drained.join() === "m1", "a clean terminal boundary drains the exact confirmed prefix");
   ok(mesh.held.size === 0, "the commit releases the batch it held in flight");
+}
+
+// A turn's end that waits for an earlier presence write ends the run turns that were shown by then, and no later one.
+{
+  const mesh = new FakeMesh();
+  const ctx = context();
+  const driver = new PiDriver(mesh as unknown as MeshAgent, 20);
+  driver.bind(new FakeHost());
+  ctx.idle = true;
+  driver.onSessionStart(ctx);
+  driver.onAgentStart(ctx);
+  mesh.shown = ["first"];
+  driver.onAgentEnd([{ role: "assistant", stopReason: "stop" }], ctx);
+  driver.onAgentStart(ctx);
+  mesh.shown = ["second"];
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  ok(mesh.ends.length > 0 && mesh.ends.every((id) => id === "first"), `a turn's end names the run turns shown when it ended: ${mesh.ends.join()}`);
 }
 
 // A dispatched batch is held in flight until its turn commits it; at the hold ceiling nothing goes out.

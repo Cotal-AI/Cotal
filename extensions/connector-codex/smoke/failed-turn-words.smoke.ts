@@ -439,6 +439,14 @@ for (const order of ["before Codex answers the start", "in one frame with that a
 {
   const s = wiredSeat();
   await s.give("step");
+  await s.away(true);
+  await s.frame(s.answer(), s.started(), s.completed("completed"));
+  await s.away(false);
+  check("a step whose whole turn ran while the mesh was away is done", s.starts.length === 1 && s.yields.join() === "step: done", { starts: s.starts.length, yields: s.yields });
+}
+{
+  const s = wiredSeat();
+  await s.give("step");
   await s.frame(s.refusal());
   await sleep(RETRY_MS);
   const refused = [...s.yields];

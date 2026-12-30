@@ -45,7 +45,7 @@ import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import { assertEphemeralBroker, scrubAmbientBrokerEnv } from "../../../packages/core/smoke/_ephemeral-only.js";
 import * as connectorCoreRoot from "../src/index.js";
-import { MeshAgent } from "../src/agent.js";
+import { CONNECT_GRACE_MS, MeshAgent } from "../src/agent.js";
 import { TURN_PULL_RETRY_MS } from "../src/turn-poll.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import { configFromEnv, type AgentConfig } from "../src/config.js";
@@ -426,6 +426,151 @@ for (const status of ["blocked", "handoff"] as const) {
   await a.setStatus("idle", undefined, "The turn failed.", before);
   await tick();
   check("a turn shown since then goes on", state.yields.length === 0 && a.shownTurns().join() === "since", state.yields);
+}
+
+// ── 3d) a host turn that ends while the mesh connection is away ───────────────────────────────
+{
+  console.log("3d — a host turn that ends while the connection is away ends its run turn once it is back");
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** A seat that works on the run turn it was shown. Its endpoint is the real one: `link` lets it report its connection. */
+  const seat = async (goalId: string, begun = true) => {
+    const a = new MeshAgent(cfg);
+    const state = { pending: [row(goalId, "work")], yields: [] as string[], shows: "", lose: 0 };
+    const { ep, turns } = a as unknown as { ep: { emit(event: string, data: unknown): void }; turns: { turnNoticeArmed: boolean } };
+    Object.assign(ep, {
+      setStatus: async (status: string) => { state.shows = status; },
+      setCondition: async () => {},
+      invokeService: async (_ep: string, command: string, args: { goalId?: string; status?: string; note?: string }) => {
+        if (command === "turn-pending") return { reply: { ok: true, data: { turns: [...state.pending], notices: true } } };
+        if (state.lose-- > 0) throw new Error("the connection closed");
+        if (!state.pending.some((t) => t.goalId === args.goalId)) return { reply: { ok: true, data: { goalId: args.goalId, state: "cancelled" } } };
+        state.yields.push([args.goalId, args.status, args.note].filter(Boolean).join(" "));
+        state.pending = state.pending.filter((t) => t.goalId !== args.goalId);
+        return { reply: { ok: true, data: { goalId: args.goalId, state: "succeeded" } } };
+      },
+    });
+    turns.turnNoticeArmed = true;
+    const link = async (connected: boolean): Promise<void> => { ep.emit("connection", { connected }); await sleep(100); };
+    const poll = () => (a as unknown as { pollTurns(): Promise<void> }).pollTurns();
+    await link(true);
+    await poll();
+    a.commitSurfacedTurns([goalId]);
+    if (begun) await a.setStatus("working");
+    return { a, state, link, poll };
+  };
+  const refused = (write: Promise<void>): Promise<string> => write.then(() => "written", (e: Error) => e.message);
+  const OUTAGE_MS = CONNECT_GRACE_MS + 1_000;
+  await Promise.all([
+    (async () => {
+      const { a, state, link } = await seat("away-1");
+      await link(false);
+      const told = refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      const during = state.yields.length;
+      await link(true);
+      check("a finished turn yields done, and the seat reads idle", during === 0 && state.yields.join() === "away-1 done" && state.shows === "idle" && a.status === "idle", { during, state });
+      check("the status write itself still says that there was no connection", (await told).startsWith("not connected to the mesh"), await told);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-2");
+      await link(false);
+      void refused(a.setStatus("waiting", undefined, "The model provider refused the sign-in (401)."));
+      await sleep(OUTAGE_MS);
+      await link(true);
+      check("a failed turn yields blocked with its reason", state.yields.join() === "away-2 blocked The model provider refused the sign-in (401).", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-3");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      const next = [refused(a.setStatus("working")), refused(a.setStatus("idle", undefined, "The next turn failed."))];
+      await link(true);
+      await Promise.all(next);
+      await tick();
+      check("the end of the next turn does not replace that result", state.yields.join() === "away-3 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-4");
+      await link(false);
+      const said = await cotalToolSpecs(cfg, "smoke").find((t) => t.name === "cotal_yield")!.run(a, cfg, { status: "blocked", note: "no key" });
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      await link(true);
+      check("a yield of the agent's own goes out then, and the end of its turn does not turn it into done",
+        said.isError === true && JSON.stringify(said).includes("The yield was not sent yet, and goes out when the connection is back.") && state.yields.join() === "away-4 blocked no key", { said, yields: state.yields });
+    })(),
+    (async () => {
+      const { a, state } = await seat("away-5");
+      state.lose = 1;
+      await a.setStatus("idle");
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a yield that got lost on the way is sent again", state.yields.join() === "away-5 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-6", false);
+      await link(false);
+      void refused(a.setStatus("working"));
+      void refused(a.setStatus("idle"));
+      await sleep(2 * OUTAGE_MS);
+      await link(true);
+      check("a turn that also started while the connection was away yields done", state.yields.join() === "away-6 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-7");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      state.pending = [];
+      await sleep(OUTAGE_MS);
+      await link(true);
+      check("a turn that the run settled meanwhile gets no result and is let go", state.yields.length === 0 && a.activeTurnCount() === 0, state.yields);
+    })(),
+    (async () => {
+      const { a, state, link, poll } = await seat("away-8");
+      state.pending.push(row("since", "work"));
+      await poll();
+      await link(false);
+      const idle = refused(a.setStatus("idle"));
+      a.commitSurfacedTurns(["since"]);
+      await idle;
+      await link(true);
+      check("a turn shown since then goes on", state.yields.join() === "away-8 done" && a.shownTurns().join() === "since", { yields: state.yields, shown: a.shownTurns() });
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-9");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      a.unsurfaceTurns(["away-9"]);
+      await link(true);
+      check("a turn whose dispatch the harness took back yields nothing and is offered again", state.yields.length === 0 && a.peekPendingTurns()?.goalIds.join() === "away-9", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link, poll } = await seat("away-10");
+      state.pending.push(row("newer", "work"));
+      await poll();
+      await link(false);
+      await refused(a.setStatus("idle"));
+      a.commitSurfacedTurns(["newer"]);
+      await a.yieldTurn("blocked", { note: "no key" }).catch(() => {});
+      await link(true);
+      check("a yield that names no turn is for the one still worked on, not for one that has its result",
+        [...state.yields].sort().join() === "away-10 done,newer blocked no key", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link, poll } = await seat("away-11");
+      state.pending.push(row("after", "work"));
+      await poll();
+      await link(false);
+      await a.yieldTurn("blocked", { note: "no key" }).catch(() => {});
+      await refused(a.setStatus("idle"));
+      a.commitSurfacedTurns(["after"]);
+      await a.yieldTurn("blocked", { note: "no disk" }).catch(() => {});
+      await link(true);
+      check("a turn keeps the result its agent gave when a later turn's agent gives one too",
+        [...state.yields].sort().join() === "after blocked no disk,away-11 blocked no key", state.yields);
+    })(),
+  ]);
 }
 
 // ── 4) an unseen payload is never "done" ──────────────────────────────────────────────────────
@@ -1788,7 +1933,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 92;
+const EXPECTED_CELLS = 104;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

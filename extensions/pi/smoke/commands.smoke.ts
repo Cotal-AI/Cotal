@@ -257,6 +257,7 @@ function seat(commands: PiCommandInfo[] = PI_COMMANDS, runsCommands = true, swit
     noteTurnsDispatched: () => {},
     holdInFlight: () => true,
     releaseInFlight: () => {},
+    shownTurns: () => [],
     setStatus: async () => {},
     setCondition: async () => {},
   } as unknown as MeshAgent;
