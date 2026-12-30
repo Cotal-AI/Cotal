@@ -977,15 +977,47 @@ async function proveLegacyCatalogSignIn(idpUrl: string, session: IdpSession) {
     if (typeof sub !== "string" || !sub)
       throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
     return { ok: true as const, iss, sub, link: token.response.headers.get("link") };
-  } catch (error) {
-    // A report without a proved owner never reaches the catalog consumer.
-    return { ok: false as const, failure: {
-      account: { idpUrl, issuer: new URL(idpUrl).origin, sub: "", ownerKey: "" },
-      state: "failed",
-      error: error instanceof Error ? error.message : String(error),
-      ...(error instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
-    } satisfies AuthSpaceCatalogResult };
+  } catch (error) { return unprovedCatalogSignIn(idpUrl, error); }
+}
+
+/** The failure of one account whose old sign-in could not be proved. A report without a proved owner never reaches the catalog consumer. */
+function unprovedCatalogSignIn(idpUrl: string, error: unknown) {
+  return { ok: false as const, failure: {
+    account: { idpUrl, issuer: new URL(idpUrl).origin, sub: "", ownerKey: "" },
+    state: "failed",
+    error: error instanceof Error ? error.message : String(error),
+    ...(error instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
+  } satisfies AuthSpaceCatalogResult };
+}
+
+/** Writes down the person that an old sign-in was just proved to belong to, and says which sign-in counts from here on. The proof took a
+ *  request, and what the cache holds now decides: nothing after a sign-out, and a newer sign-in as it stands. */
+function keepProvedSignIn(dir: string, idpUrl: string, session: IdpSession, proof: { iss: unknown; sub: string; link: string | null }): IdpSession | undefined {
+  const proved = { ...session, sub: proof.sub };
+  const kept = withIdpSessionLock(dir, () => {
+    const now = loadIdpSession(dir, idpUrl);
+    if (now?.token !== session.token) return now;
+    saveIdpSessionLocked(dir, idpUrl, proved);
+    return proved;
+  });
+  if (kept === proved) saveCatalogAdvertisement(dir, idpUrl, proof.iss, proof.sub, proof.link);
+  return kept;
+}
+
+const OLD_SIGN_IN_PROOFS = 3;
+
+/** Proves an old sign-in until the one that counts has its person, is gone, or its proof fails. Another process can save a sign-in
+ *  without its person during the request, so the one that is there afterwards is asked again. Each round proves the token it read. */
+async function proveCurrentSignIn(dir: string, idpUrl: string, first: IdpSession, beforeWrite: () => Promise<void>): Promise<{ session?: IdpSession; failure?: AuthSpaceCatalogResult }> {
+  let session: IdpSession | undefined = first;
+  for (let round = 0; session && !session.sub; round++) {
+    const proof = round < OLD_SIGN_IN_PROOFS ? await proveLegacyCatalogSignIn(idpUrl, session)
+      : unprovedCatalogSignIn(idpUrl, new Error(`idp session: ${idpUrl} was signed in again ${OLD_SIGN_IN_PROOFS} times while its sign-in was checked; run the command again`));
+    if (!proof.ok) return { failure: proof.failure };
+    await beforeWrite();
+    session = keepProvedSignIn(dir, idpUrl, session, proof);
   }
+  return { session };
 }
 
 async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<AuthSpaceCatalogResult[]> {
@@ -1015,11 +1047,11 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       // Signed out by another process since the lock was taken, for example while an account before this one was refreshed.
       if (!session) { if (requested) throw signedOut(); continue; }
       if (!session.sub) {
-        const proof = await proveLegacyCatalogSignIn(idpUrl, session);
-        if (!proof.ok) { results.push(proof.failure); continue; }
-        session = { ...session, sub: proof.sub };
-        saveIdpSession(opts.dir, idpUrl, session);
-        saveCatalogAdvertisement(opts.dir, idpUrl, proof.iss, proof.sub, proof.link);
+        // The file is read again below, so what the accounts before this one brought is saved first.
+        const now = await proveCurrentSignIn(opts.dir, idpUrl, session, async () => { if (changed) { await savePreparedCatalog(opts.dir, file); changed = false; } });
+        if (now.failure) { results.push(now.failure); continue; }
+        session = now.session;
+        if (!session) { if (requested) throw signedOut(); continue; }
         file = readCatalogsFile(opts.dir);
       }
       const sub = session.sub;
