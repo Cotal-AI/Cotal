@@ -34,6 +34,13 @@ const SLEEP_CHECK_SCHEMA = {
 } as const;
 
 /** `check` answers whether the agent could sleep now. Every other reply says that it sleeps. */
+export const AGENT_SESSION_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["name", "lifecycleUid"],
+  properties: { ...identity, sessionId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$" } },
+} as const;
+
 export const SLEEP_OUTPUT_SCHEMA = {
   oneOf: [
     {

@@ -205,6 +205,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
   supportsSleep: process.platform !== "win32",
+  confirmsSession: true,
   sessions: {
     list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER),
     stoppedRevision: opts => stoppedClaudeRevision(opts, ISOLATED_SESSION_HELPER),

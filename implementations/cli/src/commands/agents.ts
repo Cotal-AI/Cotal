@@ -283,9 +283,21 @@ type AgentRow = {
   id: string;
 };
 
+/** The harness's own ID of the conversation this agent holds now, for a caller who may stop the agent. A refusal, an
+ *  older Manager and an agent that confirms none all leave it out. */
+async function agentSessionId(values: ConnectFlags, row: AgentRow, instanceId: string): Promise<string | undefined> {
+  try {
+    const t = await resolveControlTarget(values, "control-caller-admin", instanceId, { onRefusal: "throw" });
+    const expectedSeat = { name: row.name, id: row.id, lifecycleUid: row.lifecycleUid };
+    const reply = await askManager(cliControl, t.space, t.server, "agentSession", { name: row.name }, t.auth, t.auth.bearer ? "owner" : "any", 5_000, { instanceId, expectedSeat });
+    const id = reply.ok ? (reply.data as { sessionId?: unknown } | undefined)?.sessionId : undefined;
+    return typeof id === "string" ? id : undefined;
+  } catch { return undefined; }
+}
+
 /** The named status contract separates process, presence and work observations. A missing
  * manager field is null, never inferred from a process handle or an old heartbeat. */
-function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) {
+function agentStatusProjection(row: AgentRow, managerInstanceId: string | null, sessionId?: string) {
   const principal = row.id.split(".");
   const owner = principal.length === 1 ? DEV_OWNER : principal.length === 2 && principal[0] ? principal[0] : null;
   const actor = principal.length === 1 ? principal[0] || null : principal.length === 2 && principal[1] ? principal[1] : null;
@@ -300,7 +312,7 @@ function agentStatusProjection(row: AgentRow, managerInstanceId: string | null) 
     ? new Date(since).toISOString() : null;
   return {
     identity: { name: row.name, owner, actor, lifecycleUid: row.lifecycleUid || null, source: "manager-ps" },
-    execution: { managerInstanceId, host: row.host ?? null, harness: row.agent, model: row.model ?? null,
+    execution: { managerInstanceId, host: row.host ?? null, harness: row.agent, ...(sessionId === undefined ? {} : { sessionId }), model: row.model ?? null,
       runtime: row.mode, pid: typeof row.pid === "number" && Number.isSafeInteger(row.pid) && row.pid > 0 ? row.pid : null, processState: row.status, stopped: row.stopped ?? null, source: "manager-ps" },
     mesh: { presenceState: exactPresence ? row.mesh : null, observedAt, nameMatchedState: !exactPresence && viewCurrent && row.mesh !== "absent" ? row.mesh : null,
       source: exactPresence ? "manager-ps-exact-principal-lifecycle-current-view" : "manager-ps-name-match-not-incarnation-verified" },
@@ -1019,7 +1031,8 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
     try { managerHint = ` --on ${assertLifecycleToken(managerInstanceId, "instanceId")}`; }
     catch { managerHint = " --on <manager-instance>"; }
   }
-  const projected = item ? agentStatusProjection(item, managerInstanceId) : { identity: null, execution: null, mesh: null, activity: null, details: null };
+  const sessionId = item?.lifecycleUid && managerInstanceId ? await agentSessionId(values, item, managerInstanceId) : undefined;
+  const projected = item ? agentStatusProjection(item, managerInstanceId, sessionId) : { identity: null, execution: null, mesh: null, activity: null, details: null };
   const observed = presentation !== "json" && (item?.agent === "opencode" || item?.agent === "codex") && !item.model && projected.mesh?.presenceState !== null && item.lifecycleUid
     ? await observedSeatModel(values, item).catch(() => undefined) : undefined;
   writeResult(presentation, {
@@ -1045,7 +1058,7 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
         { kind: "fields", rows: [["Agent", psSeatLabel({ name: identity.name, id: row.id })], ["Space", census.target.space], ["Principal", row.id], ["Owner", identity.owner ?? "not established"], ["Actor", identity.actor ?? "not established"], ["Lifecycle", identity.lifecycleUid ?? "not reported"], ["Role", result.details.role ?? "not reported"]] },
       ] },
       { title: "Execution", blocks: [
-        { kind: "fields", rows: [["Process", processCell(row)], ["Application", execution.harness], ["Model", model], ["Variant", result.details.variant ?? observed?.variant ?? "not reported"], ["Reported provider", result.details.providerSource === "exact-principal-lifecycle" ? result.details.provider ?? "not reported" : "not established"], ["Name-matched provider", result.details.providerSource === "name-match-unverified" ? result.details.provider ?? "not reported" : "none"], ["Runtime", execution.runtime], ["PID", execution.pid === null ? "not reported" : String(execution.pid)], ["Host", execution.host ?? "not reported"], ["Folder", result.details.cwd ?? "not reported"], ["Manager", execution.managerInstanceId ?? "not reported"], ...credential] },
+        { kind: "fields", rows: [["Process", processCell(row)], ["Application", execution.harness], ...(execution.sessionId ? [["Session ID", execution.sessionId] as [string, Cell]] : []), ["Model", model], ["Variant", result.details.variant ?? observed?.variant ?? "not reported"], ["Reported provider", result.details.providerSource === "exact-principal-lifecycle" ? result.details.provider ?? "not reported" : "not established"], ["Name-matched provider", result.details.providerSource === "name-match-unverified" ? result.details.provider ?? "not reported" : "none"], ["Runtime", execution.runtime], ["PID", execution.pid === null ? "not reported" : String(execution.pid)], ["Host", execution.host ?? "not reported"], ["Folder", result.details.cwd ?? "not reported"], ["Manager", execution.managerInstanceId ?? "not reported"], ...credential] },
         ...(row.authReason ? [{ kind: "lines" as const, lines: [{ text: row.authReason, tone: authTone(row) }] }] : []),
         ...authRemedy(row, authRemedyTarget(values, census.target.space), managerInstanceId ?? undefined),
       ] },

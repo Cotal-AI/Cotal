@@ -258,6 +258,12 @@ try {
     stopRows(commands("manager-caller", [], "interactive")).some(row => row.includes(`.inst.manager.${iid}.stop-keep-chat.owner.${owner}.`)) &&
     stopRows(commands("manager-caller", ["spawn"], "managed-agent")).length === 0 &&
     adminStops.length === 1 && adminStops[0]!.includes(".stop-keep-chat.any."));
+  const nameRows = (rows: string[]) => rows.filter((row) => row.includes(".agent-session."));
+  const ownNames = nameRows(commands("manager-caller", [], "interactive")), adminNames = nameRows(commands("manager-caller", ["admin"], "managed-agent"));
+  cell("mint: a person's own sign-in reads the sessions of their agents, admin reads any, and an agent reads none",
+    ownNames.length === 1 && ownNames[0]!.includes(`.inst.manager.${iid}.agent-session.owner.${owner}.`) &&
+    adminNames.length === 1 && adminNames[0]!.includes(".agent-session.any.") &&
+    nameRows([...commands("manager-caller", ["spawn", "run"], "managed-agent"), ...commands("agent", ["spawn", "run"])]).length === 0, { ownNames, adminNames });
 
   // ---- the wire ------------------------------------------------------------------------------------
   const exchange = async (idpToken: string, actor: string, instanceId: string) => {
@@ -284,8 +290,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 78 under manager.sessions.read",
-    managerClusterDocument().revision === 78 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 79 under manager.sessions.read",
+    managerClusterDocument().revision === 79 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -462,7 +468,8 @@ try {
     socket.on("error", () => {});
     serverExchange(socket, stopControl, ({ request, seal }) => {
       const { op, directory } = JSON.parse(request);
-      const reply = op === "saved-chat" && directory === cwd ? { ok: true, sessionId: stoppedSession, store: stoppedStore } : { ok: false };
+      const reply = op === "saved-chat" && directory === cwd ? { ok: true, sessionId: stoppedSession, store: stoppedStore }
+        : op === "session" ? { ok: true, sessionId: stoppedSession, confirmed: true } : { ok: false };
       socket.end(seal(JSON.stringify(reply)).line);
     });
   });
@@ -494,6 +501,26 @@ try {
       !!untouched && untouched.lifecycleUid === ownerSeat.lifecycleUid && untouched.handle.status() === "running" &&
       readSeatRecord(root, a.space, ownerSeat.actor)?.state !== "ended", { unsupported, published: published.length });
 
+    // ---- the session an agent holds, for whoever may stop it -------------------------------------------
+    type Reader = Pick<Awaited<ReturnType<typeof open>>, "nc" | "service">;
+    const sessionOf = async (c: Reader, target: { mode: "owner" | "any"; owner: string; actor: string; lifecycleUid: string }): Promise<{ id?: string; refused?: string }> => {
+      try {
+        const { reply } = await invokeCommand(c.nc, a.space, c.service, "agent-session", {}, { deadlineMs: 15000, target });
+        return reply.ok ? { id: (reply.data as { sessionId?: string }).sessionId } : { refused: String(reply.error?.code) };
+      } catch (error) { return { refused: /REFUSED BY THE BROKER/.test((error as Error).message) ? "broker" : (error as Error).message }; }
+    };
+    const ownName = await sessionOf(launcher, ownerTarget);
+    cell("the owner's sign-in reads the session of their agent", ownName.id === stoppedSession, ownName);
+    const row = await call(launcher, "inspect", { name: ownerSeat.actor }), listing = await call(launcher, "ps");
+    cell("ps and inspect of that agent hold no session", row.kind === "answered" && listing.kind === "answered" &&
+      JSON.stringify(listing.data).includes(ownerSeat.lifecycleUid) && !JSON.stringify([row.data, listing.data]).includes(stoppedSession));
+    const member = await sessionOf(otherLauncher, ownerTarget);
+    cell("another member's sign-in can't ask for it", member.refused === "broker", member);
+    const olderName = { ...launcher.service, commands: new Map(launcher.service.commands) };
+    olderName.commands.delete("agent-session");
+    const older = await sessionOf({ nc: launcher.nc, service: olderName }, ownerTarget);
+    cell("an older Manager surface has no such read", older.id === undefined && older.refused !== undefined && older.refused !== "broker", older);
+
     const sessions = participant.manager["seatLaunch"].harnessSessions;
     const clock = sessions["host"];
     const realNow = clock.now;
@@ -522,7 +549,15 @@ try {
     });
     const nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds, tls: false }) });
     callers.push(nc);
-    const svc = await resolveService(nc, a.space, "manager", foreignAdmin, { instanceId: iid, commands: ["stop-keep-chat"] });
+    const svc = await resolveService(nc, a.space, "manager", foreignAdmin, { instanceId: iid, commands: ["stop-keep-chat", "agent-session"] });
+    const foreignTarget = { mode: "any", ...foreignSeat } as const;
+    const operator = await sessionOf({ nc, service: svc }, foreignTarget);
+    const admins = remote.authorizeAdmin;
+    remote.authorizeAdmin = authorizeAdmin;
+    const demoted = await sessionOf({ nc, service: svc }, foreignTarget);
+    remote.authorizeAdmin = admins;
+    cell("an operator reads the session of another owner's agent, and not once the admin right is gone",
+      operator.id === stoppedSession && demoted.refused === "permission-denied", { operator, demoted });
     const result = await invokeCommand(nc, a.space, svc, "stop-keep-chat", {}, { deadlineMs: 30000,
       target: { mode: "any", ...foreignSeat } });
     const ended = readSeatRecord(root, a.space, foreignSeat.actor);
@@ -662,15 +697,15 @@ try {
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the listed input and output contracts changed; new commands are additive",
-    drifted.length === 0 && added.join(",") === "add-skill-package,agent-apps,agent-skills,change-agent-skills,chat-receive,chat-send,harness-sessions,set-limits,skill-packages,sleep,stop-keep-chat,wake", { drifted, added });
+    drifted.length === 0 && added.join(",") === "add-skill-package,agent-apps,agent-session,agent-skills,change-agent-skills,chat-receive,chat-send,harness-sessions,set-limits,skill-packages,sleep,stop-keep-chat,wake", { drifted, added });
   const shippedR67 = {
     ps: "sha256:a21067b1c73eeb5993406580b6c63dfdaec322cec194f673dfc6ed32e3454fe1",
     inspect: "sha256:c8b1d108756dd6072ded85a86cfa3a77758bf828ceef65b63e8d27cbf90aa153",
   } as const;
   const psDigest = current.get("ps")?.outputDigest;
   const inspectDigest = current.get("inspect")?.outputDigest;
-  cell("revision 78 retains the closed ps and inspect row output changes from revision 67",
-    managerClusterDocument().revision === 78 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
+  cell("revision 79 retains the closed ps and inspect row output changes from revision 67",
+    managerClusterDocument().revision === 79 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
       psDigest !== shippedR67.ps && inspectDigest !== shippedR67.inspect,
     { revision: managerClusterDocument().revision, shippedR67, current: { ps: psDigest, inspect: inspectDigest } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
