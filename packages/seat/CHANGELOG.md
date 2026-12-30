@@ -1,5 +1,11 @@
 # @cotal-ai/seat
 
+## 0.250.1
+
+### Patch Changes
+
+- faa92c8: Add groundwork for access rules in the auth service. It is not switched on, and nothing changes for existing spaces. The checks on the local service's folder and socket moved to `@cotal-ai/seat` and are the same.
+
 ## 0.250.0
 
 No changes in this release.

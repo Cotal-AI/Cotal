@@ -1,5 +1,9 @@
 # @cotal-ai/web
 
+## 0.250.1
+
+No changes in this release.
+
 ## 0.250.0
 
 ### Patch Changes

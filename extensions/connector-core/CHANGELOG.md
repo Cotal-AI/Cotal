@@ -1,5 +1,18 @@
 # @cotal-ai/connector-core
 
+## 0.250.1
+
+### Patch Changes
+
+- 97188a2: When a Codex turn that carried a workflow step ends while the agent's mesh connection is away, the step now ends with that turn: `done`, or `blocked` with the reason. Until now a restart of Codex or the next turn could replace that end before the connection was back, so a failed step ended as `done`, or a finished one with the next turn's failure.
+- 5a44993: Say that delivery is not confirmed when an agent sends a direct message and presence could not be read. The reply used the peer's last known status and gave no hint. A peer's name with a line break stays on one line in the replies of `cotal_dm` and `cotal_artifact_send`.
+- 3ce0d4c: A Hermes agent now gets its workflow steps. Each step runs in the agent's operator chat and ends with that turn: `done` when the turn succeeded, or `blocked` with the reason. Until now the model never saw a step, and the step ended at its deadline.
+  
+  A Hermes agent is shown as idle once none of its chats has a turn in progress. The end of one chat's turn used to show it as idle while another chat was still working. A gateway reconnect or a newly started chat can still show it as idle for a moment.
+- d448c5c: An agent in focus mode that peeks at its inbox, or stops waiting for a read, no longer loses the warning that some earlier posts of a channel could not be recalled. The next read still gives it.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+
 ## 0.250.0
 
 ### Minor Changes

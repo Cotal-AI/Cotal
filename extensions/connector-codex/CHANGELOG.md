@@ -1,5 +1,14 @@
 # @cotal-ai/connector-codex
 
+## 0.250.1
+
+### Patch Changes
+
+- 97188a2: When a Codex turn that carried a workflow step ends while the agent's mesh connection is away, the step now ends with that turn: `done`, or `blocked` with the reason. Until now a restart of Codex or the next turn could replace that end before the connection was back, so a failed step ended as `done`, or a finished one with the next turn's failure.
+- 37e3cad: In a turn that a person started, a Codex agent can take the messages that wait: `cotal_inbox` without `peek` returns them and clears the ones it returned. Until now it could only peek at them, so messages it had already dealt with came again after the turn.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+
 ## 0.250.0
 
 ### Patch Changes
