@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import {
-  adoptTabAgent, endPinnedProcess, LaunchPidFile, launcherSource, pinnedProcessState, pinProcess, reapTabAgent, TabAgent, type PinnedProcess, type RuntimeReference,
+  adoptTabAgent, endPinnedProcess, LaunchPidFile, launcherSource, pinnedProcessState, pinProcess, reapTabAgent, reclaimWithChild, TabAgent, writeLaunchArtifact, type PinnedProcess, type RuntimeReference,
 } from "../src/index.js";
 
 if (process.platform === "win32") skipSuite("a process cannot be pinned on Windows, so no launch writes a pid there");
@@ -155,6 +155,25 @@ try {
   await waited;
   const proved = await reap(dying.reference);
   check("once that has ended too, the agent has", ended && dying.tab.status(() => "running") === "exited" && proved.outcome === "reaped", proved);
+
+  // tmux 3.4 sometimes collects an ended program only when another one of its programs ends. This parent never does.
+  if (process.platform === "linux") {
+    console.log("\nE. the files of a launch, whose program ended and is not collected by its parent");
+    const dirs: string[] = [], note = writeLaunchArtifact(dirs, "cotal-launch-process-", "note", "private");
+    const spec = reclaimWithChild({ command: "/bin/sleep", args: ["600"], env: {}, artifacts: dirs });
+    const careless = spawn("/bin/sh", ["-c", 'setsid "$@" & echo $!; exec sleep 600', "careless", spec.command, ...spec.args], { stdio: ["ignore", "pipe", "ignore"], detached: true });
+    started.push(careless.pid!);
+    const pid = Number(await new Promise<string>((done) => careless.stdout.once("data", (chunk) => done(String(chunk).trim()))));
+    started.push(pid);
+    await new Promise((done) => setTimeout(done, 1_500));
+    const uncollected = pinProcess(pid)!, during = existsSync(note);
+    process.kill(pid, "SIGKILL");
+    await new Promise((done) => setTimeout(done, 5_000));
+    const state = readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "")[0];
+    check("control: the files stay while the program runs, and after its end it stays listed", uncollected.group === pid && during && state === "Z", { group: uncollected.group, pid, during, state });
+    check("its files are removed once it has ended, also while its parent doesn't collect it", !existsSync(note), dirs);
+    check("and nothing of the launch goes on in its group, so the agent is proved to have ended", pinnedProcessState(uncollected) === "ended", pinnedProcessState(uncollected));
+  }
 } finally {
   for (const pid of started) try { process.kill(pid, "SIGKILL"); } catch { /* It has ended. */ }
   rmSync(base, { recursive: true, force: true });
