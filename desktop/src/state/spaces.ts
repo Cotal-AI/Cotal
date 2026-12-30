@@ -103,7 +103,7 @@ export class Spaces extends Store<SpacesState> {
   private signedIn(): ComputerAccount[] { return accountsOf(this.service.get().status).filter(holdsSignIn); }
 
   /** The sign-ins of this computer, where the service can say so now. */
-  private signIns(): string[] | undefined {
+  signIns(): string[] | undefined {
     const { phase, status } = this.service.get();
     return phase === "ready" && !accountsUnread(status) ? this.signedIn().map(({ idpUrl }) => idpUrl!) : undefined;
   }
@@ -200,6 +200,9 @@ export class Spaces extends Store<SpacesState> {
       if (this.replaced()) await this.load(true, signal);
     } finally { if (refresh) this.set({ asking: this.get().asking - 1 }); }
   }
+
+  /** Signing out of the account deleted its saved list. A service that has stopped can't say so. */
+  signedOut(provider: string): void { this.set({ catalog: this.get().catalog.filter(item => !sameProvider(item.provider, provider)) }); }
 
   refresh(): Promise<void> {
     return this.app.operations.run("spaces", { label: "Refreshing your spaces…", failure: "Your spaces couldn't be refreshed" }, async ({ signal }) => {
