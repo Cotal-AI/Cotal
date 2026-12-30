@@ -379,8 +379,9 @@ whose name is held, for about two minutes and after the agents whose names are f
 that it could not start by then. When `cotal team boot` or `cotal up -f` starts a team, an agent of it
 waits in the same way while another agent of the same owner is still on the mesh under its name, for
 example one whose tab was closed a moment before. A manager that restarts with that team does not wait
-for such an agent. During the wait `cotal stop <name>` finds nothing to stop. It says that the agent starts by
-itself once its name is free, and that `cotal down` ends the wait.
+for such an agent. During the wait `cotal stop <name>` finds nothing to stop, and it says that the agent starts
+by itself once its name is free. Run the same stop again once the agent has started. To end the wait itself, run
+`cotal down`, which stops the whole mesh.
 **A same-name `cotal spawn` re-drives the whole teardown** at once, unless the service has confirmed
 the retirement and only the process is left. While the name stays held, the
 refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no
