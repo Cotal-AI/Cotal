@@ -5,6 +5,7 @@ import { askManager } from "@cotal-ai/workspace/control";
 import { pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, preflightInstalledDaemon } from "./install.js";
+import { serviceNodeTooOld } from "./service-own-node.js";
 import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { whileWorkerSwitches } from "./update-switch-wait.js";
 import { processBirth } from "./lifetime.js";
@@ -29,6 +30,8 @@ export const independentServiceAdmissionReason = "the running daemon belongs to 
 /** Read-only target policy. Unknown custody permits software publication, never a destructive restart. */
 export async function readExecutionPreinstall(request: ExecutionPreinstallRequest) {
   const daemon = await observeUpdateDaemon();
+  const tooOld = serviceNodeTooOld({ state: join(homeCotalDir(), "daemon") }, request.daemonArgv, daemon && `/proc/${daemon.pid}/exe`);
+  if (tooOld) throw tooOld;
   let admission: UpdateAdmission;
   const deferred = (reason: string): Extract<UpdateAdmission, { disposition: "deferred" }> => ({ disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) });
   try {
