@@ -37,7 +37,9 @@ async function eventsSettled(state: HostTurnState): Promise<boolean> {
   finally { clearTimeout(timer); }
 }
 
-export function jcodeHostControl(agent: MeshAgent, state: HostTurnState, home: string, checkpoint: string | undefined, view: ReturnType<typeof jcodeView>, resume: () => void): Pick<ControlServerOpts, "onSession" | "onQuiesce" | "onUnquiesce"> {
+export function jcodeHostControl(
+  agent: MeshAgent, state: HostTurnState, home: string, checkpoint: string | undefined, view: ReturnType<typeof jcodeView>, resume: () => void,
+): Pick<ControlServerOpts, "onSession" | "onQuiesce" | "onUnquiesce"> {
   let latched: QuiesceReply | undefined;
   let closing: Promise<QuiesceReply> | undefined;
   let resuming: ReturnType<MeshAgent["unquiesce"]> | undefined;
