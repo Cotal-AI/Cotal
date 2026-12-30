@@ -275,6 +275,7 @@ export interface UserAppConnection {
   env: Record<string, string>;
   retire: { dir: string };
   grant: ConversationGrant;
+  accessChanged?: true;
 }
 
 type UserAppResult = UserAppConnection | { pending: ConversationPending; reason?: string };
@@ -377,7 +378,7 @@ async function walkReplacementChain(o: {
   authority: Parameters<typeof prepareSavedIdentity>[2];
   prepared: Awaited<ReturnType<typeof prepareSavedIdentity>>;
   saved: SavedIdentity | undefined;
-}): Promise<{ dir: string; reason?: string; resumed?: string; replaces?: string; heldName: string }> {
+}): Promise<{ dir: string; reason?: string; resumed?: ResumedApproval; replaces?: string; heldName: string }> {
   let { dir } = o;
   let { reason, resumed } = o.prepared;
   let replaces: string | undefined;
@@ -399,6 +400,17 @@ async function walkReplacementChain(o: {
     prior = staged.replacement ? stagedRecord : undefined;
   }
   return { dir, reason, resumed, replaces, heldName };
+}
+
+function readProvisioningRecord(dir: string, resumed: ResumedApproval | undefined): SavedIdentity | undefined {
+  if (!existsSync(join(dir, RECORD))) {
+    if (resumed) throw new Error("the saved approval disappeared while reconnecting; nothing was connected");
+    return undefined;
+  }
+  const record = read(dir);
+  if (resumed && (resumed.requestId !== record.requestId || resumed.lifecycleUid !== record.remote?.material?.lifecycleUid))
+    throw new Error("the saved approval changed while reconnecting; nothing was connected");
+  return record;
 }
 
 /** One pass. `signedInLate` names a request the authority still holds undecided, made before this
@@ -433,11 +445,11 @@ async function provisionRequest(
   privateDir(root);
   const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined, bare: !selection && !suggest };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
-  if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
+  if (target !== registered && prepared.resumed?.requestId !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
   const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
   dir = chain.dir;
-  let { reason, resumed } = chain;
-  const { replaces, heldName } = chain;
+  let { reason } = chain;
+  const { resumed, replaces, heldName } = chain;
   // A reconnect first finishes the previous explicit departure.
   if (existsSync(join(dir, RECORD)) && ending(read(dir))) {
     try { await retireUserApp(dir); }
@@ -450,15 +462,14 @@ async function provisionRequest(
   }
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
-    let record: SavedIdentity;
-    const only = !existsSync(join(dir, RECORD));
-    if (!only) {
-      record = read(dir);
+    let record = readProvisioningRecord(dir, resumed);
+    const only = record === undefined;
+    if (record) {
       if (record.session !== session || record.trust !== trust(target) || record.label !== name)
         throw new Error("this conversation has a saved identity under different mesh pins or a different name; disconnect it before connecting again");
-      if (resumed !== record.requestId && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
+      if (!resumed && canonicalJson(record.selection ?? null) !== canonicalJson(selection ?? null))
         throw new Error("this conversation has a saved identity with a different selection; connect with that selection to resume it, then disconnect before choosing another");
-      if (resumed !== record.requestId && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
+      if (!resumed && record.state === "creating" && record.remote?.material && suggestionDiffers(record, expected))
         throw new Error("this conversation has a saved identity with a different suggestion; connect with that suggestion to resume it, then disconnect before choosing another");
       if (ending(record)) throw new Error("this conversation's prior identity is still retiring; retry disconnect before connecting again");
       if (record.consumer.pid !== process.ppid && !consumerGone(record.consumer))
@@ -487,7 +498,7 @@ async function provisionRequest(
       save(dir, record);
       if (process.platform !== "win32") { syncFile(root); syncFile(dirname(root)); }
     }
-    if (record.remote && resumed !== record.requestId) {
+    if (record.remote && !resumed) {
       if (!authority || record.remote.url !== authority.url || record.remote.idpUrl !== target.userAuth?.idp.url)
         throw new Error("conversation identity authority changed; the saved identity was retained");
       // Only an exact replay of an issued identity may go to an authority without approval.
@@ -528,12 +539,12 @@ async function provisionRequest(
     }
     if (watch && record.remote) {
       save(dir, record);
-      return { env: {}, retire: { dir }, grant: record.remote.material!.grant };
+      return { env: {}, retire: { dir }, grant: resumed?.grant ?? record.remote.material!.grant };
     }
     record.state = "ready";
     save(dir, record);
     const material = record.remote?.material ?? record.local!;
-    const grant = record.remote?.material?.grant ?? conversationGrant(record.local!, record.selection);
+    const grant = resumed?.grant ?? record.remote?.material?.grant ?? conversationGrant(record.local!, record.selection);
     writeSecretFileAtomic(join(dir, "actor.token"), record.proof ? CONVERSATION_RESUME_PREFIX + JSON.stringify(record.proof) : record.token);
     writeSecretFileAtomic(join(dir, "sentinel.creds"), material.sentinelCreds!);
     const bearer = [process.execPath, ...process.execArgv, process.argv[1]!, provider.agentBearerCommand,
@@ -544,13 +555,13 @@ async function provisionRequest(
       COTAL_OWNER: material.owner, COTAL_ACTOR: material.actor, COTAL_LIFECYCLE_UID: material.lifecycleUid,
       COTAL_SENTINEL_CREDS: join(dir, "sentinel.creds"), COTAL_BEARER_CMD: JSON.stringify(bearer),
       COTAL_SUBSCRIBE: "", COTAL_ALLOW_SUBSCRIBE: grant.allowSubscribe.join(","), COTAL_ALLOW_PUBLISH: grant.allowPublish.join(","),
-      ...(grant.role ? { COTAL_ROLE: grant.role } : {}), ...(grant.scope.length ? { COTAL_CAPABILITIES: grant.scope.join(",") } : {}),
+      ...(grant.role ? { COTAL_ROLE: grant.role } : {}), ...(resumed?.grant || grant.scope.length ? { COTAL_CAPABILITIES: grant.scope.join(",") } : {}),
       COTAL_WORKSPACE_ROOT: homeCotalDir(), ...(events ? { COTAL_EVENTS: "1" } : {}),
       ...(record.remote ? { COTAL_RETIRE_APPROVAL_SESSION: "1" } : {}),
       ...(record.remote && !record.proof ? { COTAL_RELEASE_PROOFLESS_APPROVAL: "1" } : {}),
-      ...(hasIssuedApproval(record) ? { COTAL_CONVERSATION_APPROVAL: resumed === record.requestId ? "resumed" : "resumable" } : {}),
+      ...(hasIssuedApproval(record) ? { COTAL_CONVERSATION_APPROVAL: resumed ? "resumed" : "resumable" } : {}),
       ...(policy?.events === "required" ? { COTAL_EVENTS_REQUIRED: "1" } : {}),
-    }, retire: { dir }, grant };
+    }, retire: { dir }, grant, ...(resumed?.grant ? { accessChanged: true } : {}) };
   } finally { lock.release(); }
 }
 
@@ -570,7 +581,8 @@ function restartNotice(record: SavedIdentity): string | undefined {
     : `${lost} this computer has no sign-in that names an account and that the provider accepts.${accountSignInHint(record.remote.idpUrl)} Then connect again; the pending request is replaced.`;
 }
 
-type SavedPreparation = { reason?: string; resumed?: string; replacement?: boolean };
+type ResumedApproval = { requestId: string; lifecycleUid: string; grant?: ConversationGrant };
+type SavedPreparation = { reason?: string; resumed?: ResumedApproval; replacement?: boolean };
 
 async function prepareSavedIdentity(dir: string, expected: {
   name: string; session: string; trust: string; selection?: ConversationSelection; suggested?: ConversationSuggested; bare: boolean;
@@ -652,7 +664,8 @@ async function prepareReadyApproval(dir: string, previous: SavedIdentity, author
       if (canonicalJson(current.remote?.material?.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null))
         return replacementApproval("The space changed its event policy.");
     }
-    if (await resumeSavedIdentity(current, authority)) return { resumed: current.requestId };
+    const resumed = await resumeSavedIdentity(current, authority);
+    if (resumed) return { resumed };
     if (authority?.approval) return replacementApproval("The authority did not accept the saved approval for reconnecting.");
   } finally { lock.release(); }
   throw new Error(`The authority did not accept the saved approval. The saved identity was retained.${FRESH_CONVERSATION}`);
@@ -773,7 +786,7 @@ function checkedSavedMaterial(record: SavedIdentity, authority: ConversationAuth
   }
 }
 
-async function resumeSavedIdentity(record: SavedIdentity, discovered: ConversationAuthority | undefined): Promise<boolean> {
+async function resumeSavedIdentity(record: SavedIdentity, discovered: ConversationAuthority | undefined): Promise<ResumedApproval | false> {
   if (!record.accountKey) throw new Error("The saved approval does not identify its approving account. Fresh approval is required.");
   await requireResumeLogin(record);
   const material = checkedSavedMaterial(record, requireResumeAuthority(record, discovered), "connect");
@@ -786,10 +799,13 @@ async function resumeSavedIdentity(record: SavedIdentity, discovered: Conversati
       throw new ConversationRequestError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
     }
   };
-  if (await probe()) return true;
-  await wait(RESUME_RETRY_MS);
-  await requireResumeLogin(record);
-  return probe();
+  let answer = await probe();
+  if (!answer) {
+    await wait(RESUME_RETRY_MS);
+    await requireResumeLogin(record);
+    answer = await probe();
+  }
+  return answer && { requestId: record.requestId, lifecycleUid: material.lifecycleUid, ...answer };
 }
 
 /** Remove a creation record the authority refused before writing anything. */

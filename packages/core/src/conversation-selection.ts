@@ -70,6 +70,29 @@ function list(value: unknown, what: string, max = Infinity): unknown[] {
   return value;
 }
 
+/** Read the full live grant used by conversation resume, independent of the original selection. */
+export function checkConversationResumeGrant(value: unknown): ConversationGrant {
+  const grant = record(value, ["scope", "role", "allowSubscribe", "allowPublish", "subscribe", "endpoints"], "resume grant");
+  const tokens = (field: string, valid: (item: string) => unknown): string[] => {
+    const items = list(grant[field], field).map(item => {
+      if (typeof item !== "string" || !valid(item)) fail(`${field} must contain valid tokens`);
+      return item;
+    });
+    if (new Set(items).size !== items.length) fail(`${field} must not contain duplicates`);
+    return items;
+  };
+  if (grant.role !== null && typeof grant.role !== "string") fail("role must be a role token or null");
+  if (list(grant.subscribe, "subscribe").length || list(grant.endpoints, "endpoints").length)
+    fail("resume subscribe and endpoints must be empty");
+  return {
+    scope: tokens("scope", item => /^[A-Za-z0-9_:-]+$/.test(item)),
+    role: grant.role === null ? null : assertValidRole(grant.role),
+    allowSubscribe: tokens("allowSubscribe", assertValidChannel),
+    allowPublish: tokens("allowPublish", assertValidChannel),
+    subscribe: [], endpoints: [],
+  };
+}
+
 /** Refuse anything the issuer would refuse as malformed, so a request is either well-formed or not
  *  sent. Order is checked, not repaired: {@link conversationSelection} builds canonical input. */
 export function checkConversationSelection(value: unknown): ConversationSelection {

@@ -42,12 +42,20 @@ redirect following. The body is:
 }
 ```
 
-`grant` is the exact grant from issuance, not an empty object or a new selection. The authority compares
-the grant as canonical JSON after sorting the `scope`, `allowSubscribe` and `allowPublish` lists without removing duplicates. The
-authority verifies the actor secret in constant time, checks the exact live lifecycle and
-grant, and applies current approval and revocation policy. It MUST NOT issue a bearer,
-recreate a retired lifecycle, or extend an approval. It returns HTTP 200 with
-`{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed" }` only if that approval still holds.
+`grant` is the exact grant from issuance, not an empty object or a new selection. A client that
+accepts the current grant in a resume response MAY add `"conversationResumeGrant": true` at the
+top level of the request body. The authority compares grants as canonical JSON after sorting the
+`scope`, `allowSubscribe` and `allowPublish` lists without removing duplicates. The authority
+verifies the actor secret in constant time, checks the exact live lifecycle, and applies current
+approval and revocation policy. It MUST NOT issue a bearer, recreate a retired lifecycle, or
+extend an approval. If the approval still holds and the grants match, it returns HTTP 200 with
+`{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed" }`. If the approval still holds, the request
+opts in, and the only differences in a well-formed grant are in `scope`, `allowSubscribe` or
+`allowPublish`, it returns HTTP 200 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed", "grant": <current-grant> }`.
+The `grant` contains the live exchange `scope`, the live `role` or `null`, the current
+`allowSubscribe` and `allowPublish` lists, and empty `subscribe` and `endpoints` lists. It describes
+current access and does not change or replace the saved approval. Without the opt-in, any mismatch
+is refused. With it, a mismatch in any other field is refused.
 The refusal is HTTP 401 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "refused" }`.
 Before it verifies the secret, the authority uses the same refusal and refusal budget for a missing
 row, a wrong secret, or a failed row read. After it verifies the secret, it returns HTTP 503 for a

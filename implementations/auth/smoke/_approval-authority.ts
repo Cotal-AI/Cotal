@@ -30,6 +30,7 @@ export interface LocalIssuer {
   provisioner: CotalEndpoint;
   auth: Parameters<typeof mintCreds>[0];
   servers: string;
+  onProvision?: (label: string) => void;
 }
 
 export interface FixtureRequest {
@@ -67,7 +68,7 @@ export interface ApprovalAuthority {
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
-  readonly availability: { resume: boolean; retirement: boolean; retirementFailures?: number; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string }; heldIssue?: Promise<void> };
+  readonly availability: { resume: boolean; retirement: boolean; retirementFailures?: number; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } | { status: 200; body: unknown }; heldIssue?: Promise<void> };
   /** Serve a mesh's discovery and identities, and record it in the workspace as a signed-in mesh.
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
@@ -134,6 +135,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
       const local = mesh.local;
       const grantActor = () => grantManagedActor(local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
       if (row.dmAddressFenceSequence === undefined) grantActor();
+      local.onProvision?.(row.label);
       await provisionAgentDurables(local.provisioner, { owner, actor, lifecycleUid },
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
       if (row.dmAddressFenceSequence !== undefined) {
@@ -188,6 +190,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
           counts.resumeProbes++;
           const reply = availability.resumeReply;
           if (reply) {
+            if (reply.status === 200) return send(200, reply.body);
             if (reply.retryAfter) res.setHeader("Retry-After", reply.retryAfter);
             return send(reply.status, { error: "resume temporarily unavailable" });
           }

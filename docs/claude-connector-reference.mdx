@@ -428,6 +428,10 @@ If the authority refuses to resume, the connector waits 10 seconds and tries onc
 approving account is still signed in.
 If the authority refuses again, the connector keeps the original approval while asking for a replacement.
 If the authority cannot be reached or cannot complete the check, the connector keeps the saved proof for a later retry.
+If the space changed the chat's access and supports sending current access on resume,
+reopening the chat keeps the same identity and approval and uses the access it has now.
+The connect result shows the access the space reported when the chat was reopened.
+This applies when reopening the chat. It does not update an already connected session.
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations
 you no longer use with `cotal_disconnect`, or revoke the identity on the space's agent management

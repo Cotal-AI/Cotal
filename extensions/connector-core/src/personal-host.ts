@@ -96,7 +96,7 @@ async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, 
   }
 }
 
-type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
+type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string; accessChanged?: true }
   | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
@@ -326,6 +326,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       await agent.waitUntilConnected(JOIN_MS);
       if (eventPlaneArmed(config, env)) events = o.events(agent, config, env, thread, facts.path!, start!);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}),
+        ...(reply.accessChanged === true ? { accessChanged: true } : {}),
         ...(env.COTAL_WORKSPACE_ROOT ? { files: { save: env.COTAL_WORKSPACE_ROOT, send: facts.cwd } } : {}) };
       held.set(conn.id, { conn, thread, dir, resumable: !!config.userAuth, events,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
