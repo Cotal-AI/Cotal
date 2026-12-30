@@ -19,7 +19,6 @@ import {
   readReleasedSeatReference, removeReleasedSeatReference, reportHeldSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord, type SeatRecord, type StoppedExecution, type StoppedSeat,
 } from "./resume.js";
 import {
-  HAD_JOINED,
   authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
@@ -941,14 +940,18 @@ export class ManagerSleep {
     }
 
     this.parts.namesCapacity.reserve(name, owner);
+    const seen = { joined: false };
     try {
-      return await this.wakeReserved(entry, now, callerOpts?.epCaller);
+      const reply = await this.wakeReserved(entry, now, callerOpts?.epCaller, seen);
+      // The Manager does not see which messages the agent read before it was stopped.
+      return reply.ok || !seen.joined ? reply
+        : { ...reply, error: `${reply.error}; it had joined the mesh, so it may have read waiting messages and acted on them` };
     } finally {
       this.parts.namesCapacity.release(name);
     }
   }
 
-  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined): Promise<ControlReply> {
+  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined, seen: { joined: boolean }): Promise<ControlReply> {
     const { name } = entry;
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
@@ -977,7 +980,7 @@ export class ManagerSleep {
     }
 
     const relaunched = await relaunchSleepingSeat(
-      { m: this.m, caller, config: this.config, state: this.state, parts: this.parts,
+      { m: this.m, caller, seen, config: this.config, state: this.state, parts: this.parts,
         recordPlacement: (execution) => this.recordWakePlacement(entry, execution) },
       entry.record,
       entry.recovered === true,
@@ -1003,9 +1006,13 @@ export class ManagerSleep {
         await this.m["awaitHandleExit"](managed.handle);
         this.m["agents"].delete(name);
         await this.restartKeeperAfterFailedWake(entry, true);
-        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${privateSessionError(error, relaunched.sessionId)}; ${HAD_JOINED}; its process has exited and it stays asleep` };
+        const cause = privateSessionError(error, relaunched.sessionId);
+        if (entry.record.state !== "asleep") {
+          return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live, nor as asleep after its failed wake: ${cause}; custody was kept` };
+        }
+        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${cause}; its process has exited and it stays asleep` };
       } catch (stopError) {
-        return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}; ${HAD_JOINED}` };
+        return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}` };
       }
     }
     this.asleep.delete(name);
