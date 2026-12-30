@@ -24,7 +24,7 @@ import { isReachable, openAclRegistry, readAcl, commitAcl, reissueAcl, deleteAcl
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
-const EXPECTED_CELLS = 84;
+const EXPECTED_CELLS = 85;
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => {
   if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); }
@@ -394,6 +394,15 @@ try {
       && (shouldFence ? answered === "retiring" && after.retiring === true && await lists(n) === '[[],["a.one"]]'
         : answered === "restored" && after.retiring === undefined && await lists(n) === '[["a.one"],["a.one"]]'));
   }
+
+  // ── a repeated start of the same lifecycle ──
+  await issue(65, ["a.one", "a.two"], async () => ["a.one", "a.two"]);
+  await narrowGrantedReads(kv, agent(65), row(65, ["a.one"]));
+  await issue(65, ["a.one"], async () => ["a.one"]);
+  const repeated = await lists(65);
+  await restoreGrantedReads(kv, agent(65), row(65, ["a.one", "a.two"]));
+  c("a channel taken away before a repeated start can still be given back",
+    repeated === '[["a.one"],["a.one","a.two"]]' && await lists(65) === '[["a.one","a.two"],["a.one","a.two"]]', { repeated, restored: await lists(65) });
 
   // ── provisioning on a committed grant: the record, the consumer and the boot list agree ──
   /** A provisioner over the real bucket that notes what it was asked for. `recording` leaves the grant out, as an older one does. */
