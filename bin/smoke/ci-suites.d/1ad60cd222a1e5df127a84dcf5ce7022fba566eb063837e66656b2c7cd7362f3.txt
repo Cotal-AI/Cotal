@@ -1,0 +1,2 @@
+# A Manager ended before an agent it had stopped did. The next one proves the end of the program, or ends it. Real processes, no broker.
+smoke:stopped-agents

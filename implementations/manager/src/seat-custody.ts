@@ -12,6 +12,7 @@ import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import type { FailedReplacement } from "./sleep.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeAsleepSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
+import { recordedClaudePermissionMode } from "./claude-permission-mode.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -470,6 +471,7 @@ export class SeatCustody {
         sessionId: entry.launch.sessionId,
         seatMode: entry.launch.seatMode,
         unresolvedLaunchOptionKeys: entry.launch.unresolvedLaunchOptionKeys,
+        claudePermissionMode: recordedClaudePermissionMode(this.config.workspaceRoot, entry),
       },
     };
     this.deps.registerAgent(entry.name, managed);

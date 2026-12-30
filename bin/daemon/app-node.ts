@@ -1,0 +1,24 @@
+/** The Node.js that the app's Linux package brings. The app is built and tested with it, and its window and its `cotal` command run on it. */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { protectedExecutionEntry } from "../cotal.js";
+import { nodeVersion, systemNode } from "./service-node.js";
+
+/** Where the .deb and the .rpm put the app. */
+const PACKAGE = { runtime: "/usr/lib/Cotal/runtime", node: "/usr/bin/cotal-node" };
+
+export const packagedApp = (root: string): boolean => process.platform === "linux" && root === PACKAGE.runtime;
+
+export interface AppNode { readonly path: string; readonly version: string }
+
+/** The Node that the package of this `version` of the app brought. Nothing for an app elsewhere, while another version of it is installed, when somebody
+ *  else can change the file, and when it doesn't start by itself as the version that the app names. */
+export function appNode(root: string, version: string, place = PACKAGE, trusted = systemNode): AppNode | undefined {
+  if (process.platform !== "linux" || root !== place.runtime) return undefined;
+  try {
+    const app = JSON.parse(readFileSync(join(root, "desktop-runtime.json"), "utf8")) as { version?: unknown; node?: unknown };
+    if (app.version !== version || typeof app.node !== "string" || !trusted(place.node)) return undefined;
+    protectedExecutionEntry(place.node);
+    return nodeVersion(place.node) === app.node ? { path: place.node, version: app.node } : undefined;
+  } catch { return undefined; }
+}

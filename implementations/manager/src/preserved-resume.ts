@@ -19,6 +19,7 @@ import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readRetainedSource } from "./retained-source.js";
+import { claudePermissionModePath } from "./launch.js";
 import { retainedAccess, type RetainedAccess } from "./retained-access.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -292,6 +293,7 @@ export class PreservedResume {
     const dependencies = [a.launch.source.configPath];
     if (a.launch.source.kind === "manifest" && a.launch.source.runId)
       dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${a.launch.source.runId}.json`));
+    if (a.launch.claudePermissionMode) dependencies.push(claudePermissionModePath(this.config.workspaceRoot, a.lifecycleUid, a.launch.claudePermissionMode));
     return structuredClone({
       space: this.config.space,
       name: a.name,

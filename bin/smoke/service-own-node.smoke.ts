@@ -2,6 +2,7 @@
  * `cotal update` gives a Linux service that an older version set up Cotal's own copy of the Node it starts with. Only the start line changes, and only on a unit that is as
  * this installation wrote it. Nothing is started or stopped for it, and a service that gets no copy is told of, with the reason.
  * A copy is renewed from the system's Node within the same major version, copies that nothing needs go, and a version that needs a newer Node than the service has isn't installed.
+ * The service of the app from a Linux package gets the Node that its package brought.
  *
  * Run: pnpm smoke:daemon-service-node (one of its suites). The same on a real systemd is in `daemon-repair-version`.
  */
@@ -31,6 +32,7 @@ else console.log(["Id=cotal-daemon.service", "LoadState=loaded", "FragmentPath="
 process.execArgv = [];
 const { giveServiceOwnNode, removeOldServiceNodes, serviceNodeTooOld } = await import("../daemon/service-own-node.js");
 const { supportedNode } = await import("../cotal.js");
+const { appNode } = await import("../daemon/app-node.js");
 const { readExecutionPreinstall } = await import("../daemon/execution-preinstall.js");
 const { resumeSourceEdit, unitReceiptFile } = await import("../daemon/install.js");
 const { daemonPaths } = await import("../daemon/endpoint.js");
@@ -190,7 +192,55 @@ for (const [what, from] of [["the same file", { has: "24.11.0" }], ["an older ve
 }
 const packaged = put(join(root, "app", "runtime")); writeFileSync(join(root, "app", "runtime", "desktop-runtime.json"), "{}");
 const app = await look({ has: "24.14.1", entry: packaged });
-check("the app from a Linux package keeps the Node that it brings", !app.moved && app.same && !app.said.length, app);
+check("the app's service doesn't get the system's Node", !app.moved && app.same && !app.said.length, app);
+// Its worker gives it the package's own Node.
+const appRoot = join(root, "app", "runtime"), brings = join(root, "cotal-node"), place = { runtime: appRoot, node: brings };
+const names = (app: object | string) => writeFileSync(join(appRoot, "desktop-runtime.json"), typeof app === "string" ? app : JSON.stringify({ schema: 1, ...app }));
+writeFileSync(brings, says("24.22.3"), { mode: 0o755 }); names({ version: "2.0.0", node: "24.22.3" });
+const theirs = (path: string) => path === brings, found = appNode(appRoot, "2.0.0", place, theirs);
+check("the package's Node is the one that the app names", found?.path === brings && found.version === "24.22.3", found);
+check("a file of this account isn't the package's", appNode(appRoot, "2.0.0", place) === undefined);
+check("an app in another folder has none", appNode(join(root, "app"), "2.0.0", place, theirs) === undefined && appNode(appRoot, "2.0.0") === undefined);
+check("while another version of the app is installed there is none", appNode(appRoot, "1.9.0", place, theirs) === undefined);
+for (const [what, change] of [
+  ["it names another version than the app does", () => writeFileSync(brings, says("24.22.2"), { mode: 0o755 })],
+  ["it doesn't start", () => writeFileSync(brings, "#!/bin/sh\nexit 127\n", { mode: 0o755 })],
+  ["others can write to it", () => fs.chmodSync(brings, 0o775)],
+  ["it is missing", () => rmSync(brings)],
+  ["the app doesn't name one", () => names({ version: "2.0.0" })],
+  ["the app's list can't be read", () => names("{")],
+] as const) {
+  change(); check(`${what}: there is none`, appNode(appRoot, "2.0.0", place, theirs) === undefined);
+  writeFileSync(brings, says("24.22.3"), { mode: 0o755 }); fs.chmodSync(brings, 0o755); names({ version: "2.0.0", node: "24.22.3" });
+}
+/** One look of the app's worker at a service with a copy of `had`, whose package brought `has`. `serves` is the installation it runs from. */
+async function follow(had: string, has: string, { running: runs = none, says: answer = "{}", change, serves = packaged }: { running?: () => Promise<Running | undefined>; says?: string; change?: () => void; serves?: string } = {}) {
+  emptied(); const copy = kept(had);
+  older(copy, packaged); writeFileSync(answers, answer); writeFileSync(brings, says(has), { mode: 0o755 }); change?.();
+  const unit = readFileSync(unitPath, "utf8"), said: string[] = [];
+  const moved = await giveServiceOwnNode(paths, line => said.push(line), runs, () => [], { node: { path: brings, version: has }, serve: [process.execPath, "--max-semi-space-size=1", serves, "daemon", "serve"] });
+  const now = readFileSync(unitPath, "utf8");
+  return { moved, said, copy, now: recordedSystemdArgv(now)[0]!, same: now === unit && !asked().length && copies().length === 1, asked: asked() };
+}
+for (const [what, had, has] of [["a newer Node", "24.21.0", "24.22.3"], ["another major version", "24.22.3", "26.3.0"], ["an older Node, after an older package came back", "26.3.0", "24.22.3"]] as const) {
+  const next = await follow(had, has);
+  check(`the package brought ${what}: the service gets a copy of it for its next start, and nothing else changes`, next.moved && next.now === copyOf(has) && readFileSync(next.now, "utf8") === says(has) && next.asked.join() === "daemon-reload" && existsSync(next.copy), next);
+  check(`the package brought ${what}: it is said, once`, next.said.length === 1 && next.said[0]!.includes("from its next start on") && next.said[0]!.includes(`the Cotal app brings, ${has}`), next.said);
+}
+const settled = await follow("24.22.3", "24.22.3");
+check("the service has the package's Node already: nothing happens, and nothing is said", !settled.moved && settled.same && !settled.said.length, settled);
+for (const [what, why, help, more] of [
+  ["the person changed the unit file", "its unit file was modified", "", { change: () => writeFileSync(unitPath, `${readFileSync(unitPath, "utf8")}# mine\n`) }],
+  ["the person added settings beside it", "drop-ins are present", "", { says: JSON.stringify({ dropIn: `${unitPath}.d/mine.conf` }) }],
+  ["systemd hasn't read the unit file yet", "pending reload", "systemctl --user daemon-reload", { says: JSON.stringify({ pending: true }) }],
+  ["the service belongs to another installation", "it belongs to another Cotal installation", "", { serves: entry }],
+  ["the running service is of an older version", "was started by an older Cotal version", "After its next start, the service tries it again by itself", { running: async () => ({ pid: process.pid, acknowledgement: 1 as const }) }],
+  ["another change is unfinished", "another change of the service isn't finished", "cotal daemon status", { change: () => writeFileSync(join(paths.state, "service-source-edit.json"), JSON.stringify({ v: 1, receipt: receipt(), previousSource: readFileSync(unitPath, "utf8"), nextSource: `${readFileSync(unitPath, "utf8")}\n` }), { mode: 0o600 }) }],
+] as const) {
+  const left = await follow("24.21.0", "24.22.3", more);
+  check(`${what}: the app's service stays as it is, and the reason is said`, !left.moved && left.same && left.said.length === 1 && ["24.21.0", "the Cotal app brings 24.22.3", why, help].every(part => left.said[0]!.includes(part)) && !left.said[0]!.includes("cotal update"), left);
+}
+emptied();
 const knows = await look({ has: "24.14.1", running: async () => ({ pid: process.pid, acknowledgement: 1, anyServiceNode: 1 }) });
 check("a running service that knows every copy is renewed", knows.moved && knows.now === copyOf("24.14.1"), knows);
 for (const [what, why, help, from] of [

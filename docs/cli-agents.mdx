@@ -113,6 +113,9 @@ running. On macOS, an agent neither sleeps nor wakes while its Claude project fo
 file has an access list, because such a list can let another account write there. The refusal names
 which of the two has one. `ls -led` shows the list and `chmod -N` removes it.
 
+An agent also keeps running when Cotal couldn't find its conversation again: the path of its folder has more
+than 200 characters, or `CLAUDE_CODE_PROJECT_DIR_NAME` or `CLAUDE_ENV_FILE` is set for it. `--now` still ends it.
+
 After ordinary sleep, Pi can reopen a saved conversation in a custom session folder even if the
 Manager restarted. If the recorded file is missing, Pi starts a new conversation and gets a notice.
 If the Manager cannot verify the recorded file, the agent stays asleep. Pi seats put to sleep by an

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import {
-  adoptTabAgent, endPinnedProcess, LaunchPidFile, launcherSource, pinnedProcessState, pinProcess, reapTabAgent, TabAgent, type PinnedProcess, type RuntimeReference,
+  adoptTabAgent, endPinnedProcess, LaunchPidFile, launcherSource, pinnedProcessState, pinProcess, reapTabAgent, reclaimWithChild, TabAgent, writeLaunchArtifact, type PinnedProcess, type RuntimeReference,
 } from "../src/index.js";
 
 if (process.platform === "win32") skipSuite("a process cannot be pinned on Windows, so no launch writes a pid there");
@@ -155,6 +155,37 @@ try {
   await waited;
   const proved = await reap(dying.reference);
   check("once that has ended too, the agent has", ended && dying.tab.status(() => "running") === "exited" && proved.outcome === "reaped", proved);
+
+  // tmux 3.4 sometimes collects an ended program only when another one of its programs ends. This parent never does.
+  if (process.platform === "linux") {
+    console.log("\nE. the files of a launch, whose program ended and is not collected by its parent");
+    const uncollectedLaunch = async (command: string, args: string[]) => {
+      const dirs: string[] = [], note = writeLaunchArtifact(dirs, "cotal-launch-process-", "note", "private");
+      const spec = reclaimWithChild({ command, args, env: {}, artifacts: dirs });
+      const careless = spawn("/bin/sh", ["-c", 'setsid "$@" & echo $!; exec sleep 600', "careless", spec.command, ...spec.args], { stdio: ["ignore", "pipe", "ignore"], detached: true });
+      started.push(careless.pid!);
+      const pid = Number(await new Promise<string>((done) => careless.stdout.once("data", (chunk) => done(String(chunk).trim()))));
+      started.push(pid);
+      await new Promise((done) => setTimeout(done, 1_500));
+      return { pid, pinned: pinProcess(pid)!, files: () => existsSync(note), listed: () => readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "")[0] };
+    };
+    const one = await uncollectedLaunch("/bin/sleep", ["600"]), during = one.files();
+    process.kill(one.pid, "SIGKILL");
+    await new Promise((done) => setTimeout(done, 5_000));
+    check("control: the files stay while the program runs, and after its end it stays listed", one.pinned.group === one.pid && during && one.listed() === "Z", { group: one.pinned.group, pid: one.pid, during, listed: one.listed() });
+    check("its files are removed once it has ended, also while its parent doesn't collect it", !one.files());
+    check("and nothing of the launch goes on in its group, so the agent is proved to have ended", pinnedProcessState(one.pinned) === "ended", pinnedProcessState(one.pinned));
+
+    // Linux lists a program like an ended one as soon as its main thread has ended, also while another thread goes on.
+    const threads = await uncollectedLaunch("python3", ["-I", "-c", "import ctypes, threading, time; threading.Thread(target=time.sleep, args=(600,)).start(); time.sleep(3); ctypes.CDLL(None).pthread_exit(None)"]);
+    for (let i = 0; i < 100 && threads.listed() !== "Z"; i++) await new Promise((done) => setTimeout(done, 100));
+    await new Promise((done) => setTimeout(done, 4_000));
+    const half = { listed: threads.listed(), files: threads.files(), state: pinnedProcessState(threads.pinned) };
+    check("while only its main thread has ended, its files stay and it is not proved to have ended", half.listed === "Z" && half.files && half.state !== "ended", half);
+    process.kill(threads.pid, "SIGKILL");
+    await new Promise((done) => setTimeout(done, 5_000));
+    check("and once the rest has ended too, both change", !threads.files() && pinnedProcessState(threads.pinned) === "ended", { files: threads.files(), state: pinnedProcessState(threads.pinned) });
+  }
 } finally {
   for (const pid of started) try { process.kill(pid, "SIGKILL"); } catch { /* It has ended. */ }
   rmSync(base, { recursive: true, force: true });

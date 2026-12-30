@@ -81,7 +81,7 @@ check(
 // absent outcome, because absent cannot reach one. A sample would not have caught the second site.
 const here = dirname(fileURLToPath(import.meta.url));
 const managerFile = resolve(here, "..", "src", "manager.ts");
-const managerFiles = ["manager.ts", "seat-custody.ts", "preservation.ts", "preserved-resume.ts"].map((name) => resolve(here, "..", "src", name));
+const managerFiles = ["manager.ts", "seat-custody.ts", "preservation.ts", "preserved-resume.ts", "stopped-agents.ts"].map((name) => resolve(here, "..", "src", name));
 const managerSrc = managerFiles.map((file) => readFileSync(file, "utf8")).join("\n");
 const renderings = managerSrc.split('outcome === "absent"').length - 1;
 check(
@@ -367,9 +367,10 @@ instrument.forEach(([name, , holds], i) => {
 //   reapOrphanedResumeSeat: returns it, and the resume does not relaunch over that seat.
 //   reapOrphanSeat: lets it propagate into driveStaticRetirement, which holds the name.
 //   spawnCustodied: carries it into the throw, saying the seat was not proved gone.
+//   settleStoppedAgent: lets it propagate; the retirement stays pending, holds the name and is tried again.
 // restartSupervisedSeat no longer calls requireRuntimeReap. It proves the previous seat's local work
 // ended through runtime.reapWork before the resume launches, and a refusal there stays with that proof.
-const REVIEWED_SITES = ["Preservation.adoptLiveReleasedSeat", "PreservedResume.reapOrphanedResumeSeat", "SeatCustody.reapOrphanSeat", "SeatCustody.spawnCustodied"];
+const REVIEWED_SITES = ["Preservation.adoptLiveReleasedSeat", "PreservedResume.reapOrphanedResumeSeat", "SeatCustody.reapOrphanSeat", "SeatCustody.spawnCustodied", "settleStoppedAgent"];
 const managerConfig = ts.getParsedCommandLineOfConfigFile(resolve(here, "..", "tsconfig.json"), {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (d) => { throw new Error(ts.flattenDiagnosticMessageText(d.messageText, " ")); } })!;
 const managerProgram = ts.createProgram({ rootNames: managerFiles, options: { ...managerConfig.options, noEmit: true } });
 const managerSources = managerFiles.map((file) => managerProgram.getSourceFile(file)!);

@@ -125,12 +125,19 @@ export function claudeProjectStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeL
   }
 }
 
-/** Whether a wake would open this conversation again: its file is the one that {@link claudeProjectStore} names for `cwd`. Before its first turn a
- * conversation has no file to look for. */
-export function claudeSessionInStore(session: { id: string; transcript: string }, cwd: string, env: NodeJS.ProcessEnv): boolean {
-  if (!lstatSync(session.transcript, { throwIfNoEntry: false })) return true;
+const FILE_UNAVAILABLE = "Claude could not verify its saved conversation file";
+
+/** A saved conversation that a wake wouldn't find. Its words name no path and no session. */
+export class ClaudeSessionOutOfReach extends Error {}
+
+/** Refuse a conversation that a wake wouldn't open again, because its file isn't the one that {@link claudeProjectStore} names for `cwd`. Before its
+ * first turn a conversation has no file to look for. */
+export function assertClaudeSessionInReach(session: { id: string; transcript: string }, cwd: string, env: NodeJS.ProcessEnv): void {
+  if (!lstatSync(session.transcript, { throwIfNoEntry: false })) return;
+  if (hasClaudeProjectOverride(env)) throw new ClaudeSessionOutOfReach("Cotal couldn't find its conversation again while CLAUDE_CODE_PROJECT_DIR_NAME or CLAUDE_ENV_FILE is set");
+  if (cwd.length > MAX_PLAIN_PROJECT_KEY) throw new ClaudeSessionOutOfReach(`Cotal couldn't find its conversation again, because the path of its folder has more than ${MAX_PLAIN_PROJECT_KEY} characters`);
   const store = claudeProjectStore(cwd, env);
-  return store?.initialized === true && realpathSync(session.transcript) === join(store.project, `${session.id}.jsonl`);
+  if (!store?.initialized || realpathSync(session.transcript) !== join(store.project, `${session.id}.jsonl`)) throw new ClaudeSessionOutOfReach(FILE_UNAVAILABLE);
 }
 
 /** An SDK row can fill an absent recorded cwd with the query cwd. Require the transcript itself

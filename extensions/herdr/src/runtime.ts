@@ -220,6 +220,7 @@ export class HerdrRuntime implements Runtime {
       name,
       kind: "herdr",
       get reference() { return agent.reference; },
+      get program() { return agent.program; },
       referenceReady: () => agent.ready(() => herdr.terminalState(session, terminalId) === "running", close),
       ...(launch ? { startupOutcome: launch.startupOutcome } : {}),
       // terminalState throws on any failed inventory (fail closed); for the status probe that
