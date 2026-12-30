@@ -104,7 +104,7 @@ const ep = new CotalEndpoint({space: o.space, servers: o.servers, creds: readFil
   card: {id: o.id, name: o.name, kind: "agent", meta: {"ai.cotal.manager.instance": process.env.COTAL_MANAGER_INSTANCE}}});
 ep.on("error", () => {});
 process.on("SIGTERM", async () => {
-  if (["ending-named-stop-cuts", "ending-unattended-keeper", "ending-held-keeper"].includes(o.name)) {
+  if (["ending-named-stop-cuts", "ending-unattended-keeper", "ending-held-keeper", "ending-locked-keeper"].includes(o.name)) {
     writeFileSync(o.state + ".signal", String(Date.now()));
     while (!existsSync(o.state + ".finish")) await delay(10);
   }
@@ -1790,8 +1790,8 @@ async function endingLostLease(fixture: EndingFixture): Promise<boolean> {
   }
 }
 
-async function endingKeeper({ manager, root, space }: EndingFixture, held: boolean): Promise<boolean> {
-  const name = held ? "ending-held-keeper" : "ending-unattended-keeper";
+async function endingKeeper({ manager, root, space }: EndingFixture, held: boolean, lockAtStop = false): Promise<boolean> {
+  const name = lockAtStop ? "ending-locked-keeper" : held ? "ending-held-keeper" : "ending-unattended-keeper";
   const own = manager["runtime"];
   const instance = manager["managerInstanceId"];
   const seatRoot = join(root, "seats");
@@ -1806,6 +1806,7 @@ async function endingKeeper({ manager, root, space }: EndingFixture, held: boole
   useRuntime(manager, runtime);
   let ref: NonNullable<ReturnType<TestManager["agent"]>["handle"]["reference"]> | undefined;
   let finish: string | undefined;
+  let lock: number | undefined;
   try {
     const seat = await start(manager, root, name);
     const handle = manager.agent(name).handle;
@@ -1826,11 +1827,22 @@ async function endingKeeper({ manager, root, space }: EndingFixture, held: boole
     assert.equal(identityVerdict(custody.childPid, custody.childStart), "live");
     const received = `${seat.statePath}.signal`;
     finish = `${seat.statePath}.finish`;
+    const run = live.endings.find((e) => e.recordDigestMatches && e.state === "running");
+    if (lockAtStop) {
+      assert.ok(run);
+      lock = openSync(join(root, run.file), "r+");
+      assert.ok(lockExclusiveNb(lock));
+    }
     const requested = held ? stopHeldSeat(seatRoot, custodyId) : undefined;
     await until(() => existsSync(received) ? true : undefined);
     const signalAt = Number(readFileSync(received, "utf8"));
     const first = disk();
     assert.equal(identityVerdict(custody.childPid, custody.childStart), "live");
+    if (lock !== undefined) {
+      assert.ok(first.endings.some((e) => e.recordDigestMatches && e.runId === run?.runId && e.state === "running"));
+      closeSync(lock);
+      lock = undefined;
+    }
     writeFileSync(finish, "finish\n");
     if (requested) assert.equal((await requested).state, "ended");
     const receipt = await until(() => readRecordedSeatExit(seatRoot, custodyId));
@@ -1839,11 +1851,18 @@ async function endingKeeper({ manager, root, space }: EndingFixture, held: boole
       assert.ok(signalAt >= controllerGoneAt + 2_000, "the program did not observe the keeper's SIGTERM after release");
       assert.match(readFileSync(join(seatRoot, custodyId, "custodian.log"), "utf8"), /"unattended":true/);
     }
-    printEndingEvidence(held ? "keeper-held-stop" : "keeper-unattended-limit", { live, signalAt, first, after,
+    printEndingEvidence(lockAtStop ? "keeper-locked-stop" : held ? "keeper-held-stop" : "keeper-unattended-limit", { live, signalAt, first, after,
       custodyExit: { code: receipt.code, signal: receipt.signal, requested: receipt.requested ?? null } });
+    if (lockAtStop) {
+      assert.equal(receipt.requested, true);
+      const final = after.endings.find((e) => e.recordDigestMatches && e.runId === run?.runId);
+      assert.equal(final?.state, "requested", "the matching ending must retain Stop when its lock clears before exit");
+      return true;
+    }
     return hasEnding(first, "requested") && hasEnding(after, "requested");
   } finally {
     try {
+      if (lock !== undefined) closeSync(lock);
       if (finish && !existsSync(finish)) writeFileSync(finish, "finish\n");
       if (ref) await reapSeat(seatRoot, ref.id);
     }
@@ -2005,6 +2024,7 @@ async function endingWriterCells(fixture: EndingFixture): Promise<void> {
     ["forced-sleep-unsaved", "forced sleep keeps the seat asleep across a modeled boot when its ending cannot be saved", endingForcedSleepUnrecordable],
     ["failed-wake", "a failed explicit wake keeps the prior ending state", endingFailedWake],
     ["custody-reap", "a live custody reap saves requested before signalling", endingCustodyReap],
+    ["keeper-locked", "a held Stop stays requested when its note unlocks before exit", (f: EndingFixture) => endingKeeper(f, true, true)],
     ["keeper-held", "a held custodian saves requested before signalling", (f: EndingFixture) => endingKeeper(f, true)],
     ["confirmation-gate", "the runtime confirmation gate saves requested before its own signal", endingConfirmationGate],
     ["scope-close", "scope closure sees the state of the request", endingScopeClose],
