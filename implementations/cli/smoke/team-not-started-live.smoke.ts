@@ -60,8 +60,8 @@ const until = async <T>(read: () => T, done: (value: T) => boolean): Promise<T> 
   for (const end = Date.now() + 90_000; !done(seen) && Date.now() < end; seen = read()) await sleep(2_000);
   return seen;
 };
-/** Stop the stack with its agents. While one is still being started the Manager refuses, so it is asked again for a while. */
-const stop = () => until(() => cotal("down", "--yes", "--with-agents", "--json"), (run) => !run.out.includes("LIFECYCLE_BLOCKED"));
+/** Stop the stack. While an agent is still being started the Manager refuses, so it is asked again for a while. */
+const stop = (...flags: string[]) => until(() => cotal("down", "--yes", ...flags, "--json"), (run) => !run.out.includes("LIFECYCLE_BLOCKED"));
 const boot = () => { const run = cotal("team", "boot", "team.yaml", "--json"); return { run, id: String(envelope(run)?.result?.deploymentId) }; };
 
 writeFileSync(join(project, "watch.md"), "---\nname: watch\nrole: observer\n---\nRespond only to test prompts.\n");
@@ -78,7 +78,7 @@ try {
   const whole = boot(), both = await until(agents, (seen) => names(seen) === "first,second");
   check("control: both agents of the team run", names(both) === "first,second", { boot: whole.run.out.slice(-900), both: names(both) });
   check("team show names none as not started", JSON.stringify(missing(whole.id)) === "[]", missing(whole.id));
-  const limit = cotal("manager", "set", "--max-agents", "1", "--space", SPACE, "--json"), down = await stop();
+  const limit = cotal("manager", "set", "--max-agents", "1", "--space", SPACE, "--json"), down = await stop("--with-agents");
   check("control: the Manager keeps one slot, and the stack is stopped", limit.status === 0 && down.status === 0, { limit: limit.out.slice(-600), down: down.out.slice(-600) });
 
   console.log("\nB. an agent the Manager refuses");
@@ -109,9 +109,10 @@ try {
   check("team show keeps the rest, says that the record can't be read and exits 4", run.status === 4 && damaged?.result?.deploymentId === short.id && damaged.result.notStarted === null && damaged.warnings?.some((row) => row.code === "DEPLOYMENT_RECORD_UNREADABLE") === true, damaged);
 } finally {
   if (up) {
-    // The whole-stack stop refuses while another service of the space runs.
+    // The later Manager runs the agents, so it stops them. Section C stopped the stack's own one,
+    // and without it the stack's stop refuses `--with-agents`.
     if (later) cotal("service", "stop", LATER, "--space", SPACE, "--with-agents", "--yes", "--json");
-    const down = await stop();
+    const down = await stop(...(later ? [] : ["--with-agents"]));
     check("the stack is stopped at the end", down.status === 0, down.out.slice(-900));
   }
   rmSync(base, { recursive: true, force: true });
