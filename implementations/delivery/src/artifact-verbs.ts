@@ -44,7 +44,7 @@ import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIR
 import type { DirectRecord } from "./artifact-direct-objects.js";
 import { liveArtifactCheck, recheckFileResourceBeforeReply } from "./live-artifact-ingress.js";
 
-type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted" | "conflict" | "expired";
+type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted" | "conflict" | "expired" | "deadline-exceeded";
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
 
 /** The one confirm-attach refusal (S6). Built fresh, with no details, every time. */
@@ -628,20 +628,26 @@ export class ArtifactVerbs {
   }
 
   /** Give one file to one agent's lifecycle, under the caller's `ref`. Asked for again, a share that stands
-   *  answers as before. */
+   *  answers as before. Nothing is begun once the request's own limit has passed since it arrived: nobody waits
+   *  for the answer then, and a caller that got none knows how long a share can still come. */
   share = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsShareOutput> => {
     const args = sctx.request.args as unknown as ArtifactsShareInput;
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "share");
     const { index } = this.stores("share");
-    const fence = writeFence(scope, sctx);
+    const fence = writeFence(scope, sctx), limit = (sctx.receivedAtMonotonicMs ?? performance.now()) + (sctx.request.deadlineMs ?? Infinity);
+    // A share whose first write has gone out is finished, however late it is.
+    const inTime = () => {
+      if (!fence.wrote() && performance.now() >= limit) throw notExecuted("deadline-exceeded", "share: the request's time was up before the file could be shared; nothing was shared");
+    };
     const expiresAt = await fence.refusals(() => this.locked("share", args.digest, async () => {
+      inTime();
       // First, so a caller without the file never learns what stands under a ref.
       const held = await this.possessed("share", caller, args.digest, notYourFile);
       // A share is for one stored object, so the store has to name it.
       if (held.record.epoch === undefined && held.record.commitId === undefined)
         throw notExecuted("failed-precondition", "share: this space's store cannot tell a stored file from a later one with the same content, so files cannot be shared here; nothing was shared");
       return await this.standing(index, caller, args)
-        ?? await this.attach("share", caller, args.digest, sharePlace(args.ref), held, notYourFile, fence.guard, () => this.shareEnds(caller, args.to))
+        ?? await this.attach("share", caller, args.digest, sharePlace(args.ref), held, notYourFile, (what) => { inTime(); return fence.guard(what); }, () => this.shareEnds(caller, args.to))
         // Another daemon wrote there meanwhile: its share answers.
         ?? await this.standing(index, caller, args);
     }));
