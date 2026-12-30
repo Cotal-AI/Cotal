@@ -56,6 +56,8 @@ To sign out, open **Settings** and choose **Sign out** beside the account. Deskt
 
 Signing out also works when the account's server is gone or doesn't confirm it. Desktop waits at most 20 seconds for the servers. Then it signs out on this computer and says that the sign-in may stay valid at the server until it expires. Agents that have to stop first can take longer. It names each space that didn't confirm, since that space may still list this computer. It stays signed in only if something on this computer couldn't be finished, such as an agent host that didn't stop. If another agent host of that account may still be running, Desktop signs out and says that Cotal still has to clean up. An account that you signed out of stays on the list, so that you can sign in again. **Remove** beside it takes it off. A server that didn't answer leaves the list by itself. To sign in there again, choose **Add account**.
 
+If Cotal says that it can't read this computer's record, changes from your account don't reach this computer. Choose **Sign out**, then sign in again. Your account then lists this computer as a new one with no space turned on, and you can remove the old one on the Computers page. If a newer version of Cotal may have written the record, Cotal keeps it and asks you to update.
+
 <ScreenshotPlaceholder title="Spaces on this computer" description="Cotal Desktop showing a connected space with its switch on and another space with its switch off." screen="Cotal Desktop" />
 
 *Check the space's row, not just whether the computer is signed in.*
@@ -81,7 +83,7 @@ unknown outcome instead of success.
 | **Online** | Cotal Cloud | The computer answered in the selected space. |
 | **Not answering** | Cotal Cloud | Cloud can't reach the computer's existing connection in that space. |
 
-Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
+Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. A computer sends them about once a minute. While somebody is looking at them, a server that supports it can ask the computer for the same numbers more often, up to twice a second. The disks are then the ones of the computer's last regular check. When nobody looks, the computer goes back to once a minute. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
 
 In Desktop, **More → Remove** deletes the program files for a supported standalone copy installed by Cotal, and nothing else in the folders around them. If Cotal finds another copy of OpenCode, that one stays and the row says so. It needs the background service, which knows the running agents. Close the app first if you have it open in a terminal. Your sign-in, settings, and chats stay. If the app has updated itself since, Remove comes back after **Update** in the same place. Removal is unavailable for Hermes, Pi, and Jcode.
 

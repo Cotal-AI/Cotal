@@ -891,6 +891,43 @@ export async function requestAccountMachine(opts: {
   return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), ...(registration?.repairOmitted ? { repairOmitted: true } : {}) };
 }
 
+/** The account's server refused a question or a sample for somebody who is looking at this computer. */
+export class AccountMachineLiveRefused extends Error {
+  constructor(readonly status: number, readonly retryAfterMs?: number) { super(`the account's server answered ${status}`); }
+}
+
+type AccountMachineLive = { dir: string; idpUrl: string; machineId: string; signal: AbortSignal };
+/** The server holds the question while nobody looks, for less than a minute. */
+const WATCH_TIMEOUT_MS = 90_000;
+const WATCH_MIN_INTERVAL_MS = 500, WATCH_MAX_MS = 300_000;
+
+/** One request about this computer's vitals, to the signed-in provider's origin. Only `200`, `204` and `409` are answers. */
+async function accountMachineLive(opts: AccountMachineLive, route: "watch" | "vitals", init: { method: "GET" | "PUT"; body?: string }, ms?: number): Promise<{ status: number; body?: unknown }> {
+  const idp = normalizeIdpUrl(opts.idpUrl);
+  if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
+  const session = requireIdpSession(opts.dir, idp), url = `${new URL(idp).origin}/api/cli/machines/${opts.machineId}/${route}`;
+  const response = await idpFetch(url, { ...init, redirect: "manual", headers: { authorization: `Bearer ${session.token}`, ...(init.body ? { "content-type": "application/json" } : {}) } }, opts.signal, ms);
+  if (response.status === 200) return { status: 200, body: await idpJson<unknown>(url, response, opts.signal) };
+  await response.body?.cancel().catch(() => {});
+  if (response.status !== 204 && response.status !== 409) throw new AccountMachineLiveRefused(response.status, response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined);
+  return { status: response.status };
+}
+
+/** Ask whether somebody is looking at this computer's vitals. Answers how often to send a sample and for how long from now, or nothing where nobody looks. */
+export async function askAccountMachineWatch(opts: AccountMachineLive): Promise<{ intervalMs: number; forMs: number } | undefined> {
+  const { status, body } = await accountMachineLive(opts, "watch", { method: "GET" }, WATCH_TIMEOUT_MS);
+  if (status === 204) return undefined;
+  const { intervalMs, forMs } = (body ?? {}) as { intervalMs?: unknown; forMs?: unknown };
+  if (status !== 200 || !Number.isSafeInteger(intervalMs) || Number(intervalMs) < WATCH_MIN_INTERVAL_MS || !Number.isSafeInteger(forMs) || Number(forMs) <= 0 || Number(forMs) > WATCH_MAX_MS)
+    throw new Error("invalid answer to who looks at this computer's vitals");
+  return { intervalMs: Number(intervalMs), forMs: Number(forMs) };
+}
+
+/** Send one sample. False when nobody looks any more. */
+export async function sendAccountMachineVitals(opts: AccountMachineLive & { vitals: NonNullable<AccountMachineMetadata["vitals"]> }): Promise<boolean> {
+  return (await accountMachineLive(opts, "vitals", { method: "PUT", body: JSON.stringify(opts.vitals) })).status !== 409;
+}
+
 /** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */
 function accountRetryAfterHeader(header: string | null): number | undefined {
   const value = header?.trim();

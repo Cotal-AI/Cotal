@@ -35,7 +35,7 @@ type Pending = {
   managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
 
-const WORKER_DEADLINE = "the daemon worker did not confirm the request before its deadline";
+const WORKER_DEADLINE = "the background service didn't confirm this in time";
 const MANAGER_START_QUEUE_EXPIRED = "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.";
 
 type Generation = {
@@ -512,7 +512,8 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
     if (method === "initialized") return initialized(peer);
     if (method === "owned") {
       const owner = await stopAllowed?.();
-      return owner === true || (typeof owner === "object" && owner.state === "owned");
+      // A worker of an earlier version reads everything but `true` as a no.
+      return typeof owner === "object" ? owner.state === "unknown" ? "unknown" : owner.state === "owned" : owner === true;
     }
     if (method === "manager") {
       const [, slug, launch, frame] = args;

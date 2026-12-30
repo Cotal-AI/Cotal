@@ -1,14 +1,18 @@
-/** One private runtime copy per version on Linux, and no copy depends on another. Runs the built retention worker. */
+/** One private runtime copy per version on Linux, and no copy depends on another. Runs the built retention worker. A helper that never answers holds
+ *  nothing back for good; a stand-in helper shows that. */
 import assert from "node:assert/strict";
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join, relative } from "node:path";
 import { Worker } from "node:worker_threads";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { executionInventory } from "../cotal.js";
+import { programCopies } from "../daemon/manager-program.js";
 
 if (process.platform !== "linux") skipSuite("daemon runtime copies: Linux retention required");
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "drc-")));
@@ -182,6 +186,27 @@ try {
   assert.equal(lstatSync(node(npmService)).nlink, 1);
   assert.equal(prints(npmManager), "first Manager");
   passed("an npm installation keeps one copy per version too");
-  assert.equal(checks, 9);
-  console.log("daemon-runtime-copies: 9 checks passed");
+
+  // A stand-in helper: it notes each start, then answers, or hangs in the file system, where no thread can be ended.
+  const helper = join(root, "helper.mjs"), begun = join(root, "begun"), pipe = join(root, "pipe");
+  writeFileSync(helper, `import { appendFileSync, readFileSync } from "node:fs"; import { parentPort, workerData } from "node:worker_threads";
+appendFileSync(${JSON.stringify(begun)}, workerData.source + "\\n"); if (workerData.source === "hangs") readFileSync(${JSON.stringify(pipe)}); parentPort.postMessage(workerData.source);
+`);
+  execFileSync("mkfifo", [pipe]);
+  const starts = () => readFileSync(begun, "utf8").trim().split("\n"), said = /^Cotal couldn't get the program that runs your agents ready in time\. /;
+  const copy = programCopies(root, pathToFileURL(helper), 1_500);
+  assert.equal(await copy("first"), "first");
+  assert.equal(await copy("second"), "second");
+  const waiting = await Promise.allSettled([copy("hangs"), copy("another space")]);
+  assert.ok(waiting.every(one => one.status === "rejected" && said.test((one.reason as Error).message)), JSON.stringify(waiting));
+  passed("a helper that doesn't answer ends the starts that wait for it");
+
+  await assert.rejects(copy("again"), { message: said });
+  assert.deepEqual(starts(), ["first", "second", "hangs"]);
+  closeSync(openSync(pipe, constants.O_WRONLY | constants.O_NONBLOCK));
+  await delay(1_000);
+  assert.equal(await copy("later"), "later");
+  passed("no second helper begins beside it, and once it has finished the next start works");
+  assert.equal(checks, 11);
+  console.log("daemon-runtime-copies: 11 checks passed");
 } finally { rmSync(root, { recursive: true, force: true }); }

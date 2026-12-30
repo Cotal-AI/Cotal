@@ -301,6 +301,21 @@ test("when the service is in trouble the window looks once by itself and changes
   assert.deepEqual(it.sent("repair-apply"), []);
 });
 
+for (const startupFailure of ["folder-protection", "connector-setup-failed"]) test(`a space's first start that ends with ${startupFailure} is looked into, and what was found goes once the space is connected`, async context => {
+  const found = "C:\\Users\\Ada\\AppData\\Roaming lets another account delete its contents. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again. Cotal can't set up your agent apps until that is changed.";
+  const first = (state: string, more = {}) => working({ managers: [host("acme", { state, hostingIntent: false, ...more })] });
+  const it = await started(context, first("starting"), it => { it.replies["repair-plan"] = plan(); });
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [1, undefined], "the first look at a service that answers");
+  it.replies["repair-plan"] = plan(step({ step: "cotal-home", outcome: "needs-you", found, change: undefined }));
+  await it.say(first("refused", { startupFailure }));
+  const fix = it.app.fixes.of()!;
+  assert.deepEqual([it.sent("repair-plan").length, fix?.found, fix?.button, cardOnHome(fix, { working: false, connectors: false })], [2, [found], undefined, true]);
+  it.replies["repair-plan"] = plan();
+  await it.say(working());
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [3, undefined]);
+  assert.deepEqual(it.sent("repair-apply"), [], "looking changes nothing");
+});
+
 test("a sign-in that a folder on this computer keeps from working shows that folder on Home, with its button", async context => {
   const found = `${FOLDER} gives everybody on this computer write access. That isn't a Cotal folder. Cotal can't start its background service or agent apps while others can change it.`;
   const it = await started(context, nothingSetUp(), it => {

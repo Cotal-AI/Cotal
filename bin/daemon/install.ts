@@ -73,6 +73,7 @@ export interface UnitReceipt {
 import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
+import { repairMovesFrom } from "./installation-version.js";
 import { recordedPackageRemoved } from "./recorded-program.js";
 export { clearPersonStop, personStopped, serviceToStop, startInstalled, stopInstalled } from "./service-stop.js";
 
@@ -291,10 +292,9 @@ function planInstallRead(paths: DaemonPaths, daemonHome: string | undefined, hel
   const existing = readReceipt(paths);
   if (existing) {
     const recorded = recordedUnit(paths, daemonHome);
-    const checkHome = process.platform === "linux" && held === undefined && daemonHome === undefined
-      ? (state: string) => checkRecordedInstallHome(state, snapshot) : undefined;
-    if (!recordedDaemonIdentity(recorded, undefined, checkHome).same) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service belongs to another Cotal installation or pins a different Node runtime; nothing was changed", {
-      remedy: `to replace the recorded service with this installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`,
+    const checkHome = process.platform === "linux" && held === undefined && daemonHome === undefined ? (state: string) => checkRecordedInstallHome(state, snapshot) : undefined, owner = recordedDaemonIdentity(recorded, undefined, checkHome);
+    if (!owner.same) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service belongs to another Cotal installation or pins a different Node runtime; nothing was changed", {
+      remedy: repairMovesFrom(owner.installedEntry) ? `to run the service from this installation, run ${codeSpan(daemonCommandCopy("repair", daemonHome))}` : `to replace the recorded service with this installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`,
     });
     const source = readFileSync(existing.unitPath, "utf8");
     return { mechanism: "systemd-user", unit: existing.unit, unitPath: existing.unitPath, sha256: existing.unitSha256, user, lingerAlready: lingerEnabled(user), restart: directive(source, "Restart"), wantedBy: directive(source, "WantedBy"), ...(daemonHome !== undefined ? { daemonHome } : {}), alreadyInstalled: true };
@@ -1410,7 +1410,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  *
  * If this process dies between removing the old unit and publishing the new one, Repair offers setup.
  */
-export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean; removed?: boolean }, report?: (detail: string) => void): Promise<MoveResult> {
+export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; retain?: RetainedMoveReview; stopped?: boolean; removed?: boolean; still?: () => boolean }, report?: (detail: string) => void): Promise<MoveResult> {
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
@@ -1419,7 +1419,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     const identity = recordedDaemonIdentity(before);
     if (identity.same) throw changed("the background service already belongs to this installation");
     if (identity.installed !== expected.from) throw changed("the background service changed since it was checked");
-    if (expected.removed && (personStopped(paths) || !recordedPackageRemoved(paths))) throw changed("the recorded package or stop state changed since it was checked");
+    if (expected.still?.() === false || expected.removed && (personStopped(paths) || !recordedPackageRemoved(paths))) throw changed("the recorded package or stop state changed since it was checked");
     if (expected.retain) return await moveServiceInPlace(paths, daemonHome, before.receipt, identity.installed, expected.version, expected.retain);
     const previous = { receipt: readFileSync(unitReceiptFile(paths)), source: readFileSync(before.receipt.unitPath), parsed: before.receipt, plan: before.plan, service: before.service };
     let spaces: string[] = [];

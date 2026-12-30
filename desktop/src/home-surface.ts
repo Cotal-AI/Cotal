@@ -6,7 +6,7 @@ import { notRunning, programRemoved, unsureOf, type ServiceState } from "./state
 import { APP_RETRY_COPY, NOT_ALL_CONNECTED, ROW_COPY, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, WAITING_TITLE } from "./surface-copy";
 import type { UpdateView } from "./updates-view";
 
-export type HomeStep = "dashboard" | "set-up" | "reinstall" | "connectors" | "result" | NextStep;
+export type HomeStep = "dashboard" | "set-up" | "reinstall" | "connectors" | "result" | "sign-out" | NextStep;
 export interface HomeAction { readonly step: HomeStep; readonly label: string; /** Whose sign-in it is. */ readonly provider?: string }
 export interface HomeSurface extends SurfaceState { readonly action?: HomeAction }
 
@@ -53,10 +53,13 @@ function readySurface({ service, connects, rows, accounts, appRetries }: HomeInp
   const unread = accountsUnread(service.status);
   if (unread && !works) return { ...surfaceOf("accounts-unread"), description: unread };
   const expired = unread ? undefined : accounts.find(account => account.mode === "sign-in-required");
-  if (expired) return { ...surfaceOf((expired as { reason?: unknown }).reason === "computer-removed" ? "computer-removed" : "sign-in"), action: signIn(expired.idpUrl) };
+  if (expired) return { ...surfaceOf(expired.reason === "computer-removed" ? "computer-removed" : "sign-in"), action: signIn(expired.idpUrl) };
   if (service.status?.recovery != null) return surfaceOf("needs-fix");
   const retrying = !works && using.find(row => appRetries.get(row.space) === "running");
   if (retrying) return { ...surfaceOf("starting"), title: APP_RETRY_COPY.title, description: APP_RETRY_COPY.description, openRow: retrying.space };
+  // The account isn't asked while this computer's record for it can't be used. Signing out replaces a damaged one, and the service says so.
+  const lost = works ? undefined : accounts.find(({ reason }) => reason?.startsWith("computer-record-"));
+  if (lost) return { ...surfaceOf("computer-record"), ...(lost.message ? { description: lost.message } : {}), ...(lost.reason === "computer-record-damaged" ? { action: { step: "sign-out", label: "Sign out", provider: lost.idpUrl } } : {}) };
   const waiting = using.filter(row => row.word === "Needs you" && !row.works);
   // A state only the space's owner can change stays on its row while anything else works.
   const mine = waiting.filter(row => row.fix && row.fix.text !== ROW_COPY.spaceOwnerMustAllow);

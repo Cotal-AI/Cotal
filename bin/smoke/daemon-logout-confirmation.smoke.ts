@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ import { managerLogin } from "../daemon/manager-withdrawal.js";
 import { serveDaemon, type ServerCounters } from "../daemon/server.js";
 import { startupRecoveryParkedReceiptFile } from "../daemon/startup-recovery.js";
 import { unitReceiptFile } from "../daemon/install-receipt.js";
+import { serviceToStop } from "../daemon/service-stop.js";
 import { createDaemonWorker } from "../daemon/worker.js";
 import { routeRequests } from "../daemon/worker-owner.js";
 import { DAEMON_OWNER_PROTOCOLS, workerRequestMutates, type WorkerRequest } from "../daemon/worker-protocol.js";
@@ -648,11 +649,39 @@ await cell("stopped review without lock and with parked receipt", async () => {
     assert.equal(readFileSync(parked, "utf8"), bytes);
     assert.throws(() => lstatSync(unitReceiptFile(f.paths)), { code: "ENOENT" });
     assert.deepEqual(snapshot(f.home), before);
+    // The way out that the answer names: a stop puts the record back, and then sign-out goes on.
+    try { serviceToStop(f.paths, undefined); } catch { /* The fixture's record names no real unit. */ }
+    assert.throws(() => lstatSync(parked), { code: "ENOENT" });
+    assert.equal(readFileSync(unitReceiptFile(f.paths), "utf8"), bytes);
+    assert.ok((await readStoppedDaemonLogoutReview(opts)).ok);
+    renameSync(unitReceiptFile(f.paths), parked);
     assert.ok((await runStoppedDaemonLogout(opts)).ok);
     assert.equal(readFileSync(unitReceiptFile(f.paths), "utf8"), bytes);
     assert.throws(() => lstatSync(parked), { code: "ENOENT" });
   });
-  return "writes=0 parked_refused=1; controls reviews=2 writes=0 plain_restored=1";
+  return "writes=0 parked_refused=1 stop_restored=1; controls reviews=3 writes=0 plain_restored=1";
+});
+
+await cell("a settings folder that can't be used is not called a start or a stop", async () => {
+  await fixture([], async f => {
+    await f.close();
+    const opts = { paths: f.paths, home: f.home, idp, local: true }, folder = dirname(f.paths.lock);
+    rmSync(f.paths.lock);
+    const refused = async (reason: string) => {
+      const answer = await runStoppedDaemonLogout(opts);
+      assert.ok(!answer.ok);
+      assert.equal(answer.error.message, `Cotal couldn't use the background service's settings folder (${reason}), so you're still signed in`);
+      assert.equal(f.signedIn(), true);
+    };
+    chmodSync(folder, 0o500);
+    try { await refused("EACCES"); } finally { chmodSync(folder, 0o700); }
+    mkdirSync(f.paths.lock, { mode: 0o700 });
+    await refused("EISDIR");
+    rmSync(f.paths.lock, { recursive: true });
+    assert.ok((await runStoppedDaemonLogout(opts)).ok);
+    assert.equal(f.signedIn(), false);
+  });
+  return "refused=2 signed_in=2; control signouts=1";
 });
 
 await cell("stopped compare re-reads the retained Manager before disconnect", async () => {
