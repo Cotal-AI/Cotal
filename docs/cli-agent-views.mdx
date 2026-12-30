@@ -180,7 +180,10 @@ The selected principal and lifecycle stay pinned through the read.
 On a user-auth space it keeps the authorized manager census. An explicit `--server` and
 unregistered `--space` retain the raw open-broker connection, with or without `--on`.
 JSON has `identity`, `execution`, `mesh` and `activity` fields; missing optional observations
-are null with source annotations. The Identity Agent field shows the id when the name is missing or only whitespace. JSON `identity.name` stays the name the manager returned.
+are null with source annotations. Execution shows a Session ID, `execution.sessionId` in JSON, when you may
+stop the agent and its application confirms which conversation it holds. This is the application's own ID, which
+Claude Code, Codex and Pi confirm. A sleeping agent shows the conversation it reopens when it wakes. In every
+other case the line and the field are left out. The Identity Agent field shows the id when the name is missing or only whitespace. JSON `identity.name` stays the name the manager returned.
 `--on <manager-instance>` restricts the read and never redirects to a different owner.
 The named status retry for an invalid manager selector keeps `--json` or `--plain`, if supplied.
 If `cotal ps` refuses an invalid manager ID, its roster lookup keeps the space and broker you supplied.

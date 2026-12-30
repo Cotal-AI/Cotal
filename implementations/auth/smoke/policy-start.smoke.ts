@@ -1,9 +1,8 @@
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { policyStartCells } from "./_policy-start-cells.js";
-import { policyStartRuleCells } from "./_policy-start-rule-cells.js";
 
-const cells = [...policyStartCells, ...policyStartRuleCells];
+const cells = policyStartCells;
 const suite = createSuite(), broker = await startHostedAuthFixture("policy-start", cells.length);
 try {
   for (const [index, [name, run]] of cells.entries()) {
@@ -17,7 +16,7 @@ try {
     }
   }
   const total = suite.passed() + suite.failed();
-  if (total !== 26) suite.check(`cell count: ran ${total}, expected 26`, false);
+  if (total !== 20) suite.check(`cell count: ran ${total}, expected 20`, false);
 } finally {
   await broker.close();
   suite.finish();

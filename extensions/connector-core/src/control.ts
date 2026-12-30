@@ -33,20 +33,22 @@ export interface HookContext {
 /** Maps one hook event to the JSON reply the runtime applies. */
 export type HookHandle = (agent: MeshAgent, ev: HookEvent, ctx: HookContext) => Promise<Record<string, unknown>>;
 
-/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. */
+/** Reply returned by an authenticated `{ op: "quiesce" }` control frame. `unused` says that the conversation has had
+ *  no turn, so its harness saved nothing of it and a wake can begin another one. */
 export type QuiesceReply =
-  | { ok: true; sessionId: string; sessionFile?: string }
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true }
   | { ok: false; reason: string };
 
 /** What a `quiesce` would answer now, without pausing the agent. `background` is `none` when the connector knows
  *  that sleep would end no work outside a turn, and `unknown` when it can't tell. */
 export type SleepCheckReply =
-  | { ok: true; sessionId: string; sessionFile?: string; background: "none" | "unknown" }
+  | { ok: true; sessionId: string; sessionFile?: string; unused?: true; background: "none" | "unknown" }
   | { ok: false; reason: string };
 
-/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out. */
-export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply): Record<string, unknown> {
-  return { ...(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
+/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out, and only a session
+ *  that the harness itself named carries `confirmed`. */
+export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply, confirmed?: boolean): Record<string, unknown> {
+  return { ...(sessionId ? { ok: true, sessionId, ...(confirmed ? { confirmed } : {}) } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
 }
 
 /** Reply returned by an authenticated `{ op: "unquiesce" }` control frame. */
@@ -87,6 +89,9 @@ export interface ControlServerOpts {
    *  recovery to the exact Pi JSONL session, never to a newest-session heuristic. Undefined means
    *  the connector has not reached session_start yet. */
   onSession?: () => string | undefined;
+  /** Whether the harness itself named {@link onSession}'s session as the conversation it holds now. Leave it
+   *  out in a connector that can miss a change of conversation. */
+  sessionConfirmed?: () => boolean;
   /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. */
   onSleepCheck?: () => SleepCheckReply;
   /** Optional local-only read of this managed seat's fork source. */
@@ -321,7 +326,7 @@ async function serveControlRequest(
     return;
   }
   if (op === "session") {
-    const reply = sessionReply(opts.onSession?.(), opts.onSleepCheck?.());
+    const reply = sessionReply(opts.onSession?.(), opts.onSleepCheck?.(), opts.sessionConfirmed?.());
     try {
       sock.end(seal(JSON.stringify(reply)).line);
     } catch {

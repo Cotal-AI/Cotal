@@ -121,6 +121,7 @@ The [deregistration reference](control-discovery.mdx#deregistration) covers leas
 
 `cotal attach` opens a holder-bound terminal session over the mesh.
 The caller redeems a one-use offer, then exchanges terminal bytes on subjects scoped to the two parties.
+An agent on the caller's own computer can open [without the mesh](cli-agent-control.mdx#terminal-attachment).
 The session has bounded backpressure and reports dropped bytes. A late attach repaints the terminal from a snapshot.
 
 Expiry, target despawn, link loss, and manager restart have distinct outcomes.

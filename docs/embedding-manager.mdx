@@ -102,6 +102,13 @@ The reply carries no native session ID or path. A user-auth Manager offers handl
 is registered for. An already sleeping seat can be woken with `wake` or retired with `despawn`.
 If Stop's outcome is unknown, check the seat before asking for another operation; do not replay Stop.
 
+`agent-session` is a targeted command with the same callers as `stop-keep-chat`. It answers the
+harness's own ID of the conversation one agent holds now, or, for a sleeping agent, the one that `wake` opens:
+`{ name, lifecycleUid, sessionId? }`. Claude Code, Codex and Pi confirm theirs. The reply leaves `sessionId`
+out for every other harness, and whenever the agent can't confirm it at that moment, for example between two
+conversations. The Manager keeps the ID in no list, event or log. The ID opens nothing by itself, so
+don't store it in place of the agent.
+
 A Hermes wake reopens the profile that holds all of its chats. If the recorded profile cannot be
 reopened, the seat stays asleep.
 

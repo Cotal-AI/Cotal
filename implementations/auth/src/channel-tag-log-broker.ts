@@ -14,6 +14,7 @@ import { channelTagTerminalGrowth, tagPolicyRevision } from "./channel-tag-termi
 import type { RequestLogCut, RequestLogLimits, RequestLogPlacement, RequestLogPoint, RequestLogProofs } from "./channel-tag-log-proof.js";
 import { auditCoordinates, measuredAuditCreated, provisionAuditArchive } from "./channel-tag-audit-archive.js";
 import { widestPolicyHead } from "./policy-head-room.js";
+import { personForbidStep } from "./channel-tag-policy-head.js";
 
 export type RequestLogConnection = RequestLogPlacement & { nc: NatsConnection; user: string; proofs: RequestLogProofs };
 export class ChannelTagStoreUnavailable extends Error {
@@ -179,6 +180,7 @@ function reservedSlots(history: RequestLogHistory, event: RequestLogEvent) {
   const owed = [...history.rows.values()].reduce((sum, row) => sum + row.slots, 0);
   if (event.kind === "registration" || event.kind === "genesis" || event.kind === "policy") return owed + commonControlSlots + checkpointSlots + membershipEndSlots;
   if (event.kind === "control" || "terminalId" in event) return owed + checkpointSlots + membershipEndSlots;
+  // Narrowing policy steps can use the kept place for a membership end.
   if (event.kind === "end") return owed + checkpointSlots;
   return owed;
 }
@@ -334,8 +336,10 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   }
   const at = logTime(bound);
   const kind = event.kind === "terminal" && history.rows.get(event.ref)?.recovery ? "abort" : event.kind;
+  const prior = history.snapshot?.head;
+  const personForbid = prior && (kind === "policy" || kind === "end") ? personForbidStep(prior, head) : undefined;
   const result = await bound.proofs.authority.accept({ kind, epoch: bound.epoch, at: kind === "policy" || kind === "end" ? at : head.now,
-    floor: liveFloor(head) ?? head.floor, row, checked }, async (): Promise<ChannelTagAppendResult> => {
+    floor: liveFloor(head) ?? head.floor, row, checked, ...(personForbid === undefined ? {} : { personForbid }) }, async (): Promise<ChannelTagAppendResult> => {
     if (admitted && !admitted()) return "unavailable";
     if (!bound.proofs.witness.begin(previous ?? null, point)) return "unknown";
     let ack;

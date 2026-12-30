@@ -12,7 +12,7 @@ import { withTimeout } from "./manager-timeout.js";
 import type { ManagedAgent, Manager, ManagerResumeAgent } from "./manager.js";
 import {
   PresenceKeeper, buildKeeperAuthorityDeps, buildKeeperTarget,
-  callControlQuiesce, callControlSleepCheck, callControlUnquiesce, checkUserSleepExpiry, fencePresenceKeepers, USER_SLEEP_WAKE_BY_MARGIN_MS, type KeeperAuthorityDeps,
+  callControlQuiesce, callControlSleepCheck, callControlUnquiesce, checkUserSleepExpiry, fencePresenceKeepers, USER_SLEEP_WAKE_BY_MARGIN_MS, type QuiescedConversation, type KeeperAuthorityDeps,
 } from "./presence-keeper.js";
 import {
   HeldSeatRecordError, clearAsleepSeatRecordToLive, readSeatRecord, removeAsleepSeatRecord,
@@ -647,7 +647,8 @@ export class ManagerSleep {
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
       }
       if ("background" in q) return await this.answerSleepCheck(a, q, callerOpts);
-      return now ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
+      // Nothing runs in an unused conversation, and a wake could not reopen it after a forced stop.
+      return now && !beginsAnew(a, q) ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
     } catch (error) {
       if (now) return this.stopAndKeep(a, wakeBy);
       const reply: ControlReply = { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not quiesce ${name}: ${rejectionText(error)}`, outcome: "not-executed" };
@@ -657,7 +658,7 @@ export class ManagerSleep {
 
   /** Nothing stands against the sleep of this agent now. Name what the caller may want to know before it asks for one. */
   private async answerSleepCheck(
-    a: ManagedAgent, { background, conversation }: { background: "none" | "unknown"; conversation?: { sessionId: string; sessionFile?: string } }, callerOpts: SleepCaller | undefined,
+    a: ManagedAgent, { background, conversation }: { background: "none" | "unknown"; conversation?: QuiescedConversation }, callerOpts: SleepCaller | undefined,
   ): Promise<ControlReply> {
     const kept = conversation && await this.keepableConversation(a, conversation);
     if (kept && "refusal" in kept) return kept.refusal;
@@ -798,7 +799,7 @@ export class ManagerSleep {
 
   private async commitQuiescedSleep(
     a: ManagedAgent,
-    quiesced: { sessionId: string; sessionFile?: string },
+    quiesced: QuiescedConversation,
     wakeBy: number | undefined,
   ): Promise<ControlReply> {
     const asleepAt = Date.now();
@@ -821,6 +822,7 @@ export class ManagerSleep {
         reopen: true,
         ...(sessionDigest ? { sessionDigest } : {}),
         ...(sessionFile === undefined ? {} : { sessionFile }),
+        ...(beginsAnew(a, quiesced) ? { unused: true as const } : {}),
         ...(wakeBy !== undefined ? { wakeBy } : {}),
         keepers: [],
       },
@@ -901,10 +903,10 @@ export class ManagerSleep {
   }
 
   /** What plain sleep records of the agent and its conversation, or why it can't. It reads, and changes nothing. */
-  private async keepableConversation(a: ManagedAgent, quiesced: { sessionId: string; sessionFile?: string }): Promise<
+  private async keepableConversation(a: ManagedAgent, quiesced: QuiescedConversation): Promise<
     { resumeAgent: ManagerResumeAgent; sessionFile?: string; sessionDigest?: string } | { refusal: ControlReply }
   > {
-    if (a.agent === "claude" && !quiesced.sessionFile) {
+    if (a.agent === "claude" && !quiesced.sessionFile && !beginsAnew(a, quiesced)) {
       return { refusal: { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" } };
     }
     try {
@@ -1388,6 +1390,12 @@ function retainedAuthorityChanged(error: unknown): boolean {
 
 function stoppedWakeRefused(name: string, reason: string): ControlReply {
   return { ok: false, code: "failed-precondition", outcome: "not-executed", error: `${name}'s wake did not start: ${reason}` };
+}
+
+/** Whether a wake can begin another conversation without losing anything: this one has had no turn. The one that the start
+ *  itself opened may still owe the start's task, or the history that it was forked from. */
+function beginsAnew(a: ManagedAgent, { sessionId, unused }: QuiescedConversation): boolean {
+  return unused === true && !(sessionId === (a.launch.sessionId ?? sessionId) && (a.launch.prompt !== undefined || a.launch.forkSource !== undefined));
 }
 
 function privateSessionError(error: unknown, sessionId?: string): string {

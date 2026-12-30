@@ -11,8 +11,11 @@ const HOLD_REASONS = ["update"];
  *  raises itself (`machine-supervisor-changed`), which is never accepted as input. A `hold-service` keeps a reason
  *  it knows; an unknown reason is dropped and the hold still taken. */
 export function decodeExternalFrame(raw: Record<string, unknown>): Record<string, unknown> | undefined {
-  const { kind, attemptId, op, reason } = raw;
+  const { kind, attemptId, op, reason, instance, agent, lifecycle } = raw;
   if (kind === "hello" || kind === "stop") return { kind };
+  if (kind === "machine-terminal")
+    return [instance, agent].every(value => typeof value === "string" && value.length > 0 && value.length <= 128) && (lifecycle === undefined || typeof lifecycle === "string" && lifecycle.length <= 128)
+      ? { kind, instance, agent, lifecycle } : undefined;
   if (typeof attemptId !== "string" || !ATTEMPT.test(attemptId)) return undefined;
   if (kind === "machine-agents" || kind === "machine-connection" || kind === "machine-connectors") return { kind, attemptId };
   if (kind === "machine-generation" && typeof op === "string" && GENERATION_OPS.includes(op))

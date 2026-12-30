@@ -143,7 +143,8 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
       return;
     }
     if (op === "session") {
-      sendSealed(sock, seal, sessionReply(worker.session(), worker.sleepCheck?.()));
+      const session = worker.session();
+      sendSealed(sock, seal, sessionReply(session, worker.sleepCheck?.(), worker.confirmedSession?.() === session));
       return;
     }
     if (op === "saved-chat") {

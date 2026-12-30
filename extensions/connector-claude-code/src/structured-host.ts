@@ -19,7 +19,7 @@ import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
-import { checkClaudeSleep, quiesceClaudeSession, unquiesceClaudeSession, type ClaudeBackground } from "./session-gate.js";
+import { checkClaudeSleep, quiesceClaudeSession, unquiesceClaudeSession, type ClaudeBackground, type ClaudeHeldSession } from "./session-gate.js";
 import { reopenArgs } from "./session-reopen.js";
 import { claudeProjectStore } from "./saved-session-record.js";
 
@@ -90,6 +90,8 @@ async function runStructuredHost(): Promise<void> {
   const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
     join(import.meta.dirname, "structured-session-reader.mjs"), threadId, () => seat?.checkpointInputs()).catch(() => undefined);
   let transport: ClaudeStructuredTransport | undefined;
+  /** The session Claude Code's own last frame of the main conversation named. */
+  let spoken: string | undefined;
   const seatFile = seatMcpFromEnv(process.env);
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
@@ -143,13 +145,13 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   agent.on("error", () => {});
-  const savedConversation = (): { id: string; transcript?: string } => {
+  const savedConversation = (): ClaudeHeldSession => {
     const cwd = process.cwd();
     const store = claudeProjectStore(cwd, childEnv);
     if (!store) throw new Error("Claude conversation folder could not be verified");
     const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
-    // Like the terminal connector, report the session without a file before the first turn.
-    if (!file || (file.isFile() && file.size === 0)) return { id: threadId };
+    // Like the terminal connector, report the session without a file before the first turn. A reopened one has had turns.
+    if (!file || (file.isFile() && file.size === 0)) return { id: threadId, unused: plan.sessionId === undefined && !seat?.used };
     // The Manager checks who else may write the folder and the file before it stops the quiesced seat, and names what it finds.
     const [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
       cwd, reopenSession: threadId, folderWriterGap: () => undefined }, childEnv, true);
@@ -162,7 +164,7 @@ async function runStructuredHost(): Promise<void> {
     return busy ? { ok: false, reason: busy } : answer(agent, savedConversation, undefined, tasks.background());
   };
   try {
-    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId,
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId, sessionConfirmed: () => spoken === threadId,
       onQuiesce: () => askSleep(quiesceClaudeSession),
       onSleepCheck: () => askSleep(checkClaudeSleep),
       onUnquiesce: async () => {
@@ -174,7 +176,7 @@ async function runStructuredHost(): Promise<void> {
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
     transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(named ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
-      (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
+      (frame) => { if (typeof frame.session_id === "string" && frame.parent_tool_use_id == null) spoken = frame.session_id; extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
     const reply = await transport.initialize(structuredSystemText(plan, briefing(config, "claude-code")));
     checkInitialization(reply, plan);
     await waitForCotalTools(transport);

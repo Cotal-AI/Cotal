@@ -160,6 +160,7 @@ export const piConnector: Connector = {
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   supportsSessionContinuation: true,
   supportsSleep: true,
+  confirmsSession: true,
   supportsSessionReopen: true,
   supportsPrompt: true, // pi takes the prompt as its positional initial message — see buildLaunch
   interruptKey: "\x1b", // Escape aborts the live turn ("Operation aborted")

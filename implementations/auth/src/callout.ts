@@ -36,7 +36,8 @@ import nacl from "tweetnacl";
 import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PAYLOAD_FLOOR, nativeNkeySigner, newIdentity, principalKey, principalTags, token } from "@cotal-ai/core";
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
-import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
+import { ConnectLimiter, ConnectRateLimited, type ConnectSource } from "./connect-limit.js";
+import { IssuanceFenced } from "./release-policy.js";
 import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, MEDIATED_ARTIFACT_ADMISSION, MEDIATED_CHANNEL_ADMISSION, MEDIATED_CHANNEL_RECHECK, MEDIATED_MANAGER_ADMISSION, NATIVE_GRANTED_GENERATION, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
@@ -534,6 +535,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   // ---- validate the bearer; failures are authenticated denials (signed error response) ----
   async function work(c: Callout): Promise<void> {
     const { req } = c, preparedPermissions = new PermissionFinalizer();
+    let charged: ConnectSource | undefined;
     try {
       const bearer = req.connect_opts?.auth_token;
       let validated: ValidatedUserToken;
@@ -560,6 +562,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
+      charged = { owner: validated.owner, actor: validated.act.actor };
       // A linked bearer is admitted only by a link reader that names its agent ID. With no reader the
       // callout refuses every linked bearer, whatever its own authorizeActor would say.
       if (validated.act.agentUid !== undefined) await step(c, "ledger", () => admitLinkedBearer(opts.links, validated));
@@ -636,7 +639,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       await check();
       const sealed = await seal(c, { jwt: userJwt }); // local signing and sealing only; no broker await after the release gate
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
-    } catch (caught) { const e = await preparedPermissions.abort(caught);
+    } catch (caught) {
+      if (charged && caught instanceof IssuanceFenced) limiter.giveBack(charged);
+      const e = await preparedPermissions.abort(caught);
       if (e === ANSWERED || c.answered) return;
       const { reason, replied } = denialOf(e);
       try {
@@ -782,6 +787,10 @@ async function admitLinkedBearer(links: LinkReader | undefined, t: ValidatedUser
  *  sealed reply leaves this service, so the reply holds a fixed sentence and only the callout's line
  *  keeps the cause. */
 function denialOf(e: unknown): { reason: string; replied: string } {
+  if (e instanceof IssuanceFenced) {
+    const reason = `FENCED retry-after ${e.retryAfterSeconds}s: An access change is in progress.`;
+    return { reason, replied: reason };
+  }
   if (e instanceof ConnectRateLimited) {
     const reason = `${e.code} retry-after ${e.retryAfterSeconds}s: ${e.message}`;
     return { reason, replied: reason };

@@ -249,6 +249,7 @@ function createWorkerHandle(d: WorkerHandleDeps): CodexWorkerHandle {
     boundThread: () => surface.isReady() && !surface.isStopping() && !agent.quiesced && !driver.stopped ? driver.thread : undefined,
     controlOpts: () => ({
       onSession: control.onSession,
+      sessionConfirmed: control.sessionConfirmed,
       onQuiesce: async () => {
         quiesceInProgress = true;
         try { return await control.onQuiesce!(); }

@@ -189,6 +189,7 @@ export const codexConnector: Connector = {
   supportsSessionContinuation: true,
   supportsSessionReopen: true,
   supportsSleep: true,
+  confirmsSession: true,
   requires: ["codex"],
   install: {
     title: "Codex",

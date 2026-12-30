@@ -3,11 +3,12 @@ import { EpEnvelopeError } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { accessRulePolicy } from "../src/access-rule-policy.js";
 import { logTime } from "../src/channel-tag-log-broker.js";
-import { ownerKey, POLICY_HEAD_CAPS, policyOf, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
+import { ownerKey, policyOf, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
 import { readPolicy, writePolicyHead } from "../src/policy-head-write.js";
 import { fixture, person } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { completeEmptyStart, openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
+import { brokerRecord, brokerRecords } from "./_policy-change-fixture.js";
 
 const reader = person.id, other = `u_${"b".repeat(26)}`;
 const verify = async () => {};
@@ -78,7 +79,7 @@ async function writeWhileReceiptOpen(world: World, policy: Policy, stale: string
     assert.equal(await policy.check(reader, channel), revision);
     const paused = deferred(), resume = deferred();
     world.tagged.placementAuthority.beforeAccept = async cut => {
-      if (cut.kind === "policy") { paused.release(); await resume.ready; }
+      if (cut.personForbid === "set") { paused.release(); await resume.ready; }
     };
     const writing = policy.withdraw(reader, channel, revision);
     try {
@@ -115,7 +116,7 @@ async function checkCommit(world: World) {
   await assert.rejects(policy.withdraw(reader, "restricted", "0\n"), { code: "bad-request" });
   await assert.rejects(policy.release(reader, "", verify, verify), { code: "bad-request" });
 
-  tagged.placementAuthority.beforeAccept = async cut => { if (cut.kind === "policy") serving = false; };
+  tagged.placementAuthority.beforeAccept = async cut => { if (cut.personForbid === "set") serving = false; };
   try { await assert.rejects(policy.withdraw(reader, "uncommitted", revision), fenced); }
   finally { serving = true; tagged.placementAuthority.beforeAccept = undefined; }
   assert.equal(await policy.check(reader, "uncommitted"), revision, "continuity loss before dispatch stores nothing");
@@ -128,7 +129,13 @@ async function checkCommit(world: World) {
   assert.equal(snapshot.status, "read");
   assert.equal(policyOf(snapshot.head).revision, committed);
   assert.equal(snapshot.head.owners, undefined);
-  const rules = Object.values(snapshot.head.cut?.personReadForbids ?? {}).sort((left, right) => left.audit.seq - right.audit.seq);
+  const rules = [];
+  for (let tip = snapshot.head.cut?.records; tip;) {
+    const stored = await brokerRecord(observer, snapshot.head, tip), audit = stored.forbid?.audit;
+    assert(audit?.op === "write");
+    rules.unshift({ rule: audit.after, audit });
+    tip = stored.previous ?? undefined;
+  }
   assert.deepEqual(rules.map(({ rule }) => rule.which.id), ["overlap", "held", "restricted"]);
   const at = logTime(store.log);
   assert.deepEqual(rules.map(({ rule, audit }) => [audit.writer, audit.seq, audit.at, rule.createdAt]),
@@ -140,28 +147,29 @@ async function checkCommit(world: World) {
 async function checkIndependentLimits(world: World, current: string, used: number) {
   const { store, observer } = world;
   const policy = accessRulePolicy(store, () => {});
-  for (let n = used; n < POLICY_HEAD_CAPS.personReadForbids; n++) {
+  for (let n = used; n < 8; n++) {
     current = await policy.withdraw(reader, `bounded.${n}`, current);
   }
   const full = await readPolicy(observer);
   assert.equal(full.status, "read");
-  assert.equal(Object.keys(full.head.cut?.personReadForbids ?? {}).length, POLICY_HEAD_CAPS.personReadForbids);
-  assert.deepEqual(full.head.cut?.rules, {});
-  await assert.rejects(policy.withdraw(reader, "too-many", current), { code: "resource-exhausted" });
-  assert.deepEqual(await readPolicy(observer), full, "a full person table refuses only the new entry");
+  const prior = await brokerRecords(observer, full.head);
+  assert.equal(prior.forbids.size, 8);
+  assert.equal(prior.rules.size, 0);
   const cut = await (await preparePolicyCut(world, 1))(store);
   assert.equal(cut.status, "landed");
-  assert.equal(Object.keys(cut.head.cut?.rules ?? {}).length, 1);
-  assert.deepEqual(cut.head.cut?.personReadForbids, full.head.cut?.personReadForbids);
+  const beside = await brokerRecords(observer, cut.head);
+  assert.equal(beside.rules.size, 1);
+  assert.deepEqual(beside.forbids, prior.forbids);
   await assert.rejects(policy.check(reader, "restricted"), /withdrawn/);
   current = policyOf(cut.head).revision;
   assert.equal(await policy.check(other, "work.pay"), current);
   const removed = await policy.remove(reader, "restricted", current);
   const after = await readPolicy(observer);
   assert.equal(after.status, "read");
-  assert.equal(Object.keys(after.head.cut?.personReadForbids ?? {}).length, POLICY_HEAD_CAPS.personReadForbids);
-  assert.deepEqual(after.head.cut?.rules, cut.head.cut?.rules);
-  assert.equal(await policy.check(reader, "restricted"), removed, "removal still commits with no free person forbid slot");
+  const records = await brokerRecords(observer, after.head);
+  assert.equal(records.forbids.size, 8);
+  assert.deepEqual(records.rules, beside.rules);
+  assert.equal(await policy.check(reader, "restricted"), removed, "removal still commits beside all eight stored rules");
 }
 
 const suite = createSuite(), broker = await startHostedAuthFixture("denial-commit", 1);
@@ -174,7 +182,7 @@ try {
     const { committed, used } = await checkCommit(world);
     suite.check("denial and audit commit together, withhold held reads, and do not wait for an earlier receipt", true);
     await checkIndependentLimits(world, committed, used);
-    suite.check("an agent cut still commits when the person forbid table is full", true);
+    suite.check("an agent cut and a removal still commit beside eight person forbids", true);
   } finally { await tagged.close(); }
 } finally { await broker.close(); }
 suite.finish();

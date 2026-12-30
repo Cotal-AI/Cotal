@@ -46,6 +46,8 @@ import {
 import { mintAttachOffer, staticRedemptionSeam, ManagerSessionRegistry, type SessionServing, type SessionTarget } from "./establish.js";
 import { serveSessionBridge, type SessionBridge } from "./bridge.js";
 import type { AttachEndReason } from "./bridge.js";
+import { serveDirectTerminal, type DirectTerminal } from "./direct.js";
+import type { Duplex } from "node:stream";
 
 const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
 
@@ -203,6 +205,8 @@ export class ManagerSessionPlane {
   readonly #deps: ManagerSessionPlaneDeps;
   readonly #registry = new ManagerSessionRegistry();
   readonly #live = new Map<string, LiveSession>();
+  /** The terminals open on this computer without the mesh. They count and end like the sessions above. */
+  readonly #direct = new Map<DirectTerminal, SessionTarget>();
   /** What a target incarnation's pty exit means, when this manager already knows it is causing it.
    *  Written by {@link expectEnd} before the kill, read by each bridge at its exit, dropped by
    *  {@link endForTarget} on the free-slot path. */
@@ -338,7 +342,7 @@ export class ManagerSessionPlane {
    */
   async #endLostViewers(): Promise<void> {
     this.#watching = true;
-    while (this.#live.size >= this.#maxSessions) {
+    while (this.liveSessions >= this.#maxSessions) {
       const absent = this.#absent;
       await Promise.all([...this.#live.values()].map(async (live) => {
         // A connection that has closed for good never reaches a viewer again: nothing to ask.
@@ -387,9 +391,23 @@ export class ManagerSessionPlane {
     }
   }
 
+  /** Serve one terminal to a viewer on this computer, under a slot claimed with {@link claimSlot}. The caller has decided that this
+   *  viewer may have it; nothing here is minted or recorded, because no other computer takes part. */
+  serveDirect(target: SessionTarget, session: AttachSession, socket: Duplex, slot: { release(): void }): void {
+    const terminal = serveDirectTerminal({ socket, session, exitReason: () => this.#expectedEnd.get(targetKey(target.name, target.lifecycleUid)) ?? "process-exit" });
+    this.#direct.set(terminal, target);
+    slot.release();
+    void terminal.closed.then(() => { this.#direct.delete(terminal); this.#absent = new Map(); });
+    if (!this.#watching) void this.#endLostViewers();
+  }
+
+  #directOf(name: string, lifecycleUid: string): DirectTerminal[] {
+    return [...this.#direct].filter(([, target]) => target.name === name && target.lifecycleUid === lifecycleUid).map(([terminal]) => terminal);
+  }
+
   /** How many terminals are attached to one target incarnation now. */
   terminalsOf(name: string, lifecycleUid: string): number {
-    return this.#registry.forTarget(name, lifecycleUid).filter((id) => this.#live.has(id)).length;
+    return this.#registry.forTarget(name, lifecycleUid).filter((id) => this.#live.has(id)).length + this.#directOf(name, lifecycleUid).length;
   }
 
   /** End every session bound to a target incarnation, with a distinct reason — the despawn/restart
@@ -398,6 +416,7 @@ export class ManagerSessionPlane {
    *  own `onEnd` drives {@link #teardown}, so the connection and credential go with it. */
   endForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void {
     for (const id of this.#registry.forTarget(name, lifecycleUid)) this.#live.get(id)?.bridge.end(reason);
+    for (const terminal of this.#directOf(name, lifecycleUid)) terminal.end(reason);
     // The slot is freed exactly once per incarnation and this runs on that path, so it is where an
     // expectation that was recorded but never used is dropped. A lifecycleUid never repeats, so a
     // leftover entry could not mislead a later seat, but it would keep the incarnation's name alive
@@ -419,17 +438,18 @@ export class ManagerSessionPlane {
   /** End all live sessions (manager stop / drain). */
   endAll(reason: AttachEndReason): void {
     for (const live of [...this.#live.values()]) live.bridge.end(reason);
+    for (const terminal of [...this.#direct.keys()]) terminal.end(reason);
   }
 
   /** Await every in-flight teardown (manager stop): the bridges' `onEnd` teardown is async, so a
    *  synchronous `endAll` alone would let the process exit with connections still draining. */
   async drain(reason: AttachEndReason): Promise<void> {
     this.endAll(reason);
-    await Promise.all([...this.#live.keys()].map((id) => this.#teardown(id, "closed").catch(() => {})));
+    await Promise.all([...[...this.#live.keys()].map((id) => this.#teardown(id, "closed").catch(() => {})), ...[...this.#direct.keys()].map((terminal) => terminal.closed)]);
   }
 
   get liveSessions(): number {
-    return this.#live.size;
+    return this.#live.size + this.#direct.size;
   }
 
   /** The configured global ceiling (surfaced so an operator-facing status can report it). */
@@ -459,7 +479,7 @@ export class ManagerSessionPlane {
    * read source to learn which knob to raise.
    */
   claimSlot(): { release(): void } {
-    if (this.#live.size + this.#reserved >= this.#maxSessions)
+    if (this.liveSessions + this.#reserved >= this.#maxSessions)
       throw new EpEnvelopeError(
         "resource-exhausted",
         `the manager is already serving its maximum of ${this.#maxSessions} concurrent sessions (raise --max-sessions, or try again in a minute: a session that has lost its viewer may have ended by then); no session was established and no credential was minted (SPEC 13.6)`,
