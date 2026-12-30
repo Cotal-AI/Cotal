@@ -1,5 +1,103 @@
 # @cotal-ai/runtime
 
+## 0.251.0
+
+### Minor Changes
+
+- 5e606b7: `cotal run plan` and the receipt of `cotal run start` say on which lines a workflow asks that one of its agents may edit channel tags. They read personas written in the program. A saved persona's permissions are in its own file, so those agents aren't listed.
+
+### Patch Changes
+
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/lang@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/lang@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- c5d3d7f: Go on with a workflow run whose host stopped right after a Manager had accepted a turn that another agent handed over. The turn was submitted again without the handoff, and the Manager refused it as a different submission. An `ask` that is cancelled while its deadline passes now ends as cancelled, and the agent is no longer asked.
+- f239f84: A workflow turn that arrives while an agent is falling asleep keeps the agent awake, and the agent takes it. Before, the turn was accepted and waited unseen until its deadline or the next wake. The Manager now refuses a turn to an agent that is asleep or stopping for a sleep, with the same words that a workflow gives, and the workflow step fails with `L4030`.
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/workspace@0.250.1
+  - @cotal-ai/lang@0.250.1
+
+## 0.250.0
+
+### Patch Changes
+
+- 7ade347: A Manager finishes an acceptance that the broker went away under. A turn or a spawn is recorded in several writes. When the answer to one of them was lost, the Manager refused the submission and could leave its goal half recorded. The same submission sent again was then refused for good ("bound but no relay of it is pending"), or a spawn was answered with an agent that never started. The Manager now makes each of these requests again once the broker answers, recognises a write of its own that had landed, and gives a submission that is sent again meanwhile the same acceptance. Endings and withdrawals of a goal are finished in the same way.
+- Updated dependencies [85cac7c]
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [0f56794]
+- Updated dependencies [5d80926]
+- Updated dependencies [5462b97]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+- Updated dependencies [46241db]
+  - @cotal-ai/workspace@0.250.0
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/lang@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/lang@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/lang@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Patch Changes
+
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/lang@0.249.0
+
 ## 0.248.0
 
 ### Patch Changes

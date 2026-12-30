@@ -7,6 +7,7 @@ import { ClaudeControlRefused, ClaudeFrameTooLarge, STRUCTURED_FRAME_BYTES, reco
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
+import { recordPermissionMode } from "./session-state.js";
 import { structuredSkills } from "./structured-skills.js";
 
 const ACK_MS = 8_000;
@@ -25,6 +26,8 @@ type Turn = {
   event?: StructuredRunEvents;
   compact?: Compact;
   delivered: readonly string[];
+  /** The role requests among them, once Claude Code has them. The turn answers for them until it ends. */
+  requests?: readonly string[];
   /** The run turns and the once task this turn carries. */
   goals: readonly string[];
   acknowledged: boolean;
@@ -74,7 +77,7 @@ export class StructuredSeat implements CommandDispatcher {
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
     private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void,
     private readonly invalidateExtensions: () => void) {
-    this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
+    this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions, (mode) => recordPermissionMode(process.env, mode));
   }
 
   open(initialized: Frame, first?: string): void {
@@ -334,7 +337,11 @@ export class StructuredSeat implements CommandDispatcher {
     clearTimeout(target.timer);
     target.event?.start();
     if (target.sent && target.event) this.agent.reportSentRun(target.sent, { threadId: this.threadId, runId: `${this.threadId}:${target.uuid}` });
-    if (target.delivered.length) this.agent.drainInboxDeliveries(target.delivered);
+    if (target.delivered.length) {
+      const read = this.agent.carryRequests(target.delivered, () => this.turnState === target && !this.dead);
+      target.requests = target.delivered.filter((id) => !read.includes(id));
+      this.agent.drainInboxDeliveries(read);
+    }
     if (target.goals.length) this.agent.commitSurfacedTurns(target.goals);
     void this.agent.setStatus("working").catch(() => {});
     target.ack.resolve();
@@ -344,6 +351,8 @@ export class StructuredSeat implements CommandDispatcher {
     clearTimeout(target.timer);
     this.prompts.finish();
     target.event?.close(outcome);
+    // A turn that finished or was stopped is done with its role requests. After a failure the queue hands them out again.
+    if (target.requests?.length && outcome !== "failed") this.agent.drainInboxDeliveries(target.requests);
     this.agent.releaseInFlight(target.delivered);
     if (target.goals.length && !target.acknowledged) this.agent.releaseTurns(target.goals);
     this.turnState = undefined;

@@ -44,7 +44,7 @@ import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { proveClaudeAskRight } from "../../../extensions/connector-claude-code/smoke/_live-ask-right.js";
 
 const askProof = process.argv.includes("--claude-ask-proof");
-const EXPECTED_CELLS = askProof ? 95 : 91;
+const EXPECTED_CELLS = askProof ? 96 : 92;
 const { check, finish, passed, failed } = createSuite();
 const enc = (s: string) => new TextEncoder().encode(s);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));

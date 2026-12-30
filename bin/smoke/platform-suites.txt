@@ -14,3 +14,5 @@ smoke:codex-sign-in-link
 smoke:daemon-full-access
 smoke:program-compile-cache
 smoke:desktop-waiting-bridge
+smoke:daemon-agent-app-status-win
+smoke:manager-claude-mac-sleep

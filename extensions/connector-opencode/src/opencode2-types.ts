@@ -86,6 +86,8 @@ export interface OpenCode2ToolEditor {
 interface OpenCode2ToolHooks {
   hook(name: "execute.before", fn: (e: OpenCode2ToolExecuteBeforeEvent) => void | Promise<void>): Promise<void>;
   transform(fn: (ed: OpenCode2ToolEditor) => void | Promise<void>): Promise<void>;
+  /** Builds the tool list again through every transform. In the plugin types since 2.0.0, and the launcher takes any 2.x. */
+  reload(): Promise<void>;
 }
 
 /** The agents OpenCode is building, with the rules each one has so far. */

@@ -1,7 +1,7 @@
 import { Kvm } from "@nats-io/kv";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
-  acceptedReadGrant, assertGeneration, assertIssuedStoreConfig, DEFAULT_SERVER, dialerFor, EP_UNBOUND_CALLER_AUTHORITY, EpEnvelopeError, isDerivedOwner, RUN_DRIVER_CURRENT_GRANT_COMMANDS, RUN_WRITE_COMMANDS,
+  acceptedReadGrant, assertGeneration, assertIssuedStoreConfig, DEFAULT_SERVER, dialerFor, EP_UNBOUND_CALLER_AUTHORITY, EpEnvelopeError, epRequestSubject, isDerivedOwner, parseEpSubject, RUN_DRIVER_CURRENT_GRANT_COMMANDS, RUN_WRITE_COMMANDS,
   isIssuedCaller, issuedBucket, issuedPermitsSubject, mintCreds, mintLifecycleUid, newIdentity, openIssuedStore, parseActorLedgerSource,
   parseRemoteManagerCapabilityAuthorizationResult,
   resolveAuthProvider, standaloneConnectOpts, type EpCommandDef, type EpServeContext, type IssuedBinding,
@@ -20,6 +20,11 @@ type GrantDecision = ManagerGrantDecision | Extract<RemoteManagerCapabilityDecis
 export type ManagerGrantReader = (policy: CheckedPolicy, ctx: EpServeContext, budgetMs: number) => GrantDecision | Promise<GrantDecision>;
 const MAX_CONCURRENT_ISSUED_LOOKUPS = 16;
 const ACCEPTED_TOKEN_LENGTH = 32;
+const MAX_GRANT_LOOKUP_MS = 2_000;
+
+function currentGrantDeadline(ctx: EpServeContext): number {
+  return (ctx.receivedAtMonotonicMs ?? performance.now()) + Math.min(ctx.request.deadlineMs ?? MAX_GRANT_LOOKUP_MS, MAX_GRANT_LOOKUP_MS);
+}
 
 /** Use the registry's read-only profile; the Manager needs no issuance-write authority for this check. */
 async function localIssuedBinding(config: Readonly<ManagerConfig>, auth: SpaceAuth, caller: IssuedCaller, subject: string, budgetMs: number): Promise<IssuedBinding> {
@@ -70,7 +75,25 @@ export function localManagerGrantReader(config: Readonly<ManagerConfig>, auth: S
   };
 }
 
-const MAX_GRANT_LOOKUP_MS = 2_000;
+/** Prove the existing wake permission for a missing seat without dispatching a wake. */
+export async function mayReadDroppedSeatReason(read: ManagerGrantReader, space: string, ctx: EpServeContext, owner: string): Promise<boolean> {
+  const { caller, nonce } = ctx.subject;
+  // An inspect request permits a read; only issued evidence can prove the separate wake rail.
+  if (!isIssuedCaller(caller)) return false;
+  const requestSubject = epRequestSubject(space, {
+    endpoint: ctx.identity.endpoint, command: "wake", route: { mode: "inst", instanceId: ctx.identity.instanceId },
+    target: { mode: caller.owner === owner ? "owner" : "any", tOwner: owner }, caller, nonce,
+  });
+  const subject = parseEpSubject(requestSubject);
+  if (subject?.plane !== "request") return false;
+  const deadline = currentGrantDeadline(ctx);
+  const remaining = Math.ceil(deadline - performance.now());
+  if (remaining <= 0) return false;
+  const result = await withTimeout(Promise.resolve(read("current-grant", { ...ctx, subject, requestSubject }, remaining)),
+    remaining, "current wake grant lookup timed out");
+  return performance.now() < deadline && result.decision === "allowed";
+}
+
 const runWrites: ReadonlySet<string> = new Set(RUN_WRITE_COMMANDS);
 const runDriverCommands: ReadonlySet<string> = new Set(RUN_DRIVER_CURRENT_GRANT_COMMANDS);
 const addressedRunAnswers = new WeakSet<EpServeContext>();
@@ -137,8 +160,7 @@ export function checkManagerGrants(
     return { ...def, handler: async (ctx) => {
       if (liveManagerEffectCheck(ctx)) return def.handler(ctx);
       if (!read) throw new EpEnvelopeError("unavailable", "the current grant reader is unavailable", undefined, "not-executed");
-      const start = ctx.receivedAtMonotonicMs ?? performance.now();
-      const deadline = start + Math.min(ctx.request.deadlineMs ?? MAX_GRANT_LOOKUP_MS, MAX_GRANT_LOOKUP_MS);
+      const deadline = currentGrantDeadline(ctx);
       const unavailable = () => new EpEnvelopeError("unavailable", "the current grant could not be verified within the request budget", undefined, "not-executed");
       const remaining = Math.ceil(deadline - performance.now());
       if (remaining <= 0) throw unavailable();

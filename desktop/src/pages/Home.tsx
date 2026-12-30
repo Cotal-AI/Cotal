@@ -15,16 +15,16 @@ import type { HomeAction, HomeStep, HomeSurface } from "../home-surface";
 import { uncertain } from "../lib/bridge";
 import { progressing, type Operation } from "../lib/operations";
 import { useStore } from "../lib/react";
-import { useApp, useHeadingFocus, useOperation, useSeconds } from "../lib/use-app";
+import { useApp, useOperation, useSeconds } from "../lib/use-app";
 import { takeStep } from "../next-step";
 import { COTAL_CLOUD_IDP, canonicalProvider, holdsSignIn, hostOf, sameProvider } from "../model";
-import { accountsOf, accountsUnread, type SpaceRow } from "../space-rows";
+import { accountsOf, accountsUnread, canSignIn, type SpaceRow } from "../space-rows";
 import { signInFile } from "../sign-in-file";
 import { accountKey } from "../state/accounts";
 import { agentKey } from "../state/agents";
 import type { App } from "../state/app";
 import { spaceKey } from "../state/spaces";
-import { SURFACE_COPY, type SurfaceCause } from "../surface-copy";
+import { ROW_COPY, SURFACE_COPY, type SurfaceCause } from "../surface-copy";
 import { Button } from "../ui/button";
 
 export function Home() {
@@ -53,6 +53,8 @@ function stepOf(app: App, { step, provider }: HomeAction): { key: string; act: (
     case "connectors": return { key: "fix", act: () => app.updateStep(step) };
     case "result": return { key: "update", act: () => app.updateStep(step) };
     case "sign-in": { const host = provider ?? COTAL_CLOUD_IDP; return { key: accountKey(host), act: () => app.signIn(host) }; }
+    // What signing out stops is asked on the account's own row.
+    case "sign-out": { const host = provider ?? COTAL_CLOUD_IDP; return { key: accountKey(host), act: () => { app.open("settings"); void app.accounts.askSignOut(host); } }; }
     default: {
       const again = () => void app.service.read().then(() => app.home.refresh(true));
       return { key: step === "installer" ? "update" : step === "move" || step === "open" ? "move" : step === "apps" ? "" : "service", act: takeStep(app, step, { again }) };
@@ -112,9 +114,10 @@ function Activity() {
   return (
     <Group label="What Cotal is doing">
       {shown.map(operation => {
+        // An unfinished update is the page's headline, with the button that does it again.
         const provider = operation.key.startsWith("account:") ? operation.key.slice("account:".length) : undefined;
         const name = provider ? hostOf(provider) : ACTIVITY[operation.key]!;
-        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
+        return <Row key={operation.key} name={name} title={name} operation={operation} provider={provider} instead={operation.key === "update" ? <></> : undefined} below={provider && approvals[provider] ? <Approval key={approvals[provider].url} provider={provider} /> : undefined} />;
       })}
     </Group>
   );
@@ -122,15 +125,15 @@ function Activity() {
 
 /** A connection link was opened. It fills in where to sign in, and the person decides. */
 function LinkRow({ provider }: { provider: string }) {
-  const app = useApp(), operation = useOperation(accountKey(provider));
+  const app = useApp(), operation = useOperation(accountKey(provider)), possible = canSignIn(useStore(app.service).status);
   // What runs for that account, or how it failed, has its own row.
   if (operation) return null;
   return (
     <Group label="Connection link">
       <Row name={hostOf(provider)} title={`Sign in to ${hostOf(provider)}`} actions={<>
-        <Button size="sm" onClick={() => app.signIn(provider)}>Sign in</Button>
+        {possible && <Button size="sm" onClick={() => app.signIn(provider)}>Sign in</Button>}
         <Button size="sm" variant="ghost" onClick={() => app.window.set({ link: undefined })}>Not now</Button>
-      </>}>The link you opened connects this computer to it.</Row>
+      </>}>{possible ? "The link you opened connects this computer to it." : ROW_COPY.signInLater}</Row>
     </Group>
   );
 }
@@ -149,7 +152,7 @@ function UpdateRows() {
   if (!offer && !ended && !own && !late) return null;
   return (
     <Group label="Updates">
-      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : "ok"} />} operation={offer ? undefined : operation}
+      {ended && <Row name="The last update" title={<span id="applied-update" role="status">{ended.text}</span>} media={<Mark tone={ended.problem ? "problem" : ended.waits ? "waiting" : "ok"} />} operation={offer ? undefined : operation}
         actions={!(asking && !offer) && <>
           {ended.action && <Button key={ended.action.intent ?? ended.action.step} id="applied-update-retry" size="sm" variant="outline" onClick={() => app.updateStep(ended.action!.step)}>{ended.action.label}</Button>}
           <Button size="sm" variant="ghost" onClick={() => app.updates.putAway(ended.text)}>Dismiss</Button>
@@ -269,7 +272,6 @@ function AgentList() {
   const app = useApp(), { status, phase } = useStore(app.service), { rows, surface } = useStore(app.home);
   useStore(app.operations);
   useSeconds(0, 30_000);
-  useHeadingFocus("agents");
   const inventory = app.agents.inventory();
   if (!inventory) return null;
   const { agents, unreadable, starting, tooLong = [], available, kept } = inventory, label = app.spaces.label;

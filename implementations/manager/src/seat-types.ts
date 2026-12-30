@@ -1,6 +1,6 @@
 import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentHandle } from "./runtime/index.js";
-import type { ContinuityAssignment } from "./launch.js";
+import type { ClaudePermissionMode, ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
 import type { StartFailureCause } from "./start-failure.js";
 import type { OnceStopper } from "./turn-relay.js";
@@ -184,6 +184,9 @@ export interface ManagedLaunch {
   seatMode?: NonNullable<import("@cotal-ai/core").LaunchSpec["claudeSeatMode"]>;
   /** Other imperative option values are opaque and may be secrets. */
   unresolvedLaunchOptionKeys?: string[];
+  /** The permission mode this Claude Code seat was started in. Its record lists the file that names it
+   *  (claude-permission-mode.ts). */
+  claudePermissionMode?: ClaudePermissionMode;
 }
 
 export interface ManagedAgent {
@@ -320,6 +323,9 @@ export interface SpawnHooks {
    *  On the hosted enrollment arm it fires right after the host enrolls the agent, because the host
    *  picks the uid; a throw there rolls that enrollment back. */
   onAccepted?: (allocated: { name: string; identity: Identity; lifecycleUid: string; agentTriple: { owner: string; actor: string; uid: string } }) => Promise<void> | void;
+  /** Told why a hard-pinned name is refused as in use: the agent on the mesh that has it, or undefined when it is held in
+   *  another way ({@link NamesCapacity.liveHolder}). Only a caller in this process hears it. No reply names that agent. */
+  onNameHeld?: (holder: string | undefined) => void;
   /** Fires once the agent's lifecycle is on record (the "registered" progress edge of a static mesh). A throw here
    *  aborts the spawn and rolls that record back. */
   onRegistered?: () => void;

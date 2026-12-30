@@ -2,10 +2,10 @@
  * A hosted Manager starts a seat under a custodian in a systemd user scope of its own
  * (`implementations/manager/smoke/hosted-custody-scope.smoke.ts`).
  *
- * It runs only under a real user service manager, on a disposable hosted runner, and refuses to start
- * otherwise. A real broker, auth service, delivery daemon and one hosted Manager run in this process, with
- * one Pi seat on a local mock model. The suite launches the seat, reads where it runs, and ends it
- * through the Manager's own stop with its seats. It sends no signal itself and plants no record.
+ * It runs only in a systemd user unit on a disposable hosted runner. A real broker, auth service,
+ * delivery daemon and one hosted Manager run in this process, with one Pi seat on a local mock
+ * model. The suite launches the seat, reads where it runs, and ends it through the Manager's own
+ * stop with its seats. It sends no signal itself and plants no record.
  *
  * Lines:
  *  - control: this process runs in a unit of this login's user service manager;
@@ -34,6 +34,7 @@ import {
   type AgentHandle, type Presence,
 } from "@cotal-ai/core";
 import { MAX_SOCKET_PATH, processStartToken, processStatFields, seatId, socketPath } from "@cotal-ai/seat";
+import { skipSuite } from "@cotal-ai/smoke-kit";
 import { seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
 import "../../../extensions/pi/dist/index.js";
 import * as authPkg from "../../auth/dist/index.js";
@@ -72,8 +73,10 @@ async function until(fn: () => boolean, timeoutMs: number): Promise<boolean> {
   return fn();
 }
 
-const cgroupOf = (pid: number | "self"): string | undefined => {
-  try { return readFileSync(`/proc/${pid}/cgroup`, "utf8").split("\n").find((row) => row.startsWith("0::"))?.slice(3); }
+const readCgroup = (pid: number | "self"): string | undefined =>
+  readFileSync(`/proc/${pid}/cgroup`, "utf8").split("\n").find((row) => row.startsWith("0::"))?.slice(3);
+const cgroupOf = (pid: number): string | undefined => {
+  try { return readCgroup(pid); }
   catch { return undefined; }
 };
 const systemctl = ["/usr/bin/systemctl", "/bin/systemctl"].find((path) => existsSync(path));
@@ -91,13 +94,19 @@ const unitProperty = (unit: string, property: string): string | undefined => {
   return shown?.status === 0 ? shown.stdout.trim() : undefined;
 };
 
-// Refuse to start without a real user service manager: this suite exists to start real scopes.
-const own = cgroupOf("self");
-const inUserUnit = own !== undefined && /\/user@\d+\.service\//.test(own) && /\.(scope|service)$/.test(own);
+const own = readCgroup("self");
+if (own === undefined || !/^\/[^\r\n]*$/.test(own)) throw new Error("hosted-custody-scope: no valid unified cgroup in /proc/self/cgroup");
+const inUserUnit = /\/user@\d+\.service\//.test(own) && /\.(scope|service)$/.test(own);
+// A failed user-manager query stays a failure even outside a unit.
 const unitsBefore = seatUnits();
-if (!inUserUnit || unitsBefore === undefined || !busEnv.XDG_RUNTIME_DIR) {
+if (unitsBefore === undefined || !busEnv.XDG_RUNTIME_DIR) {
   console.log(`REFUSED no user service manager answers here {"inUserUnit":${inUserUnit},"listed":${unitsBefore !== undefined}}`);
   process.exit(1);
+}
+if (!inUserUnit) {
+  if (/\/user@\d+\.service\/.*\.(scope|service)\//.test(own))
+    throw new Error("hosted-custody-scope: expected to run directly in a systemd user service unit");
+  skipSuite("smoke:manager-hosted-custody-scope:live: not run, this process is outside a systemd user service unit");
 }
 grade(LINES[0], true, { inUserUnit });
 

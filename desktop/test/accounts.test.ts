@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { accountsHere } from "../src/space-rows.ts";
 import { failureOf } from "../src/failures.ts";
-import { account, CLOUD, connected, host, listed, nothingSetUp, refused, settle, started, turnedAway, working, type Stage } from "./stage.ts";
+import { account, CLOUD, connected, host, listed, nothingSetUp, refused, settle, started, stoppedByYou, turnedAway, working, type Stage } from "./stage.ts";
 
 const KEY = `account:${CLOUD}`, SELF = "https://cloud.example.com/api/auth";
 const prompt = (code: string) => ({ event: "login-prompt" as const, prompt: { verificationUriComplete: `https://cotal.cloud/device?user_code=${code}`, userCode: code, expiresAt: new Date(Date.now() + 600_000).toISOString() } });
@@ -33,6 +34,31 @@ test("a sign-in passes on what it changes for MCP servers from Cloud, and says n
     assert.equal(await it.app.accounts.signIn(CLOUD), true);
     assert.equal(it.app.window.get().notices.at(-1)?.text, shown);
   }
+});
+
+test("what a sign-in said about several accounts goes once at most one is signed in", async context => {
+  const more = "More than one account is signed in on this computer account.", replaced = "This sign-in replaced another account's.", third = "https://third.example.com/api/auth";
+  const here = (...idps: string[]) => working({ account: { ...account([connected("acme")]), accounts: idps.map(idpUrl => account(idpUrl === CLOUD ? [connected("acme")] : [], { idpUrl })) } });
+  const signedOut = (idp: string, ...left: string[]) => { const status = here(...left, idp), { accounts } = status.account as { accounts: Record<string, unknown>[] }; accounts.at(-1)!.mode = "signed-out"; return status; };
+  const it = await started(context, here(CLOUD)), said = () => it.app.window.get().notices.map(({ text }) => text);
+  const signIn = async (idp: string, mcpNotice: string, ...now: string[]) => { it.replies.login = () => { it.status = here(...now); return { outcome: "signed-in", mcpNotice }; }; assert.equal(await it.app.accounts.signIn(idp), true); };
+  await signIn(SELF, more, CLOUD, SELF);
+  it.app.tell("Something else.");
+  await it.say(here(CLOUD, SELF));
+  assert.deepEqual(said(), [more, "Something else."], "it stays while both are signed in");
+  await signIn(third, more, CLOUD, SELF, third);
+  await it.say(signedOut(third, CLOUD, SELF));
+  assert.deepEqual(said(), ["Something else.", more], "and while two of three are left");
+  await it.say(working({ account: { ...account(), unread: "Cotal can't read the accounts." } }));
+  assert.deepEqual(said(), ["Something else.", more], "and while nobody can say who is signed in");
+  await it.say(signedOut(SELF, CLOUD));
+  assert.deepEqual(said(), ["Something else."]);
+  // The other account is one that this window doesn't see, so the message comes with one sign-in here and stays with it.
+  await signIn(CLOUD, replaced, CLOUD);
+  await it.say(here(CLOUD));
+  assert.deepEqual(said(), ["Something else.", replaced]);
+  await it.say(signedOut(CLOUD));
+  assert.deepEqual(said(), ["Something else."]);
 });
 
 test("a sign-in can be cancelled while it waits for the browser", async context => {
@@ -172,6 +198,22 @@ test("where the account's server doesn't confirm, the person is signed out here 
   await accounts.confirm(CLOUD);
   assert.deepEqual([accounts.get().questions, accounts.get().outcomes, it.state(KEY)], [{}, {}, undefined]);
   assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. Cotal Cloud didn't confirm it, so this sign-in may stay valid there until it expires. The space Acme Inc. didn't confirm it either, so it may still list this computer.");
+});
+
+test("signing out while the background service is stopped takes the account's spaces off Home, and no other account's", async context => {
+  const both = [account([], { hostSupport: "unsupported" }), account([], { idpUrl: SELF, hostSupport: "unsupported" })];
+  const it = await started(context, working({ account: { ...both[0], accounts: both }, managers: [] }), given => { given.replies.spaces = { spaces: [listed("acme", "Acme Inc."), listed("team", "Team", SELF)] }; }), { accounts, service, home } = it.app;
+  const shown = () => home.get().rows.map(({ label }) => label);
+  it.status = stoppedByYou();
+  await service.read();
+  assert.deepEqual([service.get().phase, shown()], ["stopped", ["Acme Inc.", "Team"]]);
+  it.replies["logout-review"] = { ...review(), spaces: [] };
+  for (const [kept, now] of [[true, ["Acme Inc.", "Team"]], [false, ["Team"]]] as const) {
+    it.replies.logout = { localLoginCleared: !kept };
+    await accounts.askSignOut(CLOUD);
+    await accounts.confirm(CLOUD);
+    assert.deepEqual([service.get().phase, shown()], ["stopped", now], kept ? "a newer sign-in that was kept keeps its spaces" : "signed out");
+  }
 });
 
 test("a question belongs to its account however the service writes the address", async context => {
@@ -443,6 +485,29 @@ test("a server that didn't confirm the sign-out leaves the list, so the message 
   it.replies.logout = () => { it.status = working({ account: undefined }); return { localLoginCleared: true, serverRevoked: false }; };
   await accounts.confirm(server);
   assert.equal(it.app.window.get().notices.at(-1)?.text, "You're signed out on this computer. cotal.example.com didn't confirm it, so this sign-in may stay valid there until it expires. To sign in there again, choose Add account in Settings and enter cotal.example.com.");
+});
+
+test("a signed-out account can be taken off the list", async context => {
+  const left = working({ account: { idpUrl: SELF, mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] }), empty = working({ account: { mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] });
+  const it = await started(context, left), { accounts, operations } = it.app, key = `account:${SELF}`, listed = () => accountsHere(it.app.service.get()).map(({ idpUrl }) => idpUrl);
+  const absent = { kind: "logout-review", idp: SELF, mode: "ordinary", account: { kind: "absent" }, spaces: [] };
+  assert.deepEqual(listed(), [SELF]);
+  it.replies["logout-review"] = absent;
+  it.replies.logout = { kind: "logout", localLogin: "absent", serverRevoked: null };
+  await accounts.remove(SELF);
+  assert.deepEqual([it.state(key), failureOf(operations.of(key)!.error, "x").text], ["failed", "It's still on the list. Restart the background service, then try again."], "a service from before this can't do it");
+  it.replies.logout = () => { it.status = empty; return { kind: "logout", localLogin: "absent", serverRevoked: null }; };
+  operations.again(key);
+  await settle();
+  assert.deepEqual([listed(), it.state(key)], [[], undefined]);
+  assert.deepEqual(it.sent("logout").at(-1), { op: "logout", idp: SELF, stopAgents: true, reviewed: { idp: SELF, mode: "ordinary", account: { kind: "absent" }, spaces: [] } });
+});
+
+test("an account that somebody signed in to meanwhile isn't removed without the usual question", async context => {
+  const it = await started(context), { accounts } = it.app;
+  it.replies["logout-review"] = { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] };
+  await accounts.remove(CLOUD);
+  assert.deepEqual([accounts.get().questions[CLOUD]?.kind, it.sent("logout"), it.state(KEY)], ["sign-out", [], undefined]);
 });
 
 test("an approval page that can't be opened safely ends the sign-in and says so, and one that expired isn't opened", async context => {

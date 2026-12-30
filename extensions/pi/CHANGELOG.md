@@ -1,5 +1,43 @@
 # @cotal-ai/pi
 
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 498f142: A Pi agent goes on after its model failed in the middle of a turn. It stayed on "waiting" before and took no further message until someone started a turn in it. The connector now waits until Pi has stopped repeating the request by itself, and tells the agent to go on where it stopped. It sent the message a second time before.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
 ## 0.248.0
 
 ### Patch Changes

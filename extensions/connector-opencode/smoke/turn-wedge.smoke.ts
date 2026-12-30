@@ -32,7 +32,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parsePrincipalKey } from "@cotal-ai/core";
-import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
+import { configFromEnv, cotalToolSpecs, MeshAgent } from "@cotal-ai/connector-core";
 import { connect as rawConnect } from "@nats-io/transport-node";
 import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
 import { AgentProject } from "../src/agent-project.js";
@@ -134,6 +134,20 @@ function promptText(prompt: { body: unknown } | undefined): string {
   return body?.parts?.map((p) => p.text ?? "").join("\n") ?? "";
 }
 
+/** Run `during` while the plugin's agent reads as having no connection. */
+const unconnected = async (during: () => Promise<unknown>): Promise<void> => {
+  const own = Object.getOwnPropertyDescriptor(MeshAgent.prototype, "connected")!;
+  Object.defineProperty(MeshAgent.prototype, "connected", { ...own, get: () => false });
+  try { await during(); }
+  finally { Object.defineProperty(MeshAgent.prototype, "connected", own); }
+};
+/** Wait until `peer` sees `name` with `status`, and say what it sees. */
+const seenAs = async (peer: CotalEndpoint, name: string, status: string): Promise<string | undefined> => {
+  const seen = () => peer.getRoster().find((p) => p.card.name === name)?.status;
+  for (let i = 0; i < 30 && seen() !== status; i++) await sleep(100);
+  return seen();
+};
+
 let hooks: Hooks | undefined;
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
@@ -166,6 +180,13 @@ try {
 
   // (2) complete the connector's turn (acks it, returns the session to idle).
   await fire(hooks, { type: "session.idle", properties: { sessionID: SID } });
+
+  // (2a) the agent hears of a turn's end also without a connection, and keeps it until there is one.
+  await fire(hooks, { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } });
+  const began = await seenAs(pub, "Otto", "working");
+  await unconnected(() => fire(hooks!, { type: "session.idle", properties: { sessionID: SID } }));
+  const over = await seenAs(pub, "Otto", "idle");
+  check("a turn that ends while the connection is away still ends for the agent", began === "working" && over === "idle", { began, over });
 
   // (3) quiet channel traffic is buffered while idle. It neither drives prompt_async nor hitchhikes
   //     on a native human prompt.
@@ -1066,6 +1087,15 @@ try {
     ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 21 }, data: { sessionID: SID2 } });
     ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 22 }, data: { sessionID: SID2 } });
     await sleep(300);
+
+    ctx2.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 23 }, data: { sessionID: SID2 } });
+    const began2 = await seenAs(pub2, "Otto2", "working");
+    await unconnected(async () => {
+      ctx2.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 24 }, data: { sessionID: SID2 } });
+      await sleep(300);
+    });
+    const over2 = await seenAs(pub2, "Otto2", "idle");
+    check("2.x: a turn that ends while the connection is away still ends for the agent", began2 === "working" && over2 === "idle", { began2, over2 });
 
     const names1x = cotalToolSpecs(configFromEnv(), "opencode").map((s) => s.name).sort();
     const names2x = ctx2.addedTools.map((t) => t.name).sort();

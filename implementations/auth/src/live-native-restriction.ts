@@ -28,35 +28,45 @@ export function liveCapabilityRestricted(dir: string, space: string | undefined,
   return grantCovers({ rights: inheritedRestrictions(dir, space, row, read) }, { kind: "capability", capability });
 }
 
+/** The rights withheld from `row`: its own, and those of every starter above it. A restriction recorded for the lifecycle that started
+ *  the child holds after that lifecycle ended, together with those of the lifecycle that has the name now. The starter check stops at an
+ *  admin starter, so a chain that cannot be followed above an admin ends here too; any other missing starter refuses. */
 export function inheritedRestrictions(dir: string, space: string | undefined, row: ActorRow,
   read: (owner: string, actor: string) => (ActorRow & { kind: ActorKind }) | undefined): LiveRight[] {
   const rights = recordedRestrictions(dir, space, row);
   const seen = new Set([`${row.owner}.${row.actor}`]);
-  let child = row;
+  let child = row, admin = false;
   while (child.parent) {
-    if (seen.has(child.parent)) throw new Error("The starter chain contains a cycle.");
+    admin ||= child.scope.includes("admin");
+    if (seen.has(child.parent)) {
+      if (admin) break;
+      throw new Error("The starter chain contains a cycle.");
+    }
     seen.add(child.parent);
     const [owner, actor] = child.parent.split(".");
     if (!owner || !actor) throw new Error("The starter chain names an invalid principal.");
-    const parent = read(owner, actor);
-    if (!parent) throw new Error("A starter's current grant could not be verified.");
-    const edge = child.originalDelegation;
-    if (edge && (edge.parent.lifecycleUid !== parent.lifecycleUid || edge.parent.grantOccurrence !== captureGrantOccurrence(dir,
-      { owner, actor, uid: edge.parent.lifecycleUid })?.grantOccurrence)) throw new Error("A starter's recorded lifecycle could not be verified.");
+    const parent = read(owner, actor), started = child.originalDelegation?.parent;
+    if (started && started.lifecycleUid !== parent?.lifecycleUid)
+      rights.push(...recordedRestrictions(dir, space, started, started.grantOccurrence));
+    if (!parent) {
+      if (admin) break;
+      throw new Error("A starter's current grant could not be verified.");
+    }
     rights.push(...recordedRestrictions(dir, space, parent));
     child = parent;
   }
   return rights;
 }
 
-export function recordedRestrictions(dir: string, space: string | undefined, row: { owner: string; actor: string; lifecycleUid?: string }): LiveRight[] {
+export function recordedRestrictions(dir: string, space: string | undefined, row: { owner: string; actor: string; lifecycleUid?: string },
+  endedOccurrence?: string): LiveRight[] {
   const { owner, actor, lifecycleUid } = row;
   if (!lifecycleUid) return [];
   const target = { space, owner, actor, lifecycleUid };
   if (!hasLiveRightsLedger(dir, target)) return [];
-  const occurrence = captureGrantOccurrence(dir, { owner, actor, uid: lifecycleUid });
+  const occurrence = endedOccurrence ?? captureGrantOccurrence(dir, { owner, actor, uid: lifecycleUid })?.grantOccurrence;
   if (!occurrence) throw new Error("The live rights base occurrence could not be verified.");
-  const ledger = readLiveRightsLedger(dir, target, occurrence.grantOccurrence);
+  const ledger = readLiveRightsLedger(dir, target, occurrence);
   if (!ledger) throw new Error("The live rights ledger disappeared while the grant lock was held.");
   return ledger.grants.flatMap(grant => grant.effect === "restriction" ? grant.rights : []);
 }

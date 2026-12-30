@@ -513,9 +513,12 @@ await cell("every shared provider method decodes manager-authority answers from 
       "validateRemoteRetainedAgent", "requestRemoteRunAdmission", "requestRemoteRunAttempt", "requestRemoteRunRevoke",
       "enrollRemoteManagedAgent", "prepareRemoteManagedAgentRetirement", "requestRemoteManagedAgentRuntime",
     ] as const;
+    // One request serves every method. A run admission names its run when it is refused, so the
+    // request carries one, as every real admission request does.
+    const request = { space, run: { runId: "run-1", subject: "served.request.subject" } } as never;
     const outcomes = (next: Partial<typeof answer>) => {
       answer = { status: 200, type: "application/json", body: "{}", location: "", ...next };
-      return Promise.all(methods.map((method) => (provider[method]!({ store: workspaceSecretStore(root), dir: userAuthStateDir(root, space), request: { space } as never }) as Promise<unknown>)
+      return Promise.all(methods.map((method) => (provider[method]!({ store: workspaceSecretStore(root), dir: userAuthStateDir(root, space), request }) as Promise<unknown>)
         .then((value) => ({ value }), (error: Error) => ({ error: error.message }))));
     };
     const route = `${base.replaceAll(".", "\\.")}/manager-service-authority`;

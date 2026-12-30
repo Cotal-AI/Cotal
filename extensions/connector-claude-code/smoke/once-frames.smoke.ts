@@ -1,8 +1,8 @@
 /**
  * A ONCE TASK ON THE CLAUDE CODE HOOK FRAMES.
  *
- * A once task is handed to the session at most once. `UserPromptSubmit`, `SessionStart` and
- * main-agent `PreToolUse` can carry the task. The hook claims it once the frame's text is fixed and
+ * A once task is handed to the session at most once. `UserPromptSubmit`, `SessionStart` in an open
+ * turn and main-agent `PreToolUse` can carry the task. The hook claims it once the frame's text is fixed and
  * confirms it only on the relay's receipt that the frame reached Claude. Every other end
  * seals it and reports it: an undelivered frame, a relay with no handoff receipt, and a turn or
  * session that ends before the verdict. A task that cannot ride the frame is left unclaimed, and so
@@ -103,18 +103,30 @@ console.log("\n2. the budget: the task comes first, and what does not fit beside
 {
   const big = await seat();
   const card = "c".repeat(HOOK_CONTEXT_CHARS - 200);
-  const claude = createClaudeHandle({ orientation: async () => card });
+  const claude = createClaudeHandle({ orientation: async () => card, initial: { turnOpen: true } });
   const ev = frame("SessionStart");
   const text = contextOf(await claude.handle(big.agent, ev));
   check("a card that does not fit beside the task is left out of the frame, and the task rides it within the cap",
     TASK.test(text) && !text.includes("ccccc") && text.length <= HOOK_CONTEXT_CHARS && big.state() === "claimed", { length: text.length });
   claude.onReply(ev, true, true);
   const small = await seat();
-  const withCard = createClaudeHandle({ orientation: async () => "the orientation card" });
+  const withCard = createClaudeHandle({ orientation: async () => "the orientation card", initial: { turnOpen: true } });
   const ev2 = frame("SessionStart");
   const text2 = contextOf(await withCard.handle(small.agent, ev2));
   check("...and one that fits rides before it", text2.startsWith("the orientation card") && TASK.test(text2), text2.slice(0, 120));
   withCard.onReply(ev2, true, true);
+  // Nothing would act on the task before a turn, so a session that only starts does not get it.
+  const fresh = await seat();
+  const starting = createClaudeHandle({ orientation: async () => "the orientation card" });
+  const ev6 = frame("SessionStart");
+  const text6 = contextOf(await starting.handle(fresh.agent, ev6));
+  starting.onReply(ev6, true, true);
+  check("a session start outside a turn carries the card and leaves the task unclaimed", text6.startsWith("the orientation card") && !TASK.test(text6) && fresh.state() === "pending", { text6: text6.slice(0, 200), state: fresh.state() });
+  const ev7 = frame("UserPromptSubmit");
+  const text7 = contextOf(await starting.handle(fresh.agent, ev7));
+  starting.onReply(ev7, true, true);
+  await tick();
+  check("...and the first prompt hands it over", TASK.test(text7) && fresh.state() === "confirmed" && fresh.reports.length === 0, { state: fresh.state(), reports: fresh.reports });
   const huge = await seat("p".repeat(HOOK_CONTEXT_CHARS));
   const plain = createClaudeHandle();
   const ev3 = frame("UserPromptSubmit");
@@ -183,7 +195,7 @@ console.log("\n4. a terminal that arrives while a frame is still being built kee
   const frames = [
     { label: "a SessionStart frame awaiting its orientation card", build: (_s: Awaited<ReturnType<typeof seat>>) => {
       const h = hold();
-      return { claude: createClaudeHandle({ orientation: async () => { await h.p; return "card"; } }), ev: frame("SessionStart"), release: h.release };
+      return { claude: createClaudeHandle({ orientation: async () => { await h.p; return "card"; }, initial: { turnOpen: true } }), ev: frame("SessionStart"), release: h.release };
     } },
     ...["UserPromptSubmit", "PreToolUse"].map((event) => ({ label: `a ${event} frame awaiting its presence write`, build: (s: Awaited<ReturnType<typeof seat>>) => {
       const h = hold();
@@ -254,7 +266,7 @@ console.log("\n6. the wake: a task pulled into a live channel is announced as a 
   check("...and once the frame carried it, a wake with nothing waiting sends no notice", TASK.test(text) && s.state() === "confirmed" && notices.length === 1, notices);
 }
 
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 31;
 const ran = pass + fail;
 console.log(`\nonce-frames.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

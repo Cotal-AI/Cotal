@@ -106,7 +106,7 @@ test("an update waits for what is running and holds back reads nobody asked for"
   assert.equal(it.sent("status").length, 1, "the read goes out once the update let go");
 });
 
-test("an update doesn't wait for a plain list of agent apps, which it ends itself, and waits for the person's own check", async context => {
+test("an update doesn't wait for a list of agent apps, which it ends itself", async context => {
   const it = stage(context), { bridge } = it.app;
   it.replies["agent-apps"] = undefined;
   void bridge.request({ op: "agent-apps" });
@@ -114,13 +114,6 @@ test("an update doesn't wait for a plain list of agent apps, which it ends itsel
   void bridge.quiet().then(() => { quiet++; });
   await settle();
   assert.equal(quiet, 1);
-  void bridge.request({ op: "agent-apps", refresh: true });
-  void bridge.quiet().then(() => { quiet++; });
-  await settle();
-  assert.equal(quiet, 1);
-  it.last("agent-apps").answer({ management: "service", apps: [] });
-  await settle();
-  assert.equal(quiet, 2);
 });
 
 test("an update waits 30 seconds at most", async context => {

@@ -7,12 +7,13 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  commitSiblingIssuance, createSpaceAuth, credentialIdOf, credsClaims, EpEnvelopeError, epAuthBucket,
+  commitSiblingIssuance, createSpaceAuth, credentialIdOf, credsClaims, EpEnvelopeError, epAuthBucket, GovernanceSlotCasLost,
   endpointRegistrationBarrier, eprepairKey, isReachable, mintCreds, mintLifecycleUid, newIdentity, parseEndpointRepairCursor,
   RECORD_KINDS, recordsBucket, recordStatusKey, remoteManagerActors, serverConfig, serveIssuanceGateKv, setupSpaceStreams, standaloneConnectOpts,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { registerRemoteManagerAuthority } from "../dist/index.js";
+import { registerAfterContention } from "../dist/registration-contention.js";
 
 const suite = createSuite();
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}registration-maintenance-`));
@@ -132,6 +133,51 @@ try {
   } finally {
     Kvm.prototype.open = open;
   }
+
+  // The prepare credential ends while another registration is in flight.
+  const [slow, waiting] = await Promise.all(pair.map(({ owner }) => registrationFixture({ owner, instanceId: mintLifecycleUid() })));
+  const waitingIdentity = newIdentity(), waitingActor = remoteManagerActors(waiting!.instanceId).executor;
+  const waitingCreds = (ttl: number) => mintCreds(auth, waitingIdentity, "remote-manager", {
+    principal: { owner: waiting!.owner, actor: waitingActor }, remoteManager: { instanceId: waiting!.instanceId, owner: waiting!.owner, actor: waitingActor }, expiresInSeconds: ttl,
+  });
+  let slowReads = 0, slowOpened = false, slowHolds!: () => void, signedInAgain = 0;
+  const slowHeld = new Promise<void>(resolve => { slowHolds = resolve; });
+  let letSlowGoOn!: () => void;
+  const slowMayGoOn = new Promise<void>(resolve => { letSlowGoOn = resolve; });
+  Kvm.prototype.open = async function (this: Kvm, ...args: Parameters<typeof open>) {
+    const kv = await open.apply(this, args);
+    if (args[0] !== recordsBucket(space) || slowOpened) return kv;
+    slowOpened = true;
+    const get = kv.get.bind(kv);
+    kv.get = async (...query) => {
+      if (query[0] === "govern.manager" && ++slowReads === 2) { slowHolds(); await slowMayGoOn; }
+      return get(...query);
+    };
+    return kv;
+  };
+  try {
+    const slowRun = registerRemoteManagerAuthority(slow!);
+    await slowHeld;
+    const brief = await waitingCreds(5);
+    const ends = await Promise.allSettled([slowRun, registerRemoteManagerAuthority({ ...waiting!, prepareCreds: brief,
+      refreshPrepareCreds: async () => { signedInAgain++; setTimeout(letSlowGoOn, 1_500); return waitingCreds(120); } }).finally(letSlowGoOn)]);
+    suite.check("a prepare credential that ends while another registration is in flight is renewed, and the Manager registers after it",
+      ends.every(end => end.status === "fulfilled") && signedInAgain === 1,
+      { ends: ends.map(end => end.status === "rejected" ? String(end.reason) : end.status), signedInAgain });
+  } finally {
+    letSlowGoOn();
+    Kvm.prototype.open = open;
+  }
+
+  // The longest random wait would pass the end of the budget: the last try comes at its end.
+  const random = Math.random, began = Date.now();
+  Math.random = () => 0.999;
+  let tries = 0;
+  try {
+    const answer = await registerAfterContention(async () => { tries++; if (Date.now() - began < 1_900) throw new GovernanceSlotCasLost("manager"); return "registered"; }, began + 2_000)
+      .catch((error: unknown) => String(error));
+    suite.check("a wait that would pass the end of the budget is cut, so the last try uses all of it", answer === "registered", { answer, tries, ms: Date.now() - began });
+  } finally { Math.random = random; }
 
   const statusRaceId = mintLifecycleUid();
   const statusRaceActors = remoteManagerActors(statusRaceId);

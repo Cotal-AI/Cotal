@@ -1,9 +1,8 @@
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { assertAdmittedSubscribe, chatStream, chatSubject, hasStoredOrigin, isConsumerNotFound, subjectMatches, waitConsumerConfig, waitConsumerName, type RunAdmissionView } from "@cotal-ai/core";
+import { assertAdmittedSubscribe, chatStream, chatSubject, hasStoredOrigin, isConsumerNotFound, subjectMatches, throughOutages, waitConsumerConfig, waitConsumerName, type RunAdmissionView } from "@cotal-ai/core";
 import { RunScopeAuthority, RunScopeDenied, WaitReceipts, type WaitReceipt } from "./run-scope-authority.js";
 import { Cancelled } from "@cotal-ai/lang";
-import { throughOutages } from "./broker-away.js";
 
 interface RunWaitMessage {
   readonly sequence: number;

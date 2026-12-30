@@ -2,10 +2,11 @@
  *  `goalFollowRefusal`, shared by `endpoint-invoke` and the browser entry. Moved unchanged from
  *  `endpoint-invoke.ts`; the store fetch, recompile and split repair stay there. */
 import { base64url } from "./base64url.js";
-import type { NatsConnection, Subscription } from "@nats-io/transport-node";
+import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import { tracksServiceReplies, withServiceReplyTracking } from "./endpoint-service-replies.js";
-import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish-denial.js";
+import { BROKER_REFUSAL_CAUSE, isPermissionViolation, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
+import { carriesStoredReplyProvenance } from "./endpoint-provenance.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { RegistryForm } from "./registry-contract.js";
 import { MANAGER_SKILL_COMMANDS } from "./manager-skill-commands.js";
@@ -77,9 +78,16 @@ export interface ResolvedService {
 
 export class BrokerDescribeRefusal extends EpEnvelopeError {}
 export class DescribeNoResponders extends EpEnvelopeError {
-  constructor(readonly endpoint: string) {
-    super("unavailable", `no describe responder for ${endpoint}`, undefined, "not-executed");
+  constructor(readonly endpoint: string, rail: string) {
+    super("unavailable", `no describe responder for ${endpoint}`, [{ kind: EP_UNANSWERED, endpoint, command: "describe", rail }], "not-executed");
   }
+}
+
+const describeSentinelReadRefusals = new WeakSet<Error>();
+
+/** The optional exact sentinel read handles its own refusal by preserving the normal describe wait. */
+export function ownsDescribeSentinelReadRefusal(error: Error): boolean {
+  return describeSentinelReadRefusals.has(error);
 }
 
 export interface DescribeOptions {
@@ -88,6 +96,8 @@ export interface DescribeOptions {
   classInstanceId?: string;
   minEpoch?: number;
   signal?: AbortSignal;
+  /** `true` reports the first broker absence. `at-deadline` requires a report for every attempt. */
+  reportNoResponders?: boolean | "at-deadline";
 }
 
 /**
@@ -108,7 +118,7 @@ export async function describeEndpoint(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: DescribeOptions & { reportNoResponders?: boolean } = {},
+  opts: DescribeOptions = {},
 ): Promise<AttributedDescribe> {
   opts.signal?.throwIfAborted();
   if (opts.classInstanceId !== undefined) {
@@ -135,12 +145,18 @@ export async function describeEndpoint(
     replyExpected: true, deadlineMs, from: { id: `${caller.owner}.${caller.actor}`, name: caller.actor },
   };
   let sub: Subscription | undefined;
+  let sentinelSub: Subscription | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let published = 0;
+  let absent = 0;
+  let sentinelReadRefused = false;
   let denialWatch: { denied: Promise<never>; release(): void } | undefined;
   let onAbort: (() => void) | undefined;
   const startedAt = performance.now();
-  const unanswered = (ms: number) => new EpEnvelopeError("deadline-exceeded", `no describe reply from ${endpoint}${opts.instanceId !== undefined ? ` instance ${opts.instanceId}` : opts.classInstanceId !== undefined ? ` class responder ${opts.classInstanceId}` : ""} within ${ms}ms on the ${rail} rail`, [{ kind: EP_UNANSWERED, endpoint, command: "describe", rail }]);
+  const allAbsent = () => !sentinelReadRefused && published > 0 && absent === published;
+  const unanswered = (ms: number) => allAbsent() ? new DescribeNoResponders(endpoint, rail)
+    : new EpEnvelopeError("deadline-exceeded", `no describe reply from ${endpoint}${opts.instanceId !== undefined ? ` instance ${opts.instanceId}` : opts.classInstanceId !== undefined ? ` class responder ${opts.classInstanceId}` : ""} within ${ms}ms on the ${rail} rail`, [{ kind: EP_UNANSWERED, endpoint, command: "describe", rail }]);
   const cancelled = new Promise<never>((_, reject) => {
     onAbort = () => reject(opts.signal?.reason?.name === "TimeoutError"
       ? unanswered(Math.round(performance.now() - startedAt))
@@ -154,14 +170,27 @@ export async function describeEndpoint(
     denialWatch = openPublishDenialWatch(nc, subject, () => new BrokerDescribeRefusal("permission-denied",
       `the describe for ${endpoint} was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${subject}"${opts.instanceId !== undefined ? ` (the instance rail for ${opts.instanceId}: an instance-addressed call needs a credential minted with that instance, not a class-rail one)` : ""}. The responder may be perfectly healthy; ${BROKER_REFUSAL_CAUSE}`, undefined, "not-executed"), "describe");
     const got = new Promise<{ body: Record<string, unknown>; responder: { instanceId: string; epoch: number } }>((resolve, reject) => {
-      // NATS delivers a no-responders frame to one matching subscription on this connection.
+      // The exact SUB checks the caller's right. NATS sends its refusal before the 503 for
+      // the subsequent PUB, even if a matching wildcard SUB can still receive that 503.
+      const readSentinel = (msg: Msg) => {
+        if (sentinelReadRefused || carriesStoredReplyProvenance(msg) || !isNoRespondersMsg(msg)) return;
+        // Core NATS returns one report to one matching SUB on the publishing connection.
+        absent++;
+        if (opts.reportNoResponders === true) reject(new DescribeNoResponders(endpoint, rail));
+      };
+      if (sentinel !== undefined) sentinelSub = nc.subscribe(sentinel, {
+        callback: (err, msg) => {
+          if (err) {
+            sentinelReadRefused = true;
+            if (isPermissionViolation(err) && err.operation === "subscription" && err.subject === sentinel)
+              describeSentinelReadRefusals.add(err);
+          } else if (msg.subject === sentinel) readSentinel(msg);
+        },
+      });
       sub = nc.subscribe(replySubjectFor(space, caller, n), {
         callback: (err, msg) => {
           if (err) { reject(new EpEnvelopeError("unavailable", `describe reply subscription failed: ${err.message}`)); return; }
-          if (sentinel !== undefined && msg.subject === sentinel) {
-            if (isNoRespondersMsg(msg)) reject(new DescribeNoResponders(endpoint));
-            return;
-          }
+          if (msg.subject === sentinel) { readSentinel(msg); return; }
           // The serve grant pins the responder triple. Check the endpoint and request nonce
           // on the reply subject before reading its body (§13.2).
           const parsed = parseEpSubject(msg.subject);
@@ -181,7 +210,11 @@ export async function describeEndpoint(
         },
       });
       const request = enc.encode(JSON.stringify(env));
-      const publish = () => sentinel === undefined ? nc.publish(subject, request) : nc.publish(subject, request, { reply: sentinel });
+      const publish = () => {
+        published++;
+        if (sentinel === undefined) nc.publish(subject, request);
+        else nc.publish(subject, request, { reply: sentinel });
+      };
       publish();
       // The first publish may precede the responder's subscription during startup. Re-publish the
       // SAME read-only describe under the SAME request binding until one answer wins or the original
@@ -199,9 +232,9 @@ export async function describeEndpoint(
         retryTimer = setTimeout(republish, gapMs);
       };
       retryTimer = setTimeout(republish, gapMs);
+      timer = setTimeout(() => reject(unanswered(deadlineMs)), deadlineMs);
     });
-    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(unanswered(deadlineMs)), deadlineMs); });
-    const { body: reply, responder } = await Promise.race([got, timeout, denialWatch.denied, cancelled]);
+    const { body: reply, responder } = await Promise.race([got, denialWatch.denied, cancelled]);
     if (reply.ok !== true) {
       // A responder ANSWERED with a refusal: it is rethrown under the responder's own code (which
       // may be `unavailable`) and deliberately without the EP_UNANSWERED marker the deadline above
@@ -211,6 +244,7 @@ export async function describeEndpoint(
     }
     return { answer: reply.data as unknown as DescribeAnswer, responder };
   } finally {
+    sentinelSub?.unsubscribe();
     sub?.unsubscribe();
     if (timer !== undefined) clearTimeout(timer);
     if (retryTimer !== undefined) clearTimeout(retryTimer);

@@ -1,5 +1,48 @@
 # @cotal-ai/connector-hermes
 
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- 2ef253e: A Hermes chat you connected with `cotal_connect` shows as working while it runs a turn, in a space whose settings publish the turns of connected chats. A turn the model provider refused shows why in the roster until the next one starts. Until now it always showed as idle. Restart the Hermes gateway after `cotal update` to load the new plugin.
+- 53c29bf: A workflow step, or a prompt from the owner, that reaches a Hermes agent while its gateway is still starting stays open until Hermes has worked on it. Hermes puts such a turn aside, reports it as finished, and runs it once it is up. The step ended as `blocked` at that first report, with "Hermes ended the turn without asking its model.", and the agent then did the work with no step to report it to.
+- 3ce0d4c: A Hermes agent now gets its workflow steps. Each step runs in the agent's operator chat and ends with that turn: `done` when the turn succeeded, or `blocked` with the reason. Until now the model never saw a step, and the step ended at its deadline.
+  
+  A Hermes agent is shown as idle once none of its chats has a turn in progress. The end of one chat's turn used to show it as idle while another chat was still working. A gateway reconnect or a newly started chat can still show it as idle for a moment.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 7d84acc: A managed Hermes agent starts on Hermes 0.21 too. Hermes 0.21.5 refused its gateway because it expects one gateway per computer.
+- 8cea5cb: A Hermes agent shows why its model provider refuses it. The roster names the cause, such as `auth`, `billing` or `rate_limit`, until the model answers again, and a workflow step whose turn failed this way ends as blocked instead of done. Hermes's own background review of a chat no longer shows the agent as working and no longer ends the step of a workflow that runs meanwhile.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
 ## 0.248.0
 
 No changes in this release.

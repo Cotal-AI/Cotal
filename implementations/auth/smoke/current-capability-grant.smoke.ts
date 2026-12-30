@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,11 +6,14 @@ import {
   epRequestSubject, mintAcceptedToken, mintGeneration, mintLifecycleUid, parseEpSubject, subjectMatches,
   type EpCaller, type EpRoute, type EpTarget, type IssuedCaller,
 } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
 import { actorLedgerDir, grantActor, grantManagedActor, ledgerRowFilename, revokeActor, revokeManagedActorIf, type ActorKind } from "../src/ledger.js";
 import { calloutPermissions } from "../src/permissions.js";
 import type { UserTokenView, ValidatedUserToken } from "../src/token.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const dir = mkdtempSync(join(tmpdir(), "cotal-current-grant-"));
 const space = "demo", owner = `u_${"a".repeat(26)}`;
 const instanceId = mintLifecycleUid(), personUid = mintLifecycleUid(), agentUid = mintLifecycleUid();
@@ -166,3 +169,4 @@ try {
   rmSync(dir, { recursive: true, force: true });
 }
 console.log("current capability grant: person, agent, parent, lifecycle, deletion, unreadable and mint comparison cells passed");
+emitSentinel({ passed: counted.cells(), failed: 0 });

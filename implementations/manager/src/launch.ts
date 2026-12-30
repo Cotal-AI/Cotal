@@ -1,9 +1,10 @@
-import { readFileSync, writeFileSync, lstatSync, renameSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync, lstatSync, renameSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
-import { assertDerivedOwnerToken, assertValidChannel, assertValidName, ensureDirNoSymlink, isConcreteChannel, realDirNoSymlink, unlinkFileNoFollow, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, assertValidName, ensureDirNoSymlink, heldFileCapability, isConcreteChannel, realDirNoSymlink, unlinkFileNoFollow, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
+import type { InlineOpenCodePermission } from "./inline-opencode-permission.js";
 
 /**
  * Load + materialize a resolved launch spec for `supervise --launch`.
@@ -41,6 +42,10 @@ const LaunchAgentSchema = z.strictObject({
   prompt: z.string().min(1).optional(),
   events: z.boolean().optional(),
   capabilities: z.array(z.string().regex(/^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$/, "capability must be a safe token, optionally role-namespaced (role:<r>)")).optional(),
+  filesFromStarter: z.string().refine(
+    (uid) => { try { assertLifecycleToken(uid); return true; } catch { return false; } },
+    "filesFromStarter must be the lifecycle of the grant that the file permission is from",
+  ).optional(),
   subscribe: z.array(z.string()),
   allowSubscribe: z.array(z.string()),
   allowPublish: z.array(z.string()),
@@ -74,6 +79,8 @@ export function parseLaunchSpec(json: unknown, label: string, local = false): Me
   for (const a of r.data.agents) {
     if (!local && (a.skills !== undefined || a.operatingModel !== undefined))
       throw new Error(`${label}: the remote launch contract does not carry skills or operatingModel (${a.name}); use a local launch file`);
+    if (a.filesFromStarter !== undefined && (!local || r.data.owner === undefined || heldFileCapability(a.capabilities ?? []) === undefined))
+      throw new Error(`${label}: filesFromStarter (${a.name}) belongs only in a local launch file that names its owner, beside the file permission it is about`);
     assertValidName(a.name); // names the transient file → must be safe
     validateLaunchPolicy(a); // don't let --launch be a looser second manifest format
   }
@@ -185,6 +192,11 @@ export function materializePersona(root: string, runId: string, a: MeshLaunchAge
   return path;
 }
 
+/** Whether launch `runId` already asked for agent `name`: {@link materializePersona} wrote its file before. */
+export function personaMaterialized(root: string, runId: string, name: string): boolean {
+  return existsSync(join(root, ".cotal", "run", runId, "agents", `${name}.md`));
+}
+
 /** The snapshots unsaved inline personas launch from (SPEC 13.7). No spawn may name a file here. */
 export function inlinePersonaDir(root: string): string {
   return join(root, ".cotal", "run", "inline");
@@ -196,42 +208,56 @@ export function inlineSnapshotPath(root: string, lifecycleUid: string): string {
   return join(inlinePersonaDir(root), `${lifecycleUid}.md`);
 }
 
-/** Write the snapshot an unsaved inline persona launches from, create-only and 0600, and return its
- *  path. Like {@link materializePersona} it carries only what a connector reads, after a generated
+/** The permission modes of Claude Code that a stopped agent can be started in again. */
+export const CLAUDE_PERMISSION_MODES = ["default", "acceptEdits", "auto", "bypassPermissions"] as const;
+export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
+
+/** The file that says one lifecycle was started in `mode` (claude-permission-mode.ts), beside its snapshot. */
+export function claudePermissionModePath(root: string, lifecycleUid: string, mode: ClaudePermissionMode): string {
+  return join(inlinePersonaDir(root), `${lifecycleUid}.claude-permission-mode.${mode}`);
+}
+
+/** Write the private, create-only inline snapshot and return the path and digest of the bytes written.
+ *  Like {@link materializePersona} it carries only what a connector reads, after a generated
  *  artifact header, and never an access field: the grant comes from the spawn. The body follows the
  *  frontmatter, so a body that starts with `---` reads back as body. */
 export function writeInlineSnapshot(
   root: string,
   lifecycleUid: string,
-  p: { name: string; role?: string; model?: string; variant?: string; description?: string; tags?: string[]; body?: string },
-): string {
+  p: { name: string; role?: string; model?: string; variant?: string; description?: string; tags?: string[]; body?: string; permission?: InlineOpenCodePermission },
+): { path: string; sha256: string } {
   const dir = ensureDirNoSymlink(root, ".cotal", "run", "inline");
   const path = resolve(dir, `${lifecycleUid}.md`);
   if (dirname(path) !== dir) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
   // The catalog writer's serializer, so every string the record accepted reads back as itself.
-  const fm: Record<string, string | string[]> = { name: p.name };
+  const fm: Record<string, string | string[] | { permission: InlineOpenCodePermission }> = { name: p.name };
   if (p.role) fm.role = p.role;
   if (p.model) fm.model = p.model;
   if (p.variant) fm.variant = p.variant;
   if (p.description) fm.description = p.description;
   if (p.tags?.length) fm.tags = p.tags;
+  if (p.permission) fm.launchOptions = { permission: p.permission };
   const header = `<!-- Generated runtime artifact: the inline persona of lifecycle ${lifecycleUid}, written by its spawn. Do NOT edit - the seat refuses a changed snapshot on restart, and the file is deleted when the seat retires. It is not a reusable persona and carries no access authority. -->`;
   const body = p.body ? `${p.body.trim()}\n` : "";
   // Create-only (`wx` never follows a link planted at the path): the uid is fresh, so a file already
   // there is not this spawn's to replace.
-  writeFileSync(path, `---\n${stringifyYaml(fm, { lineWidth: 0 }).trimEnd()}\n---\n${header}\n\n${body}`, { mode: 0o600, flag: "wx" });
-  return path;
+  const text = `---\n${stringifyYaml(fm, { lineWidth: 0 }).trimEnd()}\n---\n${header}\n\n${body}`;
+  writeFileSync(path, text, { mode: 0o600, flag: "wx" });
+  return { path, sha256: createHash("sha256").update(text).digest("hex") };
 }
 
-/** Remove one lifecycle's snapshot without following a link: `.cotal/run/inline` must be a real
- *  directory chain and the snapshot a regular file, as the run tree's other destructive callers
- *  require. A snapshot that is not there counts as removed; anything refused or not removed throws. */
+/** Remove one lifecycle's snapshot and the file of its start mode without following a link:
+ *  `.cotal/run/inline` must be a real directory chain and each of them a regular file, as the run tree's
+ *  other destructive callers require. One that is not there counts as removed; anything refused or not
+ *  removed throws. */
 export function removeInlineSnapshot(root: string, lifecycleUid: string): void {
   const dir = realDirNoSymlink(root, ".cotal", "run", "inline");
   if (!dir) return;
-  const path = resolve(dir, `${lifecycleUid}.md`);
-  if (dirname(path) !== resolve(dir)) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
-  unlinkFileNoFollow(path);
+  for (const file of [inlineSnapshotPath(root, lifecycleUid), ...CLAUDE_PERMISSION_MODES.map((mode) => claudePermissionModePath(root, lifecycleUid, mode))]) {
+    const path = resolve(file);
+    if (dirname(path) !== resolve(dir)) throw new Error(`unsafe lifecycle uid "${lifecycleUid}" - snapshot path escapes ${dir}`);
+    unlinkFileNoFollow(path);
+  }
 }
 
 /** Build the manager spawn opts for a launch agent: identity/role/model/variant + the resolved object

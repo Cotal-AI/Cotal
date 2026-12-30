@@ -174,7 +174,7 @@ async function cell(name: string, body: (ck: Ck) => void): Promise<void> {
   }
 }
 
-const started = { started: true }, forbid = { forbidWrite: true };
+const started = { start: { changeId: hex(900) } }, forbid = { forbidWrite: true };
 const sessionOf = (owner: string): MembershipProfile => ({ kind: "chat-session", row: { owner } });
 const personOf = (person: string): MembershipProfile => ({ kind: "person", person });
 const firstLinkOf = (owner: string): MembershipProfile => ({ kind: "pending-first-link", journal: { owner } });
@@ -477,7 +477,7 @@ function twoUnresolvedEndsCell(ck: Ck) {
 
 function unresolvedIntentCell(ck: Ck) {
   const endId = hex(90);
-  const end = landed(setStartedMark(unresolvedEnd(90, agentRef(D))));
+  const end = landed(setStartedMark(unresolvedEnd(90, agentRef(D)), hex(900)));
   const open = openedOn(headOf(activeMembers, cutOf()), endRequest(90, N, [agentRef(U)], [agentRef(D)]));
   const d: FenceSubject = { kind: "agent", record: { agentUid: D, owner: M }, chain: chainRecord(D, []) };
   const unresolved = fencedRead(open, d);

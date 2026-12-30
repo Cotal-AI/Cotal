@@ -895,6 +895,9 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.isInFlight(id);
   }
 
+  /** The role requests among `ids` belong to the running turn from here on: {@link AgentInbox.carryRequests}. */
+  carryRequests(ids: readonly string[], holds: () => boolean): string[] { return this.inboxState.carryRequests(ids, holds); }
+
   /** One frame's verdict is in (either way). The id is ordinary backlog again only once EVERY frame
    *  holding it has reported — a release from one must not speak for another still in flight. */
   releaseInFlight(ids: readonly string[]): void {
@@ -1087,10 +1090,14 @@ export class MeshAgent extends EventEmitter {
   }
 
   /** The channels of a `recallAmbient` result a reader has not been warned about yet this focus
-   *  episode, marking them warned. Only a caller about to render the warning calls this; see
-   *  {@link AgentInbox.takeUnshownDropped}. */
-  takeUnshownDropped(channels: readonly string[]): string[] {
-    return this.inboxState.takeUnshownDropped(channels);
+   *  episode; see {@link AgentInbox.unshownDropped}. */
+  unshownDropped(channels: readonly string[]): string[] {
+    return this.inboxState.unshownDropped(channels);
+  }
+
+  /** The reader was warned about these channels; see {@link AgentInbox.noteDroppedShown}. */
+  noteDroppedShown(channels: readonly string[]): void {
+    this.inboxState.noteDroppedShown(channels);
   }
 
   /** The live holders of `role` on a fresh roster read, or undefined when the read failed. */
@@ -1401,7 +1408,7 @@ export class MeshAgent extends EventEmitter {
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }
   answersQuestion(item: InboxItem): boolean { return this.messaging.answersQuestion(item); }
   private noteDirected(item: InboxItem): void { return this.messaging.noteDirected(item); }
-  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> { return this.messaging.send(text, channel, mentions); }
+  async send(text: string, channel?: string, mentions?: string[], replyTo?: string): Promise<CotalMessage> { return this.messaging.send(text, channel, mentions, replyTo); }
   async sendChatParts(channel: string, text: string, parts: Part[]): Promise<number> { return this.messaging.sendChatParts(channel, text, parts); }
   async describeSendChannel(channel: string): Promise<{ known: boolean; hints: string[]; unchecked?: string }> { return this.messaging.describeSendChannel(channel); }
   async anycast(role: string, text: string): Promise<{
@@ -1454,7 +1461,7 @@ export class MeshAgent extends EventEmitter {
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
-  commitSurfacedTurns(goalIds: readonly string[]): void { return this.turns.commitSurfacedTurns(goalIds); }
+  commitSurfacedTurns(goalIds: readonly string[], opts?: { endsApart?: true }): void { return this.turns.commitSurfacedTurns(goalIds, opts); }
   unsurfaceTurns(goalIds: readonly string[]): void { return this.turns.unsurfaceTurns(goalIds); }
   releaseTurns(goalIds: readonly string[]): void { return this.turns.releaseTurns(goalIds); }
   noteTurnsDispatched(goalIds: readonly string[]): void { return this.turns.noteTurnsDispatched(goalIds); }
@@ -1471,14 +1478,15 @@ export class MeshAgent extends EventEmitter {
     activeTurns: () => this.activeTurns,
     config: () => this.config,
     presence: () => this.logicPort.presence,
-    log: (...args) => this.log(...args),
     requireConnected: (...args) => this.requireConnected(...args),
-    yieldTurn: (...args) => this.yieldTurn(...args),
+    endTurn: (...args) => this.turns.endTurn(...args),
   });
   private inOrder(write: () => Promise<void>, forDeparture = false): Promise<void> { return this.presence.inOrder(write, forDeparture); }
   abandonPresenceWrites(): void { return this.presence.abandonPresenceWrites(); }
-  async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> { return this.presence.setStatus(status, activity, failure); }
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns?: readonly string[]): Promise<void> { return this.presence.setStatus(status, activity, failure, turns); }
+  shownTurns(): string[] { return this.presence.shownTurns(); }
   async resetStatus(status: PresenceStatus, activity?: string): Promise<void> { return this.presence.resetStatus(status, activity); }
+  endRunTurns(goalIds: readonly string[], failure?: string): void { return this.presence.endRunTurns(goalIds, failure); }
   async setActivity(activity: string): Promise<void> { return this.presence.setActivity(activity); }
   async setCondition(condition: PresenceCondition | null): Promise<void> { return this.presence.setCondition(condition); }
   async setCardMeta(changes: Readonly<Record<string, string | Readonly<Record<string, string>> | undefined>>): Promise<void> { return this.presence.setCardMeta(changes); }

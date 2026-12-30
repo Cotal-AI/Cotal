@@ -63,12 +63,13 @@ try {
     const between = await source.read(first.cursor);
     await rm(path);
     const waiting = await source.read(between.cursor);
-    assert.equal(waiting.cursor, between.cursor);
+    assert.equal(waiting.cursor, source.anchor());
     assert.equal(waiting.records.length, 1);
     assert(waiting.records[0]?.value.journal_fold);
+    assert.deepEqual(await source.read(waiting.cursor), { cursor: waiting.cursor, records: [] });
     await writeFile(path, line({ append_messages: [result] }));
     const resumed = await source.read(waiting.cursor);
-    assert(resumed.records.some(r => r.value.journal_fold));
+    assert.equal(resumed.records.length, 1, "the gap is marked once");
     assert.equal(resumed.records.at(-1)?.value.append_messages?.[0]?.content?.[0]?.tool_use_id, "call-1");
   });
   await check("restart restores open tool observations without manufacturing a gap", async () => {
@@ -170,8 +171,10 @@ try {
     try {
       const waiting = await source.read(first.cursor);
       assert(rotated);
-      assert.equal(waiting.cursor, first.cursor);
+      assert.equal(waiting.records.length, 1);
       assert(waiting.records[0]?.value.journal_fold);
+      const next = await source.read(waiting.cursor);
+      assert.equal(next.records.at(-1)?.value.append_messages?.[0]?.content?.[0]?.tool_use_id, "call-1");
     } finally {
       JsonlFileSource.prototype.read = original;
     }

@@ -179,7 +179,7 @@ export interface ManagerOptions {
    *  {@link ManagerSessionPlaneDeps.maxSessions} carries the per-caller-scoping residual. */
   maxSessions?: number;
   /** Total managed, reserved and cooling slots. Defaults to 50. */
-  maxAgents?: number; maxAgentsWarning?: string; maxAgentsReady?: () => boolean;
+  maxAgents?: number; maxAgentsWarning?: string; maxAgentsReady?: () => boolean; waitingStarts?: ManagerConfig["waitingStarts"];
   /** Live seats for one owner, independent of the host ceiling. Defaults to unlimited. */
   seatCap?: SeatCap;
   /** Stop once the manager has been idle for `afterMs`: it holds no seat, no spawn or control call
@@ -619,11 +619,12 @@ export class Manager {
       managerInstanceId: () => this.managerInstanceId,
       execution: this.execution,
       executionRefusal: this.executionRefusal(),
-      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone,
+      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone, stopping: () => this.leaseStopping,
       readinessTimeoutMs: () => this.config.readinessTimeoutMs,
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
       lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
+      sleepRefusal: (seat) => this.sleepComponent.turnRefusal(seat),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),
@@ -674,27 +675,21 @@ export class Manager {
   private readonly servePlane = new ServePlane(this.config, servePlaneDeps(this), this.parts, this.startState);
 
   protected resolveServeTarget(t: { owner: string; actor: string }): { lifecycleUid: string; mappingRevision: number } | undefined {
-          if (this.config.remoteAuthority) {
-            const key = principalKey(t.owner, t.actor).key;
-            for (const a of this.agents.values()) if (a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-            const asleep = this.sleepComponent.findAsleepByActor(t);
-            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-            const participant = [...this.participants.values()].find((p) =>
-              p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
-            return participant ? { lifecycleUid: participant.uid, mappingRevision: 0 } : undefined;
-          }
-          if (t.owner === DEV_OWNER) {
-            for (const a of this.agents.values()) if (!a.userOwner && a.id === t.actor) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-            const asleep = this.sleepComponent.findAsleepByActor(t);
-            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-            return undefined;
-          }
-          const key = principalKey(t.owner, t.actor).key;
-          for (const a of this.agents.values()) if (a.userOwner && a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-          const asleep = this.sleepComponent.findAsleepByActor(t);
-          if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-          return undefined;
-
+    const remote = this.config.remoteAuthority;
+    const local = !remote && t.owner === DEV_OWNER;
+    const id = local ? t.actor : principalKey(t.owner, t.actor).key;
+    for (const a of this.agents.values()) {
+      if (a.id === id && (remote || local === !a.userOwner)) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
+    }
+    const asleep = this.sleepComponent.findAsleepByActor(t);
+    if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
+    if (remote) {
+      const participant = [...this.participants.values()].find((p) =>
+        p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
+      if (participant) return { lifecycleUid: participant.uid, mappingRevision: 0 };
+    }
+    const failed = this.seatStopComponent.failedExplicitStop(t.owner, t.actor);
+    return failed && { lifecycleUid: failed.lifecycleUid, mappingRevision: 0 };
   }
   protected readonly retirement = new Retirement(this.config, retirementDeps(this), this.startState);
   private readonly lease = new LeaseKeeper(this.config, leaseKeeperDeps(this), this.startState);
@@ -841,7 +836,7 @@ export class Manager {
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
     config.maxSessions = opts.maxSessions;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
-    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady;
+    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady; config.waitingStarts = opts.waitingStarts;
     this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && !this.sleepComponent.hasAny() && Object.values(this.pendingWork()).every((n) => n === 0) &&
       this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && !this.runHosting?.liveRunId, () => this.stop());
     config.remoteAuthority = opts.remoteAuthority;
@@ -970,7 +965,7 @@ export class Manager {
    *  for every later seat of that kind. The manager's own runtime is never replaced. An unknown or
    *  unreachable runtime throws, and pooled control refuses a custodial one by the same rule the
    *  constructor applied to the manager's own. */
-  protected runtimeFor(kind: string | undefined): ExecutionRuntime {
+  protected runtimeFor(kind: string | undefined, recorded = false): ExecutionRuntime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const asked = kind?.trim();
     if (!asked) return this.runtime;
@@ -979,12 +974,15 @@ export class Manager {
     if (asked === this.runtime.kind) return this.runtime;
     const cached = this.runtimes.get(asked);
     if (cached) return cached;
-    const runtime = createRuntime(asked, `cotal-${this.config.space}`);
+    const runtime = createRuntime(asked, `cotal-${this.config.space}`, undefined, recorded);
     if (this.config.pooled && isCustodialRuntime(runtime))
       throw new Error(`pooled control refuses custodial runtime "${runtime.kind}" before starting agents`);
     this.runtimes.set(runtime.kind, runtime);
     return runtime;
   }
+
+  /** The backend of a recorded seat. This manager may run on another one, so its extension is loaded first, and its program may be closed. */
+  protected async recordedRuntime(kind: string): Promise<ExecutionRuntime> { await this.loadSeatRuntime(kind); return this.runtimeFor(kind, true); }
 
   /** What a default process stop does with this manager's seats. `release` drops manager-local
    *  custody and leaves every seat running. `stop` means this runtime keeps its PTYs inside the

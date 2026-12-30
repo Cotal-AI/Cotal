@@ -84,6 +84,44 @@ If the wait expires, `cotal update --check` reports a waiting restore. The next 
 attempt or daemon start continues the restore. A damaged installation that cannot be restored still
 reports that repair is needed.
 
+### Agents that run during an update [#running-agents]
+
+After `npm install -g cotal-ai@<version>`, plain `cotal update` moves the manager of a local stack to
+the new version when no agent runs on it. An agent held asleep has no process, so it does not hold
+the update up.
+
+When agents run, `cotal update` leaves the manager on its version, names the agents and exits 1. The
+agents keep working. The manager refuses to start new agents, or to put one to sleep, until it
+restarts, because the installed connectors belong to the new version. `cotal update --self` also leaves
+such a manager as it is. It exits 0, and the manager can still start agents.
+
+On Linux you can update a stack and keep its Claude Code agents in their conversations. Do this before
+you install the new version:
+
+1. Run `cotal ps` to see which agents run.
+2. Run `cotal sleep <name>` for each of them. If it refuses an agent, it says why, and the agent keeps
+   running. Let that agent finish or stop it before you go on.
+3. Run `npm install -g cotal-ai@latest`.
+4. In the project folder of the stack, run `cotal down`, then `cotal up`. `cotal down` ends an agent that
+   is not asleep. In a terminal it lists those agents and asks first.
+5. Run `cotal wake <name>` for each agent.
+
+If you have already installed the new version, first install the version the manager runs with
+`npm install -g cotal-ai@<earlier version>`, then start with step 1. `cotal update` prints these commands
+with both versions filled in when all of this is true:
+
+- The stack was started with plain `cotal up` or `cotal team boot`, not with `cotal up -f`.
+- It runs on Linux and its agents sign in with a key on this computer. `cotal down --dry-run` then shows
+  the mode `static auth`.
+- Every running agent is a Claude Code agent in the manager's own terminal (`pty`).
+- The manager runs 0.239.0 or later, and Cotal was installed with npm.
+
+In every other case, let the agents finish their work. Then run `cotal down --with-agents` in the project
+folder and start the stack again the way you started it. This ends the agents. Agents can't sleep on an open mesh or in tmux, and Claude
+Code agents can't sleep on macOS.
+
+### Repair of a split stack
+
 On Linux and macOS, a `cotal update` that runs its reconcile pass can repair a folder an earlier
 release left split. In that state, the stack's delivery member names a process that is gone while a
 plain delivery daemon under the same folder serves. `cotal up` and `cotal down` both refuse. The

@@ -67,7 +67,8 @@ export interface McpToolDelegate {
   version: string;
   tools: readonly DelegatedToolSpec[];
   watchTools?(onChange: () => void): () => void;
-  run(name: string, args: Record<string, unknown>): Promise<ToolResult>;
+  /** `signal` aborts when the caller cancels. */
+  run(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
 }
 
 export interface DelegatedCotalMcpEndpoint extends CotalMcpEndpoint {
@@ -79,10 +80,12 @@ export interface DelegatedCotalMcpEndpoint extends CotalMcpEndpoint {
 }
 
 const CODEX_INBOX_DESCRIPTION =
-  "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
-  "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
-  "also shows the queued automatic messages without clearing anything; they still arrive " +
-  "at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo.";
+  "Pull and clear quiet-channel ambient waiting for you. In a turn that a person started, this also " +
+  "returns the queued automatic messages and clears the ones it returned; in any other turn, " +
+  "connector-managed automatic traffic stays queued. In focus mode, normal channel recall is also " +
+  "shown read-only. With peek, also shows the queued automatic messages without clearing anything; " +
+  "they still arrive at the end of your turn, except one you answer with cotal_dm and its message_id " +
+  "as replyTo.";
 
 function toMcpContent(r: ToolResult) {
   const content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[] = [{ type: "text" as const, text: r.text }];
@@ -101,8 +104,9 @@ function unboundThreadResult(thread: string | undefined): ToolResult {
   };
 }
 
-/** Build a delegating tool surface backed by a single {@link MeshAgent}. */
-export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): McpToolDelegate {
+/** Build a delegating tool surface backed by a single {@link MeshAgent}. While a turn runs that the connector did
+ *  not start, `personsTurn` returns the signal that aborts when it ends. */
+export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig, personsTurn = (): AbortSignal | undefined => undefined): McpToolDelegate {
   const visible = () => cotalToolSpecs(currentToolConfig(agent, config), "codex");
   const byName = new Map(cotalToolSpecs({ ...config, liveRightsAsk: true }, "codex", undefined, undefined, undefined, undefined, true).map((spec) => [spec.name, spec]));
   const tools = () => visible().map((spec): DelegatedToolSpec =>
@@ -117,11 +121,15 @@ export function buildCodexMcpDelegate(agent: MeshAgent, config: AgentConfig): Mc
       agent.on("capabilities-changed", onChange);
       return () => agent.off("capabilities-changed", onChange);
     },
-    async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    async run(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
       const spec = byName.get(name);
       if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
-      const input = name === "cotal_inbox" ? { ...args, scope: "pull-only" } : args;
-      return await spec.run(agent, config, input);
+      if (name !== "cotal_inbox") return await spec.run(agent, config, args, { signal });
+      // The connector hands nothing into a person's turn, so there the agent takes what waits by reading it. A read
+      // that outlives the turn clears nothing, because its reply reaches nobody and the next turn brings what waits.
+      const turn = personsTurn();
+      const ends = [signal, turn].filter((s) => s !== undefined);
+      return await spec.run(agent, config, { ...args, scope: turn ? undefined : "pull-only" }, { signal: AbortSignal.any(ends) });
     },
   };
 }
@@ -214,13 +222,13 @@ export async function startDelegatedCotalMcp(
     for (const wake of waiters) wake();
   };
 
-  const invoke = async (name: string, args: Record<string, unknown>, meta: Record<string, unknown> | undefined) => {
+  const invoke = async (name: string, args: Record<string, unknown>, meta: Record<string, unknown> | undefined, signal: AbortSignal) => {
     while (gate) await gate;
     const thread = boundThread();
     if (!thread || meta?.threadId !== thread) return toMcpContent(unboundThreadResult(thread));
     inFlight++;
     try {
-      return toMcpContent(await delegate.run(name, args));
+      return toMcpContent(await delegate.run(name, args, signal));
     } finally {
       inFlight--;
       notifyDrain();
@@ -231,7 +239,7 @@ export async function startDelegatedCotalMcp(
     server.registerTool(
       spec.name,
       { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-      async (args: Record<string, unknown>, extra) => invoke(spec.name, args, extra._meta),
+      async (args: Record<string, unknown>, extra) => invoke(spec.name, args, extra._meta, extra.signal),
     );
 
   const buildSession = (): { server: McpServer; tools: Map<string, RegisteredToolHandle> } => {

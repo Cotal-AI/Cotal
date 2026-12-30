@@ -1,5 +1,6 @@
 /** Every space of every account on this computer in one list, from the service's last status and the saved space lists. */
 import { accountSpace, computerSpaces, hostView, isSignedOutComputerAccount, launchReady, sameProvider, spacePresentation, type AccountSpace, type ComputerAccount, type ComputerSpace, type Host, type SpaceRowRefusal, type SpaceView, type SurfaceWord } from "./model";
+import { signInFile } from "./sign-in-file";
 import { ROW_COPY } from "./surface-copy";
 
 export type Status = Record<string, unknown>;
@@ -71,9 +72,12 @@ const unlisted = (status: Status): boolean => !Array.isArray(status.managers);
 /** The agent host of one space, as the service last described it. */
 export const managerOf = (status: Status | undefined, space: string): Host | undefined => status && managersOf(status).find(item => item.space === space);
 
-/** The spaces used here that stopped because the connections to the agent apps couldn't be set up. The service doesn't try that again. */
+/** The spaces used here that stopped because the connections to the agent apps couldn't be set up, or because a folder is open to other accounts.
+ *  One that an account turned on is used here before its agent host ever answered. */
 export const refusedConnectors = (status: Status | undefined): string[] => status ? managersOf(status)
-  .filter(host => host.hostingIntent !== false && host.state === "refused" && ["connector-setup-failed", "connector-generation-mismatch"].includes(String(host.startupFailure))).map(host => String(host.space)) : [];
+  .filter(host => host.state === "refused" && ["connector-setup-failed", "connector-generation-mismatch", "folder-protection"].includes(String(host.startupFailure))
+    && (host.hostingIntent !== false || accountsOf(status).some(account => account.spaces.some(row => row.space === host.space && row.desired && row.observed !== "removed on this computer"))))
+  .map(host => String(host.space)) : [];
 
 export function accountsOf(status: Status | undefined): ComputerAccount[] {
   const account = status?.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
@@ -87,6 +91,9 @@ export function accountsUnread(status: Status | undefined): string | undefined {
   const { unread } = (status?.account ?? {}) as { unread?: unknown };
   return typeof unread === "string" && unread ? unread : undefined;
 }
+
+/** Whether a sign-in could be saved here. One that meets a damaged sign-in file leads to the question about that file. */
+export const canSignIn = (status: Status | undefined): boolean => accountsUnread(status) === undefined || signInFile(status?.signInFile) !== undefined;
 
 /** The accounts on this computer. While no service runs that could name them, it is the one whose sign-in is still saved here. */
 export function accountsHere({ status, account }: { readonly status?: Status; readonly account?: { readonly idpUrl: string; readonly label?: string } }): ComputerAccount[] {
@@ -206,5 +213,6 @@ export function spaceRows(status: Status, catalog: readonly AccountSpace[], know
     if (kind === "add" || !row.gone) rows.set(space, { ...row, tried: true, ...review("check", "Check again", kind === "add" ? ADD_UNCONFIRMED : REMOVAL_UNCONFIRMED) });
   }
   for (const space of busy) if (!rows.has(space)) rows.set(space, { ...named(space), managed: false, group: "review", text: ROW_COPY.removed, works: false });
+  if (!canSignIn(status)) for (const [space, { fix, ...row }] of rows) if (fix?.action === "sign-in") rows.set(space, { ...row, text: ROW_COPY.signInLater });
   return [...rows.values()].sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
 }

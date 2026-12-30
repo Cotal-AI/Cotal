@@ -13,7 +13,7 @@ import { setFlagsFromString } from "node:v8";
 const MIN_NODE = "22.10";
 const [MIN_MAJOR, MIN_MINOR] = MIN_NODE.split(".").map(Number) as [number, number];
 
-function supportedNode(version = process.versions.node): boolean {
+export function supportedNode(version = process.versions.node): boolean {
   const parts = version.split(".");
   const major = Number.parseInt(parts[0] || "", 10);
   const minor = Number.parseInt(parts[1] || "", 10);

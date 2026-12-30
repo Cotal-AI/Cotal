@@ -175,3 +175,29 @@ test("a module that uses a name of the packing stops it", async context => {
   const { root } = runtime(context, { "dist/same-name.js": 'export { shared } from "./said-twice.js";\nexport const text = "__packedUrl", own = import.meta.url;\n' });
   await assert.rejects(packRuntime(root, {}), /same-name\.js uses a name that begins with __packed\./);
 });
+
+test("a module that passes on all names of another package stops the packing", async context => {
+  const { root } = runtime(context, { "dist/passes-on.js": 'export * from "tools";\n' });
+  await assert.rejects(packRuntime(root, {}), { message: "@cotal-ai/one/dist/passes-on.js passes on all names of tools. Write them out, or the packing loses them." });
+});
+
+test("a module that uses a name that isn't there stops the packing", async context => {
+  const { root } = runtime(context, { "dist/uses.js": 'import * as said from "./said-twice.js";\nexport const gone = () => said.gone();\n' });
+  await assert.rejects(packRuntime(root, {}), /Import "gone" will always be undefined because there is no matching export in "dist\/said-twice\.js"/);
+});
+
+test("names of another package that are written out stay, for a module beside it and for one that loads it later", async context => {
+  const { root, one } = runtime(context, {
+    "dist/asks.js": 'export { stop } from "tools";\nexport const ask = () => "asked";\n',
+    "dist/beside.js": 'import * as asks from "./asks.js";\nexport const stopped = () => asks.stop();\n',
+    "dist/index.js": 'export { stopped } from "./beside.js";\nexport const later = () => import("./asks.js");\n',
+  });
+  const tools = join(root, "node_modules/tools");
+  mkdirSync(tools);
+  writeFileSync(join(tools, "package.json"), JSON.stringify({ name: "tools", type: "module", exports: "./index.js" }));
+  writeFileSync(join(tools, "index.js"), 'export const stop = () => "stopped";\n');
+  await packRuntime(root, {});
+  const { stopped, later } = await import(pathToFileURL(join(one, "dist/index.js")).href) as { stopped(): string; later(): Promise<{ stop(): string; ask(): string }> };
+  const asks = await later();
+  assert.deepEqual([stopped(), asks.stop(), asks.ask()], ["stopped", "stopped", "asked"]);
+});

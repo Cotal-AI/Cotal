@@ -16,7 +16,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -26,6 +26,8 @@ import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKE
 import type { opencodeConnector as connectorType } from "../src/extension.js";
 import { compactOpenCode2 } from "../src/compact2.js";
 import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
+import { activeSessionsOf } from "../src/native-idle.js";
+import { openCodeLocation } from "../src/native-writes2.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { resolveOpencode2Root } from "../src/opencode2-launch.js";
@@ -64,7 +66,7 @@ async function until(predicate: () => unknown, label: string, ms = 20_000): Prom
   throw new Error(`Timed out: ${label}`);
 }
 
-// Invoke the real plugin tool on each DM, then finish the turn once the tool result comes back.
+// Invoke the real plugin tool on each DM, then finish the turn once the tool result comes back. On IDLE_PROBE_CODE, try the same tool from OpenCode's code tool.
 type ModelRequest = { model: string; messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] };
 
 function instructionContext({ messages }: ModelRequest): string {
@@ -88,14 +90,16 @@ function modelFixture(requests: ModelRequest[]) {
     const marker = /IDLE_PROBE_[A-Z]+/.exec(JSON.stringify(user ?? {}))?.[0];
     if (marker === "IDLE_PROBE_HELD") await heldGate;
     const compaction = isCompactionRequest(body);
+    const tool = marker === "IDLE_PROBE_CODE" ? "execute" : "cotal_dm";
     const reply = !compaction && marker && body.messages.at(-1)?.role === "user" &&
-      body.tools?.some((tool) => tool.function.name === "execute");
+      body.tools?.some((offered) => offered.function.name === tool);
     const system = instructionContext(body);
     const hasInstructions = system.includes(defaultSystem) && system.includes("You are connected to the Cotal mesh") &&
       system.split(personaMarker).length === 2;
     const args = JSON.stringify({ to: "observer", text: `ack ${marker}${hasInstructions && marker === "IDLE_PROBE_BEFORE" ? `: ${personaMarker}` : ""}` });
+    const code = `try { return "CODE_RAN:answered " + JSON.stringify(await tools.cotal_dm(${args})); } catch (error) { return "CODE_RAN:refused " + String(error); }`;
     const delta = reply ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${marker}`, type: "function",
-      function: { name: "execute", arguments: JSON.stringify({ code: `return await tools.cotal_dm(${args})` }) } }] }
+      function: { name: tool, arguments: tool === "execute" ? JSON.stringify({ code }) : args } }] }
       : { role: "assistant", content: compaction ? compactSummary : "done" };
     const base = { id: "chatcmpl_idle_smoke", object: "chat.completion.chunk", created: 1, model: body.model };
     const frame = (part: unknown, finish_reason: string | null) =>
@@ -161,11 +165,17 @@ async function main(): Promise<void> {
   const root = mkdtempSync(join("/var/tmp", `${SMOKE_BROKER_TOKEN}oc2-idle-`));
   const cwd = join(root, "work");
   mkdirSync(cwd);
+  // The launcher drops what OpenCode's server says once the agent is running, so this script starts OpenCode and copies its stderr to a file.
+  const logged = join(root, "logged"), serverLog = join(logged, "server.log"), loggedBin = join(logged, "opencode");
+  mkdirSync(logged);
+  writeFileSync(serverLog, "");
+  writeFileSync(loggedBin, `#!/usr/bin/env bash\nexec '${bin}' "$@" 2> >(tee -a '${serverLog}' >&2)\n`, { mode: 0o700 });
+  const serverOutput = () => readFileSync(serverLog, "utf8");
   const env = {
     PATH: process.env.PATH, HOME: root, USERPROFILE: root, TMPDIR: root, TMP: root, TEMP: root,
     XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
     XDG_CACHE_HOME: join(root, "cache"), XDG_STATE_HOME: join(root, "state"),
-    COTAL_HOME: join(root, ".cotal"), COTAL_SERVE_HEADLESS: "1", COTAL_OPENCODE_BIN: bin,
+    COTAL_HOME: join(root, ".cotal"), COTAL_SERVE_HEADLESS: "1", COTAL_OPENCODE_BIN: loggedBin,
     DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_PRINT_LOGS: "1",
     OPENCODE_SERVER_PASSWORD: "idle-smoke-password", OPENCODE_SERVER_USERNAME: "opencode",
   };
@@ -197,8 +207,9 @@ async function main(): Promise<void> {
       experimental: { location_idle_timeout: "1 second" },
       provider: { smoke: { npm: "@ai-sdk/openai-compatible", name: "Smoke", options: { baseURL: `http://127.0.0.1:${modelPort}/v1` },
         models: {
-          echo: { name: "Echo", tool_call: true, limit: { context: 16384, output: 2048 } },
-          alternate: { name: "Alternate", tool_call: true, limit: { context: 16384, output: 2048 } },
+          // The Cotal tools alone fill most of a 16k window. OpenCode compacts a full window instead of asking the model.
+          echo: { name: "Echo", tool_call: true, limit: { context: 200_000, output: 2048 } },
+          alternate: { name: "Alternate", tool_call: true, limit: { context: 200_000, output: 2048 } },
         } } },
       small_model: "smoke/echo",
       model: "smoke/echo",
@@ -217,7 +228,7 @@ async function main(): Promise<void> {
     if (process.argv.includes("--shared-tools")) {
       result = { passed: 0, failed: 0 };
       const { readPrivateServe } = await import("../src/private-serve.js");
-      const { readFileSync, existsSync } = await import("node:fs");
+      const { existsSync } = await import("node:fs");
       const { build } = await import("esbuild");
       const { fileURLToPath } = await import("node:url");
       const plugin = join(root, "test-plugin");
@@ -287,7 +298,7 @@ async function main(): Promise<void> {
     if (refuseInstructions) {
       await until(() => child.exitCode !== null || handshake(), "instruction refusal", 40_000);
       assert.equal(child.exitCode, 1);
-      assert.match(output, /OpenCode .*instructions could not be given.*404/i);
+      assert.match(serverOutput(), /OpenCode .*instructions could not be given.*404/i);
       assert.ok(!handshake() && !row(), "a refused seat never becomes ready or joins the roster");
       assert.equal(requests.length, 0, "a refused seat never calls the model");
       return;
@@ -334,8 +345,8 @@ async function main(): Promise<void> {
         await observer.unicast(row()!.card.id, "IDLE_PROBE_HELD: What sentence does your persona ask you to remember?");
         await until(() => requests.some(({ messages }) => JSON.stringify(messages.findLast((message) => message.role === "user") ?? {}).includes("IDLE_PROBE_HELD")), "the held turn reached the model");
       }
-      const mark = output.length;
-      const tail = () => output.slice(mark);
+      const mark = serverOutput().length;
+      const tail = () => serverOutput().slice(mark);
       const reloadedAt = Date.now();
       const status = await api("/api/location/reload", "POST").then((response) => String(response.status), () => "no answer");
       console.log(`  location reload: variant=${variant} http=${status}`);
@@ -376,14 +387,14 @@ async function main(): Promise<void> {
       console.log(`  location reload order: ${order} overlapped=${order === "setup_before_cleanup_started" || order === "setup_during_cleanup"} ms_from_reload_to_setup=${startedAt ? Number(startedAt[1]) - reloadedAt : "none"}`);
       const exitMessage = events.includes("OpenCode unloaded the Cotal plugin without a replacement") ? "unloaded_without_replacement"
         : events.includes("OpenCode did not recover the Cotal plugin after replacement failed") ? "replacement_failed" : "none";
-      console.log(`  seat after: on_mesh=${!!row()} launcher_running=${child.exitCode === null} exit_code=${child.exitCode ?? "none"} connector_exit_message=${exitMessage} second_setup_returned_no_cleanup=${events.includes("[idle-smoke] setup returned no cleanup")} session_lines=${(output.match(/\[cotal-session\]/g) ?? []).length}`);
+      console.log(`  seat after: on_mesh=${!!row()} launcher_running=${child.exitCode === null} exit_code=${child.exitCode ?? "none"} connector_exit_message=${exitMessage} second_setup_returned_no_cleanup=${events.includes("[idle-smoke] setup returned no cleanup")} session_lines=${(serverOutput().match(/\[cotal-session\]/g) ?? []).length}`);
       cell(`${variant} location reload: OpenCode set the plugin up again and finished the old cleanup`, setupAt >= 0 && doneAt >= 0);
       cell(`${variant} location reload: the seat stays on the mesh and its launcher keeps running`, !!row() && child.exitCode === null);
     }
     /** An idle seat, then one write to the global config file of this cell's own temp root. Closed labels only: the output is never printed. */
     async function configWriteReload(): Promise<void> {
-      const mark = output.length;
-      const tail = () => output.slice(mark);
+      const mark = serverOutput().length;
+      const tail = () => serverOutput().slice(mark);
       const seen = async (pattern: RegExp, ms: number) => { try { await until(() => pattern.test(tail()), "config write marker", ms); return true; } catch { return false; } };
       // OpenCode compares the list of config files it loaded, so a changed global file starts a pass whichever key it holds.
       // same: small_model, which the project file also sets (the first arm). global: a key no other file sets.
@@ -416,8 +427,9 @@ async function main(): Promise<void> {
       /** Whether OpenCode's own log says it armed a watch on the folder this variant wrote to: the global config folder, or for the project variant the cell's work folder, which OpenCode watches through the entries watch of the file's parent. The word is all that is printed, never a log line. */
       const folder = variant === "project" ? cwd : "config/opencode";
       const watch = (): "armed" | "not armed" | "no log" => {
-        if (output.split("\n").some((line) => line.includes(folder) && line.includes("watcher started"))) return "armed";
-        if (output.includes("watcher backend not supported") || output.split("\n").some((line) => line.includes(folder) && line.includes("failed to subscribe"))) return "not armed";
+        const said = serverOutput(), lines = said.split("\n");
+        if (lines.some((line) => line.includes(folder) && line.includes("watcher started"))) return "armed";
+        if (said.includes("watcher backend not supported") || lines.some((line) => line.includes(folder) && line.includes("failed to subscribe"))) return "not armed";
         return "no log";
       };
       /** How many "loading plugin" lines OpenCode logged after the write. OpenCode writes one for every plugin loaded from a path on every pass over its plugin list, before it compares revisions, so the count says a pass ran and not that anything was set up again. */
@@ -442,7 +454,7 @@ async function main(): Promise<void> {
         }
         cell(`${variant} config write: OpenCode saw the write, with its watch armed and a pass over its plugin list`, true);
         cell(`${variant} config write: the plugin is not set up again within the window`, !reloadLine.test(events));
-        const sessions = [...output.matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]);
+        const sessions = [...serverOutput().matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]);
         console.log(`  seat: session_lines=${sessions.length} same_session=${sessions.join() === session} on_mesh=${!!row()} launcher_running=${child.exitCode === null}`);
         cell(`${variant} config write: the seat keeps its session, stays on the mesh and its launcher keeps running`, sessions.join() === session && !!row() && child.exitCode === null);
         return;
@@ -468,12 +480,12 @@ async function main(): Promise<void> {
       const sinceWrite = firstSetup ? Number(firstSetup[1]) - wroteAt : undefined;
       console.log(`  config write reload: setup_called=${setupAt >= 0} cleanup_complete=${doneAt >= 0} setup_after_cleanup=${setupAt > doneAt && doneAt >= 0} gap_ms=${gap?.[1] ?? "none"} total_ms=${gap?.[2] ?? "none"} plugin_load_lines=${loads()} ms_from_write_to_setup=${sinceWrite ?? "none"}`);
       cell("config write reload: OpenCode sets the plugin up again after the old cleanup has completed", setupAt > doneAt && doneAt >= 0);
-      cell("config write reload: the replacement keeps the original session", [...output.matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]).join() === [session, session].join());
+      cell("config write reload: the replacement keeps the original session", [...serverOutput().matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]).join() === [session, session].join());
       cell("config write reload: the seat is on the mesh again", !!row());
       cell("config write reload: the launcher is still running after the exit grace", child.exitCode === null);
     }
     function assertInstructions(marker: string, modelID: string) {
-      const request = requests.find(({ messages, tools }) => tools?.some((tool) => tool.function.name === "execute") &&
+      const request = requests.find(({ messages, tools }) => tools?.some((tool) => tool.function.name === "cotal_dm") &&
         JSON.stringify(messages.findLast((message) => message.role === "user") ?? {}).includes(marker));
       assert.ok(request, `the model received ${marker}`);
       assert.equal(request.model, modelID);
@@ -481,6 +493,22 @@ async function main(): Promise<void> {
       assert.ok(system.includes(defaultSystem), "OpenCode's default system text still reaches the model");
       assert.ok(system.includes("You are connected to the Cotal mesh"), "the shared briefing reaches the model");
       assert.equal(system.split(personaMarker).length - 1, 1, "the persona reaches the model once before the user message");
+    }
+    /** Every Cotal tool is kept out of OpenCode's code tool, so code that calls one is refused and nothing is sent. */
+    async function codeToolSendsNothing(): Promise<void> {
+      const { tools } = requests.findLast((request) => request.tools?.some((tool) => tool.function.name === "cotal_dm"))!;
+      if (!tools!.some((tool) => tool.function.name === "execute")) return console.log("code tool: OpenCode offers none, so no code can call a Cotal tool");
+      await observer.unicast(row()!.card.id, "IDLE_PROBE_CODE: Answer from the code tool.");
+      const answer = () => requests.find(({ messages }) => messages.at(-1)?.role === "tool" &&
+        JSON.stringify(messages.findLast((message) => message.role === "user")).includes("IDLE_PROBE_CODE"))?.messages.at(-1);
+      await until(answer, "the code tool answered");
+      await until(() => row()?.status === "idle", "code tool turn completed");
+      const text = JSON.stringify(answer());
+      console.log(`code tool: ${text}`);
+      assert.match(text, /CODE_RAN:refused .*cotal_dm/, "the code ran and its call of cotal_dm was refused by name");
+      assert.ok(!text.includes("CODE_RAN:answered"), "no call of cotal_dm was answered");
+      assert.ok(!replies.some((reply) => reply.includes("IDLE_PROBE_CODE")), "the code sent no message");
+      result.passed++;
     }
     if (commandFirst) {
       const catalog = await api("/api/command");
@@ -540,7 +568,8 @@ async function main(): Promise<void> {
     assertInstructions("IDLE_PROBE_COMPACTED", "alternate");
     // The binary sweeps every minute. No requests or session traffic during this window.
     await sleep(65_000);
-    const evicted = output.split("\n").find((line) => line.includes('message="location services evicted"') && line.includes(cwd));
+    assert.ok(serverOutput().includes("loading plugin"), "OpenCode's own log lines are in the copied output");
+    const evicted = serverOutput().split("\n").find((line) => line.includes('message="location services evicted"') && line.includes(cwd));
     if (evicted) {
       console.log(evicted);
       await until(() => !row() || child.exitCode !== null, "evicted seat leaves the mesh");
@@ -561,28 +590,34 @@ process.once("exit", () => {
   console.error("[idle-smoke] launch custody cleared=" + cleared);
 });
 `);
-    await until(() => (output.match(/\[cotal-session\]/g)?.length ?? 0) >= 2, "OpenCode reloaded the edited plugin");
-    assert.match(output, /\[idle-smoke\] plugin revision loaded/);
-    const timing = output.match(/\[idle-smoke\] reload setup complete: gap_ms=\d+ total_ms=\d+/);
+    await until(() => (serverOutput().match(/\[cotal-session\]/g)?.length ?? 0) >= 2, "OpenCode reloaded the edited plugin");
+    assert.match(serverOutput(), /\[idle-smoke\] plugin revision loaded/);
+    const timing = serverOutput().match(/\[idle-smoke\] reload setup complete: gap_ms=\d+ total_ms=\d+/);
     assert.ok(timing, "reload setup timing was recorded");
     console.log(timing[0]);
-    assert.doesNotMatch(output, /COTAL_CONTROL_SOCKET is set but no control key could be resolved/, "the edited module must reuse launch custody without fallback");
-    assert.deepEqual([...output.matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]), [session, session]);
+    assert.doesNotMatch(serverOutput(), /COTAL_CONTROL_SOCKET is set but no control key could be resolved/, "the edited module must reuse launch custody without fallback");
+    assert.deepEqual([...serverOutput().matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]), [session, session]);
     await until(row, "reloaded plugin rejoined the mesh");
     // Let the original grace expire: setup must have cancelled the exit timer.
     await sleep(6_000);
     assert.equal(child.exitCode, null, "reload must keep the original launcher alive");
     await dm("IDLE_PROBE_RELOADED");
+    await codeToolSendsNothing();
 
-    const response = await api(`/api/debug/location?directory=${encodeURIComponent(cwd)}`, "DELETE");
+    // The roster can still show the idle state from before the last turn. A turn that is running opens the removed location again, and the seat stays.
+    const turnRuns = async () => session in activeSessionsOf(await native("/api/session/active"))!;
+    const settling = Date.now();
+    while (await turnRuns()) { assert.ok(Date.now() < settling + 20_000, "OpenCode ended the last turn"); await sleep(100); }
+    console.log(`location removal: the last turn ended after another ${Date.now() - settling} ms`);
+    const response = await api(openCodeLocation("/api/debug/location", cwd), "DELETE");
     assert.equal(response.status, 204, "OpenCode must accept the explicit location eviction");
     await until(() => child.exitCode !== null && !row(), "explicit location disposal exits the seat and removes presence");
     assert.equal(child.exitCode, 1);
-    assert.match(output, /OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting/);
-    assert.match(output, /\[idle-smoke\] launch custody cleared=true/);
+    assert.match(serverOutput(), /OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting/);
+    assert.match(serverOutput(), /\[idle-smoke\] launch custody cleared=true/);
     console.log(`explicit location disposal: roster=absent launcher pid=${child.pid} exit=${child.exitCode}`);
   } catch (error) {
-    if (!reloadModelPin) console.error(output.slice(-20000));
+    if (!reloadModelPin) console.error(`${output}\n${serverOutput().slice(-20000)}`);
     throw error;
   } finally {
     openHeld();

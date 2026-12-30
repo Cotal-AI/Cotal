@@ -51,7 +51,8 @@ export class Home extends Store<HomeState> {
     const next = homeSurface({ service, turns, connects, appRetries, rows: read, accounts: accountsOf(service.status), update: this.update() });
     // Where no space was in use, one that comes is no connection that was lost.
     const first = next.cause === "starting" && ["no-space", "account-only"].includes(String(this.surface?.shown.cause));
-    const { surface, memory } = holdSurface(this.surface, next, at, now || turns !== undefined || first);
+    // The daemon makes its account notice only after a quiet minute of its own, so the space-drop hold does not quiet it again.
+    const { surface, memory } = holdSurface(this.surface, next, at, now || turns !== undefined || first || next.cause === "account-retrying");
     this.surface = memory;
     this.set({ surface, rows });
     clearTimeout(this.timer);

@@ -83,7 +83,7 @@ import { PauseOverdue } from "./run-pause-host.js";
 import { loopLag, type LoopLagObserver } from "./host-starvation.js";
 import { observeToken, pauseTokens, waitTimeoutToken, waitTimers } from "./pause-tokens.js";
 import { delay } from "./delay.js";
-import { brokerAway } from "./broker-away.js";
+import { brokerAway } from "@cotal-ai/core";
 import { whenServed } from "./when-served.js";
 import { PauseTimers, decodeMessage } from "./mesh-pause-timers.js";
 import { SeatWatch, type DeathWatch } from "./mesh-seat-watch.js";
@@ -387,7 +387,9 @@ export class MeshHandler {
         this.turnsTaken.set(`${x.name}#${x.uid}`, (this.turnsTaken.get(`${x.name}#${x.uid}`) ?? 0) + 1);
       if (typeof x?.name === "string" && typeof x?.uid === "string" && typeof x?.goalId === "string" && (e.state === "pending" || e.status === "ok"))
         this.recordTurnGoal(`${x.name}#${x.uid}`, x.goalId);
-      this.handoffMemos.delete(e.scope); // its begin spent whatever was pending, honored or not
+      // Its begin spent whatever was pending, honored or not. A turn that is not bound yet begins again,
+      // and it has to send what it sent before: the Manager may hold its goal.
+      if (e.state === "settled" || typeof x?.goalId === "string") this.handoffMemos.delete(e.scope);
       if (e.state !== "settled" || e.status !== "ok" || e.result === undefined) continue;
       const r = e.result as TurnResultValue;
       if (r.status !== "handoff" || r.to === undefined || typeof r.to.agent !== "string") continue;

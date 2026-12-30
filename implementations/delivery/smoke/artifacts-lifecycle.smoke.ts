@@ -54,7 +54,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 76;
+const EXPECTED_CELLS = 77;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -902,6 +902,19 @@ try {
       const withoutEnd = [await stored(endless, noEnd), await stored(endless, garbled)];
       await sweepLarge();
       check("blocks whose first one names no readable end wait for the hour of the passes", withoutEnd.join() === "1,1" && (await stored(endless, noEnd)) + (await stored(endless, garbled)) === 0, { withoutEnd });
+
+      // The bytes of a finished file, sent again and cut: of a file that was held until its commit, and of one that went to the store as it arrived.
+      const whole = await put(alice, bytesOf(150_000, 105));
+      await confirm(alice, "team.large", whole);
+      const again105 = await beginElsewhere(150_000, 105), again76 = await beginElsewhere(150_000, 76);
+      const blocks = () => Promise.all([stored(whole, again105.uploadId), stored(crossingDigest, again76.uploadId), subjects(chunkFilter(space, whole)), stored(crossingDigest, crossed)]);
+      const beforeEnd = await blocks();
+      await firstPassAt(again76.to + minutes(61));
+      const afterEnd = await blocks();
+      for (const { uploadId } of [again105, again76]) elsewhere.staging.drop(uploadId);
+      const opened = [sha(await fetchAll(bob, "team.large", whole)), sha(await fetchAll(bob, "team.large", crossingDigest))];
+      check("a cut upload of the same bytes as a finished file goes after its own end, and the file keeps every block and opens, however it was stored",
+        again105.digest === whole && again76.digest === crossingDigest && beforeEnd.join() === "1,1,3,3" && afterEnd.join() === "0,0,3,3" && opened.join() === [whole, crossingDigest].join(), { beforeEnd, afterEnd, opened });
 
       // Its end does not move, or the blocks could go before the upload does.
       const ledger = new StagingLedger(3_000), again = "e".repeat(32);

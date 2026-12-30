@@ -461,6 +461,30 @@ try {
       (text.match(/#s{10}/g) ?? []).length <= 5 && text.includes("more channels"), text.slice(-300));
   }
 
+  // A gap in the recall of a channel is named once in a focus episode, in a reply its reader keeps.
+  // A peek leaves it for the next read, as it leaves the other notices, and so does a caller that
+  // went away while the recall ran.
+  {
+    const agent = new MeshAgent(cfg);
+    agent.on("error", () => {});
+    Object.defineProperty(agent, "attention", { get: () => "focus" });
+    let during = (): void => {};
+    (agent as unknown as { recallAmbient: () => Promise<unknown> }).recallAmbient = async () => {
+      during();
+      return { items: [], droppedChannels: ["plan"], gapOnly: ["plan"] };
+    };
+    const names = async (args: Record<string, unknown>, call?: { signal: AbortSignal }): Promise<boolean> =>
+      textOf(await inboxSpec().run(agent, cfg, args, call)).includes("could not be recalled completely on #plan");
+    const peeked = [await names({ peek: true }), await names({ peek: true })];
+    const gone = new AbortController();
+    during = () => gone.abort();
+    await names({}, { signal: gone.signal });
+    during = () => {};
+    const reads = [await names({}), await names({})];
+    check("every peek names a gap in the recall, and leaves it for the next read", peeked.every(Boolean), peeked);
+    check("a caller that went away leaves the gap for the next read, which names it once", reads[0] === true && reads[1] === false, reads);
+  }
+
   // ── 14) THE HELD NOTE TELLS A PEEKING CALLER THE TRUTH ────────────────────────────────────────
   //
   // Also from the first lens: peek clears nothing, so the next call returns the same window. Telling

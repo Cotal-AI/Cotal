@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyRequest, cardOnHome, consents, findings, planButton, planButtons, planOutcome, planQuestion, readPlan, readSteps, type PlanStep } from "../src/fixes-model.ts";
-import { account, CLOUD, connected, host, isRead, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
+import { account, CLOUD, connected, host, isRead, nothingSetUp, programRemoved, refused, settle, started, stoppedByYou, working } from "./stage.ts";
 
 const DIGEST = "a".repeat(64);
 const FOLDER = "/home/operator/.config";
@@ -88,6 +88,42 @@ test("a folder question that counts for nothing any more says so on Linux, and a
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   await it.app.fixes.chooseFolder(it.app.fixes.of()!);
   assert.ok(it.app.window.get().notices.some(notice => notice.text === "Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed."));
+
+  const changed = `Removed write access from ${FOLDER}. To put it back, run chmod 0777 ${FOLDER}.`;
+  it.replies["repair-apply"] = () => { it.replies["repair-plan"] = plan(); return applied(step({ step: "folder-permissions", consent: "fix-file-access", digest: "b".repeat(64), found, changed })); };
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  assert.deepEqual(it.app.window.get().notices.map(notice => notice.text), [changed], "nothing says that nothing was changed once the folder is right");
+});
+
+test("a folder that was put right elsewhere takes back that nothing was changed, on the next look", async context => {
+  const found = `${FOLDER} gives everybody on this computer write access. That isn't a Cotal folder.`;
+  const it = await started(context, working(), it => {
+    it.commands.app_platform = () => "linux";
+    it.replies.about = { ...it.replies.about as object, platform: "linux" };
+    it.replies["repair-plan"] = plan(step({ step: "folder-permissions", consent: "fix-file-access", digest: "b".repeat(64), found, change: `${found} Remove their write access?` }));
+    it.replies["repair-apply"] = () => { it.replies["repair-plan"] = plan(); return refused("CONFLICT", { native: { code: "PLAN_CHANGED" } }); };
+  }), notices = () => it.app.window.get().notices.length;
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  await it.app.fixes.chooseFolder(it.app.fixes.of()!);
+  assert.equal(notices(), 1, "the press itself is answered");
+  await it.app.fixes.check();
+  assert.equal(notices(), 0);
+});
+
+test("once something was put right, a refusal of the service from before is gone, and an unknown end stays", async context => {
+  for (const [code, left] of [["PERMISSION_DENIED", undefined], ["OPERATION_UNKNOWN", "failed"]] as const) {
+    context.mock.timers.reset();
+    const it = await started(context, working(), it => { it.replies["repair-plan"] = plan(step({ step: "connectors", found: "A connector is missing." })); });
+    it.replies["remove-service"] = refused(code, { message: "No." });
+    await it.app.service.remove();
+    assert.equal(it.state("service"), "failed", code);
+    it.replies["repair-apply"] = applied(step({ step: "connectors", changed: "Installed it." }));
+    await it.app.fixes.choose("", it.app.fixes.of());
+    if (it.app.fixes.of()?.asking) await it.app.fixes.choose("", it.app.fixes.of());
+    assert.equal(it.sent("repair-apply").length, 1, code);
+    assert.equal(it.state("service"), left, code);
+  }
 });
 const step = (more: Partial<PlanStep> = {}): PlanStep => ({ step: "service-running", outcome: "fix", found: "The background service is stopped.", ...more });
 const plan = (...steps: PlanStep[]) => ({ digest: DIGEST, steps });
@@ -262,6 +298,40 @@ test("when the service is in trouble the window looks once by itself and changes
   await it.app.service.read();
   await settle();
   assert.equal(it.sent("repair-plan").length, 1, "the same trouble is looked into once");
+  assert.deepEqual(it.sent("repair-apply"), []);
+});
+
+for (const startupFailure of ["folder-protection", "connector-setup-failed"]) test(`a space's first start that ends with ${startupFailure} is looked into, and what was found goes once the space is connected`, async context => {
+  const found = "C:\\Users\\Ada\\AppData\\Roaming lets another account delete its contents. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again. Cotal can't set up your agent apps until that is changed.";
+  const first = (state: string, more = {}) => working({ managers: [host("acme", { state, hostingIntent: false, ...more })] });
+  const it = await started(context, first("starting"), it => { it.replies["repair-plan"] = plan(); });
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [1, undefined], "the first look at a service that answers");
+  it.replies["repair-plan"] = plan(step({ step: "cotal-home", outcome: "needs-you", found, change: undefined }));
+  await it.say(first("refused", { startupFailure }));
+  const fix = it.app.fixes.of()!;
+  assert.deepEqual([it.sent("repair-plan").length, fix?.found, fix?.button, cardOnHome(fix, { working: false, connectors: false })], [2, [found], undefined, true]);
+  it.replies["repair-plan"] = plan();
+  await it.say(working());
+  assert.deepEqual([it.sent("repair-plan").length, it.app.fixes.of()], [3, undefined]);
+  assert.deepEqual(it.sent("repair-apply"), [], "looking changes nothing");
+});
+
+test("a sign-in that a folder on this computer keeps from working shows that folder on Home, with its button", async context => {
+  const found = `${FOLDER} gives everybody on this computer write access. That isn't a Cotal folder. Cotal can't start its background service or agent apps while others can change it.`;
+  const it = await started(context, nothingSetUp(), it => {
+    it.commands.app_platform = () => "linux";
+    it.replies.about = { ...it.replies.about as object, platform: "linux" };
+    it.replies["repair-plan"] = plan(step({ step: "folder-permissions", consent: "fix-file-access", digest: "b".repeat(64), found, change: `${found} Remove their write access?` }));
+  });
+  const signIn = async (code: string) => { it.replies.install = refused(code); await it.app.accounts.signIn(CLOUD); await settle(); return [it.state(`account:${CLOUD}`), it.sent("repair-plan").length]; };
+  assert.deepEqual(await signIn("DISK_FULL"), ["failed", 0], "another reason has its own words");
+  assert.deepEqual(await signIn("PERMISSION_DENIED"), ["failed", 1]);
+  await it.app.service.read();
+  await settle();
+  assert.equal(it.sent("repair-plan").length, 1, "the same refusal is looked into once");
+  const fix = it.app.fixes.of()!;
+  assert.deepEqual([fix.found, fix.button?.label, cardOnHome(fix, { working: false, connectors: false })], [[found], "Fix folder permissions", true]);
+  assert.deepEqual(await signIn("PERMISSION_DENIED"), ["failed", 2], "and a new one again");
   assert.deepEqual(it.sent("repair-apply"), []);
 });
 
@@ -486,7 +556,9 @@ test("trouble that comes up while a fix runs is looked into once that is over", 
 
 test("Home leaves out what one of its rows says already, and nothing else", () => {
   const takeover = step({ step: "service-owner", consent: "takeover", owner: { kind: "cli" } }), connectors = step({ step: "connectors", found: "Agent apps aren't connected." });
-  const said = (steps: PlanStep[], working = true, connectors = false) => !cardOnHome({ plan: plan(...steps), asking: false }, { working, connectors });
+  const said = (steps: PlanStep[], working = true, connectors = false, signIn = false) => !cardOnHome({ plan: plan(...steps), asking: false }, { working, connectors, signIn });
+  const absent = step({ step: "service-owner", found: "The background service is not set up.", change: "Set up the background service." }), folder = step({ step: "folder-permissions", consent: "fix-file-access" });
+  assert.deepEqual([said([absent], false, false, true), said([absent], false), said([folder, absent], false, false, true)], [true, false, false], "the first sign-in sets it up");
   assert.deepEqual([said([takeover, step({ outcome: "ok" })]), said([takeover], false), said([{ ...takeover, resumesMove: true }])], [true, false, false], "another copy's service is no trouble while it works");
   assert.deepEqual([said([lost("acme")]), said([lost("acme"), step({ step: "sign-out-cleanup" })]), said([connectors]), said([connectors], true, true), said([step({ consent: "start-stopped" })], false), said([step({ consent: "start-stopped" }), connectors], false)], [true, false, false, true, true, false]);
   const wait = { plan: plan(step({ outcome: "unchecked" })), asking: false, waits: true } as const;

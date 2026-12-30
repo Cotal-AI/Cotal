@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -78,4 +79,19 @@ export function unlinkFileNoFollow(path: string): boolean {
   if (!st.isFile()) throw new Error(`refusing to delete "${path}": not a regular file`);
   unlinkSync(path);
   return true;
+}
+
+/**
+ * The first of `paths` that has a macOS access list, or that could not be checked for one, and which of the two it is. Such a list can let another
+ * account write where the mode bits don't, and Node doesn't show it. `ls -e` prints a list's entries below the line of its path, so one line for
+ * each path and nothing else means that none of them has one. Other systems have no such list, so nothing is found there.
+ */
+export function macAccessListGap(paths: readonly string[]): { path: string; reason: string } | undefined {
+  if (process.platform !== "darwin") return undefined;
+  const { status, stdout } = spawnSync("/bin/ls", ["-lnde", "--", ...paths], { encoding: "utf8", timeout: 2_000, maxBuffer: 256 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  const lines = status === 0 && stdout.endsWith("\n") ? stdout.slice(0, -1).split("\n") : [];
+  const lineOf = (path: string) => lines.findIndex((line) => line.endsWith(` ${path}`));
+  if (lines.length === paths.length && new Set(paths.map(lineOf)).size === paths.length && !paths.some((path) => lineOf(path) < 0)) return undefined;
+  const listed = paths.find((path) => lineOf(path) >= 0 && /^ 0: /.test(lines[lineOf(path) + 1] ?? ""));
+  return listed ? { path: listed, reason: "has an access list" } : { path: paths[0]!, reason: "could not be checked for an access list" };
 }

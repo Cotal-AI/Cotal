@@ -22,7 +22,7 @@ import { FunctionAbsent, INSTANCE, PARENT_ACL, PARENT_SCOPE, must, refuses, same
 /** What the rig does not show. The runner prints these after the cell results. */
 export const NOT_COVERED: readonly string[] = [
   "Snapshot rollback NOT COVERED: reopening a restored placement requires external evidence of its latest authority. Restoring a coherent older snapshot also restores the local evidence with it.",
-  "Descendant connections NOT COVERED: N16g shows that with plugin channels off the ACL resolver can still serve the descendant’s own channels. The host must cut each affected descendant and arrange broker enforcement.",
+  "Descendant connections NOT COVERED: N16g shows that a descendant above its narrowed ancestor is refused at its next exchange and gets no channels for a new connection. No cell measures a connection that is already open. The host must cut each affected descendant and arrange broker enforcement.",
   "N20 and up NOT COVERED: live enforcement. This rig has no auth callout and no broker connection, so no cell shows that an already-connected child or descendant lost a right. Every N cell speaks of PERSISTED state, never EFFECTIVE state.",
   "N8h NOT COVERED: refusal after losing the original parent occurrence. This rig has no issuer session, registry or stream reader, so it cannot exercise startedAgentGrant through the label service. extensions/connector-core/smoke/display-label-started-agents.smoke.ts shows a started agent that could edit and list being refused after its starter's grant is replaced. N8e and N8g ask only isIndependentDelegationRoot, which a managed agent never passes, so neither is evidence of lost delegation. Whether the legacy exchange may confer rights that depend on a broken occurrence is the reviewer's decision; no cell requires the exchange to refuse.",
   "Running label service NOT COVERED: N8e and N8g ask the boundary's own row predicate of the ledger rows. They do not run the label service, which needs an issuer session and a root credential row this rig has not got.",
@@ -31,9 +31,9 @@ export const NOT_COVERED: readonly string[] = [
 /** Findings a cell observed in today's code, printed by the runner. They are reported, never asserted away. */
 export const OBSERVED: string[] = [];
 
-type Grant = Pick<ActorRow, "scope" | "allowSubscribe" | "allowPublish" | "role" | "eventPayloads">;
+export type Grant = Pick<ActorRow, "scope" | "allowSubscribe" | "allowPublish" | "role" | "eventPayloads">;
 
-const WIDE: Grant = {
+export const WIDE: Grant = {
   scope: ["spawn", "run", "tags", "role:worker"], allowSubscribe: ["general", "chan.a", "chan.b"], allowPublish: ["general", "chan.a", "chan.b"], role: "worker",
 };
 const NARROWED: Grant = { scope: ["spawn", "run", "role:worker"], allowSubscribe: ["general", "chan.a"], allowPublish: ["general"], role: "worker", eventPayloads: false };
@@ -57,7 +57,7 @@ export async function attempt<T>(fn: () => T | Promise<T>): Promise<Attempt<T>> 
 
 export interface Tree { dir: string; owner: string; space: string; parent: ActorRow; child: ActorRow; childToken: string; grand: ActorRow; grandToken: string; calm: ActorRow; calmToken: string }
 
-function attested(dir: string, space: string, parent: ActorRow, actor: string, grant: Grant): { row: ActorRow; actorToken: string } {
+export function attested(dir: string, space: string, parent: ActorRow, actor: string, grant: Grant): { row: ActorRow; actorToken: string } {
   const caller = { owner: parent.owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
   const occurrence = captureGrantOccurrence(dir, caller);
   if (!occurrence) throw new Error("fixture: the parent has no grant occurrence");
@@ -403,14 +403,17 @@ function connectionCells(r: Rig): Cell[] {
       must(!(await attempt(() => continuity(t, t.grand))).ok, "the descendant's recorded chain still covers the removed channel");
       continuity(t, t.calm);
     } },
-    { id: "N16g", label: "control of stock behaviour with a generic parent grant: after the PARENT is re-granted narrower, a descendant's exchange check refuses with plugin channels off and on, its ACL resolution still covers the removed channel with plugin channels off (existing broker connections are not measured here) and refuses with plugin channels on", green: true, run: async () => {
-      const t = tree(r);
+    { id: "N16g", label: "control of stock behaviour with a generic parent grant: with plugin channels off and on, a descendant's ACL resolution covers its channel; after the PARENT is re-granted narrower, its exchange check and its ACL resolution refuse (existing broker connections are not measured here)", green: true, run: async () => {
+      const t = tree(r), modes = [false, true].map(plugins => ({ plugins, mode: `plugin channels ${plugins ? "on" : "off"}` }));
       ledgerAuthorizeAgentExchange(t.dir, t.owner, t.grand.actor, t.grandToken, false);
+      for (const { plugins, mode } of modes)
+        must(covers((await resolve(t, t.grand, ["run"], plugins)).allowSubscribe, "chan.b"), `${mode}: control: the resolver does not return the descendant's own channel before the change`);
       grantActor(t.dir, { owner: t.owner, actor: t.parent.actor, lifecycleUid: t.parent.lifecycleUid, scope: PARENT_SCOPE, allowSubscribe: ["general"], allowPublish: ["general"] });
-      for (const plugins of [false, true])
-        must(!(await attempt(() => ledgerAuthorizeAgentExchange(t.dir, t.owner, t.grand.actor, t.grandToken, plugins))).ok, `plugin channels ${plugins ? "on" : "off"}: the exchange check admitted a descendant above its narrowed ancestor`);
-      must(covers((await resolve(t, t.grand, ["run"], false)).allowSubscribe, "chan.b"), "with plugin channels off the resolver does not return the descendant's own channel");
-      must(!(await attempt(() => resolve(t, t.grand, ["run"], true))).ok, "with plugin channels on the resolver admitted a descendant above its narrowed ancestor");
+      const aboveStarter = (error: Error, what: string) => must(error.message.includes("exceeds its spawner's CURRENT grant"), `${what} was refused for another reason: ${error.message}`);
+      for (const { plugins, mode } of modes) {
+        aboveStarter(await refuses(async () => ledgerAuthorizeAgentExchange(t.dir, t.owner, t.grand.actor, t.grandToken, plugins)), `${mode}: the exchange check`);
+        aboveStarter(await refuses(() => resolve(t, t.grand, ["run"], plugins)), `${mode}: the resolver`);
+      }
     } },
   ];
 }

@@ -51,8 +51,8 @@ import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { endpointDeregisterAction } from "./operator-deregister.js";
-import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./launch.js";
-import { startOwnAgents, type OwnStart } from "./own-starts.js";
+import { loadLaunchSpec } from "./launch.js";
+import { startOwnAgents, teamStart, type OwnStart } from "./own-starts.js";
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
@@ -817,6 +817,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   let mgr: Manager;
   const managerLimit = managerStartLimit({ root: managerRoot, space }, v["max-agents"]);
   let maxAgentsReady = false;
+  const waitingStarts = new Map<string, string | undefined>();
   try {
     // The published-binary supervisor resolves connectors from the operator manifest (seeded +
     // `ext add`ed), NOT from static imports — `bin/cotal.ts` no longer registers any. A direct
@@ -834,6 +835,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       maxSessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
       maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning, maxAgentsReady: () => maxAgentsReady,
+      waitingStarts,
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
@@ -973,7 +975,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // logged but non-fatal, so healthy agents stay up and the operator can fix it without the supervisor crash-looping.
   await startOwnAgents([
     ...roster.map((entry): OwnStart => ({
-      ref: entry.name, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
+      ref: entry.name, owner: "owner" in entry ? entry.owner : undefined, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
       started: (name) => c.green(`✓ started ${c.bold(name)}`) + c.dim(` (${entry.agent})`), refused: (error) => `${entry.name}: ${error}`,
     })),
     // Pre-spawn teammates the manager owns (e.g. the demo's david/sven), so they're despawnable.
@@ -983,17 +985,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     })),
     // Declarative manifest boot (`cotal up -f` / `spawn -f`): materialize each resolved agent's
     // transient persona, then spawn it with its resolved ACLs/identity. Its declared name is never numbered.
-    ...(launchSpec?.agents ?? []).map((la): OwnStart => ({
-      ref: la.name, stagger: true,
-      start: async () => {
-        let configPath: string;
-        try { configPath = materializePersona(managerRoot, launchSpec!.runId, la); }
-        catch (e) { return { ok: false, error: rejectionText(e) }; }
-        return mgr.startAgent(launchAgentToStartOpts(la, configPath, launchSpec!.owner, launchSpec!.runId));
-      },
-      started: (name) => c.green(`✓ launched ${name}`) + c.dim(` (${la.agent})`), refused: (error) => `${la.name}: ${error}`,
-    })),
-  ], (name) => mgr.waitForPresence(name));
+    ...(launchSpec?.agents ?? []).map((agent) => teamStart(managerRoot, launchSpec!, agent, (opts, hooks) => mgr.startAgent(opts, undefined, hooks))),
+  ], (name) => mgr.waitForPresence(name), undefined, waitingStarts);
   await new Promise<void>(() => {});
 }
 

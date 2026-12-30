@@ -45,25 +45,30 @@ export async function readOwnLiveRights(endpoint: Pick<CotalEndpoint, "invokeSer
   }
 }
 
+const FIRST_PAUSE_MS = 250;
+/** How long {@link watchOwnLiveRights} waits after a question nobody answered. Each one doubles the pause, an answer sets it back. */
+export interface RightsQuestionPace { pauseMs: number; longestMs: number }
+export const rightsQuestionPace = (longestMs: number): RightsQuestionPace => ({ pauseMs: FIRST_PAUSE_MS, longestMs });
+
 export async function watchOwnLiveRights(
   endpoint: Pick<CotalEndpoint, "invokeService">,
   signal: AbortSignal,
+  pace: RightsQuestionPace,
   update: (result: LiveRightsResult) => void | Promise<void>,
 ): Promise<void> {
   let revision: number | undefined;
-  let pause = 250;
   while (!signal.aborted) {
     const result = await readOwnLiveRights(endpoint, revision, signal);
     if (signal.aborted) return;
     if (result === undefined) { await update(undefined); return; }
     if (result === "unavailable" || (revision !== undefined && result.revision < revision)) {
       await update("unavailable");
-      await delay(pause, undefined, { signal, ref: false });
-      pause = Math.min(5_000, pause * 2);
+      await delay(pace.pauseMs, undefined, { signal, ref: false });
+      pace.pauseMs = Math.min(pace.longestMs, pace.pauseMs * 2);
       continue;
     }
     revision = result.revision;
-    pause = 250;
+    pace.pauseMs = FIRST_PAUSE_MS;
     await update(result);
   }
 }

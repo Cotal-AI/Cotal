@@ -256,13 +256,13 @@ export const managerService: LocalProcess = {
     if (context.managerMaxAgents !== undefined) extra.push("--max-agents", String(context.managerMaxAgents));
     if (context.managerIdleExit !== undefined) extra.push("--idle-exit", String(context.managerIdleExit));
     // A controller resume passes only its attempt and, when present, the protected token handoff
-    // path and digest. Never the token, and never with a launch spec.
+    // path and digest. Never the token. The definition that a team boot saved keeps the team's launch,
+    // which a resumed Manager is not given: the agents it held come back through the attempt.
     const attempt = context.attempt === undefined ? undefined : serviceAdapterAttempt(context.attempt, ["resumeCommit"]);
-    if (attempt && (context.options.launch !== undefined || context.options["launch-sha256"] !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "a resumed manager takes no launch spec; no native child was launched");
     if (attempt && context.options.roster !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "a resumed manager boots no roster; retained agents resume through the attempt. No native child was launched");
     if (!maintenanceAdmits(canonicalRoot(target.root), target.server, context, attempt)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this root retains a maintenance or recovery attempt; the manager service did not substitute an ordinary lifecycle");
     if (attempt) extra.push("--resume-attempt", attempt.attemptId, ...(attempt.resumeCommit ? ["--resume-commit-file", attempt.resumeCommit.path, "--resume-commit-sha256", attempt.resumeCommit.sha256] : []));
-    if (context.options.launch !== undefined || context.options["launch-sha256"] !== undefined) {
+    if (!attempt && (context.options.launch !== undefined || context.options["launch-sha256"] !== undefined)) {
       if (typeof context.options.launch !== "string" || typeof context.options["launch-sha256"] !== "string") throw new CommandFailure("refused", "USAGE_INVALID", "a manager launch requires both its private native spec and full SHA-256; neither was inferred");
       managerServiceLaunchSpec(context.options.launch, context.options["launch-sha256"], context.space);
       extra.push("--launch", context.options.launch, "--launch-sha256", context.options["launch-sha256"]);

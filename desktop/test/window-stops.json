@@ -25,7 +25,6 @@
     {"op": "install", "acceptsPending": true},
     {"op": "login", "idp": "https://cotal.cloud/api/auth"},
     {"op": "setup", "space": "acme", "idp": "https://cotal.cloud/api/auth"},
-    {"op": "agent-apps", "refresh": true},
     {"op": "agent-app-install", "name": "claude"},
     {"op": "agent-app-install", "name": "codex", "replace": true},
     {"op": "agent-app-sign-in", "name": "claude"},

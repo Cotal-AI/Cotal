@@ -5,7 +5,7 @@ import type { SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
 import { claudeReleaseRefusal } from "./claude-release.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
-import { checkClaudeProject, claudeLocalStore, claudeProjectIdentity, hasClaudeProjectOverride } from "./saved-session-record.js";
+import { checkClaudeProject, claudeLocalStore, claudeProjectIdentity, claudeRecordRevision, hasClaudeProjectOverride } from "./saved-session-record.js";
 import { listClaudeSavedSessions } from "./saved-sessions.js";
 import { hasSessionPackage, NO_SESSION_PACKAGE } from "./session-package.js";
 
@@ -26,6 +26,17 @@ function readerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR,
     DO_NOT_TRACK: "1",
   };
+}
+
+export async function stoppedClaudeRevision(opts: SavedSessionListOpts & { id: string; store: string }, reader: string): Promise<string | undefined> {
+  if (!hasSessionPackage(reader)) return undefined;
+  const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow, path: opts.resolvedPath });
+  const store = claudeLocalStore(opts.cwd, env);
+  if (!store?.initialized || store.identity !== opts.store) return undefined;
+  const { gap, folder } = checkClaudeProject(store.project, opts.folderWriterGap);
+  if (gap !== undefined) return undefined;
+  const revision = await claudeRecordRevision(store, opts.cwd, opts.id);
+  return claudeProjectIdentity(store.project) === folder && claudeLocalStore(opts.cwd, env)?.identity === store.identity ? revision : undefined;
 }
 
 /** Read the launch profile through a connector-owned child. Neither its path nor the profile's

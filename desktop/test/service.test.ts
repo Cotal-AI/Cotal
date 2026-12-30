@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { failureOf } from "../src/failures.ts";
 import { remainingComputers, serviceQuestion, serviceRuns } from "../src/service-manage.ts";
-import { serviceTitle, unsureOf } from "../src/state/service.ts";
+import { FAILED, serviceTitle, unsureOf } from "../src/state/service.ts";
 import { account, agent, CLOUD, connected, nothingSetUp, NOW, refused, RUN, seats, settle, silent, stage, started, stoppedByYou, VERSION, working, type Refused, type Stage } from "./stage.ts";
 
 test("Windows Restart shows the refusal and Check again does not repeat it", async context => {
@@ -56,9 +56,9 @@ test("what the window knows about the service follows from how it answers", asyn
   assert.equal(cases.length, 10);
 });
 
-test("the title of the service's row takes a silence for part of a restart", async context => {
+test("the title of the service's row takes a silence, and that it is stopped, for part of a restart", async context => {
   const cases: [string, Stage["status"], string, string][] = [
-    ["it answers", working(), `Running · version ${VERSION}`, `Running · version ${VERSION}`], ["the person stopped it", stoppedByYou(), "Stopped", "Stopped"],
+    ["it answers", working(), `Running · version ${VERSION}`, `Running · version ${VERSION}`], ["the person stopped it", stoppedByYou(), "Stopped", "Background service"],
     ["nothing was ever set up", nothingSetUp(), "No background service is set up.", "No background service is set up."], ["nobody could tell", refused("NOT_RUNNING"), "It isn't running.", "It isn't running."],
     ["it does not answer", silent(), "It isn't answering.", "Background service"],
   ];
@@ -647,6 +647,29 @@ test("Start starts what was stopped, and sets up what never was, and waits until
   }
 });
 
+test("while a stopped service starts its row doesn't call it stopped, and does again when the start fails", async context => {
+  const stopped = { availability: "stopped", version: VERSION, kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
+  let seen = 0;
+  for (const status of [stoppedByYou(), refused("NOT_RUNNING", { detail: { installed: true } })]) for (const read of [false, true]) {
+    context.mock.timers.reset();
+    const it = stage(context, status), { service, operations } = it.app;
+    await service.read();
+    it.replies.service = stopped;
+    if (read) await service.look();
+    const title = () => { const operation = operations.of("service"); return serviceTitle(service.get(), operation !== undefined && operation.state !== "failed"); };
+    const before = title();
+    it.replies.start = undefined;
+    void service.start();
+    await settle();
+    assert.deepEqual([it.state("service"), title()], ["running", "Background service"]);
+    it.last("start").answer(refused("OPERATION_FAILED", { message: "No." }));
+    await settle();
+    assert.deepEqual([it.state("service"), title()], ["failed", before]);
+    if (before.startsWith("Stopped")) seen++;
+  }
+  assert.equal(seen, 3, "stopped by the person, with and without what set it up, and stopped by itself once that is read");
+});
+
 test("a service that never answers is a failure after fifteen seconds, not an endless wait", async context => {
   const it = stage(context, stoppedByYou()), { service } = it.app;
   await service.read();
@@ -751,6 +774,8 @@ test("a service of the version before is brought up to date by itself only while
     ["no agent runs", working({ version: "0.229.0" }), 1], ["an agent runs", working({ version: "0.229.0", agents: [seats("acme", agent("writer"))] }), 0],
     ["the agents can't be read", working({ version: "0.229.0", agents: [{ space: "acme", state: "unreadable" }] }), 0], ["it changes over by itself", working({ version: "0.229.0", compatibleServiceVersion: true }), 0],
     ["it is this version", working(), 0],
+    ...["preparing", "switching", "worker-restarting"].map((state): [string, Record<string, unknown>, number] => [`it says ${state}`, working({ version: "0.229.0", generation: { state } }), 0]),
+    ["its own try failed", working({ version: "0.229.0", generation: { state: "attempt-failed" } }), 1],
   ];
   for (const [name, status, installs] of cases) {
     context.mock.timers.reset();
@@ -761,7 +786,84 @@ test("a service of the version before is brought up to date by itself only while
     await settle();
     assert.equal(it.sent("install").length, installs, name);
   }
-  assert.equal(cases.length, 5);
+  assert.equal(cases.length, 9);
+});
+
+test("a service that begins to change over by itself is left alone, and asked at once where that comes to nothing", async context => {
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app, before = it.status as Record<string, unknown>;
+  it.app.facts.set({ version: VERSION });
+  const portrait = it.replies.service as Record<string, unknown>;
+  it.replies.service = undefined;
+  await service.read();
+  it.status = { ...before, generation: { state: "preparing" } };
+  await service.read();
+  it.last("service").answer(portrait);
+  await settle();
+  assert.deepEqual([it.sent("install"), it.state("service")], [[], undefined]);
+  it.replies.service = portrait;
+  it.status = { ...before, generation: { state: "attempt-failed" } };
+  await service.read();
+  await settle();
+  assert.equal(it.sent("install").length, 1);
+});
+
+test("a service that restarts by itself under the update is no failure", async context => {
+  const gone = refused("NOT_RUNNING", { detail: { installed: true } });
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app;
+  it.app.facts.set({ version: VERSION });
+  it.replies.install = () => { it.status = gone; return refused("NOT_RUNNING"); };
+  await service.read();
+  await settle();
+  assert.equal(it.state("service"), "running", "it waits for the answer of the one that starts");
+  it.status = working();
+  await it.pass(500);
+  assert.deepEqual([it.state("service"), it.sent("install").length], [undefined, 1]);
+});
+
+test("an update of the service that failed is said until the service runs this version, however it got there", async context => {
+  const it = stage(context, working({ version: "0.229.0" })), { service } = it.app;
+  it.app.facts.set({ version: VERSION });
+  it.replies.install = refused("CONFLICT");
+  await service.read();
+  await settle();
+  assert.deepEqual([it.state("service"), it.app.operations.of("service")?.label], ["failed", "Updating the background service…"]);
+  await service.read();
+  assert.equal(it.state("service"), "failed", "control: it still runs the version before");
+  it.status = working();
+  await service.read();
+  assert.equal(it.state("service"), undefined);
+  it.replies.start = refused("CONFLICT");
+  it.status = stoppedByYou();
+  await service.read();
+  await service.start();
+  it.status = working();
+  await service.read();
+  assert.equal(it.state("service"), undefined, "it runs, so a start that failed is over too");
+});
+
+test("a failure on the service's row stays until the service is as the person wanted it", async context => {
+  const cases: [keyof typeof FAILED, string, Stage["status"], Stage["status"], Stage["status"]][] = [
+    ["start", "start", stoppedByYou(), stoppedByYou(), working()],
+    ["stop", "stop", working(), silent(), stoppedByYou()],
+    ["stop", "stop", working(), refused("NOT_RUNNING"), nothingSetUp()],
+    ["restart", "restart", working(runOf(1)), working(runOf(1)), working(runOf(2))],
+    ["remove", "remove-service", working(), stoppedByYou(), nothingSetUp()],
+  ];
+  for (const [what, op, before, other, wanted] of cases) for (const code of ["CONFLICT", "OPERATION_UNKNOWN"]) {
+    context.mock.timers.reset();
+    const it = stage(context, before), { service, operations } = it.app;
+    await service.read();
+    it.replies[op] = refused(code, { message: "No." });
+    await service[what as "start"]();
+    const shown = () => operations.of("service")?.failure;
+    assert.equal(shown(), FAILED[what], `${what} ${code}`);
+    it.status = other;
+    await service.read();
+    assert.equal(shown(), FAILED[what], `${what} ${code}: not there yet`);
+    it.status = wanted;
+    await service.read();
+    assert.equal(shown(), undefined, `${what} ${code}: there now`);
+  }
 });
 
 test("bringing it up to date gives way to an agent that just started, and is not tried again at once", async context => {

@@ -19,6 +19,9 @@
  *   its brackets, may hold one.
  * - A template with a tag whose own text shows a `.js`, with its escapes read or as it is written. The tag gets both.
  * - A module whose own name has characters that aren't found in a text, as a space.
+ * - A module that passes on all names of another package, as `export * from "x"` does. esbuild loses them for whoever loads that module later
+ *   and for the modules beside it.
+ * - A use of a name that the module it comes from doesn't have. esbuild only warns of it and writes `(void 0)()`.
  *
  * What it doesn't see: a name that goes through `join`, `concat`, `replace` or `await`, one that never shows its `.js`, as
  * `./worker.${kind}`, and what a folder's listing gives. No module may be opened that way.
@@ -63,7 +66,8 @@ const exportsOf = (files) => files.length ? JSON.parse(execFileSync(process.exec
   ['--input-type=module', '--eval', LIST_EXPORTS, ...files.map((file) => pathToFileURL(file).href)],
   { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })) : [];
 
-const SETTINGS = { bundle: true, packages: 'external', platform: 'node', target: 'node24', keepNames: true, legalComments: 'none', logLevel: 'error', metafile: true };
+const SETTINGS = { bundle: true, packages: 'external', platform: 'node', target: 'node24', keepNames: true, legalComments: 'none', logLevel: 'error', metafile: true,
+  logOverride: { 'import-is-undefined': 'error' } };
 
 const OWN_ADDRESS = `import { fileURLToPath as __packedPath } from "node:url";
 import { dirname as __packedFolder } from "node:path";
@@ -131,6 +135,8 @@ const PUT_TOGETHER = /(?:\}|\+\s*["'`]|["'`](?=[.-])(?!\.\.?\/))(?!\/)[\w@.$/-]*
 const sourceOf = (file, code) => ts.createSourceFile(file, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
 /** The module beside it that a statement imports. The packing follows those by itself. */
 const beside = ({ moduleSpecifier }) => moduleSpecifier?.text.startsWith('.') ? moduleSpecifier.text : undefined;
+/** `export * from "x"`, where x is another package. */
+const passesOnAll = (node) => ts.isExportDeclaration(node) && !node.exportClause && !beside(node);
 const isText = (node) => ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node);
 const isPlus = (node) => ts.isBinaryExpression(node) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.PlusEqualsToken].includes(node.operatorToken.kind);
 /** Whether what comes right after this starts a name, because a `/` is written there. */
@@ -204,6 +210,8 @@ async function findOpened(packages) {
         if (!file.endsWith('.js') || seen.has(`${item.name}/${file}`)) continue;
         seen.add(`${item.name}/${file}`);
         const code = await codeOf(join(item.root, file));
+        const all = sourceOf(file, code).statements.find(passesOnAll);
+        if (all) throw new Error(`${item.name}/${file} passes on all names of ${all.moduleSpecifier.text}. Write them out, or the packing loses them.`);
         if (/import\.meta\.(?:url|filename)/.test(code.replaceAll('import.meta.url.endsWith(".ts")', 'false').replace(FOLDER_ONLY, ''))) open(item, file);
         name(textsOf(`${item.name}/${file}`, code));
       }

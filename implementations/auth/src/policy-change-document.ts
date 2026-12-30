@@ -3,7 +3,7 @@ import { canonicalJson, assertLifecycleToken, isDerivedOwner, parseAgentUid } fr
 import { isTagPolicyRevision } from "./channel-tag-input.js";
 
 export type PolicyEntity = { readonly kind: "person" | "agent"; readonly id: string };
-export type PolicyChangeKind = "cut" | "end-membership";
+export type PolicyChangeKind = "cut" | "end-membership" | "start";
 export type PolicyDocumentLocator = { readonly token: string; readonly sha256: string };
 export type PolicyDocumentBytes = Readonly<Record<string, Uint8Array>>;
 
@@ -59,7 +59,8 @@ type ChangeCommon = {
 };
 
 export type CutChangeDocument = ChangeCommon & { readonly kind: "cut"; readonly waits: CutWaits };
-export type EndChangeDocument = ChangeCommon & { readonly kind: "end-membership"; readonly person: string; readonly swept: boolean };
+export type EndKey = { readonly person: string; readonly open: boolean; readonly swept: boolean };
+export type EndChangeDocument = ChangeCommon & { readonly kind: "end-membership" | "start"; readonly keys: readonly EndKey[] };
 export type PolicyChangeDocument = CutChangeDocument | EndChangeDocument;
 
 export type OpenPolicyRecord = {
@@ -220,7 +221,7 @@ function common(value: Record<string, unknown>, kind: PolicyChangeKind): ChangeC
     return fail("an unresolved principal has no result");
   }
   const base = revision(value.base), next = revision(value.revision);
-  if (BigInt(next) <= BigInt(base)) return fail("revision is not above base");
+  if (kind === "start" ? next !== base : BigInt(next) <= BigInt(base)) return fail("revision differs from the change kind");
   const principals = new Map<string, string>();
   for (const item of obligations) {
     const key = canonicalJson(item.principal), previous = principals.get(item.lifecycle);
@@ -238,28 +239,41 @@ function common(value: Record<string, unknown>, kind: PolicyChangeKind): ChangeC
 
 export function parsePolicyPlanDocument(value: unknown): PolicyPlanDocument {
   const row = exact(value, ["v", "space", "incarnation", "changeId", "kind", "base", "altered", "reach", "unresolved"]);
-  if (row.v !== 1 || (row.kind !== "cut" && row.kind !== "end-membership")) return fail("plan version or kind is malformed");
+  if (row.v !== 1 || (row.kind !== "cut" && row.kind !== "end-membership" && row.kind !== "start")) return fail("plan version or kind is malformed");
   const altered = distinct(row.altered, entity, "altered"), reach = distinct(row.reach, entity, "reach"), unresolved = distinct(row.unresolved, entity, "unresolved");
   if (altered.some(item => hasEntity(unresolved, item))) return fail("altered and unresolved are disjoint");
   if (row.kind === "cut" && unresolved.length > 0) return fail("a cut plan has no unresolved principals");
   if (row.kind === "end-membership" && unresolved.some(item => hasEntity(reach, item))) return fail("an end narrows every principal in its reach");
+  if (row.kind === "start" && (unresolved.length > 0 || !reach.every(item => item.kind === "person")
+    || altered.length !== reach.length || !altered.every(item => hasEntity(reach, item)))) return fail("a start plan names the same persons in altered and reach");
   return { v: 1, space: nonempty(row.space, "space"), incarnation: nonempty(row.incarnation, "incarnation"), changeId: text(row.changeId, ID32, "changeId"),
     kind: row.kind, base: revision(row.base), altered, reach, unresolved };
 }
 
 export function parsePolicyChangeDocument(value: unknown): PolicyChangeDocument {
-  if (!object(value) || (value.kind !== "cut" && value.kind !== "end-membership")) return fail("change kind is malformed");
+  if (!object(value) || (value.kind !== "cut" && value.kind !== "end-membership" && value.kind !== "start")) return fail("change kind is malformed");
   if (value.kind === "cut") {
     const row = exact(value, ["v", "space", "incarnation", "changeId", "kind", "base", "revision", "at", "affected", "obligations", "decisions", "decisionsServed", "unresolved", "waits"], ["inputs"]);
     const parsed = common(row, "cut");
     if (parsed.unresolved.length > 0) return fail("a cut has no unresolved principals");
     return { ...parsed, kind: "cut", waits: waits(row.waits) };
   }
-  const row = exact(value, ["v", "space", "incarnation", "changeId", "kind", "base", "revision", "at", "affected", "obligations", "decisions", "decisionsServed", "unresolved", "person", "swept"], ["inputs"]);
-  const parsed = common(row, "end-membership");
-  const person = typeof row.person === "string" && isDerivedOwner(row.person) ? row.person : fail("person is malformed");
-  if (parsed.unresolved.some(item => item.kind === "person" && item.id === person)) return fail("an end resolves its own person");
-  return { ...parsed, kind: "end-membership", person, swept: flag(row.swept, "swept") };
+  const row = exact(value, ["v", "space", "incarnation", "changeId", "kind", "base", "revision", "at", "affected", "obligations", "decisions", "decisionsServed", "unresolved", "keys"], ["inputs"]);
+  const parsed = common(row, value.kind);
+  const keys = distinct(row.keys, item => {
+    const key = exact(item, ["person", "open", "swept"]);
+    const person = typeof key.person === "string" && isDerivedOwner(key.person) ? key.person : fail("person is malformed");
+    const open = flag(key.open, "open"), swept = flag(key.swept, "swept");
+    if (open && swept) return fail("an open key is not swept");
+    return { person, open, swept };
+  }, "end keys");
+  if (new Set(keys.map(key => key.person)).size !== keys.length) return fail("an end names each key once");
+  if (value.kind === "end-membership" && (keys.length !== 1 || parsed.unresolved.some(item => item.kind === "person" && item.id === keys[0]?.person))) {
+    return fail("an ordinary end resolves its one person");
+  }
+  if (value.kind === "start" && (parsed.decisions.length > 0 || !parsed.decisionsServed || parsed.unresolved.length > 0
+    || parsed.obligations.some(row => row.replace || !row.readSteps))) return fail("a start end has only narrowing obligations");
+  return { ...parsed, kind: value.kind, keys };
 }
 
 export function policyDocumentLocator(token: string, bytes: Uint8Array): PolicyDocumentLocator {

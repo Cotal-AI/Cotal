@@ -585,12 +585,6 @@ try {
     toolText(soloPeek).includes("stranded-during-tui") && toolText(soloPeek).includes("peek: nothing cleared"),
     soloPeek,
   );
-  const soloPull = logEntries().find((e) => e.ev === "soloPull");
-  check(
-    "a clearing read after the peek leaves that DM queued for the turn loop",
-    toolText(soloPull).includes("1 connector-managed automatic message is still queued; peek to read it now."),
-    soloPull,
-  );
   check(
     "automatic DM delivery does not steer an externally started turn",
     !logEntries().some(
@@ -606,6 +600,30 @@ try {
   await dm("after-solo");
   const tSolo = await waitFor("post-solo turn", () => turnStarts().find((t) => t.includes("after-solo")));
   check("the pumped batch was acked with its own turn", !tSolo.includes("stranded-during-tui"), tSolo);
+
+  // The agent asks for them itself: a plain read in a turn the connector did not start returns the
+  // waiting posts and clears them, so the connector's next turn carries only what came after the read.
+  await sleep(500);
+  await dm("SOLOREAD hold");
+  await waitFor("the turn that reads", () => logEntries().find((e) => e.ev === "soloReadTurn"));
+  const posts = Array.from({ length: 16 }, (_, i) => `handled-post-${i + 1}.`);
+  for (const post of posts) await operator.multicast(post, { channel: "team" });
+  await waitFor("the second read", () => logEntries().find((e) => e.ev === "soloReadAgain"));
+  await dm("after-the-read");
+  const afterRead = await waitFor("the message sent after the read", () => turnStarts().find((t) => t.includes("after-the-read")));
+  const [firstRead, secondRead] = ["soloRead", "soloReadAgain"].map((ev) => toolText(logEntries().find((e) => e.ev === ev)));
+  check("a plain read in an externally started turn returns the 16 waiting posts", posts.every((post) => firstRead!.includes(post)), firstRead);
+  check("and a second read finds none of them", !secondRead!.includes("handled-post-") && !secondRead!.includes("queued"), secondRead);
+  await sleep(500);
+  check("no later turn brings a post that was read, and the message sent after the read comes", !turnStarts().some((t) => t.includes("handled-post-")), afterRead);
+
+  // In a turn the connector started, its own end commits what it carries, so a plain read leaves that and the post.
+  await dm("OWNREAD hold");
+  await waitFor("the connector's turn that reads", () => logEntries().find((e) => e.ev === "ownReadTurn"));
+  await operator.multicast("post-in-own-turn", { channel: "team" });
+  const ownRead = toolText(await waitFor("the read in the connector's turn", () => logEntries().find((e) => e.ev === "ownRead")));
+  check("a plain read in the connector's own turn leaves the waiting post", ownRead.includes("2 connector-managed automatic messages are still queued; peek to read them now."), ownRead);
+  check("and the next turn brings it", await waitFor("the post after the connector's turn", () => turnStarts().find((t) => t.includes("post-in-own-turn"))) !== undefined);
 
   // (7d) a turn we CLAIMED but never saw start. The claim comes from the turn/start response;
   // if closing the ledger also required a `turn/started` we never got, the host would wait for a

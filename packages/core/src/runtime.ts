@@ -1,3 +1,4 @@
+import type { PinnedProcess } from "./launch-process.js";
 import type { Extension } from "./registry.js";
 import type { LaunchSpec } from "./connector.js";
 import type { StartupOutcome } from "./startup-confirm.js";
@@ -52,11 +53,18 @@ export interface AgentHandle {
   readonly headless?: true;
   /** A local durable reference for a runtime that can later adopt this handle. */
   readonly reference?: RuntimeReference;
+  /** Present when the runtime learns {@link reference} only after the start. A manager waits for it before it
+   *  records the handle. It resolves once `reference` is final, which is absent when the agent has already ended.
+   *  It rejects when the agent never started or could not be identified, and the runtime has then closed it. */
+  referenceReady?(): Promise<void>;
   /** A local durable reference for closing the launch's work scope independently of terminal custody. */
   readonly workReference?: RuntimeReference;
   /** OS pid of the spawned child, when the backend owns a real process (pty/host); absent for
    *  backends that don't (tmux/cmux attach to an externally-owned process). */
   readonly pid?: number;
+  /** The agent's own program, where the runtime opened it in another program's terminal and pinned it itself. It is what a
+   *  manager writes down when it stops the agent, so that a later manager can tell whether that program still runs. */
+  readonly program?: PinnedProcess;
   status(): "running" | "exited";
   /** Tear the agent down. `graceful` (default) signals a clean exit (so the session
    *  leaves the mesh on its own) before ensuring the process/tab is gone; otherwise

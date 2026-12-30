@@ -17,6 +17,7 @@ import type { BackupManifest } from "../../implementations/cli/src/lib/backup-ar
 import {
   acquireMaintenanceLock,
   authDir,
+  BOUNDARY_CODES,
   canonicalLocalProcessPath,
   identityPinPath,
   MANAGER_PIDFILE,
@@ -31,8 +32,11 @@ import {
   saveSpaceAuth,
   shellPath,
   spaceAccountPath,
+  spaceSegment,
+  USAGE_CODES,
   verifyIdentityPin,
   writePidPair,
+  type Envelope,
   type ProcessOwner,
 } from "@cotal-ai/workspace";
 import {
@@ -2161,6 +2165,96 @@ async function otherAccountScenario(): Promise<void> {
   }
 }
 
+/** Restore keeps the revocation, or refuses the backup if its trust history could not be recorded. */
+async function revocationAfterBackupScenario(blockHistory = false): Promise<void> {
+  const name = blockHistory ? "revocation after full backup with unwritable history" : "revocation after full backup";
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-revocation-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-backup-revocation-home-")));
+  const { run, env } = sandboxRun(root, home);
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("COTAL_") && key !== "COTAL_HOME" && key !== "COTAL_SKIP_CONNECTOR_SEED") delete env[key];
+  }
+  const space = "backup_revocation";
+  const artifact = join(root, "full-backup");
+  const revoked = join(root, "revoked.creds"), kept = join(root, "kept.creds");
+  const report = { backup: "not run", revocation: "not run", restore: "not run", revoked: "not run", control: "not run" };
+  const command = (step: string, ...args: string[]) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, `${name}: ${step} did not complete`);
+  };
+  type Receipt = { kind?: string; selection?: string; alreadyRevoked?: boolean; revokedAt?: number; takesEffect?: string; journalState?: string };
+  const json = (...args: string[]) => {
+    const { status, stdout } = run(...args, "--json");
+    let receipt: Envelope<Receipt> | undefined;
+    try { receipt = JSON.parse(stdout); } catch { /* The missing receipt fails the named step. */ }
+    const code = receipt?.error?.code;
+    const safeCode = code && ([...USAGE_CODES, ...BOUNDARY_CODES, "OPERATION_UNKNOWN", "OPERATION_PARTIAL", "OPERATION_FAILED"] as readonly string[]).includes(code) ? code : "no code";
+    const ok = status === 0 && receipt?.outcome === "ok";
+    const verdict = ok ? "accepted" : `exit ${status ?? "unavailable"}, ${safeCode}`;
+    return { status, receipt, safeCode, ok, verdict };
+  };
+  const isRevoked = (reply: ReturnType<typeof json>) => reply.status === 2 && reply.receipt?.outcome === "refused" &&
+    reply.safeCode === "PERMISSION_DENIED" && reply.receipt.error?.message?.includes("was revoked at") === true;
+  try {
+    const port = await freePort().catch(() => { throw new Error(`${name}: could not allocate a loopback port`); });
+    const server = `nats://127.0.0.1:${port}`;
+    const who = (file: string) => json("who", "--creds", file, "--space", space, "--server", server);
+    // Keep service takeover out of this cell so that the only trust change is auth revoke-credential.
+    command("start static space", "up", "--detach", "--server", server, "--space", space, "--serve", "none");
+    for (const [label, file] of [["victim", revoked], ["control", kept]] as const) {
+      assert.ok(json("auth", "mint", label, "--no-expiry", "--out", file).ok, `${name}: mint ${label}`);
+      assert.ok(who(file).ok, `${name}: ${label} signs in before the backup`);
+    }
+    command("preserve first cut", "down", "--preserve-state");
+    const backup = json("backup", "create", artifact, "--only", "full");
+    const taken = backup.ok && backup.receipt?.result?.kind === "backup-created" && backup.receipt.result.selection === "full";
+    report.backup = taken ? "full backup taken" : `failed (${backup.verdict})`;
+    assert.ok(taken, `${name}: ${report.backup}`);
+    // Plain up consumes the cut; the revocation command refuses any retained maintenance journal.
+    command("resume first cut", "up", "--detach");
+    command("stop before revocation", "down", "--yes");
+    if (blockHistory) mkdirSync(join(authDir(root), spaceSegment(space), "account-history.json"), { recursive: true, mode: 0o700 });
+    const revocation = json("auth", "revoke-credential", revoked, "--space", space, "--yes");
+    const proof = revocation.receipt?.result;
+    const didRevoke = revocation.ok && proof?.kind === "credential-revoked" && proof.alreadyRevoked === false &&
+      typeof proof.revokedAt === "number" && proof.takesEffect === "next-up";
+    report.revocation = didRevoke ? "credential revoked" : `failed (${revocation.verdict})`;
+    assert.ok(didRevoke, `${name}: ${report.revocation}`);
+    command("start with revocation", "up", "--detach", "--server", server, "--space", space);
+    const before = who(revoked);
+    assert.ok(isRevoked(before), `${name}: revoked sign-in before restore: ${before.verdict}`);
+    if (blockHistory) report.revoked = "refused before restore (PERMISSION_DENIED)";
+    command("preserve second cut", "down", "--preserve-state");
+    const restore = json("backup", "restore", artifact);
+    if (blockHistory) {
+      const reason = restore.receipt?.error;
+      const refused = restore.status === 2 && restore.receipt?.outcome === "refused" && restore.safeCode === "CONFLICT";
+      report.restore = refused ? "refused (CONFLICT)" : restore.verdict;
+      assert.ok(refused && reason?.message.includes("its signed trust state changed after this backup in a way this root cannot trace") &&
+        reason.message.includes("a revocation that was not recorded here") &&
+        reason.remedy?.startsWith("use a full backup taken after that change;") && reason.remedy.includes("--only registry"),
+        `${name}: expected the untraceable trust refusal with the full and registry next steps`);
+      assert.equal(readMaintenanceJournal(root)?.state, "ready", `${name}: refusal leaves the cut ready`);
+      return;
+    }
+    const restored = restore.ok && restore.receipt?.result?.kind === "backup-restore" && restore.receipt.result.selection === "full" &&
+      restore.receipt.result.journalState === "active";
+    report.restore = restored ? "full restore succeeded" : `failed (${restore.verdict})`;
+    assert.ok(restored, `${name}: ${report.restore}`);
+    const victim = who(revoked);
+    const control = who(kept);
+    const refused = isRevoked(victim);
+    report.revoked = refused ? "refused (PERMISSION_DENIED)" : victim.verdict;
+    report.control = control.verdict;
+    assert.ok(refused && control.ok, `${name}: expected broker revocation refusal and a working control`);
+  } finally {
+    console.log(`${name}: backup=${report.backup}; revocation=${report.revocation}; restore=${report.restore}; revoked sign-in=${report.revoked}; control sign-in=${report.control}`);
+    run("down", "--yes");
+    rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 /** A store moved behind a link, `.cotal/nats` -> another disk, and an artifact written through a
  *  linked folder. The cut records the store by its real path, so a default restore is a same-path
  *  restore there, not an alternate target equal to the source, and verify reads the linked artifact
@@ -3226,6 +3320,8 @@ await timed("backupRestoreCycleScenario()", () => backupRestoreCycleScenario());
 await timed("emptyNewerCutScenario()", () => emptyNewerCutScenario());
 await timed("rolledBackRunsScenario()", () => rolledBackRunsScenario());
 await timed("otherAccountScenario()", () => otherAccountScenario());
+await timed("revocationAfterBackupScenario()", () => revocationAfterBackupScenario());
+await timed("revocationAfterBackupScenario(true)", () => revocationAfterBackupScenario(true));
 await timed("scenario(\"open\")", () => scenario("open"));
 await timed("scenario(\"auth\")", () => scenario("auth"));
 await timed("occupiedRestoreScenario()", () => occupiedRestoreScenario());

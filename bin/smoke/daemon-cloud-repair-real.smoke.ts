@@ -41,6 +41,9 @@
  *      the service's real connector repair (seeding allowed from this checkout, in this fixture only), the
  *      seed is finished, the service no longer reports A's space stopped on connector setup, and B's records
  *      are byte for byte unchanged.
+ *  R13 the service itself starts A's stopped spaces again between A's plan and A's apply. The fixture holds the
+ *      connector setup, so that start stands still in `starting` while A applies. It prints the spaces and the digest of
+ *      both plans. The approved plan still runs, once.
  *  R12 (installed CLI only, COTAL_REPAIR_REAL_INSTALLED) a `cotal up` Manager and a seat run on this computer from
  *      the same installation and config folder. A's space stops on a real connector failure and A asks for the
  *      connector repair: it is offered, applied and not refused, the seat's connector copy is byte for byte
@@ -59,7 +62,7 @@ import { basename, delimiter, dirname, join, relative, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
-import { spaceSegment } from "@cotal-ai/workspace";
+import { acquireLock, spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { accountRecordDir } from "../daemon/account-identity.js";
@@ -506,6 +509,43 @@ try {
     console.log(`  R11 after: team ${JSON.stringify({ state: team?.state, startupFailure: team?.startupFailure })}`);
     assert.notEqual(team?.startupFailure, "connector-setup-failed", "A's space no longer stops on connector setup");
     assert.deepEqual({ other: recordOf("other"), third: recordOf("third") }, before, "B's records are byte for byte unchanged");
+  });
+  await cell("R13 an approved plan still runs when the service has begun to start one of its stopped spaces again", async () => {
+    await stopService();
+    saveCustody();
+    intend("other", false);
+    for (const space of ["team", "team-second"]) { intend(space, true); userAuthSpace(space); }
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv({ ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" }), cwd: root, encoding: "utf8", timeout: 600_000 });
+    assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
+    writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
+    await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
+    const spacesOf = (plan: Ack) => (plan.steps?.find(item => item.step === "spaces" && item.outcome === "fix")?.spaces ?? []) as string[];
+    const states = async () => { const reply = await queryDaemon({ paths }); return reply.ok ? (reply.result.managers ?? []).filter(manager => manager.space.startsWith("team")).map(manager => `${manager.space} ${manager.state}`) : []; };
+    const planned = await plannedConnectors();
+    console.log(`  R13 approved plan: ${planned.digest?.slice(0, 12)}, stopped ${JSON.stringify(spacesOf(planned))}`);
+    assert.equal(spacesOf(planned).length, 2, "both of A's spaces have stopped");
+    // The service tries a stopped space again by itself. While somebody else sets up the connectors, that start waits.
+    const setup = acquireLock(seedFile("reconcile.lock"), { label: "the fixture's connector setup", waitMs: 60_000 });
+    let applied: Ack, ran: number, refusals: number;
+    try {
+      let seen: string[] = [];
+      for (let i = 0; i < 600 && !seen.some(row => row.endsWith(" starting")); i++) { await sleep(200); seen = await states(); }
+      assert.ok(seen.some(row => row.endsWith(" starting")), `the service starts one of them again by itself (${seen.join(", ")})`);
+      const now = await ask("a", { request: "plan" });
+      console.log(`  R13 plan during that start: ${now.digest?.slice(0, 12)}, stopped ${JSON.stringify(spacesOf(now))}; ${seen.join(", ")}`);
+      assert.notDeepEqual(spacesOf(now), spacesOf(planned), "that space is not among the stopped ones for the time being");
+      ran = applies(); refusals = refusedOps("connectors-repair");
+      const asked = ask("a", { request: "apply", digest: planned.digest, consent: [] }, 600_000);
+      await until(() => applies() > ran || ackOf("a", revisions)?.state === "refused", "the apply begins or is refused");
+      setup.release();
+      applied = await asked;
+    } finally { setup.release(); }
+    const row = applied.steps?.find(item => item.step === "connectors");
+    console.log(`  R13 observed: answered ${applied.state}${applied.reason ? `/${applied.reason}` : ""}, connectors ${row?.changed ? "changed" : row?.failed ? "failed" : "not run"}, ${applies() - ran} apply; ${(await states()).join(", ")}`);
+    assert.notEqual(applied.state, "refused", `nothing the person approved has changed (${applied.reason ?? ""})`);
+    assert.equal(applies() - ran, 1, "1 apply");
+    assert.equal(refusedOps("connectors-repair") - refusals, 0, "the service refused nothing");
+    assert.equal(row?.changed, true, "the connector repair ran and succeeded");
   });
   if (installedRoot) await cell("R12 a remote Repair while a Manager and a seat run on this computer completes, is not refused, and leaves the seat's copy byte for byte", async () => {
     await stopService();

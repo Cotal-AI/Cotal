@@ -292,8 +292,9 @@ export function reopenClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv)
  * retained under. When that session is a fork this connector retained for this seat, the copy on
  * disk must still be the retained one, as it must when the launch carries the reference. The record
  * is found by seat and session id among the project's retained records. A seat with no such record
- * is left to the continue check. */
+ * is left to the continue check. Forks are retained on Linux only. */
 export function assertRetainedForkKept(opts: LaunchOpts, env: NodeJS.ProcessEnv, sessionId: string): void {
+  if (process.platform !== "linux") return;
   let seat: string;
   try {
     seat = seatPin(opts);

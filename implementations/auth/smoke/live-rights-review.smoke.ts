@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SignJWT, generateKeyPair } from "jose";
 import { mintLifecycleUid } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { grantActor, grantManagedActor } from "../src/ledger.js";
 import { editLiveRights, readLiveChannel, reviewLiveRights } from "../src/live-rights.js";
@@ -14,6 +15,8 @@ import type { LiveRightsAuthority } from "../src/live-rights-policy.js";
 import { handleLiveRightsReview } from "../src/service-live-rights-review.js";
 import { liveFileCapability, type ServiceLiveRights } from "../src/service-live-rights.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const space = "live_review_fixture";
 const dir = mkdtempSync(join(tmpdir(), "live-rights-review-"));
 const ownerSecret = randomBytes(32);
@@ -31,7 +34,7 @@ const authority: LiveRightsAuthority = { dir, space, observe: async () => ({
   governs: (person, target) => person.owner === target.owner,
 }) };
 const fail = (): never => { throw new Error("This route should only call the live rights reviewer and writer"); };
-const liveRights: ServiceLiveRights = { ...routes, resolveLiveRightsCaller: fail, readLiveChannel: fail, readLiveCapability: fail, readLiveFileCommand: fail, readLiveManagerCommand: fail, readLiveArtifactAccess: fail,
+const liveRights: ServiceLiveRights = { ...routes, resolveLiveRightsCaller: fail, readLiveChannel: fail, observeChannelReads: fail, readLiveCapability: fail, readLiveFileCommand: fail, readLiveManagerCommand: fail, readLiveArtifactAccess: fail,
   current: fail, restrictions: fail, ask: fail, ownAsk: fail, channelProfile: fail };
 const ctx = { badCaps: [], cap, space, dir, ownerSecret, liveRights, bridgeIdp: { issuer, audience: issuer, key: async () => keys.publicKey } };
 const server = createServer((req, res) => {
@@ -93,3 +96,4 @@ try {
   await new Promise<void>(resolve => server.close(() => resolve()));
   rmSync(dir, { recursive: true, force: true });
 }
+emitSentinel({ passed: counted.cells(), failed: 0 });

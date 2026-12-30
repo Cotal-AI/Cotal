@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { createPrivateRecord } from "./secret-fs.js";
 import { WaitBudget } from "./wait-budget.js";
+import { processStatFields } from "./proc-stat.js";
 
 /**
  * A machine-local, crash-safe advisory file lock, shared by every serialized workstation mutation
@@ -95,20 +96,6 @@ export class LockReclaimError extends Error {
   constructor(message: string, path: string) {
     super(message);
     Object.defineProperties(this, { path: { value: path } });
-  }
-}
-
-/** Read one Linux process snapshot. The remainder starts at field 3 (state). */
-function processStatFields(pid: number): string[] | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // comm can contain spaces and parentheses, so only its final terminator is structural.
-    const after = stat.lastIndexOf(") ");
-    if (after < 0 || stat.slice(0, stat.indexOf(" ")) !== String(pid)) return undefined;
-    return stat.slice(after + 2).trim().split(/\s+/);
-  } catch {
-    // An absent or unreadable identity is not evidence of death.
-    return undefined;
   }
 }
 

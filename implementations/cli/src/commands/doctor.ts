@@ -90,6 +90,7 @@ import { noExpiryRecordPath, noExpiryRequestedAt } from "../lib/no-expiry-record
 import { credentialExportStore } from "../lib/credential-exports.js";
 import { readStackJournal } from "../lib/stack-journal.js";
 import { recordTelemetryError } from "../telemetry.js";
+import { doctorBroker } from "./doctor-broker.js";
 import { checkSpaceName } from "./meshes-add.js";
 
 export const doctorFlags = [jsonFlag, plainFlag,
@@ -138,13 +139,15 @@ interface RepairObservation {
   coordinationCleanup: "not-opened" | "confirmed" | "unconfirmed";
 }
 
-/** Bare `doctor` runs the check of `doctor auth`. A repair is asked for by name, with `doctor auth --fix`. A direct
+/** Bare `doctor` runs the check of `doctor auth`, and `doctor broker` takes no `--fix`. A repair is asked for by name, with `doctor auth --fix`. A direct
  *  caller can pass any value for `--fix`, and only `true` asks for a repair, so another one is refused. */
 export function validateDoctorArguments(args: ParsedArgs): void {
   presentationOf(args.values);
   const { fix } = args.values;
+  const broker = args.positionals[0] === "broker";
+  if (broker && (args.positionals.length !== 1 || fix !== undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "use doctor broker [--space <space>] [--json|--plain]");
   const bare = args.positionals.length === 0 && !fix;
-  if ((fix !== undefined && typeof fix !== "boolean") || (!bare && (args.positionals.length !== 1 || args.positionals[0] !== "auth"))) throw new CommandFailure("refused", "USAGE_INVALID", "use doctor auth [--fix] [--space <space>] [--json|--plain]");
+  if ((fix !== undefined && typeof fix !== "boolean") || (!bare && !broker && (args.positionals.length !== 1 || args.positionals[0] !== "auth"))) throw new CommandFailure("refused", "USAGE_INVALID", "use doctor auth [--fix] [--space <space>] [--json|--plain]");
   const space = args.values.space;
   if (typeof space === "string") {
     try { spaceKey(space); } catch {
@@ -278,6 +281,7 @@ function doctorUserAuthMode(root: string, space: string): boolean {
 /** Local credential observations only; native repair remains an explicit, separately labeled phase. */
 export async function doctor(args: ParsedArgs): Promise<void> {
   validateDoctorArguments(args);
+  if (args.positionals[0] === "broker") return doctorBroker(args.values as FlagValues<typeof doctorFlags>);
   const homeProblem = windowsHomeWriteProblem(homeCotalDir());
   if (homeProblem) recordOperationWarning(homeProblem, { echo: !args.values.json });
   if (!args.values.json && !args.values.plain) console.log(`Cotal ${cliVersion()}: ${cachedUpdateSummary(cliVersion())}`);

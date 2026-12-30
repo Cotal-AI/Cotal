@@ -17,7 +17,7 @@ const UNANSWERED_READ_RETRY_MS = 250;
 
 export interface SubmitAndFollowGoalOptions {
   /** Read through the current authorized transport. Cancellation owns this read, not the goal. A read
-   *  that throws the broker's no-responder refusal (unanswered, `not-executed`) did not run, and one that
+   *  that throws the broker's no-responder refusal for its describe or command did not run, and one that
    *  throws `deadline-exceeded` drew no answer in its time. Both are read again until the deadline. Any
    *  other failure ends the observation with an unknown outcome. */
   reconcile?: (goalId: string, attributed: EpAttributedReply, context: {

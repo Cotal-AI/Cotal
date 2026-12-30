@@ -20,6 +20,7 @@
         "minHeight": 660,
         "visible": false,
         "backgroundColor": "#fffcee",
+        "backgroundThrottling": "disabled",
         "skipTaskbar": false
       }
     ],

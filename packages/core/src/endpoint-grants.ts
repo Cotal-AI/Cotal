@@ -228,7 +228,7 @@ export const OPERATOR_SEAT_COMMANDS = Object.freeze(["input", "interrupt", "turn
  *  own owner, and the auth callout mints them from the ledger row's kind, never from a scope token,
  *  so a person cannot hand them to the agents they spawn. `turn` stays with the run driver's
  *  operator instrument. */
-export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "sleep", "wake", "attach", "input", "interrupt"] as const);
+export const PERSON_SEAT_COMMANDS = Object.freeze(["despawn", "stop-keep-chat", "sleep", "wake", "attach", "input", "interrupt"] as const);
 /** Untargeted manager endpoint additions for the `spawn` capability: persona writes, persona-catalog
  *  reads, per-agent inspection, and goal outcome reads. Each command's responder enforces its
  *  caller scope. */
@@ -549,6 +549,7 @@ export function operatorInstrumentCapabilities(tier: "privileged" | "admin", cal
   ];
   if (tier === "admin") {
     caps.push(
+      { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "stop-keep-chat", target: { mode: "any", tOwner: "*" } },
       ...SPAWN_OWNER_SNAP.map((command) => ({
         endpoint: BASELINE_LIFECYCLE_ENDPOINT, command,
         target: { mode: "any", tOwner: "*" } as EpTarget,

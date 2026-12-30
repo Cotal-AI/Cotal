@@ -20,7 +20,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND,
   ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS,
-  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_LINK_MAX_TTL_SECONDS, composeSpaceAuth, confirmAttach, CotalEndpoint,
+  ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS, composeSpaceAuth, confirmAttach, CotalEndpoint,
   ARTIFACT_MAX_BYTES, ARTIFACT_STAGE_TTL_MS, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER, fetchArtifact, fetchArtifactTo, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact, serverConfig, setupSpaceStreams,
   ARTIFACTS_SERVE_DEADLINE_KEY, EpEnvelopeError, parseArtifactsServeDeadline, readArtifactsServeDeadline, authorizeServeGrant, beginPut, commitPut, credsClaims, principalKey, serveIssuanceGateKv, withEndpointServeExecutorSession,
@@ -441,7 +441,7 @@ try {
   // ---- a reader removed through the real read ACL ----
   // The provisioner narrows bob's live row in the registry the daemon reads, as a revoke does. Every
   // read verb then refuses him before anything digest-dependent is read. A range link issued before
-  // the narrowing is not revoked: it stays usable until its signed expiry, at most 300 s after issue.
+  // the narrowing is not revoked: it stays usable until its signed expiry, at most 30 s after issue.
   {
     const bytes = randomBytes(70_001);
     const x = await share(alice, bytes, "revoked.bin");
@@ -470,22 +470,22 @@ try {
     const collapsed = refusedAs(after.list, "list") && refusedAs(after.begin, "fetch-begin") && refusedAs(after.inline, "fetch-chunk")
       && refusedAs(after.link, "fetch-chunk") && after.beginMissing === after.begin && after.linkMissing === after.link;
 
-    // The held link: its signed expiry is the one the store enforces, and it lies within 300 s of issue.
+    // The held link: its signed expiry is the one the store enforces, and it lies within 30 s of issue.
     const claims = JSON.parse(Buffer.from(new URL(held.url).searchParams.get("c")!, "base64url").toString("utf8")) as
       { method: "GET"; key: string; exp: number; offset: number; length: number };
-    const bounded = claims.exp === Date.parse(held.expiresAt) && claims.exp - receivedAt <= ARTIFACT_LINK_MAX_TTL_SECONDS * 1000;
+    const bounded = claims.exp === Date.parse(held.expiresAt) && claims.exp - receivedAt <= ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS * 1000;
     const honoured = await fetch(held.url, { headers: held.headers });
     const stillHonoured = honoured.status;
     await honoured.arrayBuffer();
     // The held link's own claims, signed by the store with only the expiry reached: the store's rule
-    // refuses it, so the held link stops at its signed `exp` without the cell waiting 300 s. The
+    // refuses it, so the held link stops at its signed `exp` without the cell waiting 30 s. The
     // daemon shares this process, so its clock is not moved.
     const lapsed = await fetch(objectServer.sign({ ...claims, exp: Date.now() - 1 }), { headers: held.headers });
     const lapsedBody = await lapsed.text();
 
     await provisionerEp.commitAcl(bobKey, uidOf.get(bob)!, [channel]);
     const restored = sha((await fetchArtifact(bob, x.digest, channel)).bytes) === x.digest;
-    check("a reader narrowed out of the channel through the real read ACL is refused list, fetch-begin and fetch-chunk with the collapsed refusal; a range link already issued is not revoked and stays usable until its signed expiry, at most 300 s after issue, and the store refuses it after that expiry",
+    check("a reader narrowed out of the channel through the real read ACL is refused list, fetch-begin and fetch-chunk with the collapsed refusal; a range link already issued is not revoked and stays usable until its signed expiry, at most 30 s after issue, and the store refuses it after that expiry",
       listedBefore && readBefore && /needs a client that downloads directly/.test(inlineBefore) && collapsed
         && bounded && stillHonoured === 206 && lapsed.status === 403 && lapsedBody === "the link has expired" && restored,
       { listedBefore, readBefore, inlineBefore, after, bounded, exp: claims.exp, receivedAt, stillHonoured, lapsed: lapsed.status, lapsedBody, restored });

@@ -216,7 +216,7 @@ async function outOfOrder(broker: HostedAuthFixture, account: HostedAuthAccount)
 
 async function promisedPlaces(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const charge = 16_384 + Buffer.byteLength(`$KV.cotal_tag_operations_${account.space}.entry.v1`) + 34;
-  for (const limits of [{ maxRetainedMessages: 14 }, { maxRetainedMessages: 64, maxHeadBytes: 16_384, maxRetainedBytes: 14 * charge }]) {
+  for (const limits of [{ maxRetainedMessages: 15 }, { maxRetainedMessages: 64, maxHeadBytes: 16_384, maxRetainedBytes: 15 * charge }]) {
     for (const by of [100, 99]) {
       const { asked, gate } = closingGate(), f = await fixture(broker, account, { capacity: 8, ...limits, evidence: { gate6: gate } });
       try {
@@ -854,7 +854,7 @@ async function fullMessage(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(asked, [], "nothing may leave yet");
     const { messages } = (await f.manager.streams.info(f.stream)).state;
     assert(attempts.length > 1 && attempts.length < capacity, "the capacity has room");
-    assert(messages + 1 + 4 * (attempts.length + 1) + 3 <= maxRetainedMessages, "the log has room");
+    assert(messages + 1 + 4 * (attempts.length + 1) + 4 <= maxRetainedMessages, "the log has room");
     await moveTime(f, 100);
     const before = await f.read(), cuts = watchCuts(f);
     assert.equal(removableRows(await historyOf(f)).length, attempts.length, "all of them could leave");

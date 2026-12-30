@@ -16,7 +16,7 @@ import { cotalAuthProvider } from "../../auth/src/provider.js";
 import { ensureCalloutAuth } from "../../auth/src/store.js";
 import { Manager, type ManagedAgent, type ManagerOptions } from "../src/manager.js";
 import { preservationOf } from "../src/preservation.js";
-import { readSeatRecord, writeAsleepSeatRecord, writeReleasedSeatReference, writeSeatRecord, type AsleepSeatRecord, type SeatRecord } from "../src/resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, readReleasedSeatReference, readSeatRecord, writeAsleepSeatRecord, writeEndedSeatRecord, writeReleasedSeatReference, writeSeatRecord, type AsleepSeatRecord, type SeatRecord } from "../src/resume.js";
 import { retireFencedSleepingSeat } from "../src/sleep-relaunch.js";
 
 const { check, finish } = createSuite();
@@ -393,6 +393,38 @@ try {
     check(`nor does the service's confirmation for ${title}`, computer.secrets("builder", newer).every((path) => !existsSync(path)) && computer.pending(newer) === undefined
       && computer.pending(uid) !== undefined && manager["retirement"].held("builder")?.target.lifecycleUid === uid, computer.files());
     manager["retirement"].pending.stop();
+  }
+  {
+    const computer = new Computer(), uid = await computer.seed("builder");
+    const live = readSeatRecord(computer.root, space, "builder")!;
+    writeEndedSeatRecord(computer.root, computer.instanceId, live.agent);
+    computer.release("builder", uid);
+    computer.leave("builder", uid);
+    const manager = computer.manager().loadPending(), retirement = manager["retirement"];
+    const loaded = retirement.pending.has(uid);
+    computer.answer = "retired";
+    manager.startPending();
+    await pass(1);
+    let launchHeld = false;
+    try { checkSeatRecordLaunch(computer.root, space, "builder"); }
+    catch (error) { launchHeld = error instanceof HeldSeatRecordError; }
+    check("a legacy retirement journal settles without discarding unknown ended custody", loaded &&
+      computer.asked.some(({ uid: asked }) => asked === uid) && computer.pending(uid) === undefined && launchHeld &&
+      readSeatRecord(computer.root, space, "builder")?.state === "ended" &&
+      readReleasedSeatReference(computer.root, space, "builder")?.lifecycleUid === uid, computer.files());
+    retirement.pending.stop();
+  }
+  {
+    const computer = new Computer(), uid = await computer.seed("builder");
+    const path = join(computer.records, "builder.json");
+    writeFileSync(path, JSON.stringify({ version: "cotal-seat-record/v2", state: "ended" }), { mode: 0o600 });
+    computer.leave("builder", uid);
+    computer.answer = "retired";
+    const manager = computer.manager().loadPending().startPending(), retirement = manager["retirement"];
+    await pass(1);
+    check("a confirmed retirement settles even when its seat record cannot be parsed", computer.asked.length === 1 &&
+      computer.asked[0]?.uid === uid && computer.pending(uid) === undefined && !retirement.hasHold("builder") && existsSync(path), computer.files());
+    retirement.pending.stop();
   }
   {
     // Beside the pending retirement lies something of another agent with the name.

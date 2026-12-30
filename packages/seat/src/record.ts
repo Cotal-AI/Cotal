@@ -106,6 +106,13 @@ export function processStatFields(pid: number): string[] | undefined {
   return read.kind === "fields" ? read.fields : undefined;
 }
 
+/** Whether a process with these {@link processStatFields} still runs. Linux lists one as a zombie as soon as its main
+ *  thread has ended, also while another of its threads goes on. With one thread left, or none, it only waits for its
+ *  parent to collect it. */
+export function statRuns(fields: readonly string[]): boolean {
+  return !/^[ZX]$/.test(fields[0] ?? "") || Number(fields[17]) > 1;
+}
+
 /** The one read of `/proc/<pid>/stat`: its parsed fields, a read that failed, or an entry that does not parse. */
 function readStat(pid: number): { kind: "fields"; fields: string[] } | { kind: "unread" } | { kind: "malformed" } {
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return { kind: "malformed" };
@@ -162,8 +169,9 @@ export function observeProcessStart(pid: number): ProcessStart | undefined {
 
 /** Whether the process recorded as `pid` with `recorded` start is the same living occurrence, is gone, or cannot be
  *  told. "gone" only on positive evidence: the kernel answering that no such process exists when its entry cannot be
- *  read, or, through this process's own view held before and after the read, a zombie or a start token that differs
- *  from a comparable recorded one. "same" only when a comparable recorded token equals one read the same way.
+ *  read, or, through this process's own view held before and after the read, a zombie with no thread left running or a
+ *  start token that differs from a comparable recorded one. "same" only when a comparable recorded token equals one
+ *  read the same way.
  *  Everything else is "unknown". */
 export function processIdentity(pid: number, recorded: ProcessStart): "same" | "gone" | "unknown" {
   if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
@@ -174,7 +182,7 @@ export function processIdentity(pid: number, recorded: ProcessStart): "same" | "
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
   }
   if (read.kind !== "fields" || !ownProcView()) return "unknown";
-  if (read.fields[0] === "Z") return "gone";
+  if (!statRuns(read.fields)) return "gone";
   if (!recorded.comparable) return "unknown";
   return read.fields[19] === recorded.token ? "same" : "gone";
 }

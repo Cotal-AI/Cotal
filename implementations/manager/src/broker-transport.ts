@@ -14,6 +14,10 @@ import { appendStaticCredentialRow, recordSlotCredential, staticLifecycleTranspo
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
+/** Close a one-shot connection whose requests are all answered. Its user does not wait for the teardown, which takes two
+ *  more round trips to the broker. */
+const closeLater = (nc: NatsConnection): void => { void drainAndClose(nc).catch(() => {}); };
+
 /** What {@link BrokerTransport} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface BrokerTransportDeps {
@@ -142,7 +146,7 @@ export class BrokerTransport {
       const authKv = await kvm.open(epAuthBucket(this.config.space));
       return await fn(staticLifecycleTransport(recordsKv, authKv));
     } finally {
-      await drainAndClose(nc);
+      closeLater(nc);
     }
   }
 
@@ -156,9 +160,9 @@ export class BrokerTransport {
     const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
     try {
       const kvm = new Kvm(nc);
-      return await fn(await bindIssuedStores(kvm, await jetstreamManager(nc), this.config.space));
+      return await fn(await bindIssuedStores(kvm, await jetstreamManager(nc, { checkAPI: false }), this.config.space));
     } finally {
-      await drainAndClose(nc);
+      closeLater(nc);
     }
   }
 

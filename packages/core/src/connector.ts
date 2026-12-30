@@ -577,6 +577,8 @@ export interface ConnectorSessions {
    *  that is not a whole session of this harness. A connector with it also launches a fork of that file: the
    *  Manager hands it over as {@link SavedSessionSource.snapshotFile} under {@link RECEIVED_SESSION_STORE}. */
   readReceived?(file: { fd: number; size: number; signal?: AbortSignal }): Promise<ReceivedSession>;
+  /** Verify the exact saved chat reported by a stopped seat in its own launch store. */
+  stoppedRevision?(opts: SavedSessionListOpts & { id: string; store: string }): Promise<string | undefined>;
 }
 
 /** The store that a received session is listed at: this and the ID of its transfer. No harness has such a store. */

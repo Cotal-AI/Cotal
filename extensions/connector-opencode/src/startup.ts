@@ -1,4 +1,5 @@
-/** OpenCode 1 can spend several minutes installing its own dependencies in a fresh home. */
+/** OpenCode 1 can spend several minutes installing its own dependencies in a fresh home, and answers no
+ *  request while it does. Stopping it starts the installation over, so it gets the whole time. */
 export const opencodeBootTimeoutMs = (line: 1 | 2): number => line === 1 ? 400_000 : 120_000;
 export const OPENCODE_SLOW_START_NOTICE = "OpenCode is still starting. If this is its first start, setup can take a few minutes.";
 export const OPENCODE_MODEL_MISSING = "[cotal-model-missing]";

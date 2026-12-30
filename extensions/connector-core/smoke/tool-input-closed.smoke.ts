@@ -123,12 +123,13 @@ check("the shared parser refuses JSON-own __proto__ before Zod can strip it", pr
 // calls `cotalToolSpecs()` itself, so the array it registers is not the `specs` array above.
 // Wrapping `run` on a spec from `specs` therefore observes nothing the server ever calls, and its
 // counter reads zero whether the refusal bit or not. The agent proxy IS the object the server was
-// handed, so every property access it sees is an execution that got past the boundary.
+// handed, so every call it sees is an execution that got past the boundary. It counts calls and
+// not property reads: the renderer reads the agent's session state to decide which tools it
+// offers, before any call arrives, and a read is not a tool running.
 const reached: string[] = [];
 const agent = new Proxy({} as MeshAgent, {
   get(_t, prop) {
-    reached.push(String(prop));
-    throw new Error(`the tool reached the mesh agent (${String(prop)}) — it should have been refused`);
+    return () => { reached.push(String(prop)); };
   },
 });
 
@@ -146,6 +147,7 @@ const client = new Client({ name: "tool-input-closed-client", version: "0.0.0" }
 await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
 
 const listed = await client.listTools();
+const callsAfterList = reached.length;
 const emitted = listed.tools.filter((t) => t.inputSchema && Object.keys(t.inputSchema.properties ?? {}).length > 0);
 const open = emitted.filter((t) => (t.inputSchema as { additionalProperties?: unknown }).additionalProperties !== false);
 check(`the MCP renderer EMITS additionalProperties:false for every tool with arguments (${emitted.length})`,
@@ -160,10 +162,12 @@ check(`...and for every ZERO-ARGUMENT tool too, which is where the seam was open
   emittedZero.length === zeroArg.length && emittedZero.length > 0 && openZero.length === 0,
   { openZero: openZero.map((t) => t.name), expected: zeroArg.length });
 
+// `status` makes the call one that changes the agent when it is let through, so the extras are
+// still the only reason it can fail and a call that slipped past would be counted.
 let refusal: string | undefined;
 let succeeded = false;
 try {
-  const r = await client.callTool({ name: probeName, arguments: { ...IDENTITY_EXTRA } });
+  const r = await client.callTool({ name: probeName, arguments: { status: "working", ...IDENTITY_EXTRA } });
   succeeded = !r.isError;
   if (r.isError) refusal = textOf(r);
 } catch (e) {
@@ -174,7 +178,7 @@ check("an MCP call carrying identity-shaped extras is REFUSED TO THE CALLER, nam
   !succeeded && !!refusal?.endsWith(NAMES_THE_KEYS),
   { refusal, succeeded });
 check("...and the tool's run never executed — the refusal precedes the effect, it does not report one",
-  reached.length === 0, { reached });
+  reached.length === callsAfterList, { callsAfterList, reached });
 
 // A zero-argument tool through the SAME real client. This is the case that shipped broken, and it
 // cannot be inferred from the argument-bearing one: it travelled a different registration branch.
@@ -189,22 +193,23 @@ try {
   zeroRefusal = (e as Error).message;
 }
 check(`a ZERO-ARGUMENT tool (${zeroName}) also refuses identity-shaped extras rather than running without them`,
-  !zeroSucceeded && !!zeroRefusal?.endsWith(NAMES_THE_KEYS) && reached.length === 0,
-  { zeroRefusal, zeroSucceeded, reached });
+  !zeroSucceeded && !!zeroRefusal?.endsWith(NAMES_THE_KEYS) && reached.length === callsAfterList,
+  { zeroRefusal, zeroSucceeded, callsAfterList, reached });
 
-// POSITIVE CONTROL, and the reason the two `reached.length === 0` assertions above mean anything:
-// a well-formed call must get PAST the boundary and touch the agent. Without this, a witness that
+// POSITIVE CONTROL, and the reason the two `reached.length === callsAfterList` assertions above mean
+// anything: a well-formed call must get PAST the boundary and call the agent. Without this, a witness that
 // can never fire — the previous version wrapped `run` on a spec array the server never registered
 // — reads exactly like a refusal that works.
 let controlErr: string | undefined;
+const callsBeforeControl = reached.length;
 try {
-  const r = await client.callTool({ name: probeName, arguments: {} });
+  const r = await client.callTool({ name: probeName, arguments: { status: "working" } });
   if (r.isError) controlErr = JSON.stringify(r.content);
 } catch (e) {
   controlErr = (e as Error).message;
 }
 check("CONTROL: a well-formed call to the same tool DOES reach the agent — the witness can fire",
-  reached.length > 0, { reached, controlErr });
+  reached.length > callsBeforeControl, { callsBeforeControl, reached, controlErr });
 
 await client.close();
 await server.close();

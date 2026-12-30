@@ -32,6 +32,7 @@ import {
   type RunAdmission, type RunStatusView, type RunCancelResult, type EndpointReply, type RemoteManagedAgentEnrollmentRequest,
   registry, RUN_HOST_KIND, COTAL_LANG_RUN_HOST, type RunHost,
   identityFromCreds, credsFromJwt,
+  provisionAgentDurables,
   CotalEndpoint, type Connector, type LaunchOpts, type RuntimeProvider, type AgentHandle,
   runDriverCaller, epRequestSubject, epCall, mintConnectionEvictorCreds, mintMembershipObserverCreds, type IssuedCaller,
 } from "@cotal-ai/core";
@@ -46,7 +47,7 @@ import {
 import { openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
 import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
 import { captureGrantOccurrence, readParentAdmission, runParentAdmissionKey } from "../src/managed-parent-admission.js";
-import { assertWithinRunDelegation, SpawnerGrantRefusal } from "../src/ledger.js";
+import { assertWithinRunDelegation, SpawnerGrantRefusal, withManagedGrantTransaction } from "../src/ledger.js";
 import { Manager, managerClusterArtifacts, managerGrantPolicyFor, registerRemoteManagerAuthority } from "../../manager/src/index.js";
 import { hostedManagerGrantReader } from "../../manager/src/current-grant.js";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
@@ -109,6 +110,14 @@ const names = [
   "a hosted workflow retries its default helper without files after a live cut, including when both file tokens were stored",
   "a hosted default helper retries a live file cut while an explicit file grant is refused",
   "local and hosted default helpers keep their starter's remaining channels after a live cut",
+  "a run's helper whose first answer was lost is answered under the run's next start of it, and refused after the run was revoked",
+  "an owner without the requested right sees and declines the ask without granting it",
+  "a non-owner admin can take a right away only from a target the host lets them govern",
+  "the same owner cannot approve a right they lack and the ask stays open",
+  "a governing delegate without the requested right cannot see or decline the ask",
+  "a person who holds the requested right approves the ask",
+  "an owner sees both requested rights and can approve only the one they hold",
+  "a governing delegate sees only the right they hold and cannot decline the whole ask",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -173,7 +182,11 @@ await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}`;
 rmSync(join(a.stateDir, "idp.json"));
 ensurePinnedIdp(a.stateDir, `${origin}/api/auth`);
-const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))!, origin, "u1-human");
+const ownerSecret = (await loadOwnerSecret(a.store, a.space))!;
+const owner = deriveOwnerForIdpSubject(ownerSecret, origin, "u1-human");
+const outsideAdminOwner = deriveOwnerForIdpSubject(ownerSecret, origin, "u1-outside-admin");
+const delegateSubject = "u1-rights-delegate";
+const delegateOwner = deriveOwnerForIdpSubject(ownerSecret, origin, delegateSubject);
 const cli = grantActor(a.stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise", "tags"], allowSubscribe: [">"], allowPublish: [">"] });
 const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" }).setSubject("u1-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
 let service: AuthServiceHandle | undefined;
@@ -223,8 +236,11 @@ const observingHost: RunHost = { ...realHost, drive: (planes, request, mediator)
   return drive;
 } };
 registry.register(observingHost);
+function postRequest(path: string, body: unknown) {
+  return fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
+}
 async function post<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(`${service!.url}${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service!.cap}` }, body: JSON.stringify(body) });
+  const response = await postRequest(path, body);
   const result = await response.json() as T & { error?: string };
   if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${result.error ?? "refused"}`), { status: response.status });
   return result;
@@ -338,10 +354,15 @@ try {
   } });
   await signedObserver.flush();
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false },
-    liveRightsChannelPolicy: async () => ({ mediatedChannels: true, isCurrent: () => true, governs: (person, target) => person.owner === target.owner, permits: () => true }),
+    liveRightsChannelPolicy: async () => ({
+      mediatedChannels: true, isCurrent: () => true, permits: () => true,
+      governs: (person, target) => person.owner === target.owner ||
+        (person.owner === outsideAdminOwner && target.owner === owner && target.actor === "governed_file_peer") ||
+        (person.owner === delegateOwner && target.owner === owner && ["delegate_file_request", "channel_starter"].includes(target.actor)),
+    }),
     liveChannelAdmission: {
-      mayStartMediated: async target => target.actor === "channel_starter",
-      ready: async target => target.actor === "channel_starter",
+      mayStartMediated: async target => target.actor === "channel_starter" || target.actor === "partial_rights_peer",
+      ready: async target => target.actor === "channel_starter" || target.actor === "partial_rights_peer",
     },
     ...(testGrant ? { managerCapabilityAuthority: { policyFor: managerGrantPolicyFor,
       read: ({ query, deadline, signal }) => decideCurrentCapabilityGrant(a.stateDir, query, { deadline, signal }) } } : {}),
@@ -1004,15 +1025,17 @@ try {
     await post("/live-rights/edit", { idpToken, target: { owner, actor: "answerer", lifecycleUid: uid }, edit: {
       kind: "restrict", expectedRevision: 0, operationId: "8".repeat(32), rights: [{ kind: "capability", capability: "run" }],
     } });
+    // The run ends once its ask is answered, and its end stops this seat. So the seat asks the other Manager first.
+    const other = await answerOtherManager();
+    assert.deepEqual([other.ok, other.error?.code, other.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(other));
     const accepted = await call(open, answeredAs, "run-answer", { runId: askRun, stepKey: "/ask:answer#0", value: { estimate: 4 } });
     assert.ok(accepted.ok, JSON.stringify(accepted));
     assert.equal(open.nc.info?.client_id, cid);
     await readyStatus(human, humanCaller, askRun, "completed");
-    const other = await answerOtherManager();
-    assert.deepEqual([other.ok, other.error?.code, other.error?.outcome], [false, "permission-denied", "not-executed"], JSON.stringify(other));
-    await otherManager?.stop();
-    otherManager = undefined;
   });
+  // The runs below need one Manager, also after a red cell.
+  await otherManager?.stop();
+  otherManager = undefined;
   await cell(11, async () => {
     assert.ok(d && caller);
     writeFileSync(join(managerRoot, ".cotal", "agents", "owned.md"), "---\nname: owned\nagent: u1-fixture\ncapabilities: []\n---\n");
@@ -1560,19 +1583,186 @@ try {
     assert.equal(explicit.error?.code, "permission-denied", explicit.error?.message);
     assert.equal(findManagedActor(a.stateDir, owner, "live_file_explicit"), undefined);
   });
+  const fileRight = { kind: "capability", capability: "artifacts" } as const;
+  const fileAsk = async (actor: string) => {
+    const { target } = await fileCutStarter(actor, []);
+    const lifecycle = { ...target, space: a.space };
+    const ask = await service!.liveRights!.ask(lifecycle, [fileRight], "Open a file");
+    assert.equal(ask.state, "pending");
+    return { target, lifecycle, ask };
+  };
+  await cell(48, async () => {
+    const { target, lifecycle, ask } = await fileAsk("file_request_peer");
+    const review = await post<{ pending: { id: string; requested: (typeof fileRight)[]; approvable: (typeof fileRight)[] }[] }>("/live-rights/review", { idpToken, target });
+    const response = await postRequest("/live-rights/edit", { idpToken, target, edit: {
+      kind: "decide", decision: "deny", askId: ask.id, expectedRevision: ask.revision, operationId: randomBytes(16).toString("hex"),
+    } });
+    const declined = await response.json() as { grantId?: string };
+    assert.deepEqual({ requested: review.pending.find(row => row.id === ask.id)?.requested, status: response.status },
+      { requested: [fileRight], status: 200 }, "the owner can see and decline the requested right");
+    assert.deepEqual(review.pending.find(row => row.id === ask.id)?.approvable, []);
+    assert.equal(declined.grantId, undefined);
+    assert.deepEqual((await service!.liveRights!.current(lifecycle)).grants, []);
+    assert.equal((await service!.liveRights!.ownAsk(lifecycle, ask.id)).state, "denied");
+  });
+  await cell(50, async () => {
+    const { target, lifecycle, ask } = await fileAsk("owner_approve_request");
+    await assert.rejects(post("/live-rights/edit", { idpToken, target, edit: {
+      kind: "decide", decision: "approve", askId: ask.id, expectedRevision: ask.revision, operationId: randomBytes(16).toString("hex"),
+      rights: [fileRight], expiresAt: Date.now() + 60_000,
+    } }), { status: 403, message: "HTTP 403: A signed-in person who governs the target and holds the affected rights is required." });
+    assert.deepEqual(await service!.liveRights!.ownAsk(lifecycle, ask.id), ask);
+  });
+  await cell(51, async () => {
+    const { target, lifecycle, ask } = await fileAsk("delegate_file_request");
+    grantActor(a.stateDir, { owner: delegateOwner, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
+    const delegateToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" })
+      .setSubject(delegateSubject).setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    const review = await post<{ revision: number; pending: unknown[] }>("/live-rights/review", { idpToken: delegateToken, target });
+    assert.equal(review.revision, ask.revision);
+    assert.deepEqual(review.pending, []);
+    await assert.rejects(post("/live-rights/edit", { idpToken: delegateToken, target, edit: {
+      kind: "decide", decision: "deny", askId: ask.id, expectedRevision: ask.revision, operationId: randomBytes(16).toString("hex"),
+    } }), { status: 403 });
+    assert.deepEqual(await service!.liveRights!.ownAsk(lifecycle, ask.id), ask);
+  });
+  await cell(52, async () => {
+    const actor = "approved_run_peer";
+    const human = await dial("cli");
+    const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const spawned = await call(human, humanCaller, "spawn", { name: actor, agent: "u1-fixture", events: false,
+      persona: { prompt: "Ask for run access", allowSubscribe: [], allowPublish: [], capabilities: ["spawn"] } });
+    assert.ok(spawned.ok, spawned.error?.message);
+    const row = findManagedActor(a.stateDir, owner, actor);
+    assert.ok(row?.lifecycleUid && row.originalDelegation, "approval needs an attested parent edge");
+    assert.deepEqual(row.scope, ["spawn"]);
+    const target = { owner, actor, lifecycleUid: row.lifecycleUid };
+    const lifecycle = { ...target, space: a.space };
+    const right = { kind: "capability", capability: "run" } as const;
+    const ask = await service!.liveRights!.ask(lifecycle, [right], "Start a run");
+    assert.equal(ask.state, "pending");
+    const approved = await post<{ grantId: string }>("/live-rights/edit", { idpToken, target, edit: {
+      kind: "decide", decision: "approve", askId: ask.id, expectedRevision: ask.revision, operationId: randomBytes(16).toString("hex"),
+      rights: [right], expiresAt: Date.now() + 60_000,
+    } });
+    assert.ok(approved.grantId);
+    const after = await service!.liveRights!.current(lifecycle);
+    assert.deepEqual(after.grants.map(({ id, rights }) => ({ id, rights })), [{ id: approved.grantId, rights: [right] }]);
+    assert.equal((await service!.liveRights!.ownAsk(lifecycle, ask.id)).state, "approved");
+  });
+  await cell(53, async () => {
+    const subject = "u1-partial-rights-owner", channel = "review";
+    const partialOwner = deriveOwnerForIdpSubject(ownerSecret, origin, subject);
+    const person = grantActor(a.stateDir, { owner: partialOwner, actor: "cli", scope: ["spawn"], allowSubscribe: [channel], allowPublish: [] });
+    const parent = captureGrantOccurrence(a.stateDir, { owner: partialOwner, actor: "cli", uid: person.lifecycleUid! });
+    assert.ok(parent);
+    const target = { owner: partialOwner, actor: "partial_rights_peer", lifecycleUid: mintLifecycleUid() };
+    const lifecycle = { ...target, space: a.space };
+    const { actorToken, tokenHash } = newActorToken();
+    const ceiling = { scope: [], allowSubscribe: [], allowPublish: [] };
+    withManagedGrantTransaction(a.stateDir, tx => tx.grantManaged({ ...target, ...ceiling, tokenHash, parent: `${partialOwner}.cli`,
+      custody: { kind: "remote-manager", instanceId: state.instanceId } }, false, { v: 1, space: a.space, child: target,
+      grantOccurrence: randomBytes(16).toString("hex"), parent: { ...parent, generation: "a".repeat(32) },
+      occurrence: { kind: "issued-spawn", subject: "fixture" }, ceiling }));
+    const provisioner = new CotalEndpoint({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner"),
+      channels: [], registerPresence: false, watchPresence: false, consume: false, card: { name: "provisioner", kind: "endpoint" } });
+    try {
+      await provisioner.start();
+      await provisionAgentDurables(provisioner, target, { subscribe: [], allowSubscribe: [] });
+    } finally { await provisioner.stop(); }
+    const { token } = await post<{ token: string }>("/exchange", { owner: partialOwner, actor: target.actor, actorToken });
+    conns.push(await connect({ servers: fx.servers, ...standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false }), reconnect: false }));
+    assert.equal(await service!.liveRights!.channelProfile(lifecycle), "mediated");
+    const ownerToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" })
+      .setSubject(subject).setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    const read = { kind: "channel", action: "read", channel } as const;
+    const publish = { kind: "channel", action: "post", channel } as const;
+    const rights = [publish, read];
+    const reason = "Read and post in review";
+    const ask = await service!.liveRights!.ask(lifecycle, rights, reason);
+    assert.equal(ask.state, "pending");
+    type Review = { revision: number; pending: { id: string; requested: typeof rights; approvable: typeof rights; reason?: string }[] };
+    const review = () => post<Review>("/live-rights/review", { idpToken: ownerToken, target });
+    const before = await review();
+    const pending = before.pending.find(row => row.id === ask.id);
+    assert.ok(pending, "the owner can see the ask");
+    assert.deepEqual(pending.requested, rights);
+    assert.deepEqual(pending.approvable, [read]);
+    assert.equal(pending.reason, reason);
+    const approve = (approved: typeof rights) => post<{ grantId: string }>("/live-rights/edit", { idpToken: ownerToken, target, edit: {
+      kind: "decide", decision: "approve", askId: ask.id, expectedRevision: before.revision, operationId: randomBytes(16).toString("hex"),
+      rights: approved, expiresAt: Date.now() + 60_000,
+    } });
+    await assert.rejects(approve(rights), { status: 403 });
+    assert.deepEqual(await review(), before);
+    assert.deepEqual((await service!.liveRights!.current(lifecycle)).grants, []);
+    const approved = await approve([read]);
+    assert.ok(approved.grantId);
+    const after = await service!.liveRights!.current(lifecycle);
+    assert.deepEqual(after.grants.map(({ id, rights }) => ({ id, rights })), [{ id: approved.grantId, rights: [read] }]);
+    assert.equal((await service!.liveRights!.ownAsk(lifecycle, ask.id)).state, "approved");
+  });
+  await cell(54, async () => {
+    const channel = "review", actor = "channel_starter";
+    const starter = findManagedActor(a.stateDir, owner, actor);
+    assert.ok(starter?.lifecycleUid);
+    const target = { owner, actor, lifecycleUid: starter.lifecycleUid };
+    const lifecycle = { ...target, space: a.space };
+    assert.equal(await service!.liveRights!.channelProfile(lifecycle), "mediated");
+    grantActor(a.stateDir, { owner: delegateOwner, actor: "cli", scope: [], allowSubscribe: [channel], allowPublish: [] });
+    const delegateToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" })
+      .setSubject(delegateSubject).setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    const read = { kind: "channel", action: "read", channel } as const;
+    const publish = { kind: "channel", action: "post", channel } as const;
+    const ask = await service!.liveRights!.ask(lifecycle, [read, publish], "Read and post in review");
+    assert.equal(ask.state, "pending");
+    const review = await post<{ revision: number; pending: unknown[] }>("/live-rights/review", { idpToken: delegateToken, target });
+    assert.equal(review.revision, ask.revision);
+    assert.deepEqual(review.pending, [{ ...ask, requested: [read], approvable: [read] }], "partial visibility hides the reason and the other right");
+    await assert.rejects(post("/live-rights/edit", { idpToken: delegateToken, target, edit: {
+      kind: "decide", decision: "deny", askId: ask.id, expectedRevision: ask.revision, operationId: randomBytes(16).toString("hex"),
+    } }), { status: 403 });
+    assert.deepEqual(await service!.liveRights!.ownAsk(lifecycle, ask.id), ask);
+  });
+  await cell(49, async () => {
+    grantActor(a.stateDir, { owner: outsideAdminOwner, actor: "cli", scope: ["admin"], allowSubscribe: [], allowPublish: [] });
+    const outsideToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "u1-idp" })
+      .setSubject("u1-outside-admin").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    const { target: governed } = await fileCutStarter("governed_file_peer", ["artifacts"]);
+    const { target: other } = await fileCutStarter("ungoverned_file_peer", ["artifacts"]);
+    const restrict = (target: typeof governed) => post<{ grantId: string }>("/live-rights/edit", { idpToken: outsideToken, target, edit: {
+      kind: "restrict", expectedRevision: 0, operationId: randomBytes(16).toString("hex"), rights: [{ kind: "capability", capability: "artifacts" }],
+    } });
+    const visible = await post<{ scope: string[] }>("/live-rights/review", { idpToken: outsideToken, target: governed });
+    assert.ok(visible.scope.includes("artifacts"));
+    await assert.rejects(post("/live-rights/review", { idpToken: outsideToken, target: other }), { status: 403 });
+    await assert.rejects(restrict(other), { status: 403 });
+    const cut = await restrict(governed);
+    const after = await service!.liveRights!.current({ ...governed, space: a.space });
+    assert.ok(!after.scope.includes("artifacts"));
+    assert.deepEqual(after.restrictions, [{ id: cut.grantId, rights: [{ kind: "capability", capability: "artifacts" }] }]);
+    const untouched = await service!.liveRights!.current({ ...other, space: a.space });
+    assert.ok(untouched.scope.includes("artifacts"));
+    assert.equal(untouched.revision, 0);
+  });
   await cell(7, async () => {
-    assert.ok(caller);
-    await withIssuerSession({ servers: fx.servers, space: a.space, auth: a.auth, tls: false }, async (session) => {
-      const ref = { space: a.space, ...caller! };
-      const sourceIsLive = async (source: import("@cotal-ai/core").IssuedSourceRef) => ledgerActorSourceIsLive(a.stateDir)(source);
-      const before = await session.store.resolve(ref, sourceIsLive);
-      assert.deepEqual(before.evidence.sources, [actorLedgerSource(a.space, owner, "runner", uid)]);
-      const row = findManagedActor(a.stateDir, owner, "runner")!;
-      revokeManagedActor(a.stateDir, owner, "runner");
-      await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
-      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, lifecycleUid: mintLifecycleUid(), tokenHash: row.tokenHash! });
-      await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
-    });
+    const fresh = await dial("runner", grant.actorToken);
+    try {
+      const freshCaller = await issuedUserCaller(fresh.nc, a.space, fresh.nonce, { owner, actor: "runner", uid });
+      await withIssuerSession({ servers: fx.servers, space: a.space, auth: a.auth, tls: false }, async (session) => {
+        const ref = { space: a.space, ...freshCaller };
+        const sourceIsLive = async (source: import("@cotal-ai/core").IssuedSourceRef) => ledgerActorSourceIsLive(a.stateDir)(source);
+        const before = await session.store.resolve(ref, sourceIsLive);
+        assert.deepEqual(before.evidence.sources, [actorLedgerSource(a.space, owner, "runner", uid)]);
+        const row = findManagedActor(a.stateDir, owner, "runner")!;
+        revokeManagedActor(a.stateDir, owner, "runner");
+        await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
+        grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, ...row, lifecycleUid: mintLifecycleUid(), tokenHash: row.tokenHash! });
+        await assert.rejects(session.store.resolve(ref, sourceIsLive), /no longer live/);
+      });
+    } finally {
+      await fresh.nc.close();
+    }
   });
   await cell(34, async () => {
     const actor = "person_run_helper", channel = "workflow.person", unreadable = "workflow.unreadable";
@@ -1690,6 +1880,26 @@ try {
         assert.notEqual(replacement.lifecycleUid, person.caller.uid);
         await checkLabelRefusals(session, channel, "after-new-grant", stored);
       });
+    });
+  });
+  await cell(47, async () => {
+    const actor = "repeated_run_helper", channel = "workflow.repeated";
+    const person = await labelStarter("labels_repeated_person", [channel]);
+    const source = `${labelSpawn(actor, channel)} await checkpoint("finish", "Finish?");`;
+    await withLabelRun(person, source, async runId => {
+      await readyStatus(person.conn, person.caller, runId, "pending", "/checkpoint:finish#0");
+      const { lifecycleUid } = attestedRunHelper(person.caller, actor, channel, runId);
+      const sent = enrollments.get(actor), row = findManagedActor(a.stateDir, owner, actor);
+      assert.ok(sent?.spawn);
+      // The Manager sends the enrollment it kept with the start request it serves now.
+      const again = (spawn: { runId?: string } = { runId }) => post<{ material: { lifecycleUid: string } }>("/manager-service-authority", { idpToken, request: { ...sent, spawn: { ...spawn,
+        served: epRequestSubject(a.space, { route: { mode: "inst", instanceId: sent.instanceId }, endpoint: "manager", command: "spawn", caller: runDriverCaller(runId, owner), nonce: mintLifecycleUid() }) } } });
+      const answer = await again();
+      assert.equal(answer.material.lifecycleUid, lifecycleUid);
+      await assert.rejects(again({}), /does not match the admitted child handoff/);
+      await runHosting.revokeRun({ runId, reason: "Withdraw the repeated start" });
+      await assert.rejects(again(), new RegExp(`run ${runId} was revoked`));
+      assert.deepEqual(findManagedActor(a.stateDir, owner, actor), row);
     });
   });
 } finally {

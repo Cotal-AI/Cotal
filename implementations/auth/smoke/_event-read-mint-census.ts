@@ -172,6 +172,10 @@ const CALLERS: readonly string[] = [
   "ledgerAclResolver @ implementations/auth/src/index.ts in <module>",
   "chatAwareAclResolver @ implementations/auth/src/callout-authority.ts in function serveCallout",
   "chatAwareAclResolver @ implementations/auth/src/callout-authority.ts in function serveCallout",
+  // Not core's function but a callback of the same name that the host passes in. It says which rights the host's policy permits one agent, and holds no read list.
+  "channelPolicy @ implementations/auth/src/service-live-rights.ts in function serviceLiveRights",
+  // The call of that callback, before an agent's live rights are read or changed. The answer is a decision, and no login is signed from it.
+  "channelPolicy @ implementations/auth/src/service-live-rights.ts in function serviceLiveRights",
 ];
 
 const AUTHORITY_CALLERS: readonly string[] = [

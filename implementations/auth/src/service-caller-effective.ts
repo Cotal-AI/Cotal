@@ -5,7 +5,7 @@ import {
   EpEnvelopeError, canonicalJson, contractDigest, endpointCapabilitiesWithin, endpointToken, epAuthBucket, serviceGateApprovalLive,
   type EpCapability, type ServicePrincipal,
 } from "@cotal-ai/core";
-import { callerParentRefs } from "./service-caller-ancestry.js";
+import { currentCallerAncestry } from "./service-caller-ancestry.js";
 import { findActorUnified } from "./ledger.js";
 import { registryStores, registryMaxPayload, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { readNativeServiceCallerPolicy } from "./service-caller-policy.js";
@@ -56,11 +56,10 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
     const source = grant.source;
     if (source.kind !== "service-owner")
       throw new EpEnvelopeError("permission-denied", "delegated endpoint caller issuance is unsupported");
-    const parents = await callerParentRefs({ space, ledgerDir, grantee, capabilities: grant.capabilities, expectedRefs: grant.parentRefs,
+    const ancestry = await currentCallerAncestry({ space, ledgerDir, grantee, capabilities: grant.capabilities, expectedRefs: grant.parentRefs,
       service: { endpoint: grant.endpoint, instanceId: grant.instanceId, approvalDigest: grant.serviceApprovalDigest },
       readPolicy: async parent => (await readPolicy(parent))?.row, ...(scoped?.onRead ? { readActor } : {}) });
-    if (canonicalJson(parents) !== canonicalJson(grant.parentRefs))
-      throw new EpEnvelopeError("permission-denied", "endpoint caller parent lifecycle or covering grants changed");
+    if (ancestry.kind === "stale") continue;
     const asg = await read(`svcasg.${endpointToken(grant.endpoint)}.${grant.instanceId}`, parseServiceAssignmentRecord);
     if (!asg || asg.state !== "bound" || asg.cancel !== null || asg.owner !== source.owner) continue;
     const binding = { accountPublicKey, space, owner: asg.owner, endpoint: grant.endpoint, instanceId: grant.instanceId,
@@ -80,7 +79,7 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
     const caller = { owner: grantee.owner, actor: grantee.actor, uid: grantee.lifecycleUid };
     if (!endpointCapabilitiesWithin({ space, child: { caller, capabilities: grant.capabilities }, parent: { caller, capabilities: authority.callerCeiling } })) continue;
     evidence.push({ assignmentDigest: asg.assignmentDigest, registration: authority.registration, nameRevision: name.revision,
-      root: authority.rootCredentialId, rootExpiresAt: root.expiresAt, approval: authority.approvalDigest, parents });
+      root: authority.rootCredentialId, rootExpiresAt: root.expiresAt, approval: authority.approvalDigest, parents: ancestry.refs });
     expiresAt = Math.min(expiresAt, root.expiresAt, authority.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER);
     capabilities.push(...grant.capabilities);
     // The baseline describe grant is class-only. Generic resolve with an exact instance requires

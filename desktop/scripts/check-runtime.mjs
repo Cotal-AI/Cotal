@@ -192,6 +192,29 @@ function checkLoadedFiles(cli) {
   console.log(`PASS a request of the window loads ${loaded} files`);
 }
 
+// Every folder that `cotal library` looks in holds what the source holds, and the library reads each package in it.
+function checkSkillPackages(run) {
+  const source = join(root, '../../packages/workspace'), packed = join(relocated, 'node_modules/@cotal-ai/workspace');
+  const contents = (dir) => Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name))
+    .map((path) => [relative(dir, path).split(sep).join('/'), createHash('sha256').update(readFileSync(path)).digest('hex')]).sort());
+  const names = [];
+  for (const folder of ['skill-packages', 'stacks']) {
+    const files = contents(join(source, folder)), there = contents(join(packed, folder)), found = readdirSync(join(source, folder));
+    assert.ok(found.length > 0, `the source has no package in ${folder}`);
+    const wrong = Object.keys({ ...files, ...there }).filter((path) => files[path] !== there[path]);
+    assert.equal(wrong.length, 0, `${wrong.length} files of ${folder} are missing or changed in the runtime: ${wrong.join(', ')}`);
+    // A package has one checksum on every system, and line endings are part of it.
+    for (const path of Object.keys(files)) assert.equal(readFileSync(join(packed, folder, path)).includes('\r'), false, `${folder}/${path} has Windows line endings`);
+    names.push(...found.map((name) => JSON.parse(readFileSync(join(source, folder, name, 'plugin.json'), 'utf8')).name));
+    console.log(`PASS the runtime holds all ${Object.keys(files).length} files of ${folder} unchanged, for ${found.length} packages`);
+  }
+  const library = run(['library', '--json']);
+  assert.equal(library.status, 0, library.stderr || library.stdout);
+  const { packages } = JSON.parse(library.stdout).result;
+  assert.deepEqual(packages.map((entry) => entry.package.name).sort(), names.sort());
+  console.log(`PASS cotal library reads all ${packages.length} packages: ${packages.map((entry) => `${entry.package.name} ${entry.package.version}`).join(', ')}`);
+}
+
 function filesUnder(dir) {
   let count = 0, bytes = 0;
   if (!existsSync(dir)) return { count, bytes };
@@ -237,6 +260,7 @@ try {
   checkSetupModules();
   checkWrittenLauncher();
   checkEndedByHelper();
+  checkSkillPackages(run);
   if (process.platform === 'win32') {
     // The app passes Tauri's resource path, which carries the extended-length prefix.
     const extended = spawnSync(node, [`\\\\?\\${realpathSync.native(cli)}`, 'daemon', 'desktop'], { cwd: scratch, env, input: '{"op":"about"}\n', encoding: 'utf8', timeout: 30000 });

@@ -23,7 +23,7 @@ import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { CommandFailure, exitCode, spaceSegment } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
-import { processBirth } from "../daemon/lifetime.js";
+import { holdLifetime, processBirth } from "../daemon/lifetime.js";
 
 const { check, finish } = createSuite();
 const here = dirname(fileURLToPath(import.meta.url));
@@ -153,6 +153,22 @@ if (process.platform === "linux") {
   const beforeNoTerminal = operations().length;
   const noTerminal = run("stop");
   check("no terminal and no --yes stops nothing", noTerminal.status !== 0 && (noTerminal.doc?.error?.message ?? "").includes("There is no terminal") && !operations().slice(beforeNoTerminal).includes("disable"), noTerminal.doc?.error);
+  // No service answers here. Whether one runs is what the system and the lifetime lock say.
+  const beforeStates = readFileSync(contextFile);
+  const unanswered = (activeState: string) => {
+    writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(beforeStates.toString()), activeState })}\n`);
+    return run("stop").doc?.error?.message;
+  };
+  const noAgents = "There is no terminal to ask. Confirm with --yes; nothing was stopped";
+  const unreadAgents = "There is no terminal to ask. Cotal could not read which agents are running; any that are stop with the background service. Confirm with --yes; nothing was stopped";
+  const states = { active: unanswered("active"), activating: unanswered("activating"), unknown: unanswered(""), failed: unanswered("failed"), inactive: unanswered("inactive") };
+  check("a service that the system calls running and that doesn't answer is not taken for one without agents", states.active === unreadAgents && states.activating === unreadAgents && states.unknown === unreadAgents, states);
+  check("a stopped service has no agents to name", states.failed === noAgents && states.inactive === noAgents, states);
+  const lifetime = holdLifetime(daemonPathsFor(resolvedHome).lock);
+  let locked: string | undefined;
+  try { locked = unanswered("inactive"); } finally { lifetime.release(); }
+  check("neither is one whose lifetime lock is held", locked === unreadAgents && unanswered("inactive") === noAgents, locked);
+  writeFileSync(contextFile, beforeStates);
   const units = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { unit?: string }).unit).filter((unit): unit is string => !!unit) : [];
   const saved = JSON.parse(readFileSync(contextFile, "utf8")) as { units?: string[]; unitFileState?: string };
   const settled = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
@@ -172,7 +188,7 @@ if (process.platform === "linux") {
     writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled", toolOutput, ...fault })}\n`);
     const from = operations().length;
     const ended = run("stop", ["--yes"]);
-    const steps = operations().slice(from).filter((op) => op !== "directory-read");
+    const steps = operations().slice(from).filter((op) => op !== "directory-read" && op !== "unit-read");
     const state = (JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string }).unitFileState;
     check(`when ${when}, the service is still stopped, automatic start is reported ${autostart} and no tool output is shown`, ended.status === 0 && ended.doc?.result?.state === "stopped"
       && ended.doc.result.autostart === autostart && !ended.text.includes(toolOutput) && JSON.stringify(steps) === JSON.stringify(["disable", "autostart-read", "stop"]) && state === left && existsSync(marker), { status: ended.status, doc: ended.doc, steps, state });
@@ -198,7 +214,36 @@ if (process.platform === "linux") {
   const beforeChanged = operations().length;
   const changedFile = run("stop", ["--yes"]);
   check("a changed service file refuses the stop before any step, without a step name", changedFile.status === 2 && changedFile.doc?.error !== undefined && changedFile.doc.error.cause === undefined && !operations().slice(beforeChanged).some((op) => op === "disable" || op === "stop"), { status: changedFile.status, error: changedFile.doc?.error });
+  // Other accounts can change a folder on the way to the service file. That refuses a start, and it never keeps the service running.
+  const natives = (from: number) => operations().slice(from).filter((op) => op === "enable" || op === "start" || op === "disable" || op === "stop").join(" ");
+  for (const [where, folder] of [["the config folder", config], ["the service file's own folder", unitDir]] as const) {
+    chmodSync(folder, 0o777);
+    const open = operations().length;
+    check(`a changed service file still refuses the stop while others can change ${where}`, run("stop", ["--yes"]).status === 2 && natives(open) === "", natives(open));
+    writeFileSync(unitPath, unitBytes);
+    const refused = run("start");
+    check(`a start is refused while others can change ${where}, and says which one with the command that fixes it`, refused.status === 2 && natives(open) === ""
+      && refused.doc?.error?.message?.includes(`${folder} is writable by every local account`) === true && refused.doc.error.remedy === `chmod go-w ${folder}`, { doc: refused.doc, natives: natives(open) });
+    rmSync(marker, { force: true });
+    const terminal = run("stop", ["--yes"]);
+    check(`the terminal's stop goes ahead while others can change ${where}`, terminal.status === 0 && terminal.doc?.result?.state === "stopped" && terminal.doc.result.autostart === "off" && natives(open) === "disable stop" && existsSync(marker), { doc: terminal.doc, natives: natives(open) });
+    writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
+    rmSync(marker, { force: true });
+    const window = desktop({ op: "stop", confirm: true, agents: [] });
+    check(`the app's stop goes ahead while others can change ${where}`, window.frame?.result?.state === "stopped" && natives(open) === "disable stop disable stop" && existsSync(marker), { frame: window.frame, natives: natives(open) });
+    chmodSync(folder, 0o700);
+    writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
+    writeFileSync(unitPath, `${unitBytes}# changed\n`);
+  }
   writeFileSync(unitPath, unitBytes);
+  const extensions = join(config, "cotal", "extensions");
+  mkdirSync(extensions, { recursive: true, mode: 0o700 });
+  writeFileSync(join(extensions, "extensions.json"), "{", { mode: 0o600 });
+  const beforeList = operations().length;
+  const listRefused = run("start");
+  const listStopped = run("stop", ["--yes"]);
+  check("an extension list that can't be read refuses a start and not a stop", listRefused.status !== 0 && listStopped.status === 0 && listStopped.doc?.result?.state === "stopped" && natives(beforeList) === "disable stop", { start: listRefused.text, stop: listStopped.doc, natives: natives(beforeList) });
+  rmSync(join(extensions, "extensions.json"));
   writeFileSync(contextFile, `${JSON.stringify(settled)}\n`);
   check("the fixture recorded one service", saved.units?.length === 1 && saved.units[0] === unitName && saved.unitFileState === "disabled" && units.every((unit) => unit === unitName), saved);
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
@@ -288,6 +333,36 @@ if (process.platform === "linux") {
     startFailed.status !== 0 && (startFailed.doc?.error?.message ?? "").includes("Automatic start is off") && (startFailed.doc?.error?.message ?? "").includes("cotal daemon start") && existsSync(marker), startFailed.doc?.error);
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), failStart: false })}\n`);
 
+  // The service was set up with a Node that needs the files beside it, as conda's does. Its copy answers as the system's loader does.
+  const receiptFile = join(resolvedHome, "service-unit.json"), goodReceipt = readFileSync(receiptFile), goodUnit = readFileSync(unitPath, "utf8");
+  const digest = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+  const loader = '#!/bin/sh\necho "$0: error while loading shared libraries: libnode.so.137: cannot open shared object file" >&2\nexit 127\n';
+  const lonely = join(resolvedHome, "service-node", `${digest(loader)}-node`), lonelyUnit = goodUnit.replace(/^ExecStart="[^"]*"/m, `ExecStart="${lonely}"`);
+  mkdirSync(dirname(lonely), { recursive: true, mode: 0o700 });
+  writeFileSync(lonely, loader, { mode: 0o700 });
+  writeFileSync(unitPath, lonelyUnit);
+  writeFileSync(receiptFile, `${JSON.stringify({ ...JSON.parse(goodReceipt.toString("utf8")), unitSha256: digest(lonelyUnit) })}\n`, { mode: 0o600 });
+  const beforeLonely = operations().length;
+  const lonelyDone = (["start", "install"] as const).map(verb => ({ verb: verb as string, ...run(verb) })), stillStopped = existsSync(marker);
+  rmSync(marker, { force: true });
+  lonelyDone.push({ verb: "status", ...run("status") });
+  writeFileSync(marker, "\n", { mode: 0o600 });
+  check("a service whose own Node can't run by itself: start, install and status say so with the way out, nothing is turned on, and it stays stopped",
+    lonelyUnit !== goodUnit && lonelyDone.every(({ status, doc }) => status === 2 && doc?.error?.message?.includes("It needs the file libnode.so.137, which wasn't found.") === true && doc.error.remedy?.includes("not one from conda") === true)
+      && natives(beforeLonely) === "" && stillStopped, { lonelyDone, natives: natives(beforeLonely) });
+  // The same service while it runs, because the person told systemd where its libraries are.
+  const lock = join(resolvedHome, "daemon.lock"), noLock = existsSync(lock) ? readFileSync(lock) : undefined;
+  writeFileSync(lock, `${JSON.stringify({ v: 1, pid: process.pid, start: processBirth(process.pid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  const beforeRunning = operations().length, runningDone = (["install", "start"] as const).map(verb => ({ verb, ...run(verb) }));
+  check("the same service while it runs: install and start answer as they do for every other service",
+    runningDone.every(({ status }) => status === 0) && natives(beforeRunning).includes("start") && !existsSync(marker), { runningDone, natives: natives(beforeRunning) });
+  if (noLock) writeFileSync(lock, noLock, { mode: 0o600 }); else rmSync(lock);
+  writeFileSync(marker, "\n", { mode: 0o600 });
+  writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "disabled" })}\n`);
+  rmSync(lonely);
+  writeFileSync(unitPath, goodUnit);
+  writeFileSync(receiptFile, goodReceipt, { mode: 0o600 });
+
   const runtime = mkdtempSync(join("/tmp", "cotal-rt-"));
   chmodSync(runtime, 0o700);
   const liveEnv = { ...env, XDG_RUNTIME_DIR: runtime };
@@ -365,6 +440,21 @@ if (process.platform === "linux") {
     pty.onExit((event) => resolve({ code: event.exitCode, text }));
   });
   check("a declined prompt names the Manager, says nothing was stopped, and exits 0", declined.code === 0 && declined.text.includes("Manager for acme") && declined.text.includes("Nothing was stopped.") && !declined.text.includes("90 seconds") && !declined.text.includes("start again with the service"), { code: declined.code, text: declined.text });
+  // As in a terminal with another HOME: a service answers, and this home has neither its lock nor one of its spaces.
+  const ownLock = readFileSync(livePaths.lock);
+  writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.ppid, start: processBirth(process.ppid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  const beforeUnknown = disables();
+  const unknownService = await new Promise<{ code: number; text: string }>((resolve) => {
+    let text = "", open = true;
+    const pty = ptySpawn(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home], { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: liveEnv as Record<string, string> });
+    pty.onData((data) => { text += data; if (open && text.includes("[y/N]")) { open = false; pty.write("n\n"); } });
+    pty.onExit((event) => resolve({ code: event.exitCode, text }));
+  });
+  const noQuestion = await live("stop");
+  writeFileSync(livePaths.lock, ownLock, { mode: 0o600 });
+  check("without a terminal it is not stopped either, and the refusal says what --yes ends", noQuestion.status === 1 && disables() === beforeUnknown
+    && noQuestion.doc?.error?.message === "There is no terminal to ask. Cotal could not read which agents are running; any that are stop with the background service. Confirm with --yes; nothing was stopped", noQuestion);
+  check("a service that this home doesn't know is not stopped without a question", unknownService.code === 0 && unknownService.text.includes("could not read which agents are running") && unknownService.text.includes("Nothing was stopped.") && disables() === beforeUnknown, unknownService);
   let handshake: ((request: { op?: string; commit?: boolean }) => { ok: true; result: { version: string } } | { ok: false; error: { code: string; message: string } } | undefined) | undefined;
   const prior = server.listeners("connection").slice();
   server.removeAllListeners("connection");

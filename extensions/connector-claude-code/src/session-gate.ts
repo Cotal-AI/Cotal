@@ -4,8 +4,9 @@
  *  and watches the main session's events on their way through. */
 import { lstatSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
-import type { HookHandle, MeshAgent, QuiesceReply } from "@cotal-ai/connector-core";
-import { isClaudeSessionId } from "./saved-session-record.js";
+import type { HookEvent, HookHandle, MeshAgent, QuiesceReply, SleepCheckReply } from "@cotal-ai/connector-core";
+import { claudeReleaseRefusal } from "./claude-release.js";
+import { ClaudeSessionOutOfReach, isClaudeSessionId } from "./saved-session-record.js";
 
 export interface SessionGate {
   /** The hook handler to serve: it records the main session's state, then hands the event on. */
@@ -14,7 +15,21 @@ export interface SessionGate {
    *  wrote is not an observation of the host. */
   session(): string | undefined;
   quiesce(): QuiesceReply;
-  exportState(): { session: { id: string; transcript: string } | undefined; turnOpen: boolean };
+  /** What `quiesce` would answer now. */
+  sleepCheck(): SleepCheckReply;
+  /** End the open turn on an interrupt, which reaches the gate through no hook. */
+  interrupted(): void;
+  exportState(): SessionGateState;
+}
+
+/** Work of the main session that goes on outside a turn and ends with the process. */
+export type ClaudeBackground = "none" | "command" | "task" | "wake-up" | "schedule" | "unknown";
+
+export interface SessionGateState {
+  readonly session: { id: string; transcript: string } | undefined;
+  readonly turnOpen: boolean;
+  /** Absent in the state of an earlier worker, which did not follow this work. */
+  readonly background?: ClaudeBackground;
 }
 
 /** The agent object itself carries its running resume, under a name every bundle knows. A live connector upgrade replaces the worker's bundle and
@@ -35,10 +50,14 @@ const ENDS_TURN = new Set(["Stop", "StopFailure", "SessionEnd"]);
 export function createSessionGate(
   agent: MeshAgent,
   next: HookHandle,
-  initial?: { session?: { id: string; transcript: string }; turnOpen?: boolean },
+  initial?: Partial<SessionGateState>,
+  /** Refuses a conversation that a wake would not find. */
+  assertInReach?: (session: { id: string; transcript: string }) => void,
+  claudeVersion?: () => string | undefined,
 ): SessionGate {
   let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
   let turnOpen = initial?.turnOpen ?? false;
+  let background = initial?.background ?? "unknown";
   const handle: HookHandle = async (seat, ev, ctx) => {
     const main = ev.agent_id === undefined;
     const event = ev.hook_event_name ?? "";
@@ -52,22 +71,69 @@ export function createSessionGate(
       return reply;
     } finally {
       if (main && ENDS_TURN.has(event)) turnOpen = false;
+      if (main && event === "Stop") background = backgroundOf(ev);
+      if (main && event === "StopFailure") background = "unknown";
     }
+  };
+  const busy = () => turnOpen ? "Claude turn is active" : undefined;
+  const held = () => background === "schedule" && schedulesReturn(claudeVersion?.()) ? "none" : background;
+  const checked = () => {
+    const session = current;
+    return session && assertInReach ? () => { assertInReach(session); return session; } : session;
   };
   return {
     handle,
     session: () => current?.id,
-    quiesce: () => quiesceClaudeSession(agent, current, turnOpen ? "Claude turn is active" : undefined),
-    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen }),
+    quiesce: () => quiesceClaudeSession(agent, checked(), busy(), held()),
+    sleepCheck: () => checkClaudeSleep(agent, checked(), busy(), held()),
+    // Work an earlier turn reported goes on. What the interrupted turn started is not known.
+    interrupted: () => { turnOpen = false; if (background === "none") background = "unknown"; },
+    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen, background }),
   };
 }
 
+/** Whether a reopened conversation has its repeating schedules again, also those made for one session only. Measured on
+ *  2.1.330 and 2.1.358, with a compaction in between. Before 2.1.295 a compaction could lose them. */
+function schedulesReturn(version: string | undefined): boolean {
+  return version !== undefined && claudeReleaseRefusal(version) === undefined;
+}
+
+/** What a `Stop` hook reports. `schedule` when every wake-up repeats: one that fires once is lost when its time passes
+ *  during the sleep. */
+function backgroundOf({ background_tasks: tasks, session_crons: crons }: HookEvent): ClaudeBackground {
+  if (!Array.isArray(tasks) || !Array.isArray(crons)) return "unknown";
+  if (tasks.length > 0) return tasks.some((task: { type?: unknown } | null) => task?.type === "shell") ? "command" : "task";
+  if (crons.length === 0) return "none";
+  return crons.every((cron: { recurring?: unknown } | null) => cron?.recurring === true) ? "schedule" : "wake-up";
+}
+
+const BACKGROUND_WORK: Partial<Record<ClaudeBackground, string>> = {
+  command: "a background command is running",
+  task: "a background task is running",
+  "wake-up": "a wake-up is scheduled",
+  schedule: "a repeating wake-up is scheduled",
+};
+
+type HeldSession = { id: string; transcript?: string } | (() => { id: string; transcript?: string }) | undefined;
+
 /** Both Claude seat modes use the same inbox gate and session checkpoint reply. */
-export function quiesceClaudeSession(agent: MeshAgent, session: { id: string; transcript?: string } | (() => { id: string; transcript?: string }) | undefined, busy?: string): QuiesceReply {
+export function quiesceClaudeSession(agent: MeshAgent, session: HeldSession, busy?: string, background?: ClaudeBackground): QuiesceReply {
+  const answer = sleepAnswer(agent, session, busy, background);
+  if (answer.ok && !agent.quiesced) agent.quiesce();
+  return answer;
+}
+
+/** What {@link quiesceClaudeSession} would answer now. It leaves the inbox gate as it is. */
+export function checkClaudeSleep(agent: MeshAgent, session: HeldSession, busy?: string, background?: ClaudeBackground): SleepCheckReply {
+  const answer = sleepAnswer(agent, session, busy, background);
+  return answer.ok ? { ...answer, background: background === "none" ? "none" : "unknown" } : answer;
+}
+
+function sleepAnswer(agent: MeshAgent, session: HeldSession, busy?: string, background?: ClaudeBackground): QuiesceReply {
   if ((agent as Resuming)[RESUMING]) return { ok: false, reason: "Claude is resuming its conversation" };
   if (!session) return { ok: false, reason: "Claude session is not ready" };
   if (!agent.quiesced) {
-    const refused = refusal(agent, busy);
+    const refused = refusal(agent, busy) ?? (background && BACKGROUND_WORK[background]);
     if (refused) return { ok: false, reason: refused };
   }
   let held: { id: string; transcript?: string };
@@ -75,8 +141,7 @@ export function quiesceClaudeSession(agent: MeshAgent, session: { id: string; tr
     held = typeof session === "function" ? session() : session;
     const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
     if (!file?.isFile() || file.size === 0) held = { id: held.id };
-  } catch { return { ok: false, reason: FILE_UNAVAILABLE }; }
-  if (!agent.quiesced) agent.quiesce();
+  } catch (error) { return { ok: false, reason: error instanceof ClaudeSessionOutOfReach ? error.message : FILE_UNAVAILABLE }; }
   return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : {}) };
 }
 

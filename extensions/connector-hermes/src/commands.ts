@@ -3,11 +3,13 @@
  * gateway's operator chat as the user's own words, images included; the gateway's slash commands and
  * skill commands the operator chat may run, each run there as `/<name> <args>`; the stop for the
  * Cotal messages and turns in progress; the operator chat's context window and cost; and, on a
- * managed profile, the model and reasoning effort the whole gateway runs.
+ * managed profile, the model and reasoning effort the whole gateway runs. A workflow's steps run in
+ * the same operator chat, behind the owner's turns.
  */
 import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type CommandEntry, type CommandTarget, type InterruptOutput, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, type AgentUsage, type CommandDispatcher, type MeshAgent } from "@cotal-ai/connector-core";
 import { GatewayRefused, type BridgeServer } from "./bridge.js";
+import { turnFailure } from "./hermes-hooks.js";
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
@@ -156,21 +158,51 @@ async function switchModel(bridge: BridgeServer, model: string | undefined, vari
   return { model: ran.model, ...(typeof ran.variant === "string" ? { variant: ran.variant } : {}) };
 }
 
-/** The owner's queued turns start one at a time, each only once the gateway has no Cotal message
- *  or turn in progress: the gateway's own busy handling would interrupt a turn in progress. The
- *  returned wake dispatches until the queue is empty or the bridge is not idle. */
-export function drainWhileIdle(agent: Pick<MeshAgent, "dispatchNextCommand">, bridge: () => BridgeServer | undefined): () => void {
+/** How long a step the gateway refused waits before it is offered again. */
+const STEP_RETRY_MS = 30_000;
+
+/** Hand the workflow steps waiting for this seat to the operator chat as one turn, whose end is theirs
+ *  whatever the seat's other chats do. They count as shown before the hand-over, because the turn can
+ *  end in the same read as its answer. Returns whether the gateway took them. */
+async function giveSteps(agent: Pick<MeshAgent, "peekPendingTurns" | "commitSurfacedTurns" | "unsurfaceTurns" | "endRunTurns">, bridge: BridgeServer): Promise<"taken" | "refused" | "none"> {
+  await bridge.beforeTurn();
+  const steps = bridge.idle() ? agent.peekPendingTurns() : undefined;
+  if (!steps) return "none";
+  agent.commitSurfacedTurns(steps.goalIds, { endsApart: true });
+  try {
+    await bridge.submitTurn(steps.text, [], (end) => agent.endRunTurns(steps.goalIds, turnFailure(end)));
+    return "taken";
+  } catch (e) {
+    process.stderr.write(`[cotal-hermes] a workflow step was not taken: ${(e as Error).message}\n`);
+    // Any other error leaves open whether the gateway started the turn, so it is not handed over twice.
+    if (e instanceof CommandRefused) agent.unsurfaceTurns(steps.goalIds);
+    return "refused";
+  }
+}
+
+/** The owner's queued turns, and behind them a workflow's steps, start one at a time, each only once
+ *  the gateway has no Cotal message or turn in progress: the gateway's own busy handling would
+ *  interrupt a turn in progress. The returned wake dispatches until nothing waits or the bridge is not
+ *  idle. */
+export function drainWhileIdle(agent: Pick<MeshAgent, "dispatchNextCommand" | "peekPendingTurns" | "commitSurfacedTurns" | "unsurfaceTurns" | "endRunTurns">, bridge: () => BridgeServer | undefined, stepRetryMs = STEP_RETRY_MS): () => void {
   let draining = false;
-  return () => {
+  const drain = (): void => {
     const b = bridge();
     if (draining || !b?.idle()) return;
     draining = true;
     void (async () => {
       try {
-        while (b.idle() && (await agent.dispatchNextCommand()) !== "empty");
+        while (b.idle()) {
+          if ((await agent.dispatchNextCommand()) !== "empty") continue;
+          if (!agent.peekPendingTurns()) return;
+          if ((await giveSteps(agent, b)) !== "refused") continue;
+          setTimeout(drain, stepRetryMs).unref();
+          return;
+        }
       } finally {
         draining = false;
       }
     })();
   };
+  return drain;
 }

@@ -172,13 +172,21 @@ function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pu
   const rows = listingGrantRows(space, caller, opts.listing);
   pub.push(...rows.pub);
   sub.push(...rows.sub);
-  if (opts.displayLabels || opts.displayLabelPurge) {
-    const issued = { ...caller, generation: assertGeneration(opts.listing.generation) };
-    const commands = [...(opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY] : []),
-      ...(opts.displayLabelPurge ? [DISPLAY_LABEL_PURGE] : [])];
-    for (const command of commands)
-      pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
-  }
+}
+
+/** The display label requests ride the generation that also carries the credential's listing question. */
+function addDisplayLabelRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[]): void {
+  if (!opts.displayLabels && !opts.displayLabelPurge) return;
+  const issued = { ...caller, generation: assertGeneration(listingGenerationOf(opts)!) };
+  const commands = [...(opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY] : []),
+    ...(opts.displayLabelPurge ? [DISPLAY_LABEL_PURGE] : [])];
+  for (const command of commands)
+    pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
+}
+
+/** The generation a credential lists under: its listing generation, or its own when that one carries the listing. */
+function listingGenerationOf(opts: MintOpts): string | undefined {
+  return opts.listing?.generation ?? (opts.issued?.listing === true ? opts.issued.generation : undefined);
 }
 
 function addExplicitAgentCallerRows(space: string, opts: MintOpts, caller: EpCaller, caps: EpCapability[], pub: string[], sub: string[]): void {
@@ -304,7 +312,7 @@ export function mintPermissionsFor(
 }
 
 function agentResolveGeneration(opts: MintOpts): string {
-  const generation = opts.listing?.generation ?? (opts.issued?.listing === true ? opts.issued.generation : undefined);
+  const generation = listingGenerationOf(opts);
   if (generation === undefined) throw new Error("mintPermissionsFor: an activated agent requires a listing generation");
   if (issuedHorizon(generation) <= Math.floor(Date.now() / 1000))
     throw new Error("mintPermissionsFor: an activated agent requires a live listing generation");
@@ -351,7 +359,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (opts.listingEndpointCalls && (profile !== "agent" || !opts.listing || !opts.ledgerKind))
     throw new Error("permissionsFor: listing endpoint calls require a ledger-backed agent with a listing generation");
   checkSeeSwap(profile, opts, seeActivation);
-  if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
+  if (opts.displayLabels && (profile !== "agent" || !listingGenerationOf(opts) || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
     throw new Error("permissionsFor: display labels require a ledger-backed user callout mint with tags and a listing generation");
   if (opts.displayLabelPurge && (profile !== "agent" || !opts.listing || opts.ledgerKind !== "interactive" || !opts.capabilities?.includes(DISPLAY_LABEL_PURGE_SCOPE)))
     throw new Error("permissionsFor: display label purge requires a ledger-backed user callout mint with admin and a listing generation");
@@ -734,6 +742,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // generation when its issuance carries it, else under a listing generation.
   if (opts.issued?.listing) pubAllow.push(...epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, epCaller));
   addAgentListingRows(space, opts, epCaller, pubAllow, epSub);
+  addDisplayLabelRows(space, opts, epCaller, pubAllow);
   // BOTH HALVES OF THE ROLLUP, NOT JUST `pub`. `epCallerGrantRows` returns `{pub, sub}` and its
   // `sub` is the per-goal progress row its own docblock promises: "a goal-bearing capability
   // (spawn/launch) adds ONE per-endpoint epGoalProgressGrantRow - the caller may follow its OWN

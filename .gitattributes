@@ -12,9 +12,10 @@ packages/workspace/native/** text eol=lf
 packages/workspace/scripts/build-native.mjs text eol=lf
 packages/workspace/scripts/native-contract.mjs text eol=lf
 
-# The bundled skill stacks are shipped files, and the desktop runtime check holds each skill file to
-# a recorded digest. A CRLF checkout rewrites them, so that check fails on Windows and the Windows
-# app would carry different bytes from the published package.
+# The bundled skill packages and stacks are shipped files. A CRLF checkout rewrites them, so the
+# desktop runtime check fails on Windows and the Windows app would carry different bytes from the
+# published package.
+packages/workspace/skill-packages/** text eol=lf
 packages/workspace/stacks/** text eol=lf
 
 # The vendored OpenCode tree, its patches and its type excerpts are hashed byte for byte against

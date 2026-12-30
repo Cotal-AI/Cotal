@@ -143,6 +143,8 @@ export interface Pending {
   /** A take was recorded for it once, so a host may have shown it. Only such an entry is acked from
    *  the held set by an exact drain. */
   takenOnce?: boolean;
+  /** Whether the turn that carries this role request still runs. Set while a turn does ({@link AgentInbox.carryRequests}). */
+  holds?: () => boolean;
   /** How many reads are waiting on its take in {@link AgentInbox.takeChosen}. Such a read shows the
    *  request itself, so its admission is announced as an arrival only when no read waits. */
   awaited?: number;

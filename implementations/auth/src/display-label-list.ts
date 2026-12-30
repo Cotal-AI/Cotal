@@ -4,6 +4,7 @@ import { channelBucket, chatStream, chatSubject, decodeChannelEntry, displayLabe
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
 import { assertLabelsOn, currentDisplayLabelGrant, labelPermissionDenied, labelRequestCaller, readDisplayLabelGrant, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
+import type { LiveChannelReads } from "./live-rights.js";
 
 type Store = Awaited<ReturnType<typeof openDisplayLabels>>;
 type LabelRow = { channel: string; labelVersion: number; labels: string[] };
@@ -53,8 +54,8 @@ function readAuthorityError(error: unknown): EpEnvelopeError {
   return new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
 }
 
-async function listGrant(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller) {
-  const grant = await readDisplayLabelGrant(deps, caller, ctx.requestSubject).catch(error => { throw readAuthorityError(error); });
+async function listGrant(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channels: readonly string[]) {
+  const grant = await readDisplayLabelGrant(deps, caller, ctx.requestSubject, channels).catch(error => { throw readAuthorityError(error); });
   if (!grant) throw denied();
   return grant;
 }
@@ -69,10 +70,10 @@ function mayRead(deps: DisplayLabelAuthorityDeps, grant: ListGrant, channel: str
 }
 
 function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[],
-  pluginChannelsEnabled = false) {
+  pluginChannelsEnabled = false, liveReads?: LiveChannelReads) {
   try {
     deps.refuse();
-    const current = currentDisplayLabelGrant(deps.space, deps.dir, caller, pluginChannelsEnabled);
+    const current = currentDisplayLabelGrant(deps.space, deps.dir, caller, pluginChannelsEnabled, liveReads && { reads: liveReads, channels });
     if (!current || !channels.every(current.canRead)) throw denied();
   } catch (error) {
     throw readAuthorityError(error);
@@ -103,9 +104,9 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
     let restore;
     let inspection: ReturnType<Store["inspect"]> | undefined;
     const inspect = () => inspection ??= store.inspect();
-    const firstGrant = await listGrant(deps, ctx, caller);
+    const firstGrant = await listGrant(deps, ctx, caller, names);
     for (const [index, name] of names.entries()) {
-      const grant = index === 0 || firstGrant.principalKind === "agent" ? firstGrant : await listGrant(deps, ctx, caller);
+      const grant = index === 0 || firstGrant.principalKind === "agent" ? firstGrant : await listGrant(deps, ctx, caller, [name]);
       if (mayRead(deps, grant, name)) readable.push(name);
       else if (!many) throw denied();
     }
@@ -130,10 +131,10 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
       if (many && failed) releaseNames.push(failed.channel);
       const checkNames = releaseNames.length ? releaseNames : names.slice(0, 1);
       // Keep the person's per-name live checks; a started agent uses one chain snapshot for the round.
-      const agentGrant = firstGrant.principalKind === "agent" ? await listGrant(deps, ctx, caller) : undefined;
+      const agentGrant = firstGrant.principalKind === "agent" ? await listGrant(deps, ctx, caller, checkNames) : undefined;
       let pluginChannelsEnabled = agentGrant?.pluginChannelsEnabled;
       const checked = await Promise.all(checkNames.map(async name => {
-        const grant = agentGrant ?? await listGrant(deps, ctx, caller);
+        const grant = agentGrant ?? await listGrant(deps, ctx, caller, [name]);
         if (!mayRead(deps, grant, name)) return false;
         pluginChannelsEnabled = grant.pluginChannelsEnabled;
         return true;
@@ -141,7 +142,7 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
       if (releaseNames.length && checked.includes(false)) throw denied();
       return () => {
         // Prove the whole live ledger again in the publish turn, including for a size or read refusal.
-        assertReadAtRelease(deps, caller, releaseNames, pluginChannelsEnabled);
+        assertReadAtRelease(deps, caller, releaseNames, pluginChannelsEnabled, agentGrant?.liveReads);
         if (storeFailure) throw storeFailure;
         if (failed) throw failed.error;
         if (!data) throw labelChannelNotFound();

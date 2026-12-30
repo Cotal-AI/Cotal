@@ -153,15 +153,16 @@ export type RuntimeMode = RuntimeKind | "auto";
 
 /** Build the runtime a manager will spawn through. `pty` ships with the manager and is what `auto`
  *  resolves to. Every other name resolves a self-registered {@link RuntimeProvider}; an explicit
- *  provider that is absent or unreachable throws, never a silent fallback to pty. */
-export function createRuntime(mode: RuntimeMode, session: string, hosted?: { space: string; managerInstanceId: string }): Runtime {
-  const backend = ownLaunchArtifacts(createBackend(mode, session));
+ *  provider that is absent or unreachable throws, never a silent fallback to pty. A `recorded` seat's
+ *  provider may be unreachable: its reference tells whether it still runs, and a spawn checks again. */
+export function createRuntime(mode: RuntimeMode, session: string, hosted?: { space: string; managerInstanceId: string }, recorded = false): Runtime {
+  const backend = ownLaunchArtifacts(createBackend(mode, session, recorded));
   // A Manager in a service unit of its own keeps its terminal seats under custodians outside it.
   if (hosted && process.platform === "linux" && backend instanceof PtyRuntime) return new HostedPtyRuntime(backend, hosted);
   return backend;
 }
 
-function createBackend(mode: RuntimeMode, session: string): Runtime {
+function createBackend(mode: RuntimeMode, session: string, recorded: boolean): Runtime {
   const kind: RuntimeKind = mode === "auto" ? "pty" : mode;
   if (kind === "pty") {
     // node-pty's native spawn-helper hangs before exec under Bun — it never becomes the child, so
@@ -185,7 +186,7 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
       `unknown runtime "${kind}" - install its integration with \`cotal ext add <npm-package>\`, or import it in this composition root`,
     );
   }
-  if (!provider.available())
+  if (!recorded && !provider.available())
     throw new Error(`${kind} runtime requested but it is not reachable`);
   return provider.create({ session });
 }

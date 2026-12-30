@@ -1,11 +1,11 @@
 /** Repair's connectors step reads the service's own start-failure code, never the refusal wording. */
 import assert from "node:assert/strict";
-import { planFrom, type RepairProbe } from "../daemon/repair.js";
+import { FOLDER_REFUSED, planFrom, type RepairProbe } from "../daemon/repair.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 
 const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
-const probe = (managers: HostedManager[]): RepairProbe => ({ status: { ...base, managers } as DaemonStatus, statusUnknown: false, service: { kind: "this" } });
+const probe = (managers: HostedManager[], account?: object): RepairProbe => ({ status: { ...base, managers, ...(account ? { account } : {}) } as DaemonStatus, statusUnknown: false, service: { kind: "this" } });
 const connectors = (managers: HostedManager[]) => planFrom(probe(managers), VERSION).steps.find(step => step.step === "connectors")?.outcome;
 
 const failed: string[] = [];
@@ -34,6 +34,14 @@ cell("the same reworded refusal with another start-failure code gets no connecto
 });
 cell("a space this computer no longer hosts gets no connectors step, whatever its code", () => {
   assert.equal(connectors([refused({ startupFailure: "connector-setup-failed", hostingIntent: false })]), "ok");
+});
+cell("a folder that is open to other accounts is said without its path, and setting the connectors up again isn't offered", () => {
+  const open = "C:\\Users\\Ada\\AppData\\Roaming lets another account delete its contents", wanted = { spaces: [{ space: "team", desired: true, observed: "refused" }] };
+  for (const [hostingIntent, account, expected] of [[true, undefined, "cannot"], [false, wanted, "cannot"], [false, undefined, "ok"]] as const) {
+    const plan = planFrom(probe([refused({ startupFailure: "folder-protection", hostingIntent, reason: open, lastRefusal: open })], account), VERSION), step = plan.steps.find(item => item.step === "connectors");
+    assert.deepEqual([step?.outcome, step?.found === FOLDER_REFUSED, step?.change], [expected, expected === "cannot", undefined], `${hostingIntent} ${account !== undefined}`);
+    assert.ok(!JSON.stringify(plan).includes("AppData"), "a plan can be read from another computer");
+  }
 });
 
 if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }

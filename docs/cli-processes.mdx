@@ -147,14 +147,19 @@ A successor needs a durable custody reference and the runtime's work-closure ope
 seat-process reap is insufficient. Missing, failed or timed-out proof refuses recovery and retires
 the seat without claiming its tools or remote effects were cancelled. Built-in `pty` provides no
 work-closure guarantee and refuses new `supervise` requests before launch. Its older supervised
-records cannot authorize recovery without proof. Ordinary launches remain available. A seat on a runtime that can adopt a live seat (tmux) and still running when the successor
-starts is adopted in place: the successor checks that the recorded tmux server, window and pane are
-the ones the slot names and that the pane's process still runs, then manages that seat again under
-its existing credential, without a restart. Both paths read the record the manager writes to
+records cannot authorize recovery without proof. Ordinary launches remain available. A seat on a runtime that can adopt a live seat (tmux, Herdr, Orca or cmux) and still running when
+the successor starts is adopted in place, whichever runtime the successor itself uses. For tmux the
+successor checks that the recorded tmux server, window and pane are the ones the slot names and that
+the pane's process still runs. For Herdr, Orca and cmux it checks the agent's own process by its pid,
+its start time and the boot it runs under, so their app may be closed or started again meanwhile.
+When that process has ended but a program it started still runs in its process group, the end is not
+proved. The seat is then not adopted, and its name stays held until that program ends too. On
+Windows these three record no process and a successor cannot adopt their seats. It then manages that
+seat again under its existing credential, without a restart. Both paths read the record the manager writes to
 `.cotal/seat-records/<space>/<name>.json` once a supervised or adoptable seat is ready, rewrites at
 every restart and credential renewal, and removes when the seat is freed. A spent budget, a missing
 record, an expired credential, a persona file or credential that no longer matches the record, or
-an adoptable seat whose pane has exited retires the lifecycle as above. A runtime that custodies its seats reserves that
+an adoptable seat whose pane or process has exited retires the lifecycle as above. A runtime that custodies its seats reserves that
 reference before it launches one, and the manager records it on the slot's first durable row, so a
 manager that dies part-way through a spawn also leaves a seat its successor can address. A
 same-lifecycle restart or a resume records the new seat's reference on the slot the same way, and
@@ -177,13 +182,31 @@ workspace with the same instance ID, tries the retirement again. A file that is 
 the manager logs its path. No seat is taken back from such a file, and a released seat isn't taken back
 while the retirement of its lifecycle is pending.
 
-A manager that stopped before it could prove an agent's exit leaves both the file and the seat record,
-and the next one can't prove that exit either. The same happens with a terminal runtime that can't
-report the end of a process. Once the service has confirmed the retirement, the
-refusal of a same-name spawn says that only the exit is missing and names the lifecycle. Use another
-name, or do this when you know that the process of that lifecycle ended. While the refusal says
-anything else, the retirement itself is unfinished: leave the files, since the manager still needs
-them.
+A manager can stop or be killed before it proves that an agent's process ended. It therefore also
+writes `.cotal/stopped-agents/<space>/<lifecycle uid>.json`. That file names the agent's process with its
+start time, this computer and its current boot, and holds no secret, path or command. For an agent in
+tmux, Herdr, Orca or cmux that was stopped on purpose, it names the agent's terminal too. The next
+manager reads it:
+
+- The process has ended, or the computer has started again since then: the exit is proved. An agent in
+  the manager's own terminal loses that terminal with the manager, so its process normally ends too.
+- The process still runs and the file names its terminal: the manager ends the process, closes its tab
+  and logs that. In tmux it closes no window, since tmux closes the pane itself and a pane of yours in
+  the same window stays.
+- The process still runs and the file names no terminal, or only a process that it started is left: the
+  manager ends nothing and looks again, with pauses that grow to five minutes. The name is free at the
+  first look after the last of them ended.
+
+It also ends nothing when an agent that it runs or takes back has the same process. The file goes with
+the retirement.
+
+In every other case the next manager can't prove the exit: the runtime can't tell which process the
+agent has, an earlier version stopped the agent, or the file is missing, damaged or from another
+computer. Windows records no process, so this holds for every agent there. The retirement and the seat
+record then stay. Once the service has confirmed the retirement, the refusal of a same-name spawn says
+that only the exit is missing and names the lifecycle. Use another name, or do this when you know that
+the process of that lifecycle ended. While the refusal says anything else, the retirement itself is
+unfinished: leave the files, since the manager still needs them.
 
 1. Stop the manager and keep it stopped.
 2. Delete `<lifecycle uid>.retirement`.
@@ -549,6 +572,8 @@ A foreground manager stops through the same request-bound native stop as
 `service stop`, keeping its agents: the SIGINT or SIGTERM the CLI receives is the confirmation.
 Ctrl-C also reaches the native child, which ignores a `SIGINT` that carries no stop request and
 prints one warning line for it. A plain `SIGTERM` stops it with the default agent policy.
+A signal the CLI receives while the process is still coming up stops the process as well. A manager
+that is not ready yet gets a plain `SIGTERM` for that, so it keeps its agents.
 If the foreground CLI receives either signal, regular telemetry records the signal without service
 details. The event does not confirm that the service stopped.
 Native service child boot never repairs or seeds connector packages. Background stdout/stderr
@@ -757,9 +782,13 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 `connect-check`, `register`, `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
-`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. If a start fails, a service you had stopped has its automatic start turned off again. A service you hadn't stopped keeps automatic start on when it was on. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, and asks first. If it can't read which agents are running, it says so and asks. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
+On Linux and macOS, `cotal daemon install` and setup refuse when this terminal's `HOME` isn't the one that the service starts with, because `cotal daemon status` would then look in another folder. On macOS the service starts with the account's own home folder. On Linux it starts with the `HOME` of the systemd user manager, which is nearly always the same folder. They also refuse when this terminal and the service don't have the same `COTAL_HOME`. The service gets one only from the systemd user manager, or on macOS from `launchctl setenv`, and not from a terminal. The refusal names both folders and the line that puts this terminal right, and nothing is set up. That line is written for bash and zsh.
 
-A confirmed stop always goes ahead. It doesn't depend on the list of agents, on an answer from the service, or on another change that is still running. A service that hasn't ended by itself after 15 seconds has its process ended. A Manager that hasn't stopped by then is ended through its service manager, once that confirms that it is the recorded one. With `--json`, `result.autostart` is `off` when automatic start is off. If it is `on` or `unknown`, the service may start again by itself, and the output says so. `result.unconfirmed` lists the spaces whose Manager wasn't confirmed gone. An update never stops a service this way.
+A service that an older version set up from such a terminal can be removed only from there. Run `cotal daemon stop` first, then `cotal daemon uninstall`, and change `HOME` after that. When the refusal finds such a service, it names these steps in this order.
+
+`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. If a start fails, a service you had stopped has its automatic start turned off again. A service you hadn't stopped keeps automatic start on when it was on. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, and asks first. If it can't read which agents are running, it says so and asks. A service that runs and doesn't answer in this terminal counts as one it can't read, for example when `XDG_RUNTIME_DIR` is another folder here. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
+
+A confirmed stop always goes ahead. It doesn't depend on the list of agents, on an answer from the service, or on another change that is still running. It also goes ahead while other accounts can change a folder that leads to the service's file, as long as the file itself is the one Cotal recorded, and when the list of installed extensions can't be read. A service that hasn't ended by itself after 15 seconds has its process ended. A Manager that hasn't stopped by then is ended through its service manager, once that confirms that it is the recorded one. With `--json`, `result.autostart` is `off` when automatic start is off. If it is `on` or `unknown`, the service may start again by itself, and the output says so. `result.unconfirmed` lists the spaces whose Manager wasn't confirmed gone. An update never stops a service this way.
 
 After a start request, the CLI prints a status command to check readiness. If you passed `--daemon-home`, the status command keeps that home.
 
@@ -792,17 +821,19 @@ On macOS and Windows, setting up the background service also takes over one that
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
 this shell resolves a different directory from the one the background service resolves.
-The service environment supplies that directory: the systemd user manager on Linux, and the
-account profile and machine and user environment on Windows. The refusal names both directories
+The service environment supplies that directory: the systemd user manager on Linux, the account's
+home folder on macOS, and the account profile and machine and user environment on Windows. The refusal names both directories
 and says nothing was registered. Change this shell as instructed, then run the same command again.
 On Linux, unset `COTAL_HOME` when the manager has no `COTAL_HOME` of its own.
-Unsetting it does not fix the mismatch if the shell's `HOME` differs from the systemd user manager's `HOME`.
+If the shell's `HOME` differs from the manager's as well, set `HOME` to the manager's too. The refusal prints both steps.
 When the manager has its own `COTAL_HOME`, set the shell's `COTAL_HOME` to that directory.
 On Windows, a user `COTAL_HOME` takes precedence over the machine value. If either registry scope
 sets `LOCALAPPDATA`, the home check adds no refusal because the service may use a different logon
 value. If the service has a `COTAL_HOME`, the PowerShell step sets the shell's `COTAL_HOME`
 to that directory. Otherwise, it uses `Remove-Item Env:COTAL_HOME` if set and assigns `LOCALAPPDATA`
 to the service's directory if it differs. Paths in these assignments are in single quotes.
+The background service of the Cotal app on Windows never gets `COTAL_HOME`. For the app's own
+`cotal`, the service's directory is therefore always `%LOCALAPPDATA%\Cotal`.
 A value that names a variable is left unknown, except for a leading `%SystemDrive%` in the profile
 path. When the service environment is unknown, the home check adds no refusal.
 On Linux without systemd, run `cotal daemon serve` under your own supervisor, such as OpenRC,
@@ -847,7 +878,10 @@ service finds the installed agent applications, the agent app connectors are set
 runs, no old registration of
 this computer's agent host is left, and no account needs sign-in again. It changes nothing and
 prints a plan digest. `cotal daemon repair --apply <digest>` runs that plan and nothing else, and refuses
-`CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed.
+`CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed. The background service
+starts a stopped space again by itself. If it has done that with a space of the plan, or is doing it, the plan
+still runs and leaves that space alone. If many spaces have started again since then, Cotal may ask you to
+check again.
 
 While another Cotal process is changing the background service, its record can't be read. Repair waits up to
 10 seconds for that change, then reads again. If the change is still running, the plan is one line that says so,
@@ -890,9 +924,14 @@ agent-app change starts while the lock is held.
 Each agent app has its own lock (`agent-app-<name>.lock`), so changes of different apps run side by
 side, and a second change of the same app is refused with `LIFECYCLE_BLOCKED`. The desktop app runs an
 install itself, whatever state the service is in. It hands the other changes to the service, and holds a
-second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer. The service
-restarts to pick up a new app only when no other agent-app change runs; until then the answer carries
-`serviceRefresh: {"state":"pending","reason":"apps-changing"}`.
+second lock for the app (`agent-app-<name>.asked.lock`) from before it asks until the answer.
+
+An install and a check of the agent apps never restart the service. Each hosted Manager reads the account's own `PATH`
+when it starts an agent and when it is asked for its status, so it finds a new app while other agents run. Only
+`cotal daemon setup` and Repair restart the service so that its recorded `PATH` has the app's folder too. An app window
+from before an update still sends `agent-apps` with `refresh: true`. That changes nothing either, and the answer's
+`serviceRefresh` is `{"state":"refreshed"}` if every running Manager is from 0.207.0 or later, and otherwise
+`{"state":"pending","reason":"unconfirmed"}`.
 
 A desktop request that changes an agent app, checks the agent apps, signs in or sets up this computer
 keeps its input open and accepts the line `{"cancel":true}`. The answer is then `USAGE_INVALID` with the
@@ -928,11 +967,11 @@ app instead receives `{steps, repaired, remaining}`: each step has `changed` or 
 `bin/daemon/repair.ts` exports `planRepair`, `applyRepair`, `planFrom`, `probeRepair`, `probeFailure`,
 `runSteps`, `startSpaces`, `pickupOutcome`, `failedCopy`, `accountSteps` and `compareVersions`.
 
-The agent-apps step asks the bridge's agent-app routing for a fresh inventory with a pickup
-(`agent-apps {refresh: true}`), the same entry the Agent apps pane uses, which takes the agent-app
-admission lock itself. The step is fixed only when the reply's `serviceRefresh` is `refreshed`. While
-agents run (`pending`, `agents-running`) the step reports that the service picks the apps up once they
-finish. Any other reply, including one without `serviceRefresh`, fails the step.
+The agent-apps step reads a fresh inventory from the service. If the service's own `PATH` lacks an app, the step takes the
+agent-app admission lock, records the new `PATH` and restarts the service. It is fixed only when the result's
+`serviceRefresh` is `refreshed`. While agents run (`pending`, `agents-running`) nothing restarts, and the step reports that
+the service picks the apps up once they finish. Any other result fails the step, also `apps-changing` while another
+agent-app change runs.
 
 When another Cotal installation runs the service, the plan moves it to this installation. A move
 needs consent `takeover` and lists the agents that stop. When the service's status or an agent row
@@ -985,9 +1024,14 @@ needs it, and asking changes nothing. It shows what was found and one button tha
 **Use this app**, **Start background service** or **Register again**. Where agents stop or file access changes, the button
 asks first and lists them. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
-On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it blocks agent app startup. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. Other folder problems still need to be fixed outside the app.
+On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it keeps the background service or agent apps from starting. It looks at the folder with Cotal's settings, the folder systemd reads the service from, and every folder above them up to your home folder. A folder that only your account's own private group can write is fine, which is what `mkdir` makes on Ubuntu. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. While the service's folder is open, the plan holds this step alone, because Cotal changes nothing about the service until it is fixed.
+
+Where there is no button, for example because two folders are open, one is a link or one belongs to another account, the app names each folder. When one command puts it right, the app shows that command. The app looks for this by itself when a sign-in, a space or another change fails with `PERMISSION_DENIED`. `cotal daemon repair`, `start` and `setup` name the folder and the command too.
 
 On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
+
+Cotal prepares the connections to your agent apps in its settings folder, on Windows `%APPDATA%\Cotal`, and only while no other account can change that folder or one above it. When one of them is open to others, no agent can start in your spaces. The app then names the folder and says which right to take away from whom. There is no button for it, because that folder isn't Cotal's own. Cotal tries again by itself from time to time, and **Try again** on the space's row does it at once. On the command line, `cotal daemon status` names the folder.
+
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.
@@ -1027,8 +1071,10 @@ or `systemctl` on PATH, `status` names `cotal daemon serve` as a foreground opti
 service does not start, inspect it with the `systemctl --user status` command shown in Next.
 A service receipt does not prove its unit file exists.
 
-If the Linux background service could not start its worker, `cotal daemon status` gives the
-reason and a `journalctl` command for the service. The JSON output includes the same reason
+If the Linux background service does not start or cannot start its worker, `cotal daemon install`,
+`setup`, `start` and `status` give the reason that the service recorded. Next is a `journalctl`
+command for the service, or the command that fixes the problem, such as a `chmod` when other
+accounts can change Cotal's program files. The JSON output includes the same reason
 and command. The service retries on its own. If the worker starts on a later attempt,
 human status reports that recovery alongside the running service until its next clean start.
 Linux worker and hosted Manager units receive their environment through private files, including
@@ -1086,14 +1132,17 @@ shell, such as `NODE_EXTRA_CA_CERTS` for a private certificate.
 After setup restarts the service, it shows progress if it needs to wait for the account to confirm
 which spaces use this computer. If the account has not confirmed the list within 60 seconds, setup says so instead of
 suggesting you connect a space. JSON uses `result.message` and omits `result.next` and `result.dashboard`.
-Hosted Managers pick up newly installed applications after the guarded service restart.
-Active seats block that restart until they stop. When a desired space has no available
+Hosted Managers find a newly installed application on your login shell's `PATH` without that restart, which only
+brings the service's recorded `PATH` up to date. Active seats block it until they stop. When a desired space has no available
 application, `daemon status` shows this recovery under Next.
 
 To connect directly to a user-auth participant space, use `cotal daemon setup --space <s> [--idp <url>]`.
 If setup cannot find the space, use `cotal daemon spaces` on the same daemon to check the name
 and account access before retrying. If the catalog refresh failed, check it with
 `cotal daemon spaces --refresh` instead.
+If the space or its sign-in provider does not answer, setup in a terminal asks again until an answer
+comes, then goes on by itself. Press Ctrl+C to stop. Without a terminal, or with `--json`, it ends with
+`DEPENDENCY_UNAVAILABLE` (`UNREACHABLE`) and turns nothing on.
 For a local static-auth or open space, run `cotal up` in the folder that hosts it. The local stack
 runs its Manager. For these local spaces, `daemon setup` and `daemon connect-check` report
 `UNSUPPORTED` (`NOT_USER_AUTH`) and point to `cotal up`, even if the stack is not running.
@@ -1257,7 +1306,9 @@ when that save fails. With no readable record, the first `apply` seen is answere
 does not run. So a repeated request, an unchanged poll, a restart, a power cut or a lost record
 never runs a revision again. A digest stays valid whenever the computer is back in the same state,
 so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
-handled a revision, every heartbeat for it carries the latest ack. A newer revision replaces an
+handled a revision, every heartbeat for it carries the latest ack. When a sign-out replaces a damaged
+computer identity, `repair.json` is moved aside with it, so the new identity starts with no handled
+revision. A newer revision replaces an
 older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
 accounts ask in the same poll, one read of the computer answers every plan request, identical
 applies share one run, and each account gets its own ack.
@@ -1272,6 +1323,9 @@ reported beside it in `machineService`, for example `connected`, `disconnected`,
 `registering` or `refused`. The daemon connects it again after a restart where it was connected before. It never
 changes how the space reads, and the account neither asks for its approval again nor removes it. `service-connect`
 connects it, and `service-disconnect` or turning the space off closes it.
+While this computer's identity record for an account can't be used, the account isn't asked. Its status then has no computer
+identity, and `reason` says why: `computer-record-damaged` when signing out and in again solves it, `computer-record-newer` when a
+newer Cotal may have written the record, and `computer-record-unreadable` when the file is a link, is open to others or can't be read. The daemon log names the file.
 A host without the route reports account computers unsupported and keeps per-space behavior.
 A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud answered with an error." A rate limit says "Cotal Cloud asked this computer to wait." For another server, the sentence names its address, for example "Can't reach cotal.example.com." Each adds " Running agents keep running." while a space of that account is connected on this computer, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
@@ -1299,6 +1353,9 @@ After a restart, the daemon reads the account's current desired spaces before re
 hosting and service connections. A space removed while this computer was off does not start
 again. If the account request fails, saved connection intents still resume. The local daemon
 endpoint remains available while this startup check runs.
+
+A space counts as turned on from the moment its start begins. When the daemon restarts during that start, it starts the space again
+afterwards. A start whose request got no answer in time goes on too, and `status` shows how it ended. Turning the space off takes it back.
 
 When a space is removed, the daemon also asks its governing authority to remove the recorded
 Manager registration after its child has exited. The authority checks ownership, requires the
@@ -1414,6 +1471,7 @@ The desktop app uses these same controls. Its source and native build instructio
 [desktop README](../desktop/README.md). Closing its tray UI does not stop the installed daemon.
 If desktop preferences cannot be parsed, the app keeps the original file beside `presence.json`
 with a fresh `.invalid.<number>` suffix, opens with defaults, and reports the saved file's location.
+If your account can't read them at all, the app opens with defaults too, names the folder, and saves nothing until you open it again with access.
 Recovery leaves Open at login unchanged until the person chooses that setting explicitly.
 On Windows, Open at login applies only to the current user, even when the desktop app runs as an administrator.
 Its window has three pages, **Home**, **Agent apps** and **Settings**, which open at any time. On a new computer
@@ -1450,9 +1508,9 @@ tells you how to retry. If the Manager cannot establish the starter's channel gr
 persona with explicit channel lists.
 Setup succeeds when the registered instance answers `status`. The computer is connected whether or not an agent app is installed. With none,
 JSON reports `launchReady: false`, and setup and `cotal daemon status` name the apps to install. Connector
-availability is read from the daemon-hosted Manager. Install one of those apps. If its directory is already
-on the service's PATH, the Manager discovers it on the next launch, model catalog or status read
-without a restart. If the directory is not on the service's PATH, confirm the application runs in
+availability is read from the daemon-hosted Manager. Install one of those apps. If its directory is on the
+service's PATH or on your login shell's, the Manager discovers it on the next launch, model catalog or
+status read without a restart. If it is on neither, confirm the application runs in
 the terminal that runs setup, then run the same setup command again. On Linux and macOS, setup
 refreshes the service's pinned PATH.
 Terminal directories come first, followed by existing service directories without duplicates.

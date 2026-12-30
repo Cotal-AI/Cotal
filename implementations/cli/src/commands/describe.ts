@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  BASELINE_LIFECYCLE_ENDPOINT, EpEnvelopeError, assertCommandToken, assertLifecycleToken, MANAGER_SKILL_COMMANDS,
+  BASELINE_LIFECYCLE_ENDPOINT, DescribeNoResponders, EpEnvelopeError, assertCommandToken, assertLifecycleToken, MANAGER_SKILL_COMMANDS,
   epCast, invokeCommand, invokeRepairingSplit, parsePrincipalKey, resolveService, unansweredRequest,
   type CompletionResult, type EpAttributedReply, type EpVerbTarget, type FlagSpec,
   type FlagValues, type ParsedArgs, type ResolvedService,
@@ -183,31 +183,8 @@ export async function invokeCmd(args: ParsedArgs, commandName = "invoke"): Promi
       if (left <= 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${budgetMs}ms --timeout ran out before the command was published`, { target, remedy: longerTimeout });
       return left;
     };
-    // A contract read that was answered and then ran out of time spent this deadline. An unanswered
-    // read stays the TARGET_UNAVAILABLE refusal; under a `--timeout` the user set it names the flag,
-    // which may be what ran out. `endpointFailure` adds the target to all three.
-    // `--name` on the manager resolves its target through `inspect` on this same handle, so that
-    // contract is fetched with the command's.
-    const commands = values.name !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT ? [...new Set([command, "inspect"])] : [command];
-    const service = await resolveService(nc, space, endpoint, auth.epCaller!, { deadlineMs: budgetMs, commands, ...(instanceId === undefined ? {} : { instanceId }) }).catch((error: unknown) => {
-      if (endpoint === BASELINE_LIFECYCLE_ENDPOINT && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command) && error instanceof EpEnvelopeError && error.code === "unimplemented")
-        throw new CommandFailure("refused", "UNSUPPORTED", "Use `cotal library` or `cotal agent selection` on that computer.", { target, native: { code: "unimplemented", outcome: "not-executed" } });
-      if (selectedSeat && unansweredRequest(error))
-        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `manager instance ${on} did not answer the named seat's contract read`, { target, cause: error });
-      if (instanceId !== undefined && unansweredRequest(error) && error instanceof EpEnvelopeError) {
-        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `pinned instance ${instanceId} of ${endpoint} did not answer its contract read within the ${budgetMs}ms ${values.timeout === undefined ? "deadline" : "--timeout"}; no invocation was sent`, {
-          native: { code: error.code, outcome: error.outcome }, cause: error,
-          remedy: `${verifyPinnedEndpoint(space, values.server, presentation)}, or ${longerTimeout} if you expect that instance to answer`,
-        });
-      }
-      if (!(error instanceof EpEnvelopeError) || error.code !== "deadline-exceeded" || unansweredRequest(error) && values.timeout === undefined) throw error;
-      if (unansweredRequest(error)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no instance of ${endpoint} answered its contract read within the ${budgetMs}ms --timeout, so nothing is serving it, none could be reached, or the deadline was too short`, {
-        native: { code: error.code, outcome: error.outcome }, cause: error,
-        remedy: `start the service that serves ${endpoint}, then run the command again, or ${longerTimeout}. ${serviceInventory(selection.space, presentation)} lists this space's services`,
-      });
-      throw new CommandFailure("failed", "OPERATION_FAILED", `the ${budgetMs}ms ${values.timeout === undefined ? "deadline" : "--timeout"} ran out during the endpoint contract read; no command was published`, {
-        native: { code: error.code, outcome: error.outcome }, cause: error, remedy: longerTimeout,
-      });
+    const service = await resolveInvocationService(connection, {
+      target, instanceId, selectedSeat, on, values, budgetMs, longerTimeout, presentation,
     });
     const declaration = service.commands.get(command);
     if (!declaration) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "this command is not in the endpoint's authorized described surface", { target });
@@ -320,6 +297,55 @@ export async function invokeCmd(args: ParsedArgs, commandName = "invoke"): Promi
     { title: data.waited ? "Native goal succeeded" : "Endpoint answered", blocks: [{ kind: "fields", rows: [["Endpoint", data.responder.endpoint], ["Command", data.command], ["Request", data.requestId], ["Answering instance", data.responder.instanceId], ["Epoch", String(data.responder.epoch)], ...(data.callerCredential ? ([["Caller file", data.callerCredential.path], ["Caller lifecycle", data.callerCredential.lifecycleUid]] as const) : [])] }, { kind: "lines", lines: [{ text: data.waited ? "The native helper observed the accepted goal succeed. Result content is endpoint-provided, not a secret-redacted log." : "The native command returned success. An action acceptance is not proof that its external work completed. Result content is endpoint-provided, not a secret-redacted log.", tone: "hint" }] }] },
     { title: "Native result", blocks: [{ kind: "lines", lines: shown }, ...(output.length > shown.length ? [{ kind: "lines" as const, lines: [`${output.length - shown.length} result lines are not shown in this report. Choose --json before invoking to retain the full value; do not resubmit a mutation just to view it.`] }] : [])] },
   ] }));
+}
+
+async function resolveInvocationService(connection: Awaited<ReturnType<typeof epConnection>>, request: {
+  target: { endpoint: string; command: string; space: string } & Record<string, unknown>;
+  instanceId?: string;
+  selectedSeat?: ManagerPin["expectedSeat"];
+  on?: string;
+  values: FlagValues<typeof invokeFlags>;
+  budgetMs: number;
+  longerTimeout: string;
+  presentation: ReturnType<typeof presentationOf>;
+}): Promise<ResolvedService> {
+  const { nc, space, auth } = connection;
+  const { target, instanceId, selectedSeat, on, values, budgetMs, longerTimeout, presentation } = request;
+  const { endpoint, command } = target;
+  // `--name` on the manager resolves its target through `inspect` on this same handle.
+  const commands = values.name !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT ? [...new Set([command, "inspect"])] : [command];
+  try {
+    return await resolveService(nc, space, endpoint, auth.epCaller!, {
+      deadlineMs: budgetMs, commands, reportNoResponders: !values.all && !values.cast && "at-deadline",
+      ...(instanceId === undefined ? {} : { instanceId }),
+    });
+  } catch (error) {
+    if (endpoint === BASELINE_LIFECYCLE_ENDPOINT && (MANAGER_SKILL_COMMANDS as readonly string[]).includes(command) && error instanceof EpEnvelopeError && error.code === "unimplemented")
+      throw new CommandFailure("refused", "UNSUPPORTED", "Use `cotal library` or `cotal agent selection` on that computer.", { target, native: { code: "unimplemented", outcome: "not-executed" } });
+    if (error instanceof DescribeNoResponders) {
+      if (instanceId === undefined) throw error;
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no describe responder for ${endpoint} on instance ${instanceId}; no invocation was sent`, {
+        target, native: { code: error.code, outcome: error.outcome }, cause: error,
+        remedy: verifyPinnedEndpoint(space, values.server, presentation),
+      });
+    }
+    if (selectedSeat && unansweredRequest(error))
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `manager instance ${on} did not answer the named seat's contract read`, { target, cause: error });
+    if (instanceId !== undefined && unansweredRequest(error) && error instanceof EpEnvelopeError) {
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `pinned instance ${instanceId} of ${endpoint} did not answer its contract read within the ${budgetMs}ms ${values.timeout === undefined ? "deadline" : "--timeout"}; no invocation was sent`, {
+        native: { code: error.code, outcome: error.outcome }, cause: error,
+        remedy: `${verifyPinnedEndpoint(space, values.server, presentation)}, or ${longerTimeout} if you expect that instance to answer`,
+      });
+    }
+    if (!(error instanceof EpEnvelopeError) || error.code !== "deadline-exceeded" || unansweredRequest(error) && values.timeout === undefined) throw error;
+    if (unansweredRequest(error)) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no instance of ${endpoint} answered its contract read within the ${budgetMs}ms --timeout, so nothing is serving it, none could be reached, or the deadline was too short`, {
+      native: { code: error.code, outcome: error.outcome }, cause: error,
+      remedy: `start the service that serves ${endpoint}, then run the command again, or ${longerTimeout}. ${serviceInventory(target.space, presentation)} lists this space's services`,
+    });
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${budgetMs}ms ${values.timeout === undefined ? "deadline" : "--timeout"} ran out during the endpoint contract read; no command was published`, {
+      native: { code: error.code, outcome: error.outcome }, cause: error, remedy: longerTimeout,
+    });
+  }
 }
 
 /** Name resolution is a native manager read; the wire target is the current principal triple. */

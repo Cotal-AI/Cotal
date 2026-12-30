@@ -1095,10 +1095,11 @@ try {
   {
     const space = "sizecapped";
     const root = prepare(space);
-    // 200 blocks of 512 bytes leave room for every stream up creates and a few issuance records.
-    const limited = spawnSync("/bin/sh", ["-c", 'ulimit -f 200 && exec "$@"', "sh", process.execPath, "--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${await freePort()}`, "--json"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
+    // 400 blocks of 512 bytes leave room for every stream up creates. The largest holds the endpoint contracts, about
+    // 250 blocks. Each ps below adds about 14 to the issuance stream.
+    const limited = spawnSync("/bin/sh", ["-c", 'ulimit -f 400 && exec "$@"', "sh", process.execPath, "--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${await freePort()}`, "--json"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
     track(space);
-    check(`${space}: up under ulimit -f 200 starts the stack`, limited.status === 0, { status: limited.status, stderr: limited.stderr.slice(-1500) });
+    check(`${space}: up under ulimit -f 400 starts the stack`, limited.status === 0, { status: limited.status, stdout: limited.stdout.slice(0, 3000), stderr: limited.stderr.slice(-1500) });
     // Each ps takes a control credential whose issuance record the broker stores.
     let filled: Run | undefined;
     for (let i = 0; i < 80 && filled === undefined; i++) { const ps = cli(root, "ps", "--json"); if (ps.status !== 0) filled = ps; }
@@ -1118,7 +1119,7 @@ try {
         && down.env.error.message.includes(`KV_cotal_issued_${space}`)
         && (down.env.error.remedy ?? "").startsWith(`end the manager on this host with kill -TERM ${managerPid}, which stops its agents by its default policy, then run \`cotal down\`; `)
         && managerPid !== null && alive(managerPid) && !gone(space, "stack-delivery") && !gone(space, "stack-broker"), shown(down));
-    if (managerPid !== null) process.kill(managerPid, "SIGTERM");
+    if (managerPid !== null && alive(managerPid)) process.kill(managerPid, "SIGTERM");
     check("rig: the manager exits on SIGTERM", managerPid !== null && await until(() => !alive(managerPid), 30_000), managerPid);
     const stopped = cli(root, "down", "--yes", "--json");
     check("down --yes then stops the other members", stopped.status === 0 && gone(space, "stack-delivery") && gone(space, "stack-broker"), shown(stopped));

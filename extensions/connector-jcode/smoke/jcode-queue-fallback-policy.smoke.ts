@@ -65,6 +65,7 @@ const stalled: FallbackState = {
   driveWork: true,
   consecutiveFailures: 0,
   giveUpAfter: 8,
+  retryPlanned: false,
 };
 
 console.log("\n1. THE INCIDENT: a busy seat whose soft interrupt timed out gets the fallback delivery");
@@ -128,6 +129,10 @@ console.log("\n7. the #790 give-up refuses to re-drive, and never discards (acce
     "one failure below the budget it still drives",
     nextFallbackAction({ ...stalled, sessionBusy: false, consecutiveFailures: 7 }).action === "drive",
   );
+  const planned = { ...stalled, sessionBusy: false, consecutiveFailures: 1, retryPlanned: true };
+  check("a planned retry starts the next turn, so the loop waits", nextFallbackAction(planned).reason === "retry-planned", nextFallbackAction(planned));
+  check("and stays armed for the work", fallbackStillOwed(planned));
+  check("without a planned retry it drives", nextFallbackAction({ ...planned, retryPlanned: false }).action === "drive");
   // The bound paces; it must never be a reason to forget the work. `fallbackStillOwed` is what
   // keeps the server armed, and a give-up that disarmed it would re-create #1233 by another route.
   check(
@@ -339,7 +344,7 @@ console.log("\n13. the two measured failure modes, and the state that separates 
   );
 }
 
-const EXPECTED_CELLS = 52;
+const EXPECTED_CELLS = 55;
 console.log(`\nSUITE COMPLETE: ${pass + failures.length} cells`);
 console.log(`jcode queue fallback policy: ${pass} cells OK, ${failures.length} failed`);
 if (pass + failures.length !== EXPECTED_CELLS) {

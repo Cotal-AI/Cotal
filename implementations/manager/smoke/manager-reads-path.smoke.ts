@@ -142,6 +142,7 @@ const readsCommands = async (manager: Manager): Promise<string> => {
 const OWNER = "u_fixture_owner";
 const sessionsRead = async (manager: Manager, agent: string): Promise<string> => {
   const sessions = new HarnessSessions(partsOf(manager), {
+    userMode: () => false,
     workspaceRoot: () => workspace, owner: () => OWNER, runtime: () => ({ kind: "pty" }),
     resolveSpawnCwd: () => ({ cwd: workspace }), liveControl: () => undefined,
   });

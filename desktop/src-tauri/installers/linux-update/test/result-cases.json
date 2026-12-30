@@ -118,6 +118,7 @@
   "unsupported:no-dnf",
   "unsupported:unknown-format",
   "unsupported:unpackaged",
+  "request-refused",
   "request-unconfirmed"
  ],
  "cases": [

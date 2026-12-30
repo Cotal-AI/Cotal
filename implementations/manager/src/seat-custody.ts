@@ -12,6 +12,7 @@ import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import type { FailedReplacement } from "./sleep.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeAsleepSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
+import { recordedClaudePermissionMode } from "./claude-permission-mode.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -67,6 +68,7 @@ export interface SeatCustodyDeps {
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
   runtimeFor: (kind: string) => ExecutionRuntime;
+  recordedRuntime: (kind: string) => Promise<ExecutionRuntime>;
   requiredRuntime: () => ExecutionRuntime;
   recoverStoppedLaunch: (record: SeatRecord, attempt?: FailedReplacement) => Promise<boolean>;
   keepAdoptedExit: (record: SeatRecord, handle: AgentHandle) => Promise<boolean>;
@@ -93,6 +95,7 @@ export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
     staticAuth: () => !!m["auth"] && !m["userMode"],
     endpoint: () => m["ep"],
     runtimeFor: (kind) => m["runtimeFor"](kind),
+    recordedRuntime: (kind) => m["recordedRuntime"](kind),
     requiredRuntime: () => m["requiredRuntime"],
     recoverStoppedLaunch: (record, attempt) => m["sleepComponent"].recoverStoppedLaunch(record, attempt),
     keepAdoptedExit: (record, handle) => m["sleepComponent"].keepAdoptedExit(record, handle),
@@ -208,6 +211,7 @@ export class SeatCustody {
     try {
       handle = inProcess && runtime instanceof HostedPtyRuntime ? runtime.spawnInProcess(name, spec, cwd, inProcess) : await runtime.spawn(name, spec, cwd, reserved);
       await (handle as WorkLaunchHandle)[workLaunchReady];
+      await handle.referenceReady?.();
     } catch (error) {
       if (error instanceof SpawnRefused) holder.ended();
       throw error;
@@ -388,7 +392,12 @@ export class SeatCustody {
     if (record.launchBoot && !custodyStopWasRequested(row.runtime) &&
         await (ended ? this.deps.keepAdoptedExit(record, ended) : this.deps.recoverStoppedLaunch(record))) return undefined;
     if (row.runtime === undefined) return "its slot names no seat";
-    const runtime = this.deps.runtimeFor(row.runtime.kind);
+    let runtime: ExecutionRuntime;
+    try {
+      runtime = await this.deps.recordedRuntime(row.runtime.kind);
+    } catch (error) {
+      return `its runtime "${row.runtime.kind}" could not be loaded: ${rejectionText(error)}`;
+    }
     if (typeof runtime.adopt !== "function") return `runtime "${runtime.kind}" cannot adopt a seat`;
     // The credential is the manager's own lifecycle-keyed file, and its seed renews it.
     const credsPath = resolve(entry.identity.credential.path);
@@ -462,6 +471,7 @@ export class SeatCustody {
         sessionId: entry.launch.sessionId,
         seatMode: entry.launch.seatMode,
         unresolvedLaunchOptionKeys: entry.launch.unresolvedLaunchOptionKeys,
+        claudePermissionMode: recordedClaudePermissionMode(this.config.workspaceRoot, entry),
       },
     };
     this.deps.registerAgent(entry.name, managed);
@@ -518,7 +528,12 @@ export class SeatCustody {
     // Ordinary reap proves only the runtime's seat process/window gone. A durable work-closure
     // proof must also cover detached tools. No reference means unknown, not an empty execution.
     if (row.runtime === undefined) return "prior local work has no durable custody reference; automatic restart refused";
-    const runtime = this.deps.runtimeFor(row.runtime.kind);
+    let runtime: ExecutionRuntime;
+    try {
+      runtime = await this.deps.recordedRuntime(row.runtime.kind);
+    } catch (error) {
+      return `its runtime "${row.runtime.kind}" could not be loaded; automatic restart refused: ${rejectionText(error)}`;
+    }
     if (!runtime.reapWork) return `runtime "${runtime.kind}" cannot prove prior local work ended after a manager crash; automatic restart refused`;
     try {
       await withTimeout(runtime.reapWork(row.runtime), RESTART_WORK_EXIT_MS,
@@ -567,7 +582,7 @@ export class SeatCustody {
     // An unproven reap throws from here rather than printing, so it propagates into
     // driveStaticRetirement's catch, which records the failure and HOLDS the name. That is the whole
     // point of refusing: the alias must not be freed while a seat nobody proved gone may still run.
-    const runtime = this.deps.runtimeFor(a.runtime.kind);
+    const runtime = await this.deps.recordedRuntime(a.runtime.kind);
     const evidence = await requireRuntimeReap(runtime, a.runtime);
     console.error(`static retirement ${a.name}: orphan seat process ${evidence.detail}`);
   }

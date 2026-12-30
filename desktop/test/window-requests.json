@@ -49,7 +49,6 @@
   {"op": "space-recover", "space": "acme", "candidate": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "holder": "https://cotal.cloud/api/auth"},
   {"op": "agent-stop", "space": "acme", "lifecycleUid": "uid-writer"},
   {"op": "agent-terminal", "space": "acme", "lifecycleUid": "uid-writer"},
-  {"op": "agent-apps", "refresh": true},
   {"op": "agent-app-install", "name": "claude"},
   {"op": "agent-app-install", "name": "codex", "replace": true},
   {"op": "agent-app-sign-in", "name": "claude"},

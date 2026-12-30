@@ -44,6 +44,7 @@ const SITES: Readonly<Record<string, Site>> = {
   "implementations/auth/src/live-manager-admission.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/cli/src/lib/endpoint-scatter.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/delivery/src/endpoint-bind.ts": { kind: "serve", uses: ["epServeGrantRows"] },
+  "implementations/manager/src/current-grant.ts": { kind: "evidence", uses: ["epRequestSubject"] },
   "implementations/manager/src/live-ingress.ts": { kind: "serve", uses: ["epRequestSubject"], inline: true },
   "implementations/manager/src/managed-static-lifecycle.ts": { kind: "evidence", uses: ["epPrincipalServeGrantRows", "epRequestGrantRows"] },
   "implementations/manager/src/run-hosting.ts": { kind: "contract", uses: ["epRequestSubject"] },

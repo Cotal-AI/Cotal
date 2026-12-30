@@ -180,8 +180,12 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
         // The matching installer result remains on disk until a new install starts.
         if stopped_partway(&receipt) {
             if let Ok(Some(result)) = setup_result {
-                if result["schema"].as_u64() == Some(1) && result["toVersion"].as_str() == Some(receipt.target.as_str()) && result["code"].as_i64() == Some(25) {
+                let same = result["schema"].as_u64() == Some(1) && result["toVersion"].as_str() == Some(receipt.target.as_str());
+                if same && result["code"].as_i64() == Some(25) { read_setup_fields(&mut receipt, result); }
+                // After a restart of the computer the version before took it back, without another update from this app.
+                if same && result["code"].as_i64() == Some(26) {
                     read_setup_fields(&mut receipt, result);
+                    receipt.reason = Some(format!("Setup code 26: {}", result["message"].as_str().unwrap_or("The version before is installed again.").trim()));
                 }
             }
         }
@@ -226,7 +230,8 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
         else { "An agent is running from this installation.".into() }
     } else { format!("Setup code {code}: {message}") };
     receipt.phase = "failed".into();
-    if !stopped_partway(&receipt) || code == 25 { receipt.reason = Some(reason.clone()); }
+    // Setup that went back to the version before (26) finished what an earlier one had left partway.
+    if !stopped_partway(&receipt) || matches!(code, 25 | 26) { receipt.reason = Some(reason.clone()); }
     (receipt, Some(reason))
 }
 
@@ -587,9 +592,18 @@ mod tests {
         let mut retry = stopped;
         retry.phase = "installing".into();
         let refused = serde_json::json!({"schema":1,"outcome":"refused","code":21,"message":"Another program still uses the interrupted installation.","toVersion":"0.164.9"});
-        let (retry, reason) = reconcile_setup(retry, "0.164.8", Ok(Some(&refused)));
+        let (mut retry, reason) = reconcile_setup(retry, "0.164.8", Ok(Some(&refused)));
         assert!(stopped_partway(&retry));
         assert!(reason.unwrap().starts_with("Setup code 21:"));
+        // The version before is back, after the next try or after a restart of the computer: its files are whole again and its service runs.
+        let back = serde_json::json!({"schema":1,"outcome":"went-back","code":26,"message":"The update to Cotal 0.164.9 did not work, so Cotal 0.164.8 is installed again and its background service is running. What happened: Its background service ended twice right after its start.","fromVersion":"0.164.8","toVersion":"0.164.9"});
+        for phase in ["installing", "failed"] {
+            retry.phase = phase.into();
+            let (retry, _) = reconcile_setup(retry.clone(), "0.164.8", Ok(Some(&back)));
+            assert!(!stopped_partway(&retry), "{phase}");
+            assert_eq!((retry.phase.as_str(), retry.code, retry.from.as_str()), ("failed", Some(26), "0.164.8"));
+            assert!(retry.reason.unwrap().starts_with("Setup code 26: The update to Cotal 0.164.9 did not work"));
+        }
     }
     #[test]
     fn an_unrecorded_install_is_read_from_the_running_version() {

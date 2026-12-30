@@ -12,6 +12,7 @@ import type { ConnectionState } from "./endpoint-connection-state.js";
 import { OBSERVER_CONN_NAME_PREFIX, type EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { requireBrokerFloor } from "./broker-floor.js";
+import { ownsDescribeSentinelReadRefusal } from "./endpoint-caller.js";
 import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
@@ -65,6 +66,7 @@ export interface EndpointConnectionDeps {
 export class EndpointConnection {
   /** Whether the expired-bearer refusal has been surfaced for this outage. */
   private bearerRefusalSurfaced = false;
+  private startFailed = false;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private sweepTimer?: ReturnType<typeof setInterval>;
   private reestablishFlight?: Promise<void>;
@@ -610,7 +612,12 @@ export class EndpointConnection {
 
   start(): Promise<void> {
     if (this.lifecycle.startPromise) return this.lifecycle.startPromise;
-    const flight = this.startOnce().finally(() => {
+    if (this.startFailed && !this.lifecycle.stopped) this.parts.reconnection.rotateUserInbox();
+    this.startFailed = false;
+    const flight = this.startOnce().catch((error: unknown) => {
+      this.startFailed = true;
+      throw error;
+    }).finally(() => {
       if (this.lifecycle.startPromise === flight) this.lifecycle.startPromise = undefined;
     });
     this.lifecycle.startPromise = flight;
@@ -784,6 +791,7 @@ export class EndpointConnection {
           continue;
         }
         if (s.type !== "error") continue;
+        if (ownsDescribeSentinelReadRefusal(s.error)) continue;
         if (s.error instanceof PermissionViolationError && this.parts.consumers.ownsChatSubRefusal(s.error)) continue;
         // A refused principal-route request publish or subscription belongs to the call that throws
         // it or the serve that ends on it (SPEC 13.21). A refused reply publish has no owner, so it

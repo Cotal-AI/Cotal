@@ -1,5 +1,46 @@
 # @cotal-ai/connector-jcode
 
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- 3a380c2: A workflow step whose Jcode agent's turn failed, such as one the model provider refused, now ends as `blocked` with the reason. It reported nothing until the step's deadline. The same holds for the one task of a `once` helper, and for a turn that ends because the connection to Jcode is lost. A turn that the agent's own terminal started still ends as done when it fails.
+- 3a380c2: A Jcode agent with a terminal stays online when its Jcode server dies. The connector reconnected to the session, but the terminal then took the session over from it, and the agent went offline about two seconds later. The terminal is now stopped and started again with the server.
+- 3a380c2: A Jcode agent that loses its connection to Jcode a second time during a turn no longer counts that turn as finished. Its messages stay for the agent's next start, and a workflow step it carried ends as `blocked`. They were marked as answered, and the step ended as `done`.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4c3a89f: A Jcode turn that fails before any output now shows in the Session as a failed run. When the model provider refused the sign-in, for example, the Session showed nothing for that turn, and only the agent's presence said that it had failed. The run carries the fixed words "run failed" and nothing of the provider's answer. Text that Jcode streams while it has no session journal, as after a failed turn, now shows at once and no longer waits for the saved reply.
+- d294e2b: A Jcode agent no longer loses or repeats a message at the edge of a turn. A message handed into a terminal turn that failed while the agent's next prompt was being prepared stays owed. The queue's own timer hands nothing over once its turn has ended. A role request is taken only while the session is free, and one that arrives in that moment is shown at once.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+
 ## 0.248.0
 
 ### Patch Changes

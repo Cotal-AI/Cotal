@@ -16,7 +16,7 @@ import { encode, type DaemonStatus } from "./protocol.js";
 import { moveHost, type MoveHost } from "./retained-service-host.js";
 import { assertServiceRepairPair, repairReplies, repairReplyResult, sourceBytes, sourceDigest, sourceText } from "./service-repair.js";
 
-const UNKNOWN_WORDS = "The background service was switched to this app, but it hasn't answered yet. Cotal didn't stop your agents. Check again in a moment.";
+const UNKNOWN_WORDS = "The background service was switched to this installation, but it hasn't answered yet. Cotal didn't stop your agents. Check again in a moment.";
 const UNANSWERED_WORDS = "The background service didn't answer whether it can keep your agents running. Try again.";
 export type RetainedMoveReview = { readonly pid: number; readonly birth: string; readonly version: string; readonly managers: readonly RetainedManagerIdentity[]; readonly receiptKey: string };
 type MoveIntent = SourceEdit & { readonly retainedMove: NonNullable<SourceEdit["retainedMove"]> };
@@ -33,7 +33,7 @@ export function heldMoveSpaces(spaces: readonly string[]): string {
 }
 
 export function retainedMoveRestored(held: readonly string[]): CommandFailure {
-  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `This app's service didn't start. The previous installation runs the background service again. Cotal didn't stop your agents.${heldMoveSpaces(held)}`, { native: { code: "RETAINED_MOVE_RESTORED" } });
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `This installation's service didn't start. The previous one runs the background service again. Cotal didn't stop your agents.${heldMoveSpaces(held)}`, { native: { code: "RETAINED_MOVE_RESTORED" } });
 }
 
 function changed(): CommandFailure {
@@ -166,7 +166,10 @@ function verifiedMoveOwner(paths: DaemonPaths, home: string | undefined, intent:
   assertServiceRepairPair(intent, receipt, localSource(receipt));
   if (!restored && owner.pid === move.oldPid && owner.start === move.oldBirth) return false;
   const process = { pid: owner.pid, birth: owner.start };
-  return host.runsRecorded(paths, home, receipt, source, process) && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
+  // The process that was reviewed before the move started from an earlier definition when the start line was changed since, so its program can't be compared.
+  const reviewed = restored && owner.pid === move.oldPid && owner.start === move.oldBirth;
+  return (reviewed ? host.running(receipt, source, process) !== undefined : host.runsRecorded(paths, home, receipt, source, process))
+    && processBirth(owner.pid) === owner.start && isLockOwner(paths.lock, owner.pid, owner.start);
 }
 
 async function adoptedManagers(paths: DaemonPaths, home: string | undefined, status: DaemonStatus, expected: readonly RetainedManagerIdentity[]) {

@@ -17,6 +17,9 @@
  * never starts its session stays asleep, and the wake gives up by the later of the budget's end and
  * 15 s after joining.
  *
+ * Two more seats have work that goes on outside a turn: plain sleep refuses while it runs, `--now` does not,
+ * and a check gives the answer plain sleep would give and leaves the seat as it was.
+ *
  * Run: pnpm smoke:manager-claude-sleep-wake
  */
 import assert from "node:assert/strict";
@@ -36,6 +39,7 @@ import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { launchAgentToStartOpts, materializePersona, writeContinuityAssignment } from "../src/launch.js";
+import { seatRecordPath } from "../src/resume.js";
 
 if (process.platform !== "linux") skipSuite("the scripted claude seat runs on the Linux pty runtime");
 
@@ -120,7 +124,7 @@ try {
   writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
   // Default launches use a terminal until the first-run case opens onboarding below.
   writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
-  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "first-run-dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat"])
+  for (const seat of ["dozer", "structured-dozer", "structured-guarded", "first-run-dozer", "slow-resume-seat", "stuck-resume-seat", "late-join-seat", "background-terminal", "background-structured"])
     writeFileSync(join(root, ".cotal", "agents", `${seat}.md`), `---\nname: ${seat}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -394,12 +398,11 @@ try {
   check("the woken launch resumes the same transcript by path and does not fork",
     flagOf(wokenArgv, "--resume") === transcript && !(wokenArgv ?? []).includes("--fork-session") && !(wokenArgv ?? []).includes("--session-id"),
     { launched: wokenArgv !== undefined, resumesTranscript: flagOf(wokenArgv, "--resume") === transcript, forks: (wokenArgv ?? []).includes("--fork-session"), pinsSession: (wokenArgv ?? []).includes("--session-id") });
-  // Only the relaunched program counts: a seat that never slept would take the same message itself. A
-  // message waiting when the session starts rides the SessionStart reply, one that arrives later the
-  // next UserPromptSubmit; either hands it to the relaunched program.
+  // Only the relaunched program counts: a seat that never slept would take the same message itself. The
+  // message waits for the turn its wake starts, because a session start begins none.
   const relayed = woken === undefined ? undefined : await until(() => logEntries().find((e) =>
-    e.pid === woken.pid && (e.hook === "SessionStart" || e.hook === "UserPromptSubmit") && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
-  check("the message sent while the seat slept reaches the relaunched program", relayed !== undefined,
+    e.pid === woken.pid && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
+  check("the message sent while the seat slept starts a turn of the relaunched program", relayed?.hook === "UserPromptSubmit",
     { woken: woken !== undefined, carriedBy: relayed === undefined ? "none" : kindOf(relayed), ...shape(logEntries(), "DM_WHILE_CLAUDE_SLEPT") });
   // The Manager appends the notice to the woken seat's persona, which Claude Code receives as the
   // system-prompt file its argv names; the seat is running, so the launch's file is still there.
@@ -484,6 +487,116 @@ try {
   check("control: that refusal comes no later than 40 s after the woken program began (its 30 s budget and a 10 s exit proof)",
     stuckFromLaunch !== undefined && stuckFromLaunch <= 40_000, { fromLaunchMs: stuckFromLaunch ?? null, elapsedMs: stuckMs });
 
+  // Claude Code shortens the name it makes from a path this long, so the connector doesn't guess where the conversation lies.
+  const far = join(root, "f".repeat(229 - root.length)), farLog = join(far, "claude-log.jsonl");
+  mkdirSync(far, { recursive: true, mode: 0o700 });
+  writeFileSync(join(far, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
+  writeFileSync(join(root, ".cotal", "agents", "far-dozer.md"), "---\nname: far-dozer\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n");
+  const away = await manager.startAgent({ name: "far-dozer", agent: "claude", events: false, cwd: far });
+  assert.ok(away.ok, away.error);
+  assert.ok(await until(() => rowOf("far-dozer")?.status === "idle", 30_000));
+  await peer.unicastAttributed(rowOf("far-dozer")!.card.id, "TURN_FAR_AWAY");
+  assert.ok(await until(() => existsSync(farLog) && readFileSync(farLog, "utf8").includes('"hook":"Stop"'), 20_000));
+  assert.ok(await until(() => rowOf("far-dozer")?.status === "idle", 15_000));
+  const unfound = await manager.sleep("far-dozer");
+  check("an agent whose conversation a wake would not find keeps running, and the answer says why",
+    !unfound.ok && /more than 200 characters/.test(unfound.error ?? "") && !unfound.error!.includes(far) && manager["agents"].get("far-dozer")?.handle.status() === "running",
+    { slept: unfound.ok, wakes: unfound.ok ? (await manager.wake("far-dozer")).ok : undefined });
+
+  /** Start a seat and answer how to give it a turn, ask it to sleep, and read what a check must not change. */
+  const backgroundSeat = async (name: string, launchOptions?: Record<string, string>) => {
+    const started = await manager.startAgent({ name, agent: "claude", events: false, ...(launchOptions ? { launchOptions } : {}) });
+    assert.ok(started.ok, started.error);
+    assert.ok(await until(() => rowOf(name)?.status === "idle", 30_000));
+    const turn = async (text: string) => {
+      await peer!.unicastAttributed(rowOf(name)!.card.id, text);
+      assert.ok(await until(() => {
+        const entries = logEntries(), at = entries.findIndex((e) => e.reply?.includes(text));
+        return at >= 0 && (launchOptions !== undefined || entries.slice(at).some((e) => e.seat === name && (e.hook === "Stop" || e.hook === "interrupted")));
+      }, 20_000), `${name} did not finish its turn`);
+      assert.ok(await until(() => rowOf(name)?.status === "idle", 15_000));
+    };
+    /** The row can still say idle from before the turn, so an answer that names that turn is asked for again. */
+    const sleep = async (opts?: { now?: true; check?: true }): Promise<ControlReply> => {
+      for (const end = Date.now() + 10_000; ; await wait(100)) {
+        const reply = await manager.sleep(name, undefined, opts);
+        if (Date.now() > end || !/Claude turn is active|preparing its next turn/.test(reply.error ?? "")) return reply;
+      }
+    };
+    const seat = manager["agents"].get(name)!, record = seatRecordPath(root, space, name);
+    const state = () => JSON.stringify([manager["agents"].get(name) === seat, seat.handle.pid, seat.handle.status(), rowOf(name)?.card.id, rowOf(name)?.status,
+      existsSync(record) ? readFileSync(record, "utf8") : null]);
+    const answers = (reply: ControlReply, background: string) => reply.ok && JSON.stringify(reply.data) ===
+      JSON.stringify({ name, lifecycleUid: seat.lifecycleUid, check: { background, terminals: 0 } });
+    return { turn, sleep, state, answers };
+  };
+  const heldText = (name: string, work: string) => `${name} has a background ${work} running. It can sleep when that has ended; \`cotal sleep ${name} --now\` ends it.`;
+  const refusedWith = (reply: ControlReply, error: string) => !reply.ok && reply.code === "LIFECYCLE_BLOCKED" && reply.outcome === "not-executed" && reply.error === error;
+
+  const terminalName = "background-terminal", reports = (work: object) => writeFileSync(join(root, `${terminalName}.json`), JSON.stringify(work));
+  const terminal = await backgroundSeat(terminalName);
+  const command = { id: "b1", type: "shell", status: "running", description: "PRIVATE_DESCRIPTION", command: "PRIVATE_COMMAND" };
+  const once = { id: "c1", schedule: "0 9 * * *", recurring: false, prompt: "PRIVATE_PROMPT" };
+  reports({ background_tasks: [command], session_crons: [] });
+  await terminal.turn("TURN_WITH_COMMAND");
+  const beforeHeld = terminal.state();
+  const heldCheck = await terminal.sleep({ check: true });
+  check("a check on an agent with a running background command answers as plain sleep does", refusedWith(heldCheck, heldText(terminalName, "command")), heldCheck);
+  const held = await terminal.sleep();
+  check("plain sleep refuses while a background command runs, and the agent keeps running", refusedWith(held, heldText(terminalName, "command")) && terminal.state() === beforeHeld, held);
+  reports({ background_tasks: [{ ...command, type: "subagent" }], session_crons: [] });
+  await terminal.turn("TURN_WITH_TASK");
+  const heldTask = await terminal.sleep({ check: true });
+  check("other work outside a turn is named as a task", refusedWith(heldTask, heldText(terminalName, "task")), heldTask);
+  reports({ background_tasks: [], session_crons: [once] });
+  await terminal.turn("TURN_WITH_WAKE_UP");
+  const heldWakeUp = await terminal.sleep();
+  check("plain sleep refuses while a wake-up is scheduled that fires once", refusedWith(heldWakeUp,
+    `${terminalName} has a scheduled wake-up, and sleep can drop it. It can sleep when that has run; \`cotal sleep ${terminalName} --now\` puts it to sleep now.`), heldWakeUp);
+  reports({ background_tasks: [], session_crons: [{ ...once, recurring: true }] });
+  await terminal.turn("TURN_WITH_SCHEDULE");
+  const heldSchedule = await terminal.sleep();
+  check("plain sleep refuses while a repeating wake-up is scheduled and Claude Code's version is not known", refusedWith(heldSchedule,
+    `${terminalName} has a repeating wake-up scheduled, and sleep can drop it. \`cotal sleep ${terminalName} --now\` puts it to sleep now.`), heldSchedule);
+  reports({ background_tasks: [], session_crons: [] });
+  await terminal.turn("TURN_WITH_NOTHING");
+  const beforeCheck = terminal.state();
+  const free = await terminal.sleep({ check: true });
+  check("a check says that nothing runs outside a turn", terminal.answers(free, "none"), free);
+  reports({});
+  await terminal.turn("TURN_AFTER_CHECK");
+  const unsaid = await terminal.sleep({ check: true });
+  check("the checked agent is as it was and took the next message; a turn end that reports no work leaves it unknown",
+    terminal.state() === beforeCheck && terminal.answers(unsaid, "unknown"), { unsaid, same: terminal.state() === beforeCheck });
+  reports({ interrupted: true });
+  await terminal.turn("TURN_A_PERSON_STOPS");
+  const afterInterrupt = await terminal.sleep({ check: true });
+  check("an agent whose turn a person interrupted can sleep, and work of that turn is not known", terminal.answers(afterInterrupt, "unknown"), afterInterrupt);
+  reports({ background_tasks: [command], session_crons: [once] });
+  await terminal.turn("TURN_BEFORE_NOW");
+  reports({ interrupted: true });
+  await terminal.turn("TURN_STOPPED_WHILE_A_COMMAND_RUNS");
+  const stillHeld = await terminal.sleep({ check: true });
+  check("a command from before the interrupted turn still holds sleep", refusedWith(stillHeld, heldText(terminalName, "command")), stillHeld);
+  const forced = await terminal.sleep({ now: true });
+  const asleepCheck = await manager.sleep(terminalName, undefined, { check: true });
+  check("sleep with now goes ahead with a running background command, and a check then says that the agent is asleep",
+    forced.ok && refusedWith(asleepCheck, `${terminalName} is asleep already`), { forced, asleepCheck });
+
+  const structuredBackground = "background-structured";
+  const headless = await backgroundSeat(structuredBackground, { "seat-mode": "structured" });
+  await headless.turn("START_STRUCTURED_TASK");
+  const headlessCheck = await headless.sleep({ check: true }), headlessHeld = await headless.sleep();
+  check("an agent without a terminal refuses plain sleep while its background command runs, and a check says the same",
+    refusedWith(headlessHeld, heldText(structuredBackground, "command")) && refusedWith(headlessCheck, headlessHeld.error!), { headlessCheck, headlessHeld });
+  await headless.turn("END_STRUCTURED_TASK");
+  const headlessState = headless.state(), headlessFree = await headless.sleep({ check: true });
+  check("once that has ended a check says so and leaves the agent as it was", headless.answers(headlessFree, "none") && headless.state() === headlessState, headlessFree);
+  const both = await manager.sleep(structuredBackground, undefined, { now: true, check: true });
+  check("a check can't be combined with now", !both.ok && both.code === "BAD_REQUEST" && both.outcome === "not-executed" && headless.state() === headlessState, both);
+  const said = JSON.stringify([heldCheck, held, heldTask, heldWakeUp, heldSchedule, free, unsaid, forced]);
+  check("no answer carries the command, its description or the prompt of the wake-up", !/PRIVATE_/.test(said), said);
+
   type Stop = (args: Record<string, unknown>, caller: string, admin: boolean) => Promise<{ ok: boolean; error?: string }>;
   const stopped = await (manager as unknown as { opStop: Stop }).opStop({ name: "dozer", graceful: true }, "operator", true);
   check("the woken seat stops cleanly", stopped.ok === true, { ok: stopped.ok === true });
@@ -498,7 +611,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 27 - skipped;
+const EXPECTED_CHECKS = 42 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

@@ -2,6 +2,7 @@
  *  turn and ask): poll and deadline bounds, seat and agent-handle readings, the permit and supervise
  *  readers, and the spawn despawn target. A leaf: it imports no sibling of the handler. */
 import {
+  AGENT_ASLEEP_DETAIL,
   replyTargetUnmapped,
   type EpError,
   type GoalResultFact,
@@ -37,6 +38,9 @@ export const WAIT_POLL_MS = 2_000;
 
 /** The budgets this host meters for an agent, read from the spawn's `permits` record. */
 export type AgentPermits = { turns?: number; wallClockMs?: number };
+
+/** The Manager refused a turn because its agent is asleep or is being put to sleep. Nothing was submitted. */
+export const isAsleepRefusal = (err: EpError): boolean => err.details?.some((d) => d.kind === AGENT_ASLEEP_DETAIL) ?? false;
 
 /** What an `expired` turn refusal shows. The placed host speaks for its own seat. A class-rail
  *  target-unmapped refusal says only that no member the call reached maps the seat: in a space with

@@ -24,7 +24,7 @@ import * as auth from "../../auth/dist/index.js";
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
 const { createServer } = await import("node:http");
 const { createRequire } = await import("node:module");
-const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, copyFileSync } = await import("node:fs");
+const { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, copyFileSync } = await import("node:fs");
 const { homedir, tmpdir } = await import("node:os");
 const { join } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
@@ -35,7 +35,7 @@ const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-f
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
 const { remoteManagerClient } = await import("../dist/index.js");
-const { emitSentinel } = await import("@cotal-ai/smoke-kit");
+const { emitSentinel, skipSuite } = await import("@cotal-ai/smoke-kit");
 for (const pkg of ["connector-claude-code", "connector-codex", "connector-opencode", "pi", "connector-hermes", "connector-jcode"]) await import(`../../../extensions/${pkg}/dist/index.js`);
 // A Manager runs as the `cotal` binary, and a seat's bearer renewal re-runs this process's entry
 // (`bearerEntryArgv`), so the entry here is the binary's, under this process's tsx loader.
@@ -53,6 +53,22 @@ const note = (text: string) => console.log(`  ${text}`);
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const HARNESSES = (process.env.LANE_HARNESSES ?? "claude,opencode,pi,codex").split(",");
 
+function resolveHomePiPackage(): string {
+  let directory = realpathSync(homedir());
+  const components = [".local", "lib", "node_modules", "@earendil-works", "pi-coding-agent"];
+  for (const component of components) {
+    const path = join(directory, component);
+    // Inspect the entry before following it: a dangling link is a broken installation.
+    if (!lstatSync(path, { throwIfNoEntry: false }))
+      skipSuite("smoke:first-command:live: not run, Pi SDK package is missing from the run home");
+    directory = realpathSync(path);
+    if (!statSync(directory).isDirectory()) throw new Error(`Expected a directory at ${path}`);
+  }
+  return directory;
+}
+
+const piPackage = resolveHomePiPackage();
+
 // ---- the throwaway project ----------------------------------------------------------------------
 const project = realpathSync(mkdtempSync(join(tmpdir(), "lane-first-cmd-")));
 const write = (rel: string, body: string) => { mkdirSync(join(project, rel, ".."), { recursive: true }); writeFileSync(join(project, rel), body); };
@@ -68,7 +84,7 @@ const piAgent = mkdtempSync(join(tmpdir(), "lane-pi-agent-"));
 for (const f of ["auth.json"]) if (existsSync(join(homedir(), ".pi/agent", f))) symlinkSync(join(homedir(), ".pi/agent", f), join(piAgent, f));
 for (const f of ["settings.json", "models-store.json"]) if (existsSync(join(homedir(), ".pi/agent", f))) copyFileSync(join(homedir(), ".pi/agent", f), join(piAgent, f));
 writeFileSync(join(piAgent, "trust.json"), "{}");
-const { ProjectTrustStore } = await import(join(realpathSync(join(homedir(), ".local/lib/node_modules/@earendil-works/pi-coding-agent")), "dist/index.js"));
+const { ProjectTrustStore } = await import(join(piPackage, "dist/index.js"));
 new ProjectTrustStore(piAgent).set(project, true);
 process.env.PI_CODING_AGENT_DIR = piAgent;
 

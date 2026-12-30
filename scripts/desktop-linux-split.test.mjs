@@ -10,6 +10,7 @@ import test from 'node:test';
 import { parse } from 'yaml';
 
 const workflow = parse(readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8'));
+const publishedProof = parse(readFileSync(new URL('../.github/workflows/desktop-clean-computer.yml', import.meta.url), 'utf8'));
 const posix = process.platform !== 'win32';
 
 const PROOFS = ['linux-daemon', 'linux-systemd-installed', 'linux-systemd-hosted', 'linux-desktop-unit', 'linux-rpm-files', 'linux-rpm-command', 'linux-deb', 'linux-deb-service'];
@@ -214,8 +215,6 @@ test('the stage job uploads the packages that were built and the proofs saw, and
 test('the checks on a clean computer run on the built packages and decide nothing about a release', () => {
   const checks = [
     ['clean-computer-linux', 'linux-package', 'desktop-validation-Linux-X64', /check-clean-computer\.sh "\$MODE"/],
-    ['clean-computer-windows', 'native-build', 'desktop-validation-Windows-X64', /check-clean-computer-windows\.ps1 -New/],
-    ['clean-computer-macos', 'native-build', 'desktop-validation-macOS-ARM64', /check-clean-computer\.sh "\$MODE"/],
   ];
   assert.deepEqual(Object.keys(workflow.jobs).filter(name => name.startsWith('clean-computer-')).sort(), checks.map(([name]) => name).sort());
   for (const [name, builder, artifact, script] of checks) {
@@ -225,12 +224,39 @@ test('the checks on a clean computer run on the built packages and decide nothin
     assert.deepEqual(job.needs, [builder], name);
     assert.equal(job.steps.find(step => step.uses?.startsWith('actions/download-artifact@')).with.name, artifact);
     assert.ok(job.if.includes("!startsWith(github.ref, 'refs/tags/v')"), `${name} does not run on a version tag`);
-    assert.equal(job.if.includes("github.head_ref == 'changeset-release/main'"), name !== 'clean-computer-linux', name);
+    assert.ok(!job.if.includes("github.head_ref == 'changeset-release/main'"), name);
     assert.ok(!JSON.stringify(job).includes('secrets.') && job.permissions === undefined, name);
     for (const [other, { needs }] of Object.entries(workflow.jobs)) assert.ok(![].concat(needs ?? []).includes(name), `${other} does not wait for ${name}`);
     assert.doesNotMatch(name, /^(linux-|mac-|native-build)/, 'the release job counts jobs with these names');
   }
   assert.match(textOf('clean-computer-linux'), /sha256sum/, 'it checks the digest of what it downloaded');
+});
+
+test('published clean computer proofs are independent of release publication', () => {
+  assert.deepEqual(publishedProof.on.workflow_run, { workflows: ['Desktop apps'], types: ['completed'] });
+  assert.equal(publishedProof.on.workflow_dispatch.inputs.version.required, true);
+  assert.deepEqual(publishedProof.permissions, { contents: 'read' });
+  const { release, 'clean-computer': clean } = publishedProof.jobs;
+  for (const guard of ["workflow_run.event == 'push'", "workflow_run.conclusion == 'success'", "head_branch, 'v'"])
+    assert.ok(release.if.includes(guard), guard);
+  for (const os of ['ubuntu-24.04', 'windows-2022', 'macos-15']) {
+    assert.deepEqual(clean.strategy.matrix.include.filter(row => row.os === os).map(row => row.mode), ['first-install', 'older-version']);
+    assert.match(clean.strategy.matrix.include.find(row => row.os === os && row.mode === 'older-version').old, /^[a-f0-9]{64}$/);
+  }
+  assert.equal(clean.strategy['fail-fast'], false);
+  assert.equal(clean.concurrency['cancel-in-progress'], false);
+  assert.equal(clean.concurrency.queue, 'max');
+  assert.match(clean.concurrency.group, /matrix\.os == 'macos-15'/);
+  assert.ok(clean.steps.some(step => step.run?.includes('/releases/download')));
+  assert.ok(clean.steps.some(step => step.run?.includes('check-clean-computer-windows.ps1')));
+  assert.ok(clean.steps.some(step => step.run?.includes('check-clean-computer.sh')));
+  const firstSetup = publishedProof.jobs['first-setup'];
+  assert.equal(firstSetup.needs, 'release');
+  assert.deepEqual(firstSetup.strategy.matrix.os, ['windows-2022', 'ubuntu-24.04']);
+  assert.deepEqual(firstSetup.strategy.matrix.agent, ['claude', 'codex']);
+  assert.equal(firstSetup.strategy['fail-fast'], false);
+  assert.equal(firstSetup.steps.filter(step => step.run?.includes('desktop/test/released-onboarding.mjs')).length, 2);
+  assert.doesNotMatch(JSON.stringify(publishedProof), /secrets\.|contents":"write/);
 });
 
 test('no Linux job holds a secret or can write', () => {
@@ -647,8 +673,6 @@ const PROOF_ONLY = "github.event_name == 'workflow_dispatch' && inputs.linux_pac
 const DEFAULT_GUARD = "!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)";
 // The generated version PR skips the two browser suites (#13255).
 const VERSION_PR_SKIP = "!(github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository)";
-// Of all pull requests only the version PR runs the Windows and macOS checks on a clean computer.
-const VERSION_PR_ONLY = "(github.event_name != 'pull_request' || github.head_ref == 'changeset-release/main')";
 // Each job's `if` without the proof input, as main has it. A job that runs by default gains the one negated term and nothing else.
 const RECORDED = {
   'render': `${VERSION_PR_SKIP} && ${DEFAULT_GUARD}`,
@@ -663,8 +687,6 @@ const RECORDED = {
   'linux-rpm-command': DEFAULT_GUARD,
   'linux-deb-service': DEFAULT_GUARD,
   'clean-computer-linux': `!startsWith(github.ref, 'refs/tags/v') && ${DEFAULT_GUARD}`,
-  'clean-computer-windows': `!startsWith(github.ref, 'refs/tags/v') && ${DEFAULT_GUARD} && ${VERSION_PR_ONLY}`,
-  'clean-computer-macos': `!startsWith(github.ref, 'refs/tags/v') && ${DEFAULT_GUARD} && ${VERSION_PR_ONLY}`,
   'native-build': "!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)",
   'control-feedback': VERSION_PR_SKIP,
   'mac-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
@@ -713,7 +735,7 @@ test('every job that runs by default gains only the negated proof term, and ever
 test('a pull request starts the same jobs as before, and the proof dispatch starts only the proof', () => {
   const started = (event, inputs) => Object.keys(workflow.jobs).filter(name => name !== 'promote-release' && runs(workflow.jobs[name].if, event, inputs)).sort();
   const before = Object.keys(RECORDED).filter(name => runs(RECORDED[name], 'pull_request', {})).sort();
-  assert.deepEqual(before, DEFAULTS.filter(name => !['clean-computer-macos', 'clean-computer-windows'].includes(name)).sort());
+  assert.deepEqual(before, [...DEFAULTS].sort());
   assert.deepEqual(started('pull_request', {}), before);
   assert.deepEqual(started('schedule', {}), [...DEFAULTS].sort());
   assert.deepEqual(started('workflow_dispatch', { linux_package_update: true }), ['package-update-build', 'package-update-proof', 'package-update-worker']);

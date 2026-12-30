@@ -1,19 +1,21 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { realDirNoSymlink } from "@cotal-ai/core";
+import { macAccessListGap, realDirNoSymlink } from "@cotal-ai/core";
 import { openFolderWriterGap } from "@cotal-ai/workspace";
 
 const CLAUDE_FOLDER_UNREADABLE = "its Claude project folder could not be checked for other writers";
 
-/** Check the canonical checkpoint folder itself, without following a replacement link. */
+/** Check the canonical checkpoint folder itself, without following a replacement link. On macOS the folder and the file must have no access list. */
 export function claudeSleepFolderRefusal(path: string | undefined): string | undefined {
   if (path === undefined) return CLAUDE_FOLDER_UNREADABLE;
   try {
     const fd = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const gap = openFolderWriterGap(fd);
-      return gap === undefined ? undefined : `its Claude project folder ${gap}`;
+      if (gap !== undefined) return `its Claude project folder ${gap}`;
+      const listed = macAccessListGap([dirname(path), path]);
+      return listed && `its ${listed.path === path ? "conversation file" : "Claude project folder"} ${listed.reason}`;
     } finally { closeSync(fd); }
   } catch { return CLAUDE_FOLDER_UNREADABLE; }
 }

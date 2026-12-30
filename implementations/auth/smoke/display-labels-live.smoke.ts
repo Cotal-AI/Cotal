@@ -27,7 +27,7 @@ import { checkDisplayLabelClientRefusals } from "./_display-label-client-checks.
 import { readJson } from "./_display-label-json.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
 import { checkPurgerPath } from "./_display-label-purger-path.js";
-import { checkPurgeOfUnknownName } from "./_display-label-unknown.js";
+import { checkPurgeOfUnknownName, checkPurgeQuestion } from "./_display-label-unknown.js";
 import { checkFirstSignedInDelete } from "./_display-label-first-delete.js";
 import { brokerDenied, callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
 privateUserHome();
@@ -431,7 +431,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 19 : backupCase === "lost" ? 13 : backupCase ? 4 : 206;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 19 : backupCase === "lost" ? 13 : backupCase ? 4 : 207;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -460,6 +460,7 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   await checkPurgeOfUnknownName({ space, server, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, cli, check: suite.check });
   await checkFirstSignedInDelete({ space, server, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, owner: a.owner, actor: a.actor, temp, cli, check: suite.check });
+  await checkPurgeQuestion({ space, server, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, owner: a.owner, actor: a.actor, bin, cwd: root, env, cli, check: suite.check });
   const seed = await cli("channel", "set", channel, "--desc", "Shared display labels", "--plain");
   assert.equal(seed.code, 0, seed.out);
   const other = await cli("channel", "set", "labels.other", "--desc", "Another channel", "--plain");

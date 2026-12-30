@@ -1,7 +1,10 @@
-/** Same-connection starts against a REAL Manager and REAL JWT broker in a private fixture. */
+/** Same-connection starts against a REAL Manager and REAL JWT broker in a private fixture.
+ *
+ *  With --opencode it also starts the OpenCode 2 that COTAL_OPENCODE_BIN names on the same fixture and reads which tools its model
+ *  is offered while the owner changes the agent's rights. */
 import nodeAssert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -18,7 +21,8 @@ import { bootstrapDaemonEndpoint, connectionEvictorCredsKey, deliveryCredsKey, l
 import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { MANAGER_CONTRACTS, managerGrantPolicyFor } from "../../manager/src/manager-service-contract.js";
 import { startDeliveryService } from "../../delivery/src/index.js";
-import { runConnectorStarts } from "../../../extensions/connector-claude-code/smoke/_live-manager-starts.js";
+import { fixtureSignIn, runConnectorStarts } from "../../../extensions/connector-claude-code/smoke/_live-manager-starts.js";
+import { runOpenCodeToolList } from "../../../extensions/connector-opencode/smoke/_live-tool-list.js";
 import { nativeRemoteManager } from "../../manager/smoke/_native-remote-manager.js";
 import type { LiveManagerAuthority } from "@cotal-ai/manager";
 import "../../runtime/src/index.js";
@@ -28,7 +32,7 @@ import {
 } from "../src/index.js";
 import { startHostedAuthFixture, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
-import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, generationKey, readParentAdmission, removeEndedSignInNotes } from "../src/managed-parent-admission.js";
 
 if (process.argv[2] === "agent-bearer") {
   const raw = process.argv.slice(3);
@@ -205,6 +209,7 @@ let remote: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined, callerN
 let beforeIssuerRead: (() => Promise<void>) | undefined;
 let beforeConnectorIssuerRead: (() => Promise<void>) | undefined;
 let connectorCells: number;
+let openCode = { passed: 0, failed: 0 };
 try {
   fx = await startHostedAuthFixture("live-start", 1, { idpUrl: `${idp.origin}/api/auth`, serverName: "fixture-broker",
     requestClassCommands: commands.map(command => ({ endpoint: "manager", command })), requestEndpoints: ["artifacts", LIVE_CHANNEL_ENDPOINT] });
@@ -275,12 +280,24 @@ try {
   callerNc = await connect({ servers: fx.servers, ...options, reconnect: false });
   const caller = await issuedUserCaller(callerNc, space, String(options.name), { owner, actor, uid });
   const starterConnectionId = callerNc.info?.client_id;
+  await removeEndedSignInNotes(stateDir);
   await checkEdit(service, callerNc, space, caller, idp.token, hook => { beforeIssuerRead = hook; });
   assert.equal(findManagedActor(stateDir, owner, "revoked"), undefined);
   const helper = findManagedActor(stateDir, owner, "worker");
   assert.equal(helper?.originalDelegation?.parent.lifecycleUid, uid);
   assert.deepEqual(helper?.scope, []);
   console.log("PASS hosted helper keeps the starter's base scope and immutable parent edge");
+  const start = helper?.originalDelegation?.occurrence;
+  assert.ok(start?.kind === "issued-spawn");
+  const startNote = () => readParentAdmission(stateDir, space, "spawn", start.subject);
+  const signInNote = () => readParentAdmission(stateDir, space, "generation", generationKey(caller));
+  const recorded = startNote(), notes = join(stateDir, "parent-evidence"), old = new Date(Date.now() - 2 * 60 * 60_000);
+  assert.ok(recorded && signInNote());
+  for (const name of readdirSync(notes)) utimesSync(join(notes, name), old, old); // STAND-IN: the age is set by hand.
+  await removeEndedSignInNotes(stateDir);
+  assert.equal(signInNote(), undefined);
+  assert.deepEqual(startNote(), recorded);
+  console.log("PASS a start keeps its own note when the notes of its starter's sign-in are removed");
   assert.ok(helper?.lifecycleUid);
   const peerStart = await remote.manager.startAgent({ name: "cleanup_peer", events: false }, `${owner}.cli`);
   assert.ok(peerStart.ok || /launch status uncertain/.test(peerStart.error ?? ""), peerStart.error);
@@ -321,7 +338,7 @@ try {
   console.log("PASS a starter may stop its own helper after losing spawn, but not a same-owner peer");
   await callerNc.close(); callerNc = undefined;
   await provisionStarterInbox(fx, site, { owner, actor, lifecycleUid: uid }, legacy);
-  connectorCells = await runConnectorStarts({ dir: fx.dir, space, servers: fx.servers, sentinelCredsPath, managerInstanceId: remote.state.instanceId,
+  const connectors: Parameters<typeof runConnectorStarts>[0] = { dir: fx.dir, space, servers: fx.servers, sentinelCredsPath, managerInstanceId: remote.state.instanceId,
     live: { owner, actor, lifecycleUid: uid, actorToken }, legacy, exchangeUrl: `${service.url}/exchange`, exchangeCap: service.cap,
     review: target => post(service!, "/live-rights/review", { idpToken: idp.token, target }),
     edit: (target, edit) => post(service!, "/live-rights/edit", { idpToken: idp.token, target, edit }),
@@ -329,11 +346,17 @@ try {
       const creds = await mintMembershipObserverCreds(site.auth, newIdentity());
       const live = await observeAccountLivenessWithCreds({ servers: fx!.servers, observerCreds: creds, accountId: accountPublicKey,
         options: { settleMs: 35, maxWaitMs: 500 } });
-      assert.ok(live.sweepComplete);
+      nodeAssert.ok(live.sweepComplete); // not counted: a wait reads as often as it takes
       return live.conns.filter(row => row.principal === `${target.owner}.${target.actor}`).map(row => ({ serverId: row.serverId, cid: row.cid }));
     },
     beforeIssuerRead: hook => { beforeConnectorIssuerRead = hook; },
-    isRevokedSpawnAbsent: () => findManagedActor(stateDir, owner, "connector_revoked") === undefined });
+    isRevokedSpawnAbsent: () => findManagedActor(stateDir, owner, "connector_revoked") === undefined };
+  connectorCells = await runConnectorStarts(connectors);
+  if (process.argv.includes("--opencode")) {
+    const { userAuth, env } = fixtureSignIn(connectors, connectors.live);
+    openCode = await runOpenCodeToolList({ space, servers: fx.servers, managerInstanceId: connectors.managerInstanceId, target: { owner, actor, lifecycleUid: uid },
+      userAuth: { ...userAuth, mediatedManagerIngress: true }, env, review: connectors.review, edit: connectors.edit, observe: connectors.observe });
+  }
 } finally {
   try { await remote?.manager.stop({ withAgents: true }); }
   finally {
@@ -343,4 +366,5 @@ try {
     await idp.close();
   }
 }
-emitSentinel({ passed: cells() + connectorCells, failed: 0 });
+emitSentinel({ passed: cells() + connectorCells + openCode.passed, failed: openCode.failed });
+if (openCode.failed) process.exitCode = 1;

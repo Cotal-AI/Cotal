@@ -19,13 +19,23 @@ export function isWorkflowUpdateWait(reason: string | undefined): reason is `${t
   return reason?.startsWith(workflowUpdatePrefix) === true;
 }
 
+/** The background service was already down before the update, so its start doesn't decide whether the update is kept. The new version starts it as its last step. */
+export interface ServiceDown {
+  /** Digest of the service definition that this was read for. */
+  readonly unitSha256: string;
+  /** The updater reads `left` when the new version has ended. */
+  readonly parentReports?: true;
+  /** Set by the new version when something is left to do for the service. */
+  readonly left?: true;
+}
+
 /** Target-issued local update actions. Unknown work never grants restart or stop authority. */
 export type UpdateAdmission = {
   readonly hostedSpaces: readonly string[];
 } & (
   | { readonly disposition: "restart-empty"; readonly occupied: 0 }
   | { readonly disposition: "retain-hosted"; readonly occupied: null }
-  | { readonly disposition: "deferred"; readonly occupied: number | null; readonly reason: string }
+  | { readonly disposition: "deferred"; readonly occupied: number | null; readonly reason: string; readonly serviceDown?: ServiceDown }
   | { readonly disposition: "consent-stop"; readonly occupied: number; readonly inventory: readonly {
     readonly space: string; readonly instanceId: string;
     readonly agents: readonly { readonly name: string; readonly id: string; readonly lifecycleUid: string }[];
@@ -39,7 +49,8 @@ export function validUpdateAdmission(value: unknown): value is UpdateAdmission {
   if (!Array.isArray(row.hostedSpaces) || row.hostedSpaces.some(space => typeof space !== "string" || !space)) return false;
   if (row.disposition === "restart-empty") return row.occupied === 0;
   if (row.disposition === "retain-hosted") return row.occupied === null;
-  if (row.disposition === "deferred") return (row.occupied === null || Number.isSafeInteger(row.occupied) && row.occupied >= 0) && typeof row.reason === "string" && row.reason.length > 0 && row.reason.length <= 2000;
+  if (row.disposition === "deferred") return (row.occupied === null || Number.isSafeInteger(row.occupied) && row.occupied >= 0) && typeof row.reason === "string" && row.reason.length > 0 && row.reason.length <= 2000
+    && (row.serviceDown === undefined || /^[a-f0-9]{64}$/.test(row.serviceDown?.unitSha256 ?? ""));
   return row.disposition === "consent-stop" && Number.isSafeInteger(row.occupied) && row.occupied > 0 && Array.isArray(row.inventory)
     && row.inventory.every(manager => manager && typeof manager.space === "string" && !!manager.space && typeof manager.instanceId === "string" && !!manager.instanceId && Array.isArray(manager.agents)
       && manager.agents.every((agent: { name?: unknown; id?: unknown; lifecycleUid?: unknown }) => agent && [agent.name, agent.id, agent.lifecycleUid].every(field => typeof field === "string" && !!field)))

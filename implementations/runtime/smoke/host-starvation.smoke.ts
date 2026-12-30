@@ -60,7 +60,7 @@ import { Cancelled, EffectError } from "@cotal-ai/lang";
 import { JetStreamError } from "@nats-io/jetstream";
 import { NoRespondersError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { MeshHandler, EpfSettleWatcher } from "../src/index.js";
-import { outlastOutages, throughOutages } from "../src/broker-away.js";
+import { outlastOutages, throughOutages } from "@cotal-ai/core";
 import { createRunPauseHost } from "../src/run-pause-host.js";
 import { createRunScopeAuthority, RunScopeDenied } from "../src/run-scope-authority.js";
 import { createRunWaitHost } from "../src/run-wait-host.js";
@@ -590,19 +590,20 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     return { link, nc };
   };
   /** One attempt that fails with `error`, then one that succeeds, on a connection the case breaks or not. */
-  const through = async (error: unknown, during: (link: Link) => void = () => {}) => {
+  const through = async (error: unknown, during: (link: Link) => void = () => {}, over?: () => boolean) => {
     const { link, nc } = linked();
     let attempts = 0;
     const out = await withDeadline(throughOutages(nc, async () => {
       if (++attempts > 1) return "ok";
       during(link);
       throw error;
-    }).catch((e: unknown) => e), 20_000, "the outage");
+    }, over).catch((e: unknown) => e), 20_000, "the outage");
     return { out, attempts };
   };
   const back = (link: { away: boolean; id: number }) => { link.away = false; link.id += 1; };
   const silent = new RequestError("no responders", { cause: new NoRespondersError("$JS.API.INFO") });
-  const [held, fault, stopping, returned, starting, closed] = await Promise.all([
+  let stopped = false;
+  const [held, fault, stopping, returned, starting, closed, dropped] = await Promise.all([
     through(new TimeoutError()),
     through(new Error("refused"), back),
     // The broker's streams end some moments before its connections do.
@@ -611,6 +612,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
     // What the JetStream client makes of a broker that answers pings and does not serve its streams yet.
     through(new Error("jetstream is not enabled", { cause: silent }), back),
     through(new TimeoutError(), (link) => { back(link); link.closed = true; }),
+    through(new TimeoutError(), (link) => { link.away = true; setTimeout(() => { stopped = true; }, 1_500); }, () => stopped),
   ]);
   c("a request that times out on a connection that held is its own failure", held.out instanceof TimeoutError && held.attempts === 1, held);
   c("so is a refusal, whatever the connection did", (fault.out as Error)?.message === "refused" && fault.attempts === 1, fault);
@@ -618,6 +620,7 @@ const handlerWith = (lag?: LoopLagObserver, clock: () => number = () => Date.now
   c("so is a request whose broker was back before it timed out", returned.out === "ok" && returned.attempts === 2, returned);
   c("and one that finds the broker back without its streams", starting.out === "ok" && starting.attempts === 2, starting);
   c("a connection that is closed for good is not waited for", closed.out instanceof TimeoutError && closed.attempts === 1, closed);
+  c("and nobody waits for a broker that is away once the answer is not wanted any more", dropped.out instanceof TimeoutError && dropped.attempts === 1, dropped);
 
   // A step whose request fails while the broker stays away, or just after it came back.
   const lost = (command: string, outcome: "not-executed" | "unknown") =>
@@ -978,7 +981,7 @@ done();
 // from this file produced exactly that, a passing run one cell lighter. An assertion silently
 // stops being paid for the moment nobody counts it, which is the same way a displaced mutation
 // anchor stops grading without anything going red.
-const EXPECTED_CELLS = 97;
+const EXPECTED_CELLS = 98;
 const ran = ok + fail;
 if (ran !== EXPECTED_CELLS) {
   console.error(

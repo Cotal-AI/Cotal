@@ -334,6 +334,9 @@ export function parseSeatCheckpoint(value: unknown): SeatCheckpoint {
   // a gate.
   if (typeof record.capturedAt !== "string" || Number.isNaN(Date.parse(record.capturedAt)))
     fail(`seat checkpoint capturedAt is not a readable instant: ${JSON.stringify(record.capturedAt)}`);
+  // The identity gate compares this digest with the destination's file.
+  if (typeof record.profile?.configSha256 !== "string" || !/^[0-9a-f]{64}$/.test(record.profile.configSha256))
+    fail(`seat checkpoint profile.configSha256 is not a sha256 digest: ${JSON.stringify(record.profile?.configSha256)}`);
   const session = record.session;
   if (!session || typeof session !== "object")
     fail("seat checkpoint record has no session block");

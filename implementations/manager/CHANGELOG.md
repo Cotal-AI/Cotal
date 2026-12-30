@@ -1,5 +1,144 @@
 # @cotal-ai/manager
 
+## 0.251.0
+
+### Patch Changes
+
+- 17d8ae0: A Claude Code agent that was launched with a permission mode, as Cotal Cloud's launch form does, can now be put to sleep and started again, and is kept after a crash or a restart of its computer. Until now the Manager refused to keep it. `cotal down --preserve-state` still refuses while such an agent runs. An agent whose permission mode you lowered while it ran, for example from Auto to Ask, now comes back in the lower mode after `cotal wake`, after a restart by its Manager and when another Manager resumes it. Until now it came back in the mode of its launch, or in Auto when the launch named none. Agents that already run and were launched with a permission mode have to be launched once more to be kept.
+- ef47e3b: A Manager that ends while it stops an agent no longer leaves that agent's name taken for good. The next Manager sees whether the agent's program ended, and frees the name. In tmux, Herdr, Orca and cmux it also ends a program that still runs, if the agent was stopped on purpose. Before, such a program could go on in its terminal, and the name was free only after somebody deleted the agent's files by hand. A pane that you opened in the agent's tmux window stays open. An agent that an earlier version stopped still needs the manual steps, and so does every agent on Windows.
+- 00f18b8: After a Manager restart, `run-submission-status` answers for a workflow start that this Manager accepted before the restart. It used to refuse. When no run status is recorded, the answer is `admitted` and says that it is not known whether the run started or can still start. A repeated `run-start-keyed` is still refused, and the refusal now names `run-submission-status`.
+- 4eca33a: When you closed the old tab of a team's agent and booted the team again at once, the agent could be missing: the old one was still on the mesh for some seconds, so the Manager refused the new one, and only its log said so. The Manager now waits up to about two minutes for the old agent to leave, and then starts the new one.
+- 281b1f8: `cotal team show <id>` names each agent of a booted team that the manager did not start, with the manager's reason and the time. Until now the reason stood only in the manager's log, and the receipt of `cotal team boot` did not say where to look.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/seat@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- 2edca8a: On macOS, a Claude Code agent can sleep and wake again in the same conversation, and it goes on in its conversation after its process ended. An agent that already sleeps there can be woken as well. If another account could write to the saved conversation, the agent stays as it is and the answer says why.
+- 2a7f8af: `cotal sleep` works after a new version of Cotal was installed. Before, the running Manager refused it, because it asked the newly installed connector whether the agent can sleep. An agent put to sleep then wakes once its Manager runs the new version. An agent that ends by itself after the installation is kept asleep too. Before, the Manager removed it.
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/seat@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- 1214357: On macOS, `cotal sleep` leaves a running Claude Code agent running and says why: Cotal can't bring it back into its conversation there yet. Until now the agent went to sleep, and `cotal wake` refused. An agent that already sleeps keeps its name and conversation.
+- a1c3d47: When a wake fails after the Manager has seen the agent join the mesh, the reply now says that the agent may have read waiting messages and acted on them. Before, it only said that the agent stays asleep, which reads as if nothing had happened.
+- f239f84: When a Manager ended after it began to wake an agent and before it had recorded the agent's process, that agent could never be woken or removed again. After a restart of the computer, the agent is asleep again, and both work.
+- f239f84: A sleeping agent stays in the roster when a wake or stop is refused because its presence connection can't be shut out. Before, it was shown as offline a few seconds later. A wake that arrives while a restarted Manager is still restoring the agent's presence now waits for that.
+  
+  When a sleep is refused after the agent paused for it, the Manager now makes sure that the agent takes work again. If the agent doesn't confirm that, the answer says so. Before, it said that nothing had happened, and the agent could stay silent.
+- 0ee0daf: When a Manager drops an agent's record after a host restart, an authorized `cotal wake` caller can see why the agent could not be kept.
+- f239f84: When a Manager ended while it put an agent to sleep, the next one took the agent for asleep although its process could still run. A wake then started a second process, and a stop answered that the agent was stopped. Both now check first that the process has exited, and while it runs, the refusal names it and its computer. `cotal stop` shows that refusal; before, it reported a malformed reply. This concerns runtimes whose processes outlive the Manager.
+- b2acbbb: Agents in Herdr, Orca and cmux tabs survive a restart of the stack. After `cotal down` and `cotal up` the Manager lists them again, and `cotal down --with-agents` ends them. Before, the restarted Manager took away their access and left the program running in its tab. The Manager now records the agent's own process, so this also works when the tab program was closed or started again. A stop also ends what that process started in its tab, such as OpenCode's server. The agents of a Herdr session end with it when you stop that session yourself. A stack started without `--runtime` takes back agents of every runtime, tmux included. On an open space no agent is taken back, as before. `cotal team boot` there names the agents that can still run in their tabs, tmux included, and asks before it starts the team again. On other spaces it now asks only about agents that an earlier version started in these tabs, and about agents in a runtime that keeps no record of their process. Agents that an earlier version started in these tabs are not taken back, and Windows records no process, so there the tabs stay as before.
+- 8a45f92: When a team's agent starts without the file permission of the person who started the team, the Manager's log now names a way to go on that works in that folder: `cotal down` and `cotal up -f`, or `cotal down` and `cotal team boot` where that command started the team.
+- f239f84: A workflow turn that arrives while an agent is falling asleep keeps the agent awake, and the agent takes it. Before, the turn was accepted and waited unseen until its deadline or the next wake. The Manager now refuses a turn to an agent that is asleep or stopping for a sleep, with the same words that a workflow gives, and the workflow step fails with `L4030`.
+- 71c5d7e: `cotal update` can move the manager of a stack that `cotal team boot` started when none of its agents is running. Until now it stopped that manager and could not start the new one, because the saved start still carried the team's launch. The update ended with "did not finish" and left the space without a manager until `cotal up`. The update doesn't start an agent that was stopped.
+- Updated dependencies [faa92c8]
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/seat@0.250.1
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/workspace@0.250.1
+
+## 0.250.0
+
+### Minor Changes
+
+- 7bee8f6: A team's agents no longer keep a file permission that the person who started the team has lost. When a Manager starts such an agent again from the saved team, it reads that person's grant again, and the agent gets no more than the grant still holds. After the grant ended or was replaced, or when it cannot be read, the agent starts without files and the Manager's log says why. A permission that the team file or a persona lists stays, and running agents keep what they have. An auth provider's `actorGrant` now also returns `lifecycleUid`. Without it, a team's agents get no file permission on a mesh with its own sign-in.
+
+### Patch Changes
+
+- ff33b5c: A person can stop a managed Claude Code seat even when it cannot sleep and use its verified saved conversation for a later start. The Manager confirms the process ended before offering its owner a short-lived saved-chat handle. The stop does not start another agent.
+- 4843c3b: `cotal wake` no longer starts an empty conversation for a Codex agent whose saved conversation is missing. The wake is refused before Codex starts, the reply says what is missing and what you can do, and the agent stays asleep with its messages kept.
+- 7ade347: A Manager finishes an acceptance that the broker went away under. A turn or a spawn is recorded in several writes. When the answer to one of them was lost, the Manager refused the submission and could leave its goal half recorded. The same submission sent again was then refused for good ("bound but no relay of it is pending"), or a spawn was answered with an agent that never started. The Manager now makes each of these requests again once the broker answers, recognises a write of its own that had landed, and gives a submission that is sent again meanwhile the same acceptance. Endings and withdrawals of a goal are finished in the same way.
+- 74738a3: An OpenCode agent that was started with its own permission rules, without a saved persona, can be reopened with `cotal wake` after its computer restarted. Until now it was dropped.
+- 1cae58b: Two Managers of one space that start at the same moment on one computer, as after a restart, both come up. One of them could stop with "a concurrent registration for endpoint "manager" took the governance slot first" or "holds the governance slot through its spec publication". Like a remote Manager, it now tries again for up to 15 seconds. The last try comes when that time ends, where a long random wait could end it early, and a remote Manager whose short start credential ends during the wait renews it and goes on. A registration whose connection ended before it took its turn, and that finds another one under way when it goes on, waits as well. It was refused with "the resumed registration no longer holds endpoint "manager" governance".
+- 5d80926: One skill package that can't be used no longer blocks the others. Before, `cotal library` and every agent with a skill list were refused because of it. `cotal library` now names that package with its problems, and only an agent that asks for it is refused, with the reason. A Manager that lists its packages for their owner leaves it out and names it in its log.
+- 1cfa533: Managers now warn once per startup when a workflow turn is left unsettled because its deadline checkpoint is incomplete.
+- c33c5e5: Say why an agent can't sleep when no turn is running. `cotal sleep` told you that the agent "is in a turn" whatever the agent had answered, also when it was stopping, held a workflow turn, or its connector can't sleep.
+- 03bb51e: Remove the unused `node:crypto` build alias and shim from the Manager console session bundle.
+- 25fe5d1: Agents can resume after `cotal down --preserve-state` when their working folder is the default workspace and the checkpoint has no Git tree to restore. The existing `.cotal` directory stays in place, and restores that would move it aside still refuse.
+- 94fdeca: A computer checks with the sign-in service before it reads or changes an agent's skills for its owner. When that service was slow or away, the owner was told that they have no permission. The request is now refused as `unavailable`, with a sentence that says the check could not be made and to try again. A refusal by the service itself stays `permission-denied`.
+- 5c46213: An agent starts with fewer waits for the broker. The manager opens a connection of its own for the record of a started agent and for each step with its credential issuer. It no longer waits for these two to close, which took two extra round trips each time, and it no longer asks before a step with the issuer whether JetStream is there.
+- 18ef2f8: When Claude Code ends by itself while a start still checks how the agent can be woken, the start fails at once and says that the program ended, with its last line where there is one. Until now it waited up to 35 seconds and advised to enable Claude Code modules.
+- 24a6799: A Manager that refuses to start an agent for somebody else now says why: the Manager belongs to another person, or no signed-in person asked. It also says what works. Before, the refusal blamed the space's event policy and a missing admin permission, although neither was the reason. The notice about an agent without an event plane is corrected in the same way.
+- Updated dependencies [85cac7c]
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [0f56794]
+- Updated dependencies [5d80926]
+- Updated dependencies [5462b97]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+- Updated dependencies [46241db]
+  - @cotal-ai/workspace@0.250.0
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/seat@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/seat@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/seat@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Allow a configured Manager to check live start rights for agents and workflows on the caller's existing connection. Current restrictions also govern workflow helper enrollment and cancellation. An agent keeps the ability to answer a pause addressed to its seat and despawn its own helpers.
+- f7bb81d: Hosted Managers with current-grant checks enabled now require a saved grant for hand-made agent credentials on checked commands.
+  
+  Ask the space operator for a grant and sign in again, or use a managed agent started by the Manager. Existing operator instruments retain their independent workflow authority.
+  
+  Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+
+### Patch Changes
+
+- f7bb81d: Waking or resuming a retained agent uses the capabilities currently granted to its lifecycle.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/seat@0.249.0
+
 ## 0.248.0
 
 ### Minor Changes

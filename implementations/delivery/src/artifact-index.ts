@@ -29,7 +29,7 @@
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
 import { isStored, type IndexEntry, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, newShareHoldKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, newShareHoldKey, parseAttachmentKey, principalDigestKey, shareRef } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
@@ -125,6 +125,12 @@ export async function attachedFrom(attach: IndexRows, digest: string, reservatio
   const found = [...rows.values()];
   if (found.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId)) return true;
   return found.some((e) => e.operation === "REFUSED") ? undefined : false;
+}
+
+/** The shares of `digest` that this service wrote, ended ones included, by a scan on `attach`. More than `atMost`
+ *  records under the digest throw `TooManyIndexRows`, so an answer is never a part of them. */
+export async function sharesOf(attach: IndexRows, digest: string, atMost: number): Promise<{ ref: string; row: AttachmentRow }[]> {
+  return (await attach.live(digestSharesFilter(digest), { atMost })).map((e) => ({ ref: shareRef(parseAttachmentKey(e.key).place), row: e.json<AttachmentRow>() }));
 }
 
 /** The revisions of an attachment this service wrote: its row's and its index row's. */

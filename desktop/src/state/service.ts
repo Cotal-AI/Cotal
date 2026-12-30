@@ -1,4 +1,5 @@
 import { runningAgentNamesInSpaces } from "../agents";
+import { changesOver } from "../app-update";
 import { codeOf, uncertain, unknownToService, type Answer, type Options } from "../lib/bridge";
 import { pause, within } from "../lib/pause";
 import { Store } from "../lib/store";
@@ -36,6 +37,7 @@ export interface ServiceState {
   readonly pickup?: { readonly reason: string };
 }
 
+const UPDATING = "Updating the background service…";
 const POLL_MS = 5_000;
 const ANSWER_MS = 15_000;
 const CHECK_MS = 5_000;
@@ -69,10 +71,11 @@ export function listing(status: Status | undefined): string {
 /** Nothing runs, and nobody could tell whether something is set up, so nothing may be said about that. */
 export const unsureOf = ({ phase, unsure, portrait }: Pick<ServiceState, "phase" | "unsure" | "portrait">): boolean => phase === "not-set-up" && unsure === true && portrait?.availability !== "absent";
 
-/** The title of the service's own row. While it is being started, stopped or restarted, a silence is part of that, and the row says what
- *  runs. So the title only names the service then. */
+/** The title of the service's own row. While it is being started, stopped or restarted, a silence is part of that, and so is that it is
+ *  stopped. The row says what runs, so the title only names the service then. */
 export function serviceTitle(service: Pick<ServiceState, "phase" | "unsure" | "portrait" | "status">, busy: boolean): string {
   const { phase, portrait, status } = service;
+  if (busy && (phase === "stopped" || portrait?.availability === "stopped" && phase !== "ready")) return "Background service";
   if (portrait) return servicePortraitLine(portrait);
   switch (phase) {
     case "ready": return `Running · version ${String(status?.version ?? "unknown")}`;
@@ -90,6 +93,10 @@ function phaseOf(error: unknown): Phase {
   if (notRunning(error)) return error.detail?.installed !== true ? "not-set-up" : error.detail.stopped === "by-you" ? "stopped" : "silent";
   return NO_ANSWER.includes(codeOf(error)!) ? "silent" : "problem";
 }
+
+/** How each of these is called when it fails. */
+export const FAILED = { start: "The background service didn't start", stop: "The background service is still running", restart: "The background service didn't restart",
+  remove: "The background service is still set up", check: "Cotal couldn't check the background service" };
 
 const unheard = (what: string): DaemonRefusal => new DaemonRefusal("OPERATION_UNKNOWN", `The background service hasn't answered yet, so Cotal can't tell ${what}.`);
 
@@ -185,9 +192,15 @@ export class Service extends Store<ServiceState> {
     this.untold = false;
     this.observe(false);
     const { status: before } = this.get();
-    this.moved("ready", before !== undefined && instanceOf(before) !== instanceOf(status));
+    const replaced = before !== undefined && instanceOf(before) !== instanceOf(status);
+    this.moved("ready", replaced);
     this.set({ phase: "ready", status, reading: n, starting: false, unsure: false, error: undefined, account: undefined, notice: undefined });
-    if (!this.older()) this.set({ pickup: undefined });
+    this.over(FAILED.start, FAILED.check, ...replaced ? [FAILED.restart] : []);
+    if (!this.older()) {
+      this.set({ pickup: undefined });
+      // However it got to this version, a try that failed before says nothing any more.
+      if (this.app.operations.of("service")?.label === UPDATING) this.app.operations.dismiss("service");
+    }
     this.bringUpToDate();
   }
 
@@ -203,6 +216,20 @@ export class Service extends Store<ServiceState> {
     this.moved(phase);
     const unsure = phase === "not-set-up" && (error as DaemonRefusal).detail?.installed !== false;
     this.set({ phase, error, account, starting, unsure, ...(phase === "not-set-up" || phase === "stopped" ? { status: undefined } : {}) });
+    if (phase === "stopped") this.over(FAILED.stop);
+    else if (phase === "not-set-up" && !unsure) this.over(FAILED.stop, FAILED.remove);
+  }
+
+  /** The service is as the person wanted it, however it got there, so a try that failed before says nothing any more. */
+  private over(...failures: string[]): void {
+    const failed = this.app.operations.of("service");
+    if (failed && failures.includes(failed.failure)) this.app.operations.dismiss("service");
+  }
+
+  /** Something was put right on this computer. A refusal from before can name a reason that is gone, and its button is on the row again. */
+  putRight(): void {
+    const failed = this.app.operations.of("service");
+    if (failed?.state === "failed" && !uncertain(failed.error)) this.app.operations.dismiss("service");
   }
 
   /** What Settings read about the service holds until the service starts, stops, goes silent or another run takes its place. Then it is read
@@ -234,9 +261,10 @@ export class Service extends Store<ServiceState> {
   /** The names of the agents that run now, or nothing when they can't be read. */
   agents(): string[] | undefined { return runningAgentNamesInSpaces(this.get().status ?? {}); }
 
-  /** After an app update the service still runs the version before. It is brought up to date once no agent would notice. */
+  /** After an app update the service still runs the version before. It is brought up to date once no agent would notice, and only where it
+   *  doesn't change over by itself: two of them at once make one fail. */
   private bringUpToDate(): void {
-    if (!this.older() || this.app.operations.busy("service") || Date.now() - this.refreshedAt < REFRESH_MS || this.agents()?.length !== 0) return;
+    if (!this.older() || changesOver(this.get().status) || this.app.operations.busy("service") || Date.now() - this.refreshedAt < REFRESH_MS || this.agents()?.length !== 0) return;
     this.refreshedAt = Date.now();
     void this.pickUp();
   }
@@ -246,22 +274,34 @@ export class Service extends Store<ServiceState> {
     const portrait = await this.app.bridge.request({ op: "service" }, { background: true }).then(readPortrait).catch(() => undefined);
     if (!portrait || portrait.identityKnown === false || portrait.availability === "absent") return;
     if (!portrait.own) return this.set({ pickup: { reason: "another-installation" } });
-    if (this.older() && this.agents()?.length === 0) await this.refresh();
+    // It began to by itself meanwhile. Should that come to nothing, it is asked then.
+    if (changesOver(this.get().status)) this.refreshedAt = -Infinity;
+    else if (this.older() && this.agents()?.length === 0) await this.refresh();
   }
 
   private refresh(again = false): Promise<void> {
-    return this.app.operations.run("service", { label: "Updating the background service…", failure: "Cotal couldn't finish updating its background service", again: error => void (uncertain(error) ? this.check() : this.refresh(true)) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: UPDATING, failure: "Cotal couldn't finish updating its background service", again: error => void (uncertain(error) ? this.check() : this.refresh(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
       if (again && await this.read({ signal }) && !this.older()) return;
       let reason: string | undefined;
       try {
         const { serviceRefresh } = await this.app.bridge.request({ op: "install", acceptsPending: true }, { signal }), refresh = serviceRefresh as { state?: unknown; reason?: unknown } | undefined;
         if (refresh?.state === "pending") reason = String(refresh.reason);
-      } catch (error) { if (codeOf(error) !== "SEATS_ACTIVE") throw error; reason = "agents-running"; }
+      } catch (error) {
+        if (codeOf(error) === "SEATS_ACTIVE") reason = "agents-running";
+        else if (await this.changedOver(signal)) return;
+        else throw error;
+      }
       await this.read({ signal });
       // The request has ended. Whether the service changed over is another matter, and its row says why it did not.
       if (this.older()) this.set({ pickup: { reason: reason ?? "unconfirmed" } });
     });
+  }
+
+  /** Whether the service got to this version by itself, or is on its way. It restarts for that, so its answer can take a moment. */
+  private async changedOver(signal: AbortSignal): Promise<boolean> {
+    try { await this.answer(signal); } catch { signal.throwIfAborted(); return false; }
+    return !this.older() || changesOver(this.get().status);
   }
 
   /** Set the service up where there is none, and start it where it is stopped. */
@@ -285,7 +325,7 @@ export class Service extends Store<ServiceState> {
 
   /** Look how it is. The page says it, and reads by itself who runs it. While the service doesn't say, nobody knows more than before. */
   private check(): Promise<void> {
-    return this.app.operations.run("service", { label: "Checking the background service…", failure: "Cotal couldn't check the background service", look: true }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Checking the background service…", failure: FAILED.check, look: true }, async ({ signal }) => {
       const ready = await this.read({ signal });
       if (this.looks) void this.look();
       if (!ready && !notRunning(this.get().error)) throw unheard("how this ended");
@@ -306,7 +346,7 @@ export class Service extends Store<ServiceState> {
   changes(): boolean { const running = this.app.operations.of("service"); return running?.state === "running" && !running.look; }
 
   start(again = false): Promise<void> {
-    return this.app.operations.run("service", { label: "Starting the background service…", failure: "The background service didn't start", turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Starting the background service…", failure: FAILED.start, turns: "on", again: error => void (uncertain(error) ? this.check() : this.start(true)) }, async ({ signal }) => {
       // The try before may have got there after all.
       if (again) await this.read({ signal });
       await this.up(signal);
@@ -321,7 +361,7 @@ export class Service extends Store<ServiceState> {
 
   /** The person has seen which agents stop. It stops whatever runs by then. */
   stop(agents: readonly string[] = []): Promise<void> {
-    return this.app.operations.run("service", { label: "Stopping the background service…", failure: "The background service is still running", way: "leave", turns: "off", again: () => void this.stopAgain() }, async () => {
+    return this.app.operations.run("service", { label: "Stopping the background service…", failure: FAILED.stop, way: "leave", turns: "off", again: () => void this.stopAgain() }, async () => {
       const result = await this.app.bridge.request({ op: "stop", confirm: true, agents: [...agents] });
       await this.done(result, ["stopped"]);
       await this.read();
@@ -333,7 +373,7 @@ export class Service extends Store<ServiceState> {
   /** The button on a stop that didn't finish. It looks whether the service stopped after all, and asks about the agents that run now
    *  where it did not. Only what the service says now counts: while nobody can say, the button looks again. */
   private stopAgain(): Promise<void> {
-    return this.app.operations.run("service", { label: "Checking whether it stopped…", failure: "The background service is still running", again: error => void (uncertain(error) ? this.stopAgain() : this.app.ask("stop")), look: true }, async ({ signal }) => {
+    return this.app.operations.run("service", { label: "Checking whether it stopped…", failure: FAILED.stop, again: error => void (uncertain(error) ? this.stopAgain() : this.app.ask("stop")), look: true }, async ({ signal }) => {
       const before = this.applied;
       await within(CHECK_MS, this.read({ signal }));
       signal.throwIfAborted();
@@ -347,7 +387,7 @@ export class Service extends Store<ServiceState> {
    *  how: one that answers may keep its agents, and one that hangs is ended and started again. Another copy's service is left alone. Once it
    *  is under way nothing takes it back, so the way out only stops waiting for it. */
   restart(agents: readonly string[] = [], run: AskedRun = "none"): Promise<void> {
-    return this.app.operations.run("service", { label: "Restarting the background service…", failure: "The background service didn't restart", way: "leave", again: error => void (uncertain(error) ? this.check() : this.app.ask("restart")) }, async ({ signal, live }) => {
+    return this.app.operations.run("service", { label: "Restarting the background service…", failure: FAILED.restart, way: "leave", again: error => void (uncertain(error) ? this.check() : this.app.ask("restart")) }, async ({ signal, live }) => {
       const restarted = this.app.bridge.request({ op: "restart", confirm: true, agents: [...agents], run });
       if (await this.replaced("restart", restarted, live)) return;
       await this.done(await restarted, ["restarted"]);
@@ -358,7 +398,7 @@ export class Service extends Store<ServiceState> {
 
   /** Only after the person answered what it stops, also when they try a failed one again. */
   remove(agents: readonly string[] = [], run: AskedRun = "none", remaining?: RemainingComputerSpaces): Promise<void> {
-    return this.app.operations.run("service", { label: "Removing the background service…", failure: "The background service is still set up", way: "leave", turns: "off", again: error => void (uncertain(error) ? this.check() : this.app.ask("remove")) }, async ({ live }) => {
+    return this.app.operations.run("service", { label: "Removing the background service…", failure: FAILED.remove, way: "leave", turns: "off", again: error => void (uncertain(error) ? this.check() : this.app.ask("remove")) }, async ({ live }) => {
       const removed = this.app.bridge.request({ op: "remove-service", confirm: true, agents: [...agents], run });
       if (await this.replaced("remove", removed, live)) return;
       if ((await removed).state === "kept") throw new DaemonRefusal("CONFLICT", "Another copy of Cotal set it up, so this app left it in place.", "SERVICE_KEPT");

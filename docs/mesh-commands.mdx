@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 75. 57 commands.
+Cluster `ai.cotal.manager`, revision 78. 58 commands.
 
 | Command                                                   | Capability                  | Class     | Target modes |
 | --------------------------------------------------------- | --------------------------- | --------- | ------------ |
@@ -50,6 +50,7 @@ Cluster `ai.cotal.manager`, revision 75. 57 commands.
 | [`chat-send`](#manager-chat-send)                         | `manager.sessions.transfer` | ephemeral | untargeted   |
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`             | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle`         | ephemeral | owner, any   |
+| [`stop-keep-chat`](#manager-stop-keep-chat)               | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`sleep`](#manager-sleep)                                 | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`wake`](#manager-wake)                                   | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle`         | ephemeral | owner, any   |
@@ -3907,6 +3908,79 @@ Output schema:
 }
 ```
 
+### manager stop-keep-chat
+
+Registered declaration:
+
+```json
+{
+  "name": "stop-keep-chat",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
+  "outputDigest": "sha256:a6983048dc150d4fc3cf28bfd344dfa982a5180e8443c48e23edc383d82f36ce"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid",
+    "stopped"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stopped": {
+      "const": true
+    },
+    "savedChat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "handle"
+      ],
+      "properties": {
+        "title": {
+          "const": "Saved conversation"
+        },
+        "handle": {
+          "type": "string",
+          "pattern": "^ncs1_[A-Za-z0-9_-]{24,96}$"
+        }
+      }
+    }
+  }
+}
+```
+
 ### manager sleep
 
 Registered declaration:
@@ -3921,8 +3995,8 @@ Registered declaration:
     "any"
   ],
   "capability": "manager.lifecycle",
-  "inputDigest": "sha256:1c590c3fe92b21682bfad8c8df7c53f98256096418d3c57ca0f862d8b211c2b7",
-  "outputDigest": "sha256:d8bfdeace3fd95a4189fe62ca0475eaec5a096ad0cce80cfd2b75d07cd7f8ae4"
+  "inputDigest": "sha256:3460b7033d2513333f4994492c6acd9406d13ca20627ee1a99cab870e5150823",
+  "outputDigest": "sha256:ba20ff4d8e01fcfd392330808316590a7ad4acabe75400d1a3f68adccfef3858"
 }
 ```
 
@@ -3932,8 +4006,12 @@ Input schema:
 {
   "type": "object",
   "additionalProperties": false,
+  "maxProperties": 1,
   "properties": {
     "now": {
+      "const": true
+    },
+    "check": {
       "const": true
     }
   }
@@ -3944,31 +4022,84 @@ Output schema:
 
 ```json
 {
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "name",
-    "lifecycleUid",
-    "asleepAt"
-  ],
-  "properties": {
-    "name": {
-      "type": "string",
-      "minLength": 1
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lifecycleUid",
+        "asleepAt"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lifecycleUid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "asleepAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wakeBy": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     },
-    "lifecycleUid": {
-      "type": "string",
-      "minLength": 1
-    },
-    "asleepAt": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "wakeBy": {
-      "type": "integer",
-      "minimum": 0
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lifecycleUid",
+        "check"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lifecycleUid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "check": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "background"
+          ],
+          "properties": {
+            "background": {
+              "enum": [
+                "none",
+                "unknown"
+              ]
+            },
+            "terminals": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "children": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "moreChildren": {
+              "const": true
+            }
+          }
+        }
+      }
     }
-  }
+  ]
 }
 ```
 

@@ -3,8 +3,8 @@
  * config it renders into `OPENCODE_CONFIG_CONTENT`, the only place OpenCode learns its permission
  * rules.
  *
- * Without `askPermissions` a launch writes no rule for any tool, only the mark the plugin finds the
- * person's rules by (`smoke:opencode-permission-rules` grades what it does with them).
+ * Without `askPermissions` a launch writes a mark the plugin finds the person's rules by, followed
+ * by any launch rules (`smoke:opencode-permission-rules` grades what the plugin does with the rules).
  *
  * `askPermissions` writes T3 Code's approval-required rules instead:
  * every tool asks, except the ones T3 always allows and the agent's own `cotal_*` tools, and reading
@@ -15,6 +15,9 @@
  *
  * Run: pnpm smoke:opencode-launch-fields
  */
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LAUNCH_MATERIAL_ENV, discardLaunchMaterial, readLaunchMaterial } from "@cotal-ai/core";
 import { opencodeConnector } from "../src/extension.js";
 import { RULES_END } from "../src/permission-rules.js";
@@ -67,6 +70,23 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     JSON.stringify(Object.entries(read)) === JSON.stringify([["*", "allow"], ["*.env", "ask"], ["*.env.*", "ask"], ["*.env.example", "allow"]]), read);
 }
 {
+  const dir = mkdtempSync(join(tmpdir(), "cotal-opencode-launch-fields-"));
+  const skills = { dir, view: { revision: 1, store: join(dir, "store"), skills: [] } };
+  try {
+    const asking = config({ askPermissions: true, skills }).permission as Record<string, unknown>;
+    check("ask:an asking launch opens the folder of the agent's chosen skills and still asks for every other folder outside the project",
+      JSON.stringify(Object.entries(asking.external_directory ?? {})) === JSON.stringify([["*", "ask"], [join(dir, "links", "*"), "allow"]]) && Object.keys(asking)[0] === "*", asking);
+    check("control:chosen skills change nothing for a launch that asks nothing", JSON.stringify(config({ skills }).permission) === mark);
+    if (process.platform !== "win32") {
+      const wide = config({ askPermissions: true, skills: { ...skills, dir: join(dir, "seat*") } }).permission as Record<string, unknown>;
+      check("ask:a folder of links whose path would match other folders as a pattern is not opened", typeof wide === "object" && wide.external_directory === undefined, wide);
+    }
+    const seat = join(dir, "refused");
+    check("refuse:a launch refused for its permission option writes no folder of links",
+      refusalFor({ askPermissions: true, launchOptions: { permission: "allow" }, skills: { ...skills, dir: seat } })?.includes("askPermissions") === true && !existsSync(seat));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+{
   const c = config({ askPermissions: true, launchOptions: { temperature: "0.2" } });
   check("options:other launch options still reach the cotal agent beside the asking rules",
     c.agent?.cotal?.temperature === "0.2" && typeof c.permission === "object" && c.agent?.cotal?.permission === undefined, c);
@@ -77,6 +97,33 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     refusal?.includes("askPermissions") === true && refusal.includes("permission"), refusal);
   check("control:a `permission` launch option without askPermissions still launches",
     refusalFor({ launchOptions: { permission: "allow" } }) === null);
+}
+
+// OpenCode helpers use the shared rules and their own rules.
+{
+  const both = (permission: unknown) => {
+    const c = config({ launchOptions: { permission } });
+    return { top: c.permission, cotal: c.agent?.cotal?.permission };
+  };
+  const marked = (rules: Record<string, unknown>) => JSON.stringify({ [RULES_END]: "allow", ...rules });
+  const denied = { bash: "deny", skill: { "old-*": "deny" } };
+  const some = both(denied);
+  check("helpers:a launch's rules hold for helpers and add no blanket allow",
+    JSON.stringify(some.top) === marked(denied), some.top);
+  check("helpers:the cotal agent keeps the rules as the launch gave them",
+    JSON.stringify(some.cotal) === JSON.stringify(denied), some.cotal);
+  const closed = both({ read: "allow", "*": "deny", glob: "allow" });
+  check("helpers:a launch that brings its own catch-all keeps it, in its own order",
+    JSON.stringify(closed.top) === marked({ read: "allow", "*": "deny", glob: "allow" }), closed.top);
+  const deny = both("deny").top;
+  const ask = both("ask").top;
+  check("helpers:one action for every tool holds for the helpers too",
+    JSON.stringify(deny) === marked({ "*": "deny" }) && JSON.stringify(ask) === marked({ "*": "ask" }), [deny, ask]);
+  const older = config({ launchOptions: { tools: { bash: false, write: false, glob: true }, permission: { read: "allow", glob: "ask" } } });
+  check("helpers:the older `tools` form holds for them as well, and a `permission` for the same tool wins",
+    JSON.stringify(older.permission) === marked({ bash: "deny", edit: "deny", read: "allow", glob: "ask" }), older.permission);
+  check("control:other launch options leave the existing tool rules alone",
+    JSON.stringify(config({ launchOptions: { temperature: 0.2 } }).permission) === mark);
 }
 
 {
@@ -110,7 +157,7 @@ check("supports:the connector declares askPermissions, so the Manager passes it 
     { config: bare.config, model: bare.env.COTAL_MODEL });
 }
 
-const EXPECTED = 18;
+const EXPECTED = process.platform === "win32" ? 27 : 28;
 check(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 console.log(`opencode-launch-fields smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

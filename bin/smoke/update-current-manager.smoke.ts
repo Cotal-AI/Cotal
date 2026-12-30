@@ -45,6 +45,11 @@ async function reclaimPreviousStages(prefix: string, entry: string, version: str
     writeFileSync(join(path, "package.json"), "{}");
     plantStages(root);
   }
+  // A plain update removes an older set once it has shown that no process uses it, so this one gets a holder.
+  const olderSet = dirname(previous);
+  mkdirSync(join(olderSet, "holders"), { mode: 0o700 });
+  writeFileSync(join(olderSet, "holders-v1.json"), '{"v":1}\n', { mode: 0o600 });
+  writeFileSync(join(olderSet, "holders/seat.json"), JSON.stringify({ v: 1, manager: "local", agent: "seat" }), { mode: 0o600 });
   const collectPaths = (dir: string): string[] => [dir, ...readdirSync(dir).sort().flatMap(name => {
     const child = join(dir, name);
     return lstatSync(child).isDirectory() ? collectPaths(child) : [child];

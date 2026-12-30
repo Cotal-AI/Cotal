@@ -19,7 +19,7 @@ import { computerName } from "./name-validation.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { DaemonLogoutCoordinator } from "@cotal-ai/auth";
 import { normalizeIdpUrl } from "@cotal-ai/auth/provider";
-import type { UnconfirmedConversation } from "@cotal-ai/workspace";
+import type { ComputerRecordOutcome, UnconfirmedConversation } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
@@ -111,7 +111,7 @@ export interface LogoutRunningAgent {
 export type LogoutResult =
   | { readonly kind: "logout"; readonly damagedSession: "deleted" | "readable"; readonly serverRevoked: false }
   | { readonly kind: "logout"; readonly localLogin: "absent"; readonly serverRevoked: null; readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] }
-  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
+  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: boolean; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable"; readonly computerRecord?: ComputerRecordOutcome };
 
 export type AgentRowRequest = { readonly space: string; readonly lifecycleUid: string } & (
   { readonly op: "agent-stop" } | { readonly op: "agent-terminal" }
@@ -262,9 +262,13 @@ export interface DaemonStatus {
   readonly hostedHandoff?: true;
   /** This daemon serves the acknowledgement of a final result. */
   readonly acknowledgement?: 1;
+  /** The process that was started takes any copy of Node that Cotal made for the service as its own, not only the one it runs on. */
+  readonly anyServiceNode?: 1;
   /** Requests that asked for an acknowledgement: still awaiting one, and ended without one. Counts only. */
   readonly handoff?: { readonly unsettled: number; readonly unacknowledged: number };
   readonly runtimeNotice?: string;
+  /** Why the service of the app from a Linux package goes on starting with the Node of another version of the app. */
+  readonly serviceNodeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager/vitals").ComputerVitals;
   readonly vitalsError?: string;
   readonly computer?: string;

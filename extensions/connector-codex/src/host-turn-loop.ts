@@ -1,3 +1,4 @@
+import { reportedCondition } from "@cotal-ai/core";
 import { fmtChannel, fmtFrom, formatInjection, formatUnheld, takeShowable, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import { heldByThread } from "./held-messages.js";
 import type { hostPresence } from "./host-presence.js";
@@ -27,10 +28,14 @@ export class CodexTurnLoop {
   private awaitingTurnEnd: boolean;
   private surfaced: string[];
   private surfacedEmptyId = false;
+  /** The run turns in the prompt Codex is being given, until they are marked as shown. */
+  private handedTurns: string[] = [];
   private briefed: boolean;
   private pendingPullHint: string | undefined;
   private steerSettled: Promise<unknown> = Promise.resolve();
   private boundaryGen: number;
+  /** Aborts when the turn that runs now ends, also one that the connector did not start. */
+  private turnOver = new AbortController();
   private errorRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private errorRetryMs: number;
   private lastTurnWasCommand = false;
@@ -145,7 +150,6 @@ export class CodexTurnLoop {
       const parts: string[] = [];
       let ids: string[] = [];
       let hasEmptyId = false;
-      let turnIds: string[] = [];
       const turnPeek = this.agent.peekPendingTurns();
       if (override) {
         parts.push(override);
@@ -168,7 +172,7 @@ export class CodexTurnLoop {
           if (inj) parts.push(inj);
         }
       }
-      if (turnPeek) { turnIds = turnPeek.goalIds; parts.push(turnPeek.text); }
+      if (turnPeek) parts.push(turnPeek.text);
       if (parts.length === 0) return;
       // The broker redelivers what a turn carries unless it is held until the turn's end.
       if (!this.agent.holdInFlight(ids)) return;
@@ -180,10 +184,12 @@ export class CodexTurnLoop {
       this.surfaced = ids;
       this.surfacedEmptyId = hasEmptyId;
       this.awaitingTurnEnd = true;
+      this.handedTurns = turnPeek?.goalIds ?? [];
       await driver.startTurn(parts.join("\n\n"));
       if (override && override === this.pendingPullHint) this.pendingPullHint = undefined;
-      if (turnIds.length) this.agent.commitSurfacedTurns(turnIds);
+      this.showHandedTurns();
     } catch (e) {
+      this.handedTurns = [];
       this.dropSurfaced();
       this.awaitingTurnEnd = false;
       this.surface.log(`drive failed: ${(e as Error).message}`);
@@ -192,6 +198,11 @@ export class CodexTurnLoop {
       this.driving = false;
       resolveDrive();
     }
+  }
+
+  private showHandedTurns(): void {
+    if (this.handedTurns.length) this.agent.commitSurfacedTurns(this.handedTurns);
+    this.handedTurns = [];
   }
 
   async steerPending(): Promise<void> {
@@ -255,9 +266,12 @@ export class CodexTurnLoop {
 
   /** `failure` is why a failed turn failed. */
   completeTurn(status: string, owned: boolean, failure?: string): void {
+    this.endTurnSignal();
     if (!owned) { this.completeUnownedTurn(failure); return; }
     const settle = this.steerSettled;
     void settle.finally(() => {
+      // A turn can end before `drive` hears that it began. What ends with it is what it was given.
+      this.showHandedTurns();
       const gen = ++this.boundaryGen;
       const wasOpen = this.awaitingTurnEnd;
       this.awaitingTurnEnd = false;
@@ -305,6 +319,16 @@ export class CodexTurnLoop {
     if (directed || this.agent.attention === "open") void this.drive();
   }
 
+  /** While a turn runs that the connector did not start, such as one typed in Codex: a signal that aborts when it ends. */
+  get personsTurn(): AbortSignal | undefined {
+    return this.surface.driver.busy && !this.driving && !this.awaitingTurnEnd ? this.turnOver.signal : undefined;
+  }
+
+  private endTurnSignal(): void {
+    this.turnOver.abort();
+    this.turnOver = new AbortController();
+  }
+
   bumpBoundaryGen(): void { this.boundaryGen++; }
   resume(): void { void this.drive(this.pendingPullHint); }
   surfacedIds(): readonly string[] { return this.surfaced; }
@@ -338,12 +362,15 @@ export class CodexTurnLoop {
     else if (this.agent.pendingWake(this.paused) > 0 || this.agent.queuedCommands > 0) void this.drive();
   }
 
-  resetForCrash(): void {
+  /** The app-server died. The turn it ran ends here, so its run turns yield `blocked`. */
+  resetForCrash(activity = "restarting codex"): void {
+    this.endTurnSignal();
     this.driving = false;
     this.awaitingTurnEnd = false;
     this.dropSurfaced();
     this.boundaryGen++;
     this.clearErrorRetry(true);
+    void this.safeStatus("waiting", activity, false, reportedCondition("failed").message);
   }
 
   isBusy(): boolean {

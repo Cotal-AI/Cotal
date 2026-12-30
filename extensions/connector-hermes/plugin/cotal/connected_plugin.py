@@ -142,6 +142,7 @@ def register(ctx):
         return call
 
     register_events(ctx, home, journals)
+    register_turns(ctx, home, journals, send)
     for tool in json.loads(line)["tools"]:
         ctx.register_tool(name=tool["name"], toolset="cotal-connected", schema=tool, handler=handler(tool["name"]))
 
@@ -218,3 +219,62 @@ def register_events(ctx, home, journals):
     ctx.register_hook("pre_llm_call", start)
     ctx.register_hook("post_llm_call", answer)
     ctx.register_hook("on_session_end", end)
+
+
+def own_review():
+    """Hermes reviews a chat by itself now and then, in a turn of its own under that chat's session id. It can run
+    beside the chat's next turn, and it fires every hook here."""
+    try:
+        from tools.skill_provenance import is_background_review
+        return bool(is_background_review())
+    except Exception:
+        return False
+
+
+def register_turns(ctx, home, journals, tell):
+    """Tell the host when a connected chat's turn starts and ends. A turn whose model request is refused
+    reaches no `on_session_end`, so the request's last failed attempt ends it, with Hermes's reason."""
+    working, refused = set(), set()
+
+    def connected(session):
+        try:
+            return bound_journal(home, journals, session) is not None
+        except Exception:
+            return False
+
+    def edge(session, ended, **why):
+        """Whether the host was told. The end of a turn it was told of goes out also when the chat was moved or
+        archived meanwhile."""
+        if own_review() or not (connected(session) or ended and session in working):
+            return False
+        try:
+            tell({"turn": session, "at": time.time_ns() // 1_000_000, "ended": ended, **why})
+        except Exception:
+            return False  # The roster is best effort. The chat goes on.
+        if ended:
+            working.discard(session)
+        else:
+            working.add(session)
+        return True
+
+    def failed(session_id=None, reason=None, status_code=None, retryable=False, retry_count=None, max_retries=None, **_):
+        if own_review() or (retryable and isinstance(retry_count, int) and isinstance(max_retries, int) and retry_count + 1 < max_retries):
+            return
+        if edge(session_id, True, reason=str(reason or ""), status=status_code if isinstance(status_code, int) else None):
+            refused.add(session_id)
+
+    def answered(session_id=None, **_):
+        # Hermes went on after all, as with another provider.
+        if session_id in refused and not own_review():
+            refused.discard(session_id)
+            edge(session_id, False)
+
+    def started(session_id=None, **_):
+        if not own_review():
+            refused.discard(session_id)
+        edge(session_id, False)
+
+    ctx.register_hook("pre_llm_call", started)
+    ctx.register_hook("api_request_error", failed)
+    ctx.register_hook("post_api_request", answered)
+    ctx.register_hook("on_session_end", lambda session_id=None, **_: edge(session_id, True))

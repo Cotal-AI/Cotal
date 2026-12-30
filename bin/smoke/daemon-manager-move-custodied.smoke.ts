@@ -268,7 +268,7 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
       let entryBuilder!: PreservedResume;
       const writer = new Preservation(config, {
         agents: () => writerAgents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         resumeEntryOf: (agent: ManagedAgent) => entryBuilder.resumeEntryOf(agent),
       } as unknown as PreservationDeps, state, { seatStop: {} as never });
@@ -281,7 +281,7 @@ async function olderWriterIntegrityPair(mutation: "missing" | "changed") {
       }
       successor = new Preservation(config, {
         agents: () => successorAgents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         retirementPending: () => false,
         validateRetainedAuthority: async () => { authorityChecks++; return {}; },
@@ -1037,7 +1037,7 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       retirementPending: () => false,
@@ -1169,7 +1169,7 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       retirementPending: () => false,
@@ -1290,7 +1290,7 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       retirementPending: () => false,
@@ -2982,7 +2982,7 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: sha256File,
       resumeEntryOf: (a: ManagedAgent) => seatEntry(root, a.name, a.lifecycleUid),
       retirementPending: () => false,
@@ -3153,7 +3153,7 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
@@ -3231,7 +3231,7 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
@@ -3317,7 +3317,7 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         retirementPending: () => false,
         validateRetainedAuthority: async () => ({}),
@@ -3395,7 +3395,7 @@ try {
       const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
       const deps = {
         agents: () => agents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: sha256File,
         recordContinuityAtStop: () => {},
         dropSeatRecord: (a: { name: string }) => {
@@ -3536,7 +3536,7 @@ try {
     };
     const old = new Preservation(config, {
       agents: () => oldAgents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       resumeEntryOf: () => entry,
     } as unknown as PreservationDeps, state, { seatStop: {} as never });
     const errors: string[] = [];
@@ -3562,7 +3562,7 @@ try {
       let realAuthority!: import("../../implementations/manager/src/preserved-resume.js").PreservedResume;
       const deps = {
         agents: () => successorAgents,
-        runtimeFor: () => runtime,
+        recordedRuntime: async () => runtime,
         fileDigest: (file: string) => sha256File(file),
         retirementPending: () => false,
         validateRetainedAuthority: async (retained: typeof entry, purpose?: "relaunch" | "adopt-running") => {

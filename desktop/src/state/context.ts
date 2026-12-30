@@ -22,8 +22,9 @@ export interface Context {
   readonly bridge: Bridge;
   readonly operations: Operations;
   readonly facts: Store<Facts>;
-  /** Says something that has no row of its own. */
-  tell(text: string, problem?: boolean, command?: string): void;
+  /** Says something that has no row of its own. The number is for taking it back with `untell`. */
+  tell(text: string, problem?: boolean, command?: string): number;
+  untell(id: number): void;
   /** Asks before the background service stops, restarts or is removed. `answered` clears what led here, once the person said yes. */
   ask(what: ServiceAction, answered?: () => void): void;
   /** Says that another run of the service took the place of the one that was asked about, and asks about that one. False while another

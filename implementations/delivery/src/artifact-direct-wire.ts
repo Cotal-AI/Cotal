@@ -3,7 +3,7 @@
  * every serving generation), the handles a staged set adds when its store takes bytes directly, and
  * the sweep's direct passes. A store without the direct facet gets none of this.
  */
-import type { ArtifactStoreSpace } from "@cotal-ai/core";
+import { ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS, type ArtifactStoreSpace } from "@cotal-ai/core";
 import { DirectCharges } from "./artifact-direct-charges.js";
 import { DirectIndex, type GenerationRow, type UploadRow } from "./artifact-direct-index.js";
 import { isDirect, type DirectObjects } from "./artifact-direct-objects.js";
@@ -11,7 +11,7 @@ import { directSweep } from "./artifact-direct-sweep.js";
 import type { SweepDeps } from "./artifact-sweep.js";
 import type { IndexSet } from "./artifact-index-rows.js";
 import { DIRECT_UPLOAD_FILTER, directUploadId } from "./artifact-keys.js";
-import { ownedGeneration, type DirectDeps } from "./artifact-direct.js";
+import { endsDownloadLinks, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 
 /** Lives as long as the endpoint. */
 export interface DirectState {
@@ -19,6 +19,8 @@ export interface DirectState {
   /** The `configId` whose last daily proof failed: new links are refused while the installed store
    *  is that one. Cleared when a proof of it passes, at bind or daily. */
   proofFailedFor: string | undefined;
+  /** The `configId` whose long download links the log has named. */
+  longLinksFor?: string;
   restored: boolean;
 }
 
@@ -60,8 +62,13 @@ export async function attachDirect(set: SetLike, data: IndexSet, state: DirectSt
 
 /** A staged set is being installed, and its bind proof passed, so a failed daily proof of that same
  *  store is cleared. Called only by `install`, so a candidate that is discarded clears nothing. */
-export function directInstalled(set: SetLike, state: DirectState): void {
-  if (isDirect(set.objects) && state.proofFailedFor === set.objects.direct.configId) state.proofFailedFor = undefined;
+export function directInstalled(set: SetLike, state: DirectState, log: (line: string) => void): void {
+  if (!isDirect(set.objects)) return;
+  const { direct } = set.objects;
+  if (state.proofFailedFor === direct.configId) state.proofFailedFor = undefined;
+  if (endsDownloadLinks(direct) || state.longLinksFor === direct.configId) return;
+  state.longLinksFor = direct.configId;
+  log(`! artifacts: this space's store can't end a download link after ${ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS} s, so one works for up to ${direct.linkTtlSeconds} s, also after its agent lost the right to the file; update the store's package`);
 }
 
 /** The handlers' direct dependencies for the installed set, or undefined when its store is not direct. */

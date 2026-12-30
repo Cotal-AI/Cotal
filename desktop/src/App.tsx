@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { Notices } from "./components/Notices";
 import { Sidebar } from "./components/Sidebar";
 import { useStore } from "./lib/react";
-import { useApp } from "./lib/use-app";
+import { useApp, useKeptFocus } from "./lib/use-app";
 import { AgentApps } from "./pages/AgentApps";
 import { Home } from "./pages/Home";
 import { Settings } from "./pages/Settings";
@@ -11,6 +11,7 @@ const PAGES = { home: Home, apps: AgentApps, settings: Settings };
 
 export function Window() {
   const app = useApp(), { page, moved } = useStore(app.window), { said } = useStore(app.operations), view = useRef<HTMLElement>(null), Page = PAGES[page];
+  useKeptFocus(view);
   // A question that waits on the page takes the focus and the view by itself, and so does a row the person is led to.
   const taken = () => app.window.get().ask !== undefined || app.window.get().show !== undefined;
   useEffect(() => { if (!taken()) view.current?.scrollTo(0, 0); }, [app, page]);

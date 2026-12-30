@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
@@ -7,8 +7,11 @@ import {
 } from "@cotal-ai/workspace";
 import { z } from "zod";
 import type { ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
+import { clearSupersededHostRestartDrop } from "./host-restart-drops.js";
+import { readOwnedPrivateFile } from "./owned-private-file.js";
 
 export { MAX_RESUME_COMMIT_BYTES, MAX_RESUME_CONTROL_BYTES, parseResumeCommitArgs, parseResumeFinalizeArgs } from "@cotal-ai/workspace";
+export { readOwnedPrivateFile, readOwnedPrivateFileBytes } from "./owned-private-file.js";
 
 export interface ResumeControlArgs {
   attemptId: string;
@@ -102,8 +105,10 @@ const seatRecordV2 = seatRecordV1.extend({
   path: ["stopped"], message: "requires one exact retained session and stop time",
 }).refine((record) => (record.priorProcesses === undefined && record.replacementProcesses === undefined) || record.stopped !== undefined, {
   path: ["priorProcesses"], message: "requires a stopped process record",
-}).refine((record) => (record.launchBoot === undefined && record.launchHost === undefined && record.launchProcess === undefined && record.launchWorkReference === undefined) || record.state === "live", {
+}).refine((record) => (record.launchBoot === undefined && record.launchProcess === undefined && record.launchWorkReference === undefined) || record.state === "live", {
   path: ["launchBoot"], message: "requires a live launch record",
+}).refine((record) => record.launchHost === undefined || record.state === "live" || record.state === "ended", {
+  path: ["launchHost"], message: "requires a live or ended launch record",
 }).refine((record) => record.agent.identity.mode !== "static" || record.sleep?.wakeBy === record.sleep?.keptUntil, {
   path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
 });
@@ -192,6 +197,7 @@ export function writeSeatRecord(root: string, record: LiveSeatRecord): void {
   if (current?.version === "cotal-seat-record/v2") {
     const reason = seatRecordHold(current);
     if (reason) throw new HeldSeatRecordError(path, reason);
+    checkEndedRelease(root, path, current);
     if (current.state === "live" &&
         (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity)))
       throw new HeldSeatRecordError(path, "it describes a different live lifecycle");
@@ -204,6 +210,7 @@ export function writeSeatRecord(root: string, record: LiveSeatRecord): void {
   const refreshed = current?.version === "cotal-seat-record/v2" && current.state === "live" ? current : undefined;
   if (hasV2LiveFields(record) || (refreshed && hasV2LiveFields(refreshed))) {
     writeLiveSeatV2(path, record, refreshed);
+    clearRestartDropForRecord(root, record);
     return;
   }
   const { agentUid: _uid, launchBoot: _boot, launchHost: _host, launchProcess: _process, launchWorkReference: _work, lastStoppedAt: _at, ...v1 } = record;
@@ -218,6 +225,12 @@ export function writeSeatRecord(root: string, record: LiveSeatRecord): void {
     throw new HeldSeatRecordError(path, "a version 1 refresh would drop a retained field");
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeSecretFileAtomic(path, bytes);
+  clearRestartDropForRecord(root, record);
+}
+
+function clearRestartDropForRecord(root: string, record: LiveSeatRecord | SeatRecordV2): void {
+  const { space, name, identity } = record.agent;
+  if (identity.mode === "user") clearSupersededHostRestartDrop(root, space, record.instanceId, name, identity.lifecycleUid);
 }
 
 function hasV2LiveFields(record: LaunchEvidence & { lastStoppedAt?: number; agentUid?: string }): boolean {
@@ -250,6 +263,16 @@ export function readSeatRecord(root: string, space: string, name: string): SeatR
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
   }
+  return parseStoredSeatRecord(path, space, name, text);
+}
+
+export function readPrivateSeatRecord(root: string, space: string, name: string): SeatRecord | undefined {
+  const path = seatRecordPath(root, space, name);
+  const text = readOwnedPrivateFile(path);
+  return text === undefined ? undefined : parseStoredSeatRecord(path, space, name, text);
+}
+
+function parseStoredSeatRecord(path: string, space: string, name: string, text: string): SeatRecord {
   const value: unknown = JSON.parse(text);
   const version = value && typeof value === "object" && "version" in value ? value.version : undefined;
   if (version !== undefined && version !== "cotal-seat-record/v1") {
@@ -272,7 +295,9 @@ export function readSeatRecord(root: string, space: string, name: string): SeatR
 export function checkSeatRecordLaunch(root: string, space: string, name: string, lifecycleUid?: string): void {
   const record = readSeatRecordIgnoringDamagedV1(root, space, name);
   if (record?.version !== "cotal-seat-record/v2") return;
-  checkV2SeatRecordLaunch(seatRecordPath(root, space, name), record, lifecycleUid);
+  const path = seatRecordPath(root, space, name);
+  checkV2SeatRecordLaunch(path, record, lifecycleUid);
+  checkEndedRelease(root, path, record);
 }
 
 export function checkV2SeatRecordLaunch(path: string, record: SeatRecord, lifecycleUid?: string): void {
@@ -304,11 +329,28 @@ export function removeSeatRecord(root: string, space: string, name: string, life
   if (seatRecordCanRemove(current, lifecycleUid)) rmSync(path, { force: true });
 }
 
+/** Record a verified end in the existing seat format so old Managers can reuse the name. */
+export function writeEndedSeatRecord(root: string, instanceId: string, agent: ManagerResumeAgent): void {
+  const path = seatRecordPath(root, agent.space, agent.name);
+  const current = readSeatRecordIgnoringDamagedV1(root, agent.space, agent.name);
+  if (current) checkEndedRelease(root, path, current);
+  if (current?.agentUid !== undefined) throw new HeldSeatRecordError(path, "it belongs to a linked agent");
+  if (current && current.state !== "ended" && (current.state !== "live" || current.instanceId !== instanceId || !sameSeatIdentity(current.agent.identity, agent.identity)))
+    throw new HeldSeatRecordError(path, "it does not describe this live lifecycle");
+  const priorHost = current?.instanceId === instanceId && sameSeatIdentity(current.agent.identity, agent.identity) ? current.launchHost : undefined;
+  const released = priorHost !== undefined && readReleasedSeatReference(root, agent.space, agent.name, true)?.lifecycleUid === agent.identity.lifecycleUid;
+  const record = seatRecordV2.parse({ version: "cotal-seat-record/v2", state: "ended", instanceId, agent,
+    ...(released ? { launchHost: priorHost } : {}), crashes: current?.state === "live" ? current.crashes : [] });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeSecretFileAtomic(path, `${JSON.stringify(record)}\n`);
+}
+
 /** Write or update an asleep v2 seat record atomically for the same instance and lifecycle. */
 export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord): void {
   const path = seatRecordPath(root, record.agent.space, record.agent.name);
   const current = readSeatRecordIgnoringDamagedV1(root, record.agent.space, record.agent.name);
   if (current?.version === "cotal-seat-record/v2") {
+    checkEndedRelease(root, path, current);
     if (current.agentUid !== undefined && current.agentUid !== record.agentUid)
       throw new HeldSeatRecordError(path, "its agent ID cannot be verified");
     if (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity))
@@ -322,6 +364,7 @@ export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord): v
     throw new Error(`asleep seat record ${path}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeSecretFileAtomic(path, `${JSON.stringify(parsed.data)}\n`);
+  clearRestartDropForRecord(root, record);
 }
 
 /** Transition an asleep seat record back to live for the exact same instance and lifecycle after keeper fencing succeeds. */
@@ -329,6 +372,7 @@ export function clearAsleepSeatRecordToLive(root: string, record: LiveSeatRecord
   const path = seatRecordPath(root, record.agent.space, record.agent.name);
   const current = readSeatRecordIgnoringDamagedV1(root, record.agent.space, record.agent.name);
   if (current?.version === "cotal-seat-record/v2") {
+    checkEndedRelease(root, path, current);
     if (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity))
       throw new HeldSeatRecordError(path, `it describes a different ${current.state} lifecycle`);
     if (hasV2LiveFields(record) || current.agentUid !== undefined || current.lastStoppedAt !== undefined || current.stopped !== undefined)
@@ -342,7 +386,7 @@ export function clearAsleepSeatRecordToLive(root: string, record: LiveSeatRecord
   writeSecretFileAtomic(path, `${JSON.stringify(nextV1)}\n`);
 }
 
-/** Remove an asleep seat record only after its keepers and lifecycle are verified retired. */
+/** Remove a retired asleep seat record, leaving an ended record available as a stop receipt. */
 export function removeAsleepSeatRecord(root: string, space: string, name: string, instanceId: string, lifecycleUid: string): void {
   const path = seatRecordPath(root, space, name);
   const current = readSeatRecordIgnoringDamagedV1(root, space, name);
@@ -352,30 +396,10 @@ export function removeAsleepSeatRecord(root: string, space: string, name: string
   rmSync(path, { force: true });
 }
 
-/** The text of a private regular file of this user, or undefined for any other. */
-export function readOwnedPrivateFile(path: string): string | undefined {
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return undefined;
-  }
-  try {
-    const info = fstatSync(fd);
-    if (!info.isFile()) return undefined;
-    if (process.platform !== "win32") {
-      if (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) return undefined;
-    }
-    return readFileSync(fd, "utf8");
-  } finally {
-    closeSync(fd);
-  }
-}
-
 /** The runtime reference of a seat a default stop released while it was still running. The seat
  *  record names the lifecycle. This file names the seat the next manager adopts, or retires once
  *  the runtime proves it gone. It carries no secret. */
-const releasedSeatReference = z.strictObject({
+export const releasedSeatReference = z.strictObject({
   version: z.literal("cotal-released-seat/v1"),
   lifecycleUid: z.string().min(1).max(256),
   kind: label,
@@ -384,8 +408,31 @@ const releasedSeatReference = z.strictObject({
 
 export type ReleasedSeatReference = z.infer<typeof releasedSeatReference>;
 
+function checkEndedRelease(root: string, path: string, record: SeatRecord): void {
+  if (record.state !== "ended") return;
+  const { space, name, identity } = record.agent;
+  let pointer: ReleasedSeatReference | undefined;
+  try { pointer = readReleasedSeatReference(root, space, name, true); }
+  catch { throw new HeldSeatRecordError(path, "its released runtime reference could not be verified"); }
+  if (pointer?.lifecycleUid === identity.lifecycleUid)
+    throw new HeldSeatRecordError(path, "its released runtime custody is unresolved");
+}
+
 function releasedSeatReferencePath(root: string, space: string, name: string): string {
   return join(root, ".cotal", "seat-records", space, `${name}.runtime-ref`);
+}
+
+/** The names of the seats a default stop released. Only a missing folder means there are none. */
+export function releasedSeatNames(root: string, space: string): string[] {
+  let files: string[];
+  try {
+    files = readdirSync(join(root, ".cotal", "seat-records", space));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  const ending = ".runtime-ref";
+  return files.filter((file) => file.endsWith(ending) && file !== ending).map((file) => file.slice(0, -ending.length)).sort();
 }
 
 export function writeReleasedSeatReference(root: string, space: string, name: string, reference: ReleasedSeatReference): void {
@@ -395,11 +442,15 @@ export function writeReleasedSeatReference(root: string, space: string, name: st
 }
 
 /** Undefined when this manager released no seat under that name. A file that does not parse throws. */
-export function readReleasedSeatReference(root: string, space: string, name: string): ReleasedSeatReference | undefined {
+export function readReleasedSeatReference(root: string, space: string, name: string, requirePrivate = false): ReleasedSeatReference | undefined {
   const path = releasedSeatReferencePath(root, space, name);
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    if (requirePrivate) {
+      const privateText = readOwnedPrivateFile(path, true);
+      if (privateText === undefined) throw new Error(`released seat ${path}: it is not an owner-private regular file`);
+      text = privateText;
+    } else text = readFileSync(path, "utf8");
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
@@ -408,6 +459,13 @@ export function readReleasedSeatReference(root: string, space: string, name: str
   if (!parsed.success)
     throw new Error(`released seat ${path}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
   return parsed.data;
+}
+
+/** Remove only the pointer whose exact custody was proved. Missing or replaced pointers are left alone. */
+export function removeProvedReleasedSeatReference(root: string, space: string, name: string, expected: ReleasedSeatReference): void {
+  const current = readReleasedSeatReference(root, space, name, true);
+  if (current?.lifecycleUid === expected.lifecycleUid && current.kind === expected.kind && current.id === expected.id)
+    rmSync(releasedSeatReferencePath(root, space, name), { force: true });
 }
 
 /** Remove the reference of one incarnation. A reference of another incarnation under the same name is left. */

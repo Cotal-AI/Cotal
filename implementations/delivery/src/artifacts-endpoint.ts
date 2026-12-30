@@ -176,6 +176,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     space: ctx.space,
     admit: (caller, digest, size, begin) => admission.admit(caller, digest, size, begin),
     stores: () => installed,
+    scan: () => installed?.sweepKv.attach,
     fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
     liveLifecycle: (peer, command) => lifecycleWith((p) => ctx.delivery.aclForAlias(p), peer, command),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
@@ -243,7 +244,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
         install: (scope) => {
           const previous = installed;
           installed = set;
-          directInstalled(set, direct);
+          directInstalled(set, direct, ctx.log);
           sweepScope = scope;
           // The binder calls this after the predecessor's handlers drained.
           return () => retireSet(previous, set, stopSweeps.settled);

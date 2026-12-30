@@ -13,6 +13,8 @@
  */
 import { declaredChannelAccess } from "@cotal-ai/core";
 import { MeshAgent } from "../src/agent.js";
+import type { LogicPort } from "../src/agent-port.js";
+import { holdLogicPort } from "../src/agent-port-held.js";
 import { cotalToolSpecs } from "../src/tool-specs.js";
 import type { AgentConfig } from "../src/config.js";
 
@@ -43,16 +45,29 @@ const cfg = {
 const join = cotalToolSpecs(cfg, "smoke").find((s) => s.name === "cotal_join")!;
 
 const calls: string[] = [];
-const agentFor = (result: JoinResult): MeshAgent =>
-  ({
+const agentFor = (
+  result: JoinResult,
+  opts: { mediatedChannels?: boolean; channelRoutingMode?: "legacy" | "isolated"; joinError?: string } = {},
+): MeshAgent => {
+  const port = {
+    read: {
+      mediatedChannels: () => opts.mediatedChannels === true,
+      channelRoutingMode: (): "legacy" | "isolated" | undefined => opts.channelRoutingMode ?? "legacy",
+    },
+  };
+  const agent = {
     connected: true,
     settledChannelAccess: async () => declaredChannelAccess(cfg.allowSubscribe, cfg.allowPublish, "open"),
     joinChannel: async (channel: string) => {
       calls.push(channel);
+      if (opts.joinError !== undefined) throw new Error(opts.joinError);
       return result;
     },
     channelInfo: () => ({ replay: false, registered: false }),
-  }) as unknown as MeshAgent;
+  } as unknown as MeshAgent;
+  holdLogicPort(agent, port as unknown as LogicPort);
+  return agent;
+};
 
 {
   const r = await join.run(agentFor({ joined: true, backfilled: 0, durable: true }), cfg, { channel: "team.>" });
@@ -138,6 +153,32 @@ for (const channel of ["team.>", "team.ci.>", "team.*", "perm.*", "perm.x"]) {
   calls.length = 0;
   await join.run(agentFor({ joined: true, backfilled: 0, durable: true }), cfg, { channel });
   check(`${channel} passes the read ACL and is joined`, calls.length === 1 && calls[0] === channel, calls);
+}
+
+{
+  // Mediated channels enforce channel rights on the server, so cotal_join skips the local read
+  // ACL and surfaces the server's refusal verbatim. The non-mediated twin for "team" is above.
+  calls.length = 0;
+  const r = await join.run(agentFor({ joined: true, backfilled: 0, durable: true }, { mediatedChannels: true }), cfg, { channel: "team" });
+  check(
+    "mediated join to a channel outside the read ACL reaches joinChannel",
+    !r.isError && calls.length === 1 && calls[0] === "team" && !r.text.startsWith("Can't join"),
+    { r, calls },
+  );
+}
+{
+  calls.length = 0;
+  const serverRefusal = "the current channel right does not permit this request";
+  const r = await join.run(
+    agentFor({ joined: false, backfilled: 0, durable: false }, { mediatedChannels: true, joinError: serverRefusal }),
+    cfg,
+    { channel: "team" },
+  );
+  check(
+    "mediated join surfaces the server's refusal verbatim",
+    r.isError === true && calls.length === 1 && calls[0] === "team" && r.text === `Couldn't join #team: ${serverRefusal}`,
+    { r, calls },
+  );
 }
 
 check(

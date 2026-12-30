@@ -62,14 +62,17 @@ export async function takeShowable(agent: Pick<MeshAgent, "inboxPreview" | "take
   }
 }
 
+/** The word to go on, for a prompt that follows a failed turn about `kept` messages the conversation holds. */
+export const goOnNote = (kept: number): string =>
+  "📨 Cotal — an earlier turn stopped on an error before it was finished. " +
+  (kept === 1 ? "The message it was about is already in this conversation, so it is not repeated. " : `The ${kept} messages it was about are already in this conversation, so they are not repeated. `) +
+  "Go on where it stopped.";
+
 /** The inbox part of a prompt: the messages the conversation does not hold yet, and for those it does the word to go on. */
 export function formatUnheld(items: InboxItem[], held: ReadonlySet<string>): string | undefined {
   const fresh = items.filter((item) => !held.has(item.recvKey));
   const kept = items.length - fresh.length;
   const injection = formatInjection(fresh);
   if (!kept) return injection;
-  const goOn = "📨 Cotal — an earlier turn stopped on an error before it was finished. " +
-    (kept === 1 ? "The message it was about is already in this conversation, so it is not repeated. " : `The ${kept} messages it was about are already in this conversation, so they are not repeated. `) +
-    "Go on where it stopped.";
-  return injection ? `${goOn}\n\n${injection}` : goOn;
+  return injection ? `${goOnNote(kept)}\n\n${injection}` : goOnNote(kept);
 }

@@ -1,5 +1,132 @@
 # @cotal-ai/auth
 
+## 0.251.0
+
+### Patch Changes
+
+- 00f18b8: After a Manager restart, `run-submission-status` answers for a workflow start that this Manager accepted before the restart. It used to refuse. When no run status is recorded, the answer is `admitted` and says that it is not known whether the run started or can still start. A repeated `run-start-keyed` is still refused, and the refusal now names `run-submission-status`.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/lang@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- 0a5b394: An agent whose channel access is checked live can use channel tags. Its sign-in names no channel, so the Auth service refused `cotal_tags` on every one. The service now asks the same live decision that serves the agent's channel reads: a grant opens the tags of a channel on the same connection, and the end of the grant closes them. On a host with the dedicated Manager or file entry, an agent that signed in before this update is refused until it signs in again.
+- 033668a: The Auth service now removes the small files it writes at a sign-in, about an hour later. They used to stay in its state folder for good, up to three for each sign-in. The files of grants, started agents and workflows stay as they are.
+- f1e6269: Prepares the next step of changes to who may access what: the storage can now record the start and the end of a membership. No command uses it yet, so nothing changes for you.
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/lang@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- faa92c8: Add groundwork for access rules in the auth service. It is not switched on, and nothing changes for existing spaces. The checks on the local service's folder and socket moved to `@cotal-ai/seat` and are the same.
+- f5876ce: Agent owners and admins who govern an agent can see and decline its live rights requests even when they do not hold the requested rights. Other governing reviewers can decline a request when they hold every requested right. Approving a request still requires authority to give each approved right.
+- 70dd847: Signed-in agents recover their endpoint listing when they retry a failed first connection. The retry uses a fresh connection name so the auth service can issue permissions for that connection.
+- 7fee120: For hosts that enroll agents through the `commit` input of the enrollment door: an agent whose start got no answer starts when you start it again the same way. The repeated start gets the agent that is already enrolled, with the rights it has now. Until now the door refused it with `replay unresolved`, and the name could not be used on that Manager. A repeat on a connection that takes access changes live is still refused.
+- 5d99189: Service endpoints registered through the sign-in service's API can submit more command schemas in one cluster. The sign-in service checks that the broker credential for the submitted artifacts fits before it compiles the contract or asks for approval. A sign-in service from an earlier release still refuses such a registration, so update the service first.
+- 58a3c03: A workflow run attempt for a run that has no admission record is refused again with a sentence that names the run and says it has no admission record. When the record or its revocation marker cannot be read, the refusal names the run and no longer speaks of a cancel request.
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/workspace@0.250.1
+  - @cotal-ai/lang@0.250.1
+
+## 0.250.0
+
+### Minor Changes
+
+- 7bee8f6: A team's agents no longer keep a file permission that the person who started the team has lost. When a Manager starts such an agent again from the saved team, it reads that person's grant again, and the agent gets no more than the grant still holds. After the grant ended or was replaced, or when it cannot be read, the agent starts without files and the Manager's log says why. A permission that the team file or a persona lists stays, and running agents keep what they have. An auth provider's `actorGrant` now also returns `lifecycleUid`. Without it, a team's agents get no file permission on a mesh with its own sign-in.
+
+### Patch Changes
+
+- 06267e9: Hosts can now repair a person's saved grant that can't pass on channel tag edits to the agents that person starts, for example after a crash or a restore. `confirmGrantOccurrence` from `@cotal-ai/auth` writes the same grant again when that is needed and changes no access. `widenInteractiveGrant` now stops with an error when it can't read what it has to keep, instead of telling the host to start over. Changing a grant and revoking it now also work when the old record of the grant can't be removed.
+- 5856dd2: Refused starts of a helper now say what is wrong. When the agent that asked lost a right while the start was under way, the answer is "permission denied" and names the right, and no longer says that the outcome is unknown. When a connected chat asks for a name that is taken, the answer says who has the name and asks for another one. A name held by an agent of another Manager is refused with the advice to stop that agent where it was started, or to choose another name.
+- e1515b3: Managed agents can reconnect and keep their channel access and other valid grants when a parent loses an endpoint grant. Access through the stale grant stays revoked until the agent gets a new grant backed by current parent grants. Unreadable policies still refuse the connection.
+- e1ce8a0: An agent whose start got no answer from the space's sign-in service starts when you start it again the same way. This does not yet cover a start on a connection that takes access changes live; there a repeat is still refused. Until now a repeat under a new start was refused with `The enrollment does not match the admitted child handoff`, although the error said to repeat it, and the name could not be used on that Manager. An enrollment that names a start request of another owner is refused before it takes that request, so the request can still enroll its own agent.
+- 99a59f6: Prepares the storage of access changes so that there is always room left to end a membership. No command uses it yet, so nothing changes for you.
+- 94fdeca: A computer checks with the sign-in service before it reads or changes an agent's skills for its owner. When that service was slow or away, the owner was told that they have no permission. The request is now refused as `unavailable`, with a sentence that says the check could not be made and to try again. A refusal by the service itself stays `permission-denied`.
+- 95d4990: Hosts can now give a person more access without ending the channel tag edits of the agents that person started. `widenInteractiveGrant` from `@cotal-ai/auth` keeps the grant's identity and refuses anything that also takes access away.
+- Updated dependencies [85cac7c]
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [0f56794]
+- Updated dependencies [5d80926]
+- Updated dependencies [5462b97]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+- Updated dependencies [46241db]
+  - @cotal-ai/workspace@0.250.0
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/lang@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/lang@0.249.2
+  - @cotal-ai/workspace@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/lang@0.249.1
+  - @cotal-ai/workspace@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Let an admitted agent send and open files on its existing connection after a live grant change.
+  
+  A channel file send can check its current post right through Delivery before uploading, even when the standing channel ACL does not allow the post.
+- f7bb81d: Allow a configured Manager to check live start rights for agents and workflows on the caller's existing connection. Current restrictions also govern workflow helper enrollment and cancellation. An agent keeps the ability to answer a pause addressed to its seat and despawn its own helpers.
+- f7bb81d: Auth can record and verify live rights for one running lifecycle. It uses the same revisioned ledger for a direct edit and a person's decision on an ask.
+- f7bb81d: Hosted Managers with current-grant checks enabled now require a saved grant for hand-made agent credentials on checked commands.
+  
+  Ask the space operator for a grant and sign in again, or use a managed agent started by the Manager. Existing operator instruments retain their independent workflow authority.
+  
+  Removing an agent or a person no longer ends a workflow they started. Cancel the workflow.
+
+### Patch Changes
+
+- 503adb9: A computer's report to its account now carries two codes, so that the account can show the Cotal installations of one machine together. They are made from the system's machine ID and the account. They don't reveal the ID, differ for every account and grant nothing.
+- e71b0bf: An agent whose starter no longer holds the rights it passed on is refused at its next connect. In 0.248.0 and earlier only the renewal of its sign-in was refused, unless plugin channels were on.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/workspace@0.249.0
+  - @cotal-ai/lang@0.249.0
+
 ## 0.248.0
 
 ### Minor Changes

@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, rmSync, statSync } from "node:fs";
@@ -6,9 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireLock, epRequestSubject, mintLifecycleUid } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
 import { grantActor } from "../src/ledger.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const [mode, dir, uid] = process.argv.slice(2);
 const owner = `u_${"a".repeat(26)}`;
 const query = (uid: string) => {
@@ -66,4 +69,5 @@ if (mode === "reader") {
     await ended;
     rmSync(root, { recursive: true, force: true });
   }
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 }

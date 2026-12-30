@@ -159,16 +159,7 @@ function assertPointerSession(seat: SeatRestoreRequest, pointer: SeatCheckpointF
 
 /** Stage one seat: everything up to and including the extraction, inside `<cwd>.incoming` alone. */
 function stageSeat(seat: SeatRestoreRequest, staging: string, workspaceControl: string): void {
-  // Promotion moves the entire cwd, including the live control directory of a workspace inside it.
-  // Resolve the cwd's parent, not its final entry: rename moves a final symlink, not its target.
   const cwd = resolve(seat.cwd);
-  const nested = relative(join(canonicalRoot(dirname(cwd)), basename(cwd)), workspaceControl);
-  const direct = join(cwd, ".cotal");
-  const control = existsSync(direct) ? direct
-    : !isAbsolute(nested) && nested !== ".." && !nested.startsWith(`..${sep}`) && existsSync(workspaceControl)
-      ? workspaceControl : undefined;
-  if (control)
-    throw new SeatRestoreError(`seat ${seat.name}: ${cwd} holds a control directory at ${control}, and a checkpoint never carries one, so promoting the restored tree over it would move this destination's live trust material and maintenance state aside; give the seat a working tree that is not a workspace root and does not contain this workspace, then resume`);
   // The digests again, over the files as they are NOW. Gate 1 ran before custody moved; a
   // checkpoint that changed between the gate and the bytes being applied is not the admitted one.
   try {
@@ -189,6 +180,15 @@ function stageSeat(seat: SeatRestoreRequest, staging: string, workspaceControl: 
     assertFolderPresent(seat, cwd);
     return;
   }
+  // Promotion moves the entire cwd, including the live control directory of a workspace inside it.
+  // Resolve the cwd's parent, not its final entry: rename moves a final symlink, not its target.
+  const nested = relative(join(canonicalRoot(dirname(cwd)), basename(cwd)), workspaceControl);
+  const direct = join(cwd, ".cotal");
+  const control = existsSync(direct) ? direct
+    : !isAbsolute(nested) && nested !== ".." && !nested.startsWith(`..${sep}`) && existsSync(workspaceControl)
+      ? workspaceControl : undefined;
+  if (control)
+    throw new SeatRestoreError(`seat ${seat.name}: ${cwd} holds a control directory at ${control}, and a checkpoint never carries one, so promoting the restored tree over it would move this destination's live trust material and maintenance state aside; give the seat a working tree that is not a workspace root and does not contain this workspace, then resume`);
   const parent = dirname(staging);
   mkdirSync(parent, { recursive: true });
   run("git", ["clone", "--quiet", join(seat.directory, repository.bundle.path), staging], parent, seat.name, "cloning the bundle");

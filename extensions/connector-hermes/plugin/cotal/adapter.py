@@ -95,6 +95,8 @@ class CotalAdapter(BasePlatformAdapter):
         # its processing completes, so the id is not reused. The sidecar starts the owner's next
         # turn only while this is empty (``busy``).
         self._busy: dict[int, tuple[Any, Optional[str]]] = {}
+        # id(event) -> the sidecar's id of a turn the gateway took from it and has not finished.
+        self._turns: dict[int, str] = {}
         # How many operator turns the gateway has started, so a live fork read can tell that none
         # started and finished while it read.
         self._operator_turns = 0
@@ -274,6 +276,8 @@ class CotalAdapter(BasePlatformAdapter):
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         """The gateway began processing a message: a turn starts (journal.py)."""
+        if (self._busy.get(id(event)) or (None, None))[1]:
+            return  # a turn it had set aside (_set_aside), whose start is written
         if getattr(event.source, "chat_id", None) == OPERATOR_CHAT:
             self._operator_turns += 1
             journal.operator_turn_started()
@@ -286,6 +290,8 @@ class CotalAdapter(BasePlatformAdapter):
     async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
         """The gateway finished a message, however it ended, its reply delivered or not. The journal
         is written before the busy count, which can end the turn's presence (src/hermes-hooks.ts)."""
+        if id(event) in self._turns and self._set_aside(event):
+            return
         entry = self._busy.pop(id(event), None)
         key = entry[1] if entry else None
         ended = str(getattr(outcome, "value", outcome))
@@ -293,13 +299,23 @@ class CotalAdapter(BasePlatformAdapter):
         streams.turn_done(self._client, chat_id)
         clarify.turn_done(self._client, chat_id)
         operator = chat_id == OPERATOR_CHAT
+        turn = self._turns.pop(id(event), None)
+        session = journal.operator_session() if turn else None
         wake = operator and journal.operator_done(ended)
         if key and journal.processing_done(key, ended):
             wake = True
         if wake:
             await asyncio.to_thread(hooks.journal_wake)
+        if turn:
+            self._client.turn_done(turn, ended, session)
         # Hermes has persisted this turn before calling the processing completion hook.
         self._client.busy(len(self._busy), checkpoints_changed=entry is not None and operator and ended == "success")
+
+    def _set_aside(self, event: MessageEvent) -> bool:
+        """Whether the gateway, still starting, put ``event`` aside. It reports such a message as
+        processed at once, and processes the same event again when it is up."""
+        queue = getattr(getattr(self, "gateway_runner", None), "_startup_restore_queue", None)
+        return any(waiting is event for waiting in queue or ())
 
     def _set_busy(self, event: MessageEvent, key: Optional[str]) -> None:
         self._busy[id(event)] = (event.source, key)
@@ -337,7 +353,7 @@ class CotalAdapter(BasePlatformAdapter):
             self._client.turn_taken(turn_id, "the gateway is not running")
             return
         images = frame.get("images") if isinstance(frame.get("images"), list) else []
-        fut = asyncio.run_coroutine_threadsafe(self._inject_turn(str(frame.get("text") or ""), images), loop)
+        fut = asyncio.run_coroutine_threadsafe(self._inject_turn(str(frame.get("text") or ""), images, turn_id), loop)
         fut.add_done_callback(lambda f: self._turn_done(turn_id, f))
 
     def _turn_done(self, turn_id: str, fut: Any) -> None:
@@ -364,7 +380,7 @@ class CotalAdapter(BasePlatformAdapter):
             return {}
         return skills.listed(self._operator_source())
 
-    async def _inject_turn(self, text: str, images: list) -> None:
+    async def _inject_turn(self, text: str, images: list, turn_id: str = "") -> None:
         # The base adapter drops a message it has no handler for yet, and a dropped turn would hold
         # the seat busy for good.
         if not self._message_handler:
@@ -392,10 +408,12 @@ class CotalAdapter(BasePlatformAdapter):
         # Busy from here, so the sidecar holds the next turn until this one is done.
         if fork:
             self._prepare_skill_prompts()
+        self._turns[id(event)] = turn_id
         self._set_busy(event, None)
         try:
             await self.handle_message(event)
         except BaseException:
+            self._turns.pop(id(event), None)
             self._busy.pop(id(event), None)
             self._client.busy(len(self._busy))
             raise

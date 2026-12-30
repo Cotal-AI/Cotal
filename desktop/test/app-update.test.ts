@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
+import { updateNeedsDownload, updateWentBack, appUpdateNotice, appUpdateSummary, linuxNeedsCheckAgain, appliedUpdateProgress, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "../src/app-update";
 
 /** The reason a released service sends while it never activates the installed version, read from where it is written. */
-const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
+const STUCK_SERVICE_REASON = JSON.parse(/if \(!owned\(\)\) throw new Error\(("(?:[^"\\]|\\.)*")\)/.exec(readFileSync(new URL("../../bin/daemon/command.ts", import.meta.url), "utf8"))![1]!) as string;
 
 test("a current phase without a check time claims no latest version, whatever the preference, and keeps the unreadable guidance", () => {
   assert.equal(appUpdateSummary({ phase: "current" }, true), "Latest version unknown.");
@@ -42,6 +42,23 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] }), "Checking agent apps…");
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
+});
+
+test("an update is over on a computer where no agent app is ready, because no update brings one back", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
+  const frame = (manager: Record<string, unknown>) => ({
+    state: "ready", version: "0.164.9", agents: [],
+    managers: [{ space: "team", hostingIntent: true, instanceId: "team-1", state: "answering", ...manager }],
+    account: { mode: "account", spaces: [{ space: "team", desired: true, observed: "connected" }] },
+  });
+  const none: [string, unknown[]][] = [["none is installed", []], ["the one that is known isn't installed", [{ agent: "claude", state: "unavailable" }]], ["the one that is installed couldn't be made ready", [{ agent: "claude", state: "unavailable", reason: "setup failed: no answer" }]]];
+  for (const [name, connectors] of none) {
+    assert.equal(appliedUpdateProgress(receipt, frame({ connectors })), undefined, name);
+    assert.equal(appliedUpdateSummary(receipt, "0.164.9", frame({ connectors })), "Updated to Cotal 0.164.9.", name);
+  }
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...frame({ connectors: [] }), managers: [{ state: "answering", connectors: [] }], account: undefined }), "Updated to Cotal 0.164.9.", "where no account lists the space");
+  for (const [name, manager] of [["the agent host still starts", { state: "starting" }], ["it hasn't said which apps it found", {}]] as const)
+    assert.equal(appliedUpdateProgress(receipt, frame(manager))?.text, "Starting team…", name);
 });
 
 test("a space whose broker cannot be reached is offline after an update, not a step the update waits on", () => {
@@ -129,6 +146,17 @@ test("code 23 readiness and continuity loss are distinct outcomes", () => {
   }
   const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
   assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Updated to Cotal 0.164.9.");
+});
+
+test("a version that setup took back is named with the one that runs again", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 26: The update to Cotal 0.164.9 did not work, so Cotal 0.164.8 is installed again and its background service is running. What happened: Its background service ended twice right after its start." };
+  assert.equal(updateWentBack(receipt), true);
+  const row = appliedUpdateSummary(receipt, "0.164.8", undefined)!;
+  assert.equal(row, "The update to Cotal 0.164.9 didn't work, so Cotal went back to 0.164.8.");
+  assert.equal(forTerminal(row), false);
+  assert.deepEqual([{ ...receipt, phase: "installed" as const }, { ...receipt, reason: "Setup code 25: x" }, undefined].map(updateWentBack), [false, false, false]);
+  // Trying that version again is one press. A newer one is downloaded first, as always.
+  assert.deepEqual(["0.164.9", "0.165.0"].map(version => updateNeedsDownload({ phase: "available", version }, receipt)), [false, true]);
 });
 
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {
@@ -689,6 +717,11 @@ test("Linux closed request words map by initiating action with no raw word or En
   assert.notEqual(mapRequest("request-unconfirmed", "install"), resultSentence("unconfirmed"), "unknown start stays distinct from unknown finish");
   assert.equal(mapRequest("request-unconfirmed", "switch"), "Cotal couldn’t confirm whether automatic updates are on.");
   assert.equal(mapRequest("request-unconfirmed", "check"), "Cotal couldn’t check for updates.");
+  assert.ok(resultWords.requestWords.includes("request-refused"));
+  assert.equal(mapRequest("request-refused", "install"), "The update didn’t start. If the system asks for a password, it needs an administrator’s.");
+  assert.equal(mapRequest("request-refused", "switch"), "This change to automatic updates didn’t start. If the system asks for a password, it needs an administrator’s.");
+  for (const action of ["install", "switch"] as const) assert.doesNotMatch(mapRequest("request-refused", action), /because|approve|chang(ed|ing)/, "a start beside another run ends the same way, so neither a cause nor what changed is named");
+  assert.equal(mapRequest("request-refused", "check"), "Cotal couldn’t check for updates.");
   for (const unmapped of ["denied", "Permission denied", "Authentication failed", "", null, undefined, new Error("polkit denied")]) {
     const installText = mapRequest(unmapped, "install");
     assert.equal(installText, "Cotal couldn’t confirm whether the update started.", String(unmapped));

@@ -125,6 +125,8 @@ interface AccountPollContext {
   failures: number;
   retryAt: number;
   reading?: AccountRead;
+  /** The host has the question who is looking at this computer's vitals. */
+  watch?: boolean;
 }
 
 interface AccountPollHooks {
@@ -218,6 +220,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   validateCatalogSnapshot(snapshot, account);
   acceptDesiredSpaces(snapshot, machineId);
   context.bindingRevisions = snapshot.bindingRevisions;
+  context.watch = snapshot.watch === true;
   hooks.finishRetry(context);
   state.mode = "account"; delete state.message; state.desiredRevision = Number(snapshot.revision);
   // The earlier list's tag goes with it. The new list gets its own only once it is applied.

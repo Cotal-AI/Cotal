@@ -77,6 +77,9 @@ export function findings(steps: readonly PlanStep[], name = asIs): string[] {
   }))];
 }
 
+/** What the top of Home says and offers. */
+interface HomeSays { readonly working: boolean; readonly connectors: boolean; readonly signIn?: boolean }
+
 /** Something else changes the service now, so nothing could be checked. The check says what it waits for, and nothing is wrong yet. */
 export function waitsFor({ steps }: Plan): string | undefined {
   const checks = steps.filter(step => step.step !== "cotal-home" && step.step !== "folder-permissions");
@@ -85,13 +88,14 @@ export function waitsFor({ steps }: Plan): string | undefined {
 
 /** Whether Home says all of this in its place already, each with a button of its own: a space's row, the sign-in, the connectors and a
  *  service that doesn't run at the top, the row of an older service. Another copy of Cotal that runs a service which works is the person's
- *  choice, and no trouble. */
-const saidOnHome = ({ steps }: Plan, { working, connectors }: { working: boolean; connectors: boolean }): boolean => steps.every(step => ["ok", "unchecked"].includes(step.outcome)
+ *  choice, and no trouble. The sign-in at the top sets up the service too. */
+const saidOnHome = ({ steps }: Plan, { working, connectors, signIn }: HomeSays): boolean => steps.every(step => ["ok", "unchecked"].includes(step.outcome)
+  || signIn && called(step).label === SET_UP
   || [...IN_SPACES, "account", "agent-apps", "service-running"].includes(step.step) || connectors && step.step === "connectors"
   || working && step.consent === "takeover" && !step.resumesMove);
 
 /** Whether what was found has its card on Home, or the page says it already. A question that is open always has it. */
-export const cardOnHome = (found: { readonly plan: Plan; readonly asking: boolean; readonly waits?: true }, at: { working: boolean; connectors: boolean }): boolean =>
+export const cardOnHome = (found: { readonly plan: Plan; readonly asking: boolean; readonly waits?: true }, at: HomeSays): boolean =>
   found.asking || !(found.waits ? at.working && !folderStep(found.plan) : saidOnHome(found.plan, at));
 
 /** `doing` is what the row says while the change runs, and `confirm` is what the question's own button says where it is another word. */
@@ -102,6 +106,7 @@ export const folderAction = (platform?: string) => platform === "win32"
   ? { label: "Fix folder permissions", doing: "Limiting access…", confirm: "Limit access" }
   : { label: "Fix folder permissions", doing: "Removing write access…", confirm: "Remove write access" };
 
+const SET_UP = "Set up background service";
 function called(step: PlanStep): { label: string; doing: string; confirm?: string } {
   const say = (label: string, doing: string) => ({ label, doing });
   switch (step.consent) {
@@ -118,7 +123,7 @@ function called(step: PlanStep): { label: string; doing: string; confirm?: strin
     case "agent-apps": case "connectors": return say("Set up agent apps again", "Setting up agent apps…");
     case "sign-out-cleanup": return say("Finish signing out", "Finishing the sign-out…");
   }
-  if (/set up|Setup/.test(`${step.change ?? ""} ${step.found}`)) return say("Set up background service", "Setting up the background service…");
+  if (/set up|Setup/.test(`${step.change ?? ""} ${step.found}`)) return say(SET_UP, "Setting up the background service…");
   return step.step === "service-owner" ? say("Restore the service record", "Restoring the service record…") : say("Finish it", "Finishing…");
 }
 

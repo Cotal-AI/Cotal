@@ -45,9 +45,12 @@ import { serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } 
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { type OwnUpdateManager } from "../lib/update-managers.js";
+import { desktopRuntimeRoot } from "./update-desktop-app.js";
 import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
+import { unusableTempFolder } from "./update-services.js";
+import { listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine } from "./update-stay.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
@@ -60,10 +63,29 @@ import { verifyGlobalEntry } from "./update-process.js";
 
 /** How long one sign-in is used. It lasts five minutes, and the longest request below may take two of them. */
 const SIGN_IN_USED_MS = 120_000;
+const LONGEST_REQUEST_MS = 120_000;
+/** How long the new Manager may take to bring the agents back. It starts them one after the other. */
+const RESUME_MS = 600_000;
 
 /** A sign-in for this one Manager. */
 const signIn = (manager: OwnUpdateManager): Promise<ControlTarget> =>
   resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
+
+type AskManager = (command: Parameters<typeof askManager>[3], args: Parameters<typeof askManager>[4], timeoutMs: number) => Promise<ManagerReply>;
+
+/** Ask this Manager over longer than one sign-in lasts, which is renewed on the way. When that fails, the present one
+ *  is used and the next request tries again. */
+function askerFor(manager: OwnUpdateManager, first: ControlTarget, pin: Parameters<typeof askManager>[8]): AskManager {
+  let signedIn = first;
+  let signedInAt = Date.now();
+  return async (command, args, timeoutMs) => {
+    if (Date.now() - signedInAt >= SIGN_IN_USED_MS) {
+      const renewed = await signIn(manager).catch(() => undefined);
+      if (renewed) [signedIn, signedInAt] = [renewed, Date.now()];
+    }
+    return await askManager(cliControl, signedIn.space, signedIn.server, command, args, signedIn.auth, "owner", timeoutMs, pin);
+  };
+}
 
 /** Whether at least one same-home local legacy Manager is registered and eligible for CLI cutover. */
 export async function hasEligibleLocalLegacyCutover(target: Record<string, unknown>): Promise<boolean> {
@@ -80,6 +102,41 @@ export async function hasEligibleLocalLegacyCutover(target: Record<string, unkno
     return true;
   }
   return false;
+}
+
+/** The Managers a person was told about before the connectors were updated. Each gets an answer later. */
+const announced = new Set<string>();
+
+/** A Manager this update has to move, as it answered. `silent` when it gave no answer, `current` when it
+ *  has the version already, undefined when it is held elsewhere. */
+async function managerToMove(
+  manager: OwnUpdateManager,
+  targetVersion: string,
+): Promise<{ controlTarget: ControlTarget; oldVersion: string; sourceEpoch: number | undefined } | "silent" | "current" | undefined> {
+  const controlTarget = await signIn(manager);
+  const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+  if (!reply.ok) return "silent";
+  const status = (reply.data ?? {}) as { version?: unknown; custody?: unknown };
+  const oldVersion = typeof status.version === "string" ? status.version : "unknown";
+  if (oldVersion === targetVersion) return "current";
+  if (status.custody === "custodied") return undefined;
+  return { controlTarget, oldVersion, sourceEpoch: reply.managerEpoch };
+}
+
+/** Why a person needs no restart command for this Manager before the update goes on. `answered-later`:
+ *  {@link cutoverLocalLegacyManagers} is going to move it or say why it stays. `current`: it has the
+ *  version already. Undefined when neither is known. */
+export async function noRestartNeededYet(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string): Promise<"answered-later" | "current" | undefined> {
+  try {
+    if (!await hasEligibleLocalLegacyCutover(target)) return undefined;
+    const own = (await selectUpdateManagers(target)).managers;
+    if (!own.some(m => m.instanceId === manager.instanceId)) return undefined;
+    const found = await managerToMove(manager, targetVersion);
+    if (!found || found === "silent") return undefined;
+    if (found === "current") return found;
+    announced.add(manager.instanceId);
+    return "answered-later";
+  } catch { return undefined; }
 }
 
 function isOwnedLoopbackBroker(root: string, space: string, servers: string): boolean {
@@ -206,6 +263,12 @@ function parseSeatsFromPs(data: unknown): LocalLegacyCutoverSeat[] {
   return seats;
 }
 
+/** The names in a Manager's prepared inventory, or undefined when it does not list them. */
+function inventoryAgents(inventory: unknown): string[] | undefined {
+  const agents = (inventory as { agents?: unknown } | null | undefined)?.agents;
+  return Array.isArray(agents) ? agents.map((agent: { name?: unknown } | null) => String(agent?.name)) : undefined;
+}
+
 async function stopControllerManager(
   space: string,
   attemptId: string,
@@ -319,24 +382,24 @@ export function buildLiveCutoverDeps(
   stackKind: "controller" | "pidfile",
   spaceAuth: SpaceAuth | undefined,
   sourceEpoch: number,
+  longestRequestMs = LONGEST_REQUEST_MS,
 ): LocalLegacyCutoverDeps {
   const pin = { instanceId: manager.instanceId };
   const candidatePin = { instanceId: manager.instanceId, minEpoch: sourceEpoch + 1 };
   let preparedInventory: unknown;
   let stoppedInstanceName: string | undefined;
   let durableCommitToken: string | undefined;
-  let candidate: { target: ControlTarget; epoch: number } | undefined;
-  let signedIn = controlTarget;
-  let signedInAt = Date.now();
-  /** Ask the source Manager. The wait for busy agents can take ten minutes, so the sign-in is renewed on the way.
-   *  When that fails, the present one is used and the next request tries again. */
-  const ask = async (command: Parameters<typeof askManager>[3], args: Parameters<typeof askManager>[4], timeoutMs: number): Promise<ManagerReply> => {
-    if (Date.now() - signedInAt >= SIGN_IN_USED_MS) {
-      const renewed = await signIn(manager).catch(() => undefined);
-      if (renewed) [signedIn, signedInAt] = [renewed, Date.now()];
+  let candidate: { ask: AskManager; epoch: number } | undefined;
+  /** The new Manager, once it answers. */
+  const candidateManager = async (): Promise<{ ask: AskManager; epoch: number }> => {
+    if (!candidate) {
+      const { target, epoch } = await waitForCandidateManagerReady(manager, sourceEpoch);
+      candidate = { ask: askerFor(manager, target, candidatePin), epoch };
     }
-    return await askManager(cliControl, signedIn.space, signedIn.server, command, args, signedIn.auth, "owner", timeoutMs, pin);
+    return candidate;
   };
+  /** The wait for busy agents can take ten minutes. */
+  const ask = askerFor(manager, controlTarget, pin);
 
   return {
     openHoldLoop: async (opts) => (
@@ -386,14 +449,15 @@ export function buildLiveCutoverDeps(
       const res = await ask("preparePreservation", { attemptId }, 10_000);
       if (!res.ok) return { ok: false, reason: "prepare-preservation-refused" };
       preparedInventory = (res.data as { inventory?: unknown } | undefined)?.inventory;
-      return { ok: true };
+      const agents = inventoryAgents(preparedInventory);
+      return agents ? { ok: true, agents } : { ok: false, reason: "prepared-agents-unreadable" };
     },
     abortPreservation: async (attemptId) => {
       const reply = await ask("abortPreservation", { attemptId }, 10_000).catch(() => undefined);
       return reply?.ok === true || (reply?.answered === true && reply.error === `preservation attempt ${attemptId} is not the active manager attempt`);
     },
     commitPreservation: async (attemptId) => {
-      const res = await ask("commitPreservation", { attemptId }, 120_000);
+      const res = await ask("commitPreservation", { attemptId }, longestRequestMs);
       if (!res.ok) return { ok: false, reason: "commit-preservation-refused" };
       const body = res.data as { state?: unknown; failures?: unknown[] } | undefined;
       if (body?.state !== "preserved" || (body.failures?.length ?? 0) !== 0) {
@@ -430,9 +494,14 @@ export function buildLiveCutoverDeps(
       }
     },
     resumeCandidate: async (attemptId) => {
-      candidate = await waitForCandidateManagerReady(manager, sourceEpoch);
-      const res = await askManager(cliControl, candidate.target.space, candidate.target.server, "resumePreserved", { attemptId, inventory: preparedInventory }, candidate.target.auth, "owner", 600_000, candidatePin);
-      verifyAttemptReply(res, manager.instanceId, candidate.epoch, attemptId, "resume-preserved");
+      candidate = undefined;
+      const { ask, epoch } = await candidateManager();
+      const deadline = Date.now() + RESUME_MS;
+      // The resume goes on when a request for it runs out of time, and the next one joins it. So no request outlasts its sign-in.
+      let res: ManagerReply;
+      do res = await ask("resumePreserved", { attemptId, inventory: preparedInventory }, longestRequestMs);
+      while (res.unanswered && res.code === "deadline-exceeded" && Date.now() < deadline);
+      verifyAttemptReply(res, manager.instanceId, epoch, attemptId, "resume-preserved");
       const agents = Array.isArray((res.data as { agents?: unknown } | undefined)?.agents)
         ? ((res.data as { agents: Record<string, unknown>[] }).agents)
         : [];
@@ -442,18 +511,16 @@ export function buildLiveCutoverDeps(
       };
     },
     commitResume: async (attemptId) => {
-      const active = candidate ?? await waitForCandidateManagerReady(manager, sourceEpoch);
-      candidate = active;
-      const res = await askManager(cliControl, active.target.space, active.target.server, "commitResume", { attemptId }, active.target.auth, "owner", 40_000, candidatePin);
-      verifyAttemptReply(res, manager.instanceId, active.epoch, attemptId, "commit-resume");
+      const { ask, epoch } = await candidateManager();
+      const res = await ask("commitResume", { attemptId }, 40_000);
+      verifyAttemptReply(res, manager.instanceId, epoch, attemptId, "commit-resume");
       const token = (res.data as { durableCommitToken?: unknown } | undefined)?.durableCommitToken;
       if (typeof token === "string" && token.length > 0) durableCommitToken = token;
     },
     finalizeResume: async (attemptId) => {
-      const active = candidate ?? await waitForCandidateManagerReady(manager, sourceEpoch);
-      const args = durableCommitToken ? { attemptId, durableCommitToken } : { attemptId };
-      const res = await askManager(cliControl, active.target.space, active.target.server, "finalizeResume", args, active.target.auth, "owner", 40_000, candidatePin);
-      verifyAttemptReply(res, manager.instanceId, active.epoch, attemptId, "finalize-resume");
+      const { ask, epoch } = await candidateManager();
+      const res = await ask("finalizeResume", durableCommitToken ? { attemptId, durableCommitToken } : { attemptId }, 40_000);
+      verifyAttemptReply(res, manager.instanceId, epoch, attemptId, "finalize-resume");
     },
   };
 }
@@ -462,33 +529,57 @@ export function buildLiveCutoverDeps(
 export async function cutoverLocalLegacyManagers(
   target: Record<string, unknown>,
   targetVersion: string,
-): Promise<{ ok: boolean; userLines: string[] }> {
+): Promise<{ ok: boolean; stayed: boolean; userLines: string[] }> {
   const userLines: string[] = [];
   // An interrupted cut reached the call that stops the source Manager and did not finish the move.
   // Whether that Manager died is not known here, which is why the cut reports no state it did not
-  // observe, and why the update is not a success whatever else it did. Every other outcome keeps the
-  // result this function had.
+  // observe, and why the update is not a success whatever else it did.
   let ok = true;
+  // A Manager left on its earlier version. Nothing failed, but the update a person asked for is not
+  // finished.
+  let stayed = false;
   const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
-    const controlTarget = await signIn(manager);
-    const pin = { instanceId: manager.instanceId };
-    const statusRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, pin);
-    if (!statusRes.ok) continue;
-    const statusData = (statusRes.data ?? {}) as { version?: unknown; custody?: unknown };
-    const oldVersion = typeof statusData.version === "string" ? statusData.version : "unknown";
-    const custody = statusData.custody === "custodied" ? "custodied" : "legacy";
-    if (oldVersion === targetVersion || custody === "custodied") continue;
-    const sourceEpoch = statusRes.managerEpoch;
+    const told = announced.has(manager.instanceId);
+    const found = await managerToMove(manager, targetVersion).catch((error: unknown) => {
+      if (told) return "silent" as const;
+      throw error;
+    });
+    if (found === "silent" && told) {
+      userLines.push(silentManagerLine(manager));
+      stayed = true;
+      continue;
+    }
+    if (!found || typeof found === "string") continue;
+    const { controlTarget, oldVersion, sourceEpoch } = found;
+    const temp = unusableTempFolder();
+    if (temp) {
+      userLines.push(`${legacyStayLine(manager.space, oldVersion)} ${temp.problem}. ${temp.remedy}`);
+      stayed = true;
+      continue;
+    }
     if (typeof sourceEpoch !== "number" || !Number.isInteger(sourceEpoch) || sourceEpoch < 0) {
       userLines.push(legacyStayLine(manager.space, oldVersion));
+      stayed = true;
       continue;
     }
 
-    const psRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "ps", undefined, controlTarget.auth, "owner", 10_000, pin);
-    const seats = psRes.ok ? parseSeatsFromPs(psRes.data) : [];
+    const psRes = await askManager(cliControl, controlTarget.space, controlTarget.server, "ps", undefined, controlTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
     const mesh = findMesh(manager.space);
     const remoteAuthority = mesh?.mode === "user" && mesh.userAuth?.remote === true;
+    // Decided here, before the Manager is asked to prepare anything: no running agent is stopped or
+    // waited for.
+    const agents = psRes.ok ? listedAgents(psRes.data) : undefined;
+    if (!agents || agents.running.length > 0) {
+      const staying = {
+        space: manager.space, root: manager.root, oldVersion, targetVersion,
+        stack: managerStack(manager), localKey: mesh?.mode === "auth", packaged: desktopRuntimeRoot() !== undefined,
+      };
+      userLines.push(...(agents ? runningAgentsLines(staying, agents.running) : [uncheckedAgentsLine(staying)]));
+      stayed = true;
+      continue;
+    }
+    const seats = parseSeatsFromPs(agents.ended);
     const spaceAuth = remoteAuthority ? undefined : loadSpaceAuth(authDir(manager.root), manager.space);
     const mode: "auth" | "open" | "user" = remoteAuthority ? "user" : spaceAuth ? "auth" : "open";
     const stackKind = serviceInstances(manager.space, STACK_DEFINITION.manager).length > 0 ? "controller" : "pidfile";
@@ -503,7 +594,7 @@ export async function cutoverLocalLegacyManagers(
       servers: manager.server,
       mode,
       ...(spaceAuth ? { auth: spaceAuth } : {}),
-      custody,
+      custody: "legacy",
       remoteAuthority,
       oldVersion,
       targetVersion,
@@ -517,6 +608,7 @@ export async function cutoverLocalLegacyManagers(
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
     if (outcome.kind === "interrupted") ok = false;
+    if (outcome.kind === "stayed") stayed = true;
   }
-  return { ok, userLines };
+  return { ok, stayed, userLines };
 }

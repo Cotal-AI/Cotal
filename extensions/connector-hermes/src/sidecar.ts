@@ -101,10 +101,11 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
   writeFileSync(toolsFile, JSON.stringify(hermesToolDescriptors(config)));
   const controlServer = startControlServer(agent, control, (a, ev) => {
     if (journal) events?.holder.flush(journal);
-    return hermesHookHandle(a, ev);
+    return hermesHookHandle(a, ev, bridge);
   }, { fatalBind: true, onShutdown: windows?.onShutdown ?? opts.onShutdown, ...profile, ...(onForkSource && { onForkSource }) });
   const drain = drainWhileIdle(agent, () => bridge);
   agent.on("command", drain);
+  agent.on("wake", drain); // a workflow's step arrived
   const onIdle = (): void => {
     void gatewayIdle(agent, bridge);
     drain();

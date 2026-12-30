@@ -1,5 +1,5 @@
 import { agentInventory } from "./agents";
-import { launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
+import { appsNeeded, launchReady, networkState, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
 export type LinuxUpdatePolicy = "on" | "off" | "unknown";
 export type LinuxUpdateSchedule = "scheduled" | "not-scheduled" | "unread";
@@ -132,6 +132,13 @@ const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> 
   switch: "Cotal couldn’t confirm whether automatic updates are on.",
   check: "Cotal couldn’t check for updates.",
 };
+/** The system didn't take this start. Mostly nobody entered an administrator's password, but a start during a shutdown, or beside another
+ *  run of the same unit, can end the same way. So the sentence names no cause, and says nothing about what that other run changes. */
+const LINUX_REQUEST_REFUSED: Record<"install" | "switch" | "check", string> = {
+  install: "The update didn’t start. If the system asks for a password, it needs an administrator’s.",
+  switch: "This change to automatic updates didn’t start. If the system asks for a password, it needs an administrator’s.",
+  check: LINUX_REQUEST_UNCONFIRMED.check,
+};
 const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
   scheduled: "Cotal checks for updates automatically.",
   "not-scheduled": "Automatic update checks aren’t scheduled.",
@@ -205,7 +212,7 @@ export function linuxRequestMessage(word: unknown, action: "install" | "switch" 
   if (value === "unsupported:unpackaged") return LINUX_UNPACKAGED_SENTENCE;
   const unsupported = value.startsWith("unsupported:") ? value.slice("unsupported:".length) : "";
   if (LINUX_UNSUPPORTED_REASONS.has(unsupported)) return LINUX_UNSUPPORTED_SENTENCES[unsupported]!;
-  return LINUX_REQUEST_UNCONFIRMED[action];
+  return (value === "request-refused" ? LINUX_REQUEST_REFUSED : LINUX_REQUEST_UNCONFIRMED)[action];
 }
 
 /** An administrator can ask the worker to recover a pause, an unreadable run result, or an unconfirmed run with an unknown pause answer. */
@@ -319,9 +326,14 @@ export function updateStoppedPartway(receipt: AppUpdateReceipt | undefined): boo
   return receipt?.phase === "failed" && /^Setup code 25:/.test(receipt.reason ?? "");
 }
 
+/** The new version's background service didn't come up, so setup put the version before back. */
+export function updateWentBack(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "failed" && /^Setup code 26:/.test(receipt.reason ?? "");
+}
+
 /** Whether the desktop update button downloads the release or starts installing it. */
 export function updateNeedsDownload(app: AppUpdate, receipt: AppUpdateReceipt | undefined): boolean {
-  return app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt);
+  return app.phase === "download-failed" || app.phase === "available" && !updateStillClosing(receipt) && !updateStoppedPartway(receipt) && !(updateWentBack(receipt) && receipt!.target === app.version);
 }
 
 const stoppedPartwaySentence = (target: string): string =>
@@ -353,6 +365,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
   if (updateStoppedPartway(receipt)) return stoppedPartwaySentence(receipt.target);
+  if (updateWentBack(receipt)) return `The update to Cotal ${receipt.target} didn't work, so Cotal went back to ${receipt.from}.`;
   if (receipt.phase === "failed" && (receipt.code === 20 || receipt.code === undefined && /^Setup code 20:/.test(receipt.reason ?? ""))) {
     if (receipt.outcome === "agents-unreadable") return "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.";
     if (receipt.outcome === "agents-not-kept") return `Cotal ${receipt.target} wasn't installed because the update couldn't keep your running agents going. ${automatic === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running."}`;
@@ -382,6 +395,10 @@ const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking long
 
 const UNCONFIRMED = "Cotal couldn't confirm the new version is running.";
 
+const CHANGING = new Set<unknown>(["preparing", "switching", "worker-restarting"]);
+/** The service says that it changes over to the installed version by itself just now. */
+export const changesOver = (status: Record<string, unknown> | undefined): boolean => CHANGING.has((status?.generation as { state?: unknown } | undefined)?.state);
+
 /** Only an explicit phase describes activation. Neither a diagnostic nor an inventory proves continuity. */
 export function activationSummary(status: Record<string, unknown> | undefined, receipt?: AppUpdateReceipt): string | undefined {
   const generation = status?.generation as { state?: unknown } | undefined;
@@ -399,6 +416,9 @@ export function activationSummary(status: Record<string, unknown> | undefined, r
   }
 }
 
+/** The agent host of a space runs again. That no agent app is ready on this computer is no step of the update: the space's own row says it. */
+const runsAgain = (manager: unknown): boolean => launchReady(manager) || appsNeeded(manager)?.word === "Needs you";
+
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed" || continuityLoss(receipt)) return;
   const activation = activationSummary(status, receipt);
@@ -415,7 +435,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   });
   if (failed) return { text: `Couldn't start ${failed}.`, failed: true };
   const unreachable = (space: string) => rows.some(row => row.space === space && networkState(row.observed));
-  const ready = (space: string) => unreachable(space) || managers.some(manager => manager.space === space && launchReady(manager));
+  const ready = (space: string) => unreachable(space) || managers.some(manager => manager.space === space && runsAgain(manager));
   const next = names.find(space => !ready(space));
   if (next) {
     const steps = names.filter(space => !unreachable(space));
@@ -425,7 +445,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   const inventory = agentInventory(status);
   const inUse = (space: string) => names.length === 0 || names.includes(space);
   const outageExplains = (space: string) => unreachable(space) && inventory.starting.includes(space);
-  if (!inventory.available || inventory.unreadable.some(space => inUse(space) && !outageExplains(space)) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
+  if (!inventory.available || inventory.unreadable.some(space => inUse(space) && !outageExplains(space)) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(runsAgain))) return { text: "Checking agent apps…" };
 }
 
 /** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests

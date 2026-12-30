@@ -1,12 +1,20 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActResult, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { NativeTaskRow } from "@cotal-ai/core";
+import type { ClaudeBackground } from "./session-gate.js";
 import { record } from "./structured-transport.js";
 
 const MAX_TASKS = 256;
 const boundedId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 128;
 const rowId = (salt: Buffer, task: string, run: unknown): string =>
   createHmac("sha256", salt).update(JSON.stringify([task, run])).digest("base64url");
+
+const SCHEDULES = new Set(["CronCreate", "ScheduleWakeup"]);
+/** Whether Claude asks for a scheduled wake-up in this frame. */
+function schedules(frame: Record<string, unknown>): boolean {
+  const content = frame.type === "assistant" ? record(frame.message)?.content : undefined;
+  return Array.isArray(content) && content.some((part) => part?.type === "tool_use" && SCHEDULES.has(part.name));
+}
 
 interface Snapshot { items: NativeTaskRow[]; targets: Map<string, string> }
 
@@ -36,6 +44,7 @@ export function structuredTasks(threadId: string) {
   let snapshot: Snapshot | undefined = { items: [], targets: new Map() };
   let changed: (() => void) | undefined;
   let lastNumber = 0;
+  let scheduled = false;
   let pending: { id: string; finish: (outcome: NativeSettlement) => void } | undefined;
   function terminal(frame: Record<string, unknown>): void {
     const { task_id, run_id, status } = frame;
@@ -53,8 +62,14 @@ export function structuredTasks(threadId: string) {
   }
   return {
     get items() { return snapshot?.items; },
+    /** The native task set holds no scheduled wake-up, so after a request for one this can't be known. */
+    background(): ClaudeBackground {
+      if (snapshot?.items.length) return snapshot.items.some((row) => row.taskType === "background") ? "command" : "task";
+      return snapshot && !scheduled ? "none" : "unknown";
+    },
     watch(listener: () => void) { changed = listener; },
     observe(frame: Record<string, unknown>) {
+      scheduled ||= schedules(frame);
       if (frame.type !== "system" || frame.session_id !== threadId || frame.parent_tool_use_id != null) return;
       if (frame.subtype === "task_notification") return terminal(frame);
       if (frame.subtype !== "background_tasks_changed") return;

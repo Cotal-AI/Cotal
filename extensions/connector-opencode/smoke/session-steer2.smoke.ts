@@ -456,8 +456,8 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
     _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
-    log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); return { ok: true }; }) as never,
+    requireConnected: async () => {},
+    endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); },
   });
   let inFlight = 1;
   const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
@@ -490,8 +490,8 @@ function deletionSeat() {
     _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async (st: string) => { published.push(st); }, setCondition: async () => {} }) as never,
-    log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); return { ok: true }; }) as never,
+    requireConnected: async () => {},
+    endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); },
   });
   let inFlight = 0;
   const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
@@ -584,8 +584,8 @@ function boundarySeat() {
     _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
-    log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string; note?: string }) => { yielded.push([o.turn, st, o.note].filter(Boolean).join(":")); turns.delete(o.turn!); return { ok: true }; }) as never,
+    requireConnected: async () => {},
+    endTurn: (goalId, { status: st, note }) => { yielded.push([goalId, st, note].filter(Boolean).join(":")); turns.delete(goalId); },
   });
   let inFlight = 1;
   const gate = new IdleGate(() => inFlight, (failure) => presence.setStatus("idle", undefined, failure), (st) => presence.resetStatus(st));
@@ -706,8 +706,8 @@ async function submittedSeat() {
     _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async (st: string) => { if (st === "offline") atOffline = [...yielded]; published.push(st); }, setCondition: async () => {} }) as never,
-    log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+    requireConnected: async () => {},
+    endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
   const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
@@ -819,8 +819,8 @@ function deliverySeat() {
     _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
     activeTurns: () => turns as never, config: () => ({}) as never,
     presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
-    log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+    requireConnected: async () => {},
+    endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
   const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
@@ -955,8 +955,8 @@ function deliverySeat() {
     activeTurns: () => turns as never, config: () => ({}) as never,
     // The idle write is held until `open()`.
     presence: () => ({ setStatus: async (st: string) => { if (st === "idle") await held; }, setCondition: async () => {} }) as never,
-    log: () => {}, requireConnected: async () => {},
-    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+    requireConnected: async () => {},
+    endTurn: (goalId, { status: st }) => { yielded.push(`${goalId}:${st}`); turns.delete(goalId); },
   });
   let inFlight = 1;
   const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));

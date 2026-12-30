@@ -1,8 +1,8 @@
 import { resolve, join } from "node:path";
 import { rejectionText, type Command, type ParsedArgs } from "@cotal-ai/core";
 import {
-  addPackage, CommandFailure, exportPackage, isExactVersion, jsonFlag, libraryPackages, parsePackageReference, plainFlag,
-  presentationOf, readLocalPackage, removePackage, SkillPackageError, writeResult,
+  addPackage, CommandFailure, exportPackage, isExactVersion, jsonFlag, parsePackageReference, plainFlag,
+  presentationOf, readLibrary, readLocalPackage, removePackage, SkillPackageError, writeResult, type RefusedPackage,
 } from "@cotal-ai/workspace";
 
 const modes = [
@@ -14,6 +14,12 @@ const modes = [
   { name: "export", positionals: "<name[@version]> <folder>", summary: "Copy a package out of this library", example: "cotal library export review-skills ./copies" },
 ] as const;
 
+/** The first problems of a package that cannot be used, on one line. */
+function refusedLine({ name, version, source, problems }: RefusedPackage): string {
+  const shown = problems.slice(0, 3).map(({ path, problem }) => path === undefined ? problem : `${path}: ${problem}`).join("; ");
+  return `${name}${version === undefined ? "" : `@${version}`} (${source}) cannot be used: ${shown}${problems.length > 3 ? `; and ${problems.length - 3} more` : ""}`;
+}
+
 async function library(args: ParsedArgs): Promise<void> {
   const [mode = "list", ...words] = args.positionals;
   const modeExists = modes.some(({ name }) => name === mode);
@@ -24,11 +30,16 @@ async function library(args: ParsedArgs): Promise<void> {
     const [first, second] = words;
     if (mode === "search" || mode === "list") {
       const terms = words.join(" ").toLowerCase().split(/\s+/).filter(Boolean);
-      const packages = libraryPackages().filter(({ package: pkg }) => {
+      const library = readLibrary();
+      const packages = library.packages.filter(({ package: pkg }) => {
         const text = [pkg.name, pkg.description, pkg.displayName, ...pkg.keywords, ...pkg.skills.flatMap(({ name, description }) => [name, description]), pkg.operatingModel?.purpose].join(" ").toLowerCase();
         return terms.every((term) => text.includes(term));
       });
-      writeResult(presentation, { command: "library", target: null, result: { packages } }, ({ packages: found }) => ({ sections: [{ title: "Skill library", blocks: [{ kind: "lines", lines: found.length ? found.map(({ package: pkg, source }) => `${pkg.name}@${pkg.version} (${source}): ${pkg.description}`) : ["No packages match."] }] }] }));
+      const refused = library.refused.filter(({ name }) => terms.every((term) => name.includes(term)));
+      writeResult(presentation, { command: "library", target: null, result: { packages, refused } }, (found) => {
+        const lines = [...found.packages.map(({ package: pkg, source }) => `${pkg.name}@${pkg.version} (${source}): ${pkg.description}`), ...found.refused.map(refusedLine)];
+        return { sections: [{ title: "Skill library", blocks: [{ kind: "lines", lines: lines.length ? lines : ["No packages match."] }] }] };
+      });
       return;
     }
     const reference = mode === "remove" || mode === "export" ? parsePackageReference(first!) : undefined;

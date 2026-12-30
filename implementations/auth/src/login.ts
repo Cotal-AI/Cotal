@@ -891,6 +891,43 @@ export async function requestAccountMachine(opts: {
   return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), ...(registration?.repairOmitted ? { repairOmitted: true } : {}) };
 }
 
+/** The account's server refused a question or a sample for somebody who is looking at this computer. */
+export class AccountMachineLiveRefused extends Error {
+  constructor(readonly status: number, readonly retryAfterMs?: number) { super(`the account's server answered ${status}`); }
+}
+
+type AccountMachineLive = { dir: string; idpUrl: string; machineId: string; signal: AbortSignal };
+/** The server holds the question while nobody looks, for less than a minute. */
+const WATCH_TIMEOUT_MS = 90_000;
+const WATCH_MIN_INTERVAL_MS = 500, WATCH_MAX_MS = 300_000;
+
+/** One request about this computer's vitals, to the signed-in provider's origin. Only `200`, `204` and `409` are answers. */
+async function accountMachineLive(opts: AccountMachineLive, route: "watch" | "vitals", init: { method: "GET" | "PUT"; body?: string }, ms?: number): Promise<{ status: number; body?: unknown }> {
+  const idp = normalizeIdpUrl(opts.idpUrl);
+  if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
+  const session = requireIdpSession(opts.dir, idp), url = `${new URL(idp).origin}/api/cli/machines/${opts.machineId}/${route}`;
+  const response = await idpFetch(url, { ...init, redirect: "manual", headers: { authorization: `Bearer ${session.token}`, ...(init.body ? { "content-type": "application/json" } : {}) } }, opts.signal, ms);
+  if (response.status === 200) return { status: 200, body: await idpJson<unknown>(url, response, opts.signal) };
+  await response.body?.cancel().catch(() => {});
+  if (response.status !== 204 && response.status !== 409) throw new AccountMachineLiveRefused(response.status, response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined);
+  return { status: response.status };
+}
+
+/** Ask whether somebody is looking at this computer's vitals. Answers how often to send a sample and for how long from now, or nothing where nobody looks. */
+export async function askAccountMachineWatch(opts: AccountMachineLive): Promise<{ intervalMs: number; forMs: number } | undefined> {
+  const { status, body } = await accountMachineLive(opts, "watch", { method: "GET" }, WATCH_TIMEOUT_MS);
+  if (status === 204) return undefined;
+  const { intervalMs, forMs } = (body ?? {}) as { intervalMs?: unknown; forMs?: unknown };
+  if (status !== 200 || !Number.isSafeInteger(intervalMs) || Number(intervalMs) < WATCH_MIN_INTERVAL_MS || !Number.isSafeInteger(forMs) || Number(forMs) <= 0 || Number(forMs) > WATCH_MAX_MS)
+    throw new Error("invalid answer to who looks at this computer's vitals");
+  return { intervalMs: Number(intervalMs), forMs: Number(forMs) };
+}
+
+/** Send one sample. False when nobody looks any more. */
+export async function sendAccountMachineVitals(opts: AccountMachineLive & { vitals: NonNullable<AccountMachineMetadata["vitals"]> }): Promise<boolean> {
+  return (await accountMachineLive(opts, "vitals", { method: "PUT", body: JSON.stringify(opts.vitals) })).status !== 409;
+}
+
 /** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */
 function accountRetryAfterHeader(header: string | null): number | undefined {
   const value = header?.trim();
@@ -977,15 +1014,47 @@ async function proveLegacyCatalogSignIn(idpUrl: string, session: IdpSession) {
     if (typeof sub !== "string" || !sub)
       throw new Error(`idp session: ${idpUrl} minted a user JWT without a sub - run \`${loginRecoveryCommand(idpUrl)}\` again`);
     return { ok: true as const, iss, sub, link: token.response.headers.get("link") };
-  } catch (error) {
-    // A report without a proved owner never reaches the catalog consumer.
-    return { ok: false as const, failure: {
-      account: { idpUrl, issuer: new URL(idpUrl).origin, sub: "", ownerKey: "" },
-      state: "failed",
-      error: error instanceof Error ? error.message : String(error),
-      ...(error instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
-    } satisfies AuthSpaceCatalogResult };
+  } catch (error) { return unprovedCatalogSignIn(idpUrl, error); }
+}
+
+/** The failure of one account whose old sign-in could not be proved. A report without a proved owner never reaches the catalog consumer. */
+function unprovedCatalogSignIn(idpUrl: string, error: unknown) {
+  return { ok: false as const, failure: {
+    account: { idpUrl, issuer: new URL(idpUrl).origin, sub: "", ownerKey: "" },
+    state: "failed",
+    error: error instanceof Error ? error.message : String(error),
+    ...(error instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
+  } satisfies AuthSpaceCatalogResult };
+}
+
+/** Writes down the person that an old sign-in was just proved to belong to, and says which sign-in counts from here on. The proof took a
+ *  request, and what the cache holds now decides: nothing after a sign-out, and a newer sign-in as it stands. */
+function keepProvedSignIn(dir: string, idpUrl: string, session: IdpSession, proof: { iss: unknown; sub: string; link: string | null }): IdpSession | undefined {
+  const proved = { ...session, sub: proof.sub };
+  const kept = withIdpSessionLock(dir, () => {
+    const now = loadIdpSession(dir, idpUrl);
+    if (now?.token !== session.token) return now;
+    saveIdpSessionLocked(dir, idpUrl, proved);
+    return proved;
+  });
+  if (kept === proved) saveCatalogAdvertisement(dir, idpUrl, proof.iss, proof.sub, proof.link);
+  return kept;
+}
+
+const OLD_SIGN_IN_PROOFS = 3;
+
+/** Proves an old sign-in until the one that counts has its person, is gone, or its proof fails. Another process can save a sign-in
+ *  without its person during the request, so the one that is there afterwards is asked again. Each round proves the token it read. */
+async function proveCurrentSignIn(dir: string, idpUrl: string, first: IdpSession, beforeWrite: () => Promise<void>): Promise<{ session?: IdpSession; failure?: AuthSpaceCatalogResult }> {
+  let session: IdpSession | undefined = first;
+  for (let round = 0; session && !session.sub; round++) {
+    const proof = round < OLD_SIGN_IN_PROOFS ? await proveLegacyCatalogSignIn(idpUrl, session)
+      : unprovedCatalogSignIn(idpUrl, new Error(`idp session: ${idpUrl} was signed in again ${OLD_SIGN_IN_PROOFS} times while its sign-in was checked; run the command again`));
+    if (!proof.ok) return { failure: proof.failure };
+    await beforeWrite();
+    session = keepProvedSignIn(dir, idpUrl, session, proof);
   }
+  return { session };
 }
 
 async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<AuthSpaceCatalogResult[]> {
@@ -1015,11 +1084,11 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
       // Signed out by another process since the lock was taken, for example while an account before this one was refreshed.
       if (!session) { if (requested) throw signedOut(); continue; }
       if (!session.sub) {
-        const proof = await proveLegacyCatalogSignIn(idpUrl, session);
-        if (!proof.ok) { results.push(proof.failure); continue; }
-        session = { ...session, sub: proof.sub };
-        saveIdpSession(opts.dir, idpUrl, session);
-        saveCatalogAdvertisement(opts.dir, idpUrl, proof.iss, proof.sub, proof.link);
+        // The file is read again below, so what the accounts before this one brought is saved first.
+        const now = await proveCurrentSignIn(opts.dir, idpUrl, session, async () => { if (changed) { await savePreparedCatalog(opts.dir, file); changed = false; } });
+        if (now.failure) { results.push(now.failure); continue; }
+        session = now.session;
+        if (!session) { if (requested) throw signedOut(); continue; }
         file = readCatalogsFile(opts.dir);
       }
       const sub = session.sub;

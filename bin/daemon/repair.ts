@@ -3,7 +3,8 @@
  *
  * `planRepair` reads and changes nothing. It returns each step with what it found and what it would
  * change, plus a digest of the plan. `applyRepair` takes that digest and refuses `PLAN_CHANGED` when
- * the computer does not match it, so a person always approves what runs and nothing else.
+ * the computer does not match it, so a person always approves what runs and nothing else. A stopped space
+ * that the background service has started again meanwhile is no such change (`probeAsApproved`).
  *
  * A step needs consent when it stops something the person may be using: moving the background
  * service from another Cotal installation, which stops every agent it runs, and starting a
@@ -13,10 +14,9 @@
  * each space's service records. Only the native registration changes (see `applyMove`).
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { CommandFailure, homeCotalDir, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isCommandFailure, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
@@ -24,15 +24,16 @@ import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, personStopped, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
-import { installationRoot } from "./install-identity.js";
+import { compareVersions, packageVersion } from "./installation-version.js";
 import { recordedPackageRemoved } from "./recorded-program.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
 import { heldMoveSpaces, movesInPlace, planRetainedMove, resumeRetainedServiceMove, type RetainedMoveReview } from "./retained-service-move.js";
 import { pendingNativeInstall } from "./install-native-intent.js";
-import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
+import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { brokenServiceNode } from "./install-service-node.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
-import { desktopAppRequest } from "./desktop-app-routing.js";
+import { pickUpAgentApps } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
 import { repairLockHeld, withServiceChange } from "./agent-app-admission.js";
@@ -157,6 +158,8 @@ export interface RepairProbe {
   readonly statusUnknown: boolean;
   /** An installed update is handing the service over to this version; see `handoverPending`. */
   readonly handoverPending?: true;
+  /** Why the recorded service can't start with its own copy of Node, and what helps. */
+  readonly brokenNode?: string;
   /** Another process was still changing the service, so its record could not be read. */
   readonly changeRunning?: true;
   readonly service:
@@ -171,7 +174,7 @@ export interface RepairProbe {
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
     | { readonly kind: "other"; readonly installed: string; readonly entry: string; readonly version?: string; readonly missing?: boolean; readonly removed?: boolean; readonly temporary?: boolean }
     /** The service record could not be verified, so nothing about it can be changed safely. */
-    | { readonly kind: "unverified" };
+    | { readonly kind: "unverified"; /** Others can change a folder that leads to it: the refusal, with what puts it right. */ readonly refused?: string };
   /** This app itself runs from a disk image or App Translocation, so it can't take a service over. */
   readonly thisTemporary?: boolean;
 }
@@ -191,19 +194,12 @@ async function readStatus(opts: RepairOptions): Promise<{ readonly status?: Daem
   }
 }
 
-/** The version an installation's `package.json` names. */
-function packageVersion(entry: string): string | undefined {
-  try {
-    const version = (JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { version?: unknown }).version;
-    return typeof version === "string" ? version : undefined;
-  } catch { return undefined; }
-}
-
 /** A refusal while reading the service record becomes a plan that says so, never a thrown error the
  *  window would answer with the same Repair. Anything else is not a refusal and still throws. */
 export function probeFailure(error: unknown): RepairProbe | undefined {
   const code = (error as { code?: unknown } | undefined)?.code;
-  return code === "CONFLICT" || code === "TARGET_NOT_FOUND" ? { status: undefined, statusUnknown: true, service: { kind: "unverified" } } : undefined;
+  const refused = isCommandFailure(error) && error.code === "PERMISSION_DENIED" ? `${error.message}.${error.remedy ? ` To put it right: ${error.remedy}` : ""}` : undefined;
+  return refused || code === "CONFLICT" || code === "TARGET_NOT_FOUND" ? { status: undefined, statusUnknown: true, service: { kind: "unverified", ...(refused ? { refused } : {}) } } : undefined;
 }
 
 /** The record reads as unfinished while another process changes the service. Wait for that change and read again, so
@@ -266,7 +262,10 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
     return { status, statusUnknown: unknown, service: { kind: "record", digest: receipt.unitSha256 }, ...here };
   }
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
-  if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
+  if (identity.same) {
+    const broken = status || unknown ? undefined : brokenServiceNode(opts.paths.state, readReceipt(opts.paths), opts.daemonHome);
+    return { status, statusUnknown: unknown, service: { kind: "this" }, ...(broken ? { brokenNode: `${broken.message} ${broken.remedy}` } : {}), ...here };
+  }
   const removed = !status && !unknown && !personStopped(opts.paths) && recordedPackageRemoved(opts.paths);
   return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(removed ? { removed: true } : {}), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
 }
@@ -275,24 +274,6 @@ async function readLifetimeRepairReceipt(opts: RepairOptions) {
   if (existsSync(unitReceiptFile(opts.paths))) return lifetimeRepairReceipt(opts.paths, opts.daemonHome);
   const { path } = await discoverDesktopApplicationPath();
   return lifetimeRepairReceipt(opts.paths, opts.daemonHome, path);
-}
-
-/** Order two release versions; undefined when either is not one. A prerelease sorts before its release. */
-export function compareVersions(a: string, b: string): number | undefined {
-  const parse = (value: string) => /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(value);
-  const left = parse(a), right = parse(b);
-  if (!left || !right) return undefined;
-  for (let i = 1; i <= 3; i++) if (Number(left[i]) !== Number(right[i])) return Number(left[i]) - Number(right[i]);
-  if (!left[4] || !right[4]) return left[4] ? -1 : right[4] ? 1 : 0;
-  const l = left[4].split("."), r = right[4].split(".");
-  for (let i = 0; i < Math.max(l.length, r.length); i++) {
-    if (l[i] === undefined || r[i] === undefined) return l[i] === undefined ? -1 : 1;
-    if (l[i] === r[i]) continue;
-    const ln = /^\d+$/.test(l[i]!), rn = /^\d+$/.test(r[i]!);
-    if (ln && rn) return Number(l[i]) - Number(r[i]);
-    return ln ? -1 : rn ? 1 : l[i]! < r[i]! ? -1 : 1;
-  }
-  return 0;
 }
 
 /** The service's agents cannot be listed: its status or one of its agent rows could not be read. */
@@ -324,6 +305,7 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (service.kind === "service-removal") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Removal of the background service did not finish.", change: "Finish removing it and set up the background service again." };
   if (service.kind === "service-install") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Setup of the background service did not finish.", change: "Finish setting up the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
+  if (service.kind === "unverified" && service.refused) return { step: "service-owner", outcome: "needs-you", found: `Cotal leaves its background service as it is: ${service.refused}` };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so it won't change it. Download Cotal and install it again to replace the service." };
   if (service.kind === "none") {
     // Started by hand or by a container, with no unit to stop: nothing here can stop it safely.
@@ -369,8 +351,9 @@ export function movedSaid(removed: boolean, spaces: number, held = ""): string {
 /** A step that could not be checked yet, because an earlier one must be fixed first. Not fine, not broken. */
 const unchecked = (step: RepairStepName, found: string): RepairStep => ({ step, outcome: "unchecked", found });
 
-function runningStep(status: DaemonStatus | undefined, version: string, owner: RepairStep): RepairStep {
+function runningStep(status: DaemonStatus | undefined, version: string, owner: RepairStep, brokenNode?: string): RepairStep {
   if (owner.outcome !== "ok") return unchecked("service-running", "Not checked yet: the background service must be set up first.");
+  if (!status && brokenNode) return { step: "service-running", outcome: "cannot", found: brokenNode };
   // The person may have stopped it, so starting it asks first.
   if (!status) return { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is not running.", change: "Start the background service." };
   if ((compareVersions(status.version, version) ?? 0) > 0) return { step: "service-running", outcome: "ok", found: "The background service runs a newer version than this app." };
@@ -391,6 +374,8 @@ function appsStep(status: DaemonStatus | undefined): RepairStep {
 export const connectorSetupFailed = (manager: HostedManager): boolean =>
   manager.state === "refused" && (manager.startupFailure === "connector-setup-failed" || manager.startupFailure === "connector-generation-mismatch");
 
+export const FOLDER_REFUSED = "Cotal can't use a folder it needs on this computer.";
+
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing.
  *  What `scopePlan` needs to narrow it is kept beside the plan (`connectorFailures`), never on the step. */
@@ -398,6 +383,9 @@ function connectorsStep(status: DaemonStatus | undefined): RepairStep {
   if (!status) return unchecked("connectors", "Not checked yet: the background service must be running first.");
   if ((status.managers ?? []).some(manager => restartable(manager, status.account) && connectorSetupFailed(manager)))
     return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the connections to your agent apps on this computer.", change: "Set up the connections to your agent apps again." };
+  // Only the person can close the folder. Its path stays out of here, since a plan can be read from another computer.
+  if ((status.managers ?? []).some(manager => manager.state === "refused" && manager.startupFailure === "folder-protection" && (manager.hostingIntent === true || wantedByAccount(manager, status.account))))
+    return { step: "connectors", outcome: "cannot", found: FOLDER_REFUSED };
   return { step: "connectors", outcome: "ok", found: "The connections to your agent apps are set up." };
 }
 
@@ -412,11 +400,14 @@ function recordConnectorFailures(plan: RepairPlan, status: DaemonStatus | undefi
 }
 
 /** Account intent can name a space whose Manager has never answered and saved a hosting record. */
+const wantedByAccount = (manager: HostedManager, account: DaemonStatus["account"]): boolean =>
+  account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+
 function restartable(manager: HostedManager, account: DaemonStatus["account"]): boolean {
   if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
   if (manager.hostingIntent === true) return true;
   if (!connectorSetupFailed(manager) && manager.startupFailure !== "start-failed") return false;
-  return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+  return wantedByAccount(manager, account);
 }
 
 /** The row for a space whose Manager has not answered yet. Repair changes nothing for it: the background service handles it. */
@@ -488,13 +479,13 @@ function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean
 
 /** Each signed-in account that needs the person to sign in again. A short Cloud outage (`cloud.state` retrying)
  *  is not one: the service retries by itself, so Repair leaves it alone. A removed computer or an expired
- *  sign-in needs the person to sign in again, which Repair cannot do for them. Saved accounts that can't be read are a
- *  row of their own, for no one account. */
+ *  sign-in needs the person to sign in again, which Repair cannot do for them. Saved accounts that can't be read are the
+ *  only row then: a sign-in could not be saved either. */
 export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
   const account = status?.account;
   const accounts = account?.accounts ?? (account ? [account] : []);
-  const unread: RepairStep[] = account?.unread ? [{ step: "account", outcome: "cannot", found: account.unread }] : [];
-  return [...unread, ...accounts.filter(item => item.mode === "sign-in-required").map((item): RepairStep => {
+  if (account?.unread) return [{ step: "account", outcome: "cannot", found: account.unread }];
+  return accounts.filter(item => item.mode === "sign-in-required").map((item): RepairStep => {
     const removed = (item as { reason?: unknown }).reason === "computer-removed";
     let host = "your account";
     try { if (item.idpUrl) host = new URL(item.idpUrl).host; } catch { /* keep the generic name */ }
@@ -504,7 +495,7 @@ export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
       step: "account", outcome: "needs-you", space: item.idpUrl,
       found: removed ? "This computer was removed from your account. Sign in to add it back." : `Sign in to ${host} again to keep using this computer from your spaces.`,
     };
-  })];
+  });
 }
 
 /** A Manager's state moves by itself and nothing is applied for it, so its rows stand in the digest as the all-running row:
@@ -575,7 +566,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
-  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
+  const steps = [owner, runningStep(status, version, owner, probe.brokenNode), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
@@ -586,13 +577,51 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
 
-/** Read this computer and say what Repair would do. Changes nothing. */
-export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  return repairPlanFor(opts, await probeRepair(opts));
+/** A plan that a person approved: its digest, and the part of the computer it was made for. */
+export interface ApprovedRepair { readonly digest: string; readonly scope?: RepairScope }
+
+/** Read this computer and say what Repair would do. Changes nothing. With `approved` it is that plan, if it still holds. */
+export async function planRepair(opts: RepairOptions, approved?: ApprovedRepair): Promise<RepairPlan> {
+  return repairPlanFor(opts, await probeRepair(opts), approved);
+}
+
+/** A space the background service is starting again, or has started. One that is stopping or has just stopped is not looked at, so an approved
+ *  plan is still refused in that short moment. */
+const GOING: readonly HostedManager["state"][] = ["starting", "restarting", "answering"];
+/** How many plans are compared with the approved one before it counts as changed. Of 30 spaces that go, this covers each one and every two. */
+const COMPARED_PLANS = 1000;
+
+/** Every group of `size` of `items`, in their order. */
+function* groupsOf<T>(items: readonly T[], size: number, from = 0): Generator<readonly T[]> {
+  if (size === 0) { yield []; return; }
+  for (let at = from; at <= items.length - size; at++) for (const rest of groupsOf(items, size - 1, at + 1)) yield [items[at]!, ...rest];
+}
+
+/** The background service starts a stopped space again by itself. A plan approved before that still holds, and `startSpaces` leaves the space
+ *  alone. Only the digest of the approved plan comes back, so this looks for the spaces that were stopped then: the group of those that go by
+ *  now which makes today's plan the approved one. Small groups come first, and in them the spaces that are still starting. With any other
+ *  difference there is no such group, and `probe` stays as it was read. */
+export function probeAsApproved(probe: RepairProbe, { digest, scope }: ApprovedRepair, planOf: (probe: RepairProbe) => RepairPlan): RepairProbe {
+  const holds = (item: RepairProbe) => (scope ? scopePlan(planOf(item), scope) : planOf(item)).digest === digest;
+  const { status } = probe, managers = status?.managers;
+  if (!status || !managers || holds(probe)) return probe;
+  const going = GOING.flatMap(state => managers.filter(manager => manager.state === state && (!scope || scope.spaces.has(manager.space))));
+  // The plan says of a stopped space only whether its connectors stopped it.
+  const stopped = (["start-failed", "connector-setup-failed"] as const).map(startupFailure =>
+    going.map((manager): HostedManager => ({ ...manager, state: "refused", startupFailure })).filter(manager => restartable(manager, status.account)));
+  let compared = 0;
+  for (let size = 1; size <= going.length; size++) for (const spaces of stopped) for (const group of groupsOf(spaces, size)) {
+    if (compared++ === COMPARED_PLANS) return probe;
+    const then = new Map(group.map(manager => [manager.space, manager]));
+    const item = { ...probe, status: { ...status, managers: managers.map(manager => then.get(manager.space) ?? manager) } };
+    if (holds(item)) return item;
+  }
+  return probe;
 }
 
 /** The plan and what it finds about the Cotal home. That finding has no repair action, so it does not change the digest of the actions the person approved. */
-function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+function repairPlanFor(opts: RepairOptions, read: RepairProbe, approved?: ApprovedRepair): RepairPlan {
+  const probe = approved ? probeAsApproved(read, approved, item => actionsFor(opts, item)) : read;
   const plan = actionsFor(opts, probe);
   const home = opts.repairSpace === undefined && windowsHomeWriteProblem(homeCotalDir());
   return home ? recordConnectorFailures({ ...plan, steps: [...plan.steps, { step: "cotal-home", outcome: "needs-you", found: home.message }] }, probe.status) : plan;
@@ -713,7 +742,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
   if (probe.changeRunning) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${SERVICE_CHANGE_WORDS} Nothing was changed.`, { native: { code: "SERVICE_CHANGE_RUNNING" } });
   if (probe.retainedMoveBusy) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${probe.retainedMoveBusy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
-  const plan = scoped(repairPlanFor(opts, probe));
+  const plan = scoped(repairPlanFor(opts, probe, opts));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since it was checked; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this step needs your approval; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
@@ -836,7 +865,7 @@ async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, sc
   }
   if (step.step === "agent-apps") {
     // The agent-app routing's pickup entry takes the agent-app admission itself, so no gate wraps it here.
-    return pickupOutcome(await desktopAppRequest({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, { op: "agent-apps", refresh: true }, line => opts.report?.(line)));
+    return pickupOutcome(await pickUpAgentApps({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, line => opts.report?.(line)));
   }
   if (step.step === "connectors") {
     // For one account, the service repairs as one step with its launches: while it runs, that account's launches

@@ -166,7 +166,7 @@ const STATUS: Record<string, number> = {
   unauthenticated: 401, "proof-mismatch": 401, "rate-limited": 429, "resource-exhausted": 429,
   conflict: 409, "selector-pending": 409, "selector-bound": 409, expired: 409, "proposal-refused": 409, "proposal-expired": 409, "approval-revoked": 409,
   "approval-mismatch": 409, "registration-active": 409, "registration-pending": 409, "stale-witness": 409, "root-revoked": 409,
-  "bad-request": 422, "closure-invalid": 422, "unsupported-runtime": 422, unsupported: 422,
+  "bad-request": 422, "closure-invalid": 422, "registration-too-large": 422, "unsupported-runtime": 422, unsupported: 422,
 };
 
 const echoOf = (r: ServiceAuthorityRequest): Echo =>
@@ -184,6 +184,15 @@ const unknown = (detail: string): ServiceAuthorityReply =>
 /** The caller one verified proof establishes: an IdP owner, or a service renewal or access proof
  *  whose signed witness the face checked. A service proof is never owner authority. */
 export type ServiceAuthorityCaller = { kind: "idp"; owner: string } | { kind: "service"; witness: ServiceRegistrationWitness };
+
+/** Whether the effect credential of a registration with `count` contract artifacts exceeds the
+ *  broker's credential size limit. Logs the size when it does. */
+async function registrationTooLarge(door: ServiceAuthorityDoor, request: Parameters<ServiceHostOperations["oversizedRegistrationEffectBytes"]>[0], count: number, operationId: string): Promise<boolean> {
+  const oversized = await door.engine.oversizedRegistrationEffectBytes(request, operationId);
+  if (oversized === undefined) return false;
+  console.error(`auth-service: the effect credential for ${count} contract artifacts is ${oversized} bytes and exceeds the broker credential size limit.`);
+  return true;
+}
 
 /** Answer one parsed request for its verified caller. The face has already checked the account,
  *  space and the proof matrix; for a service proof it checked the signature and that the proof
@@ -227,10 +236,11 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
   }
 
   if (request.operation === "register") {
+    const requestId = engineRequestId("register", request.requestId), operationId = serviceHostOperationId(door.space, requestId);
+    if (await registrationTooLarge(door, request, request.registration.contractArtifacts.length, operationId)) return deny("registration-too-large");
     let compiled: ReturnType<typeof compileServiceRegistration>;
     try { compiled = compileServiceRegistration(request.registration); }
     catch (e) { if (e instanceof ServiceRegistrationRefusal) return deny(e.reason); throw e; }
-    const requestId = engineRequestId("register", request.requestId), operationId = serviceHostOperationId(door.space, requestId);
     const requestDigest = serviceAuthorityRequestDigest(request);
     // Past approval the owner's assignment decides: its registration phase writes an intent and
     // runs the native registration. Before it, the proposal phase admits or replays the proposal.

@@ -1,0 +1,2 @@
+# The broker report names open and closed connections with the reason of the broker, against a real stack.
+smoke:doctor-broker:live

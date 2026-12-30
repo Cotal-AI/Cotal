@@ -41,18 +41,27 @@ const folderBesideService = { ...working, platform: "linux", replies: { "repair-
   { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: folderFound, change: `${folderFound} Remove their write access?` },
 ] } } };
 
+const OPEN = "/home/ada/.config gives everybody on this computer write access. That isn't a Cotal folder. Cotal can't start its background service or agent apps while others can change it.";
+const openFolder = { step: "folder-permissions", outcome: "fix", consent: "fix-file-access", digest: "b".repeat(64), found: OPEN, change: `${OPEN} Remove their write access?` };
+const twoOpenFolders = { step: "cotal-home", outcome: "needs-you", found: "/home/ada/.config/systemd gives everybody on this computer write access. /home/ada/.config/cotal gives everybody on this computer write access. Cotal can't start its background service or agent apps until that is changed. Run in a terminal:\nchmod go-w /home/ada/.config/systemd /home/ada/.config/cotal" };
+
 const signOutApp = { ...apps[0], signOut: true, signIn: true };
 const signOutHome = { ...working, apps: [signOutApp, ...apps.slice(1)] };
 const maintained = { ...apps[1], signOut: true, update: true, remove: true };
 const maintenance = { ...working, status: { ...working.status, agents: [] }, apps: [signOutApp, maintained, ...missing] };
+const openCode = { ...missing[0], state: "installed", version: "2.6.7", update: true, remove: true };
 const removalWithAgents = { ...maintenance, status: { ...working.status, agents } };
 const appSignedOut = { app: { ...signOutApp, state: "signed-out" }, signOut: { remaining: [], running: [], inventoryUnknown: false } };
 const fresh = { status: { agents: [] }, spaces: [], apps: none, refusals: { status: { code: "NOT_RUNNING", message: "No service.", detail: { installed: false } } } };
+const folderKeepsSignIn = step => ({ ...fresh, platform: "linux", refusals: { ...fresh.refusals, install: { code: "PERMISSION_DENIED", message: "the path is not protected against other local writers: /home/ada/.config is writable by every local account" } }, replies: { "repair-plan": { digest: "a".repeat(64), steps: [step] } } });
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
 /** An account that needed a sign-in before that, with the words the service has for it. */
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
 const GONE = "http://127.0.0.1:4780/api/auth", gone = { idpUrl: GONE, sub: "Kq3VtTn8XyRz5WbLm2PdHs7JcGf4Ue9A", mode: "account", hostSupport: "unknown", cloud: { state: "retrying" }, message: "Can't reach 127.0.0.1:4780. Cotal asks again by itself.", spaces: [] };
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
+const RECORD = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+const unrecorded = (reason, more) => ({ ...working, status: { ...working.status, account: account([], { hostSupport: "unknown", reason: `computer-record-${reason}`, message: `${RECORD} ${more}` }), managers: [], agents: [] } });
+const damagedRecord = { ...unrecorded("damaged", "Sign out and sign in again to list this computer anew."), replies: { "logout-review": { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { serverRevoked: true, localLoginCleared: true, removedRegistrations: [], computerRecord: "set-aside" } } };
 const damagedSignIn = { kind: "damaged", digest: "a".repeat(64), names: ["Ada", "Grace"] };
 const damagedWindow = { ...working, status: { ...working.status, account: { ...working.status.account, unread: "Cotal couldn't read idp-sessions.json." }, signInFile: damagedSignIn } };
 const damagedRefusal = { code: "SCHEMA_INVALID", detail: { signInFile: damagedSignIn } };
@@ -88,6 +97,12 @@ const removeCodex = press("button", "Remove: Codex"), updateCodex = press("butto
 const stopped = page => page.evaluate(() => window.__lose({ code: "NOT_RUNNING", message: "The background service did not answer.", detail: { installed: true, stopped: "by-you" } }));
 /** On the page itself: what is said to a screen reader only stands outside it. */
 const waitForText = text => page => page.locator("main").getByText(text).first().waitFor();
+/** The service's row under a failure, with these of its buttons and no other. */
+const rowKeeps = (failure, buttons) => async page => {
+  await waitForText(failure)(page);
+  for (const what of ["start", "stop", "restart", "remove"])
+    if (await page.locator(`#service-${what}`).count() !== Number(buttons.includes(what))) throw new Error(`${what} under "${failure}"`);
+};
 
 /** A Codex that needs the Windows setting, and what its row still says while something else stands where the way to that setting was. */
 const setting = { ...working, platform: "win32", apps: [apps[0], blocked({ reason: LINK_REFUSED, setting: "windows-developer-mode" }), ...none.slice(2, 3)] };
@@ -118,8 +133,15 @@ export const scenes = [
   { name: "signing-in-no-browser", native: { ...fresh, refusals: { open_browser: "No browser." }, status: { agents: [] }, hold: ["login"], events: { login: [prompt] } }, act: press("button", "Sign in"), expect: waitForText("Your browser didn't open") },
   { name: "sign-in-declined", native: { ...fresh, status: { agents: [] }, refusals: {}, replies: { login: { outcome: "refused", reason: "denied", message: "No." } } }, act: press("button", "Sign in"), expect: waitForText("Sign-in was declined") },
   { name: "opened-link", native: { ...fresh, status: { agents: [] }, refusals: {}, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` } },
+  { name: "opened-link-accounts-unread", native: { ...accountsUnread, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` }, expect: async page => {
+    await waitForText("You can sign in once Cotal can read your saved accounts.")(page);
+    if (await page.getByRole("button", { name: "Sign in", exact: true }).count()) throw new Error("a sign-in is offered that can't be saved");
+    await page.getByRole("button", { name: "Not now" }).waitFor();
+  } },
   // Using it
   { name: "connected", native: working, expect: waitForText("This computer is") },
+  { name: "account-away", native: { ...working, status: { ...working.status, account: account([connected], { cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself." } }) } }, expect: waitForText("Can't reach Cotal Cloud. Running agents keep running.") },
+  { name: "account-away-no-space", native: { ...working, status: { ...working.status, agents: [], managers: [], account: account([], { cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Cotal asks again by itself." } }) } }, expect: waitForText("Can't reach Cotal Cloud. Cotal asks again by itself.") },
   { name: "connected-two-hosts", native: { ...working, spaces: [...catalog, listed("lab", "The lab with a name that is a good deal longer than a row is wide", "team", SELF)], status: { ...working.status, account: { ...account([connected]), accounts: [account([connected]), account([{ space: "lab", desired: true, observed: "unreachable" }], { idpUrl: SELF, label: "ada" })] }, managers: [host("acme"), starting("lab", { connection: { state: "unreachable" } })] } }, expect: waitForText("Can't reach one of your spaces") },
   { name: "space-hidden", native: working, act: press("button", "Hide: Launch week"), expect: async page => {
     await waitForText("1 hidden space")(page);
@@ -130,6 +152,11 @@ export const scenes = [
     if (await page.getByRole("button", { name: /^Show again: / }).count() !== 2) throw new Error("both hidden spaces can be put back");
   } },
   { name: "no-agent-app", native: { ...working, apps: none, status: { state: "ready", account: account([connected]), managers: [host("acme", [])], agents: [] } }, expect: waitForText("Install an") },
+  { name: "folder-keeps-agent-apps", native: { ...working, platform: "win32", status: { ...working.status, agents: [], managers: [{ ...host("acme"), state: "refused", hostingIntent: true, startupFailure: "folder-protection" }] }, replies: plan({ step: "cotal-home", outcome: "needs-you",
+    found: "C:\\Users\\Ada\\AppData\\Roaming lets another account delete its contents. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again. Cotal can't set up your agent apps until that is changed." }) }, expect: async page => {
+    await page.getByRole("region", { name: "What Cotal found" }).getByText(/Take that right away from Users/).waitFor();
+    await page.locator('#spaces [data-row="acme"], #spaces li').filter({ hasText: "Cotal can't use a folder it needs on this computer." }).getByRole("button", { name: /^Try again/ }).waitFor();
+  } },
   { name: "trying-agent-apps-again", native: { ...working, status: { ...working.status, agents: [], managers: [host("acme", [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }])] }, hold: ["manager-start"] }, act: press("button", "Try again: Acme Research"), expect: waitForText("Trying to get your agent apps ready") },
   { name: "agent-apps-wait-for-a-workflow", native: { ...working, status: { ...working.status, agents: [], managers: [host("acme", [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }])] }, replies: { "manager-start": { ...host("acme"), reason: "The new Cotal version is waiting for a hosted workflow in space acme to finish." } } }, act: press("button", "Try again: Acme Research"), expect: waitForText("A workflow is running in this space") },
   { name: "no-space-yet", native: { ...working, status: { account: account(), managers: [], agents: [] } } },
@@ -173,10 +200,16 @@ export const scenes = [
   { name: "service-removed-asks", native: { ...removedPackage, replies: plan(removedStep({ agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] })) }, act: press("button", "Use this app"), expect: waitForText("This moves it to this app"), waits: true },
   // Nothing stops with it, so the window moves it by itself, once, and says what it did and the way back.
   { name: "service-removed-moved", native: { ...removedPackage, replies: { ...plan(removedStep()), "repair-apply": { steps: [{ ...removedStep(), changed: MOVED_SAID }], repaired: true, remaining: [] } } }, expect: waitForText("If you don't want that, choose Remove under Background service in Settings.") },
+  // A failure keeps the buttons that fit beside it, and what failed has its own button in it.
+  { name: "service-start-refused", native: { ...silent("NOT_RUNNING", { installed: true, stopped: "by-you" }), refusals: { ...silent("NOT_RUNNING", { installed: true, stopped: "by-you" }).refusals, start: { code: "PERMISSION_DENIED", message: "A folder is open to other accounts." } } }, act: steps(settings, press("button", "Start the background service")), expect: rowKeeps("The background service didn't start", ["remove"]) },
+  { name: "service-remove-refused", native: { ...working, refusals: { "remove-service": { code: "TARGET_UNAVAILABLE", message: "We couldn't tell what set it up." } } }, act: steps(settings, press("button", "Remove the background service"), press("button", /^Remove$/)), expect: rowKeeps("The background service is still set up", ["restart", "stop"]) },
   { name: "service-disk-full", native: silent("DISK_FULL"), expect: waitForText("Your disk is full") },
   { name: "service-found-other-copy", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "fix", consent: "takeover", found: "Another copy of Cotal runs the background service.", change: "", owner: { kind: "cli" }, agents: [{ space: "acme", name: "reviewer", application: "Claude Code" }] }] } } }, act: press("button", "Use this app"), expect: waitForText("This moves it to this app") },
   { name: "older-service-restarting", native: { ...working, hold: ["restart"] }, act: steps(settings, press("button", "Restart the background service"), press("button", /^Restart$/), press("button", "Home")) },
-  { name: "fix-waits", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "unchecked", found: "Another change to the background service is still running." }] } } }, expect: waitForText("Another change to the background service is still running."), waits: true },
+  { name: "fix-waits", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: { "repair-plan": { digest: "1".repeat(64), steps: [{ step: "service-owner", outcome: "unchecked", found: "Another change to the background service is still running." }] } } }, expect: async page => {
+    await waitForText("Another change to the background service is still running.")(page);
+    if (await page.getByRole("button", { name: "Check again" }).count()) throw new Error("a button to look again stands beside words that say Cotal does it");
+  }, waits: true },
   { name: "fix-several", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: plan(oldRegistration("acme"), newRegistration("launch")) }, act: settings, expect: waitForText("Review changes"), waits: true },
   { name: "fix-several-asks", native: { ...working, status: { ...working.status, recovery: { state: "needed" } }, replies: plan(oldRegistration("acme"), newRegistration("launch")) }, act: steps(settings, press("button", "Review changes")), expect: waitForText("This makes 2 changes:"), waits: true },
   { name: "fix-changed-asks", native: { ...working, status: { ...working.status, managers: [{ space: "acme", state: "refused", hostingIntent: true, startupFailure: "manager-cleanup-repair-required" }] }, replies: plan(newRegistration("acme")) }, act: press("button", /^Remove old registration/), expect: waitForText("this is what it would do now:"), waits: true },
@@ -185,11 +218,6 @@ export const scenes = [
   { name: "app-more", native: maintenance, act: steps(apps_, moreCodex), expect: async page => {
     const actions = page.getByRole("group", { name: "Codex actions" });
     for (const name of ["Update: Codex", "Sign out: Codex", "Remove: Codex", "Close"]) await actions.getByRole("button", { name }).waitFor();
-  }, waits: true },
-  { name: "app-more-opencode", native: { ...maintenance, apps: [signOutApp, maintained, { ...missing[0], state: "installed", version: "2.1.2", update: true, remove: true, removeAfterUpdate: true }, ...missing.slice(1)] }, act: steps(apps_, press("button", "More: OpenCode")), expect: async page => {
-    const actions = page.getByRole("group", { name: "OpenCode actions" });
-    for (const name of ["Update: OpenCode", "Close"]) await actions.getByRole("button", { name }).waitFor();
-    if (await page.getByRole("button", { name: "Remove: OpenCode" }).count() || await actions.getByText("remove").count()) throw new Error("Removal is offered for OpenCode");
   }, waits: true },
   { name: "app-more-closed", native: maintenance, act: steps(apps_, moreCodex, press("button", /^Close$/)), expect: async page => {
     await page.getByRole("button", { name: "More: Codex", expanded: false }).waitFor();
@@ -216,6 +244,8 @@ export const scenes = [
     expect: waitForText("Remove Codex from this computer?"), waits: true },
   { name: "app-removed", native: { ...maintenance, replies: { "agent-app-remove": { app: none[1] } } },
     act: steps(apps_, moreCodex, removeCodex, press("button", /^Remove$/)), expect: waitForText("Codex was removed from this computer.") },
+  { name: "app-removed-other-copy", native: { ...maintenance, apps: [signOutApp, maintained, openCode, ...missing.slice(1)], replies: { "agent-app-remove": { app: { ...openCode, remove: undefined }, otherCopy: true } } },
+    act: steps(apps_, press("button", "More: OpenCode"), press("button", "Remove: OpenCode"), press("button", /^Remove$/)), expect: waitForText("Cotal's copy of OpenCode was removed. Another copy is still on this computer.") },
   { name: "app-remove-still-open", native: { ...maintenance, refusals: { "agent-app-remove": { code: "OPERATION_FAILED", message: "Codex is still open. Close it, then try again. Nothing was removed." } } },
     act: steps(apps_, moreCodex, removeCodex, press("button", /^Remove$/)), expect: waitForText("Codex is still open. Close it, then try again. Nothing was removed.") },
   { name: "app-updated", native: { ...maintenance, replies: { "agent-app-update": { app: { ...maintained, version: "0.175.0" } } } },
@@ -243,7 +273,7 @@ export const scenes = [
   { name: "apps-three-at-once", native: { ...working, apps: none, hold: ["agent-app-install"], events: { "agent-app-install": [{ event: "agent-app-progress", line: "Downloading the installer from its maker" }] } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Install: Codex"), press("button", "Install: pi")) },
   { name: "app-install-failed", native: { ...working, apps: none, refusals: { "agent-app-install": { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } } }, act: steps(apps_, press("button", "Install: Claude Code")), expect: waitForText("Claude Code wasn't installed") },
   { name: "app-end-unseen", native: { ...working, apps: none, refusals: { "agent-app-install": { code: "OPERATION_UNKNOWN", message: "Cotal stopped waiting, and can't tell whether this finished." } } }, act: steps(apps_, press("button", "Install: Claude Code")), expect: waitForText("This may not have finished") },
-  { name: "app-waits-for-agents", native: { ...working, apps: none, replies: { "agent-app-install": { app: installed[0], serviceRefresh: { state: "pending", reason: "agents-running" } } } }, act: steps(apps_, page => page.evaluate(now => { window.__scene.apps = now; }, installed), press("button", "Install: Claude Code")), expect: waitForText("Your spaces can use it once the running agents finish.") },
+  { name: "app-installed-beside-an-agent", native: { ...working, apps: none, replies: { "agent-app-install": { app: installed[0] } } }, act: steps(apps_, page => page.evaluate(now => { window.__scene.apps = now; }, installed), press("button", "Install: Claude Code")), expect: waitForText("Claude Code is installed.") },
   { name: "recovery-restart-asks", native: { ...working, apps: none, refusals: lost, replies: { service: portrait } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Restart background service")), expect: waitForText("These spaces are still connecting"), waits: true },
   { name: "recovery-restart-unread", native: { ...working, apps: none, refusals: { ...lost, ...unread } }, act: steps(apps_, press("button", "Install: Claude Code"), press("button", "Restart background service")), expect: waitForText("check which agents are running"), waits: true },
   { name: "recovery-remove-asks", native: { ...fresh, refusals: { ...fresh.refusals, install: { code: "CONFLICT", message: "in use", native: { code: "LEFTOVER_IN_USE" } } }, replies: { service: { availability: "absent", version: null, kind: null, own: false, identityKnown: true, agents: null, lines: null } } }, act: steps(press("button", "Sign in"), press("button", "Remove the old service")), expect: waitForText("check which agents are running"), waits: true },
@@ -284,6 +314,7 @@ export const scenes = [
   { name: "settings-remove-lists-spaces", native: { ...working, status: { ...working.status, account: account([connected], { desiredRevision: 4 }) }, replies: { service: portrait } }, act: steps(settings, press("button", "Remove the background service")), expect: waitForText("acme still lists this computer. To remove it there, go to Computers in Cotal Cloud."), waits: true },
   { name: "settings-remove-unread", native: { ...working, refusals: unread }, act: steps(settings, press("button", "Remove the background service")), expect: waitForText("check which agents are running"), waits: true },
   { name: "settings-sign-out-asks", native: { ...working, replies: { "logout-review": { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [{ space: "acme", agents: [{ id: "a1", name: "reviewer", application: "claude-code" }] }] } } }, act: steps(settings, press("button", "Sign out of Cotal Cloud")), waits: true },
+  { name: "settings-account-signed-out", native: { ...working, spaces: [], status: { ...working.status, account: { idpUrl: SELF, mode: "signed-out", hostSupport: "unknown", spaces: [] }, managers: [], agents: [] }, replies: { "logout-review": { kind: "logout-review", idp: SELF, mode: "ordinary", account: { kind: "absent" }, spaces: [] }, logout: { kind: "logout", localLogin: "absent", serverRevoked: null } } }, act: settings, expect: async page => { await page.getByRole("button", { name: "Remove cloud.example.com from this list" }).waitFor(); } },
   // An account without a name, whose server is gone.
   ...["settings-account-gone", "settings-sign-out-unconfirmed"].map((name, at) => ({ name, native: { ...working, status: { ...working.status, account: { ...gone, accounts: [gone, account([connected])] } },
     replies: { "logout-review": { kind: "logout-review", idp: GONE, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { kind: "logout", serverRevoked: false, localLoginCleared: true, removedRegistrations: [] } } },
@@ -303,6 +334,13 @@ export const scenes = [
     await waitForText("so it can't check the accounts")(page);
     if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");
   } },
+  { name: "home-computer-record", native: damagedRecord, expect: waitForText("Sign out and sign in again to list this computer anew.") },
+  { name: "home-computer-record-newer", native: unrecorded("newer", "A newer version of Cotal may have written it. Update Cotal."), expect: async page => {
+    await waitForText("Update Cotal.")(page);
+    if (await page.locator("#recover").count()) throw new Error("a sign-out is offered that keeps the record");
+  } },
+  { name: "settings-computer-record-asks", native: damagedRecord, act: pressRecovery("Sign out"), expect: async page => page.locator("main").getByRole("button", { name: "Sign out", exact: true }).waitFor(), waits: true },
+  { name: "settings-computer-record-done", native: damagedRecord, act: steps(pressRecovery("Sign out"), page => page.locator("main").getByRole("button", { name: "Sign out", exact: true }).click()), expect: page => page.getByText("You can remove the old one on the Computers page.").first().waitFor() },
   { name: "settings-add-account", native: { ...working, status: { ...working.status, account: account([connected], { idpUrl: SELF }) } }, act: steps(settings, press("button", "Add account")), expect: async page => {
     if (await page.evaluate(() => document.activeElement?.textContent) !== "Cotal Cloud") throw new Error("the next press could start a sign-in");
   } },
@@ -409,6 +447,13 @@ export const scenes = [
   { name: "update-downloading", native: { ...working, auto: false, update: { phase: "available", version: "0.231.0", checkedAt: Date.now() }, hold: ["app_update_download"] }, act: steps(settings, press("button", "Download update"), page => page.evaluate(() => window.__tell("desktop-update", { phase: "downloading", version: "0.231.0", downloaded: 42, total: 100 }))), expect: waitForText("42%") },
   { name: "update-restart-asks", native: { ...working, apps: none, auto: false, update: { phase: "ready", version: "0.231.0", checkedAt: Date.now() }, hold: ["agent-app-install"] }, act: steps(apps_, press("button", "Install: Claude Code"), settings, press("button", "Restart to update")), expect: waitForText("Restarting Cotal cancels what is still running here:") },
   { name: "updated", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, expect: waitForText("Updated to Cotal 0.230.0.") },
+  { name: "updating-by-itself", native: { ...working, status: { ...working.status, version: "0.229.0", generation: { state: "preparing" } }, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, expect: waitForText("Preparing the Cotal update") },
+  { name: "update-went-back", native: { ...working, platform: "win32", update: { phase: "available", version: "0.231.0", reason: "It didn't work on this computer before, so Cotal doesn't install it by itself." }, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.230.0", target: "0.231.0", phase: "failed", reopen: true, reason: "Setup code 26: The update to Cotal 0.231.0 did not work, so Cotal 0.230.0 is installed again and its background service is running. What happened: Its background service ended twice right after its start." } } }, expect: waitForText("so Cotal went back to 0.230.0.") },
+  { name: "update-stopped-partway", native: { ...working, platform: "win32", refusals: { status: { code: "SETUP_INTERRUPTED", message: "Setup was interrupted." } }, update: { phase: "failed", reason: "Cotal couldn't reach the update server. Nothing was installed." }, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.230.0", target: "0.231.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway. Cotal opens so you can finish the update." } } }, expect: async page => {
+    await waitForText("Install again finishes the update.")(page);
+    await waitForText("reach the update server")(page);
+    if (await page.getByRole("button", { name: "Try again" }).count()) throw new Error("two buttons install the update again");
+  } },
   { name: "updated-put-away", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { schema: 1, from: "0.229.0", target: "0.230.0", phase: "installed", reopen: true } } }, act: steps(waitForText("Updated to Cotal 0.230.0."), press("button", "Dismiss")), expect: async page => {
     if (await page.locator("#applied-update").count()) throw new Error("the update's end is still there after Dismiss");
   } },
@@ -416,6 +461,16 @@ export const scenes = [
   { name: "update-result-unreadable", native: { ...working, receipt: { taken: "startup", attempt: "1", result: { unreadable: true } } }, expect: waitForText("read the update result") },
   { name: "older-service", native: { ...working, status: { ...working.status, version: "0.229.0" } }, act: settings, expect: waitForText("still runs Cotal 0.229.0") },
   { name: "linux-settings", native: { ...working, platform: "linux" }, act: settings },
+  { name: "folder-keeps-sign-in", native: folderKeepsSignIn(openFolder), act: press("button", "Sign in"), expect: async page => {
+    const card = page.getByRole("region", { name: "What Cotal found" });
+    await card.getByText(/can't start its background service or agent apps while others can change it/).waitFor();
+    await card.getByRole("button", { name: "Fix folder permissions" }).waitFor();
+  } },
+  { name: "two-folders-keep-sign-in", native: folderKeepsSignIn(twoOpenFolders), act: press("button", "Sign in"), expect: async page => {
+    const card = page.getByRole("region", { name: "What Cotal found" });
+    await card.getByText(/Run in a terminal:\s+chmod go-w/).waitFor();
+    if (await card.getByRole("button", { name: "Fix folder permissions" }).count()) throw new Error("two folders have a button");
+  } },
   { name: "folder-repair-beside-service", native: folderBesideService, act: settings, expect: waitForText("Fix folder permissions"), waits: true },
   { name: "folder-question-beside-service", native: folderBesideService, act: steps(settings, press("button", "Fix folder permissions")), expect: waitForText("Remove their write access?"), waits: true },
 ];

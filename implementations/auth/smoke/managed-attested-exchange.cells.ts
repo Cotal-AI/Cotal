@@ -23,7 +23,7 @@ import { openConnectReader } from "../src/connect-reader.js";
 import { registryStores } from "../src/lifecycle-registry.js";
 import { ensureRootCredential } from "../src/root-credential.js";
 import { dataAccountAuth } from "../src/store.js";
-import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeAgentExchange, ledgerAuthorizeConnect, grantManagedActor, newActorToken, revokeManagedActor, withManagedGrantTransaction, type ActorRow } from "../src/ledger.js";
+import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerAclResolver, ledgerAuthorizeAgentExchange, ledgerAuthorizeConnect, grantManagedActor, newActorToken, revokeActor, revokeManagedActor, withManagedGrantTransaction, type ActorRow } from "../src/ledger.js";
 import { NO_AGENT_LINKS } from "../src/agent-link-reader.js";
 import { captureGrantOccurrence } from "../src/managed-parent-admission.js";
 import { childHandoffWasConsumed } from "../src/managed-child-handoff.js";
@@ -38,7 +38,7 @@ const exchange = (t: Tree, row: ActorRow, token: string, plugins: boolean) =>
   attempt(() => ledgerAuthorizeAgentExchange(t.dir, t.owner, row.actor, token, plugins));
 
 /** An ordinary managed grant under the same parent name, written the way stock writes one today. It has no original delegation. */
-function ordinaryChild(t: Tree, actor: string): { row: ActorRow; actorToken: string } {
+export function ordinaryChild(t: Tree, actor: string): { row: ActorRow; actorToken: string } {
   const secret = newActorToken();
   const row = grantManagedActor(t.dir, { owner: t.owner, actor, scope: ["run"], allowSubscribe: ["general"], allowPublish: ["general"], parent: `${t.owner}.${t.parent.actor}`,
     lifecycleUid: mintLifecycleUid(), tokenHash: secret.tokenHash, custody: { kind: "remote-manager", instanceId: INSTANCE } });
@@ -46,7 +46,7 @@ function ordinaryChild(t: Tree, actor: string): { row: ActorRow; actorToken: str
 }
 
 /** A child with a recorded edge, whatever wrote it: where it lives, how to ask for its exchange, and how to break and check its link. */
-interface Linked {
+export interface Linked {
   dir: string; space: string; owner: string; row: ActorRow; token: string;
   /** A channel in the row's read and post lists. */
   channel: string;
@@ -54,10 +54,10 @@ interface Linked {
   chainHolds(): Promise<boolean>;
 }
 
-const ask = (f: Linked, plugins: boolean): Promise<Issued> => exchangeFor(f, f.row.actor, f.token, plugins);
-type Credential = { pub: string[]; sub: string[]; labelWrites: string[]; role: string | undefined };
+export const ask = (f: Linked, plugins: boolean): Promise<Issued> => exchangeFor(f, f.row.actor, f.token, plugins);
+export type Credential = { pub: string[]; sub: string[]; labelWrites: string[]; role: string | undefined };
 
-const scopeOf = (got: Issued): string => got.ok ? `issued [${(got.token.act.scope ?? []).join(", ")}]` : `refused ${got.status}: ${got.error}`;
+export const scopeOf = (got: Issued): string => got.ok ? `issued [${(got.token.act.scope ?? []).join(", ")}]` : `refused ${got.status}: ${got.error}`;
 const issuedWithoutTags = (got: Issued): boolean => got.ok && !(got.token.act.scope ?? []).includes(TAGS_CAPABILITY);
 const sorted = (list: readonly string[]): string[] => [...list].sort();
 const withoutTags = (list: readonly string[]): string[] => list.filter(token => token !== TAGS_CAPABILITY);
@@ -83,7 +83,7 @@ async function credential(f: Linked, bearer: ValidatedUserToken): Promise<Creden
     labelWrites: LABEL_WRITES.flatMap(command => epRequestGrantRows(f.space, { endpoint: AUTH_ENDPOINT, command }, caller)) };
 }
 
-async function credentialOf(f: Linked, got: Issued): Promise<Credential | string> {
+export async function credentialOf(f: Linked, got: Issued): Promise<Credential | string> {
   if (!got.ok) return `no bearer was issued, so nothing is shown about it: refused ${got.status}: ${got.error}`;
   const made = await attempt(() => credential(f, got.token));
   return made.ok ? made.value : `the credential could not be minted: ${made.error.message}`;
@@ -95,7 +95,7 @@ function noLabelWrite(minted: Credential | string): void {
   must(held.length === 0, `the credential still holds ${held.length} label write request rows`);
 }
 
-function reaches(minted: Credential | string, f: Linked, how: "read" | "post"): void {
+export function reaches(minted: Credential | string, f: Linked, how: "read" | "post"): void {
   if (typeof minted === "string") throw new Error(minted);
   const subject = how === "read" ? channelRoute(f.space, "*", "*", f.channel, "legacy").subject : channelRoute(f.space, f.owner, f.row.actor, f.channel, "legacy").subject;
   must((how === "read" ? minted.sub : minted.pub).includes(subject), `the credential does not hold the ${how} subject of ${f.channel}`);
@@ -423,6 +423,27 @@ export function managedAttestedExchangeCells(r: Rig): Cell[] {
       const got = await exchange(t, ordinary.row, ordinary.actorToken, false);
       precondition(got.ok, "the ordinary child was not admitted");
       if (got.ok) must(got.value.scope.every(s => ordinary.row.scope.includes(s)), "the ordinary child's exchange returned a scope beyond its own row");
+    } },
+    { id: "E7", label: "through POST /exchange and the connect gate: when the person at the top of the chain is gone, a helper below is refused at its next exchange, and at the connect gate with a bearer it got before; a helper of a person who is still there passes both", run: async () => {
+      const gone = tree(r), there = tree(r);
+      const helper = (t: Tree): Linked => ({ ...treeChild(t), row: t.grand, token: t.grandToken });
+      const connects = (f: Linked, bearer: ValidatedUserToken) => attempt(() => ledgerAuthorizeConnect(f.dir, NO_AGENT_LINKS)(bearer));
+      const issued = async (f: Linked): Promise<ValidatedUserToken> => {
+        const got = await ask(f, false);
+        if (!got.ok) throw new RigDefect(`rig defect, not a finding: the helper was not admitted before the change: ${scopeOf(got)}`);
+        precondition((await connects(f, got.token)).ok, "the connect gate did not admit the helper before the change");
+        return got.token;
+      };
+      const goneBearer = await issued(helper(gone)), thereBearer = await issued(helper(there));
+      revokeActor(gone.dir, gone.owner, gone.parent.actor);
+      const renewed = await ask(helper(gone), false), connected = await connects(helper(gone), goneBearer);
+      const control = await ask(helper(there), false), controlConnected = await connects(helper(there), thereBearer);
+      await inner("E7", 4, [
+        ["the person is gone: the exchange is refused", () => must(!renewed.ok, scopeOf(renewed))],
+        ["the person is gone: the connect gate refuses the bearer issued before", () => must(!connected.ok, "the connect gate admitted it")],
+        ["control: the person is still there: the exchange issues", () => must(control.ok, scopeOf(control))],
+        ["control: the person is still there: the connect gate admits the bearer issued before", () => must(controlConnected.ok, controlConnected.ok ? "" : controlConnected.error.message)],
+      ]);
     } },
   ];
 }

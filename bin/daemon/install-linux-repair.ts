@@ -281,6 +281,20 @@ function readSystemdPolicyUnitState(run: NativeRun, unit: string, unitPath: stri
   } catch { return { loaded: false }; }
 }
 
+/** Why a daemon-reload could apply more than a new source of this unit, or nothing when it can't. */
+function reloadObstacle(state: SystemdPolicyUnitState, unit: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (!state.loaded) return "the systemd user manager did not verify the loaded unit";
+  if (state.dropInPaths !== "" || state.dropInOnDisk) return "drop-ins are present";
+  if (state.needsReload) return "the unit already has a pending reload";
+  const otherUnits = observeOtherUnitsNeedDaemonReload(nativeRun, unit, env);
+  if (otherUnits !== "none") return otherUnits === "other-pending" ? "another user unit has a pending reload" : "loaded user units could not be verified";
+  return undefined;
+}
+
+export function reloadObstacleFor(receipt: UnitReceipt, env: NodeJS.ProcessEnv): string | undefined {
+  return reloadObstacle(readSystemdPolicyUnitState(nativeRun, receipt.unit, receipt.unitPath, env), receipt.unit, env);
+}
+
 export function reloadRecoveredSystemdSource(receipt: UnitReceipt): void {
   const env = daemonUserServiceEnv();
   const state = readSystemdPolicyUnitState(nativeRun, receipt.unit, receipt.unitPath, env);
@@ -476,13 +490,8 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
       if (!state.needsReload && state.dropInPaths !== "") return false;
       return reloadUpgradedPolicyIfSafe(paths, receipt, env, report, state);
     }
-    if (!state.loaded) return skip(receipt.unit, "the systemd user manager did not verify the loaded unit");
-    if (state.dropInPaths !== "" || state.dropInOnDisk) return skip(receipt.unit, "drop-ins are present");
-    if (state.needsReload) return skip(receipt.unit, "the unit already has a pending reload");
-    const otherUnits = observeOtherUnitsNeedDaemonReload(nativeRun, receipt.unit, env);
-    if (otherUnits !== "none") {
-      return skip(receipt.unit, otherUnits === "other-pending" ? "another user unit has a pending reload" : "loaded user units could not be verified");
-    }
+    const obstacle = reloadObstacle(state, receipt.unit, env);
+    if (obstacle) return skip(receipt.unit, obstacle);
     const entry = argv[argv.lastIndexOf("daemon") - 1]!;
     const version = (JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8")) as { version?: string }).version ?? "";
     if (!version) return skip(receipt.unit, "the CLI package version could not be read");

@@ -146,6 +146,27 @@ def model_called(platform: str, sender: str, session_id: str) -> None:
             _operator_session = session_id
 
 
+def request_started(platform: str, session_id: str) -> None:
+    """A model request starts in the chat of the turn this thread runs. Hermes can give a chat a new
+    session id when it compacts the chat in the middle of a turn, so the operator chat's is read again
+    at each request."""
+    global _operator_session
+    if platform != "cotal" or _operator_session is None:
+        return
+    from gateway.session_context import get_session_env
+
+    if get_session_env("HERMES_SESSION_CHAT_ID", "") != OPERATOR:
+        return
+    with _lock:
+        if _operator_session is not None:
+            _operator_session = session_id
+
+
+def operator_session() -> Optional[str]:
+    """The session the operator chat's turn in progress called its model in, if it called it."""
+    return _operator_session
+
+
 def model_answered(platform: str, session_id: str, response: Any) -> None:
     """A run ended with the model's answer (``post_llm_call``): the operator chat's, when it ran in
     the session its model was called in."""

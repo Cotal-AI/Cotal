@@ -16,7 +16,7 @@ import type { RunCancelObservations } from "./run-cancel-observation.js";
 import { findActorUnified, withCurrentGrantRead } from "./ledger.js";
 import { liveCapabilityRestricted } from "./live-native-restriction.js";
 import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
-import { readCancellationAdmission, type RunDelegation } from "@cotal-ai/core";
+import { readCancellationAdmission, readRunIssuanceAdmission, type RunDelegation } from "@cotal-ai/core";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClient, AuthorityClientOpts } from "./authority-client.js";
 import type { RecordsScanner } from "./records-scanner.js";
@@ -268,7 +268,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         endpoint: "manager",
         observeManagerGate: observeLegacyManagerGate,
         readAdmission: (runId) => req.attempt === undefined ? readRunAdmission(recordsJsm, space, "manager", runId)
-          : readCancellationAdmission(recordsJsm, space, "manager", runId),
+          : readRunIssuanceAdmission(recordsJsm, space, "manager", runId),
         readRunStatus: async (runId) => (await readRunRecord(recordsKv, "manager", runId))?.status?.value,
         // Replayed under a read operator minted for that one run, the rows the manager's own read rides.
         readJournal: async (runId) => {

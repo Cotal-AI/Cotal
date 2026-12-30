@@ -10,13 +10,14 @@ import {
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir } from "@cotal-ai/workspace";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
-import type { AgentHandle } from "./runtime/index.js";
+import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import type { Manager } from "./manager.js";
 import { DEPROVISION_TIMEOUT_MS } from "./seat-stop.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { PendingRetirements } from "./pending-retirement.js";
+import { readSeatRecord, removeProvedReleasedSeatReference, type ReleasedSeatReference } from "./resume.js";
 
 /** What the teardown chain (trackDeprovision → deprovision → driveDeprovision →
  *  driveStaticRetirement) needs to tear one incarnation down. Each hop passes the value on as a
@@ -29,6 +30,8 @@ export interface TeardownTarget {
   delegated?: true;
   secretPaths?: { creds?: string; actorToken?: string; sentinelCreds?: string; control?: string; health?: string };
   runtime?: RuntimeReference;
+  /** Custody recovery proved this exact on-disk pointer; a different pointer is not ours to drop. */
+  provedReleasedSeat?: ReleasedSeatReference;
   delegatedHandle?: AgentHandle;
   launch?: { allowSubscribe: readonly string[] };
   /** The departed agent's admitted renewal, which the static terminal drains before it begins. */
@@ -72,6 +75,8 @@ export interface RetirementDeps {
   trackLifecycle(): () => void;
   beginLifecycle(): (() => void) | undefined;
   running(name: string): { lifecycleUid: string } | undefined;
+  handles(): AgentHandle[];
+  recordedRuntime(kind: string): Promise<ExecutionRuntime>;
 }
 
 /** Builds the {@link RetirementDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -92,6 +97,8 @@ export function retirementDeps(m: Manager): RetirementDeps {
     trackLifecycle: () => { m["lifecycleInFlight"]++; return () => m["releaseLifecycle"](); },
     beginLifecycle: () => m["beginLifecycle"](),
     running: (name) => m["agents"].get(name),
+    handles: () => [...m["agents"].values()].map(({ handle }) => handle),
+    recordedRuntime: (kind) => m["recordedRuntime"](kind),
   };
 }
 
@@ -143,6 +150,8 @@ export class Retirement {
       exited: (target) => this.seatExited(target),
       recorded: (target) => this.dropSeatRecord(target),
       finish: (target) => this.confirmRetirement(target),
+      handles: () => deps.handles(),
+      runtimeOf: (kind) => deps.recordedRuntime(kind),
     }, state);
   }
 
@@ -156,7 +165,18 @@ export class Retirement {
   private driveStaticRetirement(a: TeardownTarget) { return this.deps.driveStaticRetirement(a); }
   private awaitHandleExit(handle: AgentHandle) { return this.deps.awaitHandleExit(handle); }
   private shredUserSecrets(failures: CleanupFailure[], family: { actorToken?: string; sentinelCreds?: string; control?: string; health?: string }) { return this.deps.shredUserSecrets(failures, family); }
-  private dropSeatRecord(a: { name: string; lifecycleUid: string }) { return this.deps.dropSeatRecord(a); }
+  private dropSeatRecord(a: { name: string; lifecycleUid: string }): void {
+    const { workspaceRoot, space } = this.config;
+    const proved = this.pending.targetOf(a.lifecycleUid)?.provedReleasedSeat;
+    if (proved) return removeProvedReleasedSeatReference(workspaceRoot, space, a.name, proved);
+    // An older retirement journal says nothing about which released runtime was proved gone.
+    if (this.pending.has(a.lifecycleUid)) {
+      try {
+        if (readSeatRecord(workspaceRoot, space, a.name)?.state === "ended") return;
+      } catch { /* The usual record cleanup handles and reports damage. */ }
+    }
+    this.deps.dropSeatRecord(a);
+  }
   private fenceRetiringAcl(a: { id: string; lifecycleUid: string }) { return this.deps.fenceRetiringAcl(a); }
   private lifecycleMembershipInventory(a: { id: string; lifecycleUid: string }) { return this.deps.lifecycleMembershipInventory(a); }
 
@@ -506,8 +526,12 @@ export class Retirement {
       : this.pending.confirm(a);
     if (unfinished === undefined) {
       // The record names this incarnation only, so a confirmed retirement removes it and a successor's record stays.
-      this.dropSeatRecord(a);
-      unfinished = this.pending.settle(a.lifecycleUid);
+      try {
+        this.dropSeatRecord(a);
+        unfinished = this.pending.settle(a.lifecycleUid);
+      } catch (error) {
+        unfinished = `the service retired the agent, but its released runtime reference could not be removed (${rejectionText(error)})`;
+      }
     }
     if (unfinished !== undefined) {
       if (hold && !this.unrevoked.has(a.lifecycleUid)) hold.lastError = unfinished;

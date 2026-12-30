@@ -1,5 +1,96 @@
 # @cotal-ai/workspace
 
+## 0.251.0
+
+### Patch Changes
+
+- 281b1f8: `cotal team show <id>` names each agent of a booted team that the manager did not start, with the manager's reason and the time. Until now the reason stood only in the manager's log, and the receipt of `cotal team boot` did not say where to look.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/owner-session@0.251.0
+
+## 0.250.2
+
+### Patch Changes
+
+- 9ad7b20: A full backup of an authenticated space can now be restored after recorded revocations of the same account. The root records revocations from `cotal auth revoke-credential` and from the files service taking over a registration when a space starts. It keeps the last 64 records per space. Restore reports how many records link the backup's trust to current trust. It refuses a backup that needs an older record or has an unrecorded step in that chain. A backup taken before a revocation that an earlier release did not record still cannot be restored. System-account rotation, account signing-key rotation, changes to sign-in trust or to the services the account imports, and a different space or account still block full restore. The backup fingerprint format is unchanged.
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/owner-session@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- 24d7fb3: `cotal update --self` no longer goes back to the old version because of a background service that already failed to start before the update. The new version is kept, tries to start the service as its last step, and says what is left to do. This works on Linux and macOS.
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/owner-session@0.250.1
+
+## 0.250.0
+
+### Patch Changes
+
+- 85cac7c: Refuse two kinds of damaged input before `cotal up` restores a preserved agent's folder. A seat checkpoint whose `profile` has no valid digest is refused by name, where it ended in an internal error or went unnoticed. An agent file that was replaced by a link after `cotal down --preserve-state` is refused before the folder is restored; the manager refused it only afterwards.
+- 0f56794: On Linux, the desktop app now says which folder keeps the background service from starting when other accounts on the computer can change it, such as `~/.config`. It says so on Home, also at the first sign-in, and **Fix folder permissions** now covers the folder systemd reads the service from. If one press isn't enough, for example with two open folders, the app names each folder and shows the command. Until now it said only that the background service refused the request, or to install Cotal again. `cotal daemon start`, `setup` and `repair` name the folder and the command as well.
+- 5d80926: One skill package that can't be used no longer blocks the others. Before, `cotal library` and every agent with a skill list were refused because of it. `cotal library` now names that package with its problems, and only an agent that asks for it is refused, with the reason. A Manager that lists its packages for their owner leaves it out and names it in its log.
+- 5462b97: `cotal agent selection <agent>` now finds the agents that Cotal's background service runs, so also those of the desktop app. It said that such an agent has no skill list on this computer.
+- 46241db: `cotal status` and `cotal update --check` now say when the last automatic update was ended because it took too long, and when Cotal tries again. Until now only `cotal daemon status` showed it.
+- Updated dependencies [ff33b5c]
+- Updated dependencies [7034937]
+- Updated dependencies [7ade347]
+- Updated dependencies [1cae58b]
+- Updated dependencies [8d6ff61]
+- Updated dependencies [7bee8f6]
+  - @cotal-ai/core@0.250.0
+  - @cotal-ai/owner-session@0.250.0
+
+## 0.249.2
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.2
+  - @cotal-ai/owner-session@0.249.2
+
+## 0.249.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.249.1
+  - @cotal-ai/owner-session@0.249.1
+
+## 0.249.0
+
+### Minor Changes
+
+- f7bb81d: Allow a configured Manager to check live start rights for agents and workflows on the caller's existing connection. Current restrictions also govern workflow helper enrollment and cancellation. An agent keeps the ability to answer a pause addressed to its seat and despawn its own helpers.
+
+### Patch Changes
+
+- f7bb81d: A hosted session can post to an ordinary channel after a live grant and loses that ability on its next call after removal. Delivery publishes on a broker-confined subject that preserves attributed sender identity.
+- f7bb81d: Hosted sessions admitted for mediated channel access can join and read ordinary channels as their rights change on the same connection. Delivery checks the current right before releasing each page. After removal or expiry, the reader joins again with a fresh cursor.
+- f7bb81d: A session can read its own current rights and wait for a later revision over its existing delivery request row. The reply contains only that session's own ask statuses.
+- Updated dependencies [f7bb81d]
+- Updated dependencies [681bd75]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+- Updated dependencies [f7bb81d]
+  - @cotal-ai/core@0.249.0
+  - @cotal-ai/owner-session@0.249.0
+
 ## 0.248.0
 
 ### Patch Changes

@@ -429,13 +429,13 @@ for (const item of items) {
   const slowStarted = Date.now();
   const slow = await readStatus();
   const slowRow = slow.managers[0]?.connectors?.find(row => row.agent === latePathConnector.connector);
-  check("daemon status reports why PATH could not be refreshed", slowRow?.state === "unavailable" && /PATH.*timed out after 1\.5 seconds/.test(slowRow.reason ?? "") && !slowRow.reason?.includes("private-path-reader-fixture"), slowRow);
+  check("daemon status keeps the last complete reading while the login shell is busy", slowRow?.state === "unavailable" && Boolean(slowRow.reason?.includes(latePathConnector.binary)) && !slowRow.reason?.includes("private-path-reader-fixture"), slowRow);
   check("status answers before the slow shell exits and leaves the daemon and Manager unchanged", Date.now() - slowStarted < 10_000 && slow.pid === daemonPidBefore && slow.managers[0]?.pid === managerPidBefore && slow.managers[0]?.instanceId === managerInstance, slow);
   check("a previously available app stays available after a failed PATH refresh", slow.managers[0]?.connectors?.some(row => row.agent === "caller-existing" && row.state === "available") === true);
   const slowLaunchStarted = Date.now();
   const slowLaunch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_slow_path_refusal", "--no-events", "--detach", "--json"], fixture.participant);
   const slowReply = slowLaunch.stdout + slowLaunch.stderr;
-  check("launch refuses within a bound and explains the failed account PATH read", slowLaunch.code !== 0 && Date.now() - slowLaunchStarted < 12_000 && /PATH.*timed out after 1\.5 seconds/.test(slowReply) && !slowReply.includes("private-path-reader-fixture") && !existsSync(join(root, "ready-seat_slow_path_refusal.json")), slowReply);
+  check("launch refuses within a bound and explains the failed account PATH read", slowLaunch.code !== 0 && Date.now() - slowLaunchStarted < 20_000 && /PATH.*timed out after 10 seconds/.test(slowReply) && !slowReply.includes("private-path-reader-fixture") && !existsSync(join(root, "ready-seat_slow_path_refusal.json")), slowReply);
   check("pinned launch after a PATH timeout advises retrying the read, not restoring the app", slowLaunch.code === 2 && slowReply.includes("then try again") && !slowReply.includes("Restore the harness"), slowReply);
 
   for (const probe of [

@@ -5,7 +5,8 @@
  * the other holder of the role is never handed the request. A steer that Codex refuses, a failed turn and
  * a crash of the app-server each end the hold. A message that waits behind a turn the person started comes
  * after it, unless the agent read it with a peek and answered it by its id. One that a peek had shown says so when
- * it comes, and says nothing of a failed handoff.
+ * it comes, and says nothing of a failed handoff. A read in a person's turn that still waits when the turn ends,
+ * or whose caller cancels it, clears nothing.
  *
  * Run: pnpm smoke:codex-role-hold   (needs `nats-server` on PATH)
  */
@@ -15,10 +16,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MeshAgent, cotalToolSpecs, type AgentConfig, type InboxItem } from "@cotal-ai/connector-core";
 import { connect } from "@nats-io/transport-node";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CotalEndpoint, dmDurable, dmStream, isReachable, parsePrincipalKey } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { CodexSupervisorSurface } from "../src/host-surface.js";
 import { CodexTurnLoop } from "../src/host-turn-loop.js";
+import { buildCodexMcpDelegate, startDelegatedCotalMcp } from "../src/mcp.js";
 
 const { check, finish } = createSuite();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -35,9 +39,9 @@ const broker = spawn("nats-server", ["-js", "-p", servers.split(":").pop()!, "-s
 const releaseBroker = teardownOnSignal(broker, dir);
 
 /** One Codex agent: the shipped turn loop over a real MeshAgent, wired as host-worker.ts wires it. */
-function seat(name: string) {
+function seat(name: string, role = ROLE) {
   const config = {
-    space, name, id: name.toLowerCase(), kind: "agent", role: ROLE, servers,
+    space, name, id: name.toLowerCase(), kind: "agent", role, servers,
     subscribe: [], allowSubscribe: [], allowPublish: [], tls: false, ackWaitMs: ACK_WAIT_MS,
   } as AgentConfig;
   const agent = new MeshAgent(config);
@@ -47,7 +51,8 @@ function seat(name: string) {
   const thread: string[] = [];
   /** What Codex is being asked to steer in, with whether its message was held at that moment. */
   const steered: [text: string, held: boolean][] = [];
-  const state = { busy: false, takesSteer: true };
+  /** `presence` is what the turn loop waits for before it starts the turn that follows a person's. */
+  const state = { busy: false, takesSteer: true, presence: Promise.resolve() };
   const driver = {
     get busy() { return state.busy; },
     thread: "thread",
@@ -56,12 +61,12 @@ function seat(name: string) {
     steer: async (text: string) => { received.push(text); if (state.takesSteer) thread.push(text); steered.push([text, agent.inboxPreview().some((item) => text.includes(item.text) && agent.isInFlight(item.recvKey))]); return state.takesSteer; },
   };
   const surface = { driver, isStopping: () => false, isReady: () => true, log: () => {}, onLatchCleared: () => {} } as unknown as CodexSupervisorSurface;
-  const loop = new CodexTurnLoop({ agent, surface, safeStatus: async () => {}, safeCondition: async () => {} });
+  const loop = new CodexTurnLoop({ agent, surface, safeStatus: () => state.presence, safeCondition: async () => {} });
   agent.on("incoming", (item: InboxItem) => loop.onIncoming(item));
   agent.on("wake", () => { if (!state.busy) void loop.drive(); });
   const row = (text: string) => agent.inboxPreview().find((item) => item.text.includes(text));
   return {
-    agent, loop, received, steered, state,
+    agent, config, loop, received, steered, state,
     got: (text: string) => received.filter((input) => input.includes(text)).length,
     row,
     held: (text: string) => { const item = row(text); return item !== undefined && agent.isInFlight(item.recvKey); },
@@ -74,7 +79,14 @@ function seat(name: string) {
   };
 }
 
-const ann = seat("Ann"), ben = seat("Ben");
+/** A promise with its release. */
+function hold() {
+  let release!: () => void;
+  const held = new Promise<void>((done) => { release = done; });
+  return { held, release };
+}
+
+const ann = seat("Ann"), ben = seat("Ben"), cat = seat("Cat", "reader");
 const op = new CotalEndpoint({ space, servers, card: { name: "Op", kind: "agent", id: "op" }, channels: [] });
 op.on("error", () => {});
 /** What the sender got back: the id each DM answers. */
@@ -190,8 +202,80 @@ try {
     prompt.includes("(cotal_inbox has shown you this one already) SEEN-WHILE-WAITING") && !prompt.includes("already) NEVER-SEEN") && !prompt.includes("broker redelivery"), prompt);
   other.end("completed");
   check("and that prompt's clean end settles both", await until(() => other.agent.inboxPreview().length === 0) && await until(async () => await unacknowledged() === 0), await unacknowledged());
+
+  // Codex calls the shipped endpoint during a person's turn. The read has chosen a role request and a direct message,
+  // and the answer to the take of the request is held back.
+  cat.agent.start();
+  await until(() => op.getRoster().some((p) => p.card.name === "Cat"));
+  await sleep(1_000);
+  const mcp = await startDelegatedCotalMcp(buildCodexMcpDelegate(cat.agent, cat.config, () => cat.loop.personsTurn), () => {}, () => "thread");
+  const client = new Client({ name: "codex", version: "0" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { authorization: `Bearer ${mcp.token}` } } }));
+  const takeChosen = cat.agent.takeChosen.bind(cat.agent);
+  /** Read in a person's turn, up to the point where the take has been asked for. */
+  const waitingRead = async (n: number) => {
+    const words = [`READ-ROLE-${n}`, `READ-DM-${n}`];
+    cat.received.length = 0;
+    cat.state.busy = true;
+    await op.anycast("reader", words[0]!);
+    await op.unicast(cat.agent.id, words[1]!);
+    const waited = await until(() => words.every((text) => cat.row(text) !== undefined));
+    const take = hold(), asked = hold(), cancel = new AbortController();
+    cat.agent.takeChosen = async (...args) => {
+      cat.agent.takeChosen = takeChosen;
+      const taken = await takeChosen(...args);
+      asked.release();
+      await take.held;
+      return taken;
+    };
+    const reply = client.callTool({ name: "cotal_inbox", arguments: {}, _meta: { threadId: "thread" } }, undefined, { signal: cancel.signal })
+      .then((result) => JSON.stringify(result.content), () => "cancelled");
+    await asked.held;
+    return {
+      words, take, cancel, reply, waited,
+      left: () => words.filter((text) => cat.row(text) !== undefined),
+      /** How often a turn of the connector brought each of them. */
+      brought: () => words.map((text) => cat.got(text)).join(),
+    };
+  };
+  const read = async (r: { take: { release(): void } }) => { r.take.release(); await until(() => mcp.inFlightCount() === 0); };
+
+  const interrupted = await waitingRead(1), idle = hold();
+  cat.state.presence = idle.held;
+  cat.end("interrupted", false);
+  await read(interrupted);
+  check("a read that still waits when the person's turn ends clears nothing", interrupted.waited && interrupted.left().length === 2, interrupted.left());
+  idle.release();
+  await until(() => cat.received.length > 0);
+  check("the connector's next turn brings each message once", interrupted.brought() === "1,1", cat.received);
+  cat.state.presence = Promise.resolve();
+  cat.end("completed");
+  await until(() => interrupted.left().length === 0);
+
+  const cancelled = await waitingRead(2);
+  cancelled.cancel.abort();
+  await sleep(500);
+  await read(cancelled);
+  check("a read that Codex cancels clears nothing", cancelled.waited && await cancelled.reply === "cancelled" && cancelled.left().length === 2, cancelled.left());
+  cat.end("completed", false);
+  await until(() => cat.received.length > 0);
+  check("and the next turn brings each message once", cancelled.brought() === "1,1", cat.received);
+  cat.end("completed");
+  await until(() => cancelled.left().length === 0);
+
+  const kept = await waitingRead(3);
+  await read(kept);
+  const shown = await kept.reply;
+  check("the same read in a turn that still runs returns both messages and clears them",
+    kept.waited && kept.words.every((text) => shown.includes(text)) && await until(() => kept.left().length === 0), { shown, left: kept.left() });
+  cat.end("completed", false);
+  await sleep(ACK_WAIT_MS * 2);
+  check("and neither comes again", kept.brought() === "0,0" && kept.left().length === 0, cat.received);
+  await client.close();
+  await mcp.close();
   await nc.close();
 } finally {
+  await cat.agent.stop().catch(() => {});
   await ann.agent.stop().catch(() => {});
   await ben.agent.stop().catch(() => {});
   await op.stop().catch(() => {});

@@ -1,7 +1,7 @@
 /**
  * What a Claude Code seat without a terminal starts with (`seat-mode=structured`, and every managed seat
  * on Windows): whose settings it uses in a folder, the arguments and private files of its launch, and the
- * checks on Claude's first answers. It builds launches and starts no Claude, only Git. Linux and Windows run it.
+ * checks on Claude's first answers. It builds launches and starts no Claude, only Git. Linux, macOS and Windows run it.
  *
  * Run: pnpm smoke:claude-structured-launch
  */
@@ -11,16 +11,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
-import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { createSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
 import { claudeResumeTranscript } from "../src/carried.js";
 import { claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv, structuredSystemText } from "../src/structured-launch.js";
 import { STRUCTURED_FLOOR, structuredHandshakeRefusal, structuredInitFrameRefusal } from "../src/structured-transport.js";
 
-if (process.platform === "darwin") skipSuite("Claude Code runs without its terminal on Linux and Windows only");
 const windows = process.platform === "win32";
 const { check, finish } = createSuite();
-check("Claude declares cooperative sleep on Linux and leaves it unavailable on Windows", claudeConnector.supportsSleep === !windows);
+check("Claude declares cooperative sleep, except on Windows", claudeConnector.supportsSleep === !windows);
 // The launches make their private folders under the temp folder, and nothing here starts a child to remove them.
 const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "claude-structured-launch-")));
 for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
@@ -118,7 +117,7 @@ for (const name of ["TMPDIR", "TEMP", "TMP"]) process.env[name] = scratch;
     if (!windows) {
       const request = { ...structured, cwd: project, launchOptions: undefined, claudeSeatMode: "choose-first-run" as const };
       const mode = claudeConnector.chooseClaudeSeatMode!(request);
-      check("a fresh Linux profile selects the first-run seat mode", mode === "first-run-structured", mode);
+      check("a fresh profile selects the first-run seat mode", mode === "first-run-structured", mode);
       const projectConfig = join(project, ".claude");
       mkdirSync(projectConfig);
       writeFileSync(join(projectConfig, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "touch project-hook-ran" }] }] } }));

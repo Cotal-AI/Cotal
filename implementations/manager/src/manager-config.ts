@@ -28,6 +28,8 @@ export interface ManagerConfig {
   /** Shared with live admission and status; settings writes publish only after persistence. */
   maxAgents: number;
   maxAgentsWarning?: string;
+  /** The names whose agents this Manager starts by itself once the name is free, each with its owner. */
+  waitingStarts?: ReadonlyMap<string, string | undefined>;
   readonly maxAgentsReady?: () => boolean;
   /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
   seatCap: SeatCap;

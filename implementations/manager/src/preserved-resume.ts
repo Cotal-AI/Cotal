@@ -19,6 +19,7 @@ import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readRetainedSource } from "./retained-source.js";
+import { claudePermissionModePath } from "./launch.js";
 import { retainedAccess, type RetainedAccess } from "./retained-access.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -71,7 +72,7 @@ interface PreparedResume {
 
 type MaterializedResume = PreparedResume & { spec: LaunchSpec };
 type RetainedLaunchAuthority = Pick<LaunchOpts, "id" | "creds" | "userAuth" | "role"> & { access: RetainedAccess; rootExpiresAt?: number };
-type RetainedAuthorityPurpose = "relaunch" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
+type RetainedAuthorityPurpose = "relaunch" | "wake" | "adopt-running" | "keep-stopped" | "restart-in-process" | "stop";
 
 /** What {@link PreservedResume} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -114,6 +115,7 @@ export interface PreservedResumeDeps {
   recordContinuity: (...args: Parameters<Manager["recordContinuity"]>) => ReturnType<Manager["recordContinuity"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
   recordSlotCustody: (...args: Parameters<Manager["recordSlotCustody"]>) => ReturnType<Manager["recordSlotCustody"]>;
+  recordedRuntime: (...args: Parameters<Manager["recordedRuntime"]>) => ReturnType<Manager["recordedRuntime"]>;
   recordSlotRuntime: (...args: Parameters<Manager["recordSlotRuntime"]>) => ReturnType<Manager["recordSlotRuntime"]>;
   dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
   refreshSeatRecord: (...args: Parameters<Manager["refreshSeatRecord"]>) => ReturnType<Manager["refreshSeatRecord"]>;
@@ -167,6 +169,7 @@ export function preservedResumeDeps(m: Manager): PreservedResumeDeps {
     recordContinuity: (...args) => m["recordContinuity"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
     recordSlotCustody: (...args) => m["recordSlotCustody"](...args),
+    recordedRuntime: (...args) => m["recordedRuntime"](...args),
     recordSlotRuntime: (...args) => m["recordSlotRuntime"](...args),
     dropSeatRecord: (...args) => m["dropSeatRecord"](...args),
     refreshSeatRecord: (...args) => m["refreshSeatRecord"](...args),
@@ -290,6 +293,7 @@ export class PreservedResume {
     const dependencies = [a.launch.source.configPath];
     if (a.launch.source.kind === "manifest" && a.launch.source.runId)
       dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${a.launch.source.runId}.json`));
+    if (a.launch.claudePermissionMode) dependencies.push(claudePermissionModePath(this.config.workspaceRoot, a.lifecycleUid, a.launch.claudePermissionMode));
     return structuredClone({
       space: this.config.space,
       name: a.name,
@@ -723,7 +727,8 @@ export class PreservedResume {
     purpose: RetainedAuthorityPurpose = "relaunch",
   ): Promise<RetainedLaunchAuthority> {
     // Adoption already checked the references. In-process recovery has its own live launch options.
-    const referenceError = purpose === "adopt-running" || purpose === "restart-in-process" ? undefined : this.inventoryReferenceError(entry);
+    const referenceError = purpose === "adopt-running" || purpose === "restart-in-process" ? undefined
+      : this.inventoryReferenceError(entry, purpose === "wake" || purpose === "keep-stopped" || purpose === "stop");
     if (referenceError) throw new Error(`retained agent ${entry.name}: ${referenceError}`);
     const access = retainedAccess(entry.launch);
     this.validateRetainedEventChannels(entry, access);
@@ -912,7 +917,7 @@ export class PreservedResume {
    *  reference, and user or open meshes, which keep no slot. */
   private async orphanedResumeSeat(entry: ManagerResumeAgent, principal: string, liveRoster: Presence[]): Promise<RuntimeReference | undefined> {
     if (!this.auth || this.userMode || entry.identity.mode !== "static") return undefined;
-    const runtime = this.runtimeFor(entry.launch.runtime);
+    const runtime = await this.deps.recordedRuntime(entry.launch.runtime);
     if (typeof (runtime as Partial<CustodialRuntime>).reap !== "function") return undefined;
     if (liveRoster.some((p) => p.card.id === principal && p.lifecycleUid !== entry.identity.lifecycleUid)) return undefined;
     const slot = await this.readStaticReconcileSlot(entry.name);
@@ -926,7 +931,7 @@ export class PreservedResume {
    *  proves nothing or the principal stays live, which means another process holds it. */
   private async reapOrphanedResumeSeat(principal: string, reference: RuntimeReference): Promise<string | undefined> {
     try {
-      const evidence = await requireRuntimeReap(this.runtimeFor(reference.kind), reference);
+      const evidence = await requireRuntimeReap(await this.deps.recordedRuntime(reference.kind), reference);
       console.error(`resume: reaped orphaned seat ${reference.kind}:${reference.id} of retained principal "${principal}" (${evidence.detail})`);
     } catch (e) {
       return `retained principal "${principal}" is already live and its recorded seat ${reference.kind}:${reference.id} could not be reaped: ${rejectionText(e)}`;

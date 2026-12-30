@@ -1,0 +1,2 @@
+# A folder whose team first ran with `cotal up -f` boots and starts again its team with `cotal team boot`. Real stack, a stand-in for Jcode.
+smoke:team-boot-file-first:live

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { assertSeatId, bootToken, processStatFields, processStartToken, writePrivate } from "./record.js";
+import { assertSeatId, bootToken, processStatFields, processStartToken, statRuns, writePrivate } from "./record.js";
 import { flockExclusiveNb } from "./peercred.js";
 
 const CGROUP_ROOT = "/sys/fs/cgroup";
@@ -222,7 +222,7 @@ function recordIdentity(runner: WorkScopeRunner, host: Pick<ScopeIdentity, "boot
   const deadline = Date.now() + 4_000;
   while (start && Date.now() < deadline) {
     const stat = processStatFields(pid);
-    if (!stat || stat[19] !== start || stat[0] === "Z") break;
+    if (!stat || stat[19] !== start || !statRuns(stat)) break;
     const group = processGroup(pid);
     if (group && posix.basename(group) === unit) {
       const shown = showScope(runner, unit);

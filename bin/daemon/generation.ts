@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, linuxUpdateActivationFenced, loadExtensionsManifest, logicalExecutionEntry, readUpdateRecovery, recordUpdateActivation, recoveryDisposition, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
+import { appNode } from "./app-node.js";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { ManagerStartupError } from "./manager-start-failure.js";
@@ -222,7 +223,8 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     }
     if (!activates || Date.now() < retryAt) return;
     busy = true;
-    const child = spawn(process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    // With the Node that its worker will run on.
+    const child = spawn(appNode(dirname(file), next)?.path ?? process.execPath, [entry, "--version"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     let output = "", settled = false, timedOut = false;
     child.stdout.on("data", (chunk) => { if (output.length < 1024) output += String(chunk); });
     child.stderr.resume();

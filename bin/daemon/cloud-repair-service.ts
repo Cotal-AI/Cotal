@@ -10,7 +10,7 @@ interface AccountScopes { repairScope(key: string): AccountScope }
 
 export function serviceCloudRepair(options: { readonly paths: DaemonPaths; readonly daemonHome: string | undefined; readonly version: string }, log: (line: string) => void, account: () => AccountScopes): CloudRepair {
   return createCloudRepair({
-    plan: () => planRepair(options),
+    plan: approved => planRepair(options, approved),
     apply: async (digest, consent, scope) => {
       let failure: unknown;
       const result = await applyRepair({ ...options, digest, consent, scope, onFailure: error => { failure = error; } });

@@ -38,6 +38,17 @@ export type QuiesceReply =
   | { ok: true; sessionId: string; sessionFile?: string }
   | { ok: false; reason: string };
 
+/** What a `quiesce` would answer now, without pausing the agent. `background` is `none` when the connector knows
+ *  that sleep would end no work outside a turn, and `unknown` when it can't tell. */
+export type SleepCheckReply =
+  | { ok: true; sessionId: string; sessionFile?: string; background: "none" | "unknown" }
+  | { ok: false; reason: string };
+
+/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out. */
+export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply): Record<string, unknown> {
+  return { ...(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
+}
+
 /** Reply returned by an authenticated `{ op: "unquiesce" }` control frame. */
 export type UnquiesceReply =
   | { ok: true }
@@ -76,6 +87,8 @@ export interface ControlServerOpts {
    *  recovery to the exact Pi JSONL session, never to a newest-session heuristic. Undefined means
    *  the connector has not reached session_start yet. */
   onSession?: () => string | undefined;
+  /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. */
+  onSleepCheck?: () => SleepCheckReply;
   /** Optional local-only read of this managed seat's fork source. */
   onForkSource?: (request: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
   /** Cooperative sleep gate: invoked on an authenticated `{ op: "quiesce" }` frame. When absent,
@@ -308,9 +321,9 @@ async function serveControlRequest(
     return;
   }
   if (op === "session") {
-    const sessionId = opts.onSession?.();
+    const reply = sessionReply(opts.onSession?.(), opts.onSleepCheck?.());
     try {
-      sock.end(seal(JSON.stringify(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" })).line);
+      sock.end(seal(JSON.stringify(reply)).line);
     } catch {
       /* client gone */
     }

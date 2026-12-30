@@ -31,6 +31,8 @@ try{
    ["1.0.0", "waiting for agents to stop", undefined],
    ["2.0.0", "staged pre-install check refused: PRIVATE", "the new installation failed its pre-install check"],
    ["2.0.0", "update snapshot refused: PRIVATE", "Cotal could not save its recovery snapshot"],
+   ["2.0.0", "Automatic update timed out; retrying automatically", "stopped: it took too long"],
+   ["2.0.0", "Automatic update timed out; updater stopped", "stopped: it took too long"],
    ["1.9.0", "waiting for agents to stop", undefined],
    ["2.0.0", "updated to 2.0.0", undefined],
  ] as const;
@@ -78,6 +80,22 @@ try{
  const unexplained = await cli(["--plain"]);
  assert.match(unexplained, /The automatic update to 2\.0\.0 didn't finish\. To update now, run/);
  for (const row of ["Last result", "Failures", "Next attempt"]) assert.ok(unexplained.includes(row), row);
+ // `cotal status` says the same from the records alone.
+ writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: false }), { mode: 0o600 });
+ writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: "99.0.0", attemptedAt: Date.now(), checkedAt: Date.now(), firstSeenAt: Date.now() }), { mode: 0o600 });
+ const status = async (result: string, failures: number) => {
+   writeFileSync(attempt, JSON.stringify({ version: "99.0.0", result, next, failures }), { mode: 0o600 });
+   const child = spawn(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "status", "--plain"], { cwd: root, env: { ...env, COTAL_NO_UPDATE_CHECK: undefined }, stdio: ["ignore", "pipe", "pipe"] });
+   let said = "";
+   child.stdout.on("data", chunk => said += chunk); child.stderr.on("data", chunk => said += chunk);
+   await new Promise(done => child.once("close", done));
+   return said.replace(/\s+/g, " ");
+ };
+ assert.match(await status("Automatic update timed out; retrying automatically", 1), /The automatic update to 99\.0\.0 stopped: it took too long\. It tries again at \S+, if the background service is running\./);
+ assert.match(await status("waiting for agents to stop", 0), /The automatic update to 99\.0\.0 waits until your running agents have stopped\./);
+ const done = await status("updated to 99.0.0", 0);
+ assert.match(done, /This machine/);
+ assert.doesNotMatch(done, /The automatic update to /);
  Object.assign(update,{automatic:false});assert.match(await cli(["--plain"]),/Automatic updates\W+off\b/);
  assert.equal(JSON.parse(await cli(["--json"])).result.automaticUpdate, undefined);
  Object.assign(update,{channel:"desktop"});assert.match(await cli(["--plain"]),/Automatic updates\W+set in Cotal Desktop/);

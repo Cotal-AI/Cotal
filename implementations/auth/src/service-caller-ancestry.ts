@@ -17,7 +17,7 @@ const caller = (p: ServicePrincipal) => ({ owner: p.owner, actor: p.actor, uid: 
 
 type ReadActor = (owner: string, actor: string) => ReturnType<typeof findActorUnified>;
 
-function currentParent(readActor: ReadActor, principal: ServicePrincipal, seen: Set<string>): ServicePrincipal | undefined {
+function parentAlias(readActor: ReadActor, principal: ServicePrincipal, seen: Set<string>): Pick<ServicePrincipal, "owner" | "actor"> | undefined {
   if (seen.size >= 32 || seen.has(principal.lifecycleUid)) return fail();
   seen.add(principal.lifecycleUid);
   const row = readActor(principal.owner, principal.actor);
@@ -29,18 +29,27 @@ function currentParent(readActor: ReadActor, principal: ServicePrincipal, seen: 
   if (row.kind !== "managed-agent") return fail();
   const parent = parsePrincipalKey(row.parent);
   if (!parent || parent.owner !== principal.owner) return fail();
+  return { owner: parent.owner, actor: parent.actor };
+}
+
+function currentParent(readActor: ReadActor, principal: ServicePrincipal, seen: Set<string>): ServicePrincipal | undefined {
+  const parent = parentAlias(readActor, principal, seen);
+  if (!parent) return undefined;
   const parentRow = readActor(parent.owner, parent.actor);
   if (!parentRow?.lifecycleUid) return fail();
-  return { owner: parent.owner, actor: parent.actor, lifecycleUid: parentRow.lifecycleUid };
+  return { ...parent, lifecycleUid: parentRow.lifecycleUid };
 }
 
 async function activeGrants(args: CallerAncestry, principal: ServicePrincipal): Promise<ServiceCallerGrant[]> {
   const policy = await args.readPolicy(principal);
   if (!policy || canonicalJson(policy.grantee) !== canonicalJson(principal)) return fail();
-  const { endpoint, instanceId, approvalDigest } = args.service;
-  return policy.grants.filter(g => g.status.state === "active" && g.endpoint === endpoint
+  return policy.grants.filter(g => g.status.state === "active" && grantMatchesService(g, args.service));
+}
+
+function grantMatchesService(g: ServiceCallerGrant, { endpoint, instanceId, approvalDigest }: CallerAncestry["service"]): boolean {
+  return g.endpoint === endpoint
     && g.instanceId === instanceId && g.serviceApprovalDigest === approvalDigest
-    && g.source.kind === "service-owner" && g.source.approvalDigest === approvalDigest);
+    && g.source.kind === "service-owner" && g.source.approvalDigest === approvalDigest;
 }
 
 function covers(args: CallerAncestry, parent: ServicePrincipal, grants: ServiceCallerGrant[]): boolean {
@@ -55,28 +64,46 @@ function withParent(ancestors: ServiceParentRef[], p: ServicePrincipal, grants: 
 }
 
 type ExactAncestry = CallerAncestry & { expectedRefs: ServiceParentRef[] };
+type CallerAncestryResult = { kind: "current"; refs: ServiceParentRef[] } | { kind: "stale" };
 
-export function callerParentRefs(args: ExactAncestry): Promise<ServiceParentRef[]> {
-  return exactRefs(args, args.readActor ?? ((owner, actor) => findActorUnified(args.ledgerDir, owner, actor)));
+export async function callerParentRefs(args: ExactAncestry): Promise<ServiceParentRef[]> {
+  const result = await currentCallerAncestry(args);
+  return result.kind === "current" ? result.refs : fail();
 }
 
-async function exactRefs(args: ExactAncestry, readActor: ReadActor): Promise<ServiceParentRef[]> {
+/** A missing or retired named dependency can remove this grant. Read errors and invalid proofs still refuse. */
+export async function currentCallerAncestry(args: ExactAncestry): Promise<CallerAncestryResult> {
+  const readActor = args.readActor ?? ((owner, actor) => findActorUnified(args.ledgerDir, owner, actor));
+  const byAlias = new Map(args.expectedRefs.map(ref => [`${ref.principal.owner}.${ref.principal.actor}`, ref]));
+  if (byAlias.size !== args.expectedRefs.length || byAlias.has(`${args.grantee.owner}.${args.grantee.actor}`) ||
+      args.expectedRefs.some(ref => ref.principal.owner !== args.grantee.owner || ref.principal.lifecycleUid === args.grantee.lifecycleUid)) return fail();
   const seen = new Set<string>();
-  const walk = async (principal: ServicePrincipal): Promise<ServiceParentRef[]> => {
-    const p = currentParent(readActor, principal, seen);
-    if (!p) return [];
-    const covering = await activeGrants(args, p);
-    const expected = args.expectedRefs.find(ref => ref.principal.lifecycleUid === p.lifecycleUid);
-    if (!expected || canonicalJson(expected.principal) !== canonicalJson(p)) return fail();
+  const walk = async (principal: ServicePrincipal): Promise<CallerAncestryResult> => {
+    const alias = parentAlias(readActor, principal, seen);
+    if (!alias) return { kind: "current", refs: [] };
+    const expected = byAlias.get(`${alias.owner}.${alias.actor}`);
+    if (!expected) return fail();
+    const p = expected.principal;
+    if (seen.has(p.lifecycleUid)) return fail();
+    const row = readActor(p.owner, p.actor);
+    if (!row || (row.lifecycleUid && row.lifecycleUid !== p.lifecycleUid)) return { kind: "stale" };
+    if (!row.lifecycleUid) return fail();
+    const policy = await args.readPolicy(p);
+    if (policy && canonicalJson(policy.grantee) !== canonicalJson(p)) return fail();
     const wantedIds = new Set(expected.grants.map(ref => ref.grantId));
-    const usable = covering.filter(g => wantedIds.has(g.grantId));
-    if (usable.length !== expected.grants.length) return fail();
-    const ancestors = await walk(p);
-    if (usable.some(g => canonicalJson(g.parentRefs) !== canonicalJson(ancestors))) return fail();
-    if (!covers(args, p, usable)) return fail();
-    return withParent(ancestors, p, usable);
+    const active = policy?.grants.filter(g => g.status.state === "active" && wantedIds.has(g.grantId)) ?? [];
+    // Validate the named grants against the recorded upstream chain even if a later read finds it stale.
+    const ancestors = args.expectedRefs.filter(ref => ref !== expected && !seen.has(ref.principal.lifecycleUid));
+    if (active.some(g => !grantMatchesService(g, args.service) || canonicalJson(g.parentRefs) !== canonicalJson(ancestors))) return fail();
+    const upstream = await walk(p);
+    if (upstream.kind === "stale") return upstream;
+    if (active.length !== wantedIds.size) return { kind: "stale" };
+    if (!covers(args, p, active)) return fail();
+    return { kind: "current", refs: withParent(upstream.refs, p, active) };
   };
-  return walk(args.grantee);
+  const result = await walk(args.grantee);
+  if (result.kind === "current" && canonicalJson(result.refs) !== canonicalJson(args.expectedRefs)) return fail();
+  return result;
 }
 
 export async function planCallerParentRefs(args: CallerAncestry): Promise<ServiceParentRef[]> {
@@ -97,12 +124,12 @@ export async function planCallerParentRefs(args: CallerAncestry): Promise<Servic
     return policies.get(key);
   };
   const planning = { ...args, readPolicy };
-  const parentGrants = await activeGrants(planning, parent);
+  const parentGrants: ServiceCallerGrant[] = [];
   for (let principal: ServicePrincipal | undefined = parent; principal; principal = currentParent(readActor, principal, seen)) {
     const grants = await activeGrants(planning, principal);
     for (const grant of grants) {
-      const refs = await exactRefs({ ...planning, grantee: principal, capabilities: grant.capabilities, expectedRefs: grant.parentRefs }, readActor);
-      if (canonicalJson(refs) !== canonicalJson(grant.parentRefs)) return fail();
+      const ancestry = await currentCallerAncestry({ ...planning, grantee: principal, capabilities: grant.capabilities, expectedRefs: grant.parentRefs, readActor });
+      if (ancestry.kind === "current" && principal === parent) parentGrants.push(grant);
     }
   }
 

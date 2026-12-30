@@ -1,11 +1,14 @@
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { epRequestSubject, mintLifecycleUid, RUN_DRIVER_CURRENT_GRANT_COMMANDS, runDriverCaller, type EpTarget } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { decideCurrentCapabilityGrant } from "../src/current-capability-grant.js";
 import { grantActor, revokeActor } from "../src/ledger.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const dir = mkdtempSync(join(tmpdir(), "cotal-run-callers-"));
 const records = join(dir, "run-callers");
 const owner = `u_${"a".repeat(26)}`;
@@ -55,3 +58,4 @@ try {
   assert.deepEqual(await ask("inspect"), { decision: "outside-managed-scope", authority: "run-driver" });
   console.log("workflow caller record: exact coordinates, profile isolation, command list, expiry and unreadable state passed");
 } finally { rmSync(dir, { recursive: true, force: true }); }
+emitSentinel({ passed: counted.cells(), failed: 0 });

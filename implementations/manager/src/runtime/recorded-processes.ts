@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { GRACE_MS, processEnded, processStatFields } from "@cotal-ai/seat";
+import { GRACE_MS, processEnded, processStatFields, statRuns } from "@cotal-ai/seat";
 
 /**
  * The processes a stopped seat started, recorded as (pid, start field) pairs. A pid alone can be
@@ -54,7 +54,7 @@ export function recordPair(pid: number): RecordedPair | undefined {
 
 function isLive(pair: RecordedPair): boolean {
   const fields = processStatFields(pair.pid);
-  return fields !== undefined && fields[19] === pair.start && fields[0] !== "Z" && fields[0] !== "X";
+  return fields !== undefined && fields[19] === pair.start && statRuns(fields);
 }
 
 /** The recorded pairs that are still running with their recorded start field. */
@@ -131,14 +131,15 @@ export type SignalOutcome = "terminated" | "killed" | "waiting" | "gone" | "star
  * and sends SIGKILL once that time plus GRACE_MS has passed. Until then the answer is "waiting".
  * A forced stop (`hard`) sends SIGKILL at once. A SIGKILL is not sent again within GRACE_MS.
  *
- * "gone" is a missing entry or a zombie, "start-changed" is a pid that now belongs to another
- * process (never signalled) and "refused" is a pid that may not be signalled or a refused signal.
+ * "gone" is a missing entry or a zombie with no thread left running, "start-changed" is a pid that
+ * now belongs to another process (never signalled) and "refused" is a pid that may not be signalled
+ * or a refused signal.
  * Between the read and the kill the pid can still be reused: node offers no handle that closes it.
  */
 export function signalRecorded(pair: RecordedPair, hard = false): SignalOutcome {
   if (!Number.isSafeInteger(pair.pid) || pair.pid <= 1) return "refused";
   const fields = processStatFields(pair.pid);
-  if (fields === undefined || fields[0] === "Z" || fields[0] === "X") return "gone";
+  if (fields === undefined || !statRuns(fields)) return "gone";
   if (fields[19] !== pair.start) return "start-changed";
   const killing = hard || pair.termAt !== undefined;
   if (pair.killAt !== undefined && Date.now() - pair.killAt < GRACE_MS) return "waiting";

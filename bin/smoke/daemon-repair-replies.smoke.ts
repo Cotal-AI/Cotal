@@ -6,11 +6,12 @@ import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { CommandFailure, commandFailureReport, writeResult } from "@cotal-ai/workspace";
 import { DAEMON_PROTOCOL_VERSION } from "../daemon/endpoint.js";
-import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, serviceRepairFile, sourceDigest, type ServiceRepairIntent } from "../daemon/service-repair.js";
+import { assertServiceRepairPair, namesVersion, readServiceRepair, repairReplies, repairReplyResult, serviceRepairFile, sourceDigest, type ServiceRepairIntent } from "../daemon/service-repair.js";
 
 const native = { code: "MANAGER_UNAVAILABLE", message: "Manager alpha could not inspect retained seat bravo", remedy: "Inspect Manager alpha and retained seat bravo before retrying repair" };
 const negative = { v: DAEMON_PROTOCOL_VERSION, id: "diagnostic", ok: false, error: native };
 const op = "managers-prepare-restart";
+assert.deepEqual(["0.243.1", "1.2.3-dev.4", "0.249.2+build", "", "1.2", "v1.2.3", "1.2.3 or so", " 1.2.3", undefined, 3, null].map(namesVersion), [true, true, true, false, false, false, false, false, false, false, false]);
 
 function refused(reply: unknown): CommandFailure {
   try { repairReplyResult(reply, negative.id, op); }

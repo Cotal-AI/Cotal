@@ -8,18 +8,19 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { decodeJwt, generateKeyPair, exportJWK, SignJWT } from "jose";
-import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { connect, credsAuthenticator, tokenAuthenticator, type Msg, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
-import { authorizeServeGrant, compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, epAuthBucket,
-  invokeCommand, mintCreds, newIdentity, publishContractArtifact, recordSpecKey, RECORD_KINDS, resolveService, serveEndpoint,
-  setupSpaceStreams, singleDocumentClosure, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServicePrincipal, type ServiceRegistrationWitness } from "@cotal-ai/core";
+import { assertServiceRequestAdmitted, authorizeServeGrant, chatSubject, compileContract, contractArtifactCanonicalBytes, contractDigest,
+  contractStoreContext, epAuthBucket, epCall, EpEnvelopeError, invokeCommand, issuedCallerOfToken, listingAcceptedToken, mintCreds,
+  newIdentity, publishContractArtifact, recordSpecKey, RECORD_KINDS, resolveService, seedChannelRegistry, serveEndpoint, setupSpaceStreams, singleDocumentClosure,
+  type EpCaller, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServicePrincipal, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkCallerAncestryRefusals } from "./_service-caller-ancestry-refusals.js";
 import { servicePolicyKey } from "../src/service-caller-policy.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../src/service-caller-payload.js";
 import { createHash } from "node:crypto";
-import { grantActor, findInteractiveActor, revokeActor, grantManagedActor } from "../src/ledger.js";
+import { grantActor, findInteractiveActor, revokeActor, grantManagedActor, revokeManagedActor } from "../src/ledger.js";
 import { ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import { saveIdpSession } from "../src/login.js";
 import { serviceEndpointHostCall, type ServiceEndpointValues } from "../src/service-host-client.js";
@@ -34,6 +35,7 @@ privateUserHome();
 const baseline = process.argv.includes("--baseline"), second = process.argv.includes("--second"), cli = process.argv.includes("--cli"), c = checks(), rid = () => randomBytes(16).toString("hex");
 const ancestryRefusals = process.argv.length === 2 || process.argv.includes("--ancestry-refusals");
 const siblings = process.argv.length === 2 || process.argv.includes("--managed-siblings");
+const ancestryConnect = process.argv.includes("--ancestry-connect");
 const enc = new TextEncoder();
 const fx = await startHostedAuthFixture("callerissue", 1, baseline ? {} : { maxPayload: SERVICE_CALLER_PAYLOAD_FLOOR }), a = fx.accounts[0]!;
 const { publicKey, privateKey } = await generateKeyPair("EdDSA"), jwk = { ...await exportJWK(publicKey), kid: "caller-fixture" };
@@ -60,12 +62,17 @@ const managedTokens = new Map([["managed", managedToken]]);
 const idpToken = await mintIdpToken();
 let service: AuthServiceHandle | undefined, admin: Awaited<ReturnType<typeof openAuthorityClient>> | undefined;
 const connections: NatsConnection[] = [];
-let serve: ReturnType<typeof serveEndpoint> | undefined, runs = 0;
+const servingHandles: ReturnType<typeof serveEndpoint>[] = [];
+let runs = 0;
 let beforeObserver: (() => Promise<void>) | undefined;
 try {
-  await setupSpaceStreams({ servers: fx.servers, space: a.space, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
+  const channel = "caller-ancestry";
+  const provisioner = { servers: fx.servers, space: a.space, creds: await mintCreds(a.auth, newIdentity(), "provisioner") };
+  await setupSpaceStreams(provisioner);
+  if (ancestryConnect) await seedChannelRegistry({ ...provisioner, file: { channels: { [channel]: { description: "Endpoint caller ancestry fixture" } } } });
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: "caller-fixture" }, space: a.space,
-    servers: fx.servers, store: a.store, storeIdentity: a.store.identity, stateDir, serviceEndpoints: { startup: { kind: "normal" }, ...(!baseline ? { callerPayload: { observerCreds: async () => { await beforeObserver?.(); return mintServiceCallerPayloadObserverCreds({ pub: a.auth.sys.pub, signingSeed: a.auth.sys.signingSeed! }); } } } : {}) } });
+    servers: fx.servers, store: a.store, storeIdentity: a.store.identity, stateDir, serviceEndpoints: { startup: { kind: "normal" },
+      ...(ancestryConnect ? { admitRequests: true } : {}), ...(!baseline ? { callerPayload: { observerCreds: async () => { await beforeObserver?.(); return mintServiceCallerPayloadObserverCreds({ pub: a.auth.sys.pub, signingSeed: a.auth.sys.signingSeed! }); } } } : {}) } });
   // --cli: the owner's grants and revoke go through `cotal service-endpoint`'s own client, from a
   // separate root that knows the running service and holds the owner's login session.
   const clientDir = join(fx.dir, "caller-client"), cliHome = join(fx.dir, "caller-home");
@@ -91,25 +98,30 @@ try {
   const schema = singleDocumentClosure(schemaRoot), compiled = compileContract({ root: schemaRoot });
   const outputRoot = second ? { type: "object", additionalProperties: false, properties: { squared: { type: "number" } }, required: ["squared"] } : schemaRoot;
   const output = singleDocumentClosure(outputRoot), outputCompiled = compileContract({ root: outputRoot });
-  const document = { urn: endpoint, revision: 1, attributes: [], events: [], commands: commands.map(name => ({ name, class: "ephemeral", targeted: false,
-    capability: "read", inputDigest: schema.closureDigest, outputDigest: output.closureDigest })) };
-  const cluster = singleDocumentClosure(document);
-  const request = (operation: string, fields: object): ServiceAuthorityRequest => ({ v: 1, kind: "service-endpoint-authority", operation, requestId: rid(),
-    accountPublicKey: a.accountPublicKey, space: a.space, endpoint, instanceId, ...fields }) as ServiceAuthorityRequest;
   const authority = async (request: ServiceAuthorityRequest) => await post("/service-endpoint-authority", { request, proof: { kind: "idp", token: idpToken } }) as ServiceAuthorityResult;
-  const bind = await host({ v: 1, kind: "service-endpoint-host", operation: "name-bind", requestId: rid(), granter: { kind: "operator", auditId: "owned-fixture" },
-    input: { endpoint, owner, expectedRevision: 0, claimReference: "owned-fixture-namespace" } });
-  assert.equal(bind.state, "bound");
-  const registration = request("register", { registration: { clusterDigests: [cluster.closureDigest], contractArtifacts: [cluster.manifest, document] }, expected: { state: "unregistered" } });
-  const first = await authority(registration); assert.equal(first.state, "approval-required");
-  if (first.state !== "approval-required" || bind.state !== "bound") throw new Error("fixture proposal");
-  const proposal = await host({ v: 1, kind: "service-endpoint-host", operation: "proposal-read", requestId: rid(), granter: { kind: "owner", owner }, input: { proposalId: first.proposalId } });
-  assert.equal(proposal.state, "present"); if (proposal.state !== "present") throw new Error("fixture proposal read");
-  const capabilityFor = (command: string) => ({ endpoint, command, instanceId, instanceOnly: true });
+  const ownerRequest = { v: 1, kind: "service-endpoint-host", granter: { kind: "owner", owner } } as const;
+  async function approveEndpoint(endpoint: string, instanceId: string, commands: readonly string[]) {
+    const document = { urn: endpoint, revision: 1, attributes: [], events: [], commands: commands.map(name => ({ name, class: "ephemeral", targeted: false,
+      capability: "read", inputDigest: schema.closureDigest, outputDigest: output.closureDigest })) };
+    const cluster = singleDocumentClosure(document);
+    const request = (operation: string, fields: object): ServiceAuthorityRequest => ({ v: 1, kind: "service-endpoint-authority", operation, requestId: rid(),
+      accountPublicKey: a.accountPublicKey, space: a.space, endpoint, instanceId, ...fields }) as ServiceAuthorityRequest;
+    const capabilityFor = (command: string) => ({ endpoint, command, instanceId, instanceOnly: true });
+    const bind = await host({ v: 1, kind: "service-endpoint-host", operation: "name-bind", requestId: rid(), granter: { kind: "operator", auditId: "owned-fixture" },
+      input: { endpoint, owner, expectedRevision: 0, claimReference: "owned-fixture-namespace" } });
+    assert.equal(bind.state, "bound");
+    const registration = request("register", { registration: { clusterDigests: [cluster.closureDigest], contractArtifacts: [cluster.manifest, document] }, expected: { state: "unregistered" } });
+    const first = await authority(registration); assert.equal(first.state, "approval-required");
+    const proposal = await host({ ...ownerRequest, operation: "proposal-read", requestId: rid(), input: { proposalId: first.proposalId } });
+    assert.equal(proposal.state, "present");
+    const approved = await host({ ...ownerRequest, operation: "decide", requestId: rid(), input: {
+      proposalId: first.proposalId, expectedProposalRevision: proposal.record.revision, expectedNameRevision: bind.binding.revision, decision: "approve", callerCeiling: commands.map(capabilityFor) } });
+    assert.equal(approved.state, "approved");
+    return { endpoint, instanceId, commands, document, cluster, request, registration, capabilityFor, first, approved };
+  }
+  const primary = await approveEndpoint(endpoint, instanceId, commands);
+  const { first, approved, capabilityFor } = primary;
   const capability = capabilityFor(command);
-  const approved = await host({ v: 1, kind: "service-endpoint-host", operation: "decide", requestId: rid(), granter: { kind: "owner", owner }, input: {
-    proposalId: first.proposalId, expectedProposalRevision: proposal.record.revision, expectedNameRevision: bind.binding.revision, decision: "approve", callerCeiling: commands.map(capabilityFor) } });
-  assert.equal(approved.state, "approved");
   if (cli && approved.state === "approved") {
     let diagnostic: string[] = [];
     const read = await ownerCli(["proposal", first.proposalId], {}, (lines) => { diagnostic = lines; });
@@ -145,23 +157,33 @@ try {
       await new Promise<void>(r => server.close(() => r()));
     }
   }
-  const registered = await authority(registration); assert.equal(registered.state, "registered"); if (registered.state !== "registered") throw new Error("fixture registration");
-  const witness: ServiceRegistrationWitness = registered.witness;
-  const credential = await authority(request("activate", { witness })); assert.equal(credential.state, "credential"); if (credential.state !== "credential") throw new Error("fixture activate");
   admin = await openAuthorityClient({ server: fx.servers, space: a.space, dataAccount: { pub: a.auth.account.pub, signingSeed: a.auth.account.signingSeed! },
     label: "caller-fixture-admin", grants: id => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
   const store = await contractStoreContext(admin.nc, a.space);
   for (const artifact of [schema.manifest, schemaRoot, output.manifest, outputRoot]) await publishContractArtifact(store, contractArtifactCanonicalBytes(artifact));
-  const snapshot = credential.snapshot, specKey = recordSpecKey(RECORD_KINDS.svc, [endpoint, instanceId]);
-  const grant = await authorizeServeGrant({ get: async key => key === specKey ? { operation: "PUT", value: enc.encode(JSON.stringify(snapshot.spec.value)), revision: snapshot.spec.revision } : null },
-    { space: a.space, endpoint, instanceId, epoch: witness.processEpoch, holder: { owner }, authority: { authorize: () => ({ authorized: true, revision: snapshot.name.revision }) },
-      readProcessEpoch: () => snapshot.processEpoch, readClusterArtifact: digest => digest === cluster.closureDigest ? cluster.manifest : digest === contractDigest(document) ? document : undefined });
-  const nonce = rid(), serving = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0,
-    authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(credential.accessBearer)] }); connections.push(serving);
-  serve = serveEndpoint(serving, a.space, grant, commands.map(command => ({ command, contract: { input: compiled, output: outputCompiled },
-    handler: ctx => { runs++; return second ? { squared: Number((ctx.request.args as { n: number }).n) ** 2 } : {}; } })), { public: true });
-  await serving.flush();
-  await post("/service-endpoint-authority", { request: request("ready", { witness }), proof: { kind: "service-access", token: credential.accessBearer } });
+  async function mountEndpoint(fixture: Awaited<ReturnType<typeof approveEndpoint>>, onEffect: () => void) {
+    const { endpoint, instanceId, commands, document, cluster, request, registration } = fixture;
+    const registered = await authority(registration); assert.equal(registered.state, "registered");
+    const witness: ServiceRegistrationWitness = registered.witness;
+    const credential = await authority(request("activate", { witness })); assert.equal(credential.state, "credential");
+    const { snapshot, accessBearer } = credential, specKey = recordSpecKey(RECORD_KINDS.svc, [endpoint, instanceId]);
+    const grant = await authorizeServeGrant({ get: async key => key === specKey ? { operation: "PUT", value: enc.encode(JSON.stringify(snapshot.spec.value)), revision: snapshot.spec.revision } : null },
+      { space: a.space, endpoint, instanceId, epoch: witness.processEpoch, holder: { owner }, authority: { authorize: () => ({ authorized: true, revision: snapshot.name.revision }) },
+        readProcessEpoch: () => snapshot.processEpoch, readClusterArtifact: digest => digest === cluster.closureDigest ? cluster.manifest : digest === contractDigest(document) ? document : undefined });
+    const nonce = rid(), serving = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0,
+      authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(accessBearer)] }); connections.push(serving);
+    servingHandles.push(serveEndpoint(serving, a.space, grant, commands.map(command => ({ command, contract: { input: compiled, output: outputCompiled },
+      handler: async ctx => {
+        if (ancestryConnect && ctx.subject.caller.actor.startsWith("chain_"))
+          await assertServiceRequestAdmitted(ctx, { loopbackUrl: service!.url, accessBearer });
+        onEffect();
+        return second ? { squared: Number((ctx.request.args as { n: number }).n) ** 2 } : {};
+      } })), { public: true }));
+    await serving.flush();
+    await post("/service-endpoint-authority", { request: request("ready", { witness }), proof: { kind: "service-access", token: accessBearer } });
+    return witness;
+  }
+  const witness = await mountEndpoint(primary, () => { runs++; });
   const grantee = { owner, actor: "caller", lifecycleUid: callerRow.lifecycleUid! };
   // Baseline seeds the already-existing native policy syntax, not substitute broker permissions.
   // Fixed acceptance uses the controlled host append below instead.
@@ -220,11 +242,11 @@ try {
       assert.equal(managedGrant.state, "denied");
     }
   }
-  const dial = async (actor: string) => {
+  const exchangeActor = async (actor: string) => {
     const actorToken = managedTokens.get(actor);
-    const exchange = await post("/exchange", actorToken ? { owner, actor, actorToken } : { idpToken, actor }); const nonce = rid();
-    return dialToken(exchange.token as string, nonce);
+    return await post("/exchange", actorToken ? { owner, actor, actorToken } : { idpToken, actor }) as { token: string; exp: number };
   };
+  const dial = async (actor: string) => dialToken((await exchangeActor(actor)).token);
   const dialToken = async (token: string, nonce = rid()) => {
     const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000,
       authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(token)] }); connections.push(nc); return nc;
@@ -336,8 +358,16 @@ try {
     c.check("controlled revoke confirms deny-new without claiming retirement", "denyNew" in revoked && revoked.denyNew === "landed", revoked);
     refused = false; try { await invoke("caller", callerRow.lifecycleUid!); } catch { refused = true; }
     c.check("revoked new issuance cannot invoke and handler count unchanged", refused && runs === expectedRuns);
-    refused = false; try { await invoke("managed", managedRow.lifecycleUid!); } catch { refused = true; }
-    c.check("revoked parent grant denies descendant managed issuance", refused && runs === expectedRuns);
+    let connected = false, didInvoke = false, detail = "";
+    try {
+      const nc = await dial("managed");
+      await nc.flush();
+      connected = true;
+      const target = await resolveService(nc, a.space, endpoint, { owner, actor: "managed", uid: managedRow.lifecycleUid! }, { instanceId, deadlineMs: 3000 });
+      didInvoke = (await invokeCommand(nc, a.space, target, command, second ? { n: 7 } : {}, { deadlineMs: 3000 })).reply.ok;
+    } catch (error) { detail = error instanceof Error ? error.message : String(error); }
+    c.check("revoking a parent endpoint grant preserves the managed broker connection", connected, detail);
+    c.check("the revoked parent confers no descendant endpoint call", !didInvoke && runs === expectedRuns);
     // A fresh actor lifecycle cannot inherit a predecessor policy. This is an ordinary ledger replacement, not a source mutation.
     const previous = findInteractiveActor(stateDir, owner, "caller")!;
     assert.equal(previous.lifecycleUid, grantee.lifecycleUid);
@@ -347,6 +377,188 @@ try {
     refused = false; try { await invoke("caller", successor.lifecycleUid!); } catch { refused = true; }
     c.check("same-alias successor lifecycle does not inherit predecessor policy", refused && runs === expectedRuns);
     }
+  }
+  if (ancestryConnect) {
+    const other = await approveEndpoint(`${endpoint}-other`, rid(), [command]);
+    let otherRuns = 0;
+    const otherWitness = await mountEndpoint(other, () => { otherRuns++; });
+    const channelAcl = { allowSubscribe: [channel], allowPublish: [channel] };
+    const endpoints = [witness, otherWitness];
+    const policy = (actor: ServicePrincipal) => authKv.get(servicePolicyKey(actor.lifecycleUid));
+    const grant = async (grantee: ServicePrincipal, serviceWitness: ServiceRegistrationWitness) => {
+      const { endpoint, instanceId, approvalDigest } = serviceWitness;
+      const result = await host({ ...ownerRequest, operation: "caller-grant", requestId: rid(), input: { grantee, service: { endpoint, instanceId, approvalDigest },
+        capabilities: [{ endpoint, instanceId, command, instanceOnly: true }], expectedPolicyRevision: (await policy(grantee))?.revision ?? 0 } });
+      assert.equal(result.state, "granted", JSON.stringify(result));
+      return result.grant.grantId;
+    };
+    const revoke = async (grantee: ServicePrincipal, grantId: string) => {
+      const result = await host({ ...ownerRequest, operation: "caller-revoke", requestId: rid(), input: { grantee, grantId,
+        expectedPolicyRevision: (await policy(grantee))!.revision } });
+      assert.equal("denyNew" in result && result.denyNew, "landed", JSON.stringify(result));
+    };
+    const managedChild = (actor: string, parent: ServicePrincipal, scope: string[]): ServicePrincipal => {
+      const actorToken = rid(), lifecycleUid = rid();
+      grantManagedActor(stateDir, { ...channelAcl, owner, actor, lifecycleUid, parent: `${owner}.${parent.actor}`, scope,
+        tokenHash: createHash("sha256").update(actorToken).digest("hex"), custody: { kind: "foreground" } });
+      managedTokens.set(actor, actorToken);
+      return { owner, actor, lifecycleUid };
+    };
+    const exchangeLeaf = async (leaf: ServicePrincipal) => {
+      const { token, exp } = await exchangeActor(leaf.actor);
+      assert.equal((decodeJwt(token).act as { lifecycleUid: string }).lifecycleUid, leaf.lifecycleUid);
+      return { token, exp };
+    };
+    const issued = (nc: NatsConnection, nonce: string, exp: number, leaf: ServicePrincipal) =>
+      issuedCallerOfToken(nc, a.space, listingAcceptedToken(nonce, exp), { owner, actor: leaf.actor, uid: leaf.lifecycleUid });
+    const call = async (nc: NatsConnection, caller: EpCaller, target: ServiceRegistrationWitness) => (await epCall(nc, a.space,
+      { mode: "inst", instanceId: target.instanceId, epoch: target.processEpoch },
+      { endpoint: target.endpoint, command, caller, args: second ? { n: 7 } : {}, contract: { input: compiled, output: outputCompiled } }, { deadlineMs: 4000 })).reply;
+    const brokerRefused = (error: unknown) => error instanceof EpEnvelopeError && error.code === "permission-denied"
+      && error.outcome === "not-executed" && error.message.includes(`${witness.endpoint}.${command}`);
+    async function channelRoundTrip(agent: NatsConnection, peer: NatsConnection, leaf: ServicePrincipal, root: ServicePrincipal) {
+      async function sendAndRead(sender: NatsConnection, reader: NatsConnection, principal: ServicePrincipal) {
+        const subject = chatSubject(a.space, owner, principal.actor, channel), marker = rid();
+        const frame = { v: 1, id: marker, at: new Date().toISOString(), from: { id: `${owner}.${principal.actor}`, name: principal.actor },
+          channel, parts: [{ kind: "text", text: marker }] };
+        const sub = reader.subscribe(subject, { timeout: 3000, max: 1 });
+        try {
+          const next = sub[Symbol.asyncIterator]().next();
+          const sent = reader.flush().then(() => sender.publish(subject, enc.encode(JSON.stringify(frame))));
+          const [received] = await Promise.all([next, sent]);
+          const message: Msg | undefined = received.value;
+          assert.equal(message?.json<typeof frame>().id, marker);
+        } finally { sub.unsubscribe(); }
+      }
+      await sendAndRead(peer, agent, root);
+      await sendAndRead(agent, peer, leaf);
+    }
+    async function fixture(label: string) {
+      const actor = `chain_${label}_root`;
+      const root = { owner, actor, lifecycleUid: grantActor(stateDir, { ...channelAcl, owner, actor, scope: ["spawn"] }).lifecycleUid! };
+      const manager = managedChild(`chain_${label}_mgr`, root, ["spawn"]);
+      const leaf = managedChild(`chain_${label}_leaf`, manager, []);
+      const rootGrant = await grant(root, witness), managerGrant = await grant(manager, witness);
+      await grant(leaf, witness);
+      for (const actor of [root, manager, leaf]) await grant(actor, otherWitness);
+      return { root, manager, leaf, rootGrant, managerGrant };
+    }
+    for (const change of ["account", "manager", "replacement"] as const) {
+      const { root, manager, leaf, rootGrant, managerGrant } = await fixture(change);
+      const peer = await dial(root.actor), original = await exchangeLeaf(leaf), nonce = rid();
+      const open = await dialToken(original.token, nonce), caller = await issued(open, nonce, original.exp, leaf);
+      await channelRoundTrip(open, peer, leaf, root);
+      const before = [runs, otherRuns];
+      for (const endpoint of endpoints) assert.equal((await call(open, caller, endpoint)).ok, true);
+      c.check(`${change}: allowed chain reads and posts and both endpoint handlers run`, runs === before[0]! + 1 && otherRuns === before[1]! + 1);
+      if (change === "account") await revoke(root, rootGrant);
+      else if (change === "manager") await revoke(manager, managerGrant);
+      else {
+        assert.equal(revokeManagedActor(stateDir, owner, manager.actor), true);
+        // CONNECT asks what a renewal asks: does every starter above still stand. While the parent
+        // name is absent from the ledger nobody can say which rights it lost, so the already minted
+        // bearer is refused too. The connection check writes its reason with console.error, so the
+        // cell reads it there and passes every line on.
+        const before = runs, denials: string[] = [], realError = console.error;
+        console.error = (...args: unknown[]) => {
+          const line = args.map(String).join(" ");
+          if (line.includes("outcome=denied")) denials.push(line);
+          realError(...args);
+        };
+        let gone: NatsConnection | undefined;
+        let denial: unknown;
+        let reason: string | undefined;
+        try {
+          try { gone = await dialToken(original.token); await gone.flush(); }
+          catch (error) { denial = error instanceof Error ? error.message : error; }
+          for (let tries = 0; tries < 40 && reason === undefined; tries++) {
+            reason = denials.find(line => line.includes(` actor=${leaf.actor} `));
+            if (reason === undefined) await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        } finally { console.error = realError; }
+        c.check("while its parent has no grant, a managed agent's earlier sign-in is refused, and no endpoint runs",
+          gone === undefined && denial !== undefined && reason?.includes(`${owner}.${manager.actor}`) === true && reason.includes("is no longer granted") && runs === before,
+          { denial, reason });
+        const replacement = managedChild(manager.actor, root, ["spawn"]);
+        assert.notEqual(replacement.lifecycleUid, manager.lifecycleUid);
+        await grant(replacement, witness);
+        await grant(replacement, otherWitness);
+        await grant(leaf, otherWitness);
+      }
+      const deniedRuns = runs;
+      const refused = await call(open, caller, witness);
+      c.check(`${change}: live service admission refuses the old connection before the first endpoint effect`,
+        !refused.ok && refused.error?.code === "permission-denied" && refused.error.outcome === "not-executed" && runs === deniedRuns, refused);
+      const fresh = await exchangeLeaf(leaf), freshNonce = rid();
+      let connected: NatsConnection | undefined;
+      let denial: unknown;
+      try {
+        const nc = await dialToken(fresh.token, freshNonce);
+        await nc.flush();
+        connected = nc;
+      } catch (error) { denial = error instanceof Error ? error.message : error; }
+      c.check(`${change}: the same managed lifecycle reconnects after its endpoint grant loses ancestry`, connected !== undefined, denial);
+      if (!connected) continue;
+      await channelRoundTrip(connected, peer, leaf, root);
+      const current = await issued(connected, freshNonce, fresh.exp, leaf);
+      await assert.rejects(call(connected, current, witness), brokerRefused);
+      const untouched = otherRuns;
+      const working = await call(connected, current, otherWitness);
+      c.check(`${change}: fresh channel read/post and endpoint two work, endpoint one never runs`,
+        runs === deniedRuns && working.ok && otherRuns === untouched + 1, working);
+    }
+
+    const restored = await fixture("restored");
+    const restoreCaller = await exchangeLeaf(restored.leaf), restoreNonce = rid();
+    const restoreOpen = await dialToken(restoreCaller.token, restoreNonce);
+    const restoreProof = await issued(restoreOpen, restoreNonce, restoreCaller.exp, restored.leaf);
+    assert.equal((await call(restoreOpen, restoreProof, witness)).ok, true);
+    const restoreRuns = runs;
+    await revoke(restored.root, restored.rootGrant);
+    const newRootGrant = await grant(restored.root, witness);
+    assert.notEqual(newRootGrant, restored.rootGrant);
+    const beforeRestore = await call(restoreOpen, restoreProof, witness);
+    c.check("a new root grant alone does not revive the agent's old grant",
+      !beforeRestore.ok && beforeRestore.error?.code === "permission-denied" && beforeRestore.error.outcome === "not-executed" && runs === restoreRuns, beforeRestore);
+    await grant(restored.manager, witness);
+    const newLeaf = await host({ ...ownerRequest, operation: "caller-grant", requestId: rid(), input: { grantee: restored.leaf,
+      service: { endpoint, instanceId, approvalDigest: witness.approvalDigest }, capabilities: [capability],
+      expectedPolicyRevision: (await policy(restored.leaf))!.revision } });
+    c.check("the full chain can receive fresh grants without removing old grants", newLeaf.state === "granted", newLeaf);
+    if (newLeaf.state === "granted") {
+      const newCaller = await exchangeLeaf(restored.leaf), nonce = rid(), fresh = await dialToken(newCaller.token, nonce);
+      const reply = await call(fresh, await issued(fresh, nonce, newCaller.exp, restored.leaf), witness);
+      c.check("a fresh grant backed by the new chain restores endpoint access", reply.ok && runs === restoreRuns + 1, reply);
+    }
+
+    async function connectRefused(token: string) {
+      await assert.rejects(dialToken(token), /authorization|authentication/i);
+    }
+    const controls = await fixture("controls"), { manager, leaf } = controls;
+    const accepted = await exchangeLeaf(leaf);
+    for (const [label, grantee] of [["child", leaf], ["parent", manager]] as const) {
+      const key = servicePolicyKey(grantee.lifecycleUid), entry = (await policy(grantee))!;
+      const corruptRevision = await authKv.update(key, enc.encode("{"), entry.revision);
+      try { await connectRefused(accepted.token); }
+      finally { await authKv.update(key, entry.value, corruptRevision); }
+      c.check(`unreadable ${label} policy refuses broker connection`, true);
+    }
+    let observations = 0;
+    beforeObserver = async () => {
+      if (++observations !== 2) return;
+      const entry = (await policy(leaf))!;
+      await authKv.update(servicePolicyKey(leaf.lifecycleUid), entry.value, entry.revision);
+    };
+    try { await connectRefused(accepted.token); }
+    finally { beforeObserver = undefined; }
+    c.check("a child policy revision changed during sign-in refuses broker connection", observations >= 2, observations);
+    const stillCurrent = await dialToken(accepted.token);
+    await stillCurrent.flush();
+    assert.equal(revokeManagedActor(stateDir, owner, leaf.actor), true);
+    const successor = managedChild(leaf.actor, manager, []);
+    assert.notEqual(successor.lifecycleUid, leaf.lifecycleUid);
+    await connectRefused(accepted.token);
+    c.check("a stale grantee bearer refuses broker connection after same-name replacement", true);
   }
   if (siblings || ancestryRefusals) {
     const selector = { endpoint, instanceId, approvalDigest: witness.approvalDigest };
@@ -403,7 +615,7 @@ try {
       capabilityFor, check: c.check, reaches, managedTokens });
   }
 } finally {
-  await serve?.stop().catch(() => {});
+  for (const handle of servingHandles) await handle.stop().catch(() => {});
   for (const nc of connections) await nc.close().catch(() => {});
   await admin?.close().catch(() => {}); await service?.close(); await fx.close();
   await new Promise<void>(r => idp.close(() => r()));

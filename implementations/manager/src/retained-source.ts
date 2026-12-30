@@ -1,13 +1,16 @@
 /**
  * What the launch of a retained seat takes from its own source, read again each time: the launch spec of
- * its manifest run, or its persona file. A retained entry holds none of it, because launch options can
- * carry a value nobody meant to keep. The resume reads it before it launches, and a preserving cut
+ * its manifest run, or its persona file, with the permission mode its start named beside it
+ * (claude-permission-mode.ts). A retained entry holds none of it, because launch options can carry a
+ * value nobody meant to keep. The resume reads it before it launches, and a preserving cut
  * before it stops a seat that the resume could not start.
  */
 import type { MeshLaunchAgent } from "@cotal-ai/core";
 import { rejectionText } from "@cotal-ai/core";
 import { loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, personaSkillChoice, type SkillChoice } from "@cotal-ai/workspace";
+import { readClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
 import { launchSpecForRun } from "./launch.js";
+import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 import type { ManagerResumeAgent } from "./manager.js";
 
 export interface RetainedSource {
@@ -16,16 +19,32 @@ export interface RetainedSource {
   skillChoice: SkillChoice;
   /** The manifest declares `continuity: exact`. */
   exact: boolean;
+  inlineSnapshot?: string;
 }
 
-export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent): RetainedSource | { refusal: string } {
+export function readRetainedSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent, forWake = false): RetainedSource | { refusal: string } {
+  const read = readSource(workspaceRoot, space, entry, forWake);
+  if ("refusal" in read || !usesClaudePermissionMode(entry)) return read;
+  // The start request named the mode over the source's own options, so it comes back over them.
+  try { return { ...read, launchOptions: { ...read.launchOptions, ...readClaudePermissionMode(workspaceRoot, entry) } }; }
+  catch (e) { return { refusal: rejectionText(e) }; }
+}
+
+function readSource(workspaceRoot: string, space: string, entry: ManagerResumeAgent, forWake: boolean): RetainedSource | { refusal: string } {
   const { source } = entry.launch;
   const withSeatMode = (options: RetainedSource["launchOptions"]): RetainedSource["launchOptions"] =>
     entry.launch.connector === "claude" && (entry.launch.seatMode === "structured" || entry.launch.seatMode === "first-run-structured") ? { ...options, "seat-mode": "structured" } : options;
   if (source.kind !== "manifest") {
     try {
+      if (forWake && usesInlineOpenCodePermission(entry)) {
+        const { def, permission, text } = readInlineOpenCodePermission(workspaceRoot, entry);
+        return { launchOptions: { permission }, skillChoice: personaSkillChoice(def), exact: false, inlineSnapshot: text };
+      }
       const checked = loadTrustCheckedPersona(source.configPath, "agent");
-      return checked.refusal ? { refusal: checked.refusal } : { launchOptions: withSeatMode(checked.def.launchOptions), skillChoice: personaSkillChoice(checked.def), exact: false };
+      if (checked.refusal) return { refusal: checked.refusal };
+      if (source.kind === "inline" && checked.def.launchOptions !== undefined)
+        return { refusal: "the saved inline launch options can only be used on explicit wake" };
+      return { launchOptions: withSeatMode(checked.def.launchOptions), skillChoice: personaSkillChoice(checked.def), exact: false };
     } catch (e) {
       return { refusal: rejectionText(e) };
     }

@@ -29,9 +29,17 @@ export function promptable(hostState: Pick<HostTurnState, "givenKeys" | "reserve
   return items.filter((item) => !hostState.reservedIds.has(item.recvKey) && (held.has(item.recvKey) || !given(hostState, item)));
 }
 
-/** Whether one of them came back after {@link heldBySession} looked, so that {@link promptable} left it out. */
-export function uncheckedReturn(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, items: readonly InboxItem[], held: ReadonlySet<string>): boolean {
-  return items.some((item) => !hostState.reservedIds.has(item.recvKey) && !held.has(item.recvKey) && given(hostState, item));
+/** Take what the prompt being prepared may carry. The answer says whether a message waits for another look: one that
+ *  came after the choice, or one that a turn of the terminal took in and failed on meanwhile. */
+export async function takeForPrompt(hostState: Pick<HostTurnState, "givenKeys" | "reservedIds">, agent: Pick<MeshAgent, "inboxPreview" | "takeChosen">, held: ReadonlySet<string>): Promise<() => boolean> {
+  let chosen = new Set<string>();
+  await agent.takeChosen("automatic", (preview) => {
+    const items = promptable(hostState, preview, held);
+    chosen = new Set(items.map((item) => item.recvKey));
+    return items;
+  });
+  return () => agent.inboxPreview("automatic").some((item) => !hostState.reservedIds.has(item.recvKey)
+    && (!chosen.has(item.recvKey) || (given(hostState, item) && !held.has(item.recvKey))));
 }
 
 /** A turn ends without a commit: note the messages the session was given in it. They stay owed, and the session may
@@ -42,11 +50,12 @@ export function noteGiven(hostState: Pick<HostTurnState, "givenKeys" | "surfaced
 }
 
 /** The receive keys of the waiting messages that a failed turn was given and the session's own history holds. One it
- *  does not hold is an ordinary message again. Undefined when the history cannot be read: a message sent then could
- *  be a second copy, so nothing is sent. That is one more failed try, and the next one reads again. Takes nothing. */
+ *  does not hold is an ordinary message again. One whose handover is still under way may be written there later, so it
+ *  is not asked about yet. Undefined when the history cannot be read: a message sent then could be a second copy, so
+ *  nothing is sent. That is one more failed try, and the next one reads again. Takes nothing. */
 export async function heldBySession(hostState: HostTurnState, agent: MeshAgent): Promise<ReadonlySet<string> | undefined> {
   const { client, sessionId, givenKeys } = hostState;
-  const owed = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => given(hostState, item)) : [];
+  const owed = givenKeys.size ? agent.inboxPreview("automatic").filter((item) => given(hostState, item) && !hostState.reservedIds.has(item.recvKey)) : [];
   if (!owed.length || !client || !sessionId) return new Set();
   try {
     const said = (await client.getHistory(sessionId)).filter((m) => m.role === "user" && typeof m.content === "string").map((m) => m.content);

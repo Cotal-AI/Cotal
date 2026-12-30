@@ -281,15 +281,10 @@ function createWorkerHandle(d: WorkerHandleDeps): CodexWorkerHandle {
     onAppServerClosed(): void {
       recovery.held = surface.isPermissionRecoveryHeld?.() === true;
       recovery.refresh?.();
-      turnLoop.resetForCrash();
+      turnLoop.resetForCrash(recovery.held ? "permission recovery required" : undefined);
       events.abandonForCrash();
-      if (recovery.held) {
-        void (async () => {
-          await presence.safeStatus("waiting", "permission recovery required");
-          await presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
-            message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
-        })();
-      } else void presence.safeStatus("waiting", "restarting codex");
+      if (recovery.held) void presence.safeCondition({ code: "failed", source: "permission-write-unresolved",
+        message: "Codex stopped this runtime because a permission write has no definitive answer. Stop and relaunch it to recover." });
     },
     async onAppServerRestarted(_threadId: string, gen: number): Promise<void> {
       await presence.safeStatus("idle");
@@ -425,7 +420,7 @@ export function createCodexWorker(surface: CodexSupervisorSurface, handoff?: Cod
         runtimeId: () => processRuntime(config.lifecycleUid).id,
       })
     : undefined;
-  const mcpDelegate = buildCodexMcpDelegate(agent, config);
+  const mcpDelegate = buildCodexMcpDelegate(agent, config, () => turnLoop.personsTurn);
 
   return createWorkerHandle({ surface, handoff, config, driver, checkpoint, agent, prompts, presence,
     turnLoop, events, sentRuns, control, forkSource, mcpDelegate, detachDriver, recovery });

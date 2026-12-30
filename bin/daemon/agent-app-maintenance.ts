@@ -1,9 +1,9 @@
 /** Declared agent-app updates and removals. Requests name only an installed connector; every child
  * command and removable path comes from its checked install declaration. */
-import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
-import { writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
+import { basename, dirname, join, posix, sep, win32 } from "node:path";
+import { fileReplacer, writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { cancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
 import type { DaemonPaths } from "./endpoint.js";
@@ -21,7 +21,8 @@ export interface MaintenanceHost {
   readonly path: string;
   run(command: readonly string[], path: string): Promise<RunResult>;
   rerunInstaller(app: MaintainedApp, path: string): Promise<RunResult>;
-  fresh(app: MaintainedApp, path: string): Promise<FreshApp>;
+  /** Read the app anew. A copy that names no version is a failed read, unless `anyVersion` asks only whether there is one. */
+  fresh(app: MaintainedApp, path: string, anyVersion?: true): Promise<FreshApp>;
   runningAgents(app: string): Promise<number | undefined>;
   /** The person stopped the change. It counts until the change itself begins; `run` and `rerunInstaller` take it from there. */
   readonly signal?: AbortSignal;
@@ -110,10 +111,20 @@ function removalPath(raw: string): string {
   return join(parent, parts.at(-1)!);
 }
 
-/** These fixed paths cover only the maker's default standalone installation. */
+/** Whether the program that PATH finds lies in what the removal deletes, and so does what it leads to. */
+function inDeclaredPaths(paths: readonly string[], program: string): boolean {
+  const fold = (path: string) => system === "win32" ? path.toLowerCase() : path;
+  const own = paths.flatMap(raw => { try { return [fold(removalPath(raw))]; } catch { return []; } });
+  const within = (path: string) => own.some(item => fold(path) === item || fold(path).startsWith(item + sep));
+  try { return within(join(realpathSync.native(dirname(program)), basename(program))) && within(realpathSync.native(program)); }
+  catch { return false; }
+}
+
+/** These fixed paths cover only the maker's default standalone installation. OpenCode's own copy is removed although another one comes first on PATH. */
 function matchesRemovalProgram(app: string, paths: readonly string[], program: string | undefined): boolean {
-  if (app !== "codex" && app !== "claude") return true;
+  if (app === "opencode") return true;
   if (!program || !paths[0]) return false;
+  if (app !== "codex" && app !== "claude") return inDeclaredPaths(paths, program);
   try {
     const first = accountPath(paths[0]);
     const expected = app === "codex" && system === "win32" ? join(first, "codex.exe") : first;
@@ -223,7 +234,8 @@ function removeDeclaredPaths(app: MaintainedApp, paths: readonly string[]): void
         // Recursive deletion can partly empty a directory before returning a sharing violation.
         staging = mkdtempSync(join(parent, ".cotal-remove-"));
         const staged = join(staging, basename(target));
-        renameSync(target, staged);
+        // A folder can't be renamed while a virus scanner reads a file in it, for example right after its program ended.
+        fileReplacer(2_000)(target, staged);
         moved = true;
         changed = true;
         rmSync(staging, { recursive: true });
@@ -246,8 +258,17 @@ function removeDeclaredPaths(app: MaintainedApp, paths: readonly string[]): void
   }
 }
 
-/** Run one checked declaration and return only after a fresh state/version read confirms it. */
-export async function maintainAgentApp(app: MaintainedApp, operation: "update" | "remove", host: MaintenanceHost): Promise<FreshApp> {
+/** Whether every declared path is really gone. One that can't be looked at isn't. */
+function declaredPathsGone(paths: readonly string[]): boolean {
+  return paths.every(raw => {
+    try { return lstatSync(removalPath(raw), { throwIfNoEntry: false }) === undefined; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  });
+}
+
+/** Run one checked declaration and return only after a fresh state/version read confirms it.
+ *  `otherCopy` says that Cotal's own copy was removed and the app found now is another one. */
+export async function maintainAgentApp(app: MaintainedApp, operation: "update" | "remove", host: MaintenanceHost): Promise<FreshApp & { readonly otherCopy?: true }> {
   if (!system) throw unsupported(app, operation);
   const declaration = app.install?.[operation]?.[system];
   if (!declaration) throw unsupported(app, operation);
@@ -279,6 +300,15 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   // The last moment at which a stop means that nothing was changed.
   stopIfCancelled(host.signal);
   await runDeclared(app, operation, declaration, host);
+  // PATH can find another copy afterwards, so the declared paths say whether Cotal's own is gone.
+  if (operation === "remove" && declaration.kind === "paths") {
+    if (!declaredPathsGone(declaration.paths)) throw unknownOutcome();
+    try {
+      rmSync(agentAppReceiptFile(host.paths, app.name));
+      const left = await host.fresh(app, host.path, true);
+      return left.state === "missing" ? left : { ...left, otherCopy: true };
+    } catch { throw unknownOutcome(); }
+  }
   let fresh: FreshApp;
   try { fresh = await host.fresh(app, host.path); } catch { throw unknownOutcome(); }
   if (operation === "update" ? fresh.state === "missing" || !fresh.version : fresh.state !== "missing") throw unknownOutcome();

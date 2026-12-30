@@ -19,11 +19,14 @@
  *
  * Run: pnpm smoke:claude-launch-env
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { ownRecordArgs } from "../src/own-records.js";
+import { readRules, skillPluginArgs } from "../src/skill-plugins.js";
+import { UNASKED_TOOLS } from "../src/unasked-tools.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -306,6 +309,66 @@ if (process.platform !== "win32") {
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);
   discardLaunchArtifacts(spec.artifacts ?? []);
   check("discarding the launch's artifacts removes the folder", !existsSync(dir));
+}
+
+// A managed agent in a mode that asks still answers whoever wrote to it. What reaches beyond the agent keeps asking.
+{
+  const rules = (args: readonly string[]) => args.flatMap((a, i) => (a === "--allowedTools" ? (args[i + 1] ?? "").split(",") : [])).filter((rule) => rule.startsWith("mcp__"));
+  const base = { space: "smoke", name: "claude-11", events: false }, wanted = [...UNASKED_TOOLS].map((tool) => `mcp__cotal__${tool}`);
+  const managed = claudeConnector.buildLaunch({ ...base, cwd: managedCwd, launchOptions: { "permission-mode": "default" } } as never), foreground = claudeConnector.buildLaunch(base as never);
+  check("a managed agent may answer, read and listen without a question", ["cotal_dm", "cotal_send", "cotal_yield", "cotal_inbox"].every((tool) => UNASKED_TOOLS.has(tool)) && JSON.stringify(rules(managed.args)) === JSON.stringify(wanted), rules(managed.args));
+  check("each rule names one tool, so none allows a tool that is added later", rules(managed.args).every((rule) => /^mcp__cotal__cotal_[a-z_]+$/.test(rule)), rules(managed.args));
+  check("starting and ending agents, personas, runs, services and files ask", ["spawn", "despawn", "persona", "run", "invoke", "artifact_send", "artifact_fetch", "artifact_unshare"].every((tool) => !rules(managed.args).includes(`mcp__cotal__cotal_${tool}`)), rules(managed.args));
+  check("an agent in the person's own terminal gets no such rule", rules(foreground.args).length === 0, rules(foreground.args));
+  for (const spec of [managed, foreground]) discardLaunchArtifacts(spec.artifacts ?? []);
+}
+
+// Claude Code doesn't guard Cotal's own records in a project, so each launch denies its file tools there.
+{
+  const denied = (args: readonly string[]) => args.flatMap((a, i) => (a === "--disallowedTools" ? [args[i + 1] ?? ""] : [])).join(",");
+  const wanted = ["run", "claude-sessions", "opencode-sessions", "pi-sessions", "seat-records", "seat-stores", "stopped-agents", "continuity", "host-restart-drops",
+    "manifests", "team-summaries", "nats", "auth", "account-jwts", "maintenance", "space.*"].map((folder) => `${folder}/**`)
+    .concat("stack-*.json", "team-*.json", "update-*.json", "maintenance-journal.json", "broker-policy.json", "*.pid", "*.conf", "*.creds");
+  const rules = (path: string) => wanted.map((name) => `Edit(/${path}/.cotal/${name})`).join(",");
+  const base = { space: "smoke", name: "claude-12", events: false, workspaceRoot: managedRoot };
+  const managed = claudeConnector.buildLaunch({ ...base, cwd: managedCwd } as never), foreground = claudeConnector.buildLaunch(base as never), none = claudeConnector.buildLaunch({ ...base, workspaceRoot: undefined } as never);
+  check("a managed launch denies edits of what Cotal alone writes", denied(managed.args) === ownRecordArgs(managedRoot)[1] && wanted.every((name) => denied(managed.args).includes(`/.cotal/${name})`)), denied(managed.args));
+  check("so does a launch in the person's own terminal", denied(foreground.args) === denied(managed.args), denied(foreground.args));
+  check("a person may still ask for an agent file, a saved attachment or a setting", ["agents", "attachments", "config.json", "channels.json", "telemetry.json"].every((name) => !denied(managed.args).includes(`/.cotal/${name}`)));
+  check("a launch that names no workspace denies nothing", denied(none.args) === "", denied(none.args));
+  for (const spec of [managed, foreground, none]) discardLaunchArtifacts(spec.artifacts ?? []);
+
+  const said = (root: string, platform: NodeJS.Platform = "linux") => ownRecordArgs(root, platform)[1];
+  // Tried with Claude Code 2.1.358: with this folder's name it refused Write, Edit, rm, sed, cp and mv on a record.
+  check("a folder with spaces, a comma, a pair of parentheses and brackets is named as it is", said("/home/a (1), [x] y") === rules("/home/a (1), \\[x\\] y"), said("/home/a (1), [x] y"));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\work", "win32") === rules("/c/Users/Alice Smith/work"), said("C:\\Users\\Alice Smith\\work", "win32"));
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Edit(y", "/home/x)", "/home/a*", "/home/a\nb"].every((root) => said(root) === undefined));
+}
+
+// The rule that lets Claude Code read a chosen skill's folder names that folder and no other.
+{
+  const said = (folder: string, platform: NodeJS.Platform = "linux") => readRules([folder], platform);
+  check("a folder is named by its absolute path, spaces included", said("/home/a b/Finance 2024")[0] === "Read(//home/a b/Finance 2024/**)", said("/home/a b/Finance 2024"));
+  check("a bracket in a folder's name is a bracket and not a pattern", said("/home/x[1]")[0] === "Read(//home/x\\[1\\]/**)", said("/home/x[1]"));
+  check("a folder whose name can only be written as a pattern gets no rule", ["/home/a*", "/home/a?", "/home/a\\b"].every((folder) => said(folder).length === 0));
+  // Claude Code 2.1.358 ran a command without asking with the rule `Read(//…/x) Bash Read(y/**)`.
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Read(y", "/home/x),Bash,Read(y", "/home/x (1)", "/home/a, b", "/home/a\nb"].every((folder) => said(folder).length === 0));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\.cotal", "win32")[0] === "Read(//c/Users/Alice Smith/.cotal/**)", said("C:\\Users\\Alice Smith\\.cotal", "win32"));
+
+  const open = [["", "linux"], ["/", "linux"], ["//", "linux"], ["/home/..", "linux"], ["relative/dir", "linux"], ["C:\\", "win32"], ["C:relative", "win32"], ["\\dir", "win32"], ["\\\\server\\share\\dir", "win32"], ["", "win32"]] as const;
+  check("only a folder below the root or below a Windows drive gets a rule", open.every(([folder, platform]) => said(folder, platform).length === 0), open.map(([folder, platform]) => said(folder, platform)));
+
+  const base = mkdtempSync(join(managedRoot, "skills-"));
+  const [store, dir, elsewhere] = ["store", "seat", "elsewhere"].map((name) => join(base, name)) as [string, string, string];
+  for (const folder of [join(store, "inside"), dir, elsewhere]) mkdirSync(folder, { recursive: true });
+  symlinkSync(elsewhere, join(store, "leaves"), "junction");
+  const skills = ["inside", "leaves"].map((name) => ({ package: "probe", version: "1.0.0", name, path: join(store, name) }));
+  const args = skillPluginArgs({ dir, view: { store, skills } } as never).filter((arg) => arg.startsWith("Read("));
+  check("a skill folder that leads out of the store gets no rule", args.length === 2 && JSON.stringify(args) === JSON.stringify(readRules([join(dir, "plugins"), realpathSync(join(store, "inside"))])), args);
+  const before = readdirSync(join(dir, "plugins")), gone = [{ ...skills[0]!, package: "other", path: join(store, "gone") }];
+  let refused = false;
+  try { skillPluginArgs({ dir, view: { store, skills: gone } } as never); } catch { refused = true; }
+  check("a launch whose skill folder is gone leaves the agent's folder of plugins as it was", refused && before.length === 1 && JSON.stringify(readdirSync(join(dir, "plugins"))) === JSON.stringify(before), { refused, before, after: readdirSync(join(dir, "plugins")) });
 }
 
 // A step after the mint that throws (here the carried transcript is gone when it is placed) leaves

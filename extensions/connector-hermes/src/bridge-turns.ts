@@ -5,7 +5,8 @@
  */
 import type { Socket } from "node:net";
 import type { TurnImage } from "@cotal-ai/core";
-import type { BridgeServer } from "./bridge.js";
+import { CommandRefused } from "@cotal-ai/connector-core";
+import type { BridgeServer, TurnEnd } from "./bridge.js";
 
 type Answer = { data?: Record<string, unknown>; error?: Error };
 
@@ -13,6 +14,10 @@ interface TurnDesk extends Pick<BridgeServer, "submitTurn" | "ask"> {
   /** Send every turn not yet sent to the subscribed adapter. */
   pushTurns(): void;
   settleTurn(id: unknown, error?: Error): void;
+  /** The gateway finished a turn it took. */
+  endTurn(id: unknown, end?: TurnEnd): void;
+  /** The gateway has nothing in progress, so every turn it took is over, told or not. */
+  endTurns(): void;
   settleRequest(from: Socket, id: unknown, answer: Answer): void;
   /** Settle every turn and request that went to `sock`, which closed before it answered. */
   connectionClosed(sock: Socket): void;
@@ -29,6 +34,9 @@ export function createTurnDesk(
 ): TurnDesk {
   /** Turns not yet answered by the gateway, by id; `to` is the adapter connection a turn went to. */
   const turns = new Map<string, { text: string; images: readonly TurnImage[]; to?: Socket; settle: (error?: Error) => void }>();
+  /** Who to tell when a turn is over, by the turn's id. It outlives the adapter connection: a gateway
+   *  that reconnects can still finish the turn. */
+  const ends = new Map<string, (end?: TurnEnd) => void>();
   /** Requests not yet answered, by id, each sent to the adapter connection `to`. */
   const requests = new Map<string, { to: Socket; settle: (answer: Answer) => void }>();
   let frameIds = 0;
@@ -46,8 +54,15 @@ export function createTurnDesk(
     const turn = typeof id === "string" ? turns.get(id) : undefined;
     if (!turn) return;
     turns.delete(id as string);
+    if (error instanceof CommandRefused) ends.delete(id as string);
     turn.settle(error);
     onIdle();
+  };
+  const endTurn = (id: unknown, end?: TurnEnd): void => {
+    const ended = typeof id === "string" ? ends.get(id) : undefined;
+    if (!ended) return;
+    ends.delete(id as string);
+    ended(end);
   };
   const settleRequest = (from: Socket, id: unknown, answer: Answer): void => {
     const request = typeof id === "string" ? requests.get(id) : undefined;
@@ -60,9 +75,15 @@ export function createTurnDesk(
     pushTurns,
     settleTurn,
     settleRequest,
-    submitTurn(text, images = []) {
+    endTurn,
+    endTurns() {
+      for (const id of [...ends.keys()]) endTurn(id);
+    },
+    submitTurn(text, images = [], ended) {
       return new Promise<void>((resolve, reject) => {
-        turns.set(`turn-${++frameIds}`, { text, images, settle: (error) => (error ? reject(error) : resolve()) });
+        const id = `turn-${++frameIds}`;
+        turns.set(id, { text, images, settle: (error) => (error ? reject(error) : resolve()) });
+        if (ended) ends.set(id, ended);
         pushTurns();
       });
     },

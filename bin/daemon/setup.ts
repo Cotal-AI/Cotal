@@ -22,7 +22,7 @@ import { EndpointRefusal } from "./endpoint.js";
 import { CHOOSE_ACCOUNT, loginBeforeInstall, loginFailure, loginFromCli, refuseSignInWithoutInput } from "./cli-login.js";
 import { connectCheckViaDaemon, hostingCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon, type CheckReply, type SpaceQuery } from "./client.js";
 import { exchangeDesktopRequest, requestId } from "./desktop.js";
-import { reportWhileWaiting } from "./setup-wait.js";
+import { askUntilAnswered, reportWhileWaiting } from "./setup-wait.js";
 import { installableApplications, noAgentAppYet } from "./manager-status.js";
 import { agentAppFailure } from "./account-state.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
@@ -92,6 +92,8 @@ interface SetupOptions extends InstallOptions {
   readonly discoveryPins?: { url: string; issuer: string; audience: string };
   /** Seconds to wait for the space owner's approval. 0 reports what it reached and stops. */
   readonly waitSeconds: number;
+  /** A person at a terminal waits: a space or sign-in provider that doesn't answer is asked again until it does or they stop it. */
+  readonly keepAsking?: boolean;
   /** Progress for a terminal, one line per step. */
   readonly report: (line: string, progress?: SetupStep) => void;
   /** The device-code prompt, shown the way `cotal daemon login` shows it. */
@@ -483,10 +485,22 @@ function reportApproval(opts: SetupOptions, steps: readonly SetupStep[]): void {
 type SpaceAnswer = ConnectCheckResult | HostingCheckResult;
 type SpaceCheck = (query: SpaceQuery) => Promise<CheckReply<SpaceAnswer>>;
 
+/** Which space the name stands for on this computer now. */
+async function namedSpace(opts: SetupOptions): Promise<string> {
+  const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
+  const row = listed.ok && !("event" in listed) && "spaces" in listed.result ? listed.result.spaces.find(entry => entry.space === opts.space) : undefined;
+  return JSON.stringify([row?.idp, row?.catalogId]);
+}
+
 /** How the space answers this computer. What a sign-in here can't settle is refused. */
 async function askSpace(opts: SetupOptions, ask: SpaceCheck): Promise<SpaceAnswer> {
-  const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
-    () => unlessStopped(ask({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }), opts.signal));
+  const named = opts.keepAsking ? await namedSpace(opts) : undefined;
+  const { answer: check, waited } = await askUntilAnswered(opts, "sign-in", () => reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
+    () => unlessStopped(ask({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }), opts.signal)),
+  answer => answer.ok && answer.result.outcome === "unreachable" ? answer.result.message : undefined);
+  // While setup waited, the list may have given this name to another space. Nobody asked for that one.
+  if (waited && await namedSpace(opts) !== named) throw new CommandFailure("refused", "CONFLICT", "Your spaces changed while Cotal waited for an answer, so nothing was turned on.", {
+    remedy: `look at ${codeSpan(daemonCommandCopy("spaces", opts.daemonHome))}, then run setup again` });
   if (!check.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connection check: ${check.code} ${check.message}`, { native: { code: check.code } });
   if (check.result.outcome === "not-user-auth") {
     throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
@@ -766,13 +780,16 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     if (manager.state !== "answering") throw managerNotAnswering(manager, unit, opts.space, opts.daemonHome);
     const available = manager.connectors?.filter(connector => connector.state === "available") ?? [];
     const known = installableApplications(manager);
+    // While the space can't be reached, the list of agent apps may be older than the loss.
+    const unread = lost !== undefined && !available.length;
     // A computer without an agent app connects all the same. Only its agents wait for the app.
-    const missing = available.length || isWorkflowUpdateWait(manager.reason) ? undefined
+    const missing = available.length || unread || isWorkflowUpdateWait(manager.reason) ? undefined
       : agentAppFailure(manager.connectors)
         ?? noAgentAppYet(known);
-    const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : "unavailable", detail: missing ?? `${available.length} available`, applications: known };
+    const said = missing ?? (unread ? "not checked while the space can't be reached" : `${available.length} available`);
+    const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : unread ? "unknown" : "unavailable", detail: said, applications: known };
     if (missing) steps.push(inventory);
-    opts.report(`connectors: ${missing ?? `${available.length} available`}`, inventory);
+    opts.report(`connectors: ${said}`, inventory);
     const state = lost ? "connecting" : "connected";
     steps.push({ step: "connect", outcome: state, detail: lost ?? "the agent host is connected to the space" });
     opts.report(`connect: ${state}`, steps.at(-1));

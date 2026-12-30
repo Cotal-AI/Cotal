@@ -3,10 +3,10 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
-import { act, createElement } from "react";
+import { act, createElement, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { failureOf } from "../src/failures.ts";
-import { AppProvider } from "../src/lib/use-app.ts";
+import { AppProvider, useKeptFocus } from "../src/lib/use-app.ts";
 import type { Frame } from "../src/model.ts";
 import { Settings } from "../src/pages/Settings.tsx";
 import { refused, settle, started, type Stage } from "./stage.ts";
@@ -49,6 +49,13 @@ function stopsTooLate(it: Stage): void {
   it.invoke = async <T>(command: string, args?: Record<string, unknown>) => command === "cancel_request" ? true as T : invoke<T>(command, args);
 }
 
+/** Settings, with what the window around it does for the focus. */
+function Page() {
+  const view = useRef<HTMLElement>(null);
+  useKeptFocus(view);
+  return createElement("main", { ref: view }, createElement(Settings));
+}
+
 for (const [action, choice, expected] of [
   ["Reset to Not decided", stands("allowed", "a"), ["undecided"]],
   ["Check again", { choice: "unreadable" }, []],
@@ -59,12 +66,12 @@ for (const [action, choice, expected] of [
   const { JSDOM } = createRequire(import.meta.url)("jsdom");
   const { window } = new JSDOM("<div id='root'></div>");
   const { document } = window as { document: Document };
-  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
+  const globals = { window, document, MutationObserver: window.MutationObserver, Node: window.Node, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   Object.assign(globalThis, globals);
   const root = createRoot(document.getElementById("root")!);
   try {
-    await act(async () => { root.render(createElement(AppProvider, { value: it.app }, createElement(Settings))); });
+    await act(async () => { root.render(createElement(AppProvider, { value: it.app }, createElement(Page))); });
     const row = document.querySelector('[data-row="Full access"]')!, button = row.querySelector<HTMLButtonElement>(`button[aria-label="${action}: Full access"]`)!;
     button.focus();
     // jsdom dispatches keys but does not provide the browser's Enter activation of buttons.

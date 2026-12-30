@@ -35,9 +35,9 @@ async function until<T>(probe: () => Promise<T | undefined>, label: string): Pro
   throw new Error(label);
 }
 
-async function start(fixture: Fixture, agent: Agent, mediated: boolean) {
-  const { dir, space, servers, sentinelCredsPath, managerInstanceId, exchangeUrl, exchangeCap } = fixture;
-  const { owner, actor, lifecycleUid } = agent;
+/** How a connector process signs the agent in: the command it runs for a bearer, and the environment that command reads. */
+export function fixtureSignIn(fixture: Pick<Fixture, "sentinelCredsPath" | "exchangeUrl" | "exchangeCap">, agent: Agent) {
+  const { owner, actor, actorToken } = agent;
   const exchange = `const flags = process.argv.slice(2);
   const pin = flags.indexOf('--manager-instance');
   const manager = flags.includes('--manager-call') ? {view: 'manager-caller', ...(pin < 0 ? {} : {managerInstanceId: flags[pin + 1]})} : {};
@@ -45,11 +45,18 @@ async function start(fixture: Fixture, agent: Agent, mediated: boolean) {
     method: 'POST', headers: {authorization: 'Bearer '+process.env.FIXTURE_EXCHANGE_CAP, 'content-type': 'application/json'},
     body: JSON.stringify({ owner: process.env.FIXTURE_OWNER, actor: process.env.FIXTURE_ACTOR, actorToken: process.env.FIXTURE_ACTOR_TOKEN, ...manager })
   }); if (!response.ok) throw new Error('test exchange refused: '+response.status); console.log((await response.json()).token);`;
+  return { userAuth: { owner, actor, sentinelCredsPath: fixture.sentinelCredsPath, bearerCmd: [process.execPath, "--input-type=module", "-e", exchange, "--", "fixture"] },
+    env: { FIXTURE_EXCHANGE_URL: fixture.exchangeUrl, FIXTURE_EXCHANGE_CAP: fixture.exchangeCap, FIXTURE_OWNER: owner, FIXTURE_ACTOR: actor, FIXTURE_ACTOR_TOKEN: actorToken } };
+}
+
+async function start(fixture: Fixture, agent: Agent, mediated: boolean) {
+  const { dir, space, servers, managerInstanceId } = fixture;
+  const { actor, lifecycleUid } = agent;
+  const signIn = fixtureSignIn(fixture, agent);
   const artifacts: string[] = [];
   const control = controlEndpoint(space, actor, artifacts);
   const material = materialEnv({ servers, control,
-    userAuth: { owner, actor, sentinelCredsPath, bearerCmd: [process.execPath, "--input-type=module", "-e", exchange, "--", "fixture"],
-      ...(mediated ? { mediatedManagerIngress: true } : {}) } }, artifacts);
+    userAuth: { ...signIn.userAuth, ...(mediated ? { mediatedManagerIngress: true } : {}) } }, artifacts);
   const client = new Client({ name: "session-smoke", version: "1" });
   let notifications = 0;
   client.setNotificationHandler(ToolListChangedNotificationSchema, () => { notifications++; });
@@ -57,9 +64,7 @@ async function start(fixture: Fixture, agent: Agent, mediated: boolean) {
     args: [fileURLToPath(new URL("../dist/mcp.cjs", import.meta.url))], cwd: dir, stderr: "inherit",
     env: { COTAL_HOME: process.env.COTAL_HOME!, COTAL_NAME: actor, COTAL_SPACE: space, COTAL_LIFECYCLE_UID: lifecycleUid,
       ...(mediated ? { COTAL_MANAGER_INSTANCE: managerInstanceId } : {}),
-      COTAL_CONTROL_SOCKET: control.path, ...material,
-      FIXTURE_EXCHANGE_URL: exchangeUrl, FIXTURE_EXCHANGE_CAP: exchangeCap, FIXTURE_OWNER: owner,
-      FIXTURE_ACTOR: actor, FIXTURE_ACTOR_TOKEN: agent.actorToken } });
+      COTAL_CONTROL_SOCKET: control.path, ...material, ...signIn.env } });
   const close = async () => { try { await client.close(); } finally { discardLaunchArtifacts(artifacts); } };
   try { await client.connect(transport); }
   catch (error) { await close(); throw error; }

@@ -24,6 +24,9 @@
  *                                              answers that peer
  *     {t:"turn_taken", id} | {t:"turn_refused", id, error}
  *                                              adapter: the gateway took turn <id>, or did not
+ *     {t:"turn_done", id, outcome, session?}   adapter: the gateway finished turn <id>, which called
+ *                                              the model in Hermes session <session>, sent before
+ *                                              the busy count without it
  *     {t:"busy", count}                        adapter: Cotal messages and turns in progress, sent on
  *                                              every subscribe and every change
  *     {t:"answer", id, ok, data?, error?}      adapter: the answer to request <id>
@@ -157,6 +160,13 @@ export class GatewayRefused extends Error {
   }
 }
 
+/** How the gateway finished a turn: its own `success`, `failure` or `cancelled`, and the Hermes session
+ *  the turn called the model in, absent when it called none. */
+export interface TurnEnd {
+  outcome: string;
+  session?: string;
+}
+
 export interface BridgeServer {
   /** Stop accepting, end every accepted connection, and resolve once the server has closed. */
   close(): Promise<void>;
@@ -164,8 +174,9 @@ export interface BridgeServer {
   /** Hand the gateway a turn in the user's own words, once: it waits for an adapter to subscribe,
    *  and resolves when the gateway took it. It rejects with {@link CommandRefused} when the gateway
    *  refused it. A turn handed to an adapter that disconnects before it answers is not handed again,
-   *  because whether the gateway started it cannot be known. */
-  submitTurn(text: string, images?: readonly TurnImage[]): Promise<void>;
+   *  because whether the gateway started it cannot be known. `ended` runs once when a turn that was
+   *  not refused is over, without an end when the gateway went idle and told none. */
+  submitTurn(text: string, images?: readonly TurnImage[], ended?: (end?: TurnEnd) => void): Promise<void>;
   /** What the next turn waits for before it is taken, or undefined. */
   beforeTurn(): Promise<void> | undefined;
   /** Ask the subscribed adapter to run a request on the gateway, with `args` beside its id,
@@ -320,6 +331,9 @@ function deskFrame(sock: Socket, frame: Record<string, unknown>, desk: ReturnTyp
       const code = frame.code;
       desk.settleRequest(sock, frame.id, { error: typeof code === "string" && REFUSALS.has(code) ? new GatewayRefused(code as GatewayRefusal, message) : new Error(message) });
     }
+  } else if (frame.t === "turn_done") {
+    const session = str(frame.session);
+    desk.endTurn(frame.id, { outcome: String(frame.outcome), ...(session !== undefined ? { session } : {}) });
   } else if (frame.t === "turn_taken") desk.settleTurn(frame.id);
   else desk.settleTurn(frame.id, new CommandRefused("failed-precondition", `the gateway did not take the turn: ${String(frame.error)}`));
 }
@@ -407,7 +421,8 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   let pushes = 0;
   /** Receive keys of deliveries the host would not take, each held back until its timer frees it. */
   const deferred = new Set<string>();
-  /** Cotal messages and turns the subscribed adapter has in progress, as it last reported. */
+  /** Cotal messages and turns the subscribed adapter has in progress, as it last reported. Unset from
+   *  its subscribe until its first report: a turn may be running then, so the bridge is not idle. */
   let busy: number | undefined;
   let pendingOutbound = 0;
   const sleep = bridgeSleep(() => adapter, () => ({ busy, awaitingId, desk, pendingOutbound }), () => { pump(); maybeIdle(); });
@@ -461,9 +476,10 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   };
 
   let checkpointChanged: (() => void) | undefined, checkpointPending = false;
-  const idle = (): boolean => !sleep.held && adapter !== undefined && (busy ?? 0) === 0 && desk.pending() === 0;
+  const idle = (): boolean => !sleep.held && adapter !== undefined && busy === 0 && desk.pending() === 0;
   const skillIdle = (): boolean => idle() && !awaitingDelivery;
   const maybeIdle = (): void => {
+    if (idle()) desk.endTurns();
     if (checkpointPending && idle()) {
       checkpointPending = false;
       checkpointChanged?.();
@@ -521,6 +537,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "answer":
       case "turn_taken":
       case "turn_refused":
+      case "turn_done":
         deskFrame(sock, frame, desk);
         return;
       case "delivered":
@@ -589,7 +606,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   return {
     ...sleep.bridge,
     beforeTurn: () => events.beforeTurn?.(),
-    submitTurn: (text, images) => sleep.held ? Promise.reject(new CommandRefused("failed-precondition", "Hermes is quiescing")) : desk.submitTurn(text, images),
+    submitTurn: (text, images, ended) => sleep.held ? Promise.reject(new CommandRefused("failed-precondition", "Hermes is quiescing")) : desk.submitTurn(text, images, ended),
     // Nothing is sent while the gateway prepares to sleep, except the owner's stop.
     ask: (request, args, signal) => sleep.held && request !== "interrupt"
       ? Promise.reject(new GatewayRefused("failed-precondition", "Hermes is quiescing")) : desk.ask(request, args, signal),

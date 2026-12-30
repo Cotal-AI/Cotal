@@ -92,10 +92,15 @@ export class ClaudeProjectRefused extends Error {
   constructor(gap: string) { super(`the Claude project folder ${gap}, and only this user may write it`); }
 }
 
-/** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated
- * project key may resolve more than one directory. Do not guess which file Claude would open. */
+/** The store whose saved sessions this connector lists, copies and exports, which it does on Linux only. */
 export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLocalStore | undefined {
-  if (process.platform !== "linux" || !isAbsolute(cwd)) return undefined;
+  return process.platform === "linux" ? claudeProjectStore(cwd, env) : undefined;
+}
+
+/** Where Claude keeps the conversations of `cwd` on Linux and macOS, to open a seat's own again. Resolve only the pinned layout with a plain
+ * project key. A custom key or a truncated project key may resolve more than one directory. Do not guess which file Claude would open. */
+export function claudeProjectStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLocalStore | undefined {
+  if (process.platform === "win32" || !isAbsolute(cwd)) return undefined;
   if (hasClaudeProjectOverride(env)) return undefined;
   const projectKey = cwd.replace(/[^a-zA-Z0-9]/g, "-");
   if (projectKey.length > MAX_PLAIN_PROJECT_KEY) return undefined;
@@ -118,6 +123,21 @@ export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLoc
     if (missing(error)) return undefined;
     throw error;
   }
+}
+
+const FILE_UNAVAILABLE = "Claude could not verify its saved conversation file";
+
+/** A saved conversation that a wake wouldn't find. Its words name no path and no session. */
+export class ClaudeSessionOutOfReach extends Error {}
+
+/** Refuse a conversation that a wake wouldn't open again, because its file isn't the one that {@link claudeProjectStore} names for `cwd`. Before its
+ * first turn a conversation has no file to look for. */
+export function assertClaudeSessionInReach(session: { id: string; transcript: string }, cwd: string, env: NodeJS.ProcessEnv): void {
+  if (!lstatSync(session.transcript, { throwIfNoEntry: false })) return;
+  if (hasClaudeProjectOverride(env)) throw new ClaudeSessionOutOfReach("Cotal couldn't find its conversation again while CLAUDE_CODE_PROJECT_DIR_NAME or CLAUDE_ENV_FILE is set");
+  if (cwd.length > MAX_PLAIN_PROJECT_KEY) throw new ClaudeSessionOutOfReach(`Cotal couldn't find its conversation again, because the path of its folder has more than ${MAX_PLAIN_PROJECT_KEY} characters`);
+  const store = claudeProjectStore(cwd, env);
+  if (!store?.initialized || realpathSync(session.transcript) !== join(store.project, `${session.id}.jsonl`)) throw new ClaudeSessionOutOfReach(FILE_UNAVAILABLE);
 }
 
 /** An SDK row can fill an absent recorded cwd with the query cwd. Require the transcript itself

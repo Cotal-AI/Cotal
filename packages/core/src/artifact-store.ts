@@ -171,6 +171,11 @@ export interface ArtifactStoreDirect {
   readonly linkTtlSeconds: number;
   readonly supportsUploadLinkDeadline?: true;
   readonly supportsRangeLinkDeadline?: true;
+  /** The store's own time in Unix milliseconds, as its latest answer told it. It signs a range link by this time,
+   *  so a link lasts as long as it should where this computer's clock is wrong. With this and
+   *  {@link supportsRangeLinkDeadline} the daemon ends a range link after 30 seconds. Without one of them a range link
+   *  lasts for {@link linkTtlSeconds}, also after the agent it was made for lost the right to it. */
+  now?(): number;
   /** The largest object that one upload and one copy can make, in bytes. Absent: 256 MiB (`ARTIFACT_MAX_BYTES`). */
   readonly maxObjectBytes?: number;
   /** Identifies the bound location. Records carry it. */

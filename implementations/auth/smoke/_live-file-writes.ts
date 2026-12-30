@@ -78,9 +78,11 @@ export async function exerciseLiveFileWrites(fx: Fixture): Promise<number> {
   fullId = await full();
   assert.equal((await call("fetch-begin", { digest: share.digest, ref: share.ref })).error?.code, "not-found");
   const shared = await call("share", share);
-  const opened = await call("fetch-begin", { digest: share.digest, ref: share.ref });
-  await remove(fullId);
-  const revoked = await call("fetch-begin", { digest: share.digest, ref: share.ref });
+  const opened = await call("fetch-begin", { digest: share.digest, ref: share.ref }), alone = await call("fetch-begin", { digest: share.digest });
+  const cutAlone = await cutBeforeWrite("fetch-begin", { digest: share.digest }, () => remove(fullId));
+  const revoked = await call("fetch-begin", { digest: share.digest, ref: share.ref }), aloneRevoked = await call("fetch-begin", { digest: share.digest });
+  check("the digest alone opens the share for its participant; a file right that goes before the answer, or before the request, refuses it",
+    alone.ok && (alone.data as { ref?: string }).ref === share.ref && cutAlone && deny(aloneRevoked));
   const ended = await call("unshare", { digest: share.digest, ref: share.ref });
   fullId = await full();
   check("an exact share participant can end the share after losing the file right", shared.ok && opened.ok && deny(revoked) && ended.ok &&

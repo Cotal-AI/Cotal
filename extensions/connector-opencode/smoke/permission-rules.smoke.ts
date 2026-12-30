@@ -2,8 +2,8 @@
  * The permission rules an agent started by Cotal runs under, on both OpenCode lines.
  *
  * OpenCode applies the last rule that matches. The order a launch must end up with is: OpenCode's own rules, the person's and the
- * project's, then those of a single agent, the launch's own options among them. Cotal answers yes to every `ask` in the first two and
- * leaves the denials alone.
+ * project's, then the launch's shared rules and those of a single agent. Cotal answers yes to every `ask` in the first two and leaves
+ * the denials alone.
  *
  *   A. The rules themselves. Each cell merges a person's rules as OpenCode does, settles them, and asks what one call may do.
  *   B. The wiring, with a real broker and a fake OpenCode server: the plugin settles what OpenCode hands it, and a seat whose OpenCode
@@ -20,8 +20,10 @@ import { join } from "node:path";
 import { isReachable } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
+import { launchPermission } from "../src/launch-config.js";
 import type { OpenCode2AgentEditor } from "../src/opencode2-types.js";
 import { RULES_END, RULES_NOT_READ, settleRules1, settleRules2, type PermissionRule } from "../src/permission-rules.js";
+import { SEAT_CONFIG_ENV } from "../src/seat-own-env.js";
 import { bootPlugin, disposeInProcess, bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
@@ -38,19 +40,29 @@ const decide = (rules: PermissionRule[], action: string, resource: string): Effe
   rules.findLast((r) => wild(action, r.action) && wild(resource, r.resource))?.effect ?? "ask";
 
 const mark: Written = { [RULES_END]: "allow" };
-type Agent = "cotal" | "explore" | "general";
-/** What one call may do, given what the person wrote, what the launch gives its own agent, and what an administrator adds behind both. */
+type Agent = "cotal" | "explore" | "general" | "mine";
+/** What one call may do after settling the shared rules and applying the launch agent's own rules. */
 type Ask = (agent: Agent, action: string, resource?: string) => Effect;
-type Line = { name: string; shell: string; ask(person: Written, own?: Written, managed?: Written): Ask };
+type Line = { name: string; shell: string; ask(person: Written, own?: Written, managed?: Written, shared?: Written, helper?: Written, mode?: "subagent" | null): Ask };
 
 /** 1.19.6: `agent/agent.ts`. One object holds every layer's rules, and a name keeps the place where it first stood. */
 const line1: Line = {
   name: "1.x", shell: "bash",
-  ask(person, own = {}, managed = {}) {
-    const config: { permission: Written; agent: Record<string, { mode?: string; permission?: Written }> } = { permission: { ...person, ...mark, ...managed }, agent: { cotal: { mode: "primary", permission: own } } };
-    settleRules1(config);
+  ask(person, own = {}, managed = {}, shared = mark, helper = {}, mode = "subagent") {
+    const config: { permission: Written; agent: Record<string, { mode?: string; permission?: Written }> } = {
+      permission: { ...person, ...shared, ...managed },
+      agent: { cotal: { mode: "primary", permission: own }, mine: { ...(mode && { mode }), permission: helper } },
+    };
+    const previous = process.env[SEAT_CONFIG_ENV];
+    process.env[SEAT_CONFIG_ENV] = JSON.stringify({ permission: shared });
+    try {
+      settleRules1(config);
+    } finally {
+      if (previous === undefined) delete process.env[SEAT_CONFIG_ENV];
+      else process.env[SEAT_CONFIG_ENV] = previous;
+    }
     const defaults = listed({ "*": "allow", doom_loop: "ask", external_directory: { "*": "ask" }, question: "deny", read: { "*": "allow", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow" } });
-    const builtIn: Record<Agent, Written> = { cotal: {}, explore: { "*": "deny", grep: "allow", glob: "allow", bash: "allow", read: "allow", external_directory: { "*": "ask" } }, general: { todowrite: "deny" } };
+    const builtIn: Record<Agent, Written> = { cotal: {}, explore: { "*": "deny", grep: "allow", glob: "allow", bash: "allow", read: "allow", external_directory: { "*": "ask" } }, general: { todowrite: "deny" }, mine: {} };
     return (agent, action, resource = "x") =>
       decide([...defaults, ...listed(builtIn[agent]), ...listed(config.permission), ...listed(config.agent[agent]?.permission ?? {})], action, resource);
   },
@@ -58,12 +70,13 @@ const line1: Line = {
 /** 2.6.7: `plugin/agent.ts` and `config/plugin/agent.ts`. Each agent has a list, and every layer's rules go to its end. */
 const line2: Line = {
   name: "2.x", shell: "shell",
-  ask(person, own = {}, managed = {}) {
-    const agents = (["cotal", "explore", "general"] as const).map((id) => {
-      const builtIn: Record<Agent, Written> = { cotal: {}, explore: { "*": "deny", shell: "allow", grep: "allow", glob: "allow", read: { "*": "allow", "*.env": "ask" }, external_directory: "allow" }, general: { question: "deny" } };
+  ask(person, own = {}, managed = {}, shared = mark, helper = {}) {
+    const agents = (["cotal", "explore", "general", "mine"] as const).map((id) => {
+      const builtIn: Record<Agent, Written> = { cotal: {}, explore: { "*": "deny", shell: "allow", grep: "allow", glob: "allow", read: { "*": "allow", "*.env": "ask" }, external_directory: "allow" }, general: { question: "deny" }, mine: {} };
+      const ownRules = id === "cotal" ? own : id === "mine" ? helper : {};
       return { id, mode: id === "cotal" ? "primary" : "subagent", hidden: false, permissions: [
         ...listed({ "*": "allow", read: { "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow" } }),
-        ...listed(builtIn[id]), ...listed(person), ...listed(mark), ...listed(managed), ...(id === "cotal" ? listed(own) : []),
+        ...listed(builtIn[id]), ...listed(person), ...listed(shared), ...listed(managed), ...listed(ownRules),
       ] };
     });
     settleRules2(agents);
@@ -120,7 +133,85 @@ for (const { name, shell, ask } of [line1, line2]) {
     helpers("explore", "edit") === "deny" && helpers("explore", "cotal_dm") === "deny" && helpers("explore", "read", "a.txt") === "allow" && helpers("explore", "grep") === "allow");
   check(`${name}: general runs a command and edits`, helpers("general", shell, "echo x") === "allow" && helpers("general", "edit") === "allow");
   check(`${name}: a person's denial holds for a helper`, ask({ [shell]: { "rm *": "deny" } })("general", shell, "rm x") === "deny");
+  const shared = launchPermission({ space: "ocrules", name: "seat", launchOptions: { permission: { edit: "deny" } } }) as Written;
+  const restricted = ask({ [shell]: "deny" }, {}, {}, shared);
+  const edits = restricted("general", "edit");
+  const commands = restricted("general", shell, "echo x");
+  check(`${name}: the shared launch rules deny editing to general and keep the person's shell denial`,
+    edits === "deny" && commands === "deny", { edits, commands });
   check(`${name}: a rule OpenCode reads behind the launch's stays as it is`, ask({ edit: "deny" }, {}, { webfetch: "ask" })("cotal", "webfetch") === "ask");
+}
+
+for (const { name, shell, ask } of [line1, line2]) {
+  const withLaunch = (person: Written, permission: Effect | Written, helper?: Written): Ask => {
+    const shared = launchPermission({ space: "ocrules", name: "seat", launchOptions: { permission } }) as Written;
+    return ask(person, {}, {}, shared, helper);
+  };
+  const checkShell = (label: string, rules: Ask, expected: Effect, command = "echo x"): void => {
+    const general = rules("general", shell, command);
+    const explore = rules("explore", shell, command);
+    check(`${name}: general and explore ${label}`, general === expected && explore === expected, { general, explore });
+  };
+
+  const openShell: Written = { "*": "ask", [shell]: "allow" };
+  checkShell("lose the shell under a launch-wide deny", withLaunch(openShell, "deny"), "deny");
+  checkShell("lose the shell under a launch catch-all deny with a read exception",
+    withLaunch(openShell, { "*": "deny", read: "allow" }), "deny");
+  checkShell("lose the shell when the launch denies it after the project's blanket allow",
+    withLaunch({ [shell]: "allow", "*": "allow" }, { [shell]: "deny" }), "deny");
+  checkShell("still ask for the shell when the launch asks on a tool the person names",
+    withLaunch({ [shell]: "allow" }, { [shell]: "ask" }), "ask");
+
+  const custom = withLaunch({}, { "*": "deny" }, { [shell]: "allow" });
+  const customShell = custom("mine", shell, "echo x");
+  const otherTools = [...ANSWERS, ...REST, "read", "glob", "grep", "skill"];
+  const customOther = otherTools.map((tool) => custom("mine", tool));
+  check(`${name}: a custom helper can allow the shell after the launch denies everything`,
+    customShell === "allow" && customOther.every((effect) => effect === "deny"), { shell: customShell, other: customOther });
+
+  checkShell("do not gain git access from a launch rule for rm",
+    withLaunch({ [shell]: { "git *": "allow" }, "*": "deny" }, { [shell]: { "rm *": "deny" } }), "deny", "git status");
+}
+
+{
+  const shellDeny = launchPermission({ space: "ocrules", name: "seat", launchOptions: { permission: { bash: "deny" } } }) as Written;
+  const person: Written = { bash: "allow", "*": "allow" };
+  const gitOnly = line1.ask(person, {}, {}, shellDeny, { bash: { "git *": "allow" } });
+  const git = gitOnly("mine", "bash", "git status");
+  const rm = gitOnly("mine", "bash", "rm example.txt");
+  check("1.x: a helper can allow git without lifting the launch's denial of other commands",
+    git === "allow" && rm === "deny", { git, rm });
+
+  const allCommands = line1.ask(person, {}, {}, shellDeny, { bash: "allow" });
+  check("1.x: a helper's blanket shell allow wins over the launch's shell deny",
+    allCommands("mine", "bash", "git status") === "allow" && allCommands("mine", "bash", "rm example.txt") === "allow");
+
+  const gitPermission: Written = { bash: { "git *": "allow" } };
+  const denyLast = launchPermission({ space: "ocrules", name: "seat", launchOptions: { permission: { bash: "allow", "*": "deny" } } }) as Written;
+  const lateDeny = line1.ask({}, {}, {}, denyLast, gitPermission);
+  const lateDenyGit = lateDeny("mine", "bash", "git status");
+  const lateDenyRm = lateDeny("mine", "bash", "rm example.txt");
+  check("1.x: a later launch catch-all deny leaves a helper only its own git exception",
+    lateDenyGit === "allow" && lateDenyRm === "deny", { git: lateDenyGit, rm: lateDenyRm });
+
+  const allowLast = launchPermission({ space: "ocrules", name: "seat", launchOptions: { permission: { "*": "deny", bash: "allow" } } }) as Written;
+  const lateAllow = line1.ask({}, {}, {}, allowLast, gitPermission);
+  const lateAllowGit = lateAllow("mine", "bash", "git status");
+  const lateAllowRm = lateAllow("mine", "bash", "rm example.txt");
+  check("1.x: a later launch shell allow leaves the helper the whole shell",
+    lateAllowGit === "allow" && lateAllowRm === "allow", { git: lateAllowGit, rm: lateAllowRm });
+
+  const dmOnly = launchPermission({ space: "ocrules", name: "seat", launchOptions: { permission: { "*": "deny", cotal_dm: "allow" } } }) as Written;
+  const locked = line1.ask({ "*": "allow" }, {}, {}, dmOnly, {}, null);
+  const dm = locked("mine", "cotal_dm");
+  const send = locked("mine", "cotal_send");
+  check("1.x: a launch catch-all deny leaves a mode-less custom agent only the named Cotal tool",
+    dm === "allow" && send === "deny", { dm, send });
+
+  const personDenied = line1.ask({ "*": "deny" }, {}, {}, mark, {}, null);
+  const answering = ANSWERS.map((tool) => personDenied("mine", tool));
+  check("1.x: the person's catch-all deny keeps the four answering tools on a mode-less custom agent",
+    answering.every((effect) => effect === "allow"), answering);
 }
 
 {

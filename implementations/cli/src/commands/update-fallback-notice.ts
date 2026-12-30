@@ -1,4 +1,4 @@
-import { fallbackOf, isDamagedUpdateRecord, isWaitingRestore, readAutomaticUpdateNotice, readUpdateRecoveryState, readUpdateSettings, recoveryDisposition } from "@cotal-ai/workspace";
+import { automaticUpdateNoticeLine, automaticUpdatePauseNotes, fallbackOf, isDamagedUpdateRecord, isWaitingRestore, readAutomaticUpdateNotice, readUpdateCheck, readUpdateRecoveryState, readUpdateSettings, recoveryDisposition } from "@cotal-ai/workspace";
 
 /** A check may explain the last attempt, and promises a retry only where the background service makes one: with no interrupted update recorded, one
  *  that the next update retires, or a restore that waits for it. */
@@ -13,6 +13,13 @@ export function updateCheckAttemptNotice(current: string, latest: string | undef
     canRetry = !isDamagedUpdateRecord(recovery) && (action === "retire" || action === "restore" && recovery.kind === "valid" && isWaitingRestore(recovery.record));
   } catch { /* What can't be read cannot promise a retry. */ }
   return readAutomaticUpdateNotice(current, latest, true, undefined, canRetry);
+}
+
+/** What `cotal status` says about the last automatic update: why it didn't go through and when the next try comes, as the update check does. The
+ *  desktop app shows its own updates, so there only a pause on Windows is said. */
+export function automaticUpdateNotes(current: string, desktop: boolean, env: NodeJS.ProcessEnv): string[] {
+  const notice = updateCheckAttemptNotice(current, readUpdateCheck()?.latest, desktop, env);
+  return notice ? [automaticUpdateNoticeLine(notice, false)] : automaticUpdatePauseNotes();
 }
 
 /** A manual update of a release that did not start on this computer says so first, then goes on: the person asked. */

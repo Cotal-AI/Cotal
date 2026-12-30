@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { writeSecretFile } from "@cotal-ai/core";
 import { codeSpan, CommandFailure } from "@cotal-ai/workspace";
 import { daemonUnitName, daemonUserServiceEnv, type DaemonPaths } from "./endpoint.js";
 import { daemonCommandCopy } from "./guidance.js";
-import { assertSystemdSource, systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { assertSystemdSourceDirectory, assertSystemdSourceFile, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import type { UnitReceipt } from "./install.js";
@@ -78,13 +78,16 @@ export function linuxAutostartWarning(paths: DaemonPaths, daemonHome?: string, s
   return null;
 }
 
-export function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, receipt: UnitReceipt): void {
+/** `stopping`: a person's stop needs the recorded file and not a folder that only they can change. */
+export function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, receipt: UnitReceipt, stopping = false): void {
   const unit = daemonUnitName(daemonHome);
   if (receipt.daemonHome !== daemonHome || receipt.unit !== unit || receipt.unitPath !== join(systemdUserUnitDirectory(daemonUserServiceEnv()), unit))
     throw new CommandFailure("refused", "CONFLICT", "the systemd receipt does not name this daemon home's unit in the user manager's unit directory; nothing was changed", {
       remedy: `inspect ${codeSpan(unitReceiptFile(paths))} and ${codeSpan(receipt.unitPath)}. If this receipt is stale, remove only ${codeSpan(unitReceiptFile(paths))} to forget it, then run ${codeSpan(daemonCommandCopy("install", daemonHome))}. For an owned installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome))} before reinstalling`,
     });
-  try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
+  // A folder that others can change says nothing about the file, so it is refused in its own words, with what puts it right.
+  if (!stopping) assertSystemdSourceDirectory(dirname(receipt.unitPath));
+  try { assertSystemdSourceFile(receipt.unitPath, receipt.unitSha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the unit this daemon installed; nothing was removed`); }
 }
 

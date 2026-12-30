@@ -210,6 +210,9 @@ the CLI reads which manager the exchange picked, keeps none of that view, and pi
 that manager. If it has stopped by the time you answer, the launch is refused and goes to no other
 manager. A command that cannot ask, or one with `--json`, does not ask.
 
+After `cotal down --preserve-state`, a folder-only checkpoint can resume in the Manager's default
+workspace folder. Git checkpoints follow the [working tree restore rules](cli-backups.mdx#seat-checkpoint-restoration).
+
 On a user-auth mesh that runs elsewhere, a spawn in this terminal provisions its agent with your
 login, through the agent-provisioning endpoint the mesh advertises. A mesh that advertises none is
 refused in one line. The line names the remedies: ask the mesh operator to advertise one, run the
@@ -499,7 +502,8 @@ A managed spawn is an **action**: the manager accepts it and allocates the ident
 for the manager's readiness result before it reports or attaches. The readiness window can vary by
 connector. See [the control surface](control-surface.mdx#spawn-is-a-goal).
 Launch option values stay out of the seat record. They can block a later process relaunch, but they
-do not block adoption of the process that is already running.
+do not block adoption of the process that is already running. A Claude Code permission mode does not
+block a wake: see [The mode after a stop](claude-connector-reference.mdx#permissions-after-a-stop).
 On a user-auth mesh the manager enrolls the agent with the host first. When the host refuses that
 enrollment, for example for a role or a channel your grant
 does not carry, and the manager removes the secrets it staged for the agent, the spawn is refused

@@ -24,7 +24,7 @@ import { isReachable, openAclRegistry, readAcl, commitAcl, reissueAcl, deleteAcl
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
-const EXPECTED_CELLS = 84;
+const EXPECTED_CELLS = 92;
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => {
   if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); }
@@ -234,7 +234,7 @@ try {
   await issue(8, ["a.one", "a.two"], async () => ["a.one", "a.two"]);
   c("provisioning a channel the grant has opens it", await lists(8) === JSON.stringify([["a.one", "a.two"], ["a.one", "a.two"]]), await lists(8));
   await issue(8, ["a.one"], async () => ["a.one", "a.two"]);
-  c("and never more than it was asked for", await lists(8) === JSON.stringify([["a.one"], ["a.one"]]), await lists(8));
+  c("and never more than it was asked for", await lists(8) === JSON.stringify([["a.one"], ["a.one", "a.two"]]), await lists(8));
 
   // The first provisioning reads the grant twice: before it writes the closed record, and before it replaces it.
   for (const [n, at, want] of [[9, 1, "absent"], [15, 2, "narrowed"]] as const) {
@@ -393,6 +393,46 @@ try {
       empty !== undefined && after !== undefined && after.revision === empty.revision + 1 && reads === 1
       && (shouldFence ? answered === "retiring" && after.retiring === true && await lists(n) === '[[],["a.one"]]'
         : answered === "restored" && after.retiring === undefined && await lists(n) === '[["a.one"],["a.one"]]'));
+  }
+
+  // ── a repeated start of the same lifecycle ──
+  await issue(65, ["a.one", "a.two"], async () => ["a.one", "a.two"]);
+  await narrowGrantedReads(kv, agent(65), row(65, ["a.one"]));
+  await issue(65, ["a.one"], async () => ["a.one"]);
+  const repeated = await lists(65);
+  await restoreGrantedReads(kv, agent(65), row(65, ["a.one", "a.two"]));
+  c("a channel taken away before a repeated start can still be given back",
+    repeated === '[["a.one"],["a.one","a.two"]]' && await lists(65) === '[["a.one","a.two"],["a.one","a.two"]]', { repeated, restored: await lists(65) });
+
+  await issue(66, ["a.one", "a.two"], async () => ["a.one"]);
+  const firstStart = await lists(66);
+  await issue(66, ["a.one", "a.two"], async () => ["a.one", "a.two"]);
+  await narrowGrantedReads(kv, agent(66), row(66, ["a.one"]));
+  await issue(66, ["a.one", "a.two"], async () => ["a.one"]);
+  await restoreGrantedReads(kv, agent(66), row(66, ["a.one"]));
+  c("a repeated start opens nothing its grant does not name", await lists(66) === '[["a.one"],["a.one","a.two"]]', await lists(66));
+  c("and the first start is given what its grant allows", firstStart === '[["a.one"],["a.one"]]', firstStart);
+
+  await issue(67, ["a.one", "b.>"], async () => ["a.one", "b.>"]);
+  await issue(67, ["b.x", "c.new"], async () => ["b.x", "c.new"]);
+  c("a repeated start adds a channel its grant gained, and none an entry already covers",
+    await lists(67) === '[["b.x","c.new"],["a.one","b.>","c.new"]]', await lists(67));
+  await issue(67, ["b.x"]);
+  c("a reissue that reads no grant replaces the whole record", await lists(67) === '[["b.x"],["b.x"]]', await lists(67));
+
+  await issue(68, ["a.one"], async () => ["a.one"]);
+  await fenceAcl(kv, "local.agent68", uid(68));
+  await issue(68, ["a.one"], async () => []);
+  c("a repeated start of a retiring lifecycle stays closed and marked, with its ceiling",
+    (await record(68))?.retiring === true && await lists(68) === '[[],["a.one"]]', await lists(68));
+
+  for (const [n, what, value, want] of [
+    [69, "a record without a ceiling counts what it allows as one", { allowSubscribe: ["a.one", "a.two"], revision: 1, updatedAt: 1 }, '[["a.one"],["a.one","a.two"]]'],
+    [70, "a ceiling that is no list is replaced", { allowSubscribe: ["a.one", "a.two"], issuedAllowSubscribe: "a.two", revision: 1, updatedAt: 1 }, '[["a.one"],["a.one"]]'],
+  ] as const) {
+    await kv.put(aclKey(`local.agent${n}`, uid(n)), JSON.stringify(value));
+    await issue(n, ["a.one"], async () => ["a.one"]);
+    c(`at a repeated start ${what}`, await lists(n) === want, await lists(n));
   }
 
   // ── provisioning on a committed grant: the record, the consumer and the boot list agree ──

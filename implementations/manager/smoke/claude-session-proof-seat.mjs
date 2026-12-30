@@ -16,16 +16,21 @@
 //                start and slow to open its session can: past the 30 s readiness budget, inside 15 s of
 //                the launch, and so inside 15 s of the join that follows it;
 //   idle-no-channel-* starts at once without showing the channel prompt and ignores channel notifications;
+//   background-* reports in `Stop` what the suite wrote to `<name>.json`, or ends the turn as an interrupt does, with a record and no
+//                hook, when that says `interrupted`; without a terminal, its task list follows the messages START_STRUCTURED_TASK
+//                and END_STRUCTURED_TASK;
 //   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
 //                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
 //                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
 //                SessionStart with source "clear" under a new id.
+// Each hook but SessionStart names the permission mode the run is in, as the real program's do. It is the
+// one its launch names until the suite writes another to `mode-<name>`, as a person does at the terminal.
 // Every run appends its argv and each hook reply to `claude-log.jsonl` in the working folder, each line
 // tagged with the run's pid so a reader can tell one launch of a seat from the next, and with the time
 // it was written.
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { createConnection } from "node:net";
@@ -42,13 +47,15 @@ if (args.includes("--version")) {
 if (flag("--input-format") === "stream-json") {
   const resumed = flag("--resume");
   const sessionId = resumed ? basename(resumed, ".jsonl") : flag("--session-id");
+  let mode = flag("--permission-mode");
   const transcript = join(process.env.CLAUDE_CONFIG_DIR, "projects", process.cwd().replace(/[^A-Za-z0-9]/g, "-"), `${sessionId}.jsonl`);
   const send = (frame) => console.log(JSON.stringify(frame));
   log({ seat: "structured-dozer", argv: args });
   for await (const line of createInterface({ input: process.stdin })) {
     const frame = JSON.parse(line);
     if (frame.type === "control_request") {
-      const reply = frame.request.subtype === "initialize" ? { claude_code_version: "2.1.358", current_permission_mode: flag("--permission-mode"), commands: [], models: [] }
+      if (frame.request.subtype === "set_permission_mode") mode = frame.request.mode;
+      const reply = frame.request.subtype === "initialize" ? { claude_code_version: "2.1.358", current_permission_mode: mode, commands: [], models: [] }
         : frame.request.subtype === "mcp_status" ? { mcpServers: [{ name: "cotal", status: "connected" }] } : {};
       send({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: reply } });
     }
@@ -62,6 +69,8 @@ if (flag("--input-format") === "stream-json") {
       const end = Date.now() + 15_000;
       while (!existsSync(join(process.cwd(), "release-structured-turn")) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    for (const [word, tasks] of [["START_STRUCTURED_TASK", [{ task_id: "task-1", run_id: "run-1", task_type: "local_bash" }]], ["END_STRUCTURED_TASK", []]])
+      if (text.includes(word)) send({ type: "system", subtype: "background_tasks_changed", session_id: sessionId, tasks });
     send({ type: "result", subtype: "success", uuid: randomUUID(), session_id: sessionId });
   }
   process.exit(0);
@@ -93,9 +102,13 @@ if (!channelsOff) {
 }
 process.stdout.write(picks ? "Resume Session\r\n" : "? for shortcuts\r\n");
 
+let mode = args.includes("--dangerously-skip-permissions") ? "bypassPermissions" : flag("--permission-mode") ?? "default";
+const modeTo = join(process.cwd(), `mode-${name}`);
 const hook = (event) => {
+  if (existsSync(modeTo)) { mode = readFileSync(modeTo, "utf8"); rmSync(modeTo); }
   const run = spawnSync(process.execPath, [join(flag("--plugin-dir"), "dist", "hook.cjs")], {
-    input: JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd: process.cwd(), ...event }), env: process.env, encoding: "utf8",
+    input: JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd: process.cwd(),
+      ...(event.hook_event_name === "SessionStart" ? {} : { permission_mode: mode }), ...event }), env: process.env, encoding: "utf8",
   });
   log({ hook: event.hook_event_name, reply: run.stdout });
 };
@@ -123,7 +136,12 @@ const turn = async () => {
   row(text, origin);
   hook({ hook_event_name: "UserPromptSubmit", prompt: text });
   if (name === "idle-command-busy" && turnCount === 1) await new Promise((resolve) => setTimeout(resolve, 1_000));
-  hook({ hook_event_name: "Stop" });
+  const reported = join(process.cwd(), `${name}.json`);
+  const { interrupted, ...work } = name.startsWith("background-") && existsSync(reported) ? JSON.parse(readFileSync(reported, "utf8")) : {};
+  if (interrupted) {
+    row([{ type: "text", text: "[Request interrupted by user]" }]);
+    log({ hook: "interrupted" });
+  } else hook({ hook_event_name: "Stop", ...work });
   turning = false;
   dispatchCommandWake();
   void turn();
@@ -181,6 +199,7 @@ if (commandReader) {
 }
 
 const start = () => {
+  if (name === "picker-resume") row("The picked conversation must survive Stop.");
   hook({ hook_event_name: "SessionStart", source: resumed ? "resume" : "startup" });
   started = true;
   process.stdout.write(picks ? "? for shortcuts\r\nsession started\r\n" : "session started\r\n");

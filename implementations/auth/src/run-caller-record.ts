@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { EpEnvelopeError, RUN_DRIVER_CURRENT_GRANT_COMMANDS, STANDING_RENEWABLE_TTL_SEC, assertLifecycleToken, isDerivedOwner, isIssuedCaller, mkSecretDir, readCancellationAdmission, runDriverCaller, writeSecretFileAtomic,
+import { EpEnvelopeError, RUN_DRIVER_CURRENT_GRANT_COMMANDS, STANDING_RENEWABLE_TTL_SEC, assertLifecycleToken, isDerivedOwner, isIssuedCaller, mkSecretDir, readRunIssuanceAdmission, runDriverCaller, writeSecretFileAtomic,
   type EpCaller, type ParsedEpRequest, type RunAdmission, type RunDriverGrantDecision } from "@cotal-ai/core";
 import { ledgerRowFilename, withCurrentGrantLock } from "./ledger.js";
 
@@ -91,9 +91,9 @@ async function saveRunCaller(dir: string, admission: RunAdmission, state: RunCal
   });
 }
 
-export function hostedRunCallerAuthority(dir: string, space: string, jsm: Parameters<typeof readCancellationAdmission>[0]) {
+export function hostedRunCallerAuthority(dir: string, space: string, jsm: Parameters<typeof readRunIssuanceAdmission>[0]) {
   const readRunCredentialAdmission = async (runId: string, instanceId: string, owner: string): Promise<RunAdmission> => {
-    const { admission, revoked } = await readCancellationAdmission(jsm, space, "manager", runId);
+    const { admission, revoked } = await readRunIssuanceAdmission(jsm, space, "manager", runId);
     if (revoked || admission.instanceId !== instanceId || (isDerivedOwner(admission.caller.owner) && admission.caller.owner !== owner))
       throw new EpEnvelopeError("permission-denied", `run ${runId} is revoked or was admitted to another Manager or owner`, undefined, "not-executed");
     // A missing starter row can mean a normal retirement. Only the run's explicit revocation ends issuance here.

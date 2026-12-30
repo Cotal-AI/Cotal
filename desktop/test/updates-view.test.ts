@@ -143,6 +143,13 @@ test("a service of another version has one row that says when it changes over", 
   assert.deepEqual(row({}, mac, NEXT), { text: `The background service runs Cotal ${NEXT}, which is newer than this app.`, action: { step: "check", label: "Check for updates" } });
 });
 
+test("while the service changes over its line waits, and one that failed is a problem", () => {
+  const shown = (state: string) => view({ receipt: installed }, mac, ready({ version: OLD, generation: { state } })).ended;
+  for (const state of ["preparing", "switching", "worker-restarting", "retry-pending", "future-state"]) assert.deepEqual([shown(state)!.problem, shown(state)!.waits], [false, true], state);
+  assert.deepEqual([shown("attempt-failed")!.problem, shown("attempt-failed")!.waits], [true, undefined]);
+  assert.deepEqual(view({ receipt: installed, finished: true }).ended, { text: `Updated to Cotal ${VERSION}.`, problem: false }, "control: one that is over is neither");
+});
+
 test("a verified Linux install already running in the service only needs the app to reopen", () => {
   const app = { phase: "ready", version: NEXT } as const;
   const receipt = { ...installed, target: NEXT };
@@ -155,6 +162,13 @@ test("a verified Linux install already running in the service only needs the app
     assert.equal(shown.lastCheck, undefined);
     assert.equal(shown.older, undefined);
   }
+  const absent = { availability: "absent" } as ServiceState["portrait"];
+  for (const service of [phase("not-set-up"), phase("stopped"), phase("not-set-up", { unsure: true, portrait: absent })]) {
+    const alone = view({ app, receipt }, linux, service);
+    assert.deepEqual([alone.state, alone.summary, alone.ended], ["reopen-app", expected, { text: expected, problem: false }], `${service.phase}: no service can say it`);
+  }
+  assert.notEqual(view({ app, receipt }, linux, phase("silent")).state, "reopen-app", "a service that doesn't answer may still run the old version");
+  assert.notEqual(view({ app, receipt }, linux, phase("not-set-up", { unsure: true })).state, "reopen-app", "nobody could tell whether a service is set up");
   const noReceipt = view({ app }, linux, ready({ version: NEXT }));
   assert.equal(noReceipt.older?.text, `The background service runs Cotal ${NEXT}, which is newer than this app.`);
   assert.equal(noReceipt.older?.action?.step, "check");

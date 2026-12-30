@@ -35,7 +35,7 @@ type Pending = {
   managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
 
-const WORKER_DEADLINE = "the daemon worker did not confirm the request before its deadline";
+const WORKER_DEADLINE = "the background service didn't confirm this in time";
 const MANAGER_START_QUEUE_EXPIRED = "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.";
 
 type Generation = {
@@ -195,11 +195,11 @@ function resolveWaitingOnPublish(
   return current;
 }
 
-async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEntry = logicalEntry): Promise<string> {
+async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEntry = logicalEntry, appVersion?: string): Promise<string> {
   const source = dirname(dirname(sourceEntry));
   const identity = executionIdentity();
   const retainedPnpmRoot = identity?.loadedEntry === sourceEntry ? identity.retainedPnpmRoot : undefined;
-  const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, retainedPnpmRoot, daemonRuntimeNode: identity?.daemonRuntimeNode ?? process.execPath }, execArgv: [] });
+  const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, retainedPnpmRoot, daemonRuntimeNode: identity?.daemonRuntimeNode ?? process.execPath, appVersion }, execArgv: [] });
   return new Promise<string>((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
@@ -226,8 +226,8 @@ async function retainedWorkerLaunch(options: Options, generation: Generation, re
   const { machineHome: home, ownerUnit, logicalEntry, opts } = options;
   const existing = executionIdentity();
   const selected = selectExecutionProgram(dirname(dirname(logicalEntry)));
-  const sourceEntry = generation.ticket.version === opts.version && existing ? existing.loadedEntry : join(selected.root, "dist", "cotal.js");
-  const entry = await retainDaemonRuntime(home, logicalEntry, sourceEntry);
+  const own = generation.ticket.version === opts.version ? existing : undefined;
+  const entry = await retainDaemonRuntime(home, logicalEntry, own ? own.loadedEntry : join(selected.root, "dist", "cotal.js"), own ? undefined : generation.ticket.version);
   retained();
   if (!generation.failed) return;
   await linuxDaemonWorkerHost.launch(generation.ticket.unit, ownerUnit, {
@@ -512,7 +512,8 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
     if (method === "initialized") return initialized(peer);
     if (method === "owned") {
       const owner = await stopAllowed?.();
-      return owner === true || (typeof owner === "object" && owner.state === "owned");
+      // A worker of an earlier version reads everything but `true` as a no.
+      return typeof owner === "object" ? owner.state === "unknown" ? "unknown" : owner.state === "owned" : owner === true;
     }
     if (method === "manager") {
       const [, slug, launch, frame] = args;

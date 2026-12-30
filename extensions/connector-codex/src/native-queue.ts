@@ -114,7 +114,7 @@ export class CodexController {
   private child?: ChildProcess;
   private ready?: Promise<void>;
   private next = 0;
-  private readonly waiting = new Map<number, { resolve: (r: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly waiting = new Map<number, { method: string; resolve: (r: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   /** One queue change per thread at a time, so a read-then-add cannot race another. */
   private readonly serial = new Map<string, Promise<unknown>>();
 
@@ -138,7 +138,7 @@ export class CodexController {
     child.on("close", () => fail(new Error("the Codex controller exited")));
     child.stdin!.on("error", () => {});
     createInterface({ input: child.stdout! }).on("line", (line) => {
-      let m: { id?: number; result?: unknown; error?: { code?: unknown } | null };
+      let m: { id?: number; result?: unknown; error?: { code?: unknown; message?: unknown } | null };
       try { m = JSON.parse(line); } catch { return; }
       const w = typeof m.id === "number" ? this.waiting.get(m.id) : undefined;
       if (!w) return;
@@ -146,8 +146,10 @@ export class CodexController {
       clearTimeout(w.timer);
       if (m.error !== undefined) {
         // Keep only the JSON-RPC classifications used for recovery, never the native error text.
-        const code = m.error?.code;
-        w.reject(new CodexRpcRefusal(code === -32601 ? "method-unavailable" : code === -32603 ? "internal-error" : "other"));
+        const { code, message } = m.error ?? {};
+        // Codex answers -32600 and "unknown variant `<method>`" to a method that its version doesn't have.
+        const unknown = code === -32601 || (code === -32600 && typeof message === "string" && message.includes(`unknown variant \`${w.method}\``));
+        w.reject(new CodexRpcRefusal(unknown ? "method-unavailable" : code === -32603 ? "internal-error" : "other"));
       } else w.resolve(m.result);
     });
     this.ready = this.send("initialize", { clientInfo: { name: "cotal", title: "Cotal", version: "1" }, capabilities: { experimentalApi: true } })
@@ -169,7 +171,7 @@ export class CodexController {
     const id = ++this.next;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.waiting.delete(id); reject(new Error(`Codex did not answer ${method}`)); }, RPC_MS);
-      this.waiting.set(id, { resolve, reject, timer });
+      this.waiting.set(id, { method, resolve, reject, timer });
       child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
   }

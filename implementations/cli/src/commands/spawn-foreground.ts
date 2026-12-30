@@ -403,7 +403,7 @@ export async function provisionUserForeground(
  *  in that person's current grant. A person without the right, or whose grant cannot be read here, starts it without files. */
 async function foregroundUserCapabilities(provider: AuthProvider, dir: string, owner: string, opts: { starterFiles?: boolean; capabilities?: string[] }): Promise<string[] | undefined> {
   const files = opts.starterFiles ? await teamFilePermission("user", { provider, dir, owner }) : undefined;
-  return files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files])];
+  return files === undefined ? opts.capabilities : [...new Set([...(opts.capabilities ?? []), files.permission])];
 }
 
 async function foregroundUserChannels(provider: AuthProvider, dir: string, owner: string, name: string, opts: {

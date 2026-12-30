@@ -1,8 +1,7 @@
 /** A step's request to its Manager while nobody serves it, or while the broker is away. */
-import { EpEnvelopeError, unansweredRequest, type EpAttributedReply, type ResolvedService } from "@cotal-ai/core";
+import { AGAIN_MS, brokerLost, EpEnvelopeError, outlasted, unansweredRequest, watchBreaks, type EpAttributedReply, type ResolvedService } from "@cotal-ai/core";
 import { Cancelled, type CancelSignal } from "@cotal-ai/lang";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { AGAIN_MS, brokerLost, outlasted, watchBreaks } from "./broker-away.js";
 import { delay } from "./delay.js";
 
 /** How long a step goes on asking. A Manager dials a closed serving connection again after 1, 5 and 30 seconds

@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpat
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assertLifecycleToken } from "@cotal-ai/core";
 import {
-  assertRecordIdentity, brokerAddressKey, commandIsCotalSupervisor, identityRecord,
+  assertRecordIdentity, brokerAddressKey, commandIsCotalSupervisor, daemonManagerRoot, identityRecord,
   MANAGER_PIDFILE, readMeshRegistry, readProcessCommand, recordedLocalProcessPaths,
   probeLiveness, readProcessRecord, spaceKey, spaceSegment, type ProcessIdentityRecord,
   localProcessPathCandidates, verifyIdentityPin, homeCotalDir, loadMeshes, stackJournalPath,
@@ -372,7 +372,7 @@ export function localUpdateManagers(
     }
     const recorded = known.get(pid);
     const hostedSpace = option(argv, "space");
-    const launchedRoot = hostedHome && hostedSpace ? join(hostedHome, "daemon", spaceSegment(hostedSpace), "manager") : option(argv, "root") ?? recorded?.root ?? cwd;
+    const launchedRoot = hostedHome && hostedSpace ? daemonManagerRoot(hostedSpace, hostedHome) : option(argv, "root") ?? recorded?.root ?? cwd;
     const root = launchedRoot && (isAbsolute(launchedRoot) ? launchedRoot : cwd ? resolve(cwd, launchedRoot) : undefined);
     const space = option(argv, "space") ?? env.COTAL_SPACE ?? recorded?.space;
     if (space && typeof flags.space === "string" && flags.space !== space) continue;

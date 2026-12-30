@@ -13,6 +13,7 @@ export interface ClaudeWakeStatus {
 
 export const CLAUDE_WAKE_STATUS_MAX_WAIT_MS = 1_000;
 export const CLAUDE_WAKE_PROOF_FROM_LAUNCH_MS = 35_000;
+const SEAT_OVER_WAIT_MS = 2_000;
 
 /** Read non-secret Claude idle-wake capability facts from its authenticated local control endpoint. */
 export async function controlWakeStatus(endpoint: ControlEndpoint, timeoutMs = CLAUDE_WAKE_STATUS_MAX_WAIT_MS): Promise<ClaudeWakeStatus> {
@@ -66,15 +67,22 @@ export async function reconcileControlWakeChannel(endpoint: ControlEndpoint, act
 }
 
 /** Wait within the launch's existing 35-second outcome window for a reader to attach or refuse. A
- *  seat that is being stopped ends the wait, since no reader will attach to it. */
-export async function awaitControlWakeStatus(endpoint: ControlEndpoint, deadline: number, stopped: () => boolean): Promise<ClaudeWakeStatus | undefined> {
+ *  seat that is being stopped or whose program ended ends the wait, since no reader will attach to it. */
+export async function awaitControlWakeStatus(endpoint: ControlEndpoint, deadline: number, over: () => boolean): Promise<ClaudeWakeStatus | undefined> {
   for (;;) {
     const left = deadline - Date.now();
-    if (left <= 0 || stopped()) return undefined;
+    if (left <= 0 || over()) return undefined;
     const status = await controlWakeStatus(endpoint, Math.min(left, CLAUDE_WAKE_STATUS_MAX_WAIT_MS)).catch(() => undefined);
     if (status?.commandReaderAttached || status?.commandReaderReason) return status;
     await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
   }
+}
+
+/** Give a wake check that failed a moment to learn that the seat is over. A program that ends breaks its control
+ *  connection before its runtime reports the end. */
+export async function awaitSeatOver(over: () => boolean): Promise<void> {
+  for (const until = Date.now() + SEAT_OVER_WAIT_MS; !over() && Date.now() < until;)
+    await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
 /** One unsupported cause and its one operator action. */

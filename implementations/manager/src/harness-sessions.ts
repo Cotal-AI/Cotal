@@ -65,6 +65,7 @@ interface HandleBinding {
   fileBytes?: number;
   /** A session that another computer sent: the folder its messages name, and what hands its one copy to a start. */
   received?: { cwd: string; take: () => LocalForkSnapshotFile | undefined };
+  stopped?: true;
   expiresAt: number;
   /** The spawn request that took the handle, so a retry of that same request resolves it again and
    *  no other request does. It is set before the native record is read again, so two requests
@@ -162,6 +163,7 @@ export class HarnessSessions {
       /** The owner this Manager runs for, or undefined when it cannot name one (a static or open
        *  mesh, or a local user-auth Manager that launches for several owners). */
       owner: () => string | undefined;
+      userMode: () => boolean;
       runtime: () => Pick<ExecutionRuntime, "kind" | "spawnDelegated">;
       resolveSpawnCwd: (value: unknown) => { cwd: string };
       liveControl: (pin: LiveForkPin, owner: string, agent: string, cwd: string) => ControlEndpoint | undefined;
@@ -175,6 +177,26 @@ export class HarnessSessions {
     const now = this.now();
     for (const [k, v] of this.handles) if (v.expiresAt <= now) this.handles.delete(k);
     for (const [k, v] of this.pages) if (v.expiresAt <= now) { this.pages.delete(k); this.reserved -= v.rest.length; }
+  }
+
+  /** Offer one exact saved chat after the source seat's exit was confirmed. */
+  async offerStopped(caller: EpCaller, agent: string, cwd: string, chat: { sessionId: string; store: string }): Promise<Pick<SessionRow, "title" | "handle"> | undefined> {
+    try {
+      if (this.host.userMode()) this.admit(caller);
+      const connector = await this.parts.harnessResolution.resolveConnector(agent);
+      const revision = await this.stoppedRevision(connector, cwd, chat.sessionId, chat.store);
+      this.sweep();
+      if (!nativeKey(revision) || this.handles.size + this.reserved >= HANDLE_TABLE_MAX) return undefined;
+      const handle = `${SESSION_HANDLE_PREFIX}${token(24)}`;
+      this.handles.set(handle, { caller, connector: agent, cwd, store: chat.store, sessionId: chat.sessionId,
+        revision, snapshot: "", stopped: true, expiresAt: this.now() + SESSION_HANDLE_TTL_MS });
+      return { handle, title: "Saved conversation" };
+    } catch { return undefined; }
+  }
+
+  private stoppedRevision(connector: ExecutionConnector, cwd: string, id: string, store: string, harness?: SavedSessionListOpts) {
+    const envAllow = harness ? harness.envAllow : spawnEnvAllow(loadCotalConfig(this.host.workspaceRoot(), isTrustedProject));
+    return connector.sessions?.stoppedRevision?.({ ...harness, cwd, id, store, envAllow, folderWriterGap: openFolderWriterGap });
   }
 
   /** The listing's directory, resolved as `resolve-cwd` does. A refusal names only the value the
@@ -431,6 +453,19 @@ export class HarnessSessions {
     }
     const claimedNow = bound.boundTo === undefined;
     bound.boundTo = requestId;
+    if (bound.stopped) {
+      if (this.host.userMode()) this.admit(bound.caller);
+      let revision: string | undefined;
+      try { revision = await this.stoppedRevision(opts.connector, bound.cwd, bound.sessionId, bound.store, opts); }
+      catch { /* Do not expose native diagnostics or use a different file. */ }
+      if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) return { refusal: stale };
+      if (bound.boundTo !== requestId) return { refusal: taken };
+      if (revision !== bound.revision) {
+        this.handles.delete(handle);
+        return { refusal: "resume: the stopped seat's saved conversation changed or is gone" };
+      }
+      return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision }) };
+    }
     if (bound.live) {
       if (!opts.connector.supportsSnapshotFork) return { refusal: "resume: this connector no longer accepts a live fork source" };
       if (bound.fileBytes !== undefined && !opts.connector.supportsFileSnapshotFork) return { refusal: "resume: this connector no longer accepts a live fork file" };
@@ -496,6 +531,7 @@ export class HarnessSessions {
     if (!bound || !sameCaller(bound.caller, caller)) return cannotSend(stale);
     if (bound.boundTo !== undefined) return cannotSend(taken);
     if (bound.received) return cannotSend("this chat came from another computer; start it here before it moves on");
+    if (bound.stopped) return cannotSend("this chat belongs to an agent that was just stopped; start it here, or list the saved chats and send it from that list");
     return bound;
   }
 

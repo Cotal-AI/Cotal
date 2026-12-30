@@ -13,10 +13,10 @@
  * `agents` map, and stderr. Nothing in src gains a hook for this file. Guarantees that would need
  * one are listed in LEFT OUT at the bottom rather than half-tested.
  */
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentHandle, AttachSession } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, type AgentHandle, type AttachSession } from "@cotal-ai/core";
 import { Manager } from "../src/manager.js";
 
 let failures = 0;
@@ -85,14 +85,14 @@ interface Row {
   id: string; name: string; lifecycleUid: string; handle: AgentHandle;
   suppressCleanup: boolean; terminalizing: boolean; startedAt: number; spawner?: string; userOwner?: string;
   stopCause?: unknown;
-  restart?: { armed?: boolean; recovering?: boolean; policy?: { restarts: number; windowMs: number } };
+  restart?: { armed?: boolean; recovering?: boolean; policy?: { restarts: number; windowMs: number }; sessionStatePath?: string };
   launch: { allowSubscribe: string[]; source: { kind: "persona" } };
 }
 
 interface Internals {
   agents: Map<string, Row>;
   maintenanceState: string;
-  unverifiedStops: Array<{ name: string; authoritative?: boolean; error?: string }>;
+  unverifiedStops: Array<{ name: string; id: string; handle: AgentHandle; authoritative?: boolean; error?: string }>;
   ep: Record<string, unknown>;
   opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<{ ok: boolean; error?: string; data?: unknown }>;
   onAgentExit(a: Row): void;
@@ -102,13 +102,15 @@ interface Internals {
   logSeatMeshTransitions(): void;
   retireDelegatedAgent(name: string, intentId: string): Promise<{ ok: boolean; error?: string }>;
   sessionRecovery: { recoverManagedSession(a: Row): void };
+  seatStopComponent: { stopKeepingChat(a: Row, caller: string): Promise<{ ok: boolean; code?: string }> };
+  awaitHandleExit(handle: AgentHandle): Promise<void>;
 }
 
 const root = mkdtempSync(join(tmpdir(), "cotal-seatstop-"));
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(root, ".cotal", "agents", "worker.md"), "---\nname: worker\n---\nworker persona\n");
 
-function managerWith(fakes: Fake[], ep: Record<string, unknown> = {}): { m: Internals; rows: Map<string, Row> } {
+function managerWith(fakes: Fake[], ep: Record<string, unknown> = {}): { manager: Manager; m: Internals; rows: Map<string, Row> } {
   const manager = new Manager({ space: "seatstop-smoke", runtime: "pty", workspaceRoot: root });
   const m = manager as unknown as Internals;
   (manager as unknown as { runtime: unknown }).runtime = { kind: "fake", spawn: () => fakes[0]?.handle };
@@ -123,7 +125,7 @@ function managerWith(fakes: Fake[], ep: Record<string, unknown> = {}): { m: Inte
     id: `${f.handle.name}nkey`, name: f.handle.name, lifecycleUid: uidOf(f.handle.name), handle: f.handle,
     suppressCleanup: false, terminalizing: false, startedAt: Date.now(), launch: { allowSubscribe: [], source: { kind: "persona" } },
   });
-  return { m, rows: m.agents };
+  return { manager, m, rows: m.agents };
 }
 
 /** A valid lifecycle token ([a-z0-9]{26,32}) per seat name, so each row's uid reads back by name. */
@@ -144,7 +146,145 @@ async function captureAsync<T>(fn: () => Promise<T> | T): Promise<{ lines: strin
 }
 const reapLine = (lines: string[], name: string) => lines.find((l) => l.startsWith(`seat reaped: ${name} (`));
 
+function retirementFailureFixture(wait?: () => Promise<void>) {
+  const seat = fakeHandle("worker", { wait });
+  const { manager, m, rows } = managerWith([seat], { chatFrontier: async () => undefined });
+  const row = rows.get("worker")!;
+  row.spawner = `${DEV_OWNER}.alice`;
+  // A directory in the state-file slot makes freeSlot's nonrecursive removal fail even as root.
+  row.restart = { sessionStatePath: mkdtempSync(join(root, "stop-state-directory-")) };
+  return { manager, m, rows, row, seat };
+}
+
+async function checkRetirementBlocked(label: string, fixture: ReturnType<typeof retirementFailureFixture>, detail: string | undefined) {
+  const { manager, m, rows, row, seat } = fixture;
+  const entry = m.unverifiedStops.find(stop => stop.handle === seat.handle);
+  check(`${label} keeps an authoritative record after exit`, seat.handle.status() === "exited" && !rows.has(row.name) &&
+    seat.stops.length === 1 && m.unverifiedStops.length === 1 && entry?.authoritative === true && entry.error === detail,
+    { status: seat.handle.status(), slot: rows.has(row.name), stops: seat.stops.length, entry: entry?.error });
+  const plan = await manager.preparePreservation("retirement-failed");
+  const named = plan.failures.find(failure => failure.name === row.name && failure.id === row.id);
+  check(`${label} blocks maintenance and names the exact seat`, !plan.ok && detail !== undefined && named?.error === detail, plan.failures);
+}
+
+await captureAsync(async () => {
+  const fixture = retirementFailureFixture();
+  const { manager, row } = fixture;
+  // An unconfirmed sleep is a platform-independent way to enter ordinary despawn's exit-proof path.
+  const sleepProof = manager["sleepComponent"]["unconfirmedSleepStops"];
+  sleepProof.set(row as Parameters<typeof sleepProof.set>[0], row.handle);
+  const handler = manager["commandDispatch"].managerServiceDefs().find(def => def.command === "despawn")!.handler;
+  const ctx = { subject: { caller: { owner: DEV_OWNER, actor: "alice", uid: uidOf("alice") }, target: { mode: "owner" } },
+    request: { target: { owner: DEV_OWNER, actor: row.id, lifecycleUid: row.lifecycleUid } } } as unknown as Parameters<typeof handler>[0];
+  const error = await Promise.resolve().then(() => handler(ctx)).catch((failure: unknown) => failure);
+  check("exit-proved despawn reports retirement failure with the base unavailable/unknown answer", error instanceof EpEnvelopeError &&
+    error.code === "unavailable" && error.outcome === "unknown" && /^worker's stop did not prove exit; custody was kept: .*directory/i.test(error.message), String(error));
+  await checkRetirementBlocked("exit-proved despawn's retirement failure", fixture, error instanceof EpEnvelopeError ? error.message : undefined);
+});
+
+const explicitRetirementFailure = "worker's process stopped, but the Manager could not finish retiring the seat";
+function stopDoor(fixture: ReturnType<typeof retirementFailureFixture>, command: string, lifecycleUid = fixture.row.lifecycleUid, actor = "alice") {
+  const { manager, row } = fixture;
+  const handler = manager["commandDispatch"].managerServiceDefs().find(def => def.command === command)!.handler;
+  const ctx = { subject: { caller: { owner: DEV_OWNER, actor, uid: uidOf(actor) }, target: { mode: "owner" } },
+    request: { target: { owner: DEV_OWNER, actor: row.id, lifecycleUid } } } as unknown as Parameters<typeof handler>[0];
+  return Promise.resolve().then(() => handler(ctx)).catch((failure: unknown) => failure);
+}
+
+function isProvedStopFailure(error: unknown): boolean {
+  return error instanceof EpEnvelopeError && error.code === "unavailable" && error.outcome === "executed" &&
+    error.message === explicitRetirementFailure && !Object.hasOwn(error, "savedChat");
+}
+
+async function checkExplicitRetirementRetry(fixture: ReturnType<typeof retirementFailureFixture>, label: string) {
+  const { manager, m, rows, row, seat } = fixture;
+  const mapped = manager["resolveServeTarget"]({ owner: DEV_OWNER, actor: row.id });
+  const repeated = await stopDoor(fixture, "stop-keep-chat");
+  check(`${label} repeats a proved outcome without signalling again`, mapped?.lifecycleUid === row.lifecycleUid &&
+    isProvedStopFailure(repeated) && seat.stops.length === 1, String(repeated));
+  check(`${label} reserves the name without listing the exited row`, manager["namesCapacity"].nameInUse(row.name) && !rows.has(row.name));
+  for (const command of ["attach", "input", "sleep"]) {
+    const refused = await stopDoor(fixture, command);
+    check(`${label} does not expose the exited row to ${command}`, refused instanceof EpEnvelopeError &&
+      refused.code === "expired" && refused.outcome === "not-executed", String(refused));
+  }
+  const stale = await stopDoor(fixture, "despawn", uidOf("other"));
+  check(`${label} refuses cleanup for the wrong lifecycle`, stale instanceof EpEnvelopeError && stale.code === "expired", String(stale));
+  const denied = await stopDoor(fixture, "despawn", row.lifecycleUid, "bob");
+  check(`${label} requires cleanup authorization`, denied instanceof EpEnvelopeError && denied.code === "permission-denied" &&
+    denied.outcome === "not-executed" && seat.stops.length === 1, String(denied));
+  const blocked = await stopDoor(fixture, "despawn");
+  check(`${label} keeps the hold when cleanup still fails`, isProvedStopFailure(blocked) && !rows.has(row.name) &&
+    seat.stops.length === 1, String(blocked));
+  await checkRetirementBlocked(label, fixture, explicitRetirementFailure);
+  manager.abortPreservation("retirement-failed");
+  rmdirSync(row.restart!.sessionStatePath!);
+  const cleanup = await stopDoor(fixture, "despawn");
+  check(`${label} completes cleanup without signalling again`, (cleanup as { stopped?: boolean })?.stopped === true &&
+    m.unverifiedStops.length === 0 && !rows.has(row.name) && seat.stops.length === 1 &&
+    !manager["namesCapacity"].nameInUse(row.name), String(cleanup));
+  const successor = fakeHandle(row.name);
+  rows.set(row.name, { ...row, lifecycleUid: uidOf("successor"), handle: successor.handle, terminalizing: false });
+  const old = await stopDoor(fixture, "stop-keep-chat");
+  check(`${label} cannot stop a later occupant with the old lifecycle`, old instanceof EpEnvelopeError &&
+    old.code === "expired" && successor.stops.length === 0, String(old));
+}
+
+await captureAsync(async () => {
+  const fixture = retirementFailureFixture();
+  const error = await stopDoor(fixture, "stop-keep-chat");
+  check("explicit Stop reports unavailable/executed when the exited seat could not be retired", isProvedStopFailure(error), String(error));
+  const denied = await stopDoor(fixture, "stop-keep-chat", fixture.row.lifecycleUid, "bob");
+  check("explicit Stop refuses an unauthorized caller without disclosing the proved exit", denied instanceof EpEnvelopeError &&
+    denied.code === "permission-denied" && denied.outcome === "not-executed" &&
+    !denied.message.includes("process stopped") && fixture.seat.stops.length === 1, String(denied));
+  await checkExplicitRetirementRetry(fixture, "explicit Stop's retirement failure");
+});
+
+await captureAsync(async () => {
+  const exit = deferred();
+  const fixture = retirementFailureFixture(() => exit.promise);
+  const { m, row, seat } = fixture;
+  m.awaitHandleExit = async () => { throw new Error("fixture withheld exit proof"); };
+  const error = await Promise.resolve().then(() => m.seatStopComponent.stopKeepingChat(row, `${DEV_OWNER}.alice`)).catch((failure: unknown) => failure);
+  check("explicit Stop is unknown before the late exit proof arrives", error instanceof EpEnvelopeError &&
+    error.code === "unavailable" && error.outcome === "unknown" && seat.handle.status() === "running", String(error));
+  exit.resolve();
+  await settle();
+  await checkExplicitRetirementRetry(fixture, "late Stop proof's retirement failure");
+});
+
 // ── STOP ───────────────────────────────────────────────────────────────────────────────────────
+{
+  const none = new Manager({ space: "seatstop-smoke", workspaceRoot: root, execution: "none" });
+  const handler = none["commandDispatch"].managerServiceDefs().find(def => def.command === "stop-keep-chat")!.handler;
+  const ctx = { subject: { caller: { owner: "local", actor: "operator", uid: uidOf("operator") } }, request: {} } as unknown as Parameters<typeof handler>[0];
+  const refused = await Promise.resolve().then(() => handler(ctx)).catch(error => ({ code: error.code, outcome: error.outcome }));
+  check("execution-none explicit Stop is definitively not executed", (refused as { code?: string; outcome?: string }).code === "unimplemented" &&
+    (refused as { outcome?: string }).outcome === "not-executed", refused);
+}
+{
+  const gate = deferred();
+  const w = fakeHandle("worker", { wait: () => gate.promise });
+  const { m, rows } = managerWith([w]);
+  const row = rows.get("worker")!;
+  let exited = false;
+  w.handle.status = () => exited ? "exited" : "running";
+  m.awaitHandleExit = async () => { throw new Error("fixture withheld exit proof"); };
+  const known = (error: unknown) => ({ code: (error as { code?: string })?.code, outcome: (error as { outcome?: string })?.outcome });
+  await captureAsync(async () => {
+    const first = await m.seatStopComponent.stopKeepingChat(row, "local.operator").catch(known);
+    const repeat = await m.seatStopComponent.stopKeepingChat(row, "local.operator").catch(known);
+    check("explicit Stop keeps unknown on a repeat without signalling again", "outcome" in first && first.outcome === "unknown" &&
+      "outcome" in repeat && repeat.outcome === "unknown" && w.stops.length === 1, { first, repeat, stops: w.stops.length });
+    exited = true;
+    gate.resolve();
+    m.onAgentExit(row);
+    await settle();
+    check("late proof of an explicit Stop frees the slot and drops the unverified entry", !rows.has("worker") &&
+      m.unverifiedStops.length === 0, { held: rows.has("worker"), pending: m.unverifiedStops });
+  });
+}
 {
   const w = fakeHandle("worker", { wait: () => new Promise(() => {}) });
   const { m, rows } = managerWith([w]);

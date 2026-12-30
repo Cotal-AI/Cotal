@@ -26,7 +26,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+import { basename, join, resolve as resolvePath } from "node:path";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
 import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
@@ -215,7 +215,7 @@ try {
   ok("the boot exited non-zero", refused.exitCode !== 0, { code: refused.exitCode });
   ok("…and left the previous config untouched (no partially-rendered tenant list)",
     readFileSync(confPath, "utf8") === before);
-  ok("…naming the unreadable record and why it refuses", /unreadable|not fully readable/.test(logOf(refused)), logOf(refused).slice(-600));
+  ok("…naming the unreadable record and why it refuses", logOf(refused).includes(`account records are not all readable (${basename(corrupt)}), so `), logOf(refused).slice(-600));
   rmSync(corrupt);
 
   console.log("\n4) a second boot keeps every persisted sibling callout account");

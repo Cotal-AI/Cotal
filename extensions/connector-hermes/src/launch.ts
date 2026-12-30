@@ -144,7 +144,9 @@ export function setupProfile(
     "# Cotal-managed Hermes profile — regenerated each launch; do not edit.",
     "plugins:",
     "  enabled: [cotal]",
+    // Hermes 0.21 otherwise expects one gateway per computer and refuses to start this profile's.
     "gateway:",
+    "  standalone: true",
     "  platforms:",
     "    cotal:",
     "      enabled: true",

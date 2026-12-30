@@ -29,6 +29,7 @@ import { withTimeout } from "./manager-timeout.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { managerFamilyCopyFile } from "./family-copy-file.js";
+import { CONTENTION_MS, registerAfterContention } from "./registration-contention.js";
 import { logCredentialHistory } from "./registration-progress.js";
 import { hintLocalSeats } from "./seat-retry-hint.js";
 import type { ManagedAgent } from "./seat-types.js";
@@ -452,6 +453,7 @@ export class ServePlane {
     // One registration operation for this boot. Fresh executors may replace a dead connection, but
     // they must resume THIS freeze rather than minting a new op that discards Phase-2 progress.
     const registrationOpId = mintLifecycleUid();
+    let contentionDeadline: number | undefined;
     const executorExpired = (e: unknown): boolean => /closed connection/i.test(rejectionText(e));
     const retryExpiredExecutor = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
       for (;;) {
@@ -504,7 +506,9 @@ export class ServePlane {
         evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
-      const { grant } = await registerServingInstance(recordsKv, {
+      // Another Manager of this space can be registering at the same moment, as after a restart of the computer.
+      contentionDeadline ??= Date.now() + CONTENTION_MS;
+      const { grant } = await registerAfterContention(() => registerServingInstance(recordsKv, {
         space: this.config.space, spec, instanceId: iid, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact,
         // #1393: when a FOREIGN instance holds the endpoint governance slot, let core tell an
         // in-flight registration from one abandoned by a predecessor that died between its
@@ -514,7 +518,7 @@ export class ServePlane {
         observeHolderGeneration: (holderInstanceId) =>
           readEndpointGateGeneration(authKv, { endpoint: MANAGER_ENDPOINT, instanceId: holderInstanceId }),
         status: { connectors: [...this.connectorStatuses], [SERVICE_SESSION_ANCHORS_FIELD]: firstAnchors },
-      });
+      }), contentionDeadline);
       const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
       // Open mesh: NO mint - the §13.1 fence is issuance-only and nothing is ever issued, so the
       // gate keeps an empty `epcred` family; the serve connection below stays bare.

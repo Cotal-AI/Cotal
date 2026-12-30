@@ -3,7 +3,7 @@ import { codeSpan, serviceWebSessionPath, readLocalRecordSource, WEB_SERVICE_ADA
 import * as prompts from "../lib/prompts.js";
 import { accessSync, constants, lstatSync, readlinkSync, statSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
-import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, homeCotalDir, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
+import { ConfirmationRequired, CommandFailure, canonicalRoot, homeCotalDir, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
 import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
@@ -23,6 +23,7 @@ import { serviceUninstallIntentFor, serviceUninstallIntentProjection, serviceUni
 import { serviceUnitActionFor, serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { followServiceJournal, readServiceJournal } from "../lib/service-journal.js";
 import { abandonServiceStop } from "./service-abandon-stop.js";
+import { foregroundSignals, superviseForegroundService } from "./service-foreground.js";
 import { followServiceLog } from "./service-log-follow.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { serviceConfirmCommand, yesRequired } from "../lib/confirmation-required.js";
@@ -35,13 +36,7 @@ import { assertManagerStartOptions, checkManagerStartRoster } from "../lib/servi
 import { adapterInstallRefusal, serviceListStep, stopPreviewStep, type PresetServiceTarget } from "../lib/service-preset-target.js";
 import { definitionListeners, exposedPlaintext, listenerRow } from "../lib/stack-listeners.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
-import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, processServiceIdleExitRefusal, readinessAddressSurvivors, readServiceLog, retainedStopRequest, selectServiceInstance, settlePublishedStop, startProcessService, stopProcessService } from "../lib/service-process.js";
-import { recordTelemetryError } from "../telemetry.js";
-
-function foregroundServiceSignalExit(signal: "SIGINT" | "SIGTERM"): number {
-  recordTelemetryError(`foreground service received ${signal}`);
-  return signal === "SIGINT" ? 130 : 143;
-}
+import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, processServiceIdleExitRefusal, readinessAddressSurvivors, readServiceLog, selectServiceInstance, settlePublishedStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 
 /** The file a running instance's process executes, as the kernel reports it, or null when the
  *  process is not running here or this platform has no `/proc`. */
@@ -494,8 +489,9 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   // A progress notice, on stderr with the child's own failure line and the refusal, so that stream reads in order.
   if (values.foreground) console.error(renderReport({ space, sections: [{ title: "Foreground service lifetime", blocks: [
     { kind: "fields", rows: [["Definition", name], ["Space", space], ["Instance", selected?.name ?? "assigned once at launch"], ["Execution", "owned terminal-bound process; not a detachable view"], ["Output", "this terminal; not captured in the background log"]] },
-    { kind: "lines", lines: ["Ctrl-C or terminal loss may end this process and its native in-process work. Controlled shutdown uses the selected process identity and declared stop policy. An external kill or interrupted startup is not a confirmed stop or proof of descendant, registration or authority cleanup."] },
+    { kind: "lines", lines: ["Ctrl-C or terminal loss may end this process and its native in-process work. Controlled shutdown uses the selected process identity and declared stop policy. An external kill is not a confirmed stop or proof of descendant, registration or authority cleanup."] },
   ] }] }, presentation === "plain" ? "plain" : "rich", process.stderr));
+  const signals = values.foreground ? foregroundSignals() : undefined;
   let started: Awaited<ReturnType<typeof startProcessService>>;
   if (mode === "restart") {
     const hold = store.pin(definition);
@@ -514,7 +510,8 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     } finally { hold.release(); }
   } else {
     const release = values.foreground ? undefined : reportOnInterrupt(presentation, commandName, () => interruptedStart(name, space, selected?.name));
-    try { started = await startProcessService(definition, { ...(id ? { instance: id } : {}), newInstance: values["new-instance"] === true, foreground: values.foreground === true, ...(values["idle-exit"] !== undefined ? { managerIdleExit: Number(values["idle-exit"]) } : {}) }); }
+    try { started = await startProcessService(definition, { ...(id ? { instance: id } : {}), newInstance: values["new-instance"] === true, foreground: signals, ...(values["idle-exit"] !== undefined ? { managerIdleExit: Number(values["idle-exit"]) } : {}) }); }
+    catch (error) { signals?.release(); throw error; }
     finally { release?.(); }
   }
   const result = instanceProjection(started.instance);
@@ -522,7 +519,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   const { refreshedSessionPath, browserWarnings } = mode === "start" && prepared?.adapter?.pin.name === WEB_SERVICE_ADAPTER && !values.foreground && (!noOpen || started.noOp)
     ? await handoffDashboardBrowser(space, name, started.instance, result.foreground, noOpen)
     : { refreshedSessionPath: undefined, browserWarnings: [] };
-  writeResult(presentation, { command: commandName, target: { ...target, instanceId: result.instanceId }, result: { kind: mode === "restart" ? "service-restart" : "service-start", ...result, ...(mode === "restart" ? { originalStopImpact: nativePlan ?? kernelPlan ?? null } : {}), ...(resolved ? { presetDefinition: resolved.saved } : {}) }, noOp: started.noOp && !refreshedSessionPath, warnings: browserWarnings }, (row) => {
+  if (!signals?.received()) writeResult(presentation, { command: commandName, target: { ...target, instanceId: result.instanceId }, result: { kind: mode === "restart" ? "service-restart" : "service-start", ...result, ...(mode === "restart" ? { originalStopImpact: nativePlan ?? kernelPlan ?? null } : {}), ...(resolved ? { presetDefinition: resolved.saved } : {}) }, noOp: started.noOp && !refreshedSessionPath, warnings: browserWarnings }, (row) => {
     const view = instanceView(row, started.noOp ? "Already running; nothing was started" : row.nativeEndpoint ? "Owned process running; native adapter readiness recorded" : row.reportedListener ? "Owned broker process reported its listener" : row.readinessObservation === "http-reachable" ? "Owned process running; HTTP reachable" : "Owned service process running");
     // A background child reports how to reach it, such as the dashboard's bootstrap file, in its own log.
     if (values.foreground) return view;
@@ -536,53 +533,6 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     if (row.foreground) return { sections: [...view.sections, { title: "Next", blocks: [{ kind: "lines", lines: [refreshedSessionPath ? `Private browser bootstrap file: ${oneLine(refreshedSessionPath)}` : "Read the service's startup output in the original foreground terminal."] }, { kind: "commands", items: [{ command: stop, description: "Stop it" }] }] }] };
     return { sections: [...view.sections, { title: "Next", blocks: [{ kind: "commands", items: [{ command: logs, description: "Read the service's own startup output, including how to reach it when it reports that" }, { command: stop, description: "Stop it" }] }] }] };
   });
-  if (values.foreground && started.child && started.exit) {
-    let signal: "SIGINT" | "SIGTERM" | undefined;
-    let finishShutdown!: () => void;
-    const shutdownDone = new Promise<void>((resolve) => { finishShutdown = resolve; });
-    let shutdown: Promise<void> | undefined;
-    const close = (received: "SIGINT" | "SIGTERM") => {
-      signal = received;
-      shutdown ??= (async () => {
-        try {
-          const current = serviceInstanceStore(space).read(started.instance.name);
-          if (!current || current.record.value.launchRequestId !== started.instance.record.value.launchRequestId) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the foreground incarnation changed; its successor was not signalled");
-          // A native adapter stops only through its request-bound handoff with the sparing default. The
-          // signal this terminal-bound process received is the confirmation, as for a foreground stack.
-          await stopProcessService(definition, current, undefined, { plan: await prepareNativeServiceStop(definition, current), withAgents: false });
-        } catch (error) {
-          // A signal sent to the whole process group also reaches the child, which stops itself. A stop
-          // that raced that exit has nothing left to report: the exit below records how it ended.
-          if (started.exit!.observed()) return;
-          const failure = isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "foreground shutdown did not confirm the owned process exit; its record was retained");
-          process.stderr.write(`${renderReport(commandFailureReport(failure), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
-        } finally { finishShutdown(); }
-      })();
-    };
-    const interrupt = () => close("SIGINT");
-    const terminate = () => close("SIGTERM");
-    process.on("SIGINT", interrupt); process.on("SIGTERM", terminate);
-    try {
-      await Promise.race([started.exit.done, shutdownDone]);
-      if (shutdown) await shutdown;
-      if (signal && !started.exit.observed()) { process.exitCode = foregroundServiceSignalExit(signal); return; }
-      const exit = started.exit.result();
-      // Wait for a concurrent stop to record its receipt before adding the child's exit status.
-      const hold = store.pin(definition);
-      try {
-        const instances = serviceInstanceStore(space), current = instances.read(started.instance.name);
-        const value = current?.record.value, startedValue = started.instance.record.value;
-        // A stop still unsettled after releasing the hold keeps its record. A native child that exited
-        // with no native stop receipt, such as a crash or a stop it began on its own signal, is settled
-        // as a background child's exit is: `failed`, which the next start relaunches. A `stopped`
-        // record without that receipt is one no start, stop or remove accepts.
-        if (current && value && value.launchRequestId === startedValue.launchRequestId && value.process?.pid === startedValue.process?.pid && value.process?.token === startedValue.process?.token && value.state !== "stopping" && !retainedStopRequest(value)) instances.commit(current.name, current, { ...value, state: value.nativeStopRequired && !value.nativeStop ? "failed" : "stopped", readiness: "not-checked", adapterReadiness: undefined, exit, updatedAt: new Date().toISOString() });
-      } finally { hold.release(); }
-      process.exitCode = signal ? foregroundServiceSignalExit(signal) : exit.code === 0 ? 0 : 5;
-    } catch (error) {
-      if (isCommandFailure(error)) process.stderr.write(`${renderReport(commandFailureReport(error), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
-      throw error;
-    } finally { process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); }
-  }
+  if (signals && started.child && started.exit) await superviseForegroundService(definition, { instance: started.instance, child: started.child, exit: started.exit }, signals, presentation);
   function cancelled(): void { writeResult(presentation, { command: commandName, target: { space, name }, result: { kind: "service-operation", changed: false }, noOp: true }, (): Report => ({ sections: [{ title: "Service unchanged", blocks: [{ kind: "lines", lines: ["No service process or record was changed by this operation."] }] }] })); }
 }

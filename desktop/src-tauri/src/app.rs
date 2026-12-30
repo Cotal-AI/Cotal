@@ -263,7 +263,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
         );
     }
     #[cfg(all(windows, feature = "updater-e2e"))]
-    let hold_listing = if matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) }) {
+    let hold_listing = if matches!(request, DesktopRequest::AgentApps {}) {
         app.path().app_config_dir().ok().filter(|dir| {
             std::fs::rename(dir.join("desktop-hold-listing"), dir.join("desktop-listing-armed")).is_ok()
         })
@@ -299,7 +299,7 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     let mut activity = _activity;
     #[cfg(windows)]
     let (read, cancelled) = {
-        let listing = matches!(request, DesktopRequest::AgentApps { refresh: None | Some(false) });
+        let listing = matches!(request, DesktopRequest::AgentApps {});
         if activity.is_some() && crate::app_activity::cancellable_read(&request) {
             let tracker = app.state::<crate::app_activity::Activity>();
             let process = bridge_job::Process::open(watch_pid);

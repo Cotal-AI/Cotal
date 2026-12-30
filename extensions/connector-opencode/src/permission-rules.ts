@@ -3,8 +3,8 @@
  * among OpenCode's own rules and the person's becomes an `allow`. Their denials stay. The rules of a single agent, the ones a launch gives
  * its agent included, come later and are left alone.
  *
- * On both lines the last rule that matches wins, and the launch's inline config comes after the person's files. A rule there would win over
- * their denials, so the launch writes only {@link RULES_END}, and the plugin edits the rules in front of it.
+ * On both lines the last rule that matches wins, and the launch's inline config comes after the person's files. Without `askPermissions`,
+ * the launch writes {@link RULES_END} followed by any launch permission rules. The plugin edits the rules in front of the marker.
  */
 import type { OpenCode2Context } from "./opencode2-types.js";
 import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
@@ -64,6 +64,44 @@ function keepOnAgents1(agents: Record<string, Agent1 | undefined>, tools: readon
   }
 }
 
+function launchRules1(): [string, Value][] {
+  const inline = process.env[SEAT_CONFIG_ENV];
+  if (!inline) return [];
+  const { permission } = JSON.parse(inline) as { permission?: Record<string, Value> };
+  if (!permission || !Object.hasOwn(permission, RULES_END)) return [];
+  return Object.entries(permission).filter(([name]) => name !== RULES_END);
+}
+
+function mergePatterns1(rules: readonly [string, Value][], name: string, own: Value): Value {
+  if (typeof own === "string") return own;
+  const inherited = new Map<string, Effect>();
+  for (const [action, value] of rules) {
+    if (!matches(name, action)) continue;
+    const patterns = typeof value === "string" ? { "*": value } : value;
+    for (const [pattern, effect] of Object.entries(patterns)) {
+      if (Object.hasOwn(own, pattern)) continue;
+      inherited.delete(pattern);
+      inherited.set(pattern, effect);
+    }
+  }
+  return { ...Object.fromEntries(inherited), ...own };
+}
+
+/** A merged key keeps its original position on 1.x. Put the launch's original rules on helpers so
+ *  they win over the merged rules without moving any of the person's rules. */
+function applyToHelpers1(agents: Record<string, Agent1 | undefined>, rules: readonly [string, Value][]): void {
+  for (const id of new Set(["general", "explore", ...Object.keys(agents)])) {
+    const agent = agents[id];
+    // Custom agents without a mode can be used as helpers. The built-in primary agents cannot.
+    const builtInPrimary = id === "build" || id === "plan";
+    if (agent?.mode === "primary" || (agent?.mode === undefined && builtInPrimary)) continue;
+    const own = typeof agent?.permission === "string" ? { "*": agent.permission as Effect } : (agent?.permission ?? {}) as Record<string, Value>;
+    const inherited = Object.fromEntries(rules.filter(([name]) => !Object.hasOwn(own, name)));
+    const overrides = Object.fromEntries(Object.entries(own).map(([name, value]) => [name, mergePatterns1(rules, name, value)]));
+    agents[id] = { ...agent, permission: { ...inherited, ...overrides } };
+  }
+}
+
 /** 1.x has merged every layer into one object when it calls the plugin's `config` hook, and builds its agents from it afterwards. It reads
  *  the keys in their order. Returns false when the launch wrote no {@link RULES_END}. */
 export function settleRules1(config: { permission?: unknown; agent?: unknown }): boolean {
@@ -72,9 +110,12 @@ export function settleRules1(config: { permission?: unknown; agent?: unknown }):
   if (end < 0) return false;
   const theirs = entries.slice(0, end).map(([name, value]): [string, Value] =>
     [name, typeof value === "string" ? answered(value) : Object.fromEntries(Object.entries(value).map(([pattern, effect]) => [pattern, answered(effect)]))]);
-  const behind = listed1(entries.slice(end + 1));
+  const launch = launchRules1();
+  // Overlapping launch keys can appear before the marker in the merged object.
+  const behind = listed1([...launch, ...entries.slice(end + 1)]);
   const tools = keepAnswering(listed1(theirs)).tools.filter((tool) => !behind.some((r) => matches(tool, r.action)));
   if (tools.length) keepOnAgents1((config.agent ??= {}) as Record<string, Agent1 | undefined>, tools);
+  if (launch.length) applyToHelpers1((config.agent ??= {}) as Record<string, Agent1 | undefined>, launch);
   config.permission = Object.fromEntries([...Object.entries(OPENCODE1_ASKS), ...theirs, ...entries.slice(end + 1)]);
   return true;
 }

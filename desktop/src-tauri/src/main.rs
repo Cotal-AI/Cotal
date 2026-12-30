@@ -228,5 +228,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--daemon") {
         std::process::exit(serve_windows_daemon().unwrap_or(1));
     }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--finish-setup") { return cotal_desktop::setup_finish::resume(); }
+    #[cfg(windows)]
+    if cotal_desktop::setup_finish::hand_over() { return; }
     cotal_desktop::app::run();
 }

@@ -136,7 +136,8 @@ Pi forks the source session and leaves its transcript unchanged.
 On Linux, the launch picker can also fork a running managed Pi agent's current session into a new agent while the source is idle.
 See [Delivery confirmation](pi-connector-reference.mdx#delivery-confirmation) for the versions and limits.
 Automatic crash recovery requires the runtime to prove that all prior local work has ended, including detached tools.
-The built-in PTY runtime cannot provide that proof, so a crashed Pi seat is retired without an automatic restart.
+The built-in PTY runtime cannot provide that proof, so a crashed Pi seat is not restarted automatically.
+In a space with authentication, the Manager keeps the seat when its conversation can be reopened, and [`cotal wake <name>`](cli-agents.mdx#sleep-and-wake) starts it again in that conversation. Otherwise the seat is retired.
 Its tools may still be running; check their outcome before starting the work again. A deliberate stop does not restart the seat.
 
 For a team member declared `continuity: exact`, Cotal opens its recorded pi session and refuses a missing session.

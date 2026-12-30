@@ -112,11 +112,10 @@ test("signing out: an end that nobody saw leaves a button that reads what signin
   assert.deepEqual([it.sent("logout").length, it.sent("logout-review").length, it.app.accounts.get().questions[CLOUD]?.kind], [1, 2, "sign-out"]);
 });
 
-test("every change the window can send is one of these, but for letting the service find new apps", () => {
+test("every change the window can send is one of these", () => {
   const covered = new Set([...Object.values(CASES).map(item => item.op), "logout"]);
   // Giving an account its own files back ends in one of the cells above: its button sends nothing itself.
   covered.add("logout-repair");
-  // No row's button sends the one that is left: the window does it by itself, or after a plain look.
-  assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), [{ op: "agent-apps", refresh: true }]);
+  assert.deepEqual(TAKEN.filter(body => !reads(body) && !covered.has(body.op)), []);
   assert.equal(Object.keys(CASES).length, 25);
 });

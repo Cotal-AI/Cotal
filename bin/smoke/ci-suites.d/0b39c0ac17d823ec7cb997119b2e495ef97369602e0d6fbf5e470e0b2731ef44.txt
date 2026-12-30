@@ -1,0 +1,2 @@
+# A start that is repeated after its answer was lost: what the auth service answers and refuses.
+smoke:enrollment-repeat:auth

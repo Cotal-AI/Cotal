@@ -197,6 +197,25 @@ export function paneWindow(paneId: string): string | undefined {
   }
 }
 
+/** The process tmux started in pane `paneId` of the server whose pid is `server`, or undefined when that server lists no
+ *  such pane. Like {@link paneState}, a failed listing throws. */
+export function panePid(paneId: string, server: string): string | undefined {
+  try {
+    return execFileSync("tmux", ["-u", "list-panes", "-a", "-F", "#{pid} #{pane_id} #{pane_pid}"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: EXIT_PROBE_MS,
+      killSignal: "SIGKILL",
+    })
+      .split("\n")
+      .find((l) => l.startsWith(`${server} ${paneId} `))
+      ?.split(" ")[2];
+  } catch (err) {
+    if (noServer(err)) return undefined;
+    throw new Error(`tmux: couldn't list the process of pane ${paneId}: ${failureText(err)}`, { cause: err });
+  }
+}
+
 export type PaneState = "running" | "exited";
 
 /** A missing or different server proves exit only when the recorded server is gone too. */
@@ -295,6 +314,8 @@ export interface WindowRefs {
   /** The tmux server's pid. Window and pane IDs restart with a new server, so a reference that
    *  outlives this server must carry it. */
   serverPid: string;
+  /** The process tmux started in the pane. */
+  panePid: string;
 }
 
 /** Open a new tmux window `name` in `session` running `command` (a shell string).
@@ -312,12 +333,12 @@ export function openWindow(
   const args = ["new-window", "-t", `${session}:`, "-n", name, "-c", cwd];
   if (!(opts.focus ?? false)) args.push("-d");
   // -P -F prints the new window + pane IDs before returning — stable across renames and reorders.
-  args.push("-P", "-F", "#{window_id} #{pane_id} #{pid}", command);
+  args.push("-P", "-F", "#{window_id} #{pane_id} #{pid} #{pane_pid}", command);
   const out = execFileSync("tmux", ["-u", ...args], { encoding: "utf8" }).trim();
-  const [windowId, paneId, serverPid] = out.split(/\s+/);
-  if (!windowId || !paneId || !serverPid)
+  const [windowId, paneId, serverPid, panePid] = out.split(/\s+/);
+  if (!windowId || !paneId || !serverPid || !panePid)
     throw new Error(`tmux: couldn't read window/pane IDs from new-window ("${out}")`);
-  return { windowId, paneId, serverPid };
+  return { windowId, paneId, serverPid, panePid };
 }
 
 /** Split `target` (a window ID `@N`, or session:window) creating a new pane running `command`.

@@ -34,6 +34,7 @@ import { observeServiceProcess, serviceInstances, type ServiceInstanceSnapshot, 
 import { startProcessService } from "../lib/service-process.js";
 import { acquireStackOperationLock, isStackMember, readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { skipUpdateStack, type OwnUpdateManager } from "../lib/update-managers.js";
+import { unusableTempFolder } from "./update-services.js";
 import { selectUpdateManagers } from "./update-target.js";
 import { c } from "../ui.js";
 
@@ -147,7 +148,8 @@ const detailOf = (error: unknown): string => error instanceof Error ? error.mess
 type RootOutcome =
   | { kind: "repaired"; pid?: number }
   | { kind: "not-repaired"; detail: string; running: boolean }
-  | { kind: "held"; detail: string };
+  | { kind: "held"; detail: string }
+  | { kind: "unusable-temp"; problem: string; remedy: string };
 
 /** The line printed after this step acted or tried to take the whole-stack lock. */
 function outcomeLine(folder: RepairFolder, outcome: RootOutcome): string {
@@ -159,6 +161,8 @@ function outcomeLine(folder: RepairFolder, outcome: RootOutcome): string {
       return `${head} was not repaired: ${outcome.detail}. ${outcome.running ? "A delivery daemon runs." : "No delivery daemon runs."} To repair it yourself, ${MANUAL_REMEDY}.`;
     case "held":
       return `${head} was not repaired: ${outcome.detail}. No delivery daemon was stopped. To repair it yourself, ${MANUAL_REMEDY}.`;
+    case "unusable-temp":
+      return `${head} was not repaired: ${outcome.problem}. No delivery daemon was stopped. ${outcome.remedy}`;
   }
 }
 
@@ -185,6 +189,8 @@ function readFolder(folder: RepairFolder): SplitReading | undefined {
 async function repairOneFolder(folder: RepairFolder): Promise<RootOutcome | undefined> {
   const first = readFolder(folder);
   if (!first) return undefined;
+  const temp = unusableTempFolder();
+  if (temp) return { kind: "unusable-temp", ...temp };
   let lock: MaintenanceLock;
   try {
     lock = acquireStackOperationLock(folder.root, "update delivery repair");

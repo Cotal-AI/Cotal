@@ -1,6 +1,7 @@
 import { bindGoal, canonicalJson, clearGoalIndex, commitGoalResult, createGoal, DEV_OWNER, EpEnvelopeError, firstCommandId, goalAlreadyTerminal, goalRefOf, oneLine, parsePrincipalKey, readGoalIndex, readGoalResult, readGoalSpec, recordGoalIndex, rejectionText, settleGoalUncertain, submissionFingerprint } from "@cotal-ai/core";
 import type { ControlReply, EpErrorCode, EpServeContext, GoalIndexEntry, GoalRef } from "@cotal-ai/core";
 import type { Manager } from "./manager.js";
+import type { GoalWriter } from "./goal-writer.js";
 import type { SpawnAcceptance, SpawnHooks, SpawnOutcome } from "./seat-types.js";
 import { failedStartData } from "./start-failure.js";
 import { caughtEnvelope, goalKey } from "./turn-relay.js";
@@ -30,6 +31,8 @@ function failedTerminal(error: string, source: { details?: unknown } | undefined
 /** What {@link SpawnGoal} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface SpawnGoalDeps {
+  /** The goals whose acceptance is under way, the relay's turns among them. */
+  accepts: () => Manager["turnRelay"]["accepts"];
   agentGoals: () => Manager["agentGoals"];
   onceWatched: () => Manager["onceWatched"];
   acceptOnceTurn: (...args: Parameters<Manager["acceptOnceTurn"]>) => ReturnType<Manager["acceptOnceTurn"]>;
@@ -44,6 +47,7 @@ export interface SpawnGoalDeps {
  *  field the Manager assigns later is current and a member a test replaces on the instance is the one that runs. */
 export function spawnGoalDeps(m: Manager): SpawnGoalDeps {
   return {
+    accepts: () => m["turnRelay"].accepts,
     agentGoals: () => m["agentGoals"],
     onceWatched: () => m["onceWatched"],
     acceptOnceTurn: (...args) => m["acceptOnceTurn"](...args),
@@ -101,6 +105,11 @@ export class SpawnGoal {
     // acceptance never races the sweep (settling a live goal mid-flight would steal its real terminal).
     if (!this.parts.goalWriter.goalReconcileDone)
       throw new EpEnvelopeError("unavailable", "the manager is still reconciling accepted goals at boot; retry shortly (SPEC 13.6)", undefined, "not-executed");
+    return await this.deps.accepts().join(goalKey(goalRefOf(ctx.subject, ctx.request.id)), ctx, () => this.acceptSpawnGoal(ctx, run, gw));
+  }
+
+  /** The acceptance {@link serveSpawnGoal} serves. */
+  private async acceptSpawnGoal(ctx: EpServeContext, run: (hooks: SpawnHooks) => Promise<ControlReply>, gw: NonNullable<GoalWriter["goalWriter"]>): Promise<SpawnAcceptance> {
     const goalId = ctx.request.id;
     // Derived from the goal id, as the spawn door named it, so a retried spawn answers the same id.
     const first = (ctx.request.args as { firstCommand?: unknown } | undefined)?.firstCommand !== undefined ? { firstCommand: { id: firstCommandId(goalId) } } : {};

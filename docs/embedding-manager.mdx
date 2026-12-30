@@ -64,8 +64,8 @@ old key to expire instead. A lease that could not be read or written is a plain 
 
 An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi, Codex,
 OpenCode, Claude Code, Hermes or Jcode seat on the built-in PTY runtime in an authenticated space.
-Hermes supports sleep on Linux and macOS with a managed profile. A seat on any other connector refuses
-to sleep and keeps running. A sleeping seat keeps its name, lifecycle and
+Hermes and Claude Code support sleep on Linux and macOS, Hermes with a managed profile. A seat on any
+other connector refuses to sleep and keeps running. A sleeping seat keeps its name, lifecycle and
 queued messages without using a live seat slot. Wake reopens the saved conversation when it can
 verify it. For Pi, the Manager checks the file recorded at ordinary sleep, even after a restart.
 If it verifies that the file is absent, it starts a new conversation under the same lifecycle and
@@ -74,8 +74,9 @@ by an older Manager, Pi must reopen the conversation by ID for the wake to succe
 
 A Codex seat woken by a Manager that restarted while it slept reopens its conversation by its
 thread ID in the seat's own Codex home. If Codex cannot reopen that thread, the wake refuses, no
-new conversation starts, and the seat stays asleep with its messages kept. A wake by the Manager
-that put the seat to sleep can start a new conversation if the recorded file is confirmed absent.
+new conversation starts, and the seat stays asleep with its messages kept. The Manager that put the
+seat to sleep checks the recorded file first. If the file is absent, it refuses the wake before it
+starts Codex. Put the file back and wake the seat again, or remove the seat and start a new one.
 
 OpenCode checks the recorded session ID against its own store. If it cannot reopen that session,
 the seat stays asleep.
@@ -91,25 +92,43 @@ Code seat's wake refuses and the seat stays asleep. The connector checks the con
 before Claude opens it, as the operating-system account that runs the seat. Every process of that
 account is trusted: the check does not isolate seats that share an account.
 
+A client offering **Stop** for a running seat can call the targeted `stop-keep-chat` command when the Manager lists it.
+It ends the named lifecycle through the same terminal path as `despawn` and confirms the process
+exited before replying. When the connector can identify the Claude Code conversation in the seat's
+launch store, the Manager retains the ended seat record and can return `savedChat: { title, handle }` to its
+owner. Pass the handle as `resume` in a new `spawn` on the same Manager, with the same caller and
+working directory, within two minutes. The new start forks the saved chat and is a separate action.
+The reply carries no native session ID or path. A user-auth Manager offers handles only to the owner it
+is registered for. An already sleeping seat can be woken with `wake` or retired with `despawn`.
+If Stop's outcome is unknown, check the seat before asking for another operation; do not replay Stop.
+
 A Hermes wake reopens the profile that holds all of its chats. If the recorded profile cannot be
 reopened, the seat stays asleep.
 
 A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
 hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses
 sleep before touching the process if it cannot establish the expiry or there are fewer than five
-minutes available. On a local user-auth mesh, the auth service reads the expiry from its existing
-lifecycle registry. On restart, the Manager restores sleeping seats without launching them. A failed
+minutes available. A sleep that is refused after the agent paused for it lets the agent go on. If the
+agent does not confirm that, the reply is `OPERATION_UNKNOWN` and says so. On a local user-auth mesh,
+the auth service reads the expiry from its existing lifecycle registry. On restart, the Manager
+restores sleeping seats without launching them. If the Manager ended while it put an agent to sleep,
+the next one first checks that the agent's process has exited. While it still runs, wake and stop
+refuse with `OPERATION_UNKNOWN`, so no second process starts for the agent. The refusal names the
+process and its computer. Once that process has been ended, both work again. A failed
 wake can return a seat to sleep when the Manager proves no process started or proves that the
 process it started has exited. If the record is `waking`, no process started, and writing it back to
 `asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. When a wake fails after
 passing the presence-keeper fence step and the seat stays asleep or returns to sleep, the Manager
-tries to start a new presence keeper. When wake is refused at the fence step itself, the Manager
-starts none and the seat stays asleep without a presence keeper. A later wake or stop that reaches
-this step tries the fence again; when the same Manager recovers the seat on restart, it must fence
-any listed credentials before trying to start a new keeper. Restoring the keeper after a refusal at
-the fence step is tracked in [#12195](https://github.com/Cotal-AI/Cotal/issues/12195). When the
+tries to start a new presence keeper. When a wake or stop is refused at the fence step itself, the
+present keeper goes on with the credential it holds, so the seat stays in the roster as `asleep` and
+no credential is added. While the broker cannot be reached, the keeper tries again with that credential
+until it is about to expire. A later wake or stop that reaches this step tries the fence again; when the
+same Manager recovers the seat on restart, it must fence any listed credentials before trying to
+start a new keeper, and a wake that arrives meanwhile waits for that. When the
 first process has exited and a second attempt does not start, the `OPERATION_FAILED` reply reports
-both failures if the seat returns to sleep.
+both failures if the seat returns to sleep. If the Manager had seen the agent join the mesh before the
+wake failed, the reply ends by saying that the agent may have read waiting messages and acted on them.
+A later wake does not offer the messages again that it had confirmed.
 For a proved launch refusal that leaves the seat `asleep` without starting a process during the wake,
 the reply is `DEPENDENCY_UNAVAILABLE` with outcome `not-executed`: “`<name>`'s wake did not start;
 `<name>` is still asleep: `<cause>`”. The did-not-start reply can also report a failed custody
@@ -117,8 +136,9 @@ reservation clear. When the broker refuses the
 clear, an unused reservation can stay on the seat's slot until a later wake replaces it; no shipped
 runtime reserves custody on a wake. If a wake leaves the seat `waking` with no tracked process or
 recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN` and report that
-custody was kept. The Manager does not start a presence keeper while that state persists. Recovery
-from that state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
+custody was kept. The Manager does not start a presence keeper while that state persists. The
+refusal says what can be done: after a restart of the computer no such process can run, so the next
+Manager shows the seat as `asleep`, and it can be woken or removed again.
 
 
 ### Signer custody
@@ -372,10 +392,10 @@ door has the managed retirement door's guards, derives the caller's scope from t
 than the body, checks the manager gate and registration proof in-process, and answers
 `{ authorized: true, owner, actor, instanceId, serveEpoch, parent, attested }`. A served issued spawn or
 an admitted workflow run's spawn can be attested when its recorded parent admission matches the
-starter's current grant and the name is free or already held by this start. `attested: true` means
-the start has recorded proof for an attested enrollment; the agent's permission to use tags is
-checked again on every call. Reading `attested` does not prepare a handoff, claim a UID or write a
-grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
+starter's current grant and the name is free, already held by this start, or held by the enrollment
+that this start repeats. `attested: true` means the start has recorded proof for an attested
+enrollment; the agent's permission to use tags is checked again on every call. Reading `attested` does
+not prepare a handoff, claim a UID or write a grant. A host that predates the field leaves it out, which reads as false. `parent` is the ledger
 principal the helper is bounded by: the caller the auth service saw send the manager's `spawn`
 request, the run's starter for a run's spawn, or the manager. The door refuses a target wider than
 that parent's grant. It counts a list the target leaves out as empty, so the platform fills such a
@@ -410,6 +430,13 @@ as well. Neither of these two refusals claims the UID, consumes the handoff or w
 refused retry is terminal as above when its `uidClaimed`, `handoffConsumed`, `rowWritten` and
 `pinWritten` are all `false`. If any of them is `true` or `"unknown"`, the retry got further: handle its
 `state` by the rule above, with the same request and `lifecycleUid`.
+When the answer to a commit is lost and the agent is started again, the manager repeats the enrollment
+with the same `target` under a new spawn. Commit it with the same `lifecycleUid` and the same `narrower`.
+The door answers `wrote: false` with the rights the agent has now, so a right that was taken away does
+not come back. The new spawn enrolls no other agent after that. The door refuses the repeat with
+`conflict` when another agent asked for the new spawn, when the request asks for other rights than the
+agent was enrolled with, when a handoff is on record for the new spawn, or when the spawn came by the
+live route or from another workflow run.
 An older host answers `commit` with a 400 for an unknown field, so treat that as attested enrollment
 being unavailable. If provisioning fails after a commit, retire the agent through the managed
 retirement door.
@@ -419,6 +446,29 @@ loses the rights that depend on the link once the original parent grant is repla
 lists depend on that link: its exchange no longer issues the `tags` capability, and granting authority to a
 replacement occurrence of the same parent does not restore it. The agent keeps its read and post
 access and its role. An agent with no recorded edge keeps its rights.
+
+`grantActor` always starts a new occurrence, also when the grant only gets wider. To add rights to a
+person's grant without ending those links, call `widenInteractiveGrant(dir, row, expected)` with the
+full current row as `expected`. It keeps the occurrence. It refuses and writes nothing unless the new
+row keeps the same lifecycle and every right of the stored one. `InteractiveGrantNotWidened` means that
+the row takes something away or changes another field than the label, or that the stored occurrence is
+not confirmed: `grantActor` can still write it, and the links end. Another or a removed role, another
+`parent`, a changed `eventPayloads`, another person's event channel that only a pattern still covers, and
+a field the function doesn't know are such changes too. `StoredGrantChanged` means that the grant changed
+since it was read: read it again and decide again.
+
+A stop between the two writes of a grant, a restored file or a moved folder leaves a grant whose
+occurrence is not confirmed. The grant still counts, but an agent started under it gets no recorded link.
+`confirmGrantOccurrence(dir, expected)` from `@cotal-ai/auth` repairs that. Under the grant lock it writes
+the same grant again with a new occurrence and returns `written`. It returns `confirmed` and writes nothing
+when the occurrence stands, and it throws `StoredGrantChanged` as above. Agents started before the repair
+don't get their link back.
+`grantOccurrenceConfirmed(dir, row)` answers the question alone, without the lock, so don't write a grant
+because of it. Both throw when the occurrence can't be read. Leave the grant as it is then, and ask again later. After
+`written`, ask `grantOccurrenceConfirmed` once more: it stays false when the new occurrence could not be stored. A cut
+through `grantActor` and a revoke go on when the old occurrence can't be read or removed. A cut of an attested
+managed agent stops with an error when that agent's own occurrence is missing or can't be read. Revoke
+the agent then.
 
 A grant can name the event channel of another person's agent and still give only the activity there,
 without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
@@ -454,7 +504,7 @@ as its authority to spawn. An explicit `spawn` adds owner-mode grants.
 
 A cut changes only the named lifecycle. Cut affected descendants deepest first, including their
 trusted-history ACLs, then cut their starter. A descendant can otherwise retain access on a live
-broker connection, and with plugin channels off the channel resolver does not walk its parents.
+broker connection: its starters are checked again only at its next connect or sign-in renewal.
 Eviction and connection replacement are separate host operations.
 
 If an interrupted write leaves the occurrence unconfirmed, authorization reads refuse that grant

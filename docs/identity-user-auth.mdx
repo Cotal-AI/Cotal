@@ -371,10 +371,17 @@ a private file and tries the whole teardown again by itself, with growing pauses
 minutes, or up to an hour while the service refuses it. A manager that restarts goes on with it and
 holds the name too, unless another agent of that manager already has it: one that runs, sleeps or was
 released when the manager stopped. The name also stays held while the agent's
-process is not proved to have ended, even when the service has confirmed the retirement.
+process is not proved to have ended, even when the service has confirmed the retirement. A manager that
+starts later [proves that by itself](cli-processes.mdx#supervise). In tmux, Herdr, Orca and cmux it also
+finishes a stop that the earlier manager had begun.
 A manager that starts its own agents, from a saved team, a roster or `--spawn`, asks again for each one
 whose name is held, for about two minutes and after the agents whose names are free. It logs an agent
-that it could not start by then.
+that it could not start by then. When `cotal team boot` or `cotal up -f` starts a team, an agent of it
+waits in the same way while another agent of the same owner is still on the mesh under its name, for
+example one whose tab was closed a moment before. A manager that restarts with that team does not wait
+for such an agent. During the wait `cotal stop <name>` finds nothing to stop, and it says that the agent starts
+by itself once its name is free. Run the same stop again once the agent has started. To end the wait itself, run
+`cotal down`, which stops the whole mesh.
 **A same-name `cotal spawn` re-drives the whole teardown** at once, unless the service has confirmed
 the retirement and only the process is left. While the name stays held, the
 refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no
@@ -651,6 +658,13 @@ with HTTP 409, and nothing is enrolled or provisioned. The stock auth service an
 `remote-manager`. `presence` is `online`, `offline` when the agent is known to be absent, or
 `unavailable` when the host cannot tell. The client keeps that answer verbatim and passes it to the
 spawn as a `details` entry of kind `ai.cotal.auth.agent-lifecycle-held`, with the actor it was for.
+
+When the answer to an enrollment is lost, start the agent again the same way as the first time: same
+persona with the same access, same options, same caller. The manager repeats its enrollment, and the
+host answers with the lifecycle it gave the agent the first time. It refuses a repeat that another agent
+asked for. On the live route (`live-spawn`) the host answers only the first start. A new start there is
+refused with a conflict. After the agent was started again, a workflow run's helper is refused once its
+run was revoked.
 
 An enrollment that is repeated for an agent that is being ended, and that asks for channels to read,
 gets a 409 too, also from the stock auth service:

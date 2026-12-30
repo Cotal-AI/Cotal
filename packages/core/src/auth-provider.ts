@@ -564,13 +564,14 @@ export interface AuthProvider extends Extension {
    * Read-only FRESH read of one granted principal's scope and channel lists, `undefined` when it
    * holds no grant (fail-closed, as {@link actorScope}). Never a mint, never a write. The manager's
    * `define-persona` bounds a persona's capabilities and channel lists against it. `kind` says whose row it is: a
-   * managed agent can carry the actor name of a person who holds no grant.
+   * managed agent can carry the actor name of a person who holds no grant. `lifecycleUid` tells this grant from an
+   * earlier one of the same person: a new grant, also one that replaces another, has a new one.
    */
   actorGrant(opts: { dir: string; owner: string; actor: string;
     /** Read the standing ceiling for delegation, after live restrictions and without temporary additions. */
     standing?: { space: string; pluginChannelsEnabled: boolean };
   }): Promise<{
-    kind: "interactive" | "managed-agent"; scope: string[]; allowSubscribe: string[]; allowPublish: string[];
+    kind: "interactive" | "managed-agent"; lifecycleUid?: string; scope: string[]; allowSubscribe: string[]; allowPublish: string[];
   } | undefined>;
   /** Fresh local authorization for an attributed Manager request, without minting or writing credentials. */
   decideCurrentManagerGrant?(dir: string, query: ManagerGrantQuery, options?: CurrentGrantReadOptions):

@@ -509,15 +509,24 @@ export async function readinessAddressSurvivors(space: string, names?: readonly 
   return warnings;
 }
 
-export async function serviceReadiness(row: ServiceInstanceSnapshot, definition: ServiceDefinitionInput, adapter?: { provider: LoadedServiceAdapter; context: ServiceAdapterContext }, foreground = false): Promise<ServiceInstanceSnapshot> {
+/** What a foreground start asks of the command that keeps the process in its terminal. */
+export interface ForegroundStart {
+  /** Called right before the process is spawned: from here on a signal must not end the command alone. */
+  launching(): void;
+  /** The signal the command has received since then. A start that sees one returns its process as it is, still `starting`. */
+  received(): "SIGINT" | "SIGTERM" | undefined;
+}
+
+export async function serviceReadiness(row: ServiceInstanceSnapshot, definition: ServiceDefinitionInput, adapter?: { provider: LoadedServiceAdapter; context: ServiceAdapterContext }, foreground?: ForegroundStart): Promise<ServiceInstanceSnapshot> {
   const deadline = Date.now() + definition.readiness.timeoutMs;
   // A foreground native child can still be registering after the background observation window.
   // Keep its controller alive while the adapter reports pending; each observation stays bounded.
-  const awaitNativeChild = foreground && definition.readiness.type === "adapter";
+  const awaitNativeChild = foreground !== undefined && definition.readiness.type === "adapter";
   // The last HTTP readiness observation, named when the deadline passes first: the status the
   // service answered with, or what a failed request saw.
   let seen: { status: number } | { failure: string } | undefined;
   do {
+    if (foreground?.received()) return row;
     const state = observeServiceProcess(row.record.value);
     if (gone(state)) throw new CommandFailure("failed", "OPERATION_FAILED", "the owned service process exited before readiness was established", { target: { instanceId: row.name, requestId: row.record.value.requestId } });
     if (state !== "running") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "service process ownership could not be re-established while observing readiness; no replacement was launched", { target: { instanceId: row.name, requestId: row.record.value.requestId } });
@@ -622,7 +631,7 @@ export function processServiceIdleExitRefusal(launch: ServiceDefinitionSnapshot[
   if (launch.type !== "adapter" || launch.adapter !== STACK_ADAPTER.manager) return "--idle-exit belongs to the manager";
 }
 
-export async function startProcessService(definition: ServiceDefinitionSnapshot, options: { instance?: string; newInstance?: boolean; foreground?: boolean; keepScope?: boolean; attempt?: ServiceAdapterAttempt; brokerInstance?: { instanceId: string; launchRequestId: string }; replacement?: { instanceId: string; launchRequestId: string }; managerSeatCap?: SeatCap; managerMaxAgents?: number; managerIdleExit?: number }, held?: DefinitionHold) {
+export async function startProcessService(definition: ServiceDefinitionSnapshot, options: { instance?: string; newInstance?: boolean; foreground?: ForegroundStart; keepScope?: boolean; attempt?: ServiceAdapterAttempt; brokerInstance?: { instanceId: string; launchRequestId: string }; replacement?: { instanceId: string; launchRequestId: string }; managerSeatCap?: SeatCap; managerMaxAgents?: number; managerIdleExit?: number }, held?: DefinitionHold) {
   const value = definition.record.value;
   if (options.attempt && (value.launch.type !== "adapter" || options.foreground)) throw new CommandFailure("refused", "UNSUPPORTED", "a maintenance attempt reaches only an adapter launch in the background; no launch was allocated");
   // Only the broker and manager adapters read an attempt; every other adapter refuses it.
@@ -695,7 +704,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     await seedBeforeLaunch();
     hold.check();
     const now = new Date().toISOString(), id = options.brokerInstance?.instanceId ?? options.replacement?.instanceId ?? selected?.name ?? randomUUID(), launchRequestId = options.brokerInstance?.launchRequestId ?? options.replacement?.launchRequestId ?? randomUUID();
-    const instance: ServiceInstance = { schemaVersion: 1, instanceId: id, definition: definition.name, definitionRevision: definition.record.revision, space: value.space, host: processServiceHost(), requestId: launchRequestId, launchRequestId, state: "starting", launcher, readiness: "not-checked", supervisor: "none", ...(options.attempt ? { attempt: { attemptId: options.attempt.attemptId } } : {}), ...(options.managerIdleExit !== undefined ? { managerIdleExit: options.managerIdleExit } : {}), ...(declaredAdapter ? { adapter: declaredAdapter.pin, ...(declaredAdapter.declaration.stop === "native" ? { nativeStopRequired: true as const } : declaredAdapter.declaration.stop === "kernel-exit" ? { kernelStopRequired: true as const } : {}) } : {}), foreground: options.foreground === true, createdAt: selected?.record.value.createdAt ?? now, updatedAt: now };
+    const instance: ServiceInstance = { schemaVersion: 1, instanceId: id, definition: definition.name, definitionRevision: definition.record.revision, space: value.space, host: processServiceHost(), requestId: launchRequestId, launchRequestId, state: "starting", launcher, readiness: "not-checked", supervisor: "none", ...(options.attempt ? { attempt: { attemptId: options.attempt.attemptId } } : {}), ...(options.managerIdleExit !== undefined ? { managerIdleExit: options.managerIdleExit } : {}), ...(declaredAdapter ? { adapter: declaredAdapter.pin, ...(declaredAdapter.declaration.stop === "native" ? { nativeStopRequired: true as const } : declaredAdapter.declaration.stop === "kernel-exit" ? { kernelStopRequired: true as const } : {}) } : {}), foreground: options.foreground !== undefined, createdAt: selected?.record.value.createdAt ?? now, updatedAt: now };
     const store = serviceInstanceStore(value.space);
     store.commit(id, selected, instance);
     // The replaced incarnation's custodian and launch sidecars are gone once the new launch request is committed.
@@ -768,8 +777,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     let log: number | undefined;
     // Where this launch's own log lines start, so a failure quotes this launch and not an earlier one.
     let logFrom: number | undefined;
-    let exitCode: number | null = null, exitSignal: NodeJS.Signals | null = null;
-    let exited = false;
+    let exitCode: number | null = null, exitSignal: NodeJS.Signals | null = null, exited = false;
     let done!: () => void;
     const exit = new Promise<void>((resolve) => { done = resolve; });
     let identity: ProcessIdentityRecord;
@@ -810,6 +818,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
         }
         const launchChild = value.launch.type === "adapter" && value.launch.adapter === "nats-broker" ? spawnBroker : spawn;
         const started = options.foreground || options.keepScope ? launch : inOwnScope(launch, env, { space: value.space, instanceId: id, launchRequestId });
+        options.foreground?.launching();
         child = launchChild(started.program, [...started.args], { cwd: started.cwd, env, shell: false, detached: !options.foreground, stdio: options.foreground ? "inherit" : ["ignore", log!, log!], windowsHide: !options.foreground });
         if (!options.foreground) child.unref();
         child.once("exit", (code, signal) => { exited = true; exitCode = code; exitSignal = signal; done(); });
@@ -833,7 +842,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     // and that exit is then settled below with the code this parent observed.
     if (value.readiness.type === "process") await Promise.race([exit, delay(Math.min(PROCESS_SETTLE_MS, value.readiness.timeoutMs))]);
     let running: ServiceInstanceSnapshot;
-    try { running = await serviceReadiness(row, value, adapter, options.foreground === true); }
+    try { running = await serviceReadiness(row, value, adapter, options.foreground); }
     catch (error) {
       // Only an exit of the pinned child itself is settled here, with the exit this parent observed.
       if (!isCommandFailure(error) || error.code !== "OPERATION_FAILED" || observeServiceProcess(row.record.value) === "running") throw error;

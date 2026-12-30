@@ -305,6 +305,11 @@ class BridgeClient:
         """Tell the sidecar whether the gateway took turn ``turn_id``."""
         self._send({"t": "turn_taken", "id": turn_id} if error is None else {"t": "turn_refused", "id": turn_id, "error": error})
 
+    def turn_done(self, turn_id: str, outcome: str, session: Optional[str] = None) -> None:
+        """Tell the sidecar that the gateway finished turn ``turn_id``, how it says it ended, and the
+        Hermes session that turn called the model in, when it called one."""
+        self._send({"t": "turn_done", "id": turn_id, "outcome": outcome, **({"session": session} if session else {})})
+
     def busy(self, count: int, *, checkpoints_changed: bool = False) -> None:
         """Report the busy count and, on completion, a content-free operator transcript hint."""
         self._busy = count

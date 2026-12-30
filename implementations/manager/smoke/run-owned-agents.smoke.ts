@@ -1033,7 +1033,7 @@ try {
   check("U4 persona demoted current admin loses foreign spawn on its next served call", !demoted.reply.ok && demoted.reply.error?.message === 'no persona "b_content"');
   grantActor(hostDir, { ...row, owner, actor: "cli", scope: ["spawn", "run", "supervise", "admin"], lifecycleUid: row.lifecycleUid });
   const bSpawn = await bEndpoint.invokeService("manager", "spawn", { name: "owned", events: true });
-  check("U4-3 cross-owner event arming refuses by current admin gate before enrollment", !bSpawn.reply.ok && /admin/.test(bSpawn.reply.error?.message ?? ""));
+  check("U4-3 cross-owner event arming refuses before enrollment", !bSpawn.reply.ok && bSpawn.reply.error.code === "failed-precondition" && bSpawn.reply.error.message.includes("this Manager belongs to another person"));
   const target = { mode: "any" as const, owner, actor: "owned", lifecycleUid: native.uid as string };
   for (const command of ["turn", "despawn"] as const) {
     const refused = await bEndpoint.invokeService("manager", command, command === "turn" ? { payload: "foreign turn", deadlineMs: 1000 } : { graceful: true }, { target });

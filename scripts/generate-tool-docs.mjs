@@ -171,6 +171,7 @@ const ANNOTATIONS = {
     effect: "whatever the named command does",
     availability: "only the commands your own credential has caller grants for; the broker refuses the rest",
     notes:
+      "The call waits up to its deadline for an instance to start. If the broker confirms by then that no instance received any contract read, the call returns `unavailable` with outcome `not-executed`. Calls to Cotal's own endpoints, such as the Manager, return `deadline-exceeded` with outcome `not-executed` in that case. So does a call where the broker's report is missing for one of the reads.\n- " +
       "`not-executed` means the command did not run; `unknown` means it may have. A reply over 200,000 characters of JSON is refused, not cut; ask for a smaller page. An error's message and details are held to the same limit, whether the endpoint answered with the error or the call was refused before it was sent: a message or details over it are withheld with their size, and the code and outcome still come through. Arguments refused by the input schema report outcome `not-executed`.",
   },
   cotal_reconnect: {
@@ -264,7 +265,7 @@ lines.push(
 );
 lines.push("");
 lines.push(
-  "`cotal_orientation` is the entry point. Its card lists the capabilities and tools available to the session. On a user-auth mesh with live rights, the session watches its own grant and reports when the current grant is unavailable. An older delivery service leaves the tool list on its ordinary credential renewal schedule. Where a new capability needs broker permissions, the session continues while its connection renews. A host whose tool catalog stays fixed lists the file, spawn and workflow tools when the session opens and refuses a call if the session lacks the capability. The service still checks whether each call is allowed ([identity & auth](identity-authority.mdx)).",
+  "`cotal_orientation` is the entry point. Its card lists the capabilities and tools available to the session. On a user-auth mesh with live rights, the session watches its own grant and reports when the current grant is unavailable. Without live rights, or with an older delivery service, the tool list follows the sign-in and changes when its credential renews. Such a session asks for live rights again after a growing pause of up to five minutes. Where a new capability needs broker permissions, the session continues while its connection renews. A host whose tool catalog stays fixed lists the file, spawn and workflow tools when the session opens and refuses a call if the session lacks the capability. The service still checks whether each call is allowed ([identity & auth](identity-authority.mdx)).",
   "",
   "When the delivery service offers access requests, `cotal_ask_right` takes one `right` and a short `reason`, or an `askId` from a request made by this session. A pending request changes no access. The status shows the decision state without naming the reviewer.",
   "",

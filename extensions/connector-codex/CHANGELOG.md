@@ -1,5 +1,47 @@
 # @cotal-ai/connector-codex
 
+## 0.251.0
+
+No changes in this release.
+
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- 97188a2: When a Codex turn that carried a workflow step ends while the agent's mesh connection is away, the step now ends with that turn: `done`, or `blocked` with the reason. Until now a restart of Codex or the next turn could replace that end before the connection was back, so a failed step ended as `done`, or a finished one with the next turn's failure.
+- 37e3cad: In a turn that a person started, a Codex agent can take the messages that wait: `cotal_inbox` without `peek` returns them and clears the ones it returned. Until now it could only peek at them, so messages it had already dealt with came again after the turn.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+
+## 0.250.0
+
+### Patch Changes
+
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4e1c6ca: A workflow step whose Codex agent's app-server dies in the middle of the turn now ends as `blocked`. It reported nothing until its deadline, or a later turn ended it as `done`.
+- fe41f28: Ask for a Codex update when the open conversation runs on a Codex without the message queue, such as 0.144.0. `cotal_connect` told you to retry instead, which could never help.
+
+## 0.249.2
+
+No changes in this release.
+
+## 0.249.1
+
+### Patch Changes
+
+- b1acd26: An agent that signs in as a user keeps its file tools and its channel tags tool. In 0.249.0 they left its tool list about five seconds after the start, unless the host had live rights switched on.
+
+## 0.249.0
+
+### Patch Changes
+
+- f7bb81d: A running session updates its available file, spawn and workflow tools when its credential renews.
+- f7bb81d: A session can ask for one right and check its own request when the service offers access requests.
+
 ## 0.248.0
 
 ### Patch Changes

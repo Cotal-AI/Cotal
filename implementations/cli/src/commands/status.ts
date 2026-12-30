@@ -14,7 +14,6 @@ import {
 } from "@cotal-ai/core";
 import {
   UnreadableConnectorSelection, retainedConnectorNotes,
-  automaticUpdatePauseNotes,
   stackRunsUnderOtherHome,
   accountInventory,
   authDir,
@@ -68,6 +67,8 @@ import { localProcessSurface } from "../ext-loader.js";
 import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version.js";
 import { agentSkillsSkew } from "../lib/agent-skills.js";
+import { cliPackageRoot } from "../seed/paths.js";
+import { automaticUpdateNotes } from "./update-fallback-notice.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
@@ -235,7 +236,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
   const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
-  hints.push(...machineHints, ...automaticUpdatePauseNotes());
+  hints.push(...machineHints, ...automaticUpdateNotes(machine.version, existsSync(join(cliPackageRoot(), "desktop-runtime.json")), process.env));
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
   const seed = readFailedSeed(gaps);

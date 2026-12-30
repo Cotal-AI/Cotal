@@ -24,11 +24,12 @@ import { type PositionedJcodeJournalRecord } from "./agui-map.js";
 import type { JcodeDeltaStream } from "./stream-deltas.js";
 import {
   RUN_ACCEPT_WINDOW_MS,
+  TURN_FAILED,
   jcodeTurnCondition,
   BRIDGE_RECOVERY_WINDOW_MS,
   isJcodeBusyRefusal,
 } from "./host-support.js";
-import { heldBySession, noteGiven, promptable, steerable, uncheckedReturn, unserved } from "./held-messages.js";
+import { heldBySession, noteGiven, promptable, steerable, takeForPrompt, unserved } from "./held-messages.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { releaseSession, startRun, turnRuns, watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
@@ -64,7 +65,6 @@ export interface HostTurnState {
   /** The deliveries a failed turn was given. They are still owed, and the session may hold them already. */
   givenKeys: Set<string>;
   plainSends: number;
-  nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
   acceptanceSuspectUntilBridgeReplaced: boolean;
   deferralStartedAt: number | undefined;
@@ -76,6 +76,8 @@ export interface HostTurnState {
   softInterruptFailed: boolean;
   steerSettled: Promise<unknown>;
   errorRetryMs: number;
+  /** The paced retry of a failed turn, while one is scheduled. */
+  errorRetryTimer: ReturnType<typeof setTimeout> | undefined;
   consecutiveFailures: number;
   turnConditionPublished: boolean;
   lastTurnError: string | undefined;
@@ -129,6 +131,8 @@ export interface HostTurnDeps {
   reserveForHandover: (keys: string[]) => (() => void) | undefined;
   stopPrivateJcode: (opts?: { skipClientClose?: boolean }) => Promise<void>;
   launchPrivateJcode: (deadline?: number) => Promise<JcodeClient>;
+  stopTui: () => Promise<void>;
+  launchTui: () => void;
   shutdown: (code?: number, signal?: "SIGINT" | "SIGTERM" | "SIGHUP") => Promise<void>;
   ERROR_RETRY_INITIAL_MS: number;
   ERROR_RETRY_GIVE_UP: number;
@@ -213,12 +217,14 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     }
     await deps.beforeTurn?.();
     // When the session's history cannot be read nothing is sent, so it is read before anything is taken.
-    // A role request is shown only once its take is recorded (SPEC §8.1). This turn takes the held
-    // ones it may carry here, before the session checks below, which then cover these awaits too.
-    // The kickoff carries no message, so it reads nothing.
+    // A role request is shown only once its take is recorded, and a take ends its sender's chance to
+    // cancel it (SPEC §8.1). So the held ones this turn may carry are taken here, unless the session
+    // is not free any more. The kickoff carries no message, so it reads and takes nothing.
     const held = hostState.pendingKickoff === undefined ? await heldBySession(hostState, agent) : new Set<string>();
-    if (held && hostState.pendingKickoff === undefined) await agent.takeChosen("automatic", (preview) => promptable(hostState, preview, held));
-    if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {
+    const unavailable = (): boolean => hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId;
+    let cameLate = (): boolean => false;
+    if (held && hostState.pendingKickoff === undefined && !unavailable()) cameLate = await takeForPrompt(hostState, agent, held);
+    if (unavailable()) {
       hostState.driving = false;
       writeJcodeDiagnostic("[cotal-jcode] deferred turn after steering: native session unavailable\n");
       return;
@@ -244,8 +250,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       if (!injection && !turnPeek && !mentionWake) {
         hostState.driving = false;
         // A command queued while this drive held the session found it busy and waits for this. So does a message
-        // that came back after the look into the history: the next drive looks for it.
-        if (agent.queuedCommands > 0 || uncheckedReturn(hostState, agent.inboxPreview("automatic"), held)) void drive();
+        // that came after this drive had chosen: the next one looks for it, or takes it.
+        if (agent.queuedCommands > 0 || cameLate()) void drive();
         return;
       }
       if (injection) {
@@ -287,7 +293,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   // 95 seconds while a swallowed run stayed open, which recreates the starvation #1233 is about.
   // An object is not a thenable, so it crosses both async boundaries as a value and runPrompt
   // awaits the turn outside the gate.
-  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number }> => {
+  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; done(): boolean; ownSend: number }> => {
     const { turnIds } = prompt;
     // Read before this send exists: while a lapsed send is still open, an acknowledgement may
     // be that send's, and it cannot prove the Harness took these run turns.
@@ -297,7 +303,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (hostState.stopping || !agent.claimTurns(turnIds))
       throw new Error("the once task ended, or the seat began stopping, while its send waited at the dispatch gate; nothing was sent");
     const ownSend = ++hostState.plainSends;
-    const dispatched = startRun(turnClient, hostState, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
+    const { turn: dispatched, done } = startRun(turnClient, hostState, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
     // raced below; the handle returned from this gate is what actually reports it.
     dispatched.catch(() => {});
@@ -349,7 +355,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // request, so the debt clears itself on the ordinary path. It is not a timeout standing in
     // for a proof.
     if (!acknowledgedHere) oweAcceptanceDebt(dispatched);
-    return { dispatched, ownSend };
+    return { dispatched, done, ownSend };
   };
 
   /** Run one prompt as a host-owned turn. The caller holds `driving`, and the turn's end releases it. */
@@ -365,8 +371,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     releaseUnheldReservations();
     relayTurnCondition(null);
     publishInboundHealth();
-    let turnClient: JcodeClient | undefined;
-    let ownSend = 0;
+    let turnClient: JcodeClient | undefined, ownSend = 0, failure: string | undefined;
+    const replaced = (): boolean => hostState.client !== undefined && hostState.client !== turnClient;
     try {
       turnClient = hostState.client;
       // This is the dispatch boundary. A drive that returns before it leaves the kickoff owned and
@@ -374,15 +380,15 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // retry it.
       hostState.pendingKickoff = undefined;
       hostState.hostRun = true;
-      const { dispatched: runTurn, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
+      const { dispatched: runTurn, done, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
       ownSend = sent;
       await runTurn;
-      closeEventRun();
+      if (!replaced()) closeEventRun();
       await events?.settled();
-      // The SDK's event iterator returns normally when its socket closes. That is not a successful
-      // turn: the model may never have received the injection, so preserving the inbox batch is the
-      // only safe outcome. The reconnect path redrives it after it reattaches the owned session.
-      if (hostState.reconnecting || hostState.client !== turnClient)
+      // The SDK's event iterator returns normally when its socket closes. That is not a successful turn: the model may
+      // never have received the injection, so the inbox batch stays, and the reconnect path redrives it. A seat that
+      // stops keeps its connection while its terminal ends, so a turn can still finish then.
+      if ((hostState.stopping && !done()) || hostState.reconnecting || hostState.client !== turnClient)
         throw new Error("Jcode Harness connection closed during the turn; leaving the inbox batch unacknowledged");
       prompt.accepted?.();
       // A directed DM can be accepted into Jcode's persistent soft-interrupt queue while this run is
@@ -403,13 +409,15 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     } catch (error) {
       if (!ownSend) releaseSession(turnClient, hostState); // Nothing was sent.
       prompt.accepted?.(error);
-      closeEventRun(error as Error);
+      if (!replaced()) closeEventRun(error as Error);
       await events?.settled();
       // Jcode acknowledged this send before refusing it, so the acceptance marked its run turns
       // surfaced although the model never saw them. Offer them again; left surfaced, they would end
       // on a `done` for work nobody did, or wait out their deadline (#5918).
       if (isJcodeBusyRefusal(error) && ownSend === hostState.plainSends) agent.unsurfaceTurns(turnIds);
-      if (!hostState.nativeTreePreserved || (!hostState.reconnecting && hostState.client === turnClient)) {
+      // A recovery has settled a lost connection's turn, or left it running. With its replacement in place, all below is the next turn's.
+      if (replaced()) return;
+      if (!hostState.reconnecting && hostState.client === turnClient) {
         noteGiven(hostState);
         agent.releaseInFlight(hostState.surfacedIds);
         hostState.surfacedIds = [];
@@ -417,12 +425,11 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.consecutiveFailures++;
       const condition = jcodeTurnCondition(error);
       if (condition) relayTurnCondition(condition, (error as Error).message);
-      writeJcodeDiagnostic(
-        `[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`,
-      );
+      failure = condition?.message ?? TURN_FAILED;
+      writeJcodeDiagnostic(`[cotal-jcode] turn failed (${hostState.consecutiveFailures} in a row): ${(error as Error).message}\n`);
     } finally {
-      hostState.hostRun = false;
-      await endHostTurn(turnClient);
+      if (!replaced()) hostState.hostRun = false;
+      await endHostTurn(turnClient, failure);
     }
   };
 
@@ -452,8 +459,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     });
   };
 
-  /** The end of a host-owned turn: its presence, then the next drive or the paced retry. */
-  const endHostTurn = async (turnClient: JcodeClient | undefined): Promise<void> => {
+  /** The end of a host-owned turn: its presence, with why it failed, then the next drive or the paced retry. */
+  const endHostTurn = async (turnClient: JcodeClient | undefined, failure?: string): Promise<void> => {
     // Keep dispatch owned until the terminal presence write has selected this turn's yields.
     // Otherwise the next message can be accepted before that queued idle settles its goals.
     // The recovering client owns the one post-close redrive. An old turn that finishes after replacement
@@ -469,7 +476,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         // "waiting", not "idle": PresenceStatus has no degraded state, and idle is a lie here - the
         // seat is not ready for work, it is holding an un-acked batch and pacing a retry. An idle
         // label is exactly what made a hot-looping seat look healthy in the roster.
-        await agent.setStatus("waiting").catch(() => {});
+        await agent.setStatus("waiting", undefined, failure).catch(() => {});
         hostState.driving = false;
         scheduleErrorRetry();
       } else {
@@ -483,8 +490,6 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // (#790) and `hasDriveWork()` reads false for automatic items the previous turn already
       // accepted but never committed. The server re-checks the ledger itself.
       rearmQueueFallback();
-    } else {
-      hostState.driving = false;
     }
   };
 
@@ -593,7 +598,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     unserved: unservedAutomatic().length,
     driveWork: hasDriveWork(),
     consecutiveFailures: hostState.consecutiveFailures,
-    giveUpAfter: ERROR_RETRY_GIVE_UP,
+    giveUpAfter: ERROR_RETRY_GIVE_UP, retryPlanned: hostState.errorRetryTimer !== undefined,
   });
 
   /**
@@ -741,6 +746,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // A role request is shown only once its take is recorded (SPEC §8.1), so the batch is taken here,
     // past every reason above to send nothing.
     const items = steerable(hostState, await agent.takeChosen("automatic", (preview) => steerable(hostState, preview)));
+    // The turn may have ended in that wait. The next prompt then carries them, and its boundary would commit what is
+    // handed over beside it.
+    if (!turnRuns(hostState)) return;
     const injection = formatInjection(items);
     if (!injection) return;
     const current = hostState.client;

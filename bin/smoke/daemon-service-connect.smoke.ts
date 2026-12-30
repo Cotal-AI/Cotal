@@ -4695,6 +4695,21 @@ process.stdin.once('data', () => {
                 const now = await observed();
                 check(`T${status}b a ${status} from the token route asks for no sign-in`, now.account?.mode === "account" && !JSON.stringify(accountRegistration?.managerStartFailures ?? []).includes("sign-in"), { mode: now.account?.mode, failures: accountRegistration?.managerStartFailures });
                 check(`T${status}c the running space keeps the same answering Manager`, now.managers?.some((row: any) => row.space === ON && row.state === "answering" && row.pid === before.pid && row.instanceId === before.instanceId), now.managers);
+                if (status === 503) {
+                  const setup = [cliEntry, "daemon", "setup", "--space", ON, "--idp", idpUrl];
+                  const say = async (command: string, args: string[], seen?: (text: string) => void) => {
+                    const child = spawn(command, args, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 180_000, killSignal: "SIGKILL" });
+                    let text = "";
+                    for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { text += String(chunk); seen?.(text); });
+                    const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+                    return { code, text };
+                  };
+                  const script = await say(process.execPath, setup);
+                  check("T503d setup without a terminal ends while the provider is silent", script.code === 2 && script.text.includes("UNREACHABLE") && !script.text.includes("Ctrl+C"), script);
+                  const quoted = [process.execPath, ...setup].map(word => `'${word}'`).join(" ");
+                  const person = await say("script", ["-qfec", quoted, "/dev/null"], text => { if (text.includes("still no answer")) tokenOutage = undefined; });
+                  check("T503e setup in a terminal asks until the provider answers, then connects by itself", person.code === 0 && person.text.split("Press Ctrl+C to stop").length === 2 && person.text.includes("manager: answering"), person);
+                }
               } finally { tokenOutage = undefined; }
             }
             return;

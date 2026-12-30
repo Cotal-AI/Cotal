@@ -18,18 +18,20 @@ export function releaseSession(client: JcodeClient | undefined, hostState: Pick<
 export const turnRuns = (hostState: Pick<HostTurnState, "hostRun" | "turnActive">): boolean => hostState.hostRun || hostState.turnActive;
 
 /** Send a prompt as the host's run. Its turn_done frees the session, and from then on the events alone say whether Jcode is
- *  busy: it may begin a turn of its own while the host still closes this one. */
-export function startRun(client: JcodeClient, hostState: HostTurnState, text: string, options: RunOptions): Promise<TurnResult> {
+ *  busy: it may begin a turn of its own while the host still closes this one. `done` says whether that turn_done came: the
+ *  SDK ends a run without an error also when its connection closes. */
+export function startRun(client: JcodeClient, hostState: HostTurnState, text: string, options: RunOptions): { turn: Promise<TurnResult>; done(): boolean } {
   const sessionId = hostState.sessionId!;
   let ended = false;
   const noteEnd = (event: ApiEvent): void => {
     if ("session_id" in event && event.session_id === sessionId) ended = true;
   };
   client.on("turn_done", noteEnd);
-  return client.run(sessionId, text, options).catch((error: unknown) => {
+  const turn = client.run(sessionId, text, options).catch((error: unknown) => {
     if (!ended) releaseSession(client, hostState);
     throw error;
   }).finally(() => client.off("turn_done", noteEnd));
+  return { turn, done: () => ended };
 }
 
 export function watchTurnEvents(
@@ -80,10 +82,11 @@ export function watchTurnEvents(
   connected.on("harness_error", (event: ApiEvent) => {
     if (event.ev !== "error" || ("session_id" in event && event.session_id !== hostState.sessionId) || replaced()) return;
     const error = new HarnessError(String(event.code ?? "internal"), String(event.message ?? "harness error"));
-    if (hostState.turnActive && !hostState.hostRun && hostState.sessionId &&
-        ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
+    // The terminal's turn can also run while the host prepares its own prompt.
+    const terminals = hostState.turnActive && !hostState.hostRun;
+    if (terminals && hostState.sessionId && ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
-    if (hostState.driving) return;
+    if (hostState.driving && !terminals) return;
     noteGiven(hostState);
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];

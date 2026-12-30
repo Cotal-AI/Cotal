@@ -68,7 +68,7 @@ import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   isReachable, openRecordsBucket, registerServiceInstance, deregisterServiceInstance,
   endpointRegistrationBarrier, provisionEndpointGateOpen, epAuthBucket, epgateKey,
-  parseEndpointGate, mintLifecycleUid, principalKey, DEV_OWNER, readEndpointGateGeneration,
+  foreignSlotHeldFrom, parseEndpointGate, mintLifecycleUid, principalKey, DEV_OWNER, readEndpointGateGeneration,
   recordAtomicKey, recordSpecKey, GOVERN_HEAD, RECORD_KINDS,
   contractDigest, VOID_SCHEMA, EpEnvelopeError, TRAIT_GUARDED,
   type ServiceNameAuthority, type ServiceSpec,
@@ -76,7 +76,7 @@ import {
 import { reconcileEndpointGate } from "../src/reconcile-gate.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 
-const EXPECTED_CELLS = 32;
+const EXPECTED_CELLS = 34;
 
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => {
@@ -106,6 +106,7 @@ const IID_C = "c".repeat(26); // section 6: the holder whose slot-take was AMBIG
 const IID_D = "d".repeat(26); // section 6: the successor that must reclaim C's open-gate orphan
 const IID_E = "e".repeat(26); // section 8: a freshly staged orphan holder, for the fail-closed cases
 const IID_F = "f".repeat(26); // section 8: the registrant whose seam is aimed at that orphan
+const IID_G = "g".repeat(26); // sections 3 and 5: its connection ended after it froze its gate and before it took the slot
 
 const dec = new TextDecoder();
 
@@ -164,10 +165,10 @@ try {
   const observeHolderGeneration = (holderInstanceId: string) =>
     readEndpointGateGeneration(epKv, { endpoint: ENDPOINT, instanceId: holderInstanceId });
 
-  const register = (kv: KV, instanceId: string, opts?: { seam?: boolean }) =>
+  const register = (kv: KV, instanceId: string, opts?: { seam?: boolean; opId?: string }) =>
     registerServiceInstance(kv, {
       space: SPACE, spec: specFor(), instanceId, registrant: { owner: DEV_OWNER }, authority,
-      barrier: endpointRegistrationBarrier(epKv, SPACE, { endpoint: ENDPOINT, instanceId, opId: mintLifecycleUid(), evict: async (holderPrincipals) => holderPrincipals.map(() => true) }),
+      barrier: endpointRegistrationBarrier(epKv, SPACE, { endpoint: ENDPOINT, instanceId, opId: opts?.opId ?? mintLifecycleUid(), evict: async (holderPrincipals) => holderPrincipals.map(() => true) }),
       readClusterArtifact,
       ...(opts?.seam === false ? {} : { observeHolderGeneration }),
     });
@@ -242,6 +243,16 @@ try {
   c("the registrant's OWN gate moved between the pair's two halves, and is not an input to the predicate",
     gateBAfterRefusal?.generation === 1 && gateBAfterRefusal.state === "open", gateBAfterRefusal);
 
+  // A registration that goes on under its own frozen gate meets the same slot.
+  const opG = mintLifecycleUid();
+  await provisionEndpointGateOpen(epKv, { endpoint: ENDPOINT, instanceId: IID_G, principal: principalKey(DEV_OWNER, "govslotgggg").key });
+  await endpointRegistrationBarrier(epKv, SPACE, { endpoint: ENDPOINT, instanceId: IID_G, opId: opG, evict: async () => [] }).freeze((await readGate(IID_G))!.revision);
+  const resumedG = await register(recordsKv, IID_G, { opId: opG }).then(() => undefined, (e: unknown) => e);
+  const gateG = await readGate(IID_G);
+  c("a resumed registration that never took the slot is told to wait for A too, and keeps its own freeze",
+    foreignSlotHeldFrom(resumedG)?.condition === "in-flight" && gateG?.state === "frozen" && gateG.op?.opId === opG,
+    { refusal: String(resumedG).slice(0, 160), gate: gateG });
+
   console.log("4. is that control a DISCRIMINATOR? re-run its observation through a LOOSENED predicate");
   // The single most plausible off-by-one a future edit introduces: admitting the EQUAL generation,
   // which reads an in-flight slot as orphaned. If section 3 would stay green under this, it is
@@ -289,6 +300,10 @@ try {
     govAfter?.provisional === undefined, govAfter);
   const specB = await recordsKv.get(recordSpecKey(RECORD_KINDS.svc, [ENDPOINT, IID_B]));
   c("B's spec is published, so the endpoint is actually serviceable again", specB?.operation === "PUT", specB?.operation);
+
+  const finishedG = await errOf(() => register(recordsKv, IID_G, { opId: opG }));
+  const gateGAfter = await readGate(IID_G);
+  c("...and it completes under that freeze once the slot is free", finishedG.message === "NO THROW" && gateGAfter?.state === "open", { finishedG, gateGAfter });
 
   console.log("6. the residue `reconcile-gate` CANNOT reach: an AMBIGUOUS slot-take, holder gate left OPEN");
   // ONE registration produces this whole residue, through the shipped path, with no hand-staging.

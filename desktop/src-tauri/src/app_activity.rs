@@ -41,7 +41,7 @@ pub(crate) trait ReadJob: Send + Sync {
 
 #[cfg(any(all(windows, feature = "desktop"), test))]
 pub(crate) fn cancellable_read(request: &crate::DesktopRequest) -> bool {
-    matches!(request, crate::DesktopRequest::AgentApps { refresh: None | Some(false) })
+    matches!(request, crate::DesktopRequest::AgentApps {})
         || request.is_watch() || request.is_ownership_observation()
 }
 
@@ -242,9 +242,9 @@ mod tests {
             fn empty(&self) -> bool { self.0.load(Ordering::SeqCst) }
         }
         let activity = Activity::default();
-        let listing = DesktopRequest::AgentApps { refresh: None };
+        let listing = DesktopRequest::AgentApps {};
         assert!(cancellable_read(&listing));
-        assert!(!cancellable_read(&DesktopRequest::AgentApps { refresh: Some(true) }));
+        assert!(!cancellable_read(&DesktopRequest::Service {}));
         let request = request_activity(&activity, &listing).unwrap();
         assert!(!activity.drained().unwrap(), "without containment the listing remains counted");
         let exited = Arc::new(AtomicBool::new(false));
@@ -263,7 +263,7 @@ mod tests {
         exited.store(true, Ordering::SeqCst);
         assert!(activity.reads_exited());
         drop(_replacement);
-        let _refresh = request_activity(&activity, &DesktopRequest::AgentApps { refresh: Some(true) }).unwrap();
+        let _service = request_activity(&activity, &DesktopRequest::Service {}).unwrap();
         assert!(!activity.drained().unwrap());
     }
 

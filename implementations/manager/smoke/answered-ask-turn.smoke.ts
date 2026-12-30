@@ -48,6 +48,7 @@ function rig(): {
     execution: "runtime",
     executionRefusal: "",
     goalReconcileDone: () => true,
+    stopping: () => false,
     readinessTimeoutMs: () => 1_000,
     adoptsSeats: () => false,
     onceSeatReconciling: () => false,

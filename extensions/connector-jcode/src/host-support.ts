@@ -118,6 +118,9 @@ export function jcodeTurnCondition(error: unknown, since = Date.now()): Presence
   return reportedCondition(code, { source, since });
 }
 
+/** Why a turn failed that Jcode gave no code for, such as one that ended with its connection. */
+export const TURN_FAILED = reportedCondition("failed").message;
+
 /** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed
  *  instant, so the line does not age on screen while nothing changes. An unknown arrival time is left
  *  out rather than shown as zero. */

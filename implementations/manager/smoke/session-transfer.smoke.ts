@@ -92,12 +92,17 @@ const large = saveSession(LARGE);
 const claude = registry.resolve<import("@cotal-ai/core").Connector>("connector", "claude");
 type Launched = { resume?: string; cwd?: string; recordedCwd?: string; store?: string; sha256?: string; size?: number; mode: unknown };
 const launches: Launched[] = [];
+const stoppedRestarts: { id?: string; revision?: string }[] = [];
 const ready = join(dir, "ready"), sink = join(dir, "sink"); writeFileSync(sink, "");
 /** Holds the connector where a cell wants to interrupt a transfer: before the source copies, or before the target has
  *  checked the file it received. */
 const holds: { copy?: () => Promise<void>; check?: () => Promise<void> } = {};
 const sessions: NonNullable<import("@cotal-ai/core").Connector["sessions"]> = {
   ...claude.sessions!,
+  stoppedRevision: async opts => {
+    const listed = await claude.sessions!.list({ ...opts, resolvedBinaries: { claude: join(bin, "claude") } });
+    return listed.supported && listed.store === opts.store ? listed.sessions.find(row => row.id === opts.id)?.revision : undefined;
+  },
   exportFile: async (o) => { await holds.copy?.(); return claude.sessions!.exportFile!(o); },
   readReceived: async (f) => { await holds.check?.(); return claude.sessions!.readReceived!(f); },
 };
@@ -105,6 +110,7 @@ const probe: import("@cotal-ai/core").Connector = {
   kind: "connector", name: "claude-files", requires: ["node", "claude"], supportsSnapshotFork: true, supportsFileSnapshotFork: true, sessions,
   seatModes: () => [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }],
   buildLaunch: (o) => {
+    if (!o.validateOnly && o.name === "stop_restart") stoppedRestarts.push({ id: o.resume, revision: o.resumeSource?.revision });
     const file = o.resumeSource?.snapshotFile;
     if (!o.validateOnly && file) {
       const hash = createHash("sha256"), piece = Buffer.allocUnsafe(1024 * 1024);
@@ -122,6 +128,8 @@ const probe: import("@cotal-ai/core").Connector = {
 registry.register(probe);
 mkdirSync(join(roots.target, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(roots.target, ".cotal", "agents", "mover.md"), "---\nname: mover\nagent: claude-files\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+mkdirSync(join(roots.source, ".cotal", "agents"), { recursive: true });
+writeFileSync(join(roots.source, ".cotal", "agents", "stop_restart.md"), "---\nname: stop_restart\nagent: claude-files\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
 const controlState = remoteManagerClient.loadOrCreateRemoteManagerIdentity(roots.control, a.space);
 const assignment = { v: 1 as const, space: a.space, accountPublicKey: a.accountPublicKey, instanceId: controlState.instanceId, lifecycleUid: controlState.lifecycleUid, assignmentRevision: 1, state: "assigned" as const };
@@ -248,6 +256,22 @@ try {
   cell("open: the host gives the target's name one capability, no channel, and no place in the roster",
     inRow.length === 1 && inRow[0]!.lifecycleUid === receiver.lifecycleUid && inRow[0]!.kind === "managed-agent" && JSON.stringify([inRow[0]!.scope, inRow[0]!.allowSubscribe, inRow[0]!.allowPublish]) === '[["artifacts-read"],[],[]]' &&
     !(target.manager as any).ep.getRoster().some((p: any) => p.card.name.startsWith("transfer_")), inRow);
+
+  const nativeListing = await sessions.list({ cwd: there, resolvedBinaries: { claude: join(bin, "claude") } });
+  assert.ok(nativeListing.supported);
+  const record = nativeListing.sessions.find(row => row.id === large.id);
+  assert.ok(record);
+  const stoppedOffer = await source.manager["seatLaunch"].harnessSessions.offerStopped(atSource.service.caller, "claude-files", there,
+    { sessionId: large.id, store: nativeListing.store });
+  assert.ok(stoppedOffer);
+  const stopArgs = { handle: stoppedOffer.handle, transfer, target: { instanceId: targetId }, receiver };
+  const stoppedRefusal = await call(atSource, "chat-send", stopArgs);
+  cell("send: Stop's handle is refused before any transfer credential or new stored bytes", refused(stoppedRefusal, "failed-precondition") &&
+    !stoppedRefusal.ok && stoppedRefusal.message === "this chat belongs to an agent that was just stopped; start it here, or list the saved chats and send it from that list" &&
+    await stored() === empty && names().length === inRow.length, stoppedRefusal);
+  const restarted = await call(atSource, "spawn", { name: "stop_restart", cwd: there, resume: stoppedOffer.handle });
+  cell("start: the same Stop-issued handle still launches its saved chat on the source", restarted.ok && stoppedRestarts.length === 1 &&
+    stoppedRestarts[0]!.id === large.id && stoppedRestarts[0]!.revision === record.revision, { restarted, stoppedRestarts });
   const busy = await call(atTarget, "chat-receive", ask);
   cell("open: a second transfer to this computer is refused and names the caller's own", refused(busy, "resource-exhausted") && !busy.ok && busy.details?.[0]?.transfer === transfer, busy);
 

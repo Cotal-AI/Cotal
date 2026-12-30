@@ -6,7 +6,7 @@ import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, lookBeforeHardening, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
+import { CommandFailure, computerRecordNotice, homeCotalDir, isDiskFull, lookBeforeHardening, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonAnswers, daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
@@ -31,7 +31,7 @@ import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDa
 import { DISCONNECT_REVIEW_OLD_SERVICE, DISCONNECT_REVIEW_UNREADABLE, isReviewedServiceDisconnect, readServiceDisconnectReview, type ReviewedServiceDisconnect, type ServiceDisconnectReview } from "./protocol.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
-import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
+import { applyRepair, FOLDER_REFUSED, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
@@ -524,6 +524,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
     ...(typeof r.localLoginCleared === "boolean" ? { localLoginCleared: r.localLoginCleared } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
+    ...(computerRecordNotice(r.computerRecord) ? { computerRecord: r.computerRecord } : {}),
     ...leftOpen(r, memberSpaces),
   };
 }
@@ -1079,15 +1080,19 @@ async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | 
   { paths, home }: ReturnType<DesktopBridgeOptions["resolveTarget"]>, emit: (frame: unknown) => void, signal: AbortSignal) {
   const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
   if (req.op === "repair-plan") {
-    const plan = await planRepair(repair);
     // A lock or a review that can't be opened costs only this question. The rest of the plan still comes.
     const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal).catch((error: unknown) => {
       if (signal.aborted) throw error;
       return undefined;
     }) : undefined;
-    if (!folder || !("digest" in folder)) return plan;
-    const steps = process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
-    return { ...plan, steps: [...steps, { ...folder.steps[0], digest: folder.digest }] };
+    if (!folder || !("alone" in folder)) return planRepair(repair);
+    const found = "digest" in folder ? { ...folder.steps[0], digest: folder.digest } : folder.steps[0];
+    if (folder.alone) return { digest: folder.alone, steps: [found] };
+    const plan = await planRepair(repair);
+    // The review of Cotal's own folder replaces the plan's word on it, and a folder that is named replaces the word that there is one.
+    const steps = found.step === "cotal-home" ? plan.steps.filter(step => step.found !== FOLDER_REFUSED)
+      : process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
+    return { ...plan, steps: [...steps, found] };
   }
   const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
   if (!folder || !("repaired" in folder)) return applyRepair({ ...repair, digest: req.digest, consent: req.consent });

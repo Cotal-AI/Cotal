@@ -495,8 +495,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       bindings.set(session, { session, path, event: bound });
       for (const [id, h] of held) {
         if (h.session !== session || h.stopped) continue;
-        // The personal pipe carries metadata only, which is all the evidence rule reads: a turn's
-        // end and the session's end close a permission nobody answered here.
+        // The personal pipe carries metadata only, which is all the evidence rule reads: the end of
+        // its call, a turn's end and the session's end close a permission nobody answered here.
         h.prompts?.observe(bound);
         // The gateway owns peer inbox consumption. An authorized run turn is the sole lifecycle
         // payload: send the hook's exact context through the bound native reader, then feed the

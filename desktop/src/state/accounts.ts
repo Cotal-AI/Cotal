@@ -4,7 +4,7 @@ import { accessChanged, accessFailureCopy, accessMore, accessResultCopy, accessR
 import { addressToType, canonicalProvider, conversationLogoutNotice, DaemonRefusal, hostOf, isCotalCloudIdp, keptCredentialsNotice, localOnlyLogoutNotice, sameProvider, type AccessTarget, type LogoutFile, type LogoutRecoveryAction } from "../model";
 import { disconnectAgentsCopy, readDisconnectReview, type DisconnectReview } from "../removal";
 import { SIGN_IN_FILE_RESTART, signInFile, type DamagedSignIn, type SignInFileIssue } from "../sign-in-file";
-import type { SpaceRow } from "../space-rows";
+import { accountsHere, type SpaceRow } from "../space-rows";
 import { ACCOUNT_SPACES_QUESTION, REMOVAL_QUESTION } from "../surface-copy";
 import type { Approvals } from "./approvals";
 import type { Context } from "./context";
@@ -44,6 +44,9 @@ const without = <T>(all: Readonly<Record<string, T>>, provider: string): Readonl
 
 /** Signing in and out. Each account has its own row. Two sign-ins take turns, because the background service takes one at a time. */
 export class Accounts extends Store<AccountsState> {
+  /** What was said about MCP servers after a sign-in, and how many sign-ins there were then. */
+  private mcp: { readonly notice: number; readonly signIns?: number } | undefined;
+
   constructor(private readonly app: Context, private readonly service: Service, private readonly spaces: Spaces, private readonly approvals: Approvals, private readonly fixes: Fixes) {
     super({ questions: {}, outcomes: {} });
   }
@@ -74,7 +77,7 @@ export class Accounts extends Store<AccountsState> {
       await this.spaces.load(true);
       const kept = keptCredentialsNotice(result);
       if (kept) this.app.tell(kept);
-      if (typeof result.mcpNotice === "string" && result.mcpNotice) this.app.tell(result.mcpNotice);
+      if (typeof result.mcpNotice === "string" && result.mcpNotice) this.mcp = { notice: this.app.tell(result.mcpNotice), signIns: this.spaces.signIns()?.length };
       return true;
     });
   }
@@ -142,6 +145,15 @@ export class Accounts extends Store<AccountsState> {
     if (repairRestart !== undefined && repairRun === undefined && run !== undefined) this.set({ repairRun: run });
   }
 
+  /** What was said about several sign-ins goes once somebody signed out and at most one is left. */
+  readSignIns(): void {
+    const now = this.spaces.signIns()?.length;
+    if (!this.mcp || now === undefined) return;
+    const { notice, signIns = now } = this.mcp, over = now < Math.min(2, signIns);
+    if (over) this.app.untell(notice);
+    this.mcp = over ? undefined : { notice, signIns };
+  }
+
   /** Look whether the computer is signed in by now. The row says it. */
   private check(provider: string): Promise<void> {
     return this.app.operations.run(accountKey(provider), { label: "Checking your sign-in…", failure: "Cotal couldn't check your sign-in" }, async ({ signal }) => { await this.service.read({ signal }); await this.spaces.load(false, signal); });
@@ -157,6 +169,19 @@ export class Accounts extends Store<AccountsState> {
         if (signal.aborted) throw error;
         this.refused(provider, error, file, true, opened ? accessMore : undefined);
       }
+    });
+  }
+
+  /** Take an account off the list that nobody is signed in to any more. One that somebody signed in to meanwhile is signed out like any other. */
+  remove(provider: string): Promise<void> {
+    this.clear(provider);
+    const host = hostOf(provider), target = { provider };
+    return this.app.operations.run(accountKey(provider), { label: `Removing ${host}…`, failure: `Cotal couldn't remove ${host}`, way: "leave" }, async ({ signal }) => {
+      const review = reviewFor(await this.app.bridge.request(logoutReviewRequest(target), { signal }), target);
+      if (review.account.kind !== "absent" || review.spaces.length) return this.ask(provider, review);
+      await this.app.bridge.request(logoutRequest(target, reviewedLogout(review)));
+      await this.settle();
+      if (accountsHere(this.service.get()).some(account => account.mode === "signed-out" && sameProvider(account.idpUrl, provider))) throw new DaemonRefusal("OPERATION_FAILED", "It's still on the list. Restart the background service, then try again.");
     });
   }
 
@@ -223,6 +248,7 @@ export class Accounts extends Store<AccountsState> {
         if (result.localLoginCleared === false) this.put("outcomes", provider, { text: "You're still signed in. Cotal kept the newer sign-in.", action: { kind: "none" }, problem: true });
         else if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new DaemonRefusal("OPERATION_UNKNOWN", "Cotal couldn't confirm that you're signed out.");
         else {
+          this.spaces.signedOut(provider);
           const notice = file ? localOnlyLogoutNotice(result) : left(result);
           if (notice) this.app.tell(notice);
         }
@@ -230,7 +256,7 @@ export class Accounts extends Store<AccountsState> {
         const again = error instanceof DaemonRefusal && error.code === "REVIEW_REQUIRED" && error.review !== undefined ? this.changed(provider, review, error, file) : false;
         const cleared = error instanceof DaemonRefusal && error.code === "OPERATION_PARTIAL" && error.changed?.some(item => item.kind === "local-login" && item.cleared === true && sameProvider(item.idp, provider));
         // The check that follows finds what is left and offers to finish it.
-        if (cleared) { this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, true), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
+        if (cleared) { this.spaces.signedOut(provider); this.put("outcomes", provider, { text: left({ ...error.detail, serverRevoked: error.changed!.some(item => item.kind === "idp-session" && item.revoked === true) }, true), action: { kind: "none" }, problem: true }); void this.fixes.watch(); }
         else if (!again) this.refused(provider, error, file, false);
       }
       await this.settle();

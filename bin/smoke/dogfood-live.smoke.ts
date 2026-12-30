@@ -151,7 +151,7 @@ async function checkDefaultObserver() {
       line.includes("Subscription Violation") && ["inst", "svc"].some((plane) => line.includes(`Subject "cotal.${SPACE}.${plane}.>"`))));
   } finally {
     foreground.kill("SIGTERM");
-    await closed;
+    ok("the foreground dashboard ends with its command", await Promise.race([closed.then(() => true), sleep(60_000).then(() => false)]));
     cotal(["service", "remove", "web", "--space", SPACE, "--yes"]);
   }
 }
@@ -176,7 +176,7 @@ async function checkForegroundRepeat() {
   foreground.stderr.on("data", (chunk) => { output += chunk; });
   try {
     const sessionPath = () => /^\s*Read-only dashboard\. Private browser bootstrap file: (.+)$/m.exec(output)?.[1];
-    for (let i = 0; i < 150 && foreground.exitCode === null && (!sessionPath() || !output.includes("Owned service process running")); i++) await sleep(100);
+    for (let i = 0; i < 600 && foreground.exitCode === null && (!sessionPath() || !output.includes("Owned service process running")); i++) await sleep(100);
     const path = sessionPath();
     ok("foreground startup names its private bootstrap file", path !== undefined && existsSync(path));
     const readUrl = () => (JSON.parse(readFileSync(path!, "utf8")) as { launchUrl: string }).launchUrl;
@@ -195,7 +195,7 @@ async function checkForegroundRepeat() {
     ok("the original browser session still works", !!cookie && (await web("/", { headers: { cookie } })).status === 200);
   } finally {
     foreground.kill("SIGTERM");
-    await closed;
+    ok("the foreground dashboard ends with its command", await Promise.race([closed.then(() => true), sleep(60_000).then(() => false)]));
     cotal(["service", "remove", "dash", "--space", SPACE, "--yes"]);
   }
 }

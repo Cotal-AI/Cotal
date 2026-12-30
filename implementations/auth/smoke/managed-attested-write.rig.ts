@@ -1,7 +1,6 @@
 /**
- * Private rig for the authority-owned attested managed-child write. It has no package script and no CI
- * registration: run it by hand on a test machine with `pnpm exec tsx implementations/auth/smoke/managed-attested-write.rig.ts`
- * (needs nats-server on PATH and a built core).
+ * The authority-owned attested managed-child write, its cuts, its exchange and its door: `pnpm smoke:managed-attested:auth`
+ * (needs nats-server on PATH and a built core). Name cell ids after it to run only those.
  *
  * Before `src/managed-attested-write.ts` and `src/managed-attested-narrow.ts` exist, every cell that needs one
  * fails with "function absent" and the cells marked green pass, so the run is red for exactly that one reason.
@@ -26,6 +25,7 @@ import { ADMISSION_OBSERVED, BLOCKED, buildRig, managedAttestedWriteCells, RESUL
 import { managedAttestedNarrowCells, NOT_COVERED, OBSERVED } from "./managed-attested-narrow.cells.js";
 import { managedAttestedExchangeCells } from "./managed-attested-exchange.cells.js";
 import { managedAttestedDoorCells } from "./managed-attested-door.cells.js";
+import { managedAttestedStarterCells } from "./managed-attested-starters.cells.js";
 
 const PORT = await pickFreePort();
 const SERVERS = `nats://127.0.0.1:${PORT}`;
@@ -57,7 +57,7 @@ try {
   await createEndpointStreams(jsm, kvm, space);
   const reg = await openLifecycleRegistry(wide.nc, space, makeLedgerScannerOverConnection(wide.nc, space));
   const rig = await buildRig(wide.nc, space, dir, reg, { servers: SERVERS, auth });
-  const all = [...managedAttestedWriteCells(rig), ...managedAttestedNarrowCells(rig), ...managedAttestedExchangeCells(rig), ...managedAttestedDoorCells(rig)];
+  const all = [...managedAttestedWriteCells(rig), ...managedAttestedNarrowCells(rig), ...managedAttestedExchangeCells(rig), ...managedAttestedStarterCells(rig), ...managedAttestedDoorCells(rig)];
   const selected = process.argv.slice(2);
   if (selected.some(id => !all.some(cell => cell.id === id))) throw new Error("Unknown attested-write cell ID.");
   const cells = selected.length ? all.filter(cell => selected.includes(cell.id)) : all;

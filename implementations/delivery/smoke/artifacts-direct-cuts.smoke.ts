@@ -27,6 +27,8 @@
  *  - pass 2 on a direct store deletes a lapsed reservation at its observed revision only;
  *  - generations: an emptied index allocates a new generation and leaves old objects alone; a
  *    `configId` change refuses;
+ *  - a download link ends after 30 s on the store's own clock, also where this computer's clock is wrong, and a
+ *    store that does not tell its time keeps its longer links, which the log names;
  *  - two spaces on one store never see or touch each other's keys;
  *  - an attachment row the service did not write gives no link and keeps the object; one of its own made for
  *    an earlier object of the digest gives no link to the object kept now;
@@ -63,7 +65,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 62;
+const EXPECTED_CELLS = 65;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -1150,6 +1152,47 @@ try {
     const second = await chunk(8 * 1024 * 1024);
     revoked.delete("carol/team.rev");
     check("a reader revoked between ranges gets the first range's link and no link for the next", first === "ok" && /not authorized for that channel/.test(second), { first, second });
+  }
+
+  // ---- how long a download link lasts ----
+  {
+    const bytes = randomBytes(30_000), d = sha(bytes), { faults } = objectServer;
+    await putAll(alice, bytes);
+    await confirm(alice, "team.short", d);
+    type Range = { link: { url: string; headers: Record<string, string>; expiresAt: string } };
+    const linkOf = async () => (await verbs.fetchChunk(s)(ctx(bob, { digest: d, channel: "team.short", offset: 0, accept: ["link"] })) as unknown as Range).link;
+    const get = async (link: Range["link"]) => { const r = await fetch(link.url, { headers: link.headers }); return { status: r.status, whole: sha(new Uint8Array(await r.arrayBuffer())) === d }; };
+    /** How long the store will take the link from now, in seconds. */
+    const lasts = (link: Range["link"]) => (Date.parse(link.expiresAt) - objectServer.now()) / 1000;
+    const short = (n: number) => n > 20 && n <= 30;
+    const link = await linkOf(), atFirst = await get(link), left = lasts(link);
+    faults.clockAheadMs = 31_000;
+    const later = await get(link);
+    faults.clockAheadMs = 0;
+    check("a download link reads the file, and starts nothing 31 seconds later", short(left) && atFirst.whole && later.status === 403 && !later.whole, { left, atFirst, later });
+
+    const wrong: { ahead: number; left: number; status: number; whole: boolean }[] = [];
+    for (const ahead of [120_000, -120_000]) {
+      faults.clockAheadMs = ahead;
+      const l = await linkOf();
+      wrong.push({ ahead, left: lasts(l), ...await get(l) });
+    }
+    faults.clockAheadMs = 0;
+    check("where this computer's clock is two minutes behind the store's, or ahead of it, a download link lasts as long and reads the file",
+      wrong.every((w) => short(w.left) && w.status === 206 && w.whole), { wrong });
+
+    const { directInstalled } = await import("../src/artifact-direct-wire.js");
+    const state = { charges, proofFailedFor: undefined, restored: true }, lines: string[] = [];
+    const install = () => directInstalled({ objects, sweepKv: kv, directIndex: dindex }, state, (l: string) => { lines.push(l); });
+    install();
+    const quiet = lines.length;
+    Object.defineProperty(ref, "now", { value: undefined, configurable: true });
+    install();
+    install();
+    const long = await linkOf(), longLeft = lasts(long), longGet = await get(long);
+    Reflect.deleteProperty(ref, "now");
+    check("a store that does not tell its time still opens the file, its links last as long as it is set to, and the log says so once",
+      quiet === 0 && lines.length === 1 && /can't end a download link after 30 s, so one works for up to 300 s/.test(lines[0]!) && longGet.whole && longLeft > 60, { quiet, lines, longLeft, longGet });
   }
 
   // ---- the daily proof: a failure stops new links, and a passing proof clears it ----

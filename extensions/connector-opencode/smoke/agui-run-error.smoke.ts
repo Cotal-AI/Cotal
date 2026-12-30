@@ -191,7 +191,7 @@ try {
   holdReads();
   const errored = fire({
     type: "session.error",
-    properties: { sessionID: A, error: { name: "APIError", data: { message: '500 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', statusCode: 500, isRetryable: true } } },
+    properties: { sessionID: A, error: { name: "APIError", data: { message: '401 {"error":"key sk-made-up-4f1c of ada@example.com refused at gateway.example.internal:8443"}', statusCode: 401, isRetryable: false } } },
   }).then(() => "returned" as const);
   const errorArm = await Promise.race([errored, sleep(600).then(() => "in flight" as const)]);
   check("barrier:the error arm is still in flight while the terminal's position read is held", errorArm === "in flight", errorArm);
@@ -209,8 +209,8 @@ try {
   // The failed turn says why in presence (SPEC §6), so no observer sees a bare idle for it.
   const failedPresence = otto();
   const { since: failedSince, ...failure } = failedPresence?.condition ?? { since: undefined };
-  check("condition:the failed turn reads idle with OpenCode's own error name and HTTP status as its condition",
-    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "failed", source: "APIError", message: "The turn failed (500)." }) && typeof failedSince === "number",
+  check("condition:a turn whose key was refused reads idle with the sign-in as its condition, beside OpenCode's own error name",
+    failedPresence?.status === "idle" && JSON.stringify(failure) === JSON.stringify({ code: "auth", source: "APIError", message: "The model provider refused the sign-in (401)." }) && typeof failedSince === "number",
     { status: failedPresence?.status, condition: failedPresence?.condition });
 
   // ---- Turn 2: a real turn, then a USER ABORT. Not a failure, and the control that says so.

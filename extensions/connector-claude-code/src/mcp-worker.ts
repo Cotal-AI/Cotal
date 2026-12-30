@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { join } from "node:path";
 import { processRuntime } from "@cotal-ai/core";
 import {
   connectorVersion,
@@ -8,7 +9,6 @@ import {
   orientationCard,
   stalledInboxNotice,
   type HookEvent,
-  type ToolResult,
 } from "@cotal-ai/connector-core";
 import { interactiveSeatConsent } from "./seat-consent.js";
 import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
@@ -20,7 +20,7 @@ import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.j
 import { armManagedWakeReport, managedWake, watchManagedWake } from "./managed-wake.js";
 import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { claudeLocalStore } from "./saved-session-record.js";
+import { claudeLocalStore, assertClaudeSessionInReach } from "./saved-session-record.js";
 import { claudeSessionCommands } from "./session-commands.js";
 import { createSessionGate } from "./session-gate.js";
 import { terminalSkills } from "./terminal-skills.js";
@@ -88,6 +88,34 @@ function startTerminalSkills(env: NodeJS.ProcessEnv, feed: CommandFeed | undefin
   return skills;
 }
 
+function createWorkerToolCaller(
+  agent: MeshAgent,
+  config: ClaudeSupervisorSurface["config"],
+  env: NodeJS.ProcessEnv,
+  inboxDeliveryNote: () => string | undefined,
+): ClaudeWorkerHandle["callTool"] {
+  const specs = cotalToolSpecs({ ...config, liveRightsAsk: true }, "claude-code", env, undefined, inboxDeliveryNote, undefined, true);
+  const byName = new Map(specs.map((s) => [s.name, s]));
+  return async function callTool(name, args) {
+    const spec = byName.get(name);
+    if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
+    const res = await spec.run(agent, config, args);
+    if (name !== "cotal_inbox") {
+      const notice = stalledInboxNotice(agent);
+      if (notice) return { ...res, text: `${res.text}\n${notice}` };
+    }
+    return res;
+  };
+}
+
+/** Whether the Claude Code process that started this one still runs. Its end gives this process another parent, except
+ *  on Windows, where the number itself is looked up. */
+function runsUnder(pid: number): boolean {
+  if (process.platform !== "win32") return process.ppid === pid;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
   const { env, config, warn } = surface;
   let channelActive = handoff ? handoff.negotiated.claudeChannel : surface.negotiated.claudeChannel;
@@ -105,6 +133,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     surfaced: (items) => wake?.surfaced(items), wakePromptSeen: (spent) => wake?.promptSeen(spent) ?? false,
     orientation: async () => (agent.connected ? orientationCard(agent, config, "claude-code", env) : undefined),
     idle: () => turns.idle(),
+    interrupted: () => gate.interrupted(),
+    running: () => surface.claudePid === undefined || runsUnder(surface.claudePid),
     ...(handoff ? { initial: { turnOpen: handoff.turnOpen, lastDelivery: handoff.lastDelivery } } : {}),
   });
 
@@ -135,22 +165,18 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   plane = armed ? createClaudeEventPlane(agent, config, env) : undefined;
   events = plane?.events;
 
-  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn, claudeVersion: () => feed?.claudeVersion?.() });
+  const claudeVersion = () => feed?.claudeVersion?.();
+  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn, claudeVersion });
   const hooks = launchedSessionHooks(prompts, claude, warn, {
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),
   });
-  const gate = createSessionGate(
-    agent,
-    hooks.handle,
-    handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined,
-  );
+  const gate = createSessionGate(agent, hooks.handle, handoff, (session) => assertClaudeSessionInReach(session, realpathSync(process.cwd()), env), claudeVersion);
 
   wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);
 
-  const specs = cotalToolSpecs({ ...config, liveRightsAsk: true }, "claude-code", env, undefined, claude.inboxDeliveryNote, undefined, true);
-  const byName = new Map(specs.map((s) => [s.name, s]));
+  const callTool = createWorkerToolCaller(agent, config, env, claude.inboxDeliveryNote);
   const fork = buildWorkerFork(env, surface.claudePid, config.lifecycleUid, () => feed);
 
   const openCommandSocket = async (): Promise<void> => {
@@ -173,23 +199,24 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       await agent.waitUntilConnected(15_000);
       stopWakeReport = armManagedWakeReport(managed.report);
     },
-    async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
-      const spec = byName.get(name);
-      if (!spec) return { isError: true, text: `unknown Cotal tool: ${name}` };
-      const res = await spec.run(agent, config, args);
-      if (name !== "cotal_inbox") {
-        const notice = stalledInboxNotice(agent);
-        if (notice) return { ...res, text: `${res.text}\n${notice}` };
-      }
-      return res;
-    },
+    callTool,
     handleHook: (ev: HookEvent, ctx: { signal: AbortSignal }) => {
       if (swapDraining) return Promise.resolve({});
       return gate.handle(agent, ev, ctx);
     },
     onHookReply: (ev: HookEvent, delivered: boolean, handoffFlag: boolean) => hooks.onReply(ev, delivered, handoffFlag),
     session: () => gate.session(),
+    savedChat: (directory) => {
+      try {
+        if (typeof directory !== "string" || directory !== realpathSync(process.cwd())) return undefined;
+        const session = gate.exportState().session;
+        const store = claudeLocalStore(directory, env);
+        if (!session || !store?.initialized || session.transcript !== join(store.project, `${session.id}.jsonl`)) return undefined;
+        return { sessionId: session.id, store: store.identity };
+      } catch { return undefined; }
+    },
     quiesce: () => gate.quiesce(),
+    sleepCheck: () => gate.sleepCheck(),
     ...fork,
     setChannelActive: (active: boolean) => {
       channelActive = active;
@@ -197,7 +224,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       managed.report();
       return channelActive;
     },
-    hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || agent.inboxPreview().some((i) => i.id === ""),
+    hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || claude.carrying() || agent.inboxPreview().some((i) => i.id === ""),
     async beginSwapDrain(): Promise<void> { swapDraining = true; },
     cancelSwapDrain(): void { swapDraining = false; },
     async suspendForHandoff(): Promise<ClaudeHandoffState> {
@@ -214,6 +241,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
         agent: agentHandoff,
         session: gateState.session,
         turnOpen: gateState.turnOpen || hookState.turnOpen,
+        background: gateState.background,
         lastDelivery: hookState.lastDelivery,
         negotiated: { claudeChannel: channelActive },
       };

@@ -347,7 +347,8 @@ if (process.argv[2] === "__daemon-auth-service") {
     let markAccepted!: (value: true) => void;
     const accepted = new Promise<true>(resolve => { markAccepted = resolve; });
     const issuancePrefix = `$KV.${epAuthBucket(space)}.natkey.`;
-    const draining = await openCalloutLaneInternal({ space, server: servers, root, secrets: store }, {
+    const laneLog: string[] = [];
+    const draining = await openCalloutLaneInternal({ space, server: servers, root, secrets: store, log: (line) => laneLog.push(line) }, {
       onConnection(nc, name) {
         if (name !== `cotal:auth-replica-store:${space}`) return;
         const request = nc.request.bind(nc);
@@ -367,6 +368,7 @@ if (process.argv[2] === "__daemon-auth-service") {
       assert(await withDeadline(closing.then(() => true), 2500, "replica shutdown"));
       const answer = await connecting;
       check("a replica answers an accepted connect after withdrawing its subscription", answer.result === "connected", answer);
+      check("and writes that connect's line to the log its host gave", laneLog.filter((line) => /^auth callout: .* outcome=minted /.test(line)).length === 1, laneLog);
     } finally {
       releaseIssuance();
       await draining.close();

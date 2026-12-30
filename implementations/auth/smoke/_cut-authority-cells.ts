@@ -26,7 +26,7 @@ const personEntity = (id: string): { readonly kind: "person"; readonly id: strin
 const personCaller = (id: string): CutCaller => caller({ kind: "person", id });
 const agentCaller = (id: string, currentLink = true): CutCaller => caller({ kind: "agent", id }, currentLink);
 const body = (extra: Record<string, unknown> = {}) => ({ requestId: "req-1", agent: T, action: "read", which: { kind: "channel", id: "work.pay" }, ...extra });
-const emptyCut = (): PolicyHeadState => ({ started: true, forbidWrite: true, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
+const emptyCut = (): PolicyHeadState => ({ start: { changeId: "f".repeat(32), done: true }, forbidWrite: true, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
 const { documents, nextToken, keep, reservationRow, intentRow, reserve, install } = policyChangeFixture(SPACE);
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 

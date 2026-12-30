@@ -52,7 +52,8 @@ export type UserCallerIssuer = (args: {
   connId: string;
   grantOccurrence?: ParentAdmissionEvidence;
   defer?: boolean;
-  mint: (issued: IssuedBinding) => Record<string, unknown>;
+  /** `displayLabels` adds the display label rows for a bearer that holds `tags`. */
+  mint: (issued: IssuedBinding, displayLabels?: true) => Record<string, unknown>;
 }) => Promise<Record<string, unknown> | DeferredPermissions>;
 
 /** The callout's listing seam (SPEC 13.15, "Listing issuance").
@@ -326,13 +327,14 @@ function projectAgent(t: ValidatedUserToken, principal: MintPrincipal, acl: Reso
     mediatedManagerIngress, mediatedArtifactIngress, recheckMediatedChannels, ...aclOpts } = acl;
   // `role:<r>` is delegable scope. This agent binds only its own role queue.
   const minted = caps.filter((token) => capabilityRole(token) === undefined);
-  const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], binding?: { listing?: ListingBinding; issued?: IssuedBinding }, listingEndpointCalls?: true) => mintPermissionsFor(
+  const mint = (endpointCapabilities: NonNullable<MintOpts["endpointCapabilities"]> = [], binding?: { listing?: ListingBinding; issued?: IssuedBinding },
+    listingEndpointCalls?: true, issuedLabels?: true) => mintPermissionsFor(
     "agent", t.space, { ...principal, lifecycleUid: acl.lifecycleUid },
     { ...aclOpts, capabilities: minted, endpointCapabilities, ...binding, ...(kind !== undefined ? { ledgerKind: kind } : {}),
       ...(mediatedChannels === true ? { mediatedChannels, ...(mediatedChannelPost === true ? { mediatedChannelPost } : {}) } : {}),
       ...(mediatedManagerIngress === true ? { mediatedManagerIngress } : {}),
       ...(mediatedArtifactIngress === true ? { mediatedArtifactIngress } : {}),
-      ...(binding?.listing && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
+      ...((binding?.listing || issuedLabels) && kind && t.act.credentialId && minted.includes(TAGS_CAPABILITY) ? { displayLabels: true } : {}),
       ...(binding?.listing && kind === "interactive" && minted.includes(DISPLAY_LABEL_PURGE_SCOPE) ? { displayLabelPurge: true } : {}),
       ...(listingEndpointCalls === true ? { listingEndpointCalls } : {}),
       ...(pluginChannelsEnabled ? { pluginChannelsEnabled } : {}), seeActivation },
@@ -343,7 +345,7 @@ function projectAgent(t: ValidatedUserToken, principal: MintPrincipal, acl: Reso
       if (kind !== "managed-agent" || mediatedChannels !== true || !issueUserCaller || !grantOccurrence)
         throw new Error("Dedicated ingress requires an issued managed-agent grant occurrence.");
       const answer = issueUserCaller({ t, connId, grantOccurrence, defer: resolvePluginChannelState !== undefined,
-        mint: issued => mint(endpointCapabilities, { issued }) });
+        mint: (issued, displayLabels) => mint(endpointCapabilities, { issued }, undefined, displayLabels) });
       return resolvePluginChannelState ? deferredRows(answer) : answer;
     }
     if (!issueListing) return mint(endpointCapabilities);
