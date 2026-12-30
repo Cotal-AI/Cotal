@@ -1,5 +1,5 @@
 name: Released .rpm updates (trial)
-on: { push: { branches: ['lane/probe-released-rpm-2492'] } }
+on: { push: { branches: ['lane/probe-released-rpm-2500'] } }
 permissions: { contents: read }
 jobs:
   worker:
@@ -18,9 +18,9 @@ jobs:
       - run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/rpms"; cd "$RUNNER_TEMP/rpms"
-          for v in 0.249.1 0.249.2; do curl -fsSLO --retry 3 "https://github.com/Cotal-AI/Cotal/releases/download/v$v/Cotal-$v-1.x86_64.signed.rpm"; done
-          echo '701f4eb5876f9569530bb899603029256f8df8cf2197e2749c1269a86c65e98d  Cotal-0.249.1-1.x86_64.signed.rpm' | sha256sum -c -
+          for v in 0.249.2 0.250.0; do curl -fsSLO --retry 3 "https://github.com/Cotal-AI/Cotal/releases/download/v$v/Cotal-$v-1.x86_64.signed.rpm"; done
           echo 'fd71c4ed488bd2906439febc4f8747418bd0aa26521ae0bfaf8b7b3f4a77f53f  Cotal-0.249.2-1.x86_64.signed.rpm' | sha256sum -c -
+          echo '5d9d1a142f6893b6e68004d0c0d503c3991b086c059d3c2fda2065c4a74051c0  Cotal-0.250.0-1.x86_64.signed.rpm' | sha256sum -c -
           cd "$GITHUB_WORKSPACE"
           cat > Containerfile <<EOF
           FROM ${{ matrix.image }}
@@ -32,4 +32,4 @@ jobs:
           sudo podman run -d --name real --systemd=always -v "$RUNNER_TEMP/rpms:/packages:ro" -v "$PWD/probe:/probe:ro" real
           sudo timeout 60 podman exec real sh -c 'until [ -S /run/systemd/private ]; do sleep 0.1; done'
           sudo timeout 180 podman exec real systemctl is-system-running --wait || true
-          sudo podman exec -e FROM_OLD='${{ matrix.old }}' real bash /probe/released.sh 0.249.1 0.249.2
+          sudo podman exec -e FROM_OLD='${{ matrix.old }}' real bash /probe/released.sh 0.249.2 0.250.0
