@@ -125,9 +125,10 @@ function isLaunchArtifactDir(dir: string, root: string): boolean {
  *  child's process group, holds no terminal, and polls the shell's pid, which `exec` hands to the
  *  command. An ended command stays listed until its parent collects it, and signal 0 still reaches it
  *  then. tmux 3.4 sometimes collects one only when another of its programs ends, so on Linux the
- *  watcher reads the state too. A reused pid only delays the removal. The watcher resolves its utilities
- *  once using the POSIX default path, without changing the child's PATH. It retries failed removal every
- *  five seconds, but stops if it cannot run a utility or sleep. */
+ *  watcher reads the state too. That state also shows when only the main thread has ended, so the
+ *  command counts as running while it has another thread. A reused pid only delays the removal. The
+ *  watcher resolves its utilities once using the POSIX default path, without changing the child's PATH.
+ *  It retries failed removal every five seconds, but stops if it cannot run a utility or sleep. */
 const RECLAIM_SCRIPT = `p=$$ n=$1
 shift
 (
@@ -138,7 +139,7 @@ shift
   runs() {
     kill -0 "$p" 2>/dev/null || return 1
     [ -r "/proc/$p/stat" ] && read -r stat <"/proc/$p/stat" || return 0
-    case "\${stat##*) }" in [ZX]*) return 1 ;; esac
+    case "\${stat##*) }" in [ZX]*) set -- "/proc/$p/task"/*; [ $# -gt 1 ] ;; esac
   }
   while runs; do
     "$sleeper" 1 || exit 1
