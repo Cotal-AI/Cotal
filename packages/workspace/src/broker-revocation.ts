@@ -29,6 +29,7 @@ import {
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
+import { recordSupersededAccount } from "./account-history.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
 import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
@@ -388,6 +389,7 @@ async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serv
  *  when the broker's clock cannot be read. */
 export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
   let pruned = 0;
+  let historyRecorded = true;
   const serverId = await updateAccountClaims(t, async (current, serverNow) => {
     // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
     if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
@@ -396,8 +398,14 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const spent = await spentKeys(t, new Set([...Object.keys(revoked), ...keys.map((k) => k.key)]), serverNow);
     const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
     pruned = prune.length;
-    return { jwt: await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune) };
+    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune);
+    if (t.store.identity?.kind === "fs") {
+      const next: SpaceAuth = { ...current, account: { ...current.account, jwt } };
+      historyRecorded = recordSupersededAccount(t.store.identity.root, current, next);
+    }
+    return { jwt };
   });
+  if (!historyRecorded) t.log(`broker-revocation: could not record account history for ${t.space}; full backups taken before this revocation will not restore`);
   if (pruned > 0) t.log(`broker-revocation: ${pruned} spent entr${pruned === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
   t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
 }

@@ -46,7 +46,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 51;
+const EXPECTED_CELLS = 52;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -166,6 +166,32 @@ for (const kind of ["memory", "full"] as const) {
     for (const c of conns) await c.close().catch(() => {});
     await s.cleanup();
   }
+}
+
+{
+  const name = "broker revocation saves and applies the claim when account-history.json is a directory";
+  const s = await stack("memory", "h");
+  try {
+    const bystander = await mintCreds(s.auth, newIdentity(), "delivery");
+    const victim = await mintCreds(s.auth, newIdentity(), "delivery");
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: bystander, tls: false }), reconnect: false });
+    try {
+      mkdirSync(join(authDir(s.root), spaceSegment(s.space), "account-history.json"), { recursive: true, mode: 0o700 });
+      const before = await tryConnect(s.servers, victim);
+      const key = credsClaims(victim).sub!;
+      const at = Math.floor(Date.now() / 1000);
+      const lines: string[] = [];
+      const revoked = await refusal(revokeUserKeysAtBroker({ ...s.target, log: (line) => lines.push(line) }, [{ key, at }]));
+      const saved = await getSpaceAuth(s.store, s.space);
+      const after = await tryConnect(s.servers, victim);
+      const control = await tryConnect(s.servers, bystander);
+      const warnings = lines.filter((line) => line.includes("full backups taken before this revocation will not restore")).length;
+      check(name, before === "accepted" && revoked === "ok" && saved !== undefined && accountRevocations(saved.account.jwt)[key] === at &&
+        after === "refused" && control === "accepted" && warnings === 1, { before, revocation: revoked === "ok", after, control, warnings });
+    } finally { await hold.close(); }
+  } catch {
+    check(name, false, "the fixture could not complete");
+  } finally { await s.cleanup(); }
 }
 
 // 8a, driven for real: the broker is paused mid-publication, so the push is never answered.
