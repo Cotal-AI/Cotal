@@ -20,7 +20,7 @@ import { writeReleasedSeatReference } from "../src/resume.js";
 if (process.platform === "win32") skipSuite("a tab agent's process is not recorded on Windows");
 
 const { check, finish, passed, failed } = createSuite();
-const CELLS = 32;
+const CELLS = 33;
 const space = "stopped-agents", owner = `u_${"a".repeat(26)}`;
 const home = privateUserHome();
 process.env.COTAL_HOME = home.dir;
@@ -225,6 +225,14 @@ try {
     const next = computer.next();
     check("after a crash that left the proof and the file, the next Manager finishes and leaves neither", await until(() => !next.holds("builder"), 10_000) && computer.files().length === 0, computer.files());
     next.end();
+  }
+  {
+    // Its retirement can't be written down here, so what is on disk is what the Manager writes before it.
+    const computer = new Computer(), pinned = await program(), manager = computer.manager(), agent = computer.run(manager, "builder", pinned);
+    mkdirSync(join(computer.records, `${agent.lifecycleUid}.retirement`, "in the way"), { recursive: true });
+    manager.free(agent, { kind: "stopped-requested", requester: `${owner}.cli` });
+    check("the program is written down before the retirement, so a Manager that is killed in between leaves no retirement without it", existsSync(computer.file(agent.lifecycleUid)) && computer.read(agent.lifecycleUid).program?.pid === pinned.pid, computer.files());
+    manager.end();
   }
   {
     const computer = new Computer(), pinned = await program(), uid = computer.leave("builder", pinned);
