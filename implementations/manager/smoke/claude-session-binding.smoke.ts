@@ -15,6 +15,8 @@
  *     its ordinary state-file update) sleep is still refused.
  *  f. An ordinary sleep and wake still continues the same conversation, and the same seat after a
  *     switch inside it refuses sleep.
+ *  s. `agent-session` names the conversation the hooks last reported: the pinned one while the seat
+ *     runs and while it sleeps, and the new one after a switch inside it.
  *
  * A state file rewritten while the seat runs was already refused at sleep before this change, because
  * the seat's quiesce answer and the file disagree, so it has no cell here. A crash is not covered
@@ -32,7 +34,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, registry, setupSpaceStreams, type Connector, type LaunchOpts } from "@cotal-ai/core";
+import { CotalEndpoint, DEV_OWNER, createSpaceAuth, mintCreds, mintLifecycleUid, newIdentity, provisionAgent, registry, setupSpaceStreams, type Connector, type LaunchOpts } from "@cotal-ai/core";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
@@ -120,6 +122,15 @@ const turn = async (name: string, text: string): Promise<void> => {
   await until(() => logEntries().some((e) => e.seat === name && e.hook === "UserPromptSubmit" && e.reply?.includes(text)), 20_000);
   await until(() => seatRow(name)?.status === "idle", 15_000);
 };
+/** What `agent-session` answers the operator now. */
+const sessionNamed = async (name: string): Promise<string | undefined> => {
+  const m = manager as unknown as { agents: Map<string, { id: string; lifecycleUid: string }>; commandDispatch: { managerServiceDefs(): { command: string; handler: (ctx: unknown) => Promise<unknown> }[] }; sleepComponent: { asleepEntry(name: string): { record: { agent: { identity: { id: string; lifecycleUid: string } } } } | undefined } };
+  const seat = m.agents.get(name) ?? m.sleepComponent.asleepEntry(name)!.record.agent.identity;
+  const read = m.commandDispatch.managerServiceDefs().find((def) => def.command === "agent-session")!;
+  const answer = await read.handler({ subject: { command: "agent-session", caller: { owner: DEV_OWNER, actor: "operator", uid: mintLifecycleUid() }, target: { mode: "any" } },
+    request: { target: { owner: DEV_OWNER, actor: seat.id, lifecycleUid: seat.lifecycleUid } } });
+  return (answer as { sessionId?: string }).sessionId;
+};
 const pinnedOf = (name: string): string | undefined => flagOf(launches(name)[0]?.argv, "--session-id");
 
 try {
@@ -192,15 +203,22 @@ try {
   // makes sleep refuse.
   await spawn("same-f");
   await turn("same-f", "TURN_same_f");
+  const heldRunning = await sessionNamed("same-f");
   const sameSleep = await manager.sleep("same-f") as Reply;
+  const heldAsleep = await sessionNamed("same-f");
   const sameWake = await manager.wake("same-f") as Reply;
   const resumed = launches("same-f").at(-1)?.argv;
   check("f1. an ordinary sleep and wake reopens the same conversation by its transcript",
     sameSleep.ok === true && sameWake.ok === true && (sameWake.data as { conversation?: string })?.conversation === "same" &&
       flagOf(resumed, "--resume") === join(projectDir, `${pinnedOf("same-f")}.jsonl`), { sameSleep, sameWake, resumed });
   await until(() => seatRow("same-f")?.status === "idle", 30_000);
+  const heldAwake = await sessionNamed("same-f");
+  check("s1. the session read names the pinned conversation while the seat runs, sleeps and after its wake",
+    heldRunning !== undefined && heldRunning === pinnedOf("same-f") && heldAsleep === heldRunning && heldAwake === heldRunning, { heldRunning, heldAsleep, heldAwake });
   writeFileSync(join(root, "switch-same-f"), "");
   await until(() => logEntries().filter((e) => e.seat === "same-f" && e.hook === "SessionStart").length >= 3, 15_000);
+  const heldSwitched = await sessionNamed("same-f");
+  check("s2. after a switch inside the seat it names the new conversation", heldSwitched !== undefined && heldSwitched !== heldRunning, { heldRunning, heldSwitched });
   const sameSwitchedSleep = await manager.sleep("same-f") as Reply;
   check("f2. after a switch inside a pinned seat, sleep refuses by name",
     sameSwitchedSleep.ok === false && /same-f/.test(sameSwitchedSleep.error ?? "") && rows().get("same-f")?.handle.status() === "running", sameSwitchedSleep);
@@ -215,7 +233,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 7;
+const EXPECTED_CHECKS = 9;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

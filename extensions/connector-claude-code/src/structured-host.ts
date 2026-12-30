@@ -90,6 +90,8 @@ async function runStructuredHost(): Promise<void> {
   const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
     join(import.meta.dirname, "structured-session-reader.mjs"), threadId, () => seat?.checkpointInputs()).catch(() => undefined);
   let transport: ClaudeStructuredTransport | undefined;
+  /** The session Claude Code's own last frame of the main conversation named. */
+  let spoken: string | undefined;
   const seatFile = seatMcpFromEnv(process.env);
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
@@ -162,7 +164,7 @@ async function runStructuredHost(): Promise<void> {
     return busy ? { ok: false, reason: busy } : answer(agent, savedConversation, undefined, tasks.background());
   };
   try {
-    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId,
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId, sessionConfirmed: () => spoken === threadId,
       onQuiesce: () => askSleep(quiesceClaudeSession),
       onSleepCheck: () => askSleep(checkClaudeSleep),
       onUnquiesce: async () => {
@@ -174,7 +176,7 @@ async function runStructuredHost(): Promise<void> {
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
     transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, ...(named ? [] : ["--session-id", threadId]), "--mcp-config", tools.path], childEnv,
-      (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
+      (frame) => { if (typeof frame.session_id === "string" && frame.parent_tool_use_id == null) spoken = frame.session_id; extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
     const reply = await transport.initialize(structuredSystemText(plan, briefing(config, "claude-code")));
     checkInitialization(reply, plan);
     await waitForCotalTools(transport);

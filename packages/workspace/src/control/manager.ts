@@ -100,6 +100,7 @@ const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: 
   stop: { command: "despawn", targeted: true },
   sleep: { command: "sleep", targeted: true },
   wake: { command: "wake", targeted: true },
+  agentSession: { command: "agent-session", targeted: true },
   stopSelf: { command: "stop", self: true },
   attach: { command: "attach", targeted: true },
   input: { command: "input", targeted: true },
@@ -160,6 +161,8 @@ async function askManagerEp(
   const mapped = EP_COMMANDS[op];
   if (!mapped) return { ok: false, error: `unknown manager op "${op}" (no v0.4 command mapping)` };
   const sleepWake = op === "sleep" || op === "wake";
+  // A Manager from before one of these doesn't declare it, and is told apart from one that refuses.
+  const newer = sleepWake || op === "agentSession";
   // No class-queue read may stand in for the manager that presence says holds this seat.
   // An explicit instance can inspect its own live seats even before they join the mesh.
   if (!selected && !auth.bearer && (mapped.command === "inspect" || mapped.targeted)) {
@@ -194,9 +197,9 @@ async function askManagerEp(
     // multi-manager space addresses the intended manager, never whichever wins the class anycast.
     const followsGoal = (GOAL_BEARING_COMMANDS as readonly string[]).includes(mapped.command);
     const resolveCommands = [...new Set([mapped.command, ...(mapped.targeted ? ["inspect"] : []), ...(followsGoal ? ["goal-result"] : [])])];
-    const optionalCommands = followsGoal ? ["goal-result"] : sleepWake ? [mapped.command] : undefined;
+    const optionalCommands = followsGoal ? ["goal-result"] : newer ? [mapped.command] : undefined;
     const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, optionalCommands, ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.minEpoch !== undefined ? { minEpoch: pin.minEpoch } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
-    if (sleepWake && !service.commands.has(mapped.command)) return missingSleepWake(op, service.responder.instanceId);
+    if (newer && !service.commands.has(mapped.command)) return missingCommand(mapped.command, service.responder.instanceId);
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
     if (mapped.command === "prepare-preservation" && args) {
@@ -335,11 +338,11 @@ async function managerPresenceTarget(
   }
 }
 
-function missingSleepWake(op: "sleep" | "wake", instanceId: string): ManagerReply {
+function missingCommand(command: string, instanceId: string): ManagerReply {
   return {
     ok: false, code: "unimplemented", preSubmitRefusal: true, nativeOutcome: "not-executed",
     targetRefusal: "UNSUPPORTED", managerInstanceId: instanceId,
-    error: `Manager ${instanceId} does not support ${op}. Update that Manager and try again.`,
+    error: `Manager ${instanceId} does not support ${command}. Update that Manager and try again.`,
   };
 }
 

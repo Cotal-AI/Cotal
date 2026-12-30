@@ -1,9 +1,11 @@
-import { DEV_OWNER, EpEnvelopeError, firstCommandId, goalRefOf, principalKey, readGoalResult, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
-import type { ControlReply, EpCaller, EpCommandDef, EpErrorCode, EpServeContext } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, firstCommandId, goalRefOf, principalKey, readGoalResult, registry, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
+import type { Connector, ControlReply, EpCaller, EpCommandDef, EpErrorCode, EpServeContext } from "@cotal-ai/core";
 import { userAuthStateDir } from "@cotal-ai/workspace";
+import { readAgentSession } from "./agent-session.js";
 import { managerCommandDefs } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import { servedRequestSubject } from "./run-hosting.js";
+import type { AsleepSeatRecord } from "./resume.js";
 import type { ManagedAgent, StartAgentOpts } from "./seat-types.js";
 import type { TerminalInput } from "./terminal-input.js";
 import { listStaticSlotObservations, observeStaticSlot, renderStaticSlotObservation, STATIC_SLOT_READ_FAILED_DETAIL, StaticSlotReadError } from "./static-lifecycle.js";
@@ -29,6 +31,10 @@ function unwrap(r: ControlReply): unknown {
   throw new EpEnvelopeError(code, r.error ?? "the operation failed", r.details, outcome);
 }
 
+function notHeld(target: { owner: string; actor: string; lifecycleUid: string }): EpEnvelopeError {
+  return new EpEnvelopeError("expired", `target ${target.owner}.${target.actor} (lifecycle ${target.lifecycleUid}) is not held by this Manager`, undefined, "not-executed");
+}
+
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
 }
@@ -50,7 +56,9 @@ export interface CommandDispatchDeps {
   authorizeRunAnswer: (...args: Parameters<Manager["authorizeRunAnswer"]>) => ReturnType<Manager["authorizeRunAnswer"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
   despawnAuthorized: (...args: Parameters<Manager["despawnAuthorized"]>) => ReturnType<Manager["despawnAuthorized"]>;
+  asleepRecord: (name: string) => AsleepSeatRecord | undefined;
   asleepSessionId: (name: string, lifecycleUid: string) => string | undefined;
+  connectorOf: (name: string) => Promise<Pick<Connector, "confirmsSession">>;
   asleepShownAs: (name: string) => string[];
   confirmedRestartDrop: (name: string) => HostRestartDrop | undefined;
   sleep: Manager["sleep"];
@@ -114,6 +122,8 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     authorizeRunAnswer: (...args) => m["authorizeRunAnswer"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
     despawnAuthorized: (...args) => m["despawnAuthorized"](...args),
+    asleepRecord: (name) => m["sleepComponent"].asleepEntry(name)?.record,
+    connectorOf: async (name) => registry.has("connector", name) ? registry.resolve<Connector>("connector", name) : m["resolveConnector"](name),
     asleepSessionId: (name, lifecycleUid) => {
       const record = m["sleepComponent"].asleepEntry(name)?.record;
       return record?.agent.identity.lifecycleUid === lifecycleUid ? record.sleep.sessionId : undefined;
@@ -546,6 +556,7 @@ export class CommandDispatch {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
         return this.serveStopKeepChat(ctx, targetAgent(ctx, true));
       }),
+      agentSession: (ctx) => this.serveGated(ctx, () => this.serveAgentSession(ctx)),
       sleep: (ctx) => this.serveSleepWake(ctx, "sleep"),
       wake: (ctx) => this.serveSleepWake(ctx, "wake"),
       attach: (ctx) => this.serveGated(ctx, async () => {
@@ -716,18 +727,38 @@ export class CommandDispatch {
     return reply.data;
   }
 
+  /** `agent-session`, for whoever may stop this agent. */
+  private serveAgentSession(ctx: EpServeContext): ReturnType<typeof readAgentSession> {
+    if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+    const target = ctx.request.target!, epCaller = ctx.subject.caller;
+    const caller = principalKey(epCaller.owner, epCaller.actor).key;
+    return readAgentSession({
+      held: () => {
+        const agent = this.findManagedByTarget(target);
+        if (!agent) throw notHeld(target);
+        return agent;
+      },
+      running: (name) => this.agents.get(name),
+      asleep: this.deps.asleepRecord,
+      connector: this.deps.connectorOf,
+      authorize: async (agent) => {
+        const denied = await this.authorizeNamed(agent, caller, await this.epAnyModeAdmin(ctx), epCaller) ?? this.lifecycleMembershipRefusal(caller);
+        if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+      },
+    });
+  }
+
   private serveSleepWake(ctx: EpServeContext, command: "sleep" | "wake"): Promise<unknown> {
     return this.serveGated(ctx, async () => {
       if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
       const target = ctx.request.target!;
       const agent = this.findManagedByTarget(target);
-      const expired = () => new EpEnvelopeError("expired", `target ${target.owner}.${target.actor} (lifecycle ${target.lifecycleUid}) is not held by this Manager`, undefined, "not-executed");
-      if (!agent) throw expired();
+      if (!agent) throw notHeld(target);
       const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
       const current = () => {
         const resolved = this.findManagedByTarget(target);
         const running = this.agents.get(agent.name);
-        if (resolved?.name !== agent.name || (running && running !== resolved)) throw expired();
+        if (resolved?.name !== agent.name || (running && running !== resolved)) throw notHeld(target);
         return resolved;
       };
       const authorized = {

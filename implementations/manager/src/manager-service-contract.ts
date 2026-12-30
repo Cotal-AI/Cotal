@@ -30,7 +30,7 @@
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
  *   manager.sessions.transfer chat-receive / chat-send       (as above)
- *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
+ *   manager.lifecycle despawn / attach / input / agent-session (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
  *   manager.chat     chat-session-open / chat-session-retire (operator instruments only; static managers)
@@ -45,7 +45,7 @@ import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
 import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
 import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
-import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, STOP_KEEP_CHAT_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
+import { AGENT_SESSION_OUTPUT_SCHEMA, SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, STOP_KEEP_CHAT_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
   RUN_START_INPUT_SCHEMA,
   RUN_RESUME_INPUT_SCHEMA,
@@ -948,6 +948,7 @@ const ROWS: CommandRow[] = [
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
   { name: "despawn", grantPolicy: "current-grant", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
   { name: "stop-keep-chat", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: STOP_KEEP_CHAT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "stopKeepChat" },
+  { name: "agent-session", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: AGENT_SESSION_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "agentSession" },
   { name: "sleep", grantPolicy: "current-grant", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
   { name: "wake", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
   { name: "attach", grantPolicy: "current-grant", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
@@ -1269,9 +1270,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  76 = `stop-keep-chat` confirms a terminal stop and can offer a saved conversation to its owner.
  *
  *  78 = `sleep` takes `check: true` and answers whether the agent could sleep now, without changing it. The
- *  input schema is closed, so an earlier contract rejects this field. */
+ *  input schema is closed, so an earlier contract rejects this field.
+ *
+ *  79 = `agent-session` names the conversation one agent holds, for a caller who may stop that agent. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 78, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 79, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1344,6 +1347,7 @@ interface ManagerServiceHandlers {
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
   stopKeepChat(ctx: EpServeContext): unknown | Promise<unknown>;
+  agentSession(ctx: EpServeContext): unknown | Promise<unknown>;
   sleep(ctx: EpServeContext): unknown | Promise<unknown>;
   wake(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;

@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 78. 58 commands.
+Cluster `ai.cotal.manager`, revision 79. 59 commands.
 
 | Command                                                   | Capability                  | Class     | Target modes |
 | --------------------------------------------------------- | --------------------------- | --------- | ------------ |
@@ -51,6 +51,7 @@ Cluster `ai.cotal.manager`, revision 78. 58 commands.
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`             | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`stop-keep-chat`](#manager-stop-keep-chat)               | `manager.lifecycle`         | ephemeral | owner, any   |
+| [`agent-session`](#manager-agent-session)                 | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`sleep`](#manager-sleep)                                 | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`wake`](#manager-wake)                                   | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle`         | ephemeral | owner, any   |
@@ -3976,6 +3977,62 @@ Output schema:
           "pattern": "^ncs1_[A-Za-z0-9_-]{24,96}$"
         }
       }
+    }
+  }
+}
+```
+
+### manager agent-session
+
+Registered declaration:
+
+```json
+{
+  "name": "agent-session",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
+  "outputDigest": "sha256:e4b9991a64d3088d9e23b2fe2b629d14e5b080102729f2116bfa9d9595432b59"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sessionId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
     }
   }
 }

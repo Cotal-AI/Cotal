@@ -807,6 +807,9 @@ export interface Connector extends Extension {
   /** Whether a seat on this connector can sleep and continue the same conversation on wake,
    *  serving `quiesce` and `unquiesce` on its control endpoint from its driver state. Default-deny. */
   readonly supportsSleep?: boolean;
+  /** Whether this connector sees every change of conversation inside its harness, so that the session it
+   *  names is the harness's own id of the conversation the agent holds. Default-deny. */
+  readonly confirmsSession?: true;
   /** Whether this connector honors {@link LaunchOpts.reopenSession}: it reopens that existing host
    *  session or fails the launch when it does not exist. Default-deny. */
   readonly supportsSessionReopen?: boolean;

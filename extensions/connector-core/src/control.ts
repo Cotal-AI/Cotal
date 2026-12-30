@@ -44,9 +44,10 @@ export type SleepCheckReply =
   | { ok: true; sessionId: string; sessionFile?: string; background: "none" | "unknown" }
   | { ok: false; reason: string };
 
-/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out. */
-export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply): Record<string, unknown> {
-  return { ...(sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
+/** The reply to `{ op: "session" }`. A connector that can't check a sleep leaves `sleep` out, and only a session
+ *  that the harness itself named carries `confirmed`. */
+export function sessionReply(sessionId: string | undefined, sleep?: SleepCheckReply, confirmed?: boolean): Record<string, unknown> {
+  return { ...(sessionId ? { ok: true, sessionId, ...(confirmed ? { confirmed } : {}) } : { ok: false, error: "session not ready" }), ...(sleep ? { sleep } : {}) };
 }
 
 /** Reply returned by an authenticated `{ op: "unquiesce" }` control frame. */
@@ -87,6 +88,9 @@ export interface ControlServerOpts {
    *  recovery to the exact Pi JSONL session, never to a newest-session heuristic. Undefined means
    *  the connector has not reached session_start yet. */
   onSession?: () => string | undefined;
+  /** Whether the harness itself named {@link onSession}'s session as the conversation it holds now. Leave it
+   *  out in a connector that can miss a change of conversation. */
+  sessionConfirmed?: () => boolean;
   /** What `onQuiesce` would answer now, for the reply to `session`. It must not pause the agent. */
   onSleepCheck?: () => SleepCheckReply;
   /** Optional local-only read of this managed seat's fork source. */
@@ -321,7 +325,7 @@ async function serveControlRequest(
     return;
   }
   if (op === "session") {
-    const reply = sessionReply(opts.onSession?.(), opts.onSleepCheck?.());
+    const reply = sessionReply(opts.onSession?.(), opts.onSleepCheck?.(), opts.sessionConfirmed?.());
     try {
       sock.end(seal(JSON.stringify(reply)).line);
     } catch {
