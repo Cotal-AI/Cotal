@@ -28,6 +28,11 @@
  * `.cotal/nats.pid`, which a controller stack does not write. The teardown is a cell of its own,
  * so a stack left running is named here rather than left to the shard's leftover sweep.
  *
+ * THE UPDATE RUNS WITH A TEMPORARY FOLDER OF THE CALLER'S OWN. The replacement Manager and the
+ * restarted delivery daemon outlive the command, and a Manager whose temporary folder is gone can
+ * start no agent, so on Linux the cell reads the folder each of them was really given. An update whose
+ * TMPDIR names no folder runs first and has to leave the Manager and the daemon as they are.
+ *
  * Usage: pnpm exec tsx implementations/cli/smoke/status-row-after-cutover.smoke.ts
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -159,6 +164,11 @@ function livePidOf(ws: string, prefix: string): number | undefined {
 function livePidAlive(pid: number | undefined): boolean {
   if (pid === undefined) return false;
   try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/** The temporary folder a running process was started with. Linux only. */
+function tempFolderOf(pid: number): string | undefined {
+  return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").find((row) => row.startsWith("TMPDIR="))?.slice("TMPDIR=".length);
 }
 
 /** A stand-in legacy Manager: the five source-side control commands the cut sends, and the version
@@ -603,9 +613,28 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       return;
     }
 
+    const runningManager = livePidOf(live.ws, "manager");
+    const noFolder = join(scratchRoot, "no-such-folder");
+    const refused = await runCliAsync([distCli, "update", "--space", SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1", TMPDIR: noFolder }),
+      timeoutMs: 300_000,
+    });
+    const refusedOut = `${refused.stdout}\n${refused.stderr}`;
+    const saysWhy = refusedOut.includes(`stays on ${SOURCE_VERSION}. TMPDIR is set to ${noFolder}, which is not a folder you can write to`);
+    const sameManager = livePidAlive(runningManager) && livePidOf(live.ws, "manager") === runningManager;
+    const sameDelivery = livePidAlive(live.deliveryPid) && livePidOf(live.ws, "delivery") === live.deliveryPid;
+    record(
+      "an-unusable-temporary-folder-stops-nothing",
+      refused.status === 1 && saysWhy && live.prepareCalls() === 0 && sameManager && sameDelivery,
+      `rc=${String(refused.status)} saysWhy=${saysWhy} prep=${live.prepareCalls()} sameManager=${sameManager} sameDelivery=${sameDelivery} · out=${oneLine(refusedOut.slice(-600), 400)}`,
+    );
+
+    const callerTemp = join(scratchRoot, "caller-tmp");
+    mkdirSync(callerTemp, { mode: 0o700 });
     const cliRun = await runCliAsync([distCli, "update", "--space", SPACE], {
       cwd: live.ws,
-      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" }),
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1", TMPDIR: callerTemp }),
       timeoutMs: 300_000,
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
@@ -643,6 +672,17 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       servingOnNewPid && bound && recordFollows && oldGone,
       `${control} · after: firstRead=bare bound=${bound} serving=${serving} replaced=${replaced} servingOnNewPid=${servingOnNewPid} recordFollows=${recordFollows} oldGone=${oldGone} deliveryPid=${afterPid ?? "none"} ${factsDetail("rec", afterFacts)} · bareRow=${oneLine(afterBare, 110)} · componentRow=${oneLine(afterComponents?.join(" ") ?? null, 150)}`,
     );
+
+    if (process.platform === "linux") {
+      for (const [role, pid] of [["manager", livePidOf(live.ws, "manager")], ["delivery", afterPid]] as const) {
+        const given = pid === undefined ? undefined : tempFolderOf(pid);
+        record(
+          `the-moved-${role}-keeps-the-callers-temporary-folder`,
+          given === callerTemp && existsSync(given),
+          `pid=${pid ?? "none"} callers=${given === callerTemp} exists=${given !== undefined && existsSync(given)} given=${given ?? "not set"}`,
+        );
+      }
+    }
   } finally {
     const prevHome = process.env.COTAL_HOME;
     process.env.COTAL_HOME = live.cotalHome;

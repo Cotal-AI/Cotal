@@ -118,6 +118,7 @@ import { admitReconciliation, refusal, reportRunningManagers } from "./update-co
 import { reportUpdateNotices } from "./update-notices.js";
 import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
 import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
+import { enterUpdateFolder, updateServices } from "./update-services.js";
 import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
@@ -389,14 +390,14 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime, packaged: 
     native: { outcome: "not-executed" }, remedy: "set TMPDIR to an existing writable folder, then run the update again",
   });
   const environments = [...new Set([process.env, rt.env])];
-  const previous = environments.map(env => ({ env, values: { TMPDIR: env.TMPDIR, TMP: env.TMP, TEMP: env.TEMP } }));
+  let leaveUpdateFolder = () => {};
   const releaseOutput = args.values.check === true ? undefined : ownStdoutErrors(() => {});
   const countFailure = args.values.self === true && args.values.check !== true && childBinding(rt).kind === "none" ? countUnrecordedFailure() : () => {};
   let continuation: string | undefined;
   let thrown = true, stop: unknown;
   takeStandingStop();
   try {
-    for (const env of environments) Object.assign(env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
+    leaveUpdateFolder = enterUpdateFolder(scratch, environments);
     continuation = await withPosixGateScratch(scratch, () => args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt, packaged)) : updateInstallation(args, rt, packaged));
     thrown = false;
   } catch (error) {
@@ -405,10 +406,7 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime, packaged: 
   } finally {
     const marked = takeStandingStop();
     countFailure(thrown || Boolean(process.exitCode), thrown ? standingUpdateRefusal(stop) : marked !== undefined, marked ?? (thrown ? updateCheckRefusal("update preflight", stop) : undefined));
-    for (const { env, values } of previous) for (const [key, value] of Object.entries(values)) {
-      if (value === undefined) delete env[key];
-      else env[key] = value;
-    }
+    leaveUpdateFolder();
     if (process.platform === "win32" || !readdirSync(scratch).some(name => /^cotal-release-check-[a-zA-Z0-9]{6}$/.test(name)))
       rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
     releaseOutput?.();
@@ -928,32 +926,8 @@ async function reconcileCurrent(
   } finally {
     releaseMutation();
   }
-  let cutoverOk = true;
-  if (extensionsCurrent && rt.cutoverLegacyManagers) {
-    const eligible = rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true;
-    if (eligible) {
-      const cutover = await rt.cutoverLegacyManagers(target, current);
-      for (const line of cutover.userLines ?? []) rt.out(line);
-      cutoverOk = cutover.ok;
-    }
-  }
-  // WHERE THE SPLIT-DELIVERY REPAIR RUNS, decided here and nowhere else. Its own step over the
-  // same local roots, because the state it repairs outlives the cut that made it and the cut does
-  // not run again. It never decides the update's outcome.
-  //
-  // Not on the `--self` returns above that find nothing newer and reconcile nothing. Those say so.
-  // A `--self` run that does reach this pass runs the repair like any other, and that includes the
-  // background updater when it has something to install or reconcile.
-  //
-  // Not on Windows, which returns above this. The state is made by the legacy Manager cutover, and
-  // that call has sat below the Windows return since the cutover was added in 468a21cd, which is
-  // later than the return itself (2a5e1d94), so no version ran the cut on Windows and no folder
-  // there holds the state.
-  if (extensionsCurrent && rt.repairSplitDelivery) {
-    const repair = await rt.repairSplitDelivery(target);
-    for (const line of repair.userLines ?? []) rt.out(line);
-  }
-  return finish(extensionsCurrent && cutoverOk && await refreshClients(rt), false, latest);
+  const cutoverOk = extensionsCurrent && await updateServices(rt, target, current);
+  return finish(cutoverOk && await refreshClients(rt), false, latest);
 }
 
 function reportManagedPiUpdate(rt: UpdateRuntime): void {

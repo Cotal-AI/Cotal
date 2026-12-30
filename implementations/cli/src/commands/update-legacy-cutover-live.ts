@@ -48,6 +48,7 @@ import { type OwnUpdateManager } from "../lib/update-managers.js";
 import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
+import { unusableTempFolder } from "./update-services.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
@@ -488,8 +489,9 @@ export async function cutoverLocalLegacyManagers(
   const userLines: string[] = [];
   // An interrupted cut reached the call that stops the source Manager and did not finish the move.
   // Whether that Manager died is not known here, which is why the cut reports no state it did not
-  // observe, and why the update is not a success whatever else it did. Every other outcome keeps the
-  // result this function had.
+  // observe, and why the update is not a success whatever else it did. A Manager left as it is for
+  // want of a usable temporary folder is not a success either. Every other outcome keeps the result
+  // this function had.
   let ok = true;
   const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
@@ -501,6 +503,12 @@ export async function cutoverLocalLegacyManagers(
     const oldVersion = typeof statusData.version === "string" ? statusData.version : "unknown";
     const custody = statusData.custody === "custodied" ? "custodied" : "legacy";
     if (oldVersion === targetVersion || custody === "custodied") continue;
+    const temp = unusableTempFolder();
+    if (temp) {
+      userLines.push(`${legacyStayLine(manager.space, oldVersion)} ${temp.problem}. ${temp.remedy}`);
+      ok = false;
+      continue;
+    }
     const sourceEpoch = statusRes.managerEpoch;
     if (typeof sourceEpoch !== "number" || !Number.isInteger(sourceEpoch) || sourceEpoch < 0) {
       userLines.push(legacyStayLine(manager.space, oldVersion));
