@@ -216,7 +216,7 @@ turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `han
 addressee), and ending its host turn yields `done` for every ordinary turn it was shown. Ending a
 host turn does not yield `done` on a turn that carries an open `ask` or `checkpoint` token, so the
 pending relay stays valid until answered or until its deadline expires. A host turn
-that its connector reports as failed, as the Claude Code, Codex, OpenCode and Jcode connectors do
+that its connector reports as failed, as the Claude Code, Codex, Hermes, OpenCode and Jcode connectors do
 when the model provider refuses the request, yields `blocked` instead, with the reason as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
 A seat that is still in another host turn when the run's turn arrives may not have been shown it. A yield
