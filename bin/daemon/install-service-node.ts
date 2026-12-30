@@ -5,11 +5,12 @@ import { codeSpan, CommandFailure, isCommandFailure, oneLine, readLocalRecordSou
 import { checkDir, daemonUnitName, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
-import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { submitSystemdUnitControl, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { registeredServiceSpaces } from "./service-records.js";
 import { readReceipt } from "./install-receipt.js";
 import type { UnitReceipt } from "./install.js";
+import { serviceLogCommand, toldStartFailure } from "./worker-startup-report.js";
 import { isLinuxServiceNode, linuxServiceNodePath, matchingLinuxServiceNode, OTHER_SERVICE_NODE, retainLinuxServiceNode, serviceNodeProblem, verifyLinuxServiceNode } from "./service-node.js";
 
 /** The Node that the recorded service starts with, for display, and whether it is Cotal's own copy. */
@@ -59,6 +60,16 @@ export function assertServiceNodeRuns(paths: DaemonPaths, receipt: UnitReceipt |
   const broken = brokenServiceNode(paths.state, receipt, daemonHome);
   if (broken) throw broken;
   return true;
+}
+
+/** Start the unit that an install just wrote. A start that isn't confirmed says why the service ended, or where its log is. */
+export function startNewService(paths: Pick<DaemonPaths, "state">, unit: string): void {
+  const began = Date.now();
+  try { submitSystemdUnitControl("start", unit); }
+  catch (error) {
+    if (!(error instanceof CommandFailure)) throw error;
+    throw toldStartFailure(paths, unit, began) ?? new CommandFailure(error.outcome, error.code, error.message, { target: error.target, remedy: serviceLogCommand(unit) });
+  }
 }
 
 /** Which plan reads the home: real recovery with the lock it holds and its listing under it, or the install dry run, with the

@@ -1,6 +1,6 @@
 /**
  * What `cotal daemon status` tells a person to do on macOS when no background service answers, and on Linux when the
- * service runs without its private copy of the runtime.
+ * service runs without its private copy of the runtime, or did not start and recorded why.
  *
  * The next step is chosen from two files in the daemon's own state folder: the service record and the
  * marker of a stop the person made. Those cells call the shipped choice with real files and run on
@@ -10,7 +10,7 @@
  * Run: pnpm smoke:daemon-status-hint
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,8 @@ import { EndpointRefusal } from "../daemon/endpoint.js";
 import { daemonCommandCopy } from "../daemon/guidance.js";
 import { linkedRuntimeNotice, refusedRuntimeCopy } from "../daemon/runtime-layout.js";
 import { stoppedMacDaemonFailure } from "../daemon/stopped-mac-daemon.js";
+import { readReceipt } from "../daemon/install-receipt.js";
+import { recordServiceStartFailure, recordWorkerStartup, reportedStartFailure, toldStartFailure, WorkerLaunchFailure } from "../daemon/worker-startup-report.js";
 
 const { check, finish } = createSuite();
 const root = realpathSync(mkdtempSync(join(tmpdir(), "status-hint-")));
@@ -65,6 +67,31 @@ try {
       check("running that command takes write access from others and changes nothing else", ran.status === 0 && (lstatSync(folder).mode & 0o777) === (mode & 0o755), { status: ran.status, stderr: ran.stderr, mode: lstatSync(folder).mode.toString(8) });
       check("the notice then has no command", refusedRuntimeCopy(refused(folder)) === plain + refused(folder), refusedRuntimeCopy(refused(folder)));
     }
+    const log = "inspect the service with `journalctl --user --unit ai.cotal.daemon --no-pager`", report = () => reportedStartFailure(paths, readReceipt(paths));
+    chmodSync(folder, 0o777);
+    const inside = join(folder, "program"), before = Date.now();
+    writeFileSync(inside, "", { mode: 0o600 });
+    chmodSync(inside, 0o666);
+    recordServiceStartFailure(paths, new Error(refused(folder)), home);
+    const told = report(), command = /^Run `(chmod [^`]+)`, then `([^`]+)`\.$/.exec(told?.remedy ?? "");
+    check("a service that others can change says so without a path", told?.message === "The background service did not start: other accounts can change Cotal's program files, and it only runs a program that no other account can change.", told);
+    check("the next step is one command for the whole folder, then start", command?.[2] === start, told);
+    const failed = toldStartFailure(paths, "ai.cotal.daemon", before);
+    check("the command that waited for the start fails with the same words", failed?.message === told?.message && failed?.remedy === told?.remedy && failed?.code === "OPERATION_UNKNOWN", failed);
+    check("a reason from before this start is left out", toldStartFailure(paths, "ai.cotal.daemon", Date.now() + 60_000) === undefined);
+    const closed = spawnSync("/bin/sh", ["-c", command?.[1] ?? "exit 1"], { encoding: "utf8" });
+    check("running it closes the folder and what is in it", closed.status === 0 && (lstatSync(folder).mode & 0o022) === 0 && (lstatSync(inside).mode & 0o022) === 0, closed.stderr);
+    recordServiceStartFailure(paths, new Error(refused(folder)), home);
+    check("a refused path that others can't write gets the log command", report()?.message === `The background service did not start: ${refused(folder)}.` && report()?.remedy === log, report());
+    recordServiceStartFailure(paths, absent, home);
+    check("another reason is said as it is", report()?.message === `The background service did not start: ${absent.message}.` && report()?.remedy === log, report());
+    recordWorkerStartup(paths);
+    check("a service that started leaves no reason behind", report() === undefined && !existsSync(join(home, "worker-startup.json")), report());
+    recordWorkerStartup(paths, new WorkerLaunchFailure("systemd-run exited with code 42"));
+    check("a worker that could not start keeps its words", report()?.message === "The background service could not start its worker: systemd-run exited with code 42." && report()?.remedy === log, report());
+    record(join(root, "another"), "launchd-agent");
+    recordServiceStartFailure(paths, absent, home);
+    check("another service system records nothing here", report() === undefined || !report()!.message.includes("did not start"), report());
     // The notice shows one space for two. Beside the open folder, that shorter name is a link to a third folder.
     const spaced = join(root, "two  spaces"), link = join(root, "two spaces"), file = join(root, "file"), long = join(root, ...Array<string>(5).fill("n".repeat(120)));
     for (const dir of [spaced, long]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o777); }
