@@ -13,7 +13,7 @@ import { withTimeout } from "./manager-timeout.js";
 import type { FreeSlotCause, Manager } from "./manager.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { FailedReplacement } from "./sleep.js";
-import type { ManagedAgent } from "./seat-types.js";
+import type { ManagedAgent, ManagedLaunch } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -517,8 +517,8 @@ export class SeatStop {
    *  resume inventory cannot point the removal at another file. Returns whether the file is gone. A
    *  failure is logged, never thrown, because the callers must still schedule the teardown. The kept values of its launch
    *  options go too. Nothing waits for the secret store, and the next start of this Manager removes what is left there. */
-  dropInlineSnapshot(name: string, lifecycleUid: string): boolean {
-    void forgetLaunchOptions(this.config, this.managerInstanceId, lifecycleUid)
+  dropInlineSnapshot(name: string, lifecycleUid: string, launch: Pick<ManagedLaunch, "unresolvedLaunchOptionKeys">): boolean {
+    void forgetLaunchOptions(this.config, this.managerInstanceId, lifecycleUid, !!launch.unresolvedLaunchOptionKeys?.length)
       .catch((error: unknown) => console.error(`! ${name}: its kept launch options could not be removed: ${rejectionText(error)}`));
     try {
       removeInlineSnapshot(this.config.workspaceRoot, lifecycleUid);

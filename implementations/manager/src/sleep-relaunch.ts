@@ -246,7 +246,7 @@ export async function retireFencedSleepingSeat(
       : agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, name, uid);
 
   m["turnRelay"].failSeatTurns(name, uid);
-  const snapshotSettled = !keepsLaunchFile(record.agent.launch) || m["dropInlineSnapshot"](name, uid);
+  const snapshotSettled = !keepsLaunchFile(record.agent.launch) || m["dropInlineSnapshot"](name, uid, record.agent.launch);
   removeSeatStore(config.workspaceRoot, uid);
   const target: TeardownTarget = {
     id: seatIdOf(record),

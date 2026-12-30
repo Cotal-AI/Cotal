@@ -60,7 +60,12 @@ export async function keepLaunchOptions(
     // The file comes first: it is what a later cleanup finds the entry by.
     ensureDirNoSymlink(store.workspaceRoot, ".cotal", "run", "inline");
     writeFileSync(filePath(store.workspaceRoot, instanceId, lifecycleUid, launchOptionsDigest), NOTE, { mode: 0o600, flag: "wx" });
-    await withTimeout(store.secrets.put(storeKey(instanceId, lifecycleUid), JSON.stringify({ v: 1, salt, options: text })), STORE_ANSWER_MS, "the secret store did not answer");
+    const key = storeKey(instanceId, lifecycleUid), write = store.secrets.put(key, JSON.stringify({ v: 1, salt, options: text }));
+    let late = false;
+    // Nobody reads what a store writes after the wait for it is over.
+    void write.then(() => late ? store.secrets.delete(key) : undefined).catch(() => {});
+    try { await withTimeout(write, STORE_ANSWER_MS, "the secret store did not answer"); }
+    catch (error) { late = true; throw error; }
     return { launchOptionsDigest };
   } catch (error) {
     console.error(`! ${name}: its launch options (${unresolved.join(", ")}) could not be kept, so it can't sleep: ${cause(error)}`);
@@ -133,10 +138,13 @@ export async function launchOptionsLost(store: Store, instanceId: string, { name
   return undefined;
 }
 
-/** Forget the options of an agent that ended. The file goes after the entry, so one that is left names an entry to remove. */
-export async function forgetLaunchOptions(store: Store, instanceId: string, lifecycleUid: string): Promise<void> {
+/** Forget the options of an agent that ended. `named` says that its start named some, or that nobody knows. The entry then
+ *  goes also without its file, which the agent can remove. The file goes after the entry, so one that is left names an
+ *  entry to remove. */
+export async function forgetLaunchOptions(store: Store, instanceId: string, lifecycleUid: string, named: boolean): Promise<void> {
+  if (named) await store.secrets.delete(storeKey(instanceId, lifecycleUid));
   for (const file of optionFiles(store.workspaceRoot).filter((name) => name.startsWith(filePrefix(instanceId, lifecycleUid)))) {
-    await store.secrets.delete(storeKey(instanceId, lifecycleUid));
+    if (!named) await store.secrets.delete(storeKey(instanceId, lifecycleUid));
     try { unlinkFileNoFollow(join(inlinePersonaDir(store.workspaceRoot), file)); }
     catch { throw new Error("the file that names them could not be removed"); }
   }
@@ -145,12 +153,18 @@ export async function forgetLaunchOptions(store: Store, instanceId: string, life
 /** Remove what an earlier process of this Manager left for agents that no record names any more. */
 export async function forgetLeftLaunchOptions(config: Store & Pick<ManagerConfig, "space" | "startedAtMs">, instanceId: string): Promise<void> {
   const { workspaceRoot: root, space } = config;
-  const left = optionFiles(root).filter((name) => name.includes(`.launch-options.${instanceId}.`) && statSync(join(inlinePersonaDir(root), name)).mtimeMs < config.startedAtMs);
+  const left = optionFiles(root).filter((name) => name.includes(`.launch-options.${instanceId}.`) && writtenBefore(join(inlinePersonaDir(root), name), config.startedAtMs));
   if (!left.length) return;
   const records = realDirNoSymlink(root, ".cotal", "seat-records", space), named = new Set<string>();
   // A record that can't be read ends this here: its agent may still need its options.
   for (const file of records ? readdirSync(records) : []) if (file.endsWith(".json")) named.add(readSeatRecord(root, space, file.slice(0, -".json".length))?.agent.identity.lifecycleUid ?? "");
-  for (const uid of new Set(left.map((name) => name.slice(0, name.indexOf("."))))) if (!named.has(uid)) await forgetLaunchOptions(config, instanceId, uid);
+  for (const uid of new Set(left.map((name) => name.slice(0, name.indexOf("."))))) if (!named.has(uid)) await forgetLaunchOptions(config, instanceId, uid, true);
+}
+
+/** False for a file that is gone. The error would name the path. */
+function writtenBefore(path: string, at: number): boolean {
+  try { return statSync(path).mtimeMs < at; }
+  catch { return false; }
 }
 
 function optionFiles(root: string): string[] {

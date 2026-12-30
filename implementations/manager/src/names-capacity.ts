@@ -67,7 +67,7 @@ export interface NamesCapacityDeps {
   releasedSeatPending: (agent: ManagedAgent) => boolean;
   dropSeatRecord: (agent: ManagedAgent) => void;
   failSeatTurns: (name: string, lifecycleUid: string) => void;
-  dropInlineSnapshot: (name: string, lifecycleUid: string) => boolean;
+  dropInlineSnapshot: (...args: Parameters<Manager["dropInlineSnapshot"]>) => boolean;
   trackDeprovision: (target: TeardownTarget) => void;
 }
 
@@ -323,7 +323,7 @@ export class NamesCapacity {
       // finds its snapshot.
       // Settled means the file is gone or the seat never had one. A removal that failed is left to
       // the teardown, which retries it and reports what it could not remove.
-      if (!keepsLaunchFile(a.launch) || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
+      if (!keepsLaunchFile(a.launch) || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch)) target.snapshotSettled = true;
       // The seat's harness store goes with it the same way, since nothing else removes it.
       removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
       this.deps.trackDeprovision(target);

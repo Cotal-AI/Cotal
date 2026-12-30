@@ -36,6 +36,7 @@ import { CotalEndpoint, createSpaceAuth, discardLaunchArtifacts, mintCreds, mint
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, setFullAccess, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
+import { wireRefusal } from "../src/sleep-dispatch.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
@@ -346,8 +347,8 @@ try {
   rmSync(stored(options));
   const lost = [await manager.sleep(options), await manager.sleep(options, undefined, { now: true }), await manager.sleep(options, undefined, { check: true })];
   answers.push(...lost);
-  check("i5. a running agent whose options are gone from the store isn't stopped by any kind of sleep, and each answer names them",
-    lost.every((reply) => !reply.ok && reply.code === "UNSUPPORTED" && reply.outcome === "not-executed" && (reply.error ?? "").includes(`(${names})`)) && manager["agents"].get(options)?.handle.pid === pid && roster(options)?.status === "idle", lost);
+  check("i5. a running agent whose options are gone from the store isn't stopped by any kind of sleep, and each answer names them with the code that an update takes as never",
+    lost.every((reply) => !reply.ok && wireRefusal(reply).code === "unimplemented" && reply.outcome === "not-executed" && (reply.error ?? "").includes(`(${names})`)) && manager["agents"].get(options)?.handle.pid === pid && roster(options)?.status === "idle", lost);
   writeFileSync(stored(options), entry7, { mode: 0o600 });
   const again7 = await manager.sleep(options, undefined, { now: true }), atRest = starts(options).length;
   const wakes: ControlReply[] = [];
@@ -384,6 +385,26 @@ try {
   store(secrets);
   check("i9. and it stops, with its file left for later", stoppedAnyway === true && optionFiles("store-fails").length === 1);
 
+  const removed: string[] = [];
+  let wrote = false;
+  store(Object.assign(Object.create(secrets) as typeof secrets, {
+    put: async (key: string, value: string) => { if (key.includes("launch-options")) await new Promise((done) => setTimeout(done, 6_000)); await secrets.put(key, value); wrote ||= key.includes("launch-options"); },
+    delete: async (key: string) => { if (key.includes("launch-options")) removed.push(key); await secrets.delete(key); },
+  }));
+  await start("no-options");
+  await start("late-store", kept7);
+  check("i14. what the store writes after the start stopped waiting for it doesn't stay there", await until(() => wrote && !existsSync(stored("late-store")), 10_000) === true && manager["agents"].has("late-store"));
+  removed.length = 0;
+  await manager["opStop"]({ name: "no-options", graceful: true }, "owner", true);
+  const plain = await until(() => !manager["agents"].has("no-options"), 20_000) === true && removed.length === 0;
+  store(secrets);
+  await start("no-file", kept7);
+  const written = existsSync(stored("no-file"));
+  for (const file of optionFiles("no-file")) rmSync(join(inline, file));
+  await manager["opStop"]({ name: "no-file", graceful: true }, "owner", true);
+  check("i15. the entry of an agent goes also when it removed the file for it, and an agent without options doesn't touch the store",
+    written && plain && await until(() => !existsSync(stored("no-file")), 20_000) === true, { written, plain });
+
   const lay = modeFiles(auto).length;
   await manager["opStop"]({ name: auto, graceful: true }, "owner", true);
   await until(() => !modeFiles(auto).length, 20_000);
@@ -416,7 +437,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 42;
+const EXPECTED_CHECKS = 44;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

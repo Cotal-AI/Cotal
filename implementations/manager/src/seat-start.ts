@@ -860,6 +860,7 @@ export class SeatStart {
     // The lifecycle whose inline snapshot this spawn wrote: removed by the finally unless a live seat
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
+    let unresolvedLaunchOptionKeys: string[] = [];
     let skillStoreUid: string | undefined;
     // The start record of a run that no live seat took yet.
     let unplaced: { name: string; lifecycleUid: string } | undefined;
@@ -1211,7 +1212,7 @@ export class SeatStart {
       const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
       // Keep only this known non-secret selector. Other imperative options remain opaque.
       const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
-      const unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
+      unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
       if (unresolvedLaunchOptionKeys.length) snapshotUid = lifecycleUid;
       const keptLaunch = spec && connector.supportsSleep ? await keepLaunchOptions(this.config, this.managerInstanceId, { name, lifecycleUid, connector: agent, unresolved: unresolvedLaunchOptionKeys, options: opts.launchOptions, inline: inline ? launchOptions : undefined }) : {};
       const starting: Omit<ManagedAgent, "handle"> = {
@@ -1426,7 +1427,7 @@ export class SeatStart {
       if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
-      const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);
+      const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid, { unresolvedLaunchOptionKeys });
       if (skillStoreUid) removeSeatStore(this.config.workspaceRoot, skillStoreUid);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the
       // orphan down (detached, fail-loud) so a failed spawn leaves no creds/durables behind (#159 B).

@@ -219,7 +219,8 @@ export class ManagedStaticLifecycle {
       if (!a.snapshotSettled) {
         const snapshot = inlineSnapshotPath(this.config.workspaceRoot, a.lifecycleUid);
         await attemptCleanup(failed, `file ${snapshot}`, () => removeInlineSnapshot(this.config.workspaceRoot, a.lifecycleUid));
-        void forgetLaunchOptions(this.config, this.managerInstanceId, a.lifecycleUid)
+        // Whether its start named options isn't known here.
+        void forgetLaunchOptions(this.config, this.managerInstanceId, a.lifecycleUid, true)
           .catch((error: unknown) => console.error(`! ${a.name}: its kept launch options could not be removed: ${rejectionText(error)}`));
       }
       await attemptCleanup(failed, "broker teardown", async () => {
