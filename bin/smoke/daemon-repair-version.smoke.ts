@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,8 @@ import { installedServiceRegistry, packInstalledServiceBuilds } from "./fixtures
 
 assert.equal(process.platform, "linux", "this suite requires a Linux systemd user manager");
 assert.ok(process.argv.includes("--real-systemd"), "pass --real-systemd in a disposable account with a systemd user manager");
+// systemd starts the service with the account's own home folder, whatever HOME says here.
+assert.equal(homedir(), userInfo().homedir, "run it with HOME set to the account's own home folder: under another HOME it reads a folder that the service doesn't use");
 const state = join(homedir(), ".cotal", "daemon");
 assert.ok(!existsSync(join(homedir(), ".cotal")), "run it in an account that has no Cotal yet");
 const socket = join(process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid!()}`, "cotal", "daemon.sock");
