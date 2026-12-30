@@ -817,6 +817,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   let mgr: Manager;
   const managerLimit = managerStartLimit({ root: managerRoot, space }, v["max-agents"]);
   let maxAgentsReady = false;
+  const waitingStarts = new Map<string, string | undefined>();
   try {
     // The published-binary supervisor resolves connectors from the operator manifest (seeded +
     // `ext add`ed), NOT from static imports — `bin/cotal.ts` no longer registers any. A direct
@@ -834,6 +835,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       maxSessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
       maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning, maxAgentsReady: () => maxAgentsReady,
+      waitingStarts,
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
@@ -973,7 +975,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // logged but non-fatal, so healthy agents stay up and the operator can fix it without the supervisor crash-looping.
   await startOwnAgents([
     ...roster.map((entry): OwnStart => ({
-      ref: entry.name, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
+      ref: entry.name, owner: entry.owner, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
       started: (name) => c.green(`✓ started ${c.bold(name)}`) + c.dim(` (${entry.agent})`), refused: (error) => `${entry.name}: ${error}`,
     })),
     // Pre-spawn teammates the manager owns (e.g. the demo's david/sven), so they're despawnable.
@@ -984,7 +986,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     // Declarative manifest boot (`cotal up -f` / `spawn -f`): materialize each resolved agent's
     // transient persona, then spawn it with its resolved ACLs/identity. Its declared name is never numbered.
     ...(launchSpec?.agents ?? []).map((agent) => teamStart(managerRoot, launchSpec!, agent, (opts, hooks) => mgr.startAgent(opts, undefined, hooks))),
-  ], (name) => mgr.waitForPresence(name));
+  ], (name) => mgr.waitForPresence(name), undefined, waitingStarts);
   await new Promise<void>(() => {});
 }
 
