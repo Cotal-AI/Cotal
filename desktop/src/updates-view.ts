@@ -142,6 +142,8 @@ function installerView(input: UpdateInput, view: Pick<UpdateView, "policy" | "pr
   };
 }
 
+const REOPEN = "Quit and open this app again to use the new version.";
+
 export function updateView(input: UpdateInput): UpdateView {
   const { updates, facts, service, busy } = input;
   const { app, receipt, stopped, checking, auto, finished, noService, dismissed, result } = updates;
@@ -178,7 +180,7 @@ export function updateView(input: UpdateInput): UpdateView {
       && (app.phase === "unsupported" && !newerVersion(app.version, receipt.target)
         || app.phase === "ready" && app.version === receipt.target)
       && (status ? status.version === receipt.target : service.phase === "not-set-up" && !unsureOf(service) || service.phase === "stopped") && newerVersion(receipt.target, facts.version ?? "")) {
-    const text = `${appliedUpdateSummary(receipt, facts.version, status, auto, true, facts.platform)} Quit and open this app again to use the new version.`;
+    const text = `${appliedUpdateSummary(receipt, facts.version, status, auto, true, facts.platform)} ${REOPEN}`;
     return { policy, summary: text, state: "reopen-app", ended: { text, problem: false } };
   }
 
@@ -205,7 +207,9 @@ export function updateView(input: UpdateInput): UpdateView {
   const refused = action !== undefined && (updateStillClosing(receipt) || updateStoppedPartway(receipt) && app.phase !== "failed" || (inUse || tookBack(receipt, app)) && !found) || inUse && ["idle", "checking"].includes(app.phase);
   const refusal = !linux && !progress && refused ? said : undefined;
   const moved = stuck && input.moveFailure ? `${app.version ? `Cotal ${app.version} is available. ` : ""}${input.moveFailure.text}` : undefined;
-  const plain = `${updates.failed ? `${appUpdateFailure(updates.failed)} ` : ""}${appUpdateSummary(app, auto, facts.platform)}`;
+  // The package is in place as soon as the updater says so, and this window keeps running the version before until it is opened again.
+  const reopen = linux && app.phase === "ready" && app.installPause !== "paused" && app.installPause !== "running" && newerVersion(app.version, facts.version ?? "") ? ` ${REOPEN}` : "";
+  const plain = `${updates.failed ? `${appUpdateFailure(updates.failed)} ` : ""}${appUpdateSummary(app, auto, facts.platform)}${reopen}`;
   const summary = updates.retrying ? RETRYING : updates.unconfirmed ?? (checking ? "Checking for updates…" : putting ?? refusal ?? moved ?? plain);
   // A failure that names no version, such as a check that couldn't run, doesn't explain why the install before it failed. Neither does
   // any later one where that install stopped because an agent was using the files.
