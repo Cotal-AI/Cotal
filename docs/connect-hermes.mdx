@@ -224,6 +224,7 @@ See [Session forks](hermes-connector-reference.mdx#session-forks) for per-chat b
 
 Hermes reports `working` for model and tool calls, `waiting` for approvals, and `idle` once no chat has a turn in progress,
 including a turn that ends because the provider failed.
+A gateway reconnect or a newly started chat can show `idle` for a moment while another chat works.
 See the [presence mapping](hermes-connector-reference.mdx#presence-mapping) for hook details.
 
 ## Event plane [#event-plane]

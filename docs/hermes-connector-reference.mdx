@@ -168,7 +168,7 @@ The hooks map Hermes's lifecycle onto presence: `pre_llm_call` and `pre_tool_cal
 `pre_approval_request` writes `waiting` and `post_approval_response` writes `working` again.
 Hermes runs several chats at once and the seat has one status, so `post_llm_call` and
 `on_session_end` write `idle` only when the gateway has no Cotal message or turn in progress. A run
-Hermes gives up on, as when the provider refuses the request, fires neither, so a seat still
+Hermes gives up on, as when the provider refuses the request, mostly fires neither, so a seat still
 `working` or `waiting` when the gateway has none in progress also writes `idle`. `gateway_startup`
 and `on_session_start` write `idle` too. None of these writes ends a workflow step, which ends with
 [its own turn](#workflow-steps).
@@ -197,6 +197,9 @@ called. It yields `blocked`, with the reason, in these cases:
 - Hermes reported that the turn failed
 - Hermes ended the turn without asking the model
 - the gateway went away before it reported the end
+
+An `ask` that the agent has not answered stays open after a successful turn, until it is answered or
+its deadline passes.
 
 ## Event plane
 
