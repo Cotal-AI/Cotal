@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { findMesh, shellPath } from "@cotal-ai/workspace";
+import type { ManagerAsker } from "@cotal-ai/workspace/control";
 import { isValidSemver } from "../seed/paths.js";
 import { compareSemver } from "../seed/reconcile.js";
 import { controllerStackRecorded } from "./stack-down.js";
@@ -99,6 +101,30 @@ export function uncheckedAgentsLine(manager: StayingManager): string {
  *  is why it could not even be asked, such as a sign-in that failed. */
 export function silentManagerLine(manager: LocalManager, failure?: string): string {
   return `The agent host for ${manager.space} ${failure === undefined ? "did not answer" : `could not be asked (${failure})`} when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
+}
+
+/** Whether this sign-in may move the Manager. `unknown`: no definite answer came. */
+export type MoveRight = "may" | "denied" | "unknown";
+
+/** Ask whether this sign-in may move the Manager. In a space with sign-in the move needs the `admin` scope, and the
+ *  broker alone can tell. So the update asks to take back a move that nobody began: that changes nothing, and it is
+ *  refused where the move itself would be. Any other answer of the Manager shows that the request reached it. */
+export async function moveRight(ask: ManagerAsker["ask"]): Promise<MoveRight> {
+  const reply = await ask("abortPreservation", { attemptId: randomUUID() }, 10_000).catch(() => undefined);
+  if (reply?.ok === false && reply.code === "permission-denied") return "denied";
+  return reply?.ok === true || reply?.answered === true ? "may" : "unknown";
+}
+
+/** What a person reads when their sign-in may not move the Manager, or when that could not be checked. No agent was put
+ *  to sleep for it. After `cotal update --self` the Manager still starts agents. */
+export function noMoveLines(manager: StayingManager, right: Exclude<MoveRight, "may">, startsAgents: boolean): string[] {
+  const stay = legacyStayLine(manager.space, manager.oldVersion);
+  if (right === "unknown") return [`${stay} It did not answer when the update asked whether it may move it, so the update changed nothing there. Run \`cotal update\` again.`];
+  return [
+    `${stay} Moving it needs the \`admin\` scope in this space, which your grant does not have. Its agents keep working${startsAgents ? "" : ", but no new agent can start there until it restarts"}.`,
+    "To finish the update, whoever runs this space stores your grant again with `cotal auth grant` and `admin` added to its `--scope`. That replaces the whole grant, so they name its other fields as `cotal auth grants` shows them. Then run `cotal update` again.",
+    `To restart it instead, which ends its agents: ${restartStep(manager, manager.stack)}`,
+  ];
 }
 
 /** The agents that run on the Manager, by name. */

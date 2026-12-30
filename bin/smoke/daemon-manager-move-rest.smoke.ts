@@ -2,12 +2,13 @@
  *  The Manager and its agents are a model here. The mover, the rest and the wake are the real ones. */
 import assertBase from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { REST_RECORD, type RestDeps } from "@cotal-ai/cli/update-rest";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { localProcessPath, seatRecordPath } from "@cotal-ai/workspace";
-import { sharedConnection, type OpenConnection } from "@cotal-ai/workspace/control";
+import { managerAsker, sharedConnection, type OpenConnection } from "@cotal-ai/workspace/control";
 import { createIdleMover, type MoverDeps } from "../daemon/manager-move.js";
 import { moveNote } from "../daemon/manager-move-note.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
@@ -322,5 +323,38 @@ for (const [ending, launch] of [["succeeds", undefined], ["fails", () => false]]
   assert.equal(f.states(), "running running");
   console.log("PASS R12 a record that cannot be read shows in status, and nobody sleeps or is reported awake until it is gone");
   f.close();
+}
+{
+  // A broker that only counts who connects. The instance id names no Manager, so each question ends after its connect.
+  const open = new Set<Socket>();
+  let connects = 0, signIns = 0, refuses = false;
+  const broker = createServer((socket) => {
+    connects++;
+    open.add(socket);
+    socket.on("close", () => open.delete(socket)).on("error", () => {});
+    socket.on("data", (data) => { if (data.includes("PING")) socket.write("PONG\r\n"); });
+    socket.write(`INFO ${JSON.stringify({ server_id: "stand-in", version: "2.15.1", proto: 1, headers: true, max_payload: 1_048_576 })}\r\n`);
+  });
+  await new Promise<void>((listening) => broker.listen(0, "127.0.0.1", listening));
+  const server = `nats://127.0.0.1:${(broker.address() as AddressInfo).port}`, now = Date.now;
+  const signIn = async () => { signIns++; if (refuses) throw new Error("no sign-in"); return { space: "demo", server, auth: {} }; };
+  const { ask, end } = managerAsker({ versionSkew: (text) => text, roster: async () => [] }, { instanceId: "inst" }, signIn);
+  const asks = () => Promise.all(["first", "second", "third"].map((name) => ask("sleep", { name, check: true }, 200)));
+  const settled = async (count: number) => { for (let i = 0; i < 100 && open.size !== count; i++) await new Promise((done) => setTimeout(done, 20)); return open.size; };
+  try {
+    assert.equal((await asks()).some(({ ok }) => ok), false);
+    await asks();
+    assert.deepEqual([signIns, connects], [1, 1], "the checks of all agents go over one connection");
+    Date.now = () => now() + 130_000;
+    await asks();
+    assert.deepEqual([signIns, connects, await settled(1)], [2, 2, 1], "a renewed sign-in opens its own connection and closes the one before");
+    Date.now = () => now() + 260_000;
+    refuses = true;
+    await asks();
+    assert.deepEqual([signIns, connects], [3, 2], "the present sign-in is used on when it cannot be renewed");
+    end();
+    assert.equal(await settled(0), 0);
+  } finally { Date.now = now; for (const socket of open) socket.destroy(); broker.close(); }
+  console.log("PASS R13 the questions about many agents use up one connect for each sign-in");
 }
 emitSentinel({ passed: counted.cells(), failed: 0 });

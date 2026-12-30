@@ -38,7 +38,7 @@ import {
   type ControlTarget,
   type ServiceAdapterPreservedStop,
 } from "@cotal-ai/workspace";
-import { askManager, type ManagerReply } from "@cotal-ai/workspace/control";
+import { askManager, managerAsker, type ManagerAsker, type ManagerReply } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
@@ -55,7 +55,7 @@ import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
 import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
-import { finishLaterLines, listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
+import { finishLaterLines, listedAgents, managerStack, moveRight, noMoveLines, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
@@ -94,6 +94,10 @@ function askerFor(manager: OwnUpdateManager, first: ControlTarget, pin: Paramete
   };
 }
 
+/** Ask this Manager about many agents, over one connection. */
+const askerOver = (manager: OwnUpdateManager, first: ControlTarget): ManagerAsker =>
+  managerAsker(cliControl, { instanceId: manager.instanceId }, () => signIn(manager), first);
+
 const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 /** The wait for busy agents. A person at a terminal can end it with Ctrl-C. */
@@ -114,7 +118,7 @@ function waitForAgents(): { watched: boolean; pause: (ms: number) => Promise<boo
 
 /** Put the running agents of a Manager to sleep, so that it can move, and check the sleeps an earlier update left.
  *  Undefined when all sleep, else what a person reads. */
-async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManager, agents: ListedAgents, ask: AskManager, out: (line: string) => void): Promise<string[] | undefined> {
+async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManager, agents: ListedAgents, { ask, end }: ManagerAsker, out: (line: string) => void): Promise<string[] | undefined> {
   // Nobody is put to sleep for a move that is refused.
   if (agents.running.length > 0 && await cutoverRefusal(cut) !== undefined) return runningAgentsLines(staying, agents.running);
   const wait = waitForAgents();
@@ -125,14 +129,15 @@ async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManag
     });
     if (rest.kind === "asleep") return undefined;
     return rest.kind === "older" ? runningAgentsLines(staying, agents.running) : restStayLines(staying, rest, readRestRecord(staying));
-  } finally { wait.close(); }
+  } finally { wait.close(); end(); }
 }
 
 /** Wake what an update put to sleep on this Manager, which has its new version now. True when every agent is awake. */
 async function wakeOnNewVersion(manager: OwnUpdateManager, targetVersion: string, out: (line: string) => void, sleepStart?: WakeDeps["sleepStart"]): Promise<boolean> {
   const host: RestHost = { space: manager.space, root: manager.root, targetVersion };
   if (!readRestRecord(host)) return true;
-  const woken = await wakeRested(host, { ask: askerFor(manager, await signIn(manager), { instanceId: manager.instanceId }), pause, ...(sleepStart ? { sleepStart } : {}) });
+  const { ask, end } = askerOver(manager, await signIn(manager));
+  const woken = await wakeRested(host, { ask, pause, ...(sleepStart ? { sleepStart } : {}) }).finally(end);
   for (const line of wokenLines(manager.space, woken)) out(line);
   return woken.asleep.length === 0;
 }
@@ -675,11 +680,14 @@ export async function cutoverLocalLegacyManagers(
       seededViaReconcile: true,
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
+    // No agent sleeps for a move before the Manager's own answer shows that this sign-in may make it.
+    const right = agents && (rest || agents.running.length === 0) ? await moveRight(ask) : "may";
     // The Manager is asked to prepare its move only when no agent runs on it any more.
     let left: string[] | undefined;
-    if (agents && !rest && agents.running.length > 0) left = [...finishLaterLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
+    if (right !== "may") left = [...noMoveLines(staying, right, !rest), ...restingLines(readRestRecord(manager), manager.root)];
+    else if (agents && !rest && agents.running.length > 0) left = [...finishLaterLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
     else if (agents && (agents.running.length > 0 || readRestRecord(manager))) {
-      left = await restForMove(cut(agents.ended), staying, agents, ask, out);
+      left = await restForMove(cut(agents.ended), staying, agents, askerOver(manager, controlTarget), out);
       if (!left) agents = await list();
     }
     if (!agents || left) {

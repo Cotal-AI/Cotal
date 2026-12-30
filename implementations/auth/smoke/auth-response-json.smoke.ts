@@ -26,6 +26,8 @@ process.chdir(root);
 let status = 200, answer = "{}";
 let redirectTo: string | undefined, elsewhereHits = 0;
 let exchangeRedirect: { status: number; to: string } | undefined, exchangeHits = 0;
+/** The requests whose connection the sender keeps for its next one. */
+const kept = new Set<string | undefined>();
 let retireRedirect: { status: number; to: string } | undefined, retireHits = 0, retiringUid = "";
 const second = { hits: 0, methods: [] as string[], bytes: [] as number[], withProof: 0, withLifecycle: 0 };
 const secondServer = createServer(async (req, res) => {
@@ -37,6 +39,7 @@ const secondServer = createServer(async (req, res) => {
 });
 const server = createServer(async (req, res) => {
   let raw = ""; for await (const chunk of req) raw += chunk;
+  if (req.headers.connection !== "close") kept.add(req.url);
   if (req.url === "/elsewhere") { elsewhereHits++; res.writeHead(404).end(); return; }
   if (req.url === "/interactive-lifecycle/retire") {
     retireHits++;
@@ -104,6 +107,7 @@ try {
     set(200, { token: "fixture-bearer" });
     assert.deepEqual(await credentials(), { bearer: "fixture-bearer", sentinelCreds: local ? callout.sentinelCreds : "fixture-remote-sentinel" }, `${face} preserves valid credentials`);
     set(200, {}); await assert.rejects(credentials(), /returned no token/, `${face} keeps the valid JSON token check`);
+    if (local) assert.equal(kept.has("/exchange"), false, "a local sign-in keeps no connection that the service could close before the next one");
     for (const code of [200, 403]) {
       set(code, "<html>private gateway text</html>");
       await assert.rejects(credentials(), decodeFailure(code, local ? "auth service.s exchange" : "the exchange"), `${face} reports unreadable JSON with face and status`);
@@ -130,6 +134,7 @@ try {
     const listed = { instanceId: "abcdefghijklmnopqrstuvwxyz01234", placement: "remote", state: "candidate" };
     set(200, { v: 1, owner, complete: true, instances: [listed] });
     assert.deepEqual(await list(), [listed], `${face} returns the listed managers`);
+    if (local) assert.equal([...kept].some((url) => url?.endsWith("/manager-instances")), false, `${face} keeps no connection either`);
     redirectTo = `${origin}/elsewhere`; elsewhereHits = 0;
     await assert.rejects(list(), (error: unknown) => error instanceof Error && /answered 307 with redirect Location .*elsewhere.* redirects are refused/.test(error.message) && (error as { code?: string }).code === "refused", `${face} refuses a redirect by name`);
     assert.equal(elsewhereHits, 0, `${face} sends nothing to the redirect's target`);

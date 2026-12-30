@@ -9,7 +9,7 @@ import { daemonManagerRoot, homeCotalDir, localProcessPath, stackJournalPath } f
 import type { ManagerReply } from "@cotal-ai/workspace/control";
 import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
 import { updateServices } from "../src/commands/update-services.js";
-import { managerStack, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
+import { managerStack, moveRight, noMoveLines, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
 
 const counted = countedAssert(nodeAssert);
@@ -426,6 +426,22 @@ try {
     assert.match(silentManagerLine(at, "the sign-in was refused"), /^The agent host for lab could not be asked \(the sign-in was refused\) when the update came to it, so it stays on its earlier version\./);
     assert.match(silentManagerLine(at), /^The agent host for lab did not answer when the update came to it,/);
     check("a sign-in that failed is not reported as silence");
+    const asked: string[] = [], answering = (reply: ManagerReply | Error) => async (command: string): Promise<ManagerReply> => { asked.push(command); if (reply instanceof Error) throw reply; return reply; };
+    assert.equal(await moveRight(answering({ ok: false, error: "refused by the broker", code: "permission-denied" })), "denied");
+    assert.equal(await moveRight(answering({ ok: false, error: "the current grant does not carry admin", code: "permission-denied", answered: true })), "denied");
+    assert.equal(await moveRight(answering({ ok: false, error: "preservation attempt 1 is not the active manager attempt", answered: true })), "may");
+    check("the Manager's own answer shows whether this sign-in may move it");
+    assert.equal(await moveRight(answering({ ok: false, error: "no manager answered", code: "deadline-exceeded", unanswered: true })), "unknown");
+    assert.equal(await moveRight(answering({ ok: false, error: "the broker refused all 4 attempts", unanswered: false })), "unknown");
+    assert.equal(await moveRight(answering(new Error("no answer"))), "unknown");
+    assert.deepEqual(new Set(asked), new Set(["abortPreservation"]));
+    check("a request that got no answer from the Manager is not taken for a yes");
+    const staying: StayingManager = { ...at, oldVersion: "0.253.0", stack: "recorded", localKey: false, packaged: false };
+    const denied = noMoveLines(staying, "denied", false);
+    assert.match(denied[0]!, /^The agent host for lab stays on 0\.253\.0\. Moving it needs the `admin` scope in this space, which your grant does not have\./);
+    assert.match(denied[1]!, /`admin` added to its `--scope`\. That replaces the whole grant, .* Then run `cotal update` again\.$/);
+    assert.deepEqual(noMoveLines(staying, "unknown", false), ["The agent host for lab stays on 0.253.0. It did not answer when the update asked whether it may move it, so the update changed nothing there. Run `cotal update` again."]);
+    check("a missing scope and a check without an answer read differently");
   }
   {
     process.env.COTAL_HOME = join(folder, "home");

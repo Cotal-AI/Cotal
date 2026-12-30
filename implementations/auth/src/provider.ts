@@ -370,7 +370,9 @@ export const cotalAuthProvider: AuthProvider = {
       res = await fetch(`${info.url}/exchange`, {
         method: "POST",
         redirect: "manual",
-        headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
+        // The service closes an idle connection after five seconds. A process that was busy meanwhile has not seen
+        // that, and a request it sends on that connection fails.
+        headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}`, connection: "close" },
         body: exchangeBody(idpJwt, request),
         signal: AbortSignal.timeout(15_000),
       });
@@ -432,6 +434,7 @@ export const cotalAuthProvider: AuthProvider = {
         throw credentialFailure("unavailable", `the user-auth service for space "${space}" is not running - restart it with \`cotal up\``);
       url = `${info.url}/manager-instances`;
       headers.authorization = `Bearer ${info.cap}`;
+      headers.connection = "close"; // As for the exchange above.
     }
     const idpToken = await fetchIdpJwt(idpUrl, session.token);
     let res: Response;

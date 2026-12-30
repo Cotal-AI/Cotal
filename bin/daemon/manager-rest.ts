@@ -5,14 +5,12 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { readRestRecord, restAgents, wakeRested, type Holder, type RestDeps, type RestHost } from "@cotal-ai/cli/update-rest";
-import { resolveControlTarget, seatRecordPath, type ControlTarget } from "@cotal-ai/workspace";
-import { askManager, sharedConnection, type SharedConnection } from "@cotal-ai/workspace/control";
+import { resolveControlTarget, seatRecordPath } from "@cotal-ai/workspace";
+import { managerAsker, type ManagerAsker } from "@cotal-ai/workspace/control";
 import type { Live } from "./manager.js";
 import type { MoverDeps, QuietPeriod } from "./manager-move.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 
-/** How long one sign-in is used. It lasts five minutes. */
-const SIGN_IN_USED_MS = 120_000;
 const LIST_MS = 20_000;
 /** The time between two looks at agents that are all idle. */
 const SETTLE_LOOK_MS = 20_000;
@@ -30,51 +28,19 @@ const AFTER_FAILED_MOVE_MS = 3_600_000;
 const NOTE_MS = AGAIN_MS + 90_000;
 const NAMED_REASONS = 3;
 
-/** The requests of one rest or one wake. `end` closes their connection. */
-export interface ManagerAsker {
-  readonly ask: RestDeps["ask"];
-  readonly end: () => void;
-}
-
 /** How the service talks to a hosted Manager about its agents. */
 export interface RestPorts {
+  /** The requests of one rest or one wake. */
   readonly asker: (space: string, instanceId: string) => ManagerAsker;
   readonly reopens: RestDeps["reopens"];
 }
 
-interface SignIn {
-  readonly at: number;
-  readonly target: Promise<ControlTarget>;
-  readonly connection: SharedConnection;
-  inUse: number;
-}
-
-/** Asks one hosted Manager as the account this service is signed in with. A space admits 60 connects a minute from that
- *  account's CLI, which the person uses as well, so the requests about many agents go over one connection. */
+/** Asks one hosted Manager as the account this service is signed in with. */
 export function hostedAsker(home: string): RestPorts["asker"] {
   return (space, instanceId) => {
-    let current: SignIn | undefined;
-    /** A connection closes once its last request has its answer. */
-    const end = (): void => {
-      const last = current;
-      current = undefined;
-      if (last?.inUse === 0) void last.connection.close().catch(() => {});
-    };
-    return { end, ask: (command, args, timeoutMs) => withIdpSessionDir(home, async () => {
-      if (current && Date.now() - current.at >= SIGN_IN_USED_MS) end();
-      const signIn = current ??= {
-        at: Date.now(), connection: sharedConnection(), inUse: 0,
-        target: resolveControlTarget({ space }, "control-caller-admin", instanceId, { onRefusal: "throw", readOnly: true }),
-      };
-      signIn.inUse++;
-      try {
-        const { server, auth } = await signIn.target.catch((error: unknown) => { if (current === signIn) current = undefined; throw error; });
-        return await askManager({ versionSkew: text => text, roster: async () => [] }, space, server, command, args, auth, auth.bearer ? "owner" : "any", timeoutMs, { instanceId, connection: signIn.connection });
-      } finally {
-        signIn.inUse--;
-        if (current !== signIn && signIn.inUse === 0) void signIn.connection.close().catch(() => {});
-      }
-    }) };
+    const { ask, end } = managerAsker({ versionSkew: text => text, roster: async () => [] }, { instanceId },
+      () => resolveControlTarget({ space }, "control-caller-admin", instanceId, { onRefusal: "throw", readOnly: true }));
+    return { end, ask: (command, args, timeoutMs) => withIdpSessionDir(home, () => ask(command, args, timeoutMs)) };
   };
 }
 
