@@ -191,7 +191,7 @@ try {
   assert.ok(away.ok, away.error);
   await turn("far-dozer", far, "TURN_FAR_AWAY");
   const unfound = await owner.sleep("far-dozer");
-  check("an agent whose conversation a wake would not find keeps running", !unfound.ok && unfound.outcome === "not-executed" && /could not verify its saved conversation file/.test(unfound.error ?? "")
+  check("an agent whose conversation a wake would not find keeps running", !unfound.ok && unfound.outcome === "not-executed" && /more than 200 characters/.test(unfound.error ?? "")
     && owner["agents"].get("far-dozer")?.handle.status() === "running", unfound);
 
   // Without Claude Code's screen there are no hooks: a turn is over when the agent is idle and its text is in the log.
