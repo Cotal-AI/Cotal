@@ -1,12 +1,12 @@
 name: Signed-in Linux update between two releases (trial)
 on:
   push:
-    branches: ['lane/probe-signed-in-update']
+    branches: ['lane/probe-released-fedora-2500']
 permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
-  VERSION: '0.249.1'
+  VERSION: '0.249.2'
 jobs:
   fedora:
     runs-on: ubuntu-24.04
@@ -71,7 +71,7 @@ jobs:
       - name: The trial
         timeout-minutes: 45
         run: |
-          sudo podman exec --user "$USER" --workdir "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/trial.env" trial node --import tsx probe/released-onboarding.mjs codex 0.249.1 fedora signed-in-update
+          sudo podman exec --user "$USER" --workdir "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/trial.env" trial node --import tsx probe/released-onboarding.mjs codex 0.249.2 fedora signed-in-update
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
