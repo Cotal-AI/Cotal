@@ -156,6 +156,15 @@ const openCodeFixture: Connector = { ...fixture, name: "opencode", buildLaunch(o
   return fixtureSpec;
 } };
 registry.register(openCodeFixture);
+/** Claude Code as the Manager knows it: its launch names the session before the program starts. */
+const claudeFixture: Connector = { ...fixture, name: "claude", buildLaunch(opts) {
+  const spec = fixture.buildLaunch(opts) as LaunchSpec;
+  if (!opts.validateOnly) {
+    const { session } = JSON.parse(spec.env!.FIXTURE_LAUNCH!) as { session: string };
+    writeFileSync(spec.sessionStatePath!, JSON.stringify({ version: 1, sessionId: session, status: "running" }));
+  }
+  return spec;
+} };
 const noReopen: Connector = { ...fixture, name: "no-reopen-fixture", supportsSessionReopen: false };
 registry.register(noReopen);
 const noScope: RuntimeProvider = { kind: "runtime", name: unscopedRuntime, available: () => true, create: () => {

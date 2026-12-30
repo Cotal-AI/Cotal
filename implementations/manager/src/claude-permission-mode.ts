@@ -40,7 +40,7 @@ export function readClaudePermissionMode(root: string, entry: ManagerResumeAgent
   if (!existsSync(path)) throw new Error(`imperative launch options have no non-secret durable source (${PERMISSION_MODE})`);
   let saved: Record<string, unknown> | null = null;
   try {
-    if (realDirNoSymlink(root, ".cotal", "run", "inline")) saved = JSON.parse(readOwnedPrivateFile(path) ?? "null") as typeof saved;
+    if (realDirNoSymlink(root, ".cotal", "run", "inline")) saved = JSON.parse(readOwnedPrivateFile(path) ?? "null") as Record<string, unknown> | null;
   } catch { /* refused below */ }
   if (saved?.version !== 1 || saved.lifecycleUid !== lifecycleUid || !MODES.includes(saved.permissionMode)) throw new Error(`the ${PERMISSION_MODE} this agent was started with could not be read`);
   return { [PERMISSION_MODE]: saved.permissionMode };
