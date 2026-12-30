@@ -8,13 +8,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { PassThrough, Readable } from "node:stream";
-import { listIdpAccounts, loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
+import { listIdpAccounts, loadIdpSession, saveIdpSession, signedInMachineAccounts } from "@cotal-ai/auth";
 import { registry } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { acquireLock, meshFile, recordMesh, spaceKey, spaceSegment, workspaceSecretStore, type ConversationSignOut } from "@cotal-ai/workspace";
 import { logoutReviewViaDaemon, logoutViaDaemon, queryDaemon } from "../daemon/client.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
+import { accountComputerId, accountRecordDir } from "../daemon/account-identity.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import type { DaemonStatus, LogoutReview } from "../daemon/protocol.js";
 import { logoutOutcome } from "../../desktop/src/logout-review.js";
@@ -88,7 +89,7 @@ function fixture() {
     if (onFrame) frames.forEach(onFrame);
     return frames.at(-1)! as {
       ok: boolean;
-      result?: { outcome?: string; damagedSession?: string; account?: { unread?: string }; signInFile?: { kind: string; digest?: string; names?: string[] }; serverRevoked?: boolean; disconnectedSpaces?: string[]; unconfirmedSpaces?: string[]; removedRegistrations?: string[]; localLoginCleared?: boolean; conversationCheck?: "unavailable" };
+      result?: { outcome?: string; damagedSession?: string; account?: { unread?: string }; signInFile?: { kind: string; digest?: string; names?: string[] }; serverRevoked?: boolean; disconnectedSpaces?: string[]; unconfirmedSpaces?: string[]; removedRegistrations?: string[]; localLoginCleared?: boolean; conversationCheck?: "unavailable"; computerRecord?: string };
       error?: { code?: string; message?: string; review?: LogoutReview; detail?: { file?: string; fix?: string; stateChanged?: boolean; disconnectedSpaces?: string[]; signInFile?: { kind: string; digest?: string; names?: string[] }; damagedSessionKept?: boolean } };
     };
   }
@@ -404,7 +405,7 @@ try {
   });
 
   await check("damaged-manager-record", async f => {
-    const dir = f.space("own-damaged", f.idp, own);
+    const dir = f.space("own-damaged", f.idp, own), computer = damagedRecord(f);
     const damaged = join(dir, "manager-cleanup.json");
     writeFileSync(damaged, "{damaged", { mode: 0o600 });
     const daemon = await f.start();
@@ -413,8 +414,10 @@ try {
       assert.equal(reply.ok, false, "normal sign-out must refuse this damaged record");
       assert.equal(reply.error?.detail?.file, "daemon", `expected actionable Manager refusal, got ${reply.error?.code}: ${reply.error?.message}`);
       assert.equal(reply.error?.detail?.fix, "damaged");
-      expectLocalSignout(await f.request(localOnly));
+      const ended = await f.request(localOnly);
+      expectLocalSignout(ended);
       assert.equal(loadIdpSession(f.home, f.idp), undefined);
+      assert.deepEqual([ended.result?.computerRecord, computer()], [undefined, [damagedBytes, undefined]], "signing out on this computer only leaves a damaged computer record");
     } finally { await daemon.close(); }
   });
 
@@ -574,6 +577,13 @@ try {
     writeFileSync(cleanup, JSON.stringify({ version: 1, space, provider: "cotal", root: store.root, storeIdentity: store, instanceId: "k".repeat(26), phase: "hosted" }), { mode: 0o600 });
     return () => existsSync(cleanup) || existsSync(meshFile(space));
   }
+  /** Damages this computer's record of the account, and reads what is left of it. */
+  function damagedRecord(f: Fixture) {
+    const account = signedInMachineAccounts(f.home).find(item => item.idpUrl === f.idp)!, file = join(accountRecordDir(f.home, account), "computer.json"), aside = `${file}.set-aside`;
+    accountComputerId(f.home, account);
+    writeFileSync(file, damagedBytes);
+    return () => [file, aside].map(path => existsSync(path) ? readFileSync(path, "utf8") : undefined);
+  }
   /** Signs out of an account whose own server confirms it, with one space whose server answers as given. */
   async function withSpace(f: Fixture, space: string, answers: (req: IncomingMessage, res: ServerResponse) => void) {
     answer = status(200);
@@ -586,7 +596,7 @@ try {
       assert.deepEqual([reply.result?.disconnectedSpaces, withdrawals], [[space], 1], "the space's server is asked once");
       assert.equal(loadIdpSession(f.home, f.idp), undefined);
       assert(!stays(), "nothing of the space stays here");
-      return { took, unconfirmed: reply.result?.unconfirmedSpaces };
+      return { took, unconfirmed: reply.result?.unconfirmedSpaces, record: reply.result?.computerRecord };
     } finally { await daemon.close(); }
   }
   await check("server-gone", async f => { await endsHere(f, "http://127.0.0.1:1/api/auth"); });
@@ -657,6 +667,30 @@ try {
     assert.deepEqual([reply.result?.disconnectedSpaces, reply.result?.unconfirmedSpaces, withdrawals], [["gone-space"], ["gone-space"], 0]);
     assert(!stays(), "nothing of the space stays here");
   });
+  await check("a-damaged-computer-record-goes-with-the-sign-in", async f => {
+    const read = damagedRecord(f), reply = await endsHere(f);
+    assert.deepEqual([reply.result?.computerRecord, read()], ["set-aside", [undefined, damagedBytes]]);
+  }, 1);
+  await check("a-damaged-computer-record-stays-while-a-space-may-still-list-the-manager", async f => {
+    const read = damagedRecord(f), { unconfirmed, record } = await withSpace(f, "refusing-space", status(503));
+    assert.deepEqual([unconfirmed, record, read()], [["refusing-space"], "kept", [damagedBytes, undefined]]);
+  }, 1);
+  await check("a-damaged-computer-record-stays-with-the-sign-in", async f => {
+    const read = damagedRecord(f);
+    answer = status(503);
+    const daemon = await f.start();
+    try {
+      const reply = await logoutViaDaemon({ paths: f.paths, idp: f.idp });
+      assert.equal(!reply.ok && reply.code, "OPERATION_UNKNOWN");
+      assert.deepEqual([loadIdpSession(f.home, f.idp), read()], [own, [damagedBytes, undefined]]);
+    } finally { await daemon.close(); }
+  }, 1);
+  await check("a-stopped-service-moves-a-damaged-computer-record-too", async f => {
+    const read = damagedRecord(f);
+    answer = status(200);
+    const reply = await f.request(signOut);
+    assert.deepEqual([reply.ok, reply.result?.serverRevoked, reply.result?.computerRecord, read()], [true, true, "set-aside", [undefined, damagedBytes]], `${reply.error?.code}: ${reply.error?.message}`);
+  }, 1);
   await check("a-stopped-service-ends-it-too", async f => {
     answer = status(503);
     const reply = await f.request(signOut);
@@ -696,7 +730,7 @@ try {
       await listed(undefined, "and it stays away");
     } finally { await daemon.close(); }
   }, 1);
-  assert.equal(passed + failed, process.argv.includes("--connected") ? 43 : 41, "every case ran");
+  assert.equal(passed + failed, process.argv.includes("--connected") ? 47 : 45, "every case ran");
 } finally {
   provider.closeAllConnections();
   await new Promise<void>(resolve => provider.close(() => resolve()));

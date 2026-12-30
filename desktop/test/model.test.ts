@@ -25,6 +25,16 @@ test("a sign-out that the account's server didn't confirm says so first, and wha
   assert.equal(conversationLogoutNotice({ serverRevoked: false, unconfirmedSpaces: ["acme", "team"] }, "127.0.0.1:4780", space => labels[space]!), `${said} The spaces Acme Inc. and Team didn't confirm it either, so they may still list this computer.`);
 });
 
+test("a sign-out says what happened to a computer record that Cotal couldn't read", () => {
+  const anew = "Cotal couldn't read this computer's record for this account. The account may still list this computer. If you sign in again, it's listed as a new one. You can remove the old one on the Computers page.";
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, computerRecord: "set-aside" }, "Cotal Cloud"), `You're signed out. ${anew}`);
+  assert.equal(conversationLogoutNotice({ serverRevoked: false, computerRecord: "set-aside" }, "127.0.0.1:4780", undefined, { address: "http://127.0.0.1:4780" }),
+    `You're signed out on this computer. 127.0.0.1:4780 didn't confirm it, so this sign-in may stay valid there until it expires. ${anew} To sign in there again, choose Add account in Settings and enter http://127.0.0.1:4780.`);
+  assert.match(conversationLogoutNotice({ serverRevoked: true, computerRecord: "kept" }, "Cotal Cloud"), /^You're signed out\. .* it's still there\./);
+  assert.match(conversationLogoutNotice({ serverRevoked: true, computerRecord: "other-version" }, "Cotal Cloud"), /Update Cotal before you sign in again\.$/);
+  assert.equal(conversationLogoutNotice({ serverRevoked: true, computerRecord: "a later word" }, "Cotal Cloud"), "");
+});
+
 test("the address that a message names is the one the Add account form takes back to the same server", () => {
   for (const [provider, typed] of [["https://cotal.example.com/api/auth", "cotal.example.com"], ["https://cotal.example.com:8443/api/auth", "cotal.example.com:8443"], ["http://127.0.0.1:4780/api/auth", "http://127.0.0.1:4780"],
     ["https://cotal.example.com/team/auth", "https://cotal.example.com/team/auth"]] as const) {

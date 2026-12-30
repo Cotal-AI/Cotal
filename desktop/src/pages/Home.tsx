@@ -53,6 +53,8 @@ function stepOf(app: App, { step, provider }: HomeAction): { key: string; act: (
     case "connectors": return { key: "fix", act: () => app.updateStep(step) };
     case "result": return { key: "update", act: () => app.updateStep(step) };
     case "sign-in": { const host = provider ?? COTAL_CLOUD_IDP; return { key: accountKey(host), act: () => app.signIn(host) }; }
+    // What signing out stops is asked on the account's own row.
+    case "sign-out": { const host = provider ?? COTAL_CLOUD_IDP; return { key: accountKey(host), act: () => { app.open("settings"); void app.accounts.askSignOut(host); } }; }
     default: {
       const again = () => void app.service.read().then(() => app.home.refresh(true));
       return { key: step === "installer" ? "update" : step === "move" || step === "open" ? "move" : step === "apps" ? "" : "service", act: takeStep(app, step, { again }) };

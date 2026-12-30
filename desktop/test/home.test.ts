@@ -29,6 +29,9 @@ test("Home hides a failed action only when a readable list has a running same-sp
 const OWNER_MUST_ALLOW = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 const row = (space: string, lastRefusal: string, observed = "not-requested") => connected(space, { observed, lastRefusal });
 const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json, so it can't check the accounts saved on this computer.";
+const RECORD = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+/** An account whose record on this computer can't be used, as the service has it: it isn't asked, so nothing is known of its spaces. */
+const unrecorded = (reason: string, more = "", spaces: ReturnType<typeof connected>[] = []) => account(spaces, { hostSupport: "unknown", reason: `computer-record-${reason}`, message: `${RECORD}${more}` });
 /** The agent host behind a row that says this of its space, as the service has them side by side. */
 const hostFor = ({ space, observed }: ReturnType<typeof connected>) => observed === "connected" ? [host(String(space))] : observed === "starting" ? [host(String(space), { state: "starting" })]
   : observed === "offline" || observed === "unreachable" ? [host(String(space), { state: "starting", connection: { state: observed } })] : [];
@@ -56,6 +59,9 @@ test("each state of this computer has one word, one sentence and at most one but
     ["they can't be read, and the account from before asks for a sign-in", working({ account: account([connected("acme", { observed: "unreachable" })], { mode: "sign-in-required", unread: UNREAD }), managers: hostFor(connected("acme", { observed: "unreachable" })) }), ["Needs you", "Cotal can't read your saved accounts", undefined, undefined]],
     ["they can't be read, and the space from before works", working({ account: account([connected("acme")], { mode: "sign-in-required", unread: UNREAD }) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
     ["they can't be read, and a retry notice is from before", working({ account: account([connected("acme")], { unread: UNREAD, cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Cotal asks again by itself." } }) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
+    ["this computer's record is damaged", working({ account: unrecorded("damaged", " Sign out and sign in again to list this computer anew."), managers: [] }), ["Needs you", "Cotal can't read this computer's record", "sign-out", "Sign out"]],
+    ["a newer Cotal may have written the record", working({ account: unrecorded("newer", " A newer version of Cotal may have written it. Update Cotal."), managers: [] }), ["Needs you", "Cotal can't read this computer's record", undefined, undefined]],
+    ["the record is damaged, and a space works", working({ account: unrecorded("damaged", "", [connected("acme")]) }), ["Working", "This computer is connected", "dashboard", "Open dashboard"]],
     ["something to put right", working({ recovery: { state: "needed" } }), ["Needs you", "The background service needs you", undefined, undefined]],
     ["no internet", spaces(offline("acme")), ["Reconnecting", "No internet connection", undefined, undefined]],
     ["the space can't be reached", spaces(connected("acme", { observed: "unreachable" })), ["Reconnecting", "Can't reach your space", "dashboard", "Open dashboard"]],
@@ -152,6 +158,13 @@ test("Home names the file with the saved accounts that can't be read", async con
   assert.equal(it.app.home.get().surface.description, UNREAD);
   await it.say(working());
   assert.deepEqual(top(it).slice(0, 2), ["Working", "This computer is connected"], "it is said for as long as it is true");
+});
+
+test("Home says what puts a damaged computer record right, and whose sign-in it is", async context => {
+  const other = account([], { idpUrl: "https://cotal.example.com/api/auth" }), damaged = { ...unrecorded("damaged", " Sign out and sign in again to list this computer anew."), idpUrl: "http://127.0.0.1:4780/api/auth" };
+  const it = await started(context, working({ account: { ...other, accounts: [other, damaged] }, managers: [] }));
+  const { description, action } = it.app.home.get().surface;
+  assert.deepEqual([description, action?.provider], [`${RECORD} Sign out and sign in again to list this computer anew.`, damaged.idpUrl]);
 });
 
 test("the headline calls the spaces connected only where all of them are", async context => {

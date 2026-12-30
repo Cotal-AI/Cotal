@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { globalConfigDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { CommandFailure, directoryWriteRepair, isCommandFailure, protectedLocalDirectory, protectedResolvedDirectory, readLocalRecordSource, shellPath, windowsFolderPermissions, windowsFolderReviewFile } from "@cotal-ai/workspace";
 import { withPrivateRepairLock } from "./agent-app-admission.js";
+import { openConnectorFolder } from "./connector-folder.js";
 import { checkDir, daemonUserServiceEnv, linuxDaemonRuntimeChoice } from "./endpoint.js";
 import { assertSystemdSourceDirectory, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 
@@ -139,6 +140,12 @@ function refusedFolders({ config, unit }: Folders) {
  *  of its own, whose digest this is. */
 const alone = (service: boolean, step: unknown) => service ? hash(step) : undefined;
 
+/** On Windows Cotal can only name a folder outside its home. Changing who may use that is the person's own step. */
+function namedConnectorFolder() {
+  const open = openConnectorFolder();
+  return open === undefined ? undefined : { steps: [{ step: "cotal-home", outcome: "needs-you", found: `${open} Cotal can't set up your agent apps until that is changed.` }], alone: undefined } as const;
+}
+
 type FolderRequest = { op: "repair-plan" | "repair-apply"; digest?: string; consent?: readonly string[]; space?: string; handover?: unknown };
 
 /** Only the local desktop bridge can issue or consume this review. */
@@ -146,7 +153,7 @@ export async function desktopFolderPermissions(req: FolderRequest, signal: Abort
   const apply = req.op === "repair-apply";
   const windows = process.platform === "win32";
   const folders = process.platform === "linux" ? foldersInUse() : undefined;
-  const named = () => apply || !folders || req.space || req.handover ? undefined : refusedFolders(folders);
+  const named = () => apply || req.space || req.handover ? undefined : windows ? namedConnectorFolder() : folders && refusedFolders(folders);
   let file: string;
   try {
     if (!windows && !supported()) return named();

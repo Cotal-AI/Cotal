@@ -14,8 +14,7 @@
  * each space's service records. Only the native registration changes (see `applyMove`).
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, isCommandFailure, recordEnvironmentOptOut, windowsHomeWriteProblem } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
@@ -25,7 +24,7 @@ import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, personStopped, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
-import { installationRoot } from "./install-identity.js";
+import { compareVersions, packageVersion } from "./installation-version.js";
 import { recordedPackageRemoved } from "./recorded-program.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { readSourceEdit, sourceEditKey } from "./install-source-edit.js";
@@ -195,14 +194,6 @@ async function readStatus(opts: RepairOptions): Promise<{ readonly status?: Daem
   }
 }
 
-/** The version an installation's `package.json` names. */
-function packageVersion(entry: string): string | undefined {
-  try {
-    const version = (JSON.parse(readFileSync(join(installationRoot(entry), "package.json"), "utf8")) as { version?: unknown }).version;
-    return typeof version === "string" ? version : undefined;
-  } catch { return undefined; }
-}
-
 /** A refusal while reading the service record becomes a plan that says so, never a thrown error the
  *  window would answer with the same Repair. Anything else is not a refusal and still throws. */
 export function probeFailure(error: unknown): RepairProbe | undefined {
@@ -283,24 +274,6 @@ async function readLifetimeRepairReceipt(opts: RepairOptions) {
   if (existsSync(unitReceiptFile(opts.paths))) return lifetimeRepairReceipt(opts.paths, opts.daemonHome);
   const { path } = await discoverDesktopApplicationPath();
   return lifetimeRepairReceipt(opts.paths, opts.daemonHome, path);
-}
-
-/** Order two release versions; undefined when either is not one. A prerelease sorts before its release. */
-export function compareVersions(a: string, b: string): number | undefined {
-  const parse = (value: string) => /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(value);
-  const left = parse(a), right = parse(b);
-  if (!left || !right) return undefined;
-  for (let i = 1; i <= 3; i++) if (Number(left[i]) !== Number(right[i])) return Number(left[i]) - Number(right[i]);
-  if (!left[4] || !right[4]) return left[4] ? -1 : right[4] ? 1 : 0;
-  const l = left[4].split("."), r = right[4].split(".");
-  for (let i = 0; i < Math.max(l.length, r.length); i++) {
-    if (l[i] === undefined || r[i] === undefined) return l[i] === undefined ? -1 : 1;
-    if (l[i] === r[i]) continue;
-    const ln = /^\d+$/.test(l[i]!), rn = /^\d+$/.test(r[i]!);
-    if (ln && rn) return Number(l[i]) - Number(r[i]);
-    return ln ? -1 : rn ? 1 : l[i]! < r[i]! ? -1 : 1;
-  }
-  return 0;
 }
 
 /** The service's agents cannot be listed: its status or one of its agent rows could not be read. */
@@ -401,6 +374,8 @@ function appsStep(status: DaemonStatus | undefined): RepairStep {
 export const connectorSetupFailed = (manager: HostedManager): boolean =>
   manager.state === "refused" && (manager.startupFailure === "connector-setup-failed" || manager.startupFailure === "connector-generation-mismatch");
 
+export const FOLDER_REFUSED = "Cotal can't use a folder it needs on this computer.";
+
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing.
  *  What `scopePlan` needs to narrow it is kept beside the plan (`connectorFailures`), never on the step. */
@@ -408,6 +383,9 @@ function connectorsStep(status: DaemonStatus | undefined): RepairStep {
   if (!status) return unchecked("connectors", "Not checked yet: the background service must be running first.");
   if ((status.managers ?? []).some(manager => restartable(manager, status.account) && connectorSetupFailed(manager)))
     return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the connections to your agent apps on this computer.", change: "Set up the connections to your agent apps again." };
+  // Only the person can close the folder. Its path stays out of here, since a plan can be read from another computer.
+  if ((status.managers ?? []).some(manager => manager.state === "refused" && manager.startupFailure === "folder-protection" && (manager.hostingIntent === true || wantedByAccount(manager, status.account))))
+    return { step: "connectors", outcome: "cannot", found: FOLDER_REFUSED };
   return { step: "connectors", outcome: "ok", found: "The connections to your agent apps are set up." };
 }
 
@@ -422,11 +400,14 @@ function recordConnectorFailures(plan: RepairPlan, status: DaemonStatus | undefi
 }
 
 /** Account intent can name a space whose Manager has never answered and saved a hosting record. */
+const wantedByAccount = (manager: HostedManager, account: DaemonStatus["account"]): boolean =>
+  account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+
 function restartable(manager: HostedManager, account: DaemonStatus["account"]): boolean {
   if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
   if (manager.hostingIntent === true) return true;
   if (!connectorSetupFailed(manager) && manager.startupFailure !== "start-failed") return false;
-  return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
+  return wantedByAccount(manager, account);
 }
 
 /** The row for a space whose Manager has not answered yet. Repair changes nothing for it: the background service handles it. */
