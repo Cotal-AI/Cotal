@@ -210,7 +210,8 @@ function createRuntime(
         onShutdown: () => driver.requestShutdown(),
         onSession: () => runtime?.sessionId,
         sessionConfirmed: () => openSessionId(runtime) === runtime?.sessionId,
-        onSleepCheck: () => {
+        onSleepCheck: (asked) => {
+          if (!asked) return undefined;
           const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
           const reason = sessionId ? driver.sleepRefusal : "Pi session is not ready";
           if (!sessionId || reason) return { ok: false, reason: reason ?? "Pi session is not ready" };

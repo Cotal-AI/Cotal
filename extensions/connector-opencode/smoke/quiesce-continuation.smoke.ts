@@ -778,7 +778,9 @@ try {
     data: { id: RECORDED2, time: { created: 0, updated: 0 } },
   };
   /** The server's list of background jobs. Without one it has no such route, as before OpenCode 2.4. */
-  let jobs2: { kind: string; status: string }[] | undefined;
+  let jobs2: { kind: string; status: string; sessionID?: string }[] | undefined;
+  /** The other sessions of the server, and the session each is a subagent of. */
+  const others2: Record<string, string | undefined> = { ses2_child: RECORDED2, ses2_grandchild: "ses2_child", ses2_stranger: undefined };
   const jobReads2: string[] = [];
   /** When set, the Session.Info GET is held until the release fn runs (the shutdown-race cell). */
   let holdInfo2: ((res: import("node:http").ServerResponse) => void) | undefined;
@@ -812,6 +814,10 @@ try {
             return;
           }
           res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(info2));
+          return;
+        }
+        if (get[1] in others2) {
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: get[1], parentID: others2[get[1]] } }));
           return;
         }
         res.writeHead(404).end();
@@ -930,13 +936,22 @@ try {
     info2.data.time = { created: 0, updated: 1366, busy: 1234, idle: 1375 };
     const sleepCheck2 = async () => (await sendControl(control2!.path, control2!.token, { op: "session", sleep: true })).sleep as Record<string, unknown> | undefined;
     check("a 2.x server without a job list leaves background work unknown", (await sleepCheck2())?.background === "unknown");
-    for (const [kind, reason] of [["shell", "a background command is running"], ["subagent", "a background task is running"]] as const) {
-      jobs2 = [{ kind: "shell", status: "completed" }, { kind, status: "running" }];
+    for (const [kind, reason, sessionID] of [
+      ["shell", "a background command is running", RECORDED2], ["subagent", "a background task is running", RECORDED2],
+      // As OpenCode 2.4.3 and 2.6.7 list the command of a subagent whose turn has ended.
+      ["shell", "a background command is running", "ses2_child"], ["shell", "a background command is running", "ses2_grandchild"],
+    ] as const) {
+      jobs2 = [{ kind: "shell", status: "completed", sessionID: RECORDED2 }, { kind, status: "running", sessionID }];
       const asked = await sleepCheck2(), slept = await sendControl(control2.path, control2.token, { op: "quiesce" });
-      check(`a 2.x ${kind} in the background refuses the sleep and its check`,
+      check(`a 2.x ${kind} that ${sessionID} left in the background refuses the sleep and its check`,
         asked?.ok === false && asked.reason === reason && slept.ok === false && slept.reason === reason && readFileSync(state2, "utf8") === quit2, { asked, slept });
     }
-    jobs2 = [{ kind: "shell", status: "completed" }];
+    for (const [what, sessionID, said] of [["of another session does not count", "ses2_stranger", "none"], ["without a session leaves it unknown", undefined, "unknown"]] as const) {
+      jobs2 = [{ kind: "shell", status: "running", sessionID }];
+      const asked = await sleepCheck2();
+      check(`a 2.x job ${what}`, asked?.ok === true && asked.background === said, asked);
+    }
+    jobs2 = [{ kind: "shell", status: "completed", sessionID: RECORDED2 }];
     const free2 = await sleepCheck2();
     check("a 2.x seat whose jobs have ended could sleep and has no work in the background", free2?.ok === true && free2.sessionId === RECORDED2 && free2.background === "none", free2);
     check("the 2.x seat asks for the jobs of its session and of the session's subagents", jobReads2.length > 0 && jobReads2.every((query) => query === `sessionID=${RECORDED2}&descendants=true`), jobReads2);

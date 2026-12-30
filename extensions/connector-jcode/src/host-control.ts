@@ -96,7 +96,8 @@ export function jcodeHostControl(
   return {
     onSession: () => state.initialized && !state.stopping && !agent.stopping && !state.reconnecting && state.client ? state.sessionId : undefined,
     // Jcode also has schedules and swarms that go on without a turn, and it does not report those.
-    onSleepCheck: () => {
+    onSleepCheck: (asked) => {
+      if (!asked) return undefined;
       const reason = closing ? "the Jcode terminal view is still closing for a sleep" : resuming ? "the Jcode host is unquiescing" : refusal();
       return reason ? { ok: false, reason } : { ok: true, sessionId: state.sessionId!, background: "unknown" };
     },

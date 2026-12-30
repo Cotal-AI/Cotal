@@ -171,6 +171,8 @@ async function exerciseBackground(seat: Seat, thread: string, marker: string): P
   for (const [work, reason] of [
     [{ terminals: [{ processId: "1" }] }, /a background command is running/],
     [{ loaded: ["child"], children: [child("active")] }, /a background task is running/],
+    // A finished subagent's command is listed under the subagent's own thread.
+    [{ loaded: ["child"], children: [child("idle")], childTerminals: [{ processId: "2" }] }, /a background command is running/],
   ] as const) {
     writeFileSync(background, JSON.stringify(work));
     const asked = await sleepCheck(seat);
