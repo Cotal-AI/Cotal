@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -154,6 +154,9 @@ async function claudeSignIn(settings) {
   mkdirSync(join(homedir(), '.claude'), { recursive: true });
   writeFileSync(settings, JSON.stringify({ ...prior, env: { ...prior.env, ANTHROPIC_BASE_URL: model.address, ANTHROPIC_AUTH_TOKEN: 'local-trial-only' } }));
   console.log('STAND-IN: Claude sign-in | ~/.claude/settings.json env contains the loopback ANTHROPIC_BASE_URL and a dummy ANTHROPIC_AUTH_TOKEN.');
+  if (process.env.WAY !== 'terminal') return;
+  const folder = join(homedir(), '.cotal', 'daemon', `space.${Buffer.from(space).toString('hex')}`, 'manager'), file = join(homedir(), '.claude.json'), had = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  writeFileSync(file, JSON.stringify({ ...had, hasCompletedOnboarding: true, lastOnboardingVersion: '2.1.358', theme: 'dark', projects: { ...had.projects, [folder]: { ...had.projects?.[folder], hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } })); console.log("STAND-IN: Claude Code's first setup is finished");
 }
 
 async function codexSignIn(machineHome, who = agent) {
@@ -241,7 +244,11 @@ async function firstReply(node, entry, client, received) {
     check(sent?.messageId && sent.recipient?.id, 'Chat did not confirm the stored DM and its recipient.');
     const replies = () => frames.filter(({ type, message }) => type === 'message' && message.kind === 'dm' &&
       message.from?.id === sent.recipient.id && message.text === markers.reply);
-    await wait(() => replies().length, 60_000, 'No live answer arrived in the sending chat session.');
+    const tell = () => { const said = frames.filter(frame => frame.type === 'presence' && frame.row?.name === 'onboarding_claude').map(({ row }) => JSON.stringify({ ...row, id: undefined, name: undefined, role: undefined, kind: undefined })); console.log(`info the agent's presence: ${said.slice(-5).join(' | ').slice(0, 1800)}`);
+      const saved = spawnSync('bash', ['-c', 'for f in $(find ~/.claude/projects -name "*.jsonl" | head -3); do echo "== $f"; tail -n 6 "$f"; done'], { encoding: 'utf8' }).stdout ?? ''; for (const line of saved.split('\n')) { try { const item = JSON.parse(line); console.log(`info saved ${item.type} ${JSON.stringify(item.message?.content ?? item.attachment ?? item.content ?? '').slice(0, 500)}`); } catch { if (line) console.log(`info saved ${line.slice(0, 200)}`); } }
+      shown(); };
+    const shown = () => console.log(`info the model was asked ${model.seen.length} times: ${JSON.stringify(model.seen)}; frames ${JSON.stringify(frames.slice(-6)).slice(0, 1500)}`);
+    try { await wait(() => replies().length, 60_000, 'No live answer arrived in the sending chat session.'); } finally { tell(); }
     received();
     await delay(2_000);
     check(replies().length === 1 && model.seen.filter(item => item.dm).length === 1, 'Expected one model delivery and one live answer.');
@@ -616,7 +623,7 @@ try {
   };
   await step('sign-out-with-an-agent', started && Boolean(page), async () => {
     check((await status()).managers?.length && JSON.stringify(await status()).includes(agent), 'The agent is not listed before the sign-out.');
-    if (process.env.WAY === 'skills') return 'not part of this trial';
+    if (process.env.WAY === 'skills' || process.env.WAY === 'terminal') return 'not part of this trial';
     if (process.env.WAY === 'new-app') return newApp(false);
     if (process.env.WAY === 'own-folder') return newApp(true);
     if (process.env.WAY === 'own-slow') return newApp(true, true);

@@ -1,86 +1,21 @@
 name: The released app from its installer to a second agent app (trial)
 on:
   push:
-    branches: ['lane/probe-released-2500']
+    branches: ['lane/probe-terminal-answer']
 permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
   VERSION: '0.250.0'
 jobs:
-  windows:
-    runs-on: windows-2022
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        app: [claude, codex]
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Build the native helpers and the packages
-        shell: cmd
-        run: |
-          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
-          if not defined VS exit /b 1
-          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
-          if errorlevel 1 exit /b 1
-          node packages/workspace/scripts/build-native.mjs
-          if errorlevel 1 exit /b 1
-          node packages/seat/scripts/build-native.mjs --host
-          if errorlevel 1 exit /b 1
-          call pnpm --workspace-concurrency=1 --filter cotal-ai... build
-          if errorlevel 1 exit /b 1
-      - run: pnpm --filter cotal-ai seeded-connectors
-      - name: nats-server
-        shell: pwsh
-        run: |
-          $Name = "nats-server-v2.12.12-windows-amd64"; $Zip = Join-Path $env:RUNNER_TEMP "$Name.zip"
-          Invoke-WebRequest -Uri "https://github.com/nats-io/nats-server/releases/download/v2.12.12/$Name.zip" -OutFile $Zip
-          if ((Get-FileHash $Zip -Algorithm SHA256).Hash -ne "66e2ab6250083794321905e1f79db4f4ea53465d84ba0760e9b00d022133050e") { throw "checksum" }
-          Expand-Archive -Path $Zip -DestinationPath $env:RUNNER_TEMP -Force
-          "$env:RUNNER_TEMP\$Name" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          New-Item -ItemType Directory "$env:RUNNER_TEMP/released-agent-tools" | Out-Null
-          Push-Location "$env:RUNNER_TEMP/released-agent-tools"
-          npm init -y | Out-Null
-          npm install --no-audit --no-fund --ignore-scripts playwright-core@1.64.1
-          Pop-Location
-      - name: The released setup
-        shell: pwsh
-        run: |
-          $File = "$env:RUNNER_TEMP/Cotal_$($env:VERSION)_x64-setup.exe"
-          Invoke-WebRequest -Uri "https://github.com/Cotal-AI/Cotal/releases/download/v$($env:VERSION)/Cotal_$($env:VERSION)_x64-setup.exe" -OutFile $File
-          if ((Get-FileHash $File -Algorithm SHA256).Hash -ne "0fbc6cdb989b0c3e0bdb4d29ce7bd95d533e035ce9474e9bcc5951189f1f629a") { throw "checksum" }
-      - run: WAY=skills node --import tsx probe/released-onboarding.mjs ${{ matrix.app }}
-        shell: bash
-        timeout-minutes: 30
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
-        with:
-          name: new-app-windows-${{ matrix.app }}
-          path: ${{ runner.temp }}/onboarding-evidence
-          if-no-files-found: ignore
-          retention-days: 3
   ubuntu:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        app: [codex, claude]
-        way: [skills]
+        app: [claude]
+        way: [terminal]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

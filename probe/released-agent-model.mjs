@@ -68,7 +68,7 @@ export async function modelServer(protocol, markers, { app, model }) {
       let body;
       try { body = JSON.parse(raw); } catch { return json(res, 400, {}); }
       const input = protocol === "responses" ? body.input : body.messages;
-      const last = Array.isArray(input) ? input.filter(item => item.role === "user").at(-1) : input;
+      const at = Array.isArray(input) ? input.findLastIndex(item => item.role === "user") : -1, last = Array.isArray(input) ? input.slice(at < 0 ? input.length : at).filter(item => item.role === "user" || item.role === "system") : input;
       // Replayed history on a tool continuation is not another delivery of the DM.
       const continuation = Array.isArray(input) && (input.at(-1)?.role === "tool" || input.at(-1)?.type === "function_call_output" || input.at(-1)?.content?.some?.(item => item.type === "tool_result"));
       const dm = !continuation && JSON.stringify(last ?? "").includes(markers.dm);
@@ -83,7 +83,7 @@ export async function modelServer(protocol, markers, { app, model }) {
         ? item.tools.map(inner => ({ name: inner.name ?? inner.function?.name, namespace: item.name }))
         : [{ name: item.name ?? item.function?.name }]);
       const tool = tools.find(({ name }) => typeof name === "string" && /(?:^|[_\.])cotal_dm$/.test(name));
-      if (tools.length || dm) seen.push({ persona: raw.includes(markers.persona), dm, tool: Boolean(tool) });
+      if (tools.length || dm) seen.push({ persona: raw.includes(markers.persona), dm, tool: Boolean(tool), somewhere: raw.includes(markers.dm), continuation: Boolean(continuation), tools: tools.length, search: tools.some(({ name }) => name === 'ToolSearch'), stream: Boolean(body.stream), model: body.model, turns: Array.isArray(input) ? input.map(item => `${item.role}:${Array.isArray(item.content) ? item.content.map(part => `${part.type}${part.type === 'text' ? `(${part.text.includes(markers.dm) ? 'DM ' : ''}${part.text.replace(/\s+/g, ' ').slice(0, 60)})` : ''}`).join('+') : 'string'}`).slice(-4) : [] });
       let instruction = { text: "The local model answered." };
       if (app === "hermes" && dm) {
         // Hermes returns its final text to the DM sender through the gateway adapter.
