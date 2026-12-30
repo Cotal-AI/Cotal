@@ -1,8 +1,10 @@
 /** On a real systemd: a service whose program is gone comes back after a self-update too, and a repair that an earlier Cotal left unfinished is
- *  finished once the service that runs is the one it published. In every other case the record stays as it is. */
+ *  finished once the service that runs is the one it published. In every other case the record stays as it is.
+ *  And an update gives an older service its own Node: until the next start the unit file names one Node and the service runs another. */
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,6 +20,9 @@ assert.equal(process.platform, "linux", "this suite requires a Linux systemd use
 assert.ok(process.argv.includes("--real-systemd"), "pass --real-systemd in a disposable account with a systemd user manager");
 const state = join(homedir(), ".cotal", "daemon");
 assert.ok(!existsSync(join(homedir(), ".cotal")), "run it in an account that has no Cotal yet");
+const socket = join(process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid!()}`, "cotal", "daemon.sock");
+const taken = await new Promise<boolean>(resolve => { const asked = connect(socket, () => { asked.destroy(); resolve(true); }); asked.once("error", () => resolve(false)); });
+assert.ok(!taken, `another Cotal service of this account answers at ${socket}, and there is one for each account: end it first`);
 
 const exec = promisify(execFile);
 const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -41,6 +46,12 @@ async function cotal(...args: string[]): Promise<{ code: unknown; out: string; d
   return { code: run.code, out: run.stdout + run.stderr, doc };
 }
 const status = () => cotal("daemon", "status", "--json");
+/** Whose the service is, as the desktop app reads it. */
+async function owner(): Promise<string | undefined> {
+  const asked = exec(cli, ["daemon", "desktop"], { cwd: root, env, timeout: 60_000 });
+  asked.child.stdin!.end('{"op":"about","ownership":true}\n');
+  return (JSON.parse((await asked).stdout) as { result?: { ownership?: { state?: string } } }).result?.ownership?.state;
+}
 const systemctl = async (...args: string[]) => (await exec("systemctl", ["--user", ...args], { timeout: 100_000 })).stdout.trim();
 async function until(what: string, ready: () => Promise<boolean>): Promise<void> {
   for (const end = Date.now() + 180_000; !await ready();) {
@@ -59,6 +70,20 @@ function leave(change: Partial<ServiceRepairIntent> = {}): string {
   writeFileSync(record, `${JSON.stringify(intent)}\n`, { mode: 0o600 });
   return readFileSync(record, "utf8");
 }
+/** The service as a version before 0.198.0 set it up: it starts with a Node of the person's. */
+async function older(node: string): Promise<void> {
+  const { unit, unitPath } = receipt(), source = readFileSync(unitPath, "utf8"), program = source.replace(`"${recordedSystemdArgv(source)[0]!}"`, `"${node}"`);
+  await systemctl("stop", unit);
+  writeFileSync(unitPath, program);
+  writeFileSync(join(state, "service-unit.json"), `${JSON.stringify({ ...receipt(), unitSha256: sourceDigest(program) })}\n`, { mode: 0o600 });
+  await systemctl("daemon-reload");
+  await systemctl("start", unit);
+  await until("the service with the person's Node", async () => (await status()).code === 0);
+  assert.equal(recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0], node, "the service still starts with the person's Node");
+}
+const mainPid = async () => Number(await systemctl("show", receipt().unit, "--property=MainPID", "--value"));
+const starts = () => recordedSystemdArgv(readFileSync(receipt().unitPath, "utf8"))[0]!;
+
 async function refused(name: string, left: string, wanted: string): Promise<void> {
   const answer = await status();
   check(`${name}: the repair is refused`, answer.code === 2 && !!answer.doc.error?.message?.includes(wanted), [answer.code, answer.doc.error?.message]);
@@ -79,18 +104,10 @@ try {
   await until("the service of the second version", async () => (await status()).doc.result?.version === second);
   check("after a self-update the package folder still names the version before", JSON.parse(readFileSync(join(installed, "package.json"), "utf8")).version === first);
 
-  // As a version before 0.198.0 set it up: the service starts with a Node of the person's, and that one goes.
-  const { unit, unitPath } = receipt(), source = readFileSync(unitPath, "utf8"), own = recordedSystemdArgv(source)[0]!, node = join(root, "their-node");
+  const { unit, unitPath } = receipt(), own = starts(), node = join(root, "their-node");
   assert.equal(dirname(own), join(state, "service-node"), "the service starts with its own Node");
   copyFileSync(process.execPath, node);
-  const older = source.replace(`"${own}"`, `"${node}"`);
-  await systemctl("stop", unit);
-  writeFileSync(unitPath, older);
-  writeFileSync(join(state, "service-unit.json"), `${JSON.stringify({ ...receipt(), unitSha256: sourceDigest(older) })}\n`, { mode: 0o600 });
-  await systemctl("daemon-reload");
-  await systemctl("start", unit);
-  await until("the service with the person's Node", async () => (await status()).doc.result?.version === second);
-  assert.equal(recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0], node, "the service still starts with the person's Node");
+  await older(node);
   await systemctl("stop", unit);
   rmSync(node);
   const repaired = await status();
@@ -143,6 +160,41 @@ try {
     if (args[0] === "start") await until("the service after its start", async () => (await status()).code === 0);
     check(`cotal daemon ${args[0]} works afterwards`, done.code === 0, done.out);
   }
+
+  // An older service, and a person who has another Node by now. The byte at the end makes it another file, and it still runs.
+  const again = await cotal("daemon", "install", "--json");
+  assert.equal(again.code, 0, again.out);
+  await until("the service of the new installation", async () => (await status()).code === 0);
+  copyFileSync(process.execPath, node); appendFileSync(node, "\n"); chmodSync(node, 0o755);
+  await older(node);
+  const had = receipt(), hadSource = readFileSync(unitPath, "utf8"), before = await mainPid(), given = await cotal("update"), theirs = starts();
+  check("an update gives the service its own copy of the Node it had", given.code === 0 && given.out.includes("its own copy of Node.js") && dirname(theirs) === join(state, "service-node") && theirs !== own && readFileSync(theirs).equals(readFileSync(node)), given.out);
+  check("and restarts nothing", await mainPid() === before);
+  const between = await status(), whose = await owner(), settled = readFileSync(unitPath, "utf8"), repeated = await cotal("update");
+  const told = await cotal("daemon", "status");
+  check("until its next start the status takes it for this installation's, and names the copy", between.code === 0 && between.doc.result?.pid === before && told.out.includes(`${theirs} (Cotal's own copy of Node.js)`), [between.out, told.out]);
+  check("until its next start the app takes it for this installation's", whose === "same-installation", whose);
+  check("a second update leaves it alone", repeated.code === 0 && !repeated.out.includes("copy of Node.js") && !repeated.out.includes("copy of its own") && readFileSync(unitPath, "utf8") === settled && await mainPid() === before, repeated.out);
+  // The same change as it stands when systemd didn't read the file again: the new unit file, and the record of the change.
+  const edit = join(state, "service-source-edit.json"), pending = async () => (await systemctl("show", receipt().unit, "--property=NeedDaemonReload", "--value")) === "yes";
+  // A service that is stopped is forgotten, and systemd reads its file when it starts.
+  const cutShort = async (runs = true) => { writeFileSync(edit, `${JSON.stringify({ v: 1, receipt: had, previousSource: hadSource, nextSource: settled })}\n`, { mode: 0o600 }); await delay(1100); writeFileSync(unitPath, settled); assert.equal(await pending(), runs, "systemd has an older copy of the unit file while the service runs"); };
+  await cutShort();
+  const later = await cotal("update");
+  check("an update finishes a change that systemd didn't read yet", later.code === 0 && !existsSync(edit) && !await pending() && readFileSync(unitPath, "utf8") === settled && await mainPid() === before, later.out);
+  const stopped = await cotal("daemon", "stop", "--yes");
+  check("it can be stopped", stopped.code === 0 && await mainPid() === 0, stopped.out);
+  rmSync(node);
+  await cutShort(false);
+  const started = await cotal("daemon", "start");
+  check("a start finishes such a change too", started.code === 0 && !existsSync(edit) && !await pending(), started.out);
+  await until("the service after its start", async () => (await status()).code === 0);
+  check("it starts with its own copy once the old Node is gone", started.code === 0 && starts() === theirs && await mainPid() > 0, started.out);
+  copyFileSync(process.execPath, node); chmodSync(node, 0o755);
+  await older(node);
+  const once = await cotal("update"), removed = await cotal("daemon", "uninstall", "--yes");
+  check("an uninstall before its next start works", once.out.includes("its own copy of Node.js") && removed.code === 0 && !existsSync(unitPath) && !existsSync(join(state, "service-unit.json")), [once.out.slice(-300), removed.out]);
+  check("no half copy is left", readdirSync(join(state, "service-node")).every(name => /^[a-f0-9]{64}-node$/.test(name)), readdirSync(join(state, "service-node")));
 } finally {
   if (stray) await killAndAwaitExit(stray, "SIGTERM");
   if (existsSync(join(state, "service-unit.json"))) {
