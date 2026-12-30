@@ -3,7 +3,8 @@
  *
  * `planRepair` reads and changes nothing. It returns each step with what it found and what it would
  * change, plus a digest of the plan. `applyRepair` takes that digest and refuses `PLAN_CHANGED` when
- * the computer does not match it, so a person always approves what runs and nothing else.
+ * the computer does not match it, so a person always approves what runs and nothing else. A stopped space
+ * that the background service has started again meanwhile is no such change (`probeAsApproved`).
  *
  * A step needs consent when it stops something the person may be using: moving the background
  * service from another Cotal installation, which stops every agent it runs, and starting a
@@ -595,13 +596,51 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
 
-/** Read this computer and say what Repair would do. Changes nothing. */
-export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  return repairPlanFor(opts, await probeRepair(opts));
+/** A plan that a person approved: its digest, and the part of the computer it was made for. */
+export interface ApprovedRepair { readonly digest: string; readonly scope?: RepairScope }
+
+/** Read this computer and say what Repair would do. Changes nothing. With `approved` it is that plan, if it still holds. */
+export async function planRepair(opts: RepairOptions, approved?: ApprovedRepair): Promise<RepairPlan> {
+  return repairPlanFor(opts, await probeRepair(opts), approved);
+}
+
+/** A space the background service is starting again, or has started. One that is stopping or has just stopped is not looked at, so an approved
+ *  plan is still refused in that short moment. */
+const GOING: readonly HostedManager["state"][] = ["starting", "restarting", "answering"];
+/** How many plans are compared with the approved one before it counts as changed. Of 30 spaces that go, this covers each one and every two. */
+const COMPARED_PLANS = 1000;
+
+/** Every group of `size` of `items`, in their order. */
+function* groupsOf<T>(items: readonly T[], size: number, from = 0): Generator<readonly T[]> {
+  if (size === 0) { yield []; return; }
+  for (let at = from; at <= items.length - size; at++) for (const rest of groupsOf(items, size - 1, at + 1)) yield [items[at]!, ...rest];
+}
+
+/** The background service starts a stopped space again by itself. A plan approved before that still holds, and `startSpaces` leaves the space
+ *  alone. Only the digest of the approved plan comes back, so this looks for the spaces that were stopped then: the group of those that go by
+ *  now which makes today's plan the approved one. Small groups come first, and in them the spaces that are still starting. With any other
+ *  difference there is no such group, and `probe` stays as it was read. */
+export function probeAsApproved(probe: RepairProbe, { digest, scope }: ApprovedRepair, planOf: (probe: RepairProbe) => RepairPlan): RepairProbe {
+  const holds = (item: RepairProbe) => (scope ? scopePlan(planOf(item), scope) : planOf(item)).digest === digest;
+  const { status } = probe, managers = status?.managers;
+  if (!status || !managers || holds(probe)) return probe;
+  const going = GOING.flatMap(state => managers.filter(manager => manager.state === state && (!scope || scope.spaces.has(manager.space))));
+  // The plan says of a stopped space only whether its connectors stopped it.
+  const stopped = (["start-failed", "connector-setup-failed"] as const).map(startupFailure =>
+    going.map((manager): HostedManager => ({ ...manager, state: "refused", startupFailure })).filter(manager => restartable(manager, status.account)));
+  let compared = 0;
+  for (let size = 1; size <= going.length; size++) for (const spaces of stopped) for (const group of groupsOf(spaces, size)) {
+    if (compared++ === COMPARED_PLANS) return probe;
+    const then = new Map(group.map(manager => [manager.space, manager]));
+    const item = { ...probe, status: { ...status, managers: managers.map(manager => then.get(manager.space) ?? manager) } };
+    if (holds(item)) return item;
+  }
+  return probe;
 }
 
 /** The plan and what it finds about the Cotal home. That finding has no repair action, so it does not change the digest of the actions the person approved. */
-function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+function repairPlanFor(opts: RepairOptions, read: RepairProbe, approved?: ApprovedRepair): RepairPlan {
+  const probe = approved ? probeAsApproved(read, approved, item => actionsFor(opts, item)) : read;
   const plan = actionsFor(opts, probe);
   const home = opts.repairSpace === undefined && windowsHomeWriteProblem(homeCotalDir());
   return home ? recordConnectorFailures({ ...plan, steps: [...plan.steps, { step: "cotal-home", outcome: "needs-you", found: home.message }] }, probe.status) : plan;
@@ -722,7 +761,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
   if (probe.changeRunning) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${SERVICE_CHANGE_WORDS} Nothing was changed.`, { native: { code: "SERVICE_CHANGE_RUNNING" } });
   if (probe.retainedMoveBusy) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${probe.retainedMoveBusy} Nothing was changed.`, { native: { code: "HANDOFF_BUSY" } });
-  const plan = scoped(repairPlanFor(opts, probe));
+  const plan = scoped(repairPlanFor(opts, probe, opts));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since it was checked; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this step needs your approval; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });

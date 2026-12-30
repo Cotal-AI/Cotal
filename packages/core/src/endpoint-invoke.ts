@@ -31,7 +31,7 @@ import { BIND_SPLIT_REISSUES, type ResolvedCommand, type ResolvedService, dec, d
 import { discoverEndpoint, type EndpointDiscovery, type EndpointDiscoveryOptions } from "./endpoint-discovery.js";
 import { REGISTRY_ENDPOINT, REGISTRY_RESOLVE_COMMAND } from "./registry-contract.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
-export { BIND_SPLIT_REISSUES, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
+export { BIND_SPLIT_REISSUES, DescribeNoResponders, goalFollowRefusal, invokeCommand } from "./endpoint-caller.js";
 export type { ResolvedCommand, ResolvedService } from "./endpoint-caller.js";
 
 export type DiscoveredService = ResolvedService | (Pick<ResolvedService, "endpoint" | "owner" | "commands"> & { responder?: never });

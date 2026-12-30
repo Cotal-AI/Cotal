@@ -4,8 +4,8 @@ import {
   lstatSync,
 } from "node:fs";
 import { join } from "node:path";
-import { resolveAuthProvider, validateSpaceAuth } from "@cotal-ai/core";
-import { authDir, brokerAuthPath, loadSpaceAuth, spaceAccountPath, userAuthStateDir, workspaceSecretStore, type MaintenanceAuthMode } from "@cotal-ai/workspace";
+import { resolveAuthProvider, validateSpaceAuth, type AuthTrustFingerprint } from "@cotal-ai/core";
+import { authDir, brokerAuthPath, laterRevocations, loadSpaceAuth, spaceAccountPath, spaceAuthRootChainSha256, userAuthStateDir, workspaceSecretStore, type MaintenanceAuthMode } from "@cotal-ai/workspace";
 
 export interface AuthorityFingerprint {
   mode: MaintenanceAuthMode;
@@ -44,20 +44,17 @@ function rootChainCommitment(root: string, space: string): { account: string; sh
   const auth = validateSpaceAuth(loadSpaceAuth(dir, space), space);
   // Commit only to validated public trust-chain material. Seeds remain outside the artifact while
   // every signed operator/system/data root and active data signer participates in drift detection.
-  return {
-    account: auth.account.pub,
-    sha256: sha256(JSON.stringify({
-      version: "cotal-space-auth-root/v1",
-      space: auth.space,
-      operatorJwt: auth.operator.jwt,
-      account: {
-        pub: auth.account.pub,
-        jwt: auth.account.jwt,
-        signingPub: auth.account.signingPub,
-      },
-      system: { pub: auth.sys.pub, jwt: auth.sys.jwt },
-    })),
-  };
+  return { account: auth.account.pub, sha256: spaceAuthRootChainSha256(auth) };
+}
+
+/** The auth provider's offline commitment to this space's user-auth trust. */
+function providerFingerprint(root: string, space: string): Promise<AuthTrustFingerprint> {
+  return resolveAuthProvider().trustFingerprint({ store: workspaceSecretStore(root), dir: userAuthStateDir(root, space), space });
+}
+
+/** A user-mode authority hash: the static root chain's v1 hash together with the provider's commitment. */
+export function userAuthoritySha256(rootChainSha256: string, provider: AuthTrustFingerprint): string {
+  return sha256(JSON.stringify({ rootChainSha256, provider }));
 }
 
 /** Full artifacts bind to existing local trust without copying any secret into the artifact. */
@@ -70,12 +67,12 @@ export async function authorityFingerprint(root: string, space: string, mode: Ma
   };
   const rootChain = rootChainCommitment(root, space);
   if (mode === "user") {
-    const provider = await resolveAuthProvider().trustFingerprint({ store: workspaceSecretStore(root), dir: userAuthStateDir(root, space), space });
+    const provider = await providerFingerprint(root, space);
     return {
       mode,
       account: rootChain.account,
       scheme: `cotal-user-authority/v2:${provider.scheme}`,
-      authoritySha256: sha256(JSON.stringify({ rootChainSha256: rootChain.sha256, provider })),
+      authoritySha256: userAuthoritySha256(rootChain.sha256, provider),
     };
   }
   return {
@@ -84,4 +81,22 @@ export async function authorityFingerprint(root: string, space: string, mode: Ma
     scheme: "cotal-static-authority/v2:sha256",
     authoritySha256: rootChain.sha256,
   };
+}
+
+/** How many revocations of the same account this root recorded since a full backup's fingerprint `recorded`, each
+ *  leading to the next and the last to the current root chain; `undefined` for any other difference. A user-mode
+ *  fingerprint matches only with the provider's current commitment, read once through `provider`, so a change of
+ *  the provider's trust refuses. Open mode never matches. */
+export async function revocationsSince(
+  root: string, space: string, recorded: AuthorityFingerprint | undefined, current: AuthorityFingerprint,
+  provider: () => Promise<AuthTrustFingerprint> = () => providerFingerprint(root, space),
+): Promise<number | undefined> {
+  if (!recorded || recorded.mode !== current.mode || recorded.scheme !== current.scheme || recorded.account !== current.account) return undefined;
+  if (current.mode === "auth")
+    return laterRevocations(root, space, current.account, (h) => h === recorded.authoritySha256, current.authoritySha256);
+  if (current.mode !== "user") return undefined;
+  const p = await provider();
+  const currentChain = rootChainCommitment(root, space).sha256;
+  if (userAuthoritySha256(currentChain, p) !== current.authoritySha256) return undefined;
+  return laterRevocations(root, space, current.account, (h) => userAuthoritySha256(h, p) === recorded.authoritySha256, currentChain);
 }

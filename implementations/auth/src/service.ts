@@ -132,6 +132,7 @@ import {
   dataAccountAuth,
   type ServiceKeys,
 } from "./store.js";
+import { signInNoteSweep } from "./managed-parent-admission.js";
 import { managedRetirementAuthority } from "./service-managed-retirement.js";
 export { authServiceConfiguration, parseAuthHostManifest, checkAdvertisedServer, checkAgentProvisioningUrl } from "./service-config.js";
 export type { AuthHostEntry, PublicFaceInput } from "./service-config.js";
@@ -646,7 +647,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // scanner exactly like the boot resume); the listener only authorizes (subject attribution +
   // the FRESH space-manager-lease holder check) and dispatches.
   const labelWiring = { onConnection, server, space, dataAccount, log };
-  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg,
+  const liveRights = opts.liveRightsChannelPolicy ? serviceLiveRights({ dir: opts.dir, space, registry: barrierReg,
+    channelPolicy: opts.liveRightsChannelPolicy, reader: () => reader.current(), assertServing: () => refuseIfFenced(),
+    ...(opts.liveManagerAdmissionSource ? { claimManagerNonce: (target, nonce) => claimManagerIngressNonce(authKv, space, target, nonce) } : {}),
+    channelAdmission: target => liveChannelProfileIsMediated(opts.dir, target, opts.liveChannelAdmission) }) : undefined;
+  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg, ...(liveRights ? { liveRights } : {}),
     reader: () => reader.current(), refuse: () => refuseIfFenced(), sealOwed: () => displayLabelSealOwed(opts.identityRoot, space) }, opts.probeDisplayLabelWriter);
   unwind.push(labels.close);
   fenceOnLoss(labels, `cotal:display-labels:${space}`);
@@ -1043,18 +1048,18 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     now: Date.now,
     log,
   });
-  // Bounded chat and transfer sweeps retry on the next interval; authority decisions read their own records.
+  // Bounded chat, transfer and sign-in note sweeps retry on a later interval; authority decisions read their own records.
   const chatSweepMs = opts.chatSweepMs ?? 60_000;
   if (!Number.isSafeInteger(chatSweepMs) || chatSweepMs < 100 || chatSweepMs > 3_600_000)
     throw new Error(`chatSweepMs must be an integer between 100 and 3600000 (got ${chatSweepMs})`);
-  let chatSweepTimer: ReturnType<typeof setTimeout> | undefined;
-  let chatSweepFlight: Promise<void> = Promise.resolve();
+  const sweepSignInNotes = signInNoteSweep(opts.dir);
+  let chatSweepTimer: ReturnType<typeof setTimeout> | undefined, chatSweepFlight: Promise<void> = Promise.resolve();
   const scheduleChatSweep = (): void => {
     if (closing || fatalReason !== undefined) return;
     chatSweepTimer = setTimeout(() => {
       const failed = (what: string) => (e: unknown): void => { if (!closing) log(`auth-plane: ${what}: ${e instanceof Error ? e.message : String(e)}`); };
       chatSweepFlight = Promise.all([
-        chat.sweepPass().catch(failed("chat sweep pass failed")),
+        chat.sweepPass().catch(failed("chat sweep pass failed")), sweepSignInNotes().catch(failed("cleanup of old sign-in notes failed")),
         managedRetirement.retireEndedSessionTransfers().catch(failed("cleanup of ended session transfers failed")),
       ]).then(scheduleChatSweep);
     }, chatSweepMs);
@@ -1074,10 +1079,6 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   });
   // A standing connection lost while the plane was still opening fails the open: the catch unwinds it.
   if (fatalReason !== undefined) throw new EpEnvelopeError("unavailable", fatalReason);
-  const liveRights = opts.liveRightsChannelPolicy ? serviceLiveRights({ dir: opts.dir, space, registry: barrierReg,
-    channelPolicy: opts.liveRightsChannelPolicy, reader: () => reader.current(), assertServing: refuseIfFenced,
-    ...(opts.liveManagerAdmissionSource ? { claimManagerNonce: (target, nonce) => claimManagerIngressNonce(authKv, space, target, nonce) } : {}),
-    channelAdmission: target => liveChannelProfileIsMediated(opts.dir, target, opts.liveChannelAdmission) }) : undefined;
   const liveAdmission = liveRights && opts.liveManagerAdmissionSource ? makeLiveManagerAdmission(space, dataAccount.pub, opts.liveManagerAdmissionSource, liveRights, authKv) : undefined;
   return {
     ...callout,

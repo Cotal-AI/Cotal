@@ -424,6 +424,21 @@ if (process.platform === "linux") {
     pty.onExit((event) => resolve({ code: event.exitCode, text }));
   });
   check("a declined prompt names the Manager, says nothing was stopped, and exits 0", declined.code === 0 && declined.text.includes("Manager for acme") && declined.text.includes("Nothing was stopped.") && !declined.text.includes("90 seconds") && !declined.text.includes("start again with the service"), { code: declined.code, text: declined.text });
+  // As in a terminal with another HOME: a service answers, and this home has neither its lock nor one of its spaces.
+  const ownLock = readFileSync(livePaths.lock);
+  writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.ppid, start: processBirth(process.ppid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  const beforeUnknown = disables();
+  const unknownService = await new Promise<{ code: number; text: string }>((resolve) => {
+    let text = "", open = true;
+    const pty = ptySpawn(process.execPath, [daemon, "daemon", "stop", "--daemon-home", home], { name: "xterm-256color", cols: 100, rows: 30, cwd: root, env: liveEnv as Record<string, string> });
+    pty.onData((data) => { text += data; if (open && text.includes("[y/N]")) { open = false; pty.write("n\n"); } });
+    pty.onExit((event) => resolve({ code: event.exitCode, text }));
+  });
+  const noQuestion = await live("stop");
+  writeFileSync(livePaths.lock, ownLock, { mode: 0o600 });
+  check("without a terminal it is not stopped either, and the refusal says what --yes ends", noQuestion.status === 1 && disables() === beforeUnknown
+    && noQuestion.doc?.error?.message === "There is no terminal to ask. Cotal could not read which agents are running; any that are stop with the background service. Confirm with --yes; nothing was stopped", noQuestion);
+  check("a service that this home doesn't know is not stopped without a question", unknownService.code === 0 && unknownService.text.includes("could not read which agents are running") && unknownService.text.includes("Nothing was stopped.") && disables() === beforeUnknown, unknownService);
   let handshake: ((request: { op?: string; commit?: boolean }) => { ok: true; result: { version: string } } | { ok: false; error: { code: string; message: string } } | undefined) | undefined;
   const prior = server.listeners("connection").slice();
   server.removeAllListeners("connection");

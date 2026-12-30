@@ -28,6 +28,17 @@
  * `.cotal/nats.pid`, which a controller stack does not write. The teardown is a cell of its own,
  * so a stack left running is named here rather than left to the shard's leftover sweep.
  *
+ * THE UPDATE RUNS WITH A TEMPORARY FOLDER OF THE CALLER'S OWN. The replacement Manager and the
+ * restarted delivery daemon outlive the command, and a Manager whose temporary folder is gone can
+ * start no agent, so on Linux the cell reads the folder each of them was really given. An update whose
+ * TMPDIR names no folder runs first and has to leave the Manager and the daemon as they are.
+ *
+ * AGENTS THAT RUN COME NEXT. The stand-in answers `ps` with rows as a real Manager sends them, and as
+ * long as one of them has a process the update has to say so, stop nothing and exit 1. An update that
+ * waited for the agents instead runs into the limit of the command and fails the cell. The commands it
+ * prints are read as text here, because running them takes a real Claude Code agent. The cut itself then
+ * runs beside an agent held asleep.
+ *
  * Usage: pnpm exec tsx implementations/cli/smoke/status-row-after-cutover.smoke.ts
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -82,10 +93,14 @@ import {
   writePidPair,
 } from "@cotal-ai/workspace";
 import type { LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
+import { cutoverLocalLegacyManagers, noRestartNeededYet } from "../src/commands/update-legacy-cutover-live.js";
+import { runningAgentsLines, type StayingManager } from "../src/commands/update-stay.js";
+import { updateRuntime } from "../src/commands/update.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { instanceProjection, serviceInstances, serviceInstanceStore } from "../src/lib/service-instances.js";
 import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
+import { selectOwnManagers } from "../src/lib/update-managers.js";
 
 const SPACE = "cut_row_obs";
 const SOURCE_VERSION = "0.205.1";
@@ -161,6 +176,11 @@ function livePidAlive(pid: number | undefined): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+/** The temporary folder a running process was started with. Linux only. */
+function tempFolderOf(pid: number): string | undefined {
+  return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").find((row) => row.startsWith("TMPDIR="))?.slice("TMPDIR=".length);
+}
+
 /** A stand-in legacy Manager: the five source-side control commands the cut sends, and the version
  *  that makes the cut eligible. The replacement the cut starts is the real Manager. */
 async function registerStandinManagerEndpoint(
@@ -169,7 +189,8 @@ async function registerStandinManagerEndpoint(
   space: string,
   instanceId: string,
   servePrincipal: string,
-  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  rows: readonly AgentRow[],
+  reported: Readonly<ReportedStatus>,
 ): Promise<{
   serveHandle: EpServeHandle;
   prepareCalls: () => number;
@@ -229,28 +250,22 @@ async function registerStandinManagerEndpoint(
     {
       command: "status",
       contract: { input: voidContract, output: objContract },
-      handler: () => ({
-        version: SOURCE_VERSION,
-        custody: "legacy",
-        instanceId,
-        execution: "runtime",
-        runtime: "pty",
-        agentCount: seats.length,
-        stopImpact: { resumeRequired: false },
-      }),
+      handler: () => {
+        if (reported.fails) throw new Error("the stand-in fails this question");
+        return {
+          ...reported,
+          instanceId,
+          execution: "runtime",
+          runtime: "pty",
+          agentCount: rows.length,
+          stopImpact: { resumeRequired: false },
+        };
+      },
     },
     {
       command: "ps",
       contract: { input: voidContract, output: arrContract },
-      handler: () => seats.map((s) => ({
-        name: s.name,
-        id: s.name,
-        principal: s.principal,
-        lifecycleUid: s.lifecycleUid,
-        sessionId: s.sessionId,
-        agent: s.connector,
-        status: s.status,
-      })),
+      handler: () => [...rows],
     },
     {
       command: "prepare-preservation",
@@ -322,7 +337,29 @@ async function endRecordedProcess(pid: number): Promise<string> {
   return livePidAlive(pid) ? "left-running-and-survived-sigkill" : "left-running-sigkill-ended-it";
 }
 
+/** A row of `ps`, or what a cell puts in place of one. */
+type AgentRow = Readonly<Record<string, unknown>>;
+
+/** What the stand-in Manager says about itself. One that names no version reports none. */
+interface ReportedStatus {
+  version?: string;
+  custody: "legacy" | "custodied";
+  /** Fail the question instead of answering it. */
+  fails?: true;
+}
+
+function agentRow(seat: LocalLegacyCutoverSeat, status: "running" | "exited" | "asleep"): AgentRow {
+  return {
+    name: seat.name, id: seat.name, principal: seat.principal, lifecycleUid: seat.lifecycleUid, sessionId: seat.sessionId, agent: seat.connector,
+    mode: "pty", status, mesh: status === "running" ? "idle" : status === "asleep" ? "asleep" : "offline",
+  };
+}
+
 interface ControllerStackFixture {
+  /** What the stand-in Manager answers to `ps`. A cell may change it. */
+  readonly rows: AgentRow[];
+  /** What it answers about itself. A cell may change that too. */
+  readonly reported: ReportedStatus;
   readonly ws: string;
   readonly cotalHome: string;
   readonly deliveryPid: number;
@@ -342,7 +379,7 @@ async function openControllerStack(
   root: string,
   label: string,
   space: string,
-  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  seats: readonly LocalLegacyCutoverSeat[],
   distCli: string,
   sharedXdgHome: string,
 ): Promise<ControllerStackFixture> {
@@ -359,6 +396,8 @@ async function openControllerStack(
   };
   const tail = (r: { stdout: string; stderr: string }) => `${r.stdout}\n${r.stderr}`.trim().replace(/\s+/g, " ").slice(-220);
 
+  const rows = seats.map((seat) => agentRow(seat, "exited"));
+  const reported: ReportedStatus = { version: SOURCE_VERSION, custody: "legacy" };
   let nc: NatsConnection | undefined;
   let serveHandle: EpServeHandle | undefined;
   let standin: ChildProcess | undefined;
@@ -465,7 +504,7 @@ async function openControllerStack(
       if (prevHome2 === undefined) delete process.env.COTAL_HOME;
       else process.env.COTAL_HOME = prevHome2;
     }
-    const registered = await registerStandinManagerEndpoint(nc, kvm, space, claimed.instanceId, principalKey(DEV_OWNER, claimed.serveIdentity.id).key, seats);
+    const registered = await registerStandinManagerEndpoint(nc, kvm, space, claimed.instanceId, principalKey(DEV_OWNER, claimed.serveIdentity.id).key, rows, reported);
     serveHandle = registered.serveHandle;
 
     const prevHome3 = process.env.COTAL_HOME;
@@ -484,7 +523,7 @@ async function openControllerStack(
       else process.env.COTAL_HOME = prevHome3;
     }
 
-    return { ws, cotalHome, deliveryPid, brokerPid, prepareCalls: registered.prepareCalls, commitCalls: registered.commitCalls, close: cleanup };
+    return { rows, reported, ws, cotalHome, deliveryPid, brokerPid, prepareCalls: registered.prepareCalls, commitCalls: registered.commitCalls, close: cleanup };
   } catch (error) {
     const verdict = await cleanup();
     throw new Error(`${error instanceof Error ? error.message : String(error)} · teardown[${verdict.ok ? "ok" : "FAILED"}]:${verdict.detail}`);
@@ -550,9 +589,9 @@ function servingRow(block: string[] | null): boolean {
   return block !== null && /^ {2}delivery\s+serving\b/.test(block[0]!);
 }
 
-function makeSeat(label: string): LocalLegacyCutoverSeat {
+function makeSeat(label: string, name = "seat_alpha"): LocalLegacyCutoverSeat {
   const uid = createHash("sha256").update(`${label}-${randomUUID()}`).digest("hex").slice(0, 26);
-  return { name: "seat_alpha", principal: "local.seat_alpha", lifecycleUid: uid, sessionId: `ses_${uid.slice(0, 16)}`, connector: "codex" };
+  return { name, principal: `local.${name}`, lifecycleUid: uid, sessionId: `ses_${uid.slice(0, 16)}`, connector: "codex" };
 }
 
 function distCliPath(): string {
@@ -572,6 +611,116 @@ function oneLine(text: string | null, max: number): string {
   return text === null ? "absent" : text.trim().replace(/\s+/g, " ").slice(0, max);
 }
 
+/** What the update does with the agents the Manager lists. Nothing is prepared or stopped in any of these. */
+async function runAgentCells(live: ControllerStackFixture, distCli: string, sharedXdgHome: string, seat: LocalLegacyCutoverSeat): Promise<void> {
+  const manager = livePidOf(live.ws, "manager");
+  const asleep = agentRow(makeSeat("resting-seat", "seat_resting"), "asleep");
+  const running = agentRow(seat, "running");
+  const update = async (name: string, rows: readonly AgentRow[], says: readonly string[], status: number, extra: Record<string, string> = {}) => {
+    live.rows.splice(0, Infinity, ...rows);
+    const run = await runCliAsync([distCli, "update", "--space", SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1", ...extra }),
+      timeoutMs: 300_000,
+    });
+    const out = `${run.stdout}\n${run.stderr}`;
+    const missing = says.filter((text) => !out.includes(text));
+    const untouched = live.prepareCalls() === 0 && livePidAlive(manager) && livePidOf(live.ws, "manager") === manager &&
+      livePidAlive(live.deliveryPid) && livePidOf(live.ws, "delivery") === live.deliveryPid;
+    record(
+      name,
+      run.status === status && missing.length === 0 && untouched,
+      `rc=${String(run.status)} missing=${JSON.stringify(missing)} prep=${live.prepareCalls()} untouched=${untouched}${missing.length || run.status !== status ? ` · out=${oneLine(out.slice(-1200), 900)}` : ""}`,
+    );
+  };
+  const stays = `The agent host for ${SPACE} stays on ${SOURCE_VERSION}.`;
+  await update("running-agents-keep-the-manager-and-the-update-says-so", [running, asleep],
+    [`${stays} Agents are running on it: seat_alpha. They keep working, but no new agent can start there until it restarts.`, `cotal down --with-agents --yes --space ${SPACE} && cotal up --space ${SPACE}`], 1);
+  await update("a-state-the-update-does-not-know-counts-as-running", [{ ...running, status: "resting" }], [`${stays} Agents are running on it: seat_alpha.`], 1);
+  delete live.reported.version;
+  await update("a-manager-that-names-no-version-stays-with-the-same-answer", [running],
+    [`The agent host for ${SPACE} stays on its earlier version. Agents are running on it: seat_alpha.`, "This ends these agents"], 1);
+  live.reported.version = SOURCE_VERSION;
+  await update("an-unreadable-list-of-agents-changes-nothing", [{ status: "exited" }], [`${stays} The update could not check which agents are running on it`], 1);
+  // The parent of a self-update takes a failure of this child as a reason to put the earlier version back.
+  await update("a-self-update-goes-on-when-the-manager-stays", [running], [`${stays} Agents are running on it: seat_alpha.`], 0,
+    { COTAL_UPDATE_TARGET_VERSION: updateRuntime.version(), COTAL_UPDATE_PARENT: String(process.pid) });
+
+  // Asked before the connectors are updated, to decide whether a restart command belongs there.
+  const version = updateRuntime.version();
+  let silent: unknown[] = [];
+  const answers = await withCliIn(live.cotalHome, distCli, async () => {
+    const own = selectOwnManagers({ space: SPACE }, undefined).managers;
+    const cut = async () => {
+      live.reported.fails = true;
+      try { return await cutoverLocalLegacyManagers({ space: SPACE }, version); }
+      finally { delete live.reported.fails; }
+    };
+    const before = await cut();
+    const asked = async (reports: string, custody: ReportedStatus["custody"]) => {
+      Object.assign(live.reported, { version: reports, custody });
+      return String(await noRestartNeededYet(own[0]!, { space: SPACE }, version));
+    };
+    const early = [await asked(SOURCE_VERSION, "custodied"), await asked(version, "legacy"), await asked(SOURCE_VERSION, "legacy")];
+    const after = await cut();
+    silent = [before.userLines.length, before.stayed, after.userLines.length, after.ok, after.stayed, after.userLines[0]];
+    return [own.length, ...early];
+  });
+  Object.assign(live.reported, { version: SOURCE_VERSION, custody: "legacy" });
+  record("the-update-knows-early-which-managers-it-will-answer-for", answers.join(",") === "1,undefined,current,answered-later", `own,held-elsewhere,current,legacy=${answers.join(",")}`);
+  const said = String(silent.pop());
+  record(
+    "a-manager-the-update-announced-gets-an-answer-when-it-stops-answering",
+    silent.join(",") === "0,false,1,true,true" && said.startsWith(`The agent host for ${SPACE} did not answer when the update came to it`) &&
+      said.endsWith(`cotal down --with-agents --yes --space ${SPACE} && cotal up --space ${SPACE}\``) && live.prepareCalls() === 0 && livePidOf(live.ws, "manager") === manager,
+    `not-announced:lines,stayed · announced:lines,ok,stayed=${silent.join(",")} · said=${oneLine(said, 300)}`,
+  );
+
+  const host: StayingManager = { space: "demo", root: "/work/demo", oldVersion: "0.249.2", targetVersion: "0.251.0", stack: "recorded", localKey: true, packaged: false };
+  const claude = { name: "first", connector: "claude", runtime: "pty" };
+  const lines = (over: Partial<StayingManager>, agents = [claude], platform: NodeJS.Platform = "linux") => runningAgentsLines({ ...host, ...over }, agents, platform).join("\n");
+  const steps = ["npm install -g cotal-ai@0.249.2\n", "cotal sleep <name> --space demo", "`cotal down` ends an agent that is not asleep", "npm install -g cotal-ai@0.251.0\n", "cd /work/demo && cotal down --space demo && cotal up --space demo\n", "cotal wake <name> --space demo"];
+  const kept = lines({});
+  const at = steps.map((step) => kept.indexOf(step));
+  const inOrder = at.every((position, index) => position > (at[index - 1] ?? 0));
+  const restart = {
+    macos: lines({}, [claude], "darwin"),
+    codex: lines({}, [claude, { ...claude, name: "second", connector: "codex" }]),
+    tmux: lines({}, [claude, { ...claude, name: "second", runtime: "tmux" }]),
+    openOrSignIn: lines({ localKey: false }),
+    packaged: lines({ packaged: true }),
+    beforeSleep: lines({ oldVersion: "0.238.0" }),
+    noVersion: lines({ oldVersion: "unknown" }),
+    fromAFile: lines({ stack: "unrecorded" }),
+    remote: lines({ stack: "remote" }),
+  };
+  const wrong = Object.entries(restart).filter(([, text]) => !text.includes("This ends these agents") || text.includes("cotal sleep") || text.includes("npm install")).map(([name]) => name);
+  const commands = [
+    restart.codex.endsWith(": `cd /work/demo && cotal down --with-agents --yes --space demo && cotal up --space demo`"),
+    restart.fromAFile.endsWith(": `cd /work/demo && cotal down --with-agents --yes`, then start it again the way you started it."),
+    restart.remote.endsWith(": `cd /work/demo && cotal manager restart --with-agents --yes --space demo`"),
+  ];
+  record("the-way-that-keeps-the-agents-is-named-only-where-it-works", inOrder && wrong.length === 0, `at=${at.join(",")} wrong=${wrong.join(",") || "none"}`);
+  record("the-restart-command-fits-the-kind-of-stack", commands.every(Boolean), `recorded,from-a-file,remote=${commands.join(",")}`);
+  const many = (count: number) => lines({}, Array.from({ length: count }, (_, index) => ({ ...claude, name: `a${index + 1}` })));
+  const cut = many(10).includes("on it: a1, a2, a3, a4, a5, a6, a7, a8 and 2 more. `cotal ps --space demo` lists them all. They keep working");
+  const whole = many(8).includes("a7, a8. They keep working") && !many(8).includes("lists them all");
+  record("a-list-that-is-cut-off-says-where-the-whole-one-is", cut && whole, `cut=${cut} whole=${whole}`);
+}
+
+/** Run `ask` as the CLI at `entry` would, over the Cotal folder of this stack. */
+async function withCliIn<T>(cotalHome: string, entry: string, ask: () => Promise<T>): Promise<T> {
+  const [home, script] = [process.env.COTAL_HOME, process.argv[1]!];
+  process.env.COTAL_HOME = cotalHome;
+  process.argv[1] = entry;
+  try { return await ask(); }
+  finally {
+    process.argv[1] = script;
+    if (home === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = home;
+  }
+}
+
 async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
   const name = "cut-keeps-the-delivery-record-on-the-serving-daemon";
   const distCli = distCliPath();
@@ -579,7 +728,7 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
 
   let live: ControllerStackFixture;
   try {
-    live = await openControllerStack(scratchRoot, "row-stack", SPACE, [{ ...seat, status: "idle" }], distCli, sharedXdgHome);
+    live = await openControllerStack(scratchRoot, "row-stack", SPACE, [seat], distCli, sharedXdgHome);
   } catch (error) {
     record(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 200)}`);
     return;
@@ -603,9 +752,31 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       return;
     }
 
+    const runningManager = livePidOf(live.ws, "manager");
+    const noFolder = join(scratchRoot, "no-such-folder");
+    const refused = await runCliAsync([distCli, "update", "--space", SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1", TMPDIR: noFolder }),
+      timeoutMs: 300_000,
+    });
+    const refusedOut = `${refused.stdout}\n${refused.stderr}`;
+    const saysWhy = refusedOut.includes(`stays on ${SOURCE_VERSION}. TMPDIR is set to ${noFolder}, which is not a folder you can write to`);
+    const sameManager = livePidAlive(runningManager) && livePidOf(live.ws, "manager") === runningManager;
+    const sameDelivery = livePidAlive(live.deliveryPid) && livePidOf(live.ws, "delivery") === live.deliveryPid;
+    record(
+      "an-unusable-temporary-folder-stops-nothing",
+      refused.status === 1 && saysWhy && live.prepareCalls() === 0 && sameManager && sameDelivery,
+      `rc=${String(refused.status)} saysWhy=${saysWhy} prep=${live.prepareCalls()} sameManager=${sameManager} sameDelivery=${sameDelivery} · out=${oneLine(refusedOut.slice(-600), 400)}`,
+    );
+
+    await runAgentCells(live, distCli, sharedXdgHome, seat);
+    live.rows.splice(0, Infinity, agentRow(seat, "exited"), agentRow(makeSeat("asleep-seat", "seat_asleep"), "asleep"));
+
+    const callerTemp = join(scratchRoot, "caller-tmp");
+    mkdirSync(callerTemp, { mode: 0o700 });
     const cliRun = await runCliAsync([distCli, "update", "--space", SPACE], {
       cwd: live.ws,
-      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" }),
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1", TMPDIR: callerTemp }),
       timeoutMs: 300_000,
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
@@ -643,6 +814,17 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       servingOnNewPid && bound && recordFollows && oldGone,
       `${control} · after: firstRead=bare bound=${bound} serving=${serving} replaced=${replaced} servingOnNewPid=${servingOnNewPid} recordFollows=${recordFollows} oldGone=${oldGone} deliveryPid=${afterPid ?? "none"} ${factsDetail("rec", afterFacts)} · bareRow=${oneLine(afterBare, 110)} · componentRow=${oneLine(afterComponents?.join(" ") ?? null, 150)}`,
     );
+
+    if (process.platform === "linux") {
+      for (const [role, pid] of [["manager", livePidOf(live.ws, "manager")], ["delivery", afterPid]] as const) {
+        const given = pid === undefined ? undefined : tempFolderOf(pid);
+        record(
+          `the-moved-${role}-keeps-the-callers-temporary-folder`,
+          given === callerTemp && existsSync(given),
+          `pid=${pid ?? "none"} callers=${given === callerTemp} exists=${given !== undefined && existsSync(given)} given=${given ?? "not set"}`,
+        );
+      }
+    }
   } finally {
     const prevHome = process.env.COTAL_HOME;
     process.env.COTAL_HOME = live.cotalHome;

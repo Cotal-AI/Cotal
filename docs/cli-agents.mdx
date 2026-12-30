@@ -82,9 +82,10 @@ undo what it already did. A Manager that cannot end the turn this way refuses be
 Managed Hermes agents on Linux and macOS can sleep with their conversation profiles. A Hermes wake
 refuses if it cannot reopen the recorded profile.
 
-Claude Code agents can sleep on Linux only. On macOS and Windows, `cotal sleep` refuses and the agent
-keeps running. On macOS, `--now` still ends the agent and keeps its name and conversation, but this
-version cannot wake it there.
+Claude Code agents can sleep on Linux and macOS. On Windows, `cotal sleep` refuses and the agent keeps
+running. On macOS, an agent neither sleeps nor wakes while its Claude project folder or its conversation
+file has an access list, because such a list can let another account write there. The refusal names
+which of the two has one. `ls -led` shows the list and `chmod -N` removes it.
 
 After ordinary sleep, Pi can reopen a saved conversation in a custom session folder even if the
 Manager restarted. If the recorded file is missing, Pi starts a new conversation and gets a notice.

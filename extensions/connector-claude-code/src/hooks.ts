@@ -34,6 +34,7 @@ import type { ClaudeEntry } from "./agui-map.js";
 import { recordCarriedFork } from "./carried.js";
 import { recordSessionState } from "./session-state.js";
 import { watchForInterrupt } from "./interrupt-watch.js";
+import { TurnRequests } from "./turn-requests.js";
 
 const STOP_TRANSCRIPT_WAIT_MS = 750;
 const STOP_TRANSCRIPT_POLL_MS = 25;
@@ -308,6 +309,8 @@ interface ClaudeHandleDeps {
   /** Answer a `Stop` hook before the turn's end is settled, for a conversation whose hook cannot
    *  wait for the final answer (see {@link settleStop}). Every later event waits for that turn end. */
   replyFirst?: boolean;
+  /** Whether the Claude Code process behind these hooks still runs. Omitted reads as running. */
+  running?: () => boolean;
   /** Optional handoff state restored during an in-process worker swap. */
   initial?: { turnOpen?: boolean; lastDelivery?: { count: number; event: string } };
 }
@@ -348,6 +351,8 @@ export interface ClaudeHooks {
    *  transcript record when a mod stops a turn, so the call returned ends that turn as `Stop` ends
    *  one. A turn that ended, or opened, since the mark is left as it is. */
   interrupting(agent: MeshAgent): () => Promise<void>;
+  /** Whether the open turn answers for a role request, which only this worker can settle. */
+  carrying(): boolean;
   /** Export minimal hook-side handoff state for an in-process worker swap. */
   exportState(): { turnOpen: boolean; lastDelivery: { count: number; event: string } | undefined };
 }
@@ -383,6 +388,10 @@ export interface ClaudeHooks {
  * does NOT substitute for this. `Stop` fires whether or not the reply survived, so it would commit a
  * batch the model never saw — the same loss, later. OpenCode can bind its ack to the turn because
  * `drive()` OWNS delivery; this connector only hands a reply off, so the ack binds to the handoff.
+ *
+ * **A role request needs both.** Other agents could do it, so an ack at the handoff leaves it with nobody
+ * when this agent dies in the middle. The confirmed handoff gives it to the turn, and the turn's end acks
+ * it or leaves it to the queue ({@link TurnRequests}).
  */
 export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   const events = (): EventHolder | undefined => deps.events?.();
@@ -466,6 +475,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  only inside a turn and every terminal closes it, so a batch relayed after one cannot bring the
    *  seat back. */
   let promptOpen = false;
+  const requests = new TurnRequests(() => promptOpen, () => deps.running?.() ?? true);
   /** Batches awaiting a delivery verdict, keyed by the EVENT OBJECT the control server passes to
    *  both `handle` and `onReply`. Frames are separate socket connections and can overlap (a
    *  `PreToolUse` from a parallel tool batch while a `UserPromptSubmit` reply is still being
@@ -473,7 +483,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  the same mis-ack this file exists to prevent, just with a new cause. The event identity is the
    *  only thing that correlates a verdict to the reply that carried the batch. A WeakMap so an
    *  event whose verdict never arrives is collected rather than leaked. */
-  const inFlight = new WeakMap<HookEvent, { ids: string[]; agent: MeshAgent; turnIds?: string[]; onceIds?: string[] }>();
+  const inFlight = new WeakMap<HookEvent, { ids: string[]; agent: MeshAgent; turn?: number; turnIds?: string[]; onceIds?: string[] }>();
   /** Once tasks this session's frames claimed whose delivery verdict has not arrived. A turn end,
    *  a session end or a replaced session before the verdict seals them, so a late receipt cannot
    *  confirm a task whose turn already ended. */
@@ -487,6 +497,14 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     for (const [id, agent] of awaitingVerdict) agent.releaseTurns([id]);
     awaitingVerdict.clear();
   };
+  /** The main turn is over, by whatever ended it. */
+  const closeTurn = (agent: MeshAgent, finished: boolean): void => {
+    sealAwaiting();
+    requests.end(agent, finished);
+    turnOpen = promptOpen = false;
+    unwatchTurn();
+    pendingTool = undefined; // don't let a stale tool attach to an idle-wait notification
+  };
   /** Ids whose delivery could not be confirmed, so they are being surfaced again. Advisory only —
    *  it labels a possible repeat for the model. Bounded; on overflow the label is dropped (never
    *  the message), because the label is a courtesy and the message is the product. */
@@ -498,11 +516,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  been waiting on is gone, so its condition is cleared too. */
   const endInterruptedTurn = async (agent: MeshAgent, path: unknown, recorded: boolean): Promise<void> => {
     if (!turnOpen) return;
-    sealAwaiting();
-    turnOpen = false;
-    unwatchTurn();
-    promptOpen = false;
-    pendingTool = undefined;
+    closeTurn(agent, true);
     flushEvents(path);
     if (!recorded) await closeEvents(Date.now());
     await safeCondition(agent, null);
@@ -570,7 +584,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // unprotected in-flight batch is the very loss this guards against. The messages stay buffered
     // and go out on a later frame once a verdict frees capacity.
     if (!agent.holdInFlight(ids)) return fittingNote(stallNote());
-    inFlight.set(ev, { ids, agent });
+    inFlight.set(ev, { ids, agent, turn: requests.mark });
     deps.surfaced?.(items);
     // At-least-once, deliberately: an unconfirmed batch is re-surfaced rather than dropped, so a
     // reply that DID land but whose confirmation was lost shows the model the same message twice.
@@ -647,11 +661,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  `StopFailure`, see {@link stopFailure}), reset presence, and wake a held channel if anything is
    *  still pending. */
   const settleTurnEnd = async (agent: MeshAgent, ev: HookEvent, event: string): Promise<Record<string, unknown>> => {
-    sealAwaiting();
-    turnOpen = false;
-    unwatchTurn();
-    promptOpen = false;
-    pendingTool = undefined; // turn ended — don't let a stale tool attach to an idle-wait notification
+    closeTurn(agent, event === "Stop");
     const stoppedAt = Date.now();
     const finish = async (position?: string | null): Promise<void> => {
       flushEvents(ev.transcript_path);
@@ -711,6 +721,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // The turn before this event ends first: its run is closed and the seat reads idle before the
     // next prompt, tool or session end is handled.
     if (deps.replyFirst) await ending;
+    requests.heard();
     try {
       // Only the main session's work dates this seat. Notifications and lifecycle resets are not progress.
       if (ev.agent_id === undefined && (event === "UserPromptSubmit" || event === "PreToolUse" || event === "PostToolBatch" || event === "Stop"))
@@ -752,10 +763,12 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           } catch {
             /* best-effort */
           }
-          // Boot push: the orientation card, a one-line note per subscribed channel (if the
-          // registry has loaded), plus any messages waiting and any turn. All advisory context.
-          const card = await orientation();
-          return await injectFrame(agent, ev, event, [card, agent.channelBriefing()], begun);
+          // Boot push: the orientation card and a one-line note per subscribed channel (if the registry has loaded). A
+          // session start begins no turn: work shown here outside one would be taken and acked with nobody to act on it, so
+          // it waits for the turn its wake starts, or the next prompt. A linked chat's own reader makes input of this context.
+          const opening = [await orientation(), agent.channelBriefing()];
+          if (!turnOpen && deps.delivery !== false) return withContextFor(agent, ev, event, opening.filter(Boolean).join("\n\n") || undefined);
+          return await injectFrame(agent, ev, event, opening, begun);
         }
         case "UserPromptSubmit": {
           const begun = terminals;
@@ -819,10 +832,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
         case "StopFailure":
           return await settleTurnEnd(agent, ev, event);
         case "SessionEnd":
-          sealAwaiting();
-          turnOpen = false;
-          unwatchTurn();
-          promptOpen = false;
+          closeTurn(agent, false);
           flushEvents(ev.transcript_path); // best-effort — the process may exit before it lands
           // `/clear` and `/resume` end one conversation and start another in the same process.
           if (ev.reason !== "clear" && ev.reason !== "resume") recordSessionState(deps.env ?? process.env, ev, "quit");
@@ -850,7 +860,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   /**
    * The reply carrying an injected batch either reached the runtime or it did not. Delivered ⇒
-   * commit exactly those ids (the sole ack site for automatic peer messages). Not delivered ⇒
+   * commit exactly those ids, except the role requests, which the turn settles. Not delivered ⇒
    * abandon them un-acked, so JetStream redelivers, `incoming` fires again, and the peer is nudged
    * again — a dropped reply costs a round trip, never the message.
    */
@@ -870,17 +880,17 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     // they re-inject on a later frame instead of auto-yielding `done` for unseen work.
     if (delivered && turnIds?.length) agent.commitSurfacedTurns(turnIds);
     if (!ids.length) return; // a turn-only frame holds no inbox batch to release or ack
-    agent.releaseInFlight(ids); // verdict is in, either way — ordinary backlog again
+    const due = delivered ? requests.shown(agent, batch.turn ?? requests.mark, ids) : ids;
+    agent.releaseInFlight(due); // verdict is in, either way — ordinary backlog again
     if (!delivered) {
       markUnconfirmed(unconfirmed, ids);
       return;
     }
     for (const id of ids) unconfirmed.delete(id);
     try {
-      const committed = agent.drainInboxDeliveries(ids);
+      const committed = agent.drainInboxDeliveries(due), count = committed.items.length + ids.length - due.length;
       if (committed.failedAckKeys?.length) markUnconfirmed(unconfirmed, committed.failedAckKeys);
-      if (committed.items.length)
-        lastDelivery = { count: committed.items.length, event: ev.hook_event_name ?? "" };
+      if (count) lastDelivery = { count, event: ev.hook_event_name ?? "" };
     } catch {
       // If the drain could not report individual outcomes, any replay may have been shown already.
       markUnconfirmed(unconfirmed, ids);
@@ -888,7 +898,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   };
 
   return {
-    handle, onReply, adoptTranscript: adoptEvents, interrupting,
+    handle, onReply, adoptTranscript: adoptEvents, interrupting, carrying: () => requests.open,
     exportState: () => ({ turnOpen, lastDelivery: lastDelivery ? { ...lastDelivery } : undefined }),
     inboxDeliveryNote: () => lastDelivery
       ? `No unread messages remain. The most recent confirmed Claude Code hook handoff carried ${lastDelivery.count} message${lastDelivery.count === 1 ? "" : "s"} as additionalContext (${lastDelivery.event}). This is a delivery receipt, not a new message.`

@@ -1,4 +1,4 @@
-import { generationKey, recordParentAdmission } from "./managed-parent-admission.js";
+import { generationKey, recordGenerationRoot, recordParentAdmission } from "./managed-parent-admission.js";
 /**
  * The decisions the auth callout runs for every connect: the connect authority, the native-key
  * issuance recorder and the permission hooks. The full auth service and a callout-only replica
@@ -240,6 +240,14 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       }, { owner: t.owner, actor: t.act.actor, lifecycleUid: t.act.lifecycleUid }, t.act.session!);
     }
   });
+  // Before a sign-in may carry display label rows, its root credential is proved live. Every label request proves it again.
+  const assertLabelRoot = async (t: ValidatedUserToken, uid: string, credid: string) => {
+    refuse();
+    if ((await observeGate(registry, uid))?.row.state !== "open")
+      throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
+    await authorizeNativeCredential(await deps.reader(), { owner: t.owner, actor: t.act.actor, uid, credid }, Date.now, true);
+    await fileArm(t);
+  };
   return {
     links, resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
     resolveEndpointCaller: endpointCallerResolver(deps, registry, dataAccount, dir, chat, refuse),
@@ -263,6 +271,8 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor,
         uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"), acceptedToken = connectionAcceptedToken(connId);
+      const labelRoot = t.act.view === undefined && t.act.scope?.includes(TAGS_CAPABILITY) && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
+      const labels = labelRoot === undefined ? undefined : true;
       const prepare = async (session: IssuerSession, beforeCommit: () => Promise<void>) => {
         // The row this connection's nonce names, read the way the client reads it.
         const existing = await session.nc.request(acceptedReadGrant(space, acceptedToken), new Uint8Array(0), { timeout: 3000 });
@@ -274,7 +284,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         if (missing) {
           // The generation ends with this bearer, which is already its resolution bound.
           const generation = mintGeneration(t.exp);
-          const perms = mint({ generation, acceptedToken, listing: true });
+          const perms = mint({ generation, acceptedToken, listing: true }, labels);
           const ref = { space, owner, actor, uid, generation };
           return { permissions: { ...perms, [NATIVE_GRANTED_GENERATION]: generation }, commit: async () => {
             const prepared = await session.store.stage({
@@ -282,8 +292,10 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
             });
             await session.store.release(prepared, async () => {});
             try {
+              if (labelRoot !== undefined) await assertLabelRoot(t, uid, labelRoot);
               // Path B's release seam: the authority check sits directly before the accepted-row write.
               await beforeCommit();
+              if (labelRoot !== undefined) recordGenerationRoot(dir, space, ref, labelRoot);
               if (grantOccurrence) recordParentAdmission(dir, space, "generation", generationKey(ref), grantOccurrence);
               await writeAcceptedRow(session.accepted, acceptedToken, ref);
             } catch (error) {
@@ -296,16 +308,20 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         const ref = row.ref;
         if (row.version !== 1 || ref === undefined || ref.space !== space || ref.owner !== owner || ref.actor !== actor || ref.uid !== uid)
           throw new Error("callout permissions: this connection's accepted row names another issued reference; reconnect under a new nonce");
-        // A generation issued before the listing row existed renews its recorded ceiling, without it.
-        const listed = mint({ generation: ref.generation, acceptedToken, listing: true });
-        try {
-          await session.store.confirm(ref, importNativeSubjectPermissions(listed));
-          return { permissions: { ...listed, [NATIVE_GRANTED_GENERATION]: ref.generation }, commit: async () => {} };
-        } catch (e) {
-          if (!(e instanceof EpEnvelopeError && e.code === "failed-precondition")) throw e;
-        }
-        const perms = mint({ generation: ref.generation, acceptedToken });
-        await session.store.confirm(ref, importNativeSubjectPermissions(perms));
+        // A generation issued before the label rows or the listing row existed renews its recorded ceiling, without them.
+        const binding = { generation: ref.generation, acceptedToken };
+        const renew = async ([ceiling, ...older]: (() => Record<string, unknown>)[]): Promise<Record<string, unknown>> => {
+          const perms = ceiling!();
+          try {
+            await session.store.confirm(ref, importNativeSubjectPermissions(perms));
+            return perms;
+          } catch (e) {
+            if (older.length && e instanceof EpEnvelopeError && e.code === "failed-precondition") return renew(older);
+            throw e;
+          }
+        };
+        const perms = await renew([...(labels ? [() => mint({ ...binding, listing: true }, labels)] : []),
+          () => mint({ ...binding, listing: true }), () => mint(binding)]);
         return { permissions: { ...perms, [NATIVE_GRANTED_GENERATION]: ref.generation }, commit: async () => {} };
       };
       if (defer) return deferredIssue(issuer, prepare);
@@ -326,13 +342,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       const endpointCred = deps.admitRequests === true && mintEndpointCalls ? t.act.credentialId : undefined;
       const extension = endpointCred && mintEndpointCalls ? { mint: mintEndpointCalls,
         sources: [source, { space, bucket: epAuthBucket(space), key: credRowKey(uid, endpointCred) }] } : undefined;
-      const beforeRelease = credid === undefined ? undefined : async () => {
-        refuse();
-        if ((await observeGate(registry, uid))?.row.state !== "open")
-          throw new EpEnvelopeError("permission-denied", "display labels require an open caller lifecycle");
-        await authorizeNativeCredential(await deps.reader(), { owner, actor, uid, credid }, Date.now, true);
-        await fileArm(t);
-      };
+      const beforeRelease = credid === undefined ? undefined : () => assertLabelRoot(t, uid, credid);
       const prepare = async (session: IssuerSession, beforeCommit: () => Promise<void>) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
         const prepared = await prepareListing(session, {

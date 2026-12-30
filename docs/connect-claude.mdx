@@ -311,7 +311,8 @@ Claude keeps only the last `--settings` flag, so a launch with a mode or `reason
 ### Choose a permission mode
 
 Managed terminal agents, including workflow helpers, start in Auto. Claude checks routine actions
-without asking you to enable Full access. A foreground launch keeps Claude's own permission mode.
+without asking you to enable Full access. When Auto isn't available to your account or model, Claude Code
+starts in its normal mode, which asks. A foreground launch keeps Claude's own permission mode.
 An explicit native permission option replaces the managed default. Choose a mode your account and
 organization allow. If Claude asks whether to make Auto your personal default, answer that question
 in Claude Code. Cotal leaves your personal settings alone.
@@ -327,6 +328,17 @@ A launch with the [`askPermissions` field](connect-apps.mdx#opt-in-launch-fields
 The agent's owner can answer each tool permission from another session while Claude's dialog stays open.
 See [Tool permissions](claude-connector-reference.mdx#tool-permissions).
 Native `--opt` values carry host-launch authority. See [Launch agents](launch-agents.mdx#set-launch-options).
+
+In a mode that asks, a managed terminal agent still answers you. It uses these Cotal tools without a prompt:
+
+- **Read:** `cotal_inbox`, `cotal_roster`, `cotal_overview`, `cotal_orientation`, `cotal_docs`, `cotal_channels`, `cotal_channel_info`, `cotal_personas`, `cotal_endpoints`, `cotal_describe`, `cotal_connection_status`
+- **Answer:** `cotal_dm`, `cotal_send`, `cotal_anycast`, `cotal_status`, `cotal_yield`
+- **Listen:** `cotal_join`, `cotal_leave`, `cotal_channel_mode`
+
+In Auto, Claude Code doesn't check these calls either.
+
+In a mode that asks, every other Cotal tool asks, such as starting or stopping an agent, changing a persona, running a workflow, calling a service or sending a file. In `plan`, an agent with a terminal asks before it answers or listens too. A [structured session](#open-a-structured-session) doesn't.
+What the agent can read and where it can write stays the same. To be asked for one of these tools too, add a rule to your Claude Code settings, for example `"ask": ["mcp__cotal__cotal_send"]` under `permissions`. A `deny` rule wins as well.
 
 Cotal never accepts Claude's first-run style, login, or Bypass Permissions warning.
 Complete the first run yourself before using managed launches.

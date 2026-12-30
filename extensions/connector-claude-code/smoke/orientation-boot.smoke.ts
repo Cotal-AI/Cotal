@@ -73,8 +73,14 @@ const checkBudget = (name: string, text: string): void => {
 };
 const full = new MeshAgent(cfg);
 queueBacklog(full);
-const delivering = createClaudeHandle({ orientation: async () => BIG_CARD });
-const startEvent = frame("SessionStart", "startup");
+// Outside a turn a session start hands over the card alone: a message shown then would be taken and answered by nobody.
+const starting = createClaudeHandle({ orientation: async () => BIG_CARD });
+const quietStart = frame("SessionStart", "startup");
+const quiet = contextOf(await starting.handle(full, quietStart));
+starting.onReply(quietStart, true);
+check("a session start outside a turn hands over the card and keeps every message waiting", quiet === BIG_CARD && full.inboxCount("automatic") === backlog.length, { length: quiet.length, waiting: full.inboxCount("automatic") });
+const delivering = createClaudeHandle({ orientation: async () => BIG_CARD, initial: { turnOpen: true } });
+const startEvent = frame("SessionStart", "compact");
 checkBudget("a session start with a full inbox keeps the card and fits the budget", contextOf(await delivering.handle(full, startEvent)));
 delivering.onReply(startEvent, true);
 

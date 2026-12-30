@@ -13,6 +13,7 @@ import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
+import { DescribeNoResponders } from "./endpoint-caller.js";
 import { discoverService, resolveService, invokeCommand, invokeRepairingSplit, goalFollowRefusal, submitAndFollowGoal, BIND_SPLIT_REISSUES, type DiscoveredService, type ResolvedService, type SubmitAndFollowGoalOptions } from "./endpoint-invoke.js";
 import { RegistryDiscoveryError } from "./endpoint-discovery.js";
 import { ProjectedCallRefusal } from "./registry-call-coverage.js";
@@ -21,7 +22,7 @@ import { EpEnvelopeError, respondedButUnbound, replyRefusedBeforeEffect, replyTa
 import { isRepeatSafeCommand } from "./endpoint-grants.js";
 import { isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
 import { ARTIFACTS_COMMANDS, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT } from "./artifacts-contract.js";
-import { REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND, type RegistryEndpointsInput, type RegistryEndpointsOutput } from "./registry-contract.js";
+import { REGISTRY_ENDPOINT, REGISTRY_ENDPOINTS_COMMAND, REGISTRY_RESERVED_ENDPOINTS, type RegistryEndpointsInput, type RegistryEndpointsOutput } from "./registry-contract.js";
 import { listRegistryEndpoints, registryListingCaller } from "./registry-client.js";
 import type { EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
@@ -593,7 +594,7 @@ export class EndpointControlPlane {
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
-      if (e instanceof RegistryDiscoveryError) throw e;
+      if (e instanceof RegistryDiscoveryError || e instanceof DescribeNoResponders) throw e;
       let failure = e;
       // Nobody listened and nothing ran, so a handle that names no instance may point at one that
       // has since been replaced. Resolve afresh and call once more on the time left. A second
@@ -647,7 +648,7 @@ export class EndpointControlPlane {
       if (nc !== this.conn.nc || this.conn.retiringConnection?.nc === nc)
         throw new EpEnvelopeError("unavailable", this.notLiveMsg());
     };
-    const resolve = async (signal = opts.signal, deadlineMs = opts.deadlineMs ?? 10_000): Promise<ResolvedService> => {
+    const resolve = async (signal = opts.signal, deadlineMs = opts.deadlineMs ?? 10_000, initial = false): Promise<ResolvedService> => {
       assertCurrent();
       signal?.throwIfAborted();
       if (retryDeadline !== undefined) deadlineMs = Math.min(deadlineMs, retryDeadline - Date.now());
@@ -661,7 +662,8 @@ export class EndpointControlPlane {
       const cached = commandCache?.get(cacheKey);
       if (cached) return cached;
       const svc = await resolveService(nc, this.identity.space, endpoint, caller, {
-        deadlineMs, signal, listing: this.listingCoordinates(),
+        deadlineMs, signal, reportNoResponders: initial && !REGISTRY_RESERVED_ENDPOINTS.some(name => name === endpoint) && "at-deadline",
+        listing: this.listingCoordinates(),
         presentedPublish: this.conn.watchDeletePermissions.get(nc)?.(),
         invocation: { command, target: opts.target },
         commands: needed,
@@ -698,12 +700,12 @@ export class EndpointControlPlane {
     // deadline, and with nothing left the refusal stands.
     const resolveFirst = async (signal = opts.signal, deadline = Date.now() + (opts.deadlineMs ?? 10_000)): Promise<ResolvedService> => {
       try {
-        return await resolve(signal, deadline - Date.now());
+        return await resolve(signal, deadline - Date.now(), true);
       } catch (e) {
         if (!(e instanceof EpEnvelopeError) || e instanceof RegistryDiscoveryError || e.code !== "failed-precondition") throw e;
         const left = deadline - Date.now();
         if (left <= 0) throw e;
-        return await resolve(signal, left);
+        return await resolve(signal, left, true);
       }
     };
     const doInvoke = async (service: ResolvedService, signal = opts.signal): Promise<EpAttributedReply> => {

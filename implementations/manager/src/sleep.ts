@@ -2,7 +2,7 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, rejectionText, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
+import { DEV_OWNER, EpEnvelopeError, freshRelaySleepRefusal, parsePrincipalKey, presenceText, principalKey, registry, rejectionText, type Connector, type ControlReply, type EpCaller, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity, previewSeatSkills } from "@cotal-ai/workspace";
 import { readRetainedSource } from "./retained-source.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -666,17 +666,14 @@ export class ManagerSleep {
     if (identityRefusal) return { ok: false, code: "UNSUPPORTED", error: identityRefusal, outcome: "not-executed" };
     let connector: ExecutionConnector;
     try {
-      connector = await this.m["resolveConnector"](a.agent);
+      // The connector this Manager runs its agents with. Once a new version of Cotal is installed, the
+      // installed connector belongs to that version and this Manager can't load it.
+      connector = registry.has("connector", a.agent) ? registry.resolve<Connector>("connector", a.agent) : await this.m["resolveConnector"](a.agent);
     } catch (error) {
       return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: rejectionText(error), outcome: "not-executed" };
     }
     if (!connector.supportsSleep && connector.name === "claude" && process.platform === "win32") {
       return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on Windows; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
-    }
-    // The connector can't check Claude Code's saved conversation on macOS yet, so a wake there is refused. A requested stop still ends the agent, and
-    // an agent that has ended keeps its record.
-    if (!exited && !now && connector.name === "claude" && process.platform === "darwin") {
-      return { ok: false, code: "UNSUPPORTED", error: `${name} cannot sleep on macOS yet: Cotal could not bring it back into its conversation. It keeps running; use cotal stop ${name} to end the agent`, outcome: "not-executed" };
     }
     // A seat whose session is not proved (its launch named no state file, or its host never confirmed
     // the session the launch pinned) cannot continue it either.
@@ -975,14 +972,18 @@ export class ManagerSleep {
     }
 
     this.parts.namesCapacity.reserve(name, owner);
+    const seen = { joined: false };
     try {
-      return await this.wakeReserved(entry, now, callerOpts?.epCaller);
+      const reply = await this.wakeReserved(entry, now, callerOpts?.epCaller, seen);
+      // The Manager does not see which messages the agent read before it was stopped.
+      return reply.ok || !seen.joined ? reply
+        : { ...reply, error: `${reply.error}; it had joined the mesh, so it may have read waiting messages and acted on them` };
     } finally {
       this.parts.namesCapacity.release(name);
     }
   }
 
-  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined): Promise<ControlReply> {
+  private async wakeReserved(entry: AsleepSeatEntry, now: number, caller: EpCaller | undefined, seen: { joined: boolean }): Promise<ControlReply> {
     const { name } = entry;
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
@@ -1011,7 +1012,7 @@ export class ManagerSleep {
     }
 
     const relaunched = await relaunchSleepingSeat(
-      { m: this.m, caller, config: this.config, state: this.state, parts: this.parts,
+      { m: this.m, caller, seen, config: this.config, state: this.state, parts: this.parts,
         recordPlacement: (execution) => this.recordWakePlacement(entry, execution) },
       entry.record,
       entry.recovered === true,
@@ -1037,7 +1038,11 @@ export class ManagerSleep {
         await this.m["awaitHandleExit"](managed.handle);
         this.m["agents"].delete(name);
         await this.restartKeeperAfterFailedWake(entry, true);
-        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${privateSessionError(error, relaunched.sessionId)}` };
+        const cause = privateSessionError(error, relaunched.sessionId);
+        if (entry.record.state !== "asleep") {
+          return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live, nor as asleep after its failed wake: ${cause}; custody was kept` };
+        }
+        return { ok: false, code: "OPERATION_FAILED", error: `could not record ${name} as live: ${cause}; its process has exited and it stays asleep` };
       } catch (stopError) {
         return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as live or confirm its exit: ${privateSessionError(stopError, relaunched.sessionId)}` };
       }

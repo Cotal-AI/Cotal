@@ -102,6 +102,8 @@ A host that edits the grant of a living agent calls its provisioner endpoint rig
 `restoreGrantedReads` sets the record to what the committed grant and the mint-time ceiling share.
 It can give back channels within that ceiling. One call of `restoreGrantedReads` covers an edit that
 takes some channels away and gives others back. A channel above the ceiling still needs provisioning.
+Provisioning the same lifecycle again with `currentReads` keeps the ceiling and adds to it, so a channel
+taken away before that call can still be given back.
 Neither call creates a record or provisions a consumer.
 
 Both calls name the agent's lifecycle and take a `readGrant` function that reads the committed row

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup, StaleCleanupRefusal } from "../daemon/manager-stale-cleanup.js";
-import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
+import { failedCopy, pickupOutcome, planFrom, probeAsApproved, probeFailure, runSteps, scopePlan, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 import * as repairModule from "../daemon/repair.js";
@@ -656,6 +656,91 @@ await cell("N6 (built by hand, not live): the digest does not change when a Mana
   const settled = here([answering("alpha")]).digest;
   for (const state of ["starting", "stopping", "restarting", "stopped"] as const) assert.equal(here([hosted("alpha", state)]).digest, settled, state);
   assert.notEqual(here([refused("alpha")]).digest, settled, "a fix still changes the digest");
+});
+
+/** What an approval meets: today's plan, looked at with the digest that comes back. */
+const probeOf = (managers: HostedManager[], extra: Partial<DaemonStatus> = {}): RepairProbe => ({ status: status({ managers, ...extra }), statusUnknown: false, service: { kind: "this" } });
+const planOf = (probe: RepairProbe) => planFrom(probe, VERSION);
+const stoppedOnes = (plan: { steps: readonly RepairStep[] }) => plan.steps.find(item => item.step === "spaces" && item.outcome === "fix")?.spaces ?? [];
+
+await cell("N13 (built by hand, not live): an approved plan holds while the service starts its stopped spaces again, in every group and state", async () => {
+  const names = ["alpha", "beta", "gamma"], connector = (space: string): HostedManager => ({ ...refused(space), startupFailure: "connector-setup-failed" });
+  let compared = 0;
+  for (const stop of [refused, connector]) {
+    const approved = planOf(probeOf(names.map(space => stop(space))));
+    assert.deepEqual(stoppedOnes(approved), names);
+    for (const state of ["starting", "restarting", "answering"] as const) for (let group = 1; group < 8; group++) {
+      const now = probeOf(names.map((space, at) => group & 1 << at ? hosted(space, state) : stop(space)));
+      const label = `${stop === refused ? "" : "connectors, "}${state}, ${names.filter((_, at) => group & 1 << at).join(" and ")}`;
+      if (compared === 0) console.log(`  N13 approved ${approved.digest.slice(0, 12)} ${JSON.stringify(stoppedOnes(approved))}; read again ${planOf(now).digest.slice(0, 12)} ${JSON.stringify(stoppedOnes(planOf(now)))}`);
+      assert.notEqual(planOf(now).digest, approved.digest, `${label}: read again, the plan is another one`);
+      const found = planOf(probeAsApproved(now, approved, planOf));
+      assert.equal(found.digest, approved.digest, label);
+      assert.deepEqual(stoppedOnes(found), names, label);
+      const started: string[] = [];
+      await startSpaces(found.steps.find(item => item.step === "spaces" && item.outcome === "fix")!, async () => now.status, async space => { started.push(space); return { space, state: "answering", restarts: 0 }; });
+      assert.deepEqual(started, names.filter((_, at) => !(group & 1 << at)), `${label}: only a space that is still stopped is started`);
+      compared++;
+    }
+  }
+  assert.equal(compared, 42);
+});
+
+await cell("N14 (built by hand, not live): any other change leaves an approved plan refused", () => {
+  const approved = planOf(probeOf([refused("alpha"), refused("beta")])), going = hosted("alpha", "starting");
+  const changes: Record<string, RepairProbe> = {
+    "another space stopped": probeOf([going, refused("beta"), refused("gamma")]),
+    "another space stopped, and both named ones go": probeOf([going, hosted("beta", "answering"), refused("gamma")]),
+    "a named space was turned off here": probeOf([going, hosted("beta", "stopped", false)]),
+    "a named space that starts is being turned off": probeOf([hosted("alpha", "starting", false), refused("beta")]),
+    "a named space is gone": probeOf([refused("beta")]),
+    "a named space needs its old registration removed": probeOf([going, refused("beta", STALE)]),
+    "the space needs a new registration": probeOf([going, refused("beta")], { serviceIdentityRepair: [{ space: "alpha" }] }),
+    "another installation runs the service": { ...probeOf([going, refused("beta")]), service: other(VERSION) },
+    "the service runs another version": probeOf([going, refused("beta")], { version: "2.3.0" }),
+    "the service is not running": { status: undefined, statusUnknown: false, service: { kind: "this" } },
+  };
+  for (const [label, now] of Object.entries(changes)) {
+    assert.equal(probeAsApproved(now, approved, planOf), now, `${label}: nothing is found`);
+    assert.notEqual(planOf(now).digest, approved.digest, label);
+  }
+  assert.equal(Object.keys(changes).length, 10);
+});
+
+await cell("N16 (built by hand, not live): spaces that run as usual don't use up the search, and the search ends", () => {
+  const some = (count: number, item: (space: string) => HostedManager) => Array.from({ length: count }, (_, at) => item(`space-${String(at).padStart(2, "0")}`));
+  const connector = (space: string): HostedManager => ({ ...refused(space), startupFailure: "connector-setup-failed" });
+  /** The approved plan's stopped spaces, today's managers, and how many plans finding them took. */
+  const look = (then: HostedManager[], now: HostedManager[]) => {
+    const approved = planOf(probeOf(then)), today = probeOf(now);
+    let plans = 0;
+    const began = performance.now(), found = probeAsApproved(today, approved, probe => { plans++; return planOf(probe); });
+    return { found: found !== today && planOf(found).digest === approved.digest, stopped: stoppedOnes(planOf(found)), plans, took: Math.round(performance.now() - began) };
+  };
+  const twelve = some(12, answering), at = (managers: HostedManager[], ...items: HostedManager[]) => [...managers, ...items];
+  const one = look(at(twelve, refused("alpha")), at(twelve, hosted("alpha", "starting")));
+  assert.deepEqual([one.found, one.stopped, one.plans], [true, ["alpha"], 2], "one of thirteen: today's plan, then the one that starts");
+  const two = look(at(twelve, refused("alpha"), refused("beta")), at(twelve, hosted("alpha", "starting"), hosted("beta", "restarting")));
+  assert.deepEqual([two.found, two.stopped, two.plans], [true, ["alpha", "beta"], 30], "two of fourteen: today's plan, each one of both kinds, then the two that start");
+  const thirty = some(30, answering), last = thirty.slice(-2).map(manager => manager.space);
+  const pair = look(thirty.map(manager => last.includes(manager.space) ? connector(manager.space) : manager), thirty);
+  assert.deepEqual([pair.found, pair.stopped, pair.plans], [true, last, 931], "the last two of thirty that all run by now");
+  const eight = look(some(8, refused), some(8, space => hosted(space, "starting")));
+  assert.deepEqual([eight.found, eight.stopped.length], [true, 8], "eight that go at once");
+  const most = look(some(20, refused), some(20, space => hosted(space, "starting")));
+  assert.deepEqual([most.found, most.stopped, most.plans], [false, [], 1001], "twenty that go at once are refused, after today's plan and 1000 others");
+  console.log(`  N16 plans made: ${[one, two, pair, eight, most].map(item => `${item.plans} in ${item.took} ms`).join(", ")}`);
+});
+
+await cell("N15 (built by hand, not live): one account's approved plan looks at that account's spaces only", () => {
+  const scope = { spaces: new Set(["alpha", "beta"]) }, before = probeOf([refused("alpha"), refused("beta"), refused("theirs")]);
+  const digest = scopePlan(planOf(before), scope).digest, found = (now: RepairProbe) => probeAsApproved(now, { digest, scope }, planOf);
+  const now = probeOf([hosted("alpha", "starting"), refused("beta"), hosted("theirs", "starting")]);
+  assert.notEqual(scopePlan(planOf(now), scope).digest, digest);
+  assert.deepEqual(stoppedOnes(scopePlan(planOf(found(now)), scope)), ["alpha", "beta"]);
+  assert.equal(found(now).status?.managers?.find(manager => manager.space === "theirs")?.state, "starting", "the other account's space stays as it was read");
+  const many = Array.from({ length: 12 }, (_, at) => hosted(`theirs-${at}`, "starting"));
+  assert.equal(scopePlan(planOf(found(probeOf([hosted("alpha", "answering"), refused("beta"), ...many]))), scope).digest, digest, "and doesn't count");
 });
 
 await cell("N7 (built by hand, not live): applying runs nothing for a not-ready space and starts none", async () => {

@@ -1005,6 +1005,51 @@ function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
   return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
 
+/** Agents of a Manager whose installed connector has another version: one sleeps, wakes and then ends by itself, one is stopped. */
+async function checkSleepAfterInstallation(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "sleep-after-installation", stopped = "stopped-after-installation";
+  const shows = (agent: string, status: string) => until(() => peer.getRoster().find((row) => row.card.name === agent && row.status === status));
+  const kept = (agent: string) => manager["sleepComponent"].asleep.get(agent);
+  for (const agent of [name, stopped]) {
+    const text = `a message for ${agent}`;
+    writePersona(workspace, agent);
+    const started = await manager.startAgent({ name: agent, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(started.ok, JSON.stringify(started));
+    assert.ok(await shows(agent, "idle"));
+    await sendPeerDm(peer, agent, text);
+    assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await shows(agent, "idle"));
+  }
+  const loader = manager["resolveConnector"], differs = "smoke: the installed connector has another version";
+  const install = () => { manager["resolveConnector"] = async () => { throw new Error(differs); }; };
+  try {
+    install();
+    const slept = await manager.sleep(name);
+    check("an agent can sleep after a new version was installed", slept.ok && Boolean(await shows(name, "asleep")), slept);
+    const early = await manager.wake(name);
+    check("its wake waits for a Manager of the installed version", !early.ok && early.error?.includes(differs) === true && Boolean(kept(name)), early);
+    manager["resolveConnector"] = loader;
+    const woken = await manager.wake(name);
+    check("and then it wakes", woken.ok && Boolean(await shows(name, "idle")), woken);
+
+    install();
+    const pid = manager["agents"].get(name)?.handle.pid;
+    if (pid) process.kill(pid, "SIGKILL");
+    await until(() => kept(name));
+    check("an agent that ends by itself after the installation is kept", kept(name)?.record.stopped?.reason === "killed", kept(name)?.record.stopped);
+    manager["resolveConnector"] = loader;
+    const again = await manager.wake(name);
+    check("and wakes in its conversation", again.ok && (again.data as { conversation?: string }).conversation === "same", again);
+
+    install();
+    const ended = await manager["opStop"]({ name: stopped }, "operator", true);
+    check("an agent that is stopped after the installation is not kept", ended.ok && !manager["agents"].has(stopped) && !kept(stopped) &&
+      !readSeatRecord(workspace, manager["config"].space, stopped), ended);
+  } finally {
+    manager["resolveConnector"] = loader;
+    for (const agent of [name, stopped]) await manager["opStop"]({ name: agent }, "operator", true);
+  }
+}
+
 /** Refuse a sleep after the agent paused for it, once while the agent can't be told to go on and once while it can. */
 async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
   const name = "sleep-refused-late", text = `a message after the refused sleep of ${name}`;
@@ -1466,6 +1511,76 @@ async function checkFailedWakeReplies(manager: Manager, peer: CotalEndpoint, wor
   } finally {
     manager["config"].readinessTimeoutMs = budget;
     await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
+/** Fail a wake after the woken agent has answered a waiting message: at the proof of its conversation and at its live
+ *  record, each with an asleep record that can be written and with one that can't. */
+async function checkWakeFaultAfterTurn(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+  const name = "wake-fault-after-turn", text = `a message that waited for ${name}`;
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+  const joined = "it had joined the mesh, so it may have read waiting messages and acted on them";
+  const sleep = manager["sleepComponent"], arm = manager["armSessionRecovery"], restore = sleep["restoreLiveRecordAfterAbortedSleep"];
+  const handles: AgentHandle[] = [];
+  const answered = () => until(() => provider.inFlightRequests === 0 && provider.turns.some((turn) => turn.allText.includes(text)));
+  const state = () => manager["agents"].has(name) ? "live" : sleep.asleep.get(name)?.record.state;
+  let unblock: (() => void) | undefined;
+  const block = () => { unblock = obstructSeatRecordWrite(seatRecordPath(workspace, space, name)); };
+  const free = () => { unblock?.(); unblock = undefined; };
+  try {
+    await sendPeerDm(peer, name, text);
+    let ran: unknown;
+    manager["armSessionRecovery"] = async () => {
+      ran = await answered();
+      throw new Error("smoke: the conversation can't be proved");
+    };
+    const unproved = await manager.wake(name);
+    check("a wake that fails after the agent took a turn says that it may have read messages",
+      ran === true && !unproved.ok && unproved.code === "OPERATION_FAILED" && state() === "asleep" &&
+      unproved.error === `${name} could not verify the conversation after wake; its process has exited and it stays asleep; ${joined}`, { ran, unproved });
+    manager["armSessionRecovery"] = async () => { block(); throw new Error("smoke: the conversation can't be proved"); };
+    const unsettled = await manager.wake(name);
+    check("it says so too when the agent could not be recorded as asleep again",
+      !unsettled.ok && unsettled.code === "OPERATION_UNKNOWN" && state() === "waking" &&
+      unsettled.error === `could not record ${name} as asleep after its failed wake; custody was kept; ${joined}`, unsettled);
+    free();
+    manager["armSessionRecovery"] = arm;
+    sleep["restoreLiveRecordAfterAbortedSleep"] = () => { throw new Error("smoke: no live record"); };
+    const unrecorded = await manager.wake(name);
+    check("and when a later wake's agent could not be recorded as live",
+      !unrecorded.ok && unrecorded.code === "OPERATION_FAILED" && state() === "asleep" &&
+      unrecorded.error === `could not record ${name} as live: smoke: no live record; its process has exited and it stays asleep; ${joined}`, unrecorded);
+    sleep["restoreLiveRecordAfterAbortedSleep"] = (...args: unknown[]) => { block(); return Reflect.apply(restore, sleep, args) as void; };
+    const neither = await manager.wake(name);
+    const said = neither.ok ? "" : String(neither.error);
+    check("a wake that can record the agent neither as live nor as asleep does not say that it stays asleep",
+      !neither.ok && neither.code === "OPERATION_UNKNOWN" && state() === "waking" && !said.includes("stays asleep") &&
+      said.startsWith(`could not record ${name} as live, nor as asleep after its failed wake: `) && said.endsWith(`; custody was kept; ${joined}`), neither);
+    sleep["restoreLiveRecordAfterAbortedSleep"] = restore;
+    const refused = await manager.wake(name).then((reply) => reply.ok ? "" : String(reply.error), String);
+    const kept = state();
+    free();
+    const again = await manager.wake(name);
+    check("a wake after it says why it can't go on, and wakes the agent once its record can be written",
+      refused !== "" && kept === "waking" && again.ok && state() === "live", { refused, kept, again });
+    assert.ok(await until(() => provider.inFlightRequests === 0 && peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+    const slept = await manager.sleep(name);
+    assert.ok(slept.ok, JSON.stringify(slept));
+    sleep["restoreLiveRecordAfterAbortedSleep"] = ({ handle }: { handle: AgentHandle }) => {
+      const { stop } = handle;
+      handles.push(handle);
+      handle.stop = () => { handle.stop = stop; throw new Error("smoke: no stop"); };
+      throw new Error("smoke: no live record");
+    };
+    const unconfirmed = await manager.wake(name);
+    check("a wake whose agent could neither be recorded as live nor be seen to end says it as well",
+      !unconfirmed.ok && unconfirmed.code === "OPERATION_UNKNOWN" && handles.length === 1 &&
+      unconfirmed.error === `could not record ${name} as live or confirm its exit: smoke: no stop; ${joined}`, unconfirmed);
+  } finally {
+    free();
+    manager["armSessionRecovery"] = arm;
+    sleep["restoreLiveRecordAfterAbortedSleep"] = restore;
+    await retireWakeFaultSeat(manager, name, handles);
   }
 }
 
@@ -2511,6 +2626,7 @@ try {
 
     await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
     await checkRefusedSleep(mgr, peerA, staticWs);
+    await checkSleepAfterInstallation(mgr, peerA, staticWs);
     await checkTurnDuringSleep(mgr, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth);
     await checkKeeperFenceWords(mgr, peerA, staticWs,
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
@@ -3049,6 +3165,7 @@ try {
     await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
     await checkRefusedFreshWakeRetry(mgr, peerA, staticWs, staticSpace, sandboxHome);
     await checkFailedWakeReplies(mgr, peerA, staticWs);
+    await checkWakeFaultAfterTurn(mgr, peerA, staticWs, staticSpace);
     await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
     const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
     assert.ok(findPiSessionFile(sandboxHome, scanSession));
@@ -3712,7 +3829,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 187;
+const EXPECTED_CHECKS = 199;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

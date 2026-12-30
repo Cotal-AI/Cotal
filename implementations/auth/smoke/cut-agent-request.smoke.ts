@@ -42,9 +42,10 @@ function headOf(cut?: unknown): RegistrationHead {
 
 const cutOf = (extra: Record<string, unknown> = {}) => ({ ...emptyCut, ...extra });
 const noCut = headOf(), emptyHead = headOf(cutOf());
-const startedOnly = headOf(cutOf({ started: true }));
+const start = { changeId: hex(900) }, done = { ...start, done: true };
+const startedOnly = headOf(cutOf({ start }));
 const markerOnly = headOf(cutOf({ forbidWrite: true }));
-const enabled = headOf(cutOf({ started: true, forbidWrite: true }));
+const enabled = headOf(cutOf({ start: done, forbidWrite: true }));
 
 function endEntry(n: number, person: string, revision: string, open: boolean) {
   return [changeKey(hex(n)), { kind: "end-membership", revision, document: { token: hex(n), sha256: `${hex(n)}${hex(n)}` }, open, person }] as const;
@@ -115,7 +116,7 @@ function cell51(ck: Ck) {
   ck.eq("cell 51: cut writes not enabled, with an empty cut state, is failed-precondition 15", answer(body(), emptyHead), "failed-precondition 15");
   ck.ok("cell 51: its reason names the disabled writes", messageOf(body(), noCut).includes("cut writes are not enabled"));
   ck.eq("cell 51 control: the same body on a head with both marks passes", answer(body(), enabled), "passes");
-  ck.eq("cell 51 control: the same body on a head with only the marker passes", answer(body(), markerOnly), "passes");
+  ck.eq("cell 51 control: completion without the forbid marker is failed-precondition 15.3", answer(body(), headOf(cutOf({ start: done }))), "failed-precondition 15.3");
 }
 
 function cell53(ck: Ck) {
@@ -227,18 +228,19 @@ function grammarCell(ck: Ck) {
 
 function headStatesCell(ck: Ck) {
   const withEnds = (ends: unknown, marks: Record<string, unknown>) => headOf(cutOf({ ...marks, changes: ends }));
-  const startedWithEnd = withEnds(oneOpen, { started: true });
-  const laterEnd = withEnds(oneOpen, { started: true, forbidWrite: true });
+  const startedWithEnd = withEnds(oneOpen, { start });
+  const laterEnd = withEnds(oneOpen, { start: done, forbidWrite: true });
   ck.eq("head state: no cut field is failed-precondition 15", answer(body(), noCut), "failed-precondition 15");
   ck.eq("head state: a cut with neither mark is failed-precondition 15", answer(body(), emptyHead), "failed-precondition 15");
   ck.eq("head state: the started mark alone is failed-precondition 15.3", answer(body(), startedOnly), "failed-precondition 15.3");
   ck.eq("head state: started with an open end is failed-precondition 15.3, because of the marker and not the end", answer(body(), startedWithEnd), "failed-precondition 15.3");
-  ck.eq("head state: the marker alone passes", answer(body(), markerOnly), "passes");
+  ck.eq("head state: the marker alone cannot enable cuts", answer(body(), markerOnly), "failed-precondition 15");
+  ck.eq("head state: a marker with an unfinished start cannot enable cuts", answer(body(), headOf(cutOf({ start, forbidWrite: true }))), "failed-precondition 15.3");
   ck.eq("head state: both marks pass", answer(body(), enabled), "passes");
   ck.eq("fixture: the later-end head holds one open end", openEnds(laterEnd), 1);
   ck.eq("head state: a later membership end that is still open on an enabled head passes, since one person leaving must not block every cut", answer(body(), laterEnd), "passes");
-  ck.eq("head state: a finished end on an enabled head passes", answer(body(), withEnds(finishedEnd, { started: true, forbidWrite: true })), "passes");
-  const two = withEnds(twoOpen, { started: true, forbidWrite: true });
+  ck.eq("head state: a finished end on an enabled head passes", answer(body(), withEnds(finishedEnd, { start: done, forbidWrite: true })), "passes");
+  const two = withEnds(twoOpen, { start: done, forbidWrite: true });
   ck.eq("fixture: the two-end head holds two open ends", openEnds(two), 2);
   ck.eq("head state: two open ends on an enabled head pass", answer(body(), two), "passes");
   ck.eq("head state: a malformed body on that head is still bad-request", answer(body({ agent: "alias" }), laterEnd), "bad-request 15.1");

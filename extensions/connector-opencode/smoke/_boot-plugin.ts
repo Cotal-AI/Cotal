@@ -39,7 +39,7 @@ export async function disposeInProcess(hooks: object | undefined): Promise<void>
 /** A fake OpenCode 2.x plugin context, for smokes that drive `setupCotal` with no opencode process
  *  and no real HTTP server behind it — only the fake server the smoke itself runs. `session.hook`,
  *  `tool.hook` and `permission.hook` each just record `(name, cb)`; `tool.transform` calls the
- *  handler with an editor whose `add` records every tool definition; `event.subscribe` returns an
+ *  handler with an editor whose `add` records every tool definition, and `tool.reload` starts that list again; `event.subscribe` returns an
  *  async generator the test feeds one event at a time with `feed()`, ended with `end()`. The real
  *  context also carries the location it was made for; a smoke that needs it passes one. */
 export interface FakeOpenCode2Context extends OpenCode2Context {
@@ -86,6 +86,16 @@ export function fakeOpenCode2Context(location?: { directory: string; workspaceID
     }
   }
 
+  const editor: OpenCode2ToolEditor = {
+    add: (def) => addedTools.push(def),
+    list: () => addedTools.map((t) => ({ id: t.name })),
+    remove(id) {
+      const index = addedTools.findIndex(t => t.name === id);
+      if (index >= 0) addedTools.splice(index, 1);
+    },
+  };
+  const transforms: ((ed: OpenCode2ToolEditor) => void | Promise<void>)[] = [];
+
   const ctx = {
     ...(location ? { location } : {}),
     sessionHooks,
@@ -102,14 +112,12 @@ export function fakeOpenCode2Context(location?: { directory: string; workspaceID
         toolHooks.set(name, fn);
       },
       async transform(fn: (ed: OpenCode2ToolEditor) => void | Promise<void>) {
-        await fn({
-          add: (def) => addedTools.push(def),
-          list: () => addedTools.map((t) => ({ id: t.name })),
-          remove(id) {
-            const index = addedTools.findIndex(t => t.name === id);
-            if (index >= 0) addedTools.splice(index, 1);
-          },
-        });
+        transforms.push(fn);
+        await fn(editor);
+      },
+      async reload() {
+        addedTools.length = 0;
+        for (const fn of transforms) await fn(editor);
       },
     },
     permission: {

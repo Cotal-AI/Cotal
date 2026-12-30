@@ -10,7 +10,7 @@ import {
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, userAuthStateDir } from "@cotal-ai/workspace";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
-import type { AgentHandle } from "./runtime/index.js";
+import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import type { Manager } from "./manager.js";
 import { DEPROVISION_TIMEOUT_MS } from "./seat-stop.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -75,6 +75,8 @@ export interface RetirementDeps {
   trackLifecycle(): () => void;
   beginLifecycle(): (() => void) | undefined;
   running(name: string): { lifecycleUid: string } | undefined;
+  handles(): AgentHandle[];
+  recordedRuntime(kind: string): Promise<ExecutionRuntime>;
 }
 
 /** Builds the {@link RetirementDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -95,6 +97,8 @@ export function retirementDeps(m: Manager): RetirementDeps {
     trackLifecycle: () => { m["lifecycleInFlight"]++; return () => m["releaseLifecycle"](); },
     beginLifecycle: () => m["beginLifecycle"](),
     running: (name) => m["agents"].get(name),
+    handles: () => [...m["agents"].values()].map(({ handle }) => handle),
+    recordedRuntime: (kind) => m["recordedRuntime"](kind),
   };
 }
 
@@ -146,6 +150,8 @@ export class Retirement {
       exited: (target) => this.seatExited(target),
       recorded: (target) => this.dropSeatRecord(target),
       finish: (target) => this.confirmRetirement(target),
+      handles: () => deps.handles(),
+      runtimeOf: (kind) => deps.recordedRuntime(kind),
     }, state);
   }
 

@@ -3,6 +3,7 @@ import type { MeshAgent, PromptHold, PromptVerdict } from "@cotal-ai/connector-c
 import { answeredInput, questionContent, submitted } from "./question-prompt.js";
 import { readMode } from "./structured-launch.js";
 import { record, type ClaudeStructuredTransport } from "./structured-transport.js";
+import { COTAL_TOOL, UNASKED_TOOLS } from "./unasked-tools.js";
 
 const DENIED = "Permission denied by the seat owner.";
 const WAITING_MAX = 32;
@@ -10,22 +11,13 @@ const USED_MAX = 4096;
 type Frame = Record<string, unknown>;
 type Hold = { prompt: PromptHold; tool: string; toolId: string; handed: boolean; allow?: boolean };
 
-const COTAL_TOOL = "mcp__cotal__";
-/** The Cotal tools that run without a question in "plan". There Claude Code asks for every tool that may change something, also for the ones
- *  the launch allows. These read, answer, or change only what the agent itself listens to. Any other tool asks, one added later too. */
-export const PLAN_TOOLS: ReadonlySet<string> = new Set([
-  "cotal_inbox", "cotal_roster", "cotal_overview", "cotal_orientation", "cotal_docs", "cotal_channels", "cotal_channel_info", "cotal_personas",
-  "cotal_endpoints", "cotal_describe", "cotal_connection_status",
-  "cotal_send", "cotal_dm", "cotal_anycast", "cotal_status", "cotal_yield",
-  "cotal_join", "cotal_leave", "cotal_channel_mode",
-]);
-
-/** Whether Claude Code asks about one of {@link PLAN_TOOLS} only because of its mode. A person's own rule is another reason, and a project's
- *  own server of the same name has another source. A reason or source this version doesn't know is a question too. */
+/** Whether Claude Code asks about one of {@link UNASKED_TOOLS} only because of its mode: in "plan" it asks for every tool that may change something,
+ *  also for the ones the launch allows. A person's own rule is another reason, and a project's own server of the same name has another source. A reason
+ *  or source this version doesn't know is a question too. */
 function asksForItsMode(request: Frame | undefined): boolean {
   const server = record(request?.mcp_server), tool = request?.tool_name;
   return request?.subtype === "can_use_tool" && request.decision_reason_type === "mode" && server?.name === "cotal" && server.source === "dynamic"
-    && typeof tool === "string" && tool.startsWith(COTAL_TOOL) && PLAN_TOOLS.has(tool.slice(COTAL_TOOL.length));
+    && typeof tool === "string" && tool.startsWith(COTAL_TOOL) && UNASKED_TOOLS.has(tool.slice(COTAL_TOOL.length));
 }
 
 function contentFor(tool: string, input: Frame, toolId: string): PromptContent | undefined {

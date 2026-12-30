@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1334,
+    "total": 1337,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1084
+    "non-render/control": 1087
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -889,6 +889,20 @@
       "kind": "status-token",
       "anchor": "\"offline\"",
       "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "runningAgentsLines(staying, agents.running)",
+      "class": "non-render/control",
+      "rationale": "The update names the agents whose process runs, because they keep a Manager on its version. It says nothing about their work."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "uncheckedAgentsLine(staying)",
+      "class": "non-render/control",
+      "rationale": "The update reports that it could not read the list of agents, not what an agent does."
     },
     {
       "path": "implementations/cli/src/commands/update-process.ts",
@@ -4317,6 +4331,13 @@
       "anchor": "   observed.authority = \"offline\";\n    observed.attempted",
       "class": "non-render/control",
       "rationale": "Doctor renewal authority: records that the repair ran without the mesh lease; not an agent presence status."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-stay.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "An agent held asleep has no process, so the update leaves it out of the running agents. The state is not displayed."
     },
     {
       "path": "implementations/cli/src/commands/who.ts",

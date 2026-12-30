@@ -4,7 +4,7 @@ import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import { CHANNEL_CATCHUP_AGE_MS, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey, wakesForAttention } from "./agent-inbox-model.js";
-import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
+import { CarriedRequests, InboxCommits, safeAck } from "./agent-inbox-commits.js";
 import { RecallWalk } from "./recall-walk.js";
 import { readCommittedEvent } from "./read-committed-event.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
@@ -36,13 +36,14 @@ export class AgentInbox {
       this.transportDrops++;
       for (const p of this.inbox.filter((x) => x.take && !this.inFlightIds.has(x.item.recvKey))) this.regate(p);
     }
-    if (connected && this.mayAskTakes()) this.announceHeld();
+    if (connected) this.onBound();
   }
 
-  /** The endpoint finished binding. The announcement a rebuild triggers comes from here and not from
-   *  its transport edge, so a host is not asked about a held request before the bind can answer for it.
-   *  Other wakes are unchanged, such as the take retry timer. */
+  /** The link is up, and the endpoint has bound where it had to. Each held copy is renewed at once, because its next
+   *  renewal may come after its ack wait. The announcement a rebuild triggers waits for the bind ({@link mayAskTakes}),
+   *  so a host is not asked about a held request before the bind can answer for it. */
   onBound(): void {
+    for (const key of this.inFlightIds.keys()) { this.stopRenewal(key); this.keepOwned(key); }
     if (this.mayAskTakes()) this.announceHeld();
   }
 
@@ -70,8 +71,8 @@ export class AgentInbox {
     this.takeRetry = undefined;
   }
 
-
   private inbox: Pending[] = [];
+  private readonly carried = new CarriedRequests((key) => this.releaseInFlight([key]));
   private omittedChannelCount = 0;
 
   get omittedChannelPosts(): number {
@@ -346,7 +347,7 @@ export class AgentInbox {
     // double-surfaces. So only a durable delivery may replace the stored handle; a live duplicate is
     // dropped as-is. A first stored channel copy upgrades the handle without a second wake.
     // JetStream redelivery re-announces the item so a dropped wake can be retried.
-    const existing = key === undefined ? undefined : this.inbox.find((p) => p.item.id === key) ?? this.gated.find((p) => p.item.id === key);
+    const existing = key === undefined ? undefined : this.inbox.find((p) => p.item.id === key) ?? this.gated.find((p) => p.item.id === key) ?? this.carried.get(key);
     if (existing) {
       if (delivery.durable) {
         existing.ack = delivery.ack;
@@ -358,7 +359,7 @@ export class AgentInbox {
         // A role request taken for an earlier copy and not yet shown needs a take of this one: the
         // broker redelivered it, so the earlier take may have lost it to another holder.
         else if (existing.take && existing.takenCount !== existing.item.deliveryCount) this.regate(existing);
-        if (!this.announcedAtBind(existing) && (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1)) this.emit("incoming", existing.item);
+        if (!this.carried.has(existing.item.recvKey) && !this.announcedAtBind(existing) && (existing.item.kind !== "channel" || (delivery.redelivery?.deliveryCount ?? 1) > 1)) this.emit("incoming", existing.item);
       }
       return;
     }
@@ -947,6 +948,15 @@ export class AgentInbox {
     return true;
   }
 
+  /** The frame that held `ids` showed them. Its hold on each role request becomes the turn's. Returns the other ids. */
+  carryRequests(ids: readonly string[], holds: () => boolean): string[] {
+    this.releaseInFlight(ids.filter((id) => this.carried.has(id))); // an overlapping frame gave the turn its hold already
+    const taken = this.carried.carry(this.inbox, ids, holds);
+    this.noteAutomaticHeadProgress(taken);
+    this.inbox = this.inbox.filter((p) => !taken.includes(p));
+    return ids.filter((id) => !this.carried.has(id));
+  }
+
   /** Whether this id is currently protected from the overflow valve — i.e. some frame is mid-delivery
    *  holding it. Read-only observability for the property {@link holdInFlight} establishes. A caller
    *  that needs a batch to actually BE in flight before it acts must wait on this, never on a sleep:
@@ -963,6 +973,7 @@ export class AgentInbox {
       if (held === undefined) continue;
       if (held <= 1) {
         this.inFlightIds.delete(id);
+        this.carried.delete(id);
         this.stopRenewal(id);
         if (!this.lowerOnRelease.delete(id)) continue;
         // A failed turn leaves the entry buffered; the change it missed applies now.
@@ -988,10 +999,10 @@ export class AgentInbox {
    *  take, and an abandoned one (released) runs out and redelivers. */
   private keepOwned(key: string): void {
     if (this.renewals.has(key)) return;
-    const p = this.inbox.find((x) => x.item.recvKey === key);
+    const p = this.carried.get(key) ?? this.inbox.find((x) => x.item.recvKey === key);
     if (!p?.redelivery || !this.renewOwned(p)) return;
     const timer = setInterval(() => {
-      const held = this.inbox.find((x) => x.item.recvKey === key);
+      const held = this.carried.get(key) ?? this.inbox.find((x) => x.item.recvKey === key);
       if (!held || !this.renewOwned(held)) this.stopRenewal(key);
     }, p.redelivery.ackWaitMs / 2);
     timer.unref?.();
@@ -1008,8 +1019,8 @@ export class AgentInbox {
    *  wait may have run out (a stalled loop, a link down for longer than the wait) would extend the
    *  copy the broker has since handed to another reader. Renewal stops instead and the copy is the
    *  broker's to redeliver. Nothing is sent while the link is down, because the client buffers a
-   *  publish and would replay it after the wait had run out; a handle whose connection was torn
-   *  down throws, which is the same lost ownership. */
+   *  publish and would replay it after the wait had run out. A handle whose connection was torn
+   *  down throws. {@link onBound} renews both once the link is back, if their wait still runs. */
   private renewOwned(p: Pending): boolean {
     if (!p.redelivery || p.ownedUntil === undefined || Date.now() >= p.ownedUntil) return false;
     if (!this._transportConnected || !this.deps.connected()) return true;
@@ -1064,7 +1075,7 @@ export class AgentInbox {
     const regated = this.gated.filter((p) => wanted.has(p.item.recvKey) && p.takenOnce);
     const unshown = new Set(this.gated.filter((p) => wanted.has(p.item.recvKey) && !p.takenOnce).map((p) => p.item.recvKey));
     if (regated.length) this.gated = this.gated.filter((p) => !regated.includes(p));
-    const selected = [...this.inbox.filter((p) => wanted.has(p.item.recvKey)), ...regated];
+    const selected = [...this.inbox.filter((p) => wanted.has(p.item.recvKey)), ...regated, ...this.carried.due(requested)];
     this.noteAutomaticHeadProgress(selected);
     const present = new Set(selected.map((p) => p.item.recvKey));
     const pullOnly = new Map(selected.map((p) => [p.item.recvKey, p.pullOnly]));

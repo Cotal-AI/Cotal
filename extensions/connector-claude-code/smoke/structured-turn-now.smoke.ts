@@ -105,6 +105,7 @@ function inboxRig(texts = ["structured wake"], run: () => string | undefined = (
     peekPendingTurns: () => { const text = shown ? undefined : run(); return text === undefined ? undefined : { text, goalIds: ["goal-1"] }; },
     claimTurns: () => true, commitSurfacedTurns: () => { shown = true; }, releaseTurns: () => {},
     takeChosen: async (_scope: string, choose: (items: InboxItem[]) => readonly InboxItem[]) => [...choose(waiting)],
+    carryRequests: (keys: string[]) => keys,
     holdInFlight: (keys: string[]) => { if (keys.length) held.push(keys); waiting = waiting.filter((i) => !keys.includes(i.recvKey)); return true; },
     releaseInFlight: () => {}, drainInboxDeliveries: () => {}, reportSentRun: () => {}, setStatus: async () => {}, setCondition: async () => {},
   }) as unknown as MeshAgent;
@@ -495,6 +496,7 @@ for (const [why, left, wait] of [["ended", [] as RunTurn[], 0], ["passed its dea
       await answer.until;
       return [];
     },
+    carryRequests: (keys: string[]) => keys,
     holdInFlight: () => { waiting = 0; return true; },
     releaseInFlight: () => {}, drainInboxDeliveries: () => {}, reportSentRun: () => {}, setStatus: async () => {}, setCondition: async () => {},
   }) as unknown as MeshAgent;

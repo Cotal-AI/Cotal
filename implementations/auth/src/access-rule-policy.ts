@@ -77,6 +77,7 @@ export function accessRulePolicy(store: PolicyHeadStore, assertServing: () => vo
         try { currentTime(); return true; } catch { return false; }
       },
     });
+    if (result.status === "unobserved") throw unavailable();
     if (result.status === "unknown") throw new EpEnvelopeError("unavailable", "access policy commit outcome is unknown", undefined, "unknown");
     if (result.status === "landed") {
       try { currentTime(); }
@@ -86,7 +87,7 @@ export function accessRulePolicy(store: PolicyHeadStore, assertServing: () => vo
     currentTime();
     if (result.status === "unchanged") return expectedRevision;
     if (result.status === "restart" || result.status === "moved") throw new EpEnvelopeError("conflict", "the access policy revision changed");
-    if (result.status === "full") throw new EpEnvelopeError("resource-exhausted", "the policy store has no room for a rule");
+    if (result.status === "full") throw new EpEnvelopeError("resource-exhausted", "the space has no room for another rule");
     throw unavailable();
   }
 

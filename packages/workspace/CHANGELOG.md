@@ -1,5 +1,17 @@
 # @cotal-ai/workspace
 
+## 0.250.1
+
+### Patch Changes
+
+- 24d7fb3: `cotal update --self` no longer goes back to the old version because of a background service that already failed to start before the update. The new version is kept, tries to start the service as its last step, and says what is left to do. This works on Linux and macOS.
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/owner-session@0.250.1
+
 ## 0.250.0
 
 ### Patch Changes
