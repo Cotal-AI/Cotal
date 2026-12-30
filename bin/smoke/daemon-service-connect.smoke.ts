@@ -8753,8 +8753,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                 assert.equal((await lease()).instanceId, leaseBefore!.instanceId, "the moved Manager holds the same mesh lease identity");
                 if (idleMoveAgents) {
                   let woken = await restSeat();
-                  for (const until = Date.now() + 90_000; woken?.status !== "running" && Date.now() < until; woken = await restSeat()) await sleep(500);
-                  const starts = readFileSync(join(root, "seat-processes.log.rest"), "utf8").trimEnd().split("\n").map(line => line.split(" "));
+                  // The agent writes its line once it is on the mesh, a moment after its process runs.
+                  const started = () => readFileSync(join(root, "seat-processes.log.rest"), "utf8").trimEnd().split("\n").map(line => line.split(" "));
+                  for (const until = Date.now() + 90_000; (woken?.status !== "running" || started().length < 2) && Date.now() < until; woken = await restSeat()) await sleep(500);
+                  const starts = started();
                   console.log("RH rest", JSON.stringify({ secondsToAwake: Math.round((Date.now() - endedAt) / 1000), before: resting, after: woken, starts }));
                   assert.equal(woken?.status, "running", "the agent is awake again");
                   assert.equal(woken?.lifecycleUid, resting!.lifecycleUid, "it is the same agent");
