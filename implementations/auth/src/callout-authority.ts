@@ -20,7 +20,8 @@ import { chatAwareAclResolver, type ChatSessionAuthority } from "./chat-session-
 import { authorizeConnectCredential, authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
 import type { ConnectLimiter } from "./connect-limit.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import { ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
+import { findActorUnified, ledgerAclResolver, ledgerAuthorizeConnect } from "./ledger.js";
+import { IssuanceFenced, type ReleasePolicy, type ReleaseSubject } from "./release-policy.js";
 import { registryLinkReader, type LinkReader } from "./agent-link-reader.js";
 import { observeGate, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { recordConnection } from "./connection-records.js";
@@ -133,6 +134,7 @@ export interface CalloutAuthority {
 
 interface CalloutAuthorityDeps {
   space: string;
+  releasePolicy?: ReleasePolicy;
   /** The issuer session this process holds for user-caller issuance. Its owner closes it. */
   issuer: HeldIssuerSession;
   /** The provider state dir holding the actor ledger. */
@@ -202,6 +204,30 @@ function authorizeCalloutConnect(deps: CalloutAuthorityDeps, links: LinkReader):
   };
 }
 
+function calloutReleaseSubject(deps: CalloutAuthorityDeps, t: ValidatedUserToken): ReleaseSubject | undefined {
+  const { owner, act } = t;
+  if (deps.chat.isChatPrincipal(owner, act.actor)) return { kind: "chat-session", owner };
+  try {
+    const row = findActorUnified(deps.dir, owner, act.actor);
+    if (row && row.lifecycleUid === act.lifecycleUid && act.lifecycleUid !== undefined && act.agentUid === undefined && row.agentUid === undefined) {
+      if (row.kind === "interactive") return { kind: "person", owner };
+      return { kind: "agent", owner, actor: act.actor, lifecycleUid: act.lifecycleUid };
+    }
+  } catch (error) {
+    console.error(`auth-service: issuance policy could not read the callout grant for ${owner}.${act.actor}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new IssuanceFenced();
+  }
+  return undefined;
+}
+
+/** The late check of a connect, after its records are written. */
+async function releaseConnect(deps: CalloutAuthorityDeps, t: ValidatedUserToken): Promise<void> {
+  if (!deps.releasePolicy) return;
+  const subject = calloutReleaseSubject(deps, t);
+  if (!subject) throw new IssuanceFenced();
+  await deps.releasePolicy.release(subject);
+}
+
 function endpointCallerResolver(deps: CalloutAuthorityDeps, registry: LifecycleRegistry,
   dataAccount: ServiceKeys["dataAccount"], dir: string, chat: CalloutAuthorityDeps["chat"], refuse: () => void): EndpointCallerResolver {
   return async (t) => {
@@ -224,7 +250,7 @@ function endpointCallerResolver(deps: CalloutAuthorityDeps, registry: LifecycleR
 }
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
-  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry),
+  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse, releasePolicy } = deps, links = registryLinkReader(registry),
     connectArm = authorizeCalloutConnect(deps, links), fileArm = ledgerAuthorizeConnect(dir, links, () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space));
   // The callout's issuance evidence: create-only natkey row, then the connect authority re-read
   // in the same stream before the minted JWT may leave. For a chat session this re-read is the
@@ -253,14 +279,18 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     resolveEndpointCaller: endpointCallerResolver(deps, registry, dataAccount, dir, chat, refuse),
     authorizeConnect: async (t) => {
       refuse();
+      const subject = releasePolicy && calloutReleaseSubject(deps, t);
+      if (releasePolicy && subject) await releasePolicy.admit(subject);
       await connectArm(t);
       await authorizeConnectCredential(await deps.reader(), t, Date.now);
+      if (releasePolicy && !subject) throw new IssuanceFenced();
     },
     recordIssuance: async (i) => {
       refuse();
       await recordSessionConnection(registryStores(registry).authKv, i, { jsm: deps.recordsJsm, space, secret: dataAccount.signingSeed });
       await recordAdmission(registry, space, i);
       await recordIssuance(i);
+      await releaseConnect(deps, i.token);
     },
     authorizeManagerCaller: async (owner, instanceId) => {
       refuse();

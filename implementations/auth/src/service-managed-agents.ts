@@ -21,10 +21,12 @@ import { chatSessionAliasPresent } from "./chat-session-row.js";
 import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
 import { assertRetriedStart, enrolledEdge } from "./managed-repeated-start.js";
 import type { KV } from "@nats-io/kv";
+import { assertManagedReleaseAdmission, type ReleasePolicy } from "./release-policy.js";
 
 /** What managedAgentAuthority reads from the authority-plane closure. Each is a closure constant
  *  or parameter bound once before the plane's operations are built, never reassigned. */
 export interface ManagedAgentDeps {
+  releasePolicy?: ReleasePolicy;
   server: OpenAuthAuthorityPlaneOptions["server"];
   space: OpenAuthAuthorityPlaneOptions["space"];
   dataAccount: OpenAuthAuthorityPlaneOptions["dataAccount"];
@@ -69,6 +71,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         request,
         observeManagerGate: observeLegacyManagerGate,
       });
+      if (deps.releasePolicy) await assertManagedReleaseAdmission(deps.releasePolicy, { kind: "person", owner });
       // The host platform writes the grant, so this door decides its parent and bounds it as the
       // enrollment below does: by the caller it observed asking, or the run's starter, through the
       // ledger walk, and for a run also by the grant its admission froze (SPEC 13.6). The read is
@@ -76,6 +79,9 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
       const t = r.target;
       const spawner = await resolveRemoteSpawner({ request: r, owner, takeObserved: takeObservedSpawnRequest,
         readAdmission: runId => readAttestedRunAdmission(readRunStarterAdmission, runId), liveAdmission: deps.liveAdmission });
+      if (deps.releasePolicy && findManagedActor(opts.dir, owner, t.actor)?.tokenHash !== t.tokenHash) {
+        await assertManagedReleaseAdmission(deps.releasePolicy, { kind: "new-agent", owner, parent: spawner.parent });
+      }
       const { enabled } = await resolvePluginChannelState(space);
       const helper = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe: resolveReadAcl(t.subscribe ?? [], t.allowSubscribe, enabled), allowPublish: t.allowPublish ?? [], role: t.role };
       if (spawner.run !== undefined) {
@@ -157,6 +163,7 @@ async function commitManagedAgentEnrollment(deps: ManagedAgentDeps, args: Parame
     admitAndConsume: admitAndConsumeHostedParent,
     server: deps.server, issuerAuth: deps.issuerAuth, composedSourceIsLive: deps.composedSourceIsLive, resolvePluginChannelState: deps.resolvePluginChannelState,
     claimUid: deps.claimUid, serializedForAlias: deps.serializedForAlias, refuseIfFenced: deps.refuseIfFenced,
+    releasePolicy: deps.releasePolicy,
     ...(deps.opts.eventPayloadsWithheld !== undefined ? { eventPayloadsWithheld: deps.opts.eventPayloadsWithheld } : {}),
   }, args);
 }
@@ -168,6 +175,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
     readRunStarterAdmission, deprovisionManagedFootprint, serializedForAlias, opts, resolvePluginChannelState } = deps;
   refuseIfFenced();
   const r = await authorizeRemoteManagedAgentEnrollment({ owner, scope, proofSecret: dataAccount.signingSeed, space, request, observeManagerGate: observeLegacyManagerGate });
+  if (deps.releasePolicy) await assertManagedReleaseAdmission(deps.releasePolicy, { kind: "person", owner });
   const t = r.target;
   const subscribe = t.subscribe ?? [];
   // An omitted or empty read list reads the subscribe set, so the bound, the row and the
@@ -189,6 +197,7 @@ async function enrollManagedAgent(deps: ManagedAgentDeps,
         const spawner = existing?.tokenHash === t.tokenHash ? undefined : await resolveRemoteSpawner({
            request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission, liveAdmission: deps.liveAdmission,
         });
+        if (deps.releasePolicy && spawner) await assertManagedReleaseAdmission(deps.releasePolicy, { kind: "new-agent", owner, parent: spawner.parent });
         const { enabled } = await resolvePluginChannelState(space);
         const allowSubscribe = resolveReadAcl(subscribe, t.allowSubscribe, enabled);
         const grant = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe,

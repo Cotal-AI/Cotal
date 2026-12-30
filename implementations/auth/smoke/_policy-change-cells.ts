@@ -393,7 +393,8 @@ function fenceSubjectsCell(ck: Ck): void {
   for (const [kind, subject] of subjectsOf(dave, 9)) ck.eq(`control: ${kind} of another person is not`, w.fence(unlisted, subject).answer, "unfenced-by-reach");
   const clear = w.fence(w.start, agentSubject(1)), at = (sequence: number, incarnation = INCARNATION) => ({ head: w.start, position: { incarnation, sequence } });
   ck.eq("a clear answer releases at its own position and at no other", [releaseCheck(clear, at(7)), releaseCheck(clear, at(8)), releaseCheck(clear, at(7, "other"))], [true, false, false]);
-  ck.eq("no other answer releases, also at its own position", [w.fence(unlisted, agentSubject(9, bob)), w.fence(unlisted, agentSubject(9))].map(read => [read.answer, releaseCheck(read, at(7))]), [["fenced", false], ["unfenced-by-reach", false]]);
+  ck.eq("only the unaffected answer releases, and only at its own position", [w.fence(unlisted, agentSubject(9, bob)), w.fence(unlisted, agentSubject(9))]
+    .map(read => [read.answer, releaseCheck(read, at(7)), releaseCheck(read, at(8))]), [["fenced", false, false], ["unfenced-by-reach", true, false]]);
 }
 
 function runStepsCell(ck: Ck): void {

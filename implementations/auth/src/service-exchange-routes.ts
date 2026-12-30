@@ -6,6 +6,7 @@ import { checkConversationResumeExchange } from "./conversation-resume-exchange.
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { verifyIdpToken } from "./idp.js";
 import { AGENT_BEARER_TTL_SEC, ledgerAuthorizeAgentExchange } from "./ledger.js";
+import { IssuanceFenced } from "./release-policy.js";
 import type { HandlerCtx, ManagerCaller } from "./service.js";
 import { readJsonBody, refuseCapability, refuseExchange, send } from "./service-http.js";
 import { grantCoordinates } from "./session-redemption.js";
@@ -304,6 +305,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       return send(res, 200, { token, owner, exp });
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
+      if (e instanceof IssuanceFenced) return sendFenced(res, e);
       if (e instanceof ConnectRateLimited) return sendRateLimited(res, e);
       if (e instanceof ManagerSelectionRefusal) {
         console.error(`auth-service: refused an agent exchange: ${reason}`);
@@ -353,9 +355,9 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     });
     return send(res, 200, r);
   } catch (e) {
-    // A refused exchange (bad IdP token, ungranted actor, expired proof) is an AUTHENTICATED
-    // denial with the reason — the client shows it to the operator verbatim.
+    // The operator sees the reason for an authenticated refusal verbatim.
     const reason = e instanceof Error ? e.message : String(e);
+    if (e instanceof IssuanceFenced) return sendFenced(res, e);
     if (e instanceof ConnectRateLimited) return sendRateLimited(res, e);
     if (e instanceof ManagerSelectionRefusal) {
       console.error(`auth-service: refused an exchange: ${reason}`);
@@ -363,6 +365,10 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     }
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an exchange: ${reason}`, 401, { error: reason });
   }
+}
+
+function sendFenced(res: ServerResponse, e: IssuanceFenced): void {
+  send(res, 503, { code: "FENCED", retryAfterSeconds: e.retryAfterSeconds, error: e.message }, { "retry-after": String(e.retryAfterSeconds) });
 }
 
 /** An authenticated exchange whose actor the connect limits refuse. It is not probing, so it spends

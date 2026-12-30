@@ -728,7 +728,7 @@ function dormancy() {
   const files = readdirSync(dir).filter(name => name.endsWith(".ts") && name !== "channel-tag-policy-head.ts");
   const text = new Map(files.map((name): [string, string] => [name, readFileSync(dir + name, "utf8")]));
   const mentions = files.filter(name => text.get(name)!.includes("policy-head")).sort();
-  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-store-broker.ts"], "control: the known importers are found");
+  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-release.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-store-broker.ts"], "control: the known importers are found");
   const names = (file: string) => [...text.get(file)!.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/channel-tag-policy-head\.js"/g)]
     .flatMap(found => found[1]!.split(",").map(item => item.trim().replace(/^type\s+/, ""))).sort();
   assert.deepEqual(names("channel-tag-store.ts"), ["PolicyHeadState", "policyFieldsReadable"]);
@@ -739,7 +739,7 @@ function dormancy() {
   assert.deepEqual(names("cut-standing.ts"), ["PolicyChangeEntry", "changeKey"]);
   const importers = (module: string) => files.filter(name => text.get(name)!.includes(`"./${module}.js"`)).sort();
   assert.deepEqual(importers("policy-lifecycle-run"), ["cut-standing.ts", "policy-store-broker.ts"], "of the files under src only the standing, builders and run store read a run");
-  assert.deepEqual(importers("policy-head-write"), ["access-rule-policy.ts"]);
+  assert.deepEqual(importers("policy-head-write"), ["access-rule-policy.ts", "channel-tag-release.ts"]);
   assert.deepEqual(importers("policy-store-broker"), ["local-policy-service.ts", "policy-head-write.ts", "policy-records.ts"]);
   assert.deepEqual(importers("policy-records"), ["access-rule-policy.ts", "cut-agent-authority.ts", "cut-standing.ts", "policy-document-bounds.ts", "policy-head-write.ts"]);
   assert.deepEqual(importers("cut-standing"), [], "no file under src imports the standing of a cut");
@@ -748,7 +748,7 @@ function dormancy() {
   assert.deepEqual(readers, ["access-rule-policy.ts", "cut-agent-authority.ts", "cut-agent-request.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-service.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-records.ts"]);
   assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
   const fenceImport = /["']\.{1,2}\/(?:src\/)?cut-fence-reads\.js["']/;
-  assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)), [], "no file under src imports the fence reads");
+  assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)), ["channel-tag-release.ts"], "only the private release adapter imports the fence reads");
   assert.ok(fenceImport.test(readFileSync(fileURLToPath(new URL("./cut-fence-reads.smoke.ts", import.meta.url)), "utf8")), "control: the same search finds the import in the fence reads smoke");
 
   const repo = fileURLToPath(new URL("../../../", import.meta.url));
@@ -785,8 +785,13 @@ function dormancy() {
   const opener = /\b(?:openChannelTagPolicyStore|openChannelTagEntryStore|provisionChannelTagPolicyStore)\s*\(/;
   assert.deepEqual(shipped.filter(path => !definitions.has(relative(path)) && opener.test(readFileSync(path, "utf8"))).map(relative), [],
     "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
-  assert.deepEqual(shipped.filter(path => /from\s*["'][^"']*cut-fence-reads\.js["']/.test(readFileSync(path, "utf8"))).map(relative), [],
-    "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
+  assert.deepEqual(shipped.filter(path => /from\s*["'][^"']*cut-fence-reads\.js["']/.test(readFileSync(path, "utf8"))).map(relative),
+    ["implementations/auth/src/channel-tag-release.ts"]);
+  assert.deepEqual(shipped.filter(path => /\bpolicyRelease\s*\(/.test(readFileSync(path, "utf8"))).map(relative),
+    ["implementations/auth/src/channel-tag-release.ts"], "no shipped caller constructs the release policy");
+  const policyWiring = ["callout-authority.ts", "callout-lane.ts", "chat-session-authority.ts", "managed-attested-write.ts",
+    "root-credential-plane.ts", "service-managed-agents.ts", "service.ts"].map(file => `implementations/auth/src/${file}`);
+  assert.deepEqual(shipped.filter(path => /\breleasePolicy\b/.test(readFileSync(path, "utf8"))).map(relative).sort(), policyWiring);
   const policyEntry = /\b(?:provisionPolicyStores|openPolicyStores|writePolicyHead)\s*\(/;
   const policyDefinitions = new Set(["implementations/auth/src/access-rule-policy.ts", "implementations/auth/src/local-policy-service.ts",
     "implementations/auth/src/policy-store-broker.ts", "implementations/auth/src/policy-head-write.ts"]);
@@ -804,8 +809,7 @@ function dormancy() {
   assert.deepEqual(shipped.filter(path => /\bimport\s*\{[^}]*\bwidestPolicyHead\b[^}]*\}/.test(readFileSync(path, "utf8"))).map(relative),
     ["implementations/auth/src/channel-tag-log-broker.ts"]);
   const renewal = readFileSync(`${repo}/implementations/auth/src/root-renewal.ts`, "utf8");
-  assert.ok(renewal.includes("this stock build has no production path to start tag-policy enablement")
-    && renewal.includes("tag-policy census") && renewal.includes("auth smoke tree"), "root renewal names the stock enablement limit and this census");
+  assert.ok(renewal.includes("The issuer can check the policy before reissue and release, but the product opens no policy store."));
 }
 
 const MAX = Number.MAX_SAFE_INTEGER, WIDE = "9".repeat(20), widest = { kind: "agent", id: agentUid(1) } as const;
