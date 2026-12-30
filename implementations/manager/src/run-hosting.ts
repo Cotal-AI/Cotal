@@ -382,7 +382,9 @@ export class RunHosting {
     if (view.state !== "admitted" || !view.runId) return view;
     try {
       const record = await this.withOperator({ runId: view.runId }, (_planes, kv) => readRunRecord(kv, this.ctx.endpoint, view.runId!));
-      return record?.status ? { ...view, state: "activated" } : view;
+      if (!record?.status) return view;
+      const { reason, ...bound } = view;
+      return { ...bound, state: "activated" };
     } catch { return { ...view, state: "indeterminate", reason: "bound admission exists; activation observation unavailable" }; }
   }
 

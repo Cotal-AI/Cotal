@@ -430,7 +430,13 @@ an earlier attempt under the same key, which may already be bound or running.
 admission leaves `admitted` with no run, and no later call launches it. Later duplicates only
 read. A `binding-only` result is a visible reconciliation hold, not a queue or permission to repair.
 An absent admission is an observation at read time, not proof that the original callback cannot
-still write. A changed caller generation or manager epoch refuses rather than adopting the run.
+still write. A changed caller generation refuses rather than adopting the run.
+
+After a manager restart, describe the manager again and ask `run-submission-status` with the same
+submission ID. It reads what the manager accepted before the restart, and `processEpoch` names the
+manager process that answers. `admitted` then carries a `reason`: it is not known whether the run
+started or can still start. A repeated `run-start-keyed` is refused and names
+`run-submission-status`. It never starts the run again.
 
 The receiving manager or issuing host measures the request budget on its own monotonic clock,
 and checks the caller's authority expiry on the wall clock. Wall-clock changes do not extend or
