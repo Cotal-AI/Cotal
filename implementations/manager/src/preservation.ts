@@ -15,7 +15,7 @@ import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./in
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
-import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readOwnedPrivateFile, readPrivateSeatRecord, readReleasedSeatReference, removeProvedReleasedSeatReference, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference, type SeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readOwnedPrivateFile, readPrivateSeatRecord, readReleasedSeatReference, releasedSeatNames, removeProvedReleasedSeatReference, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference, type SeatRecord } from "./resume.js";
 import { custodyRoot, custodyStopWasRequested, observedCustodyExit } from "./runtime/custodial-pty.js";
 import { launchEvidence, processHost, processHostRefusal, recordedProcessExited, stoppedProcessRefusal } from "./runtime/stopped-processes.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
@@ -73,19 +73,6 @@ function custodyDirsBySeatName(space: string, managerInstanceId: string): Map<st
     } catch { continue; }
   }
   return byName;
-}
-
-/** The names of the seats a default stop released. Only a missing folder means there are none. */
-function listReleasedSeats(dir: string): string[] {
-  let files: string[];
-  try {
-    files = readdirSync(dir);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw e;
-  }
-  const ending = ".runtime-ref";
-  return files.filter((file) => file.endsWith(ending) && file !== ending).map((file) => file.slice(0, -ending.length)).sort();
 }
 
 function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
@@ -159,7 +146,7 @@ export interface PreservationDeps {
   deprovision: (...args: Parameters<Manager["deprovision"]>) => ReturnType<Manager["deprovision"]>;
   dropInlineSnapshot: (...args: Parameters<Manager["dropInlineSnapshot"]>) => ReturnType<Manager["dropInlineSnapshot"]>;
   dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
-  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
+  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle, ordered?: boolean) => boolean;
   retirementPending: (lifecycleUid: string) => boolean;
   seatExited: (a: { name: string; lifecycleUid: string }) => void;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
@@ -706,7 +693,7 @@ export class Preservation {
       // has left the process group keeps running after `cotal down`. The runtime still escalates to
       // SIGKILL after its grace.
       this.recordContinuityAtStop(a, "shutdown");
-      if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false, a.handle)) mayGo.add(a);
+      if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false, a.handle, true)) mayGo.add(a);
       if ((process.platform !== "win32" || a.handle.kind !== "pty") && !recordsItsStop(a.handle)) {
         this.agents.delete(a.name);
         if (mayGo.has(a)) this.dropSeatRecord(a);
@@ -921,10 +908,9 @@ export class Preservation {
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;
-    const dir = join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space);
     let names: string[], custodyDirs: Map<string, string[]>;
     try {
-      names = listReleasedSeats(dir);
+      names = releasedSeatNames(this.config.workspaceRoot, this.config.space);
       custodyDirs = names.length ? custodyDirsBySeatName(this.config.space, this.managerInstanceId) : new Map();
     } catch (e) {
       return this.failedAdoption("", "the released seats could not be listed", e);

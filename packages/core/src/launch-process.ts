@@ -280,6 +280,9 @@ export class TabAgent {
     if (source && !(source instanceof LaunchPidFile)) this.#pinned = source;
   }
 
+  /** The handle's `program`. */
+  get program(): PinnedProcess | undefined { return this.#pinned; }
+
   get reference(): RuntimeReference | undefined {
     const p = this.#pinned;
     return p && { kind: this.kind, id: `${this.tab}.${p.pid}.${p.group}.${p.start}.${p.boot}` };

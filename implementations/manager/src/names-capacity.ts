@@ -63,7 +63,7 @@ export interface NamesCapacityDeps {
   endSessionsForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void;
   logSeatReaped: (agent: ManagedAgent, cause: FreeSlotCause) => void;
   recordContinuityAtStop: (agent: ManagedAgent, boundary: string) => void;
-  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
+  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle, ordered?: boolean) => boolean;
   releasedSeatPending: (agent: ManagedAgent) => boolean;
   dropSeatRecord: (agent: ManagedAgent) => void;
   failSeatTurns: (name: string, lifecycleUid: string) => void;
@@ -214,7 +214,7 @@ export class NamesCapacity {
     this.removeSessionState(a);
     const target = this.parts.seatStop.teardownTarget(a);
     const tearsDown = !a.suppressCleanup && (this.deps.maintenanceActive() || acceptedBeforeFence);
-    this.releaseSlotRecords(a, target, tearsDown, false);
+    this.releaseSlotRecords(a, target, tearsDown, false, typeof cause === "object");
     this.accountForFreedSlot(a, floor, cause);
     this.retireFreedSlot(a, target, tearsDown);
   }
@@ -228,7 +228,7 @@ export class NamesCapacity {
     delete target.delegatedHandle;
     const steps = [
       () => this.detachSlot(a, cause),
-      () => this.releaseSlotRecords(a, target, tearsDown, true),
+      () => this.releaseSlotRecords(a, target, tearsDown, true, typeof cause === "object"),
       () => this.accountForFreedSlot(a, floor, cause),
       () => this.retireFreedSlot(a, target, tearsDown),
       // Hand off lifecycle retirement even if cleaning up this local scratch file fails.
@@ -255,12 +255,12 @@ export class NamesCapacity {
     if (a.restart?.sessionStatePath) rmSync(a.restart.sessionStatePath, { force: true });
   }
 
-  private releaseSlotRecords(a: ManagedAgent, target: TeardownTarget, tearsDown: boolean, exitProved: boolean): void {
+  private releaseSlotRecords(a: ManagedAgent, target: TeardownTarget, tearsDown: boolean, exitProved: boolean, ordered: boolean): void {
     // The retirement is written down before the seat's record goes, and then it is what the next manager
     // finds. Where none is written down, a released seat's record is that manager's only pointer to it, so
     // it stays until the retirement is confirmed. Dropping it here let a refused retirement leave the
     // lifecycle active with nothing left for that manager to adopt.
-    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, exitProved || saysExited(a.handle), a.handle);
+    const mayGo = !tearsDown || this.deps.recordPendingRetirement(target, exitProved || saysExited(a.handle), a.handle, ordered);
     if (mayGo && !this.deps.releasedSeatPending(a)) this.deps.dropSeatRecord(a);
     if (a.seatHome) {
       try {

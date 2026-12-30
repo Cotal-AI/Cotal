@@ -5,9 +5,10 @@ import { z } from "zod";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay } from "./released-adoption-retry.js";
-import { checkV2SeatRecordLaunch, readOwnedPrivateFile, readReleasedSeatReference, readSeatRecord, releasedSeatReference, seatRecordPath } from "./resume.js";
+import { checkV2SeatRecordLaunch, readOwnedPrivateFile, readReleasedSeatReference, readSeatRecord, releasedSeatNames, releasedSeatReference, seatRecordPath } from "./resume.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
-import { exitProof } from "./runtime/index.js";
+import { exitProof, type ExecutionRuntime } from "./runtime/index.js";
+import { isSameAgent, isSameReference, settleStoppedAgent, StoppedAgents, stoppedAgentOf, type StoppedAgent } from "./stopped-agents.js";
 
 const ENDING = ".retirement";
 const token = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -41,6 +42,10 @@ interface Entry {
   hold: RetirementHold;
   /** The agent's process, where this Manager stopped it. */
   handle?: AgentHandle;
+  /** What the next Manager needs to tell whether that process still runs. */
+  stopped?: StoppedAgent;
+  /** An earlier Manager wrote that down, and each attempt looks again whether the process ended. */
+  watched?: boolean;
   retryAt: number;
   failures: number;
   /** The service answered the last attempt without confirming the retirement. */
@@ -67,6 +72,10 @@ export interface PendingRetirementsDeps {
   recorded(target: TeardownTarget): void;
   /** The service confirmed the retirement and the process ended. */
   finish(target: TeardownTarget): void;
+  /** The handles of the agents this Manager runs. */
+  handles(): AgentHandle[];
+  /** The runtime that opened a terminal, by its kind. */
+  runtimeOf(kind: string): Promise<ExecutionRuntime>;
 }
 
 /** The retirements this Manager still owes, on disk and in memory, and their retries. */
@@ -75,8 +84,11 @@ export class PendingRetirements {
   private timer?: ReturnType<typeof setTimeout>;
   private started = false;
   private stopped = false;
+  private readonly files: StoppedAgents;
 
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PendingRetirementsDeps, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: PendingRetirementsDeps, private readonly state: ManagerStartState) {
+    this.files = new StoppedAgents(config);
+  }
 
   private get dir(): string { return join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space); }
   private get account(): string { return this.config.remoteAuthority?.owner ?? DEV_OWNER; }
@@ -84,8 +96,9 @@ export class PendingRetirements {
 
   /** Write down a retirement before the seat's own record goes. True when that record may go: the exit is proved
    *  and the retirement is on disk, or this lifecycle has none to write down. A delegated agent has none, since
-   *  only its user's intent retires it. The Manager goes on with one it could not write down, and each retry writes again. */
-  record(target: TeardownTarget, exited: boolean, handle?: AgentHandle): boolean {
+   *  only its user's intent retires it. The Manager goes on with one it could not write down, and each retry writes again.
+   *  `ordered` says that the agent was stopped on purpose, so that the next Manager may finish that stop. */
+  record(target: TeardownTarget, exited: boolean, handle?: AgentHandle, ordered = false): boolean {
     const principal = parsePrincipalKey(target.id);
     if (!principal || !this.state.userMode || !target.userOwner || target.delegated || target.delegatedHandle) {
       if (target.provedReleasedSeat) throw new Error(`cannot journal the proved released custody of ${target.name} in this Manager`);
@@ -96,7 +109,9 @@ export class PendingRetirements {
       name: target.name, ...principal, lifecycleUid: target.lifecycleUid, exited,
       provedReleasedSeat: target.provedReleasedSeat,
     };
-    const mayGo = this.save(this.add(record, target, Date.now() + RELEASED_RETRY_STEPS_MS[0], handle));
+    const entry = this.add(record, target, Date.now() + RELEASED_RETRY_STEPS_MS[0], handle);
+    if (!exited) entry.stopped = stoppedAgentOf(target.lifecycleUid, handle, ordered);
+    const mayGo = this.save(entry);
     this.schedule();
     return mayGo;
   }
@@ -173,14 +188,17 @@ export class PendingRetirements {
     entry.confirmed = entry.answered = true;
     if (entry.record.exited) return undefined;
     return `the service retired "${name}", but its process was not proved to have ended, so the name and the records of lifecycle ${lifecycleUid} stay. `
-      + (entry.handle?.waitForExit ? "NEXT: end the process; the Manager sees that by itself."
+      + (entry.handle?.waitForExit || entry.watched ? "NEXT: end the process; the Manager sees that by itself."
         : `NEXT: use another name, or, once you know that the process of this lifecycle ended, stop the Manager, delete ${lifecycleUid}${ENDING} in .cotal/seat-records/${this.config.space}, and start it again. `
           + `Delete ${name}.json there only if its instanceId is ${this.state.managerInstanceId} and its agent.identity.lifecycleUid is ${lifecycleUid}, and ${name}.runtime-ref only if its lifecycleUid is that one; leave them otherwise.`);
   }
 
-  /** Write down what the entry says now. True when the seat's own record may go. */
+  /** Write down what the entry says now. True when the seat's own record may go. What leads to the agent's program is written
+   *  before its retirement, and goes after the retirement says that the program ended. So a Manager that is killed in between
+   *  leaves no retirement without it. What it leaves without a retirement goes at the next start ({@link load}). */
   private save(entry: Entry): boolean {
     const { record } = entry, path = this.path(record.lifecycleUid);
+    if (!record.exited) this.saveStopped(entry);
     try {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeSecretFileAtomic(path, `${JSON.stringify(pendingRetirement.parse(record))}\n`);
@@ -189,11 +207,23 @@ export class PendingRetirements {
       entry.unsaved = true;
       if (this.isNew(record.lifecycleUid, "unsaved")) console.error(`! ${record.name}: its pending retirement could not be written down and is written again later (${rejectionText(e)}); its seat record stays`);
     }
+    if (record.exited && !entry.unsaved) this.saveStopped(entry);
     return !entry.unsaved && record.exited;
+  }
+
+  /** Without this file the next Manager can't tell whether the process ended, and it keeps the name. So a failure is only said. */
+  private saveStopped({ record, stopped }: Entry): void {
+    try {
+      if (record.exited) this.files.remove(record.lifecycleUid);
+      else if (stopped) this.files.write(stopped);
+    } catch (e) {
+      if (this.isNew(record.lifecycleUid, "stopped")) console.error(`! ${record.name}: what leads to the process of lifecycle ${record.lifecycleUid} could not be ${record.exited ? "removed" : "written down"} (${rejectionText(e)})`);
+    }
   }
 
   /** Read what an earlier Manager left, before this one accepts a start. */
   load(): void {
+    this.files.sweep((lifecycleUid) => this.path(lifecycleUid));
     let files: string[];
     try {
       files = readdirSync(this.dir).filter((file) => file.endsWith(ENDING)).sort();
@@ -203,9 +233,7 @@ export class PendingRetirements {
     }
     for (const file of files) {
       try {
-        const text = readOwnedPrivateFile(join(this.dir, file));
-        if (text === undefined) throw new Error("it is not a private file of this user");
-        const record = pendingRetirement.parse(JSON.parse(text));
+        const record = this.read(join(this.dir, file));
         if (`${record.lifecycleUid}${ENDING}` !== file) throw new Error("it names another lifecycle than its file name");
         if (record.space !== this.config.space || record.instanceId !== this.state.managerInstanceId || record.account !== this.account)
           throw new Error("another Manager or account wrote it");
@@ -215,6 +243,12 @@ export class PendingRetirements {
         console.error(`! pending retirement ${join(this.dir, file)} was left as it is: ${rejectionText(e)}`);
       }
     }
+  }
+
+  private read(path: string): PendingRetirement {
+    const text = readOwnedPrivateFile(path);
+    if (text === undefined) throw new Error("it is not a private file of this user");
+    return pendingRetirement.parse(JSON.parse(text));
   }
 
   private resume(record: PendingRetirement): void {
@@ -273,7 +307,7 @@ export class PendingRetirements {
     entry.later = false;
     const release = this.deps.beginLifecycle();
     try {
-      if (release && !entry.record.exited && entry.handle) await exitProof(entry.handle)?.then(() => this.deps.exited(entry.target), () => {});
+      if (release && !entry.record.exited) await (entry.handle ? exitProof(entry.handle)?.then(() => this.deps.exited(entry.target), () => {}) : this.finishEarlierStop(entry));
       // The proof of the exit may have settled it.
       if (release && this.entries.get(entry.target.lifecycleUid) === entry) {
         if (entry.unsaved && this.save(entry)) this.deps.recorded(entry.target);
@@ -292,6 +326,40 @@ export class PendingRetirements {
     if (this.entries.get(entry.target.lifecycleUid) !== entry) return; // settled, or written down anew
     entry.retryAt = Date.now() + retryDelay(entry.answered && !entry.confirmed ? RELEASED_REFUSAL_STEPS_MS : RELEASED_RETRY_STEPS_MS, entry.failures++);
     this.schedule();
+  }
+
+  /** Settle the exit of an agent that an earlier Manager stopped, from what that Manager wrote down. */
+  private async finishEarlierStop(entry: Entry): Promise<void> {
+    const { name, lifecycleUid } = entry.target, stopped = this.files.read(lifecycleUid);
+    if (!stopped) return;
+    try {
+      const outcome = await settleStoppedAgent(stopped, (kind) => this.deps.runtimeOf(kind), () => this.mayEnd(entry, stopped));
+      entry.watched = outcome === "open";
+      if (outcome === "open" || outcome === "unknown") return;
+      if (outcome === "finished") console.error(`• ${name}: an earlier Manager ended before its stop of this agent did, so the stop was finished now; the agent's program in ${stopped.reference!.kind} ended (lifecycle ${lifecycleUid})`);
+    } catch (e) {
+      const text = rejectionText(e);
+      if (this.isNew(lifecycleUid, text)) console.error(`! ${name}: the stop of lifecycle ${lifecycleUid} that an earlier Manager began was not finished and is tried again: ${text}`);
+      return;
+    }
+    this.deps.exited(entry.target);
+  }
+
+  /** Whether the program of a stopped agent may be ended now: its retirement is still there and unproved, and neither an agent
+   *  that this Manager runs nor one that a stop released has the same program or terminal. */
+  private mayEnd(entry: Entry, stopped: StoppedAgent): boolean {
+    const { lifecycleUid } = entry.target;
+    if (this.entries.get(lifecycleUid) !== entry) return false;
+    let record: PendingRetirement;
+    try {
+      record = this.read(this.path(lifecycleUid));
+    } catch {
+      return false; // it is gone, or it is not this Manager's any more
+    }
+    if (record.lifecycleUid !== lifecycleUid || record.exited) return false;
+    if (this.deps.handles().some((handle) => isSameAgent(stopped, handle))) return false;
+    const { workspaceRoot, space } = this.config;
+    return !releasedSeatNames(workspaceRoot, space).some((name) => isSameReference(stopped.reference, readReleasedSeatReference(workspaceRoot, space, name)));
   }
 
   /** The service answered without confirming. The name stays held, and the pauses grow longer. */
@@ -317,6 +385,7 @@ export class PendingRetirements {
   settle(lifecycleUid: string): string | undefined {
     if (!this.entries.has(lifecycleUid)) return undefined;
     try {
+      this.files.remove(lifecycleUid);
       rmSync(this.path(lifecycleUid), { force: true });
       this.entries.delete(lifecycleUid);
       return undefined;

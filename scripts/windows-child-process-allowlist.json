@@ -73,6 +73,7 @@
     "execFileSync(\"tmux\", [\"-u\", \"if-shell\", \"-F\", `#{?${paneElsewhere},0,1}`, kill, \"display-message -p refused\"])": "POSIX tmux conditional pane teardown.",
     "execFileSync(\"tmux\", [\"-u\", \"kill-window\", \"-t\", target])": "POSIX tmux window teardown.",
     "execFileSync(\"tmux\", [\"-u\", \"list-panes\", \"-a\", \"-F\", \"#{pane_id} #{window_id}\"])": "POSIX tmux pane enumeration.",
+    "execFileSync(\"tmux\", [\"-u\", \"list-panes\", \"-a\", \"-F\", \"#{pid} #{pane_id} #{pane_pid}\"])": "POSIX tmux pane process lookup.",
     "execFileSync(\"tmux\", [\"-u\", \"list-panes\", \"-a\", \"-F\", format])": "POSIX tmux pane inspection.",
     "execFileSync(\"tmux\", [\"-u\", \"list-windows\", \"-a\", \"-F\", format])": "POSIX tmux window inspection.",
     "execFileSync(\"tmux\", [\"-u\", \"new-session\", \"-d\", \"-P\", \"-F\", \"#{window_id}\", \"-s\", session, \"-x\", \"200\", \"-y\", \"50\", \"-c\", cwd])": "POSIX tmux session creation.",
