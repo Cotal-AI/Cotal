@@ -127,7 +127,7 @@ export function runParentAdmissionKey(admission: unknown): string {
   return contractDigest(admission);
 }
 
-/** The notes of one sign-in. Every other file in the folder belongs to a grant, a start or a workflow. */
+/** The notes of one sign-in. Every other file in the folder belongs to a grant, a start, a start attempt or a workflow. */
 const SIGN_IN_NOTE = /^generation(?:-seen|-root)?\.[0-9a-f]{64}\.json$/;
 /** A sign-in ends at most 15 minutes after its notes are written, and a start it asked for reads them within 5 more. */
 const SIGN_IN_NOTE_KEEP_MS = 60 * 60_000;
