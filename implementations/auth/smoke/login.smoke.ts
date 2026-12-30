@@ -412,6 +412,8 @@ console.log("C2) advertised space catalog cache");
   let advertiseCatalog = true;
   let legacyProofRequests = 0;
   let invalidLegacyProof = false;
+  let duringOldProof: (() => void) | undefined;
+  const oldProofTokens: string[] = [];
   const catalogDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-"));
   let catalogBase = "";
   const catalog = createServer((req, res) => {
@@ -419,6 +421,17 @@ console.log("C2) advertised space catalog cache");
       legacyProofRequests++;
       if (invalidLegacyProof) return void res.end(JSON.stringify({ token: "not-a-jwt" }));
       return void res.writeHead(401).end();
+    }
+    if (req.url === "/z-old/auth/token") {
+      // The sign-in each request came with: a proof has to ask with the sign-in it had read.
+      oldProofTokens.push(String(req.headers.authorization).replace(/^Bearer /, ""));
+      duringOldProof?.();
+      duringOldProof = undefined;
+      // A sign-in saved during the request belongs to a third person, so its proof can be told from the one before it.
+      if (req.headers.authorization === "Bearer newer-old-session")
+        return void res.end(JSON.stringify({ token: "eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwOi8vMTI3LjAuMC4xIiwic3ViIjoibmV3ZXItdXNlciJ9." }));
+      // Another person than the account beside it: the saved lists are kept by origin and person, and both sign-ins share the origin.
+      return void res.end(JSON.stringify({ token: "eyJhbGciOiJub25lIn0.eyJpc3MiOiJodHRwOi8vMTI3LjAuMC4xIiwic3ViIjoib2xkLXVzZXIifQ." }));
     }
     if (req.url === "/api/auth/token") {
       tokenRequests++;
@@ -760,6 +773,33 @@ console.log("C2) advertised space catalog cache");
       invalid?.state === "failed" && invalid.error?.includes(oldIdp) === true && !invalid.error.includes("not-a-jwt")
       && healthy?.state === "not-modified" && readFileSync(signIns).equals(before), invalid?.error);
   } finally { rmSync(mixedDir, { recursive: true, force: true }); }
+  const oldIdp = `${catalogBase}/z-old/auth`;
+  type SavedAccount = { idpUrl: string; sub: string; applied?: boolean };
+  for (const [name, meanwhile, holds, ownEntry] of [
+    ["stays as it was proved", () => {}, (dir: string) => loadIdpSession(dir, oldIdp)?.sub === "old-user" && loadIdpSession(dir, oldIdp)?.token === "old-session", true],
+    ["isn't written back after a sign-out that came meanwhile", (dir: string) => { deleteIdpSession(dir, oldIdp); }, (dir: string) => loadIdpSession(dir, oldIdp) === undefined, false],
+    ["doesn't replace a newer sign-in that came meanwhile", (dir: string) => { saveIdpSession(dir, oldIdp, { token: "newer-session", expiresAt: Date.now() / 1000 + 600, sub: "someone-else" }); },
+      (dir: string) => loadIdpSession(dir, oldIdp)?.sub === "someone-else" && loadIdpSession(dir, oldIdp)?.token === "newer-session", false],
+    ["gets its own person when a newer sign-in without one came meanwhile", (dir: string) => { saveIdpSession(dir, oldIdp, { token: "newer-old-session", expiresAt: Date.now() / 1000 + 600 }); },
+      (dir: string) => loadIdpSession(dir, oldIdp)?.sub === "newer-user" && loadIdpSession(dir, oldIdp)?.token === "newer-old-session" && oldProofTokens.join() === "old-session,newer-old-session,newer-old-session", false],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-old-"));
+    try {
+      saveIdpSession(dir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });
+      saveIdpSession(dir, oldIdp, { token: "old-session", expiresAt: Date.now() / 1000 + 600 });
+      let asked = false;
+      duringOldProof = () => { asked = true; meanwhile(dir); };
+      oldProofTokens.length = 0;
+      const prepared = await prepareIdpSpaceCatalogs({ dir, force: true, validate, apply: () => {} })
+        .catch(error => ({ aborted: error instanceof Error ? error.message : String(error) }));
+      const [before] = Array.isArray(prepared) ? prepared : [];
+      check(`an old sign-in without its person ${name}`, asked && holds(dir),
+        { asked, oldProofTokens: [...oldProofTokens], session: loadIdpSession(dir, oldIdp), ...(Array.isArray(prepared) ? {} : prepared) });
+      const saved = Object.values((JSON.parse(readFileSync(join(dir, "space-catalogs.json"), "utf8")) as { accounts: Record<string, SavedAccount> }).accounts);
+      check("and the account refreshed before it keeps what that brought", before?.state === "updated" && saved.find(({ idpUrl }) => idpUrl === catalogIdp)?.applied === true
+        && saved.some(({ idpUrl, sub }) => idpUrl === oldIdp && sub === "old-user") === ownEntry, saved.map(({ idpUrl, sub, applied }) => ({ idpUrl, sub, applied })));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
   const lateDir = mkdtempSync(join(tmpdir(), "cotal-login-catalog-late-"));
   saveIdpSession(lateDir, catalogIdp, { token: "catalog-session", expiresAt: Date.now() / 1000 + 600, sub: "cat-user" });
   advertiseCatalog = false;
