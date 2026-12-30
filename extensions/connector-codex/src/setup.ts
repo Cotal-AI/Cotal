@@ -490,6 +490,13 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     },
   },
   status: (input) => [{ ...statusRow(input), action: "connector" }],
+  /** Codex keeps each copy in a folder that is named after the plugin's version, which starts with the release. */
+  refreshOwed: ({ version }) => {
+    try {
+      const copies = readdirSync(pluginCache());
+      return copies.length > 0 && !copies.some(copy => copy.startsWith(`${version}+`) && existsSync(join(pluginCache(), copy, ".codex-plugin", "plugin.json")));
+    } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined; }
+  },
 };
 
 registry.register(codexSetupProvider);
