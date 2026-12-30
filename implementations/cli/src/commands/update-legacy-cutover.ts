@@ -60,7 +60,8 @@ export interface LocalLegacyCutoverDeps {
   readonly isSeedCurrent?: () => boolean;
   readonly hasMaintenanceJournal?: (root: string) => boolean;
   readonly checkSeatIdle: (seat: LocalLegacyCutoverSeat) => Promise<boolean>;
-  readonly preparePreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
+  /** `agents` names the running agents the Manager would stop for the move. */
+  readonly preparePreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string; agents?: readonly string[] }>;
   /** Whether the Manager confirmed that it has let the attempt go. */
   readonly abortPreservation: (attemptId: string) => Promise<boolean>;
   readonly commitPreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
@@ -131,7 +132,7 @@ export interface LocalLegacyCutoverOutcome {
  *  Unreachable from the call that stops the source Manager onward; {@link legacyInterruptedLine}
  *  covers every failure from there. */
 export function legacyStayLine(space: string, oldVersion: string): string {
-  return `The agent host for ${space} stays on ${oldVersion}.`;
+  return `The agent host for ${space} stays on ${oldVersion === "unknown" ? "its earlier version" : oldVersion}.`;
 }
 
 /** Exact user-facing CLI line for a cutover that failed at or after the call that stops the source
@@ -210,6 +211,21 @@ function checkCandidateInstallGate(opts: LocalLegacyCutoverOptions): string | un
   const seedOk = opts.deps.isSeedCurrent ? opts.deps.isSeedCurrent() : seedInstallationCurrent();
   if (!seedOk) return "seed-not-current";
   return undefined;
+}
+
+const AGENT_STARTED = "agent-started-meanwhile";
+
+/** What speaks against the move once the Manager is prepared and its agents still run. An agent that
+ *  started after `opts.seats` was read is in none of the holds, and the commit would stop it. */
+function checkPrepared(opts: LocalLegacyCutoverOptions, agents: readonly string[] = []): string | undefined {
+  if (agents.some((name) => !opts.seats.some((seat) => seat.name === name))) return AGENT_STARTED;
+  return checkCandidateInstallGate(opts);
+}
+
+/** What a stay adds to its line. */
+function stayHint(extra: { detail?: string; kept?: boolean }): string {
+  return (extra.detail === AGENT_STARTED ? " An agent started on it during the update. Run `cotal update` again." : "") +
+    (extra.kept ? " It may refuse new agents until it restarts." : "");
 }
 
 async function checkPreHoldGates(
@@ -466,7 +482,7 @@ export async function runLocalLegacyBoundaryCutover(
     kind: "stayed",
     reason,
     ...(extra.detail ? { detail: extra.detail } : {}),
-    userLine: legacyStayLine(opts.space, opts.oldVersion) + (extra.kept ? " It may refuse new agents until it restarts." : ""),
+    userLine: legacyStayLine(opts.space, opts.oldVersion) + stayHint(extra),
     ...(extra.attemptId ? { attemptId: extra.attemptId } : {}),
     holdsPlaced,
     stops: 0,
@@ -496,7 +512,7 @@ export async function runLocalLegacyBoundaryCutover(
     prepareCalls = 1;
     const prepared = await opts.deps.preparePreservation(attemptId);
     // Looked at while the agents still run: the commit below stops them.
-    const incomplete = prepared.ok ? checkCandidateInstallGate(opts) : undefined;
+    const incomplete = prepared.ok ? checkPrepared(opts, prepared.agents) : undefined;
     if (!prepared.ok || incomplete || !(await allSeatsStillIdle(opts))) {
       const abortRelease = releaseDelivery;
       releaseDelivery = undefined;

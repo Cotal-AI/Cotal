@@ -705,10 +705,16 @@ Stopping or removing the Windows background service still stops its hosted Manag
 including when the service process is already down. Signing out stops the independent Managers
 hosted for that sign-in.
 
+On Linux and macOS, plain `cotal update` moves the manager of a local stack to the new version when no
+agent runs on it. When agents run, it stops nothing, names them and exits 1. See
+[Agents that run during an update](cli-maintenance.mdx#running-agents) for the commands that finish it.
+
 When `update` moves a manager to the new version, the manager and its delivery service start with the
-`TMPDIR` of the shell that ran `update`. If that names a folder you can't write to, `update` leaves
-the running manager as it is, names the folder and exits 1. Set `TMPDIR` to a folder you can write
-to, or unset it, then run `cotal update` again.
+`TMPDIR` you had when you ran `update`. They do not get `TMP` or `TEMP`. If `TMPDIR` names a folder you
+can't write to, `update` leaves the running manager as it is, names the folder and exits 1. Set `TMPDIR`
+to a folder you can write to, or unset it, then run `cotal update` again. An update that skips only the
+repair of a [split delivery record](cli-maintenance.mdx#updating-local-managers) for this reason names the
+folder too, and its exit code stays 0.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded
