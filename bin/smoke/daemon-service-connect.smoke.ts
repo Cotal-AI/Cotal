@@ -5298,6 +5298,8 @@ process.stdin.once('data', () => {
                 accessExchange = "refused";
                 await sleep(5_100);
                 assert.equal((await refresh()).accessObservation, waiting);
+                // The row may still say "not answering" from the 503 above, and the same words again are not logged again.
+                await waitAccount(s => row(s)?.lastRefusal === waiting, "B the account row shows the refused access again");
                 accessExchange = "timeout";
                 accessLog = "";
                 await sleep(5_100);
@@ -5351,7 +5353,7 @@ process.stdin.once('data', () => {
                 const lifecycleUid = inventory.agents[0].lifecycleUid;
                 assert.equal(typeof lifecycleUid, "string");
                 const request = { op: "agent-terminal", space: ON, lifecycleUid } as const;
-                const select = async (): Promise<string[]> => {
+                const select = async (): Promise<readonly string[]> => {
                   const answer = await exchangeDesktopRequest({ paths }, request);
                   assert.ok(answer.ok && "result" in answer && "argv" in answer.result, JSON.stringify(answer));
                   assert.doesNotMatch(JSON.stringify(answer), /eyJ[A-Za-z0-9_-]{12,}|Bearer /);
