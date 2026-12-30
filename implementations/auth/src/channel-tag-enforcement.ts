@@ -147,16 +147,20 @@ function enforcementWork(deps: EnforcementDeps, signal: AbortSignal, windowMs: n
     if (run.step === "complete") return run;
     step(run.step);
     const target = await io.target(lifecycle);
-    const rows = await io.rows(target, record.superseded, run.step === "revoke");
+    const rows = await io.rows(lifecycle, record.superseded, run.step === "revoke", target);
     if (run.step === "revoke" || run.step === "evict") run = await evict(run, docs, rows, step);
+    if (!target && (run.step === "consumer" || run.step === "purge")) {
+      step(run.step);
+      throw new Error("UID reservation missing");
+    }
     if (run.step === "consumer") {
       step("consumer");
-      await io.daemon("history reader removal", () => deps.removal.readers(target));
+      await io.daemon("history reader removal", () => deps.removal.readers(target!));
       run = await advance(run, { step: "purge", ackAt: run.ackAt, missed: [] });
     }
     if (run.step === "purge") {
       step("purge");
-      if (!await purge(target)) return MEMBER_READS;
+      if (!await purge(target!)) return MEMBER_READS;
       return advance(run, { step: "complete", ackAt: run.ackAt, missed: [] });
     }
     return run;

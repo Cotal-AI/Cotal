@@ -178,16 +178,19 @@ const stuckDaemon = fixtureCell(async f => { await proveIndependentRevocation(f,
 
 const damage = fixtureCell(async f => {
   const missing = await f.agent("missing"), garbled = await f.agent("garbled"), restart = await f.agent("restart");
-  const id = await f.cut(16, [{ ...missing, credentialId: mintLifecycleUid() }, garbled, restart]);
+  const readable = await f.siblingRoot(garbled, ["session.garbled"]);
+  const id = await f.cut(16, [{ ...missing, credentialId: mintLifecycleUid() }, missing, garbled, readable, restart]);
   await f.authKv.update(credRowKey(garbled.lifecycleUid, garbled.credentialId), Buffer.from("{"),
     (await f.authKv.get(credRowKey(garbled.lifecycleUid, garbled.credentialId)))!.revision);
   const runs = `$KV.cotal_policy_runs_${f.world.account.space}`;
   await f.world.store.log.manager.jetstream().publish(`${runs}.${restart.lifecycleUid}`, Buffer.from("{"));
   const w = await runToIdle(f);
-  assert.match(w.held().get(missing.lifecycleUid) ?? "", /missing credential row/);
-  assert(w.held().has(garbled.lifecycleUid));
-  await revoked(f, restart);
-  assert.equal((await f.document(id)).obligations.find(row => row.lifecycle === restart.lifecycleUid)?.mark.state, "closed");
+  assert.match(w.held().get(missing.lifecycleUid) ?? "", /^revoke: missing credential row/);
+  assert.match(w.held().get(garbled.lifecycleUid) ?? "", /^revoke:/);
+  await Promise.all([missing, readable, restart].map(row => revoked(f, row)));
+  const { obligations } = await f.document(id);
+  assert.equal(obligations.length, 3);
+  assert.deepEqual(obligations.filter(row => row.mark.state === "closed").map(row => row.lifecycle), [restart.lifecycleUid]);
   await open(f, id);
   const next = await f.agent("replacement");
   assert.notEqual(next.lifecycleUid, missing.lifecycleUid);

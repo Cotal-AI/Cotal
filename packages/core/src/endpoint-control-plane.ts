@@ -116,7 +116,7 @@ export class EndpointControlPlane {
   serveControl(
     service: string,
     handler: (req: ControlRequest) => Promise<ControlReply> | ControlReply,
-    opts: { boundReply?: boolean; concurrent?: (req: ControlRequest) => boolean } = {},
+    opts: { boundReply?: boolean; concurrent?: (req: ControlRequest) => boolean; begin?: (req: ControlRequest) => (() => void) | undefined } = {},
   ): import("@nats-io/transport-node").Subscription {
     const nc = this.conn.nc;
     if (!nc) throw new Error(this.notLiveMsg());
@@ -142,7 +142,7 @@ export class EndpointControlPlane {
           this.emit("error", new Error(`rejected ${service} request on ${m.subject}: reply target "${m.reply ?? "(none)"}" is not under the sender's own reply subtree`));
           continue;
         }
-        const answer = async () => { if (this.conn.nc === nc) await this.answerControl(service, handler, m); };
+        const answer = async () => { if (this.conn.nc === nc) await this.answerControl(service, handler, m, opts.begin); };
         if (inOwnTime === undefined) {
           await answer();
           continue;
@@ -163,8 +163,10 @@ export class EndpointControlPlane {
     service: string,
     handler: (req: ControlRequest) => Promise<ControlReply> | ControlReply,
     m: import("@nats-io/transport-node").Msg,
+    begin?: (req: ControlRequest) => (() => void) | undefined,
   ): Promise<void> {
     let body: string;
+    let finish: (() => void) | undefined;
     try {
       let reply: ControlReply;
       const req = m.json<ControlRequest>();
@@ -183,6 +185,7 @@ export class EndpointControlPlane {
         );
         reply = { ok: false, error: "sender mismatch - request rejected" };
       } else {
+        finish = begin?.(req);
         reply = await handler(req);
       }
       body = JSON.stringify(reply);
@@ -201,6 +204,8 @@ export class EndpointControlPlane {
       } catch (err) {
         this.emit("error", new Error(`could not answer ${service} request on ${m.subject}: ${refused.error}, and the refusal failed too: ${(err as Error).message}`));
       }
+    } finally {
+      finish?.();
     }
   }
 

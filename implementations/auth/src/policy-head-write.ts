@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { canonicalJson } from "@cotal-ai/core";
 import {
-  appendRequestLog, ChannelTagLogMoved, ChannelTagStoreUnavailable, policyLogFits, readRequestLog, type LogBinding, type RequestLogHistory,
+  appendRequestLog, ChannelTagLogMoved, ChannelTagStoreUnavailable, inspectRequestLog, policyLogFits, readRequestLog, type LogBinding, type RequestLogHistory,
 } from "./channel-tag-log-broker.js";
 import {
   changeKey, finished, intentKey, personForbidStep, policyHeadDocuments, policyTransition, recordedMember, waitSnapshot, type Built,
@@ -224,4 +224,10 @@ export async function readPolicy(store: PolicyHeadStore): Promise<PolicyRead> {
   if (head === undefined) return { status: "unavailable" };
   const documents = await readNamed(store, policyHeadDocuments(head));
   return documents === "unavailable" ? { status: "unavailable" } : { status: "read", head, position: position(store, history), documents, points: history.points };
+}
+
+export async function policyUnchanged(store: PolicyHeadStore, read: Extract<PolicyRead, { status: "read" }>) {
+  const { state } = await inspectRequestLog(store.log);
+  const sequence = state.last_seq;
+  return { sequence, unchanged: sequence === read.position.sequence && store.log.proofs.witness.check(read.points, store.log.epoch) };
 }

@@ -1343,8 +1343,8 @@ export class CotalEndpoint extends EventEmitter {
    *  (`allowSubscribe`) from the durable registry (exact key `<owner>.<actor>.<uid>`), or `undefined`
    *  if no record (an unknown lifecycle — the reader DEFERS, never drops). A present `[]` (known
    *  no-read) returns `[]` (the reader DROPS). */
-  async aclForOwner(owner: string, lifecycleUid: string): Promise<string[] | undefined> {
-    return this.durableBackstop.aclForOwner(owner, lifecycleUid);
+  async aclForOwner(owner: string, lifecycleUid: string, opts?: import("./read-rules.js").ReadRuleOptions): Promise<string[] | undefined> {
+    return this.durableBackstop.aclForOwner(owner, lifecycleUid, opts);
   }
 
   async lifecycleRetired(owner: string, lifecycleUid: string): Promise<boolean> {
@@ -1355,13 +1355,14 @@ export class CotalEndpoint extends EventEmitter {
    *  authz seam for callers that arrive with alias identity only (a `ctl.delivery` durable-join).
    *  THROWS {@link AmbiguousAclAlias} on two live rows — first-match would let a stale lifecycle
    *  authorize the successor (SPEC 13.1: at most one live lifecycle per alias). */
-  async aclForAlias(principal: string): Promise<{
+  async aclForAlias(principal: string, opts?: import("./read-rules.js").ReadRuleOptions): Promise<{
     allowSubscribe: string[];
     issuedAllowSubscribe: string[];
     lifecycleUid: string;
     fileSharer?: true;
+    denied?: true;
   } | undefined> {
-    return this.durableBackstop.aclForAlias(principal);
+    return this.durableBackstop.aclForAlias(principal, opts);
   }
 
   /** Is this shard's lease row one THIS ENDPOINT INSTANCE wrote? The question a daemon whose renew

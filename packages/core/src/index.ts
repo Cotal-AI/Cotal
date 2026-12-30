@@ -126,6 +126,7 @@ export * from "./backup.js";
 export * from "./channels.js";
 export * from "./members.js";
 export * from "./acls.js";
+export { CONFIRM_READ_RULES, ReadRulesUnavailable, ReadRulesWork, readRulesPosition, type ReadRules, type ReadRulesPosition } from "./read-rules.js";
 export * from "./membership-feed.js";
 export * from "./evict.js";
 export * from "./account-connections.js";

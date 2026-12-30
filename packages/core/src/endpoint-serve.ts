@@ -292,6 +292,7 @@ async function assertTargetModeAuthorized(
  *  both routes run it, so a request meets one validator whichever route it rode. A hook refuses by
  *  throwing an {@link EpEnvelopeError}. */
 interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D extends ServedCommand<C>> {
+  beginWork?: () => () => void;
   /** This route's request shape, or `null`: no sender, so it MUST NOT be handled. */
   parse(subject: string): P | null;
   /** Whether this process is the one the request is for, before anything is said about the
@@ -592,6 +593,7 @@ export function serveEndpoint(
     /** Called synchronously right before each publish; a lease holder replaces a reply its ended
      *  authority does not cover. */
     replyGate?: (reply: EndpointReply) => EndpointReply;
+    beginWork?: () => () => void;
     /** Take requests on `nc`, a connection of the space's request account, instead of the serve
      *  connection, and only those that the broker states the named caller published from the data
      *  account `dataAccount` (SPEC 13.2). `onStated` hears of each. Any other request gets no reply: the
@@ -760,6 +762,7 @@ export function serveEndpoint(
     },
     replySubject: (parsed) => deriveReplySubject(space, parsed, identity),
     ...(opts.replyGate ? { finalReply: opts.replyGate } : {}),
+    ...(opts.beginWork ? { beginWork: opts.beginWork } : {}),
   };
 
   const { requests } = opts;
@@ -790,7 +793,8 @@ function subscribeEndpoint(nc: NatsConnection, space: string, identity: EpServeI
       if (reader === dedicated?.nc && (!acceptingDedicated || requestAccountBrokerFault(reader.info?.version))) return;
       const input = attributedEndpointRequest(msg, def.command, attributed);
       if (!input) return;
-      const run = runRequest(nc, steps, () => def, input, reader).catch(() => { /* runRequest() reports via the reply */ });
+      const finish = steps.beginWork?.();
+      const run = runRequest(nc, steps, () => def, input, reader).catch(() => { /* runRequest() reports via the reply */ }).finally(() => finish?.());
       pending.add(run);
       void run.finally(() => pending.delete(run));
     };

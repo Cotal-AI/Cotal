@@ -509,7 +509,7 @@ export const endsDownloadLinks = (direct: ArtifactStoreDirect): boolean => direc
 /** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's.
  *  `notAfter` is when the serving credential ends. */
 export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRecord & { uploadId: string; generation: string }, args: { offset: number; accept?: string[] },
-  reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined, notAfter?: number) {
+  reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined, notAfter?: number, linkSigned?: (expiresAt: string) => void) {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkFetch);
   if (args.offset > record.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${record.size}-byte artifact`);
   if (args.offset === record.size) { reply("the chunk reply"); return { data: "", complete: true }; }
@@ -525,6 +525,7 @@ export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRe
   try {
     link = await direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length, end === undefined ? undefined : { notAfter: end });
   } catch { throw notExecuted("unavailable", "fetch-chunk: the store could not sign a download link; retry"); }
+  linkSigned?.(link.expiresAt);
   if (end !== undefined && !(Date.parse(link.expiresAt) <= end * 1000))
     throw notExecuted("unavailable", "fetch-chunk: the signed link lasts longer than it may");
   const out = { link, length, complete: args.offset + length >= record.size };

@@ -121,6 +121,7 @@ export interface VerbDeps {
   admit?: <T>(caller: Caller, digest: string, size: number, begin: () => Promise<T>) => Promise<T>;
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
+  readWork?: import("@cotal-ai/core").ReadRulesWork;
   now?: () => number;
   /** The most bytes of uploads held in memory until their commits, for all callers together. Absent: {@link ARTIFACT_MAX_BYTES}. */
   heldBytes?: number;
@@ -173,6 +174,15 @@ export function fenceRefusals<T>(scope: ServeScope, run: () => Promise<T>): Prom
   return run().catch((e: unknown) => {
     scope.fence.check(scope.generation, "the refusal reply", e instanceof EpEnvelopeError && e.outcome === "not-executed" ? "not-executed" : "unknown");
     throw e;
+  });
+}
+
+/** Prepare the native read's last authority check after the reply has been built and validated. */
+export function nativeArtifactBeforeReply(scope: ServeScope, ctx: EpServeContext, command: string, check: () => Promise<void>): void {
+  if (!ctx.beforeReply) throw notExecuted("unavailable", `${command}: the read ACL cannot be verified before reply; retry`);
+  ctx.beforeReply(async () => {
+    await fenceRefusals(scope, check);
+    return () => scope.fence.check(scope.generation, `${command}: the reply`, "not-executed");
   });
 }
 
@@ -241,8 +251,10 @@ export class ArtifactVerbs {
       if (direct !== undefined) {
         const fence = writeFence(scope, sctx);
         const notAfter = scope.deadlineRequired || direct.objects.direct.supportsUploadLinkDeadline ? scope.expiresAt : undefined;
-        return fence.refusals(() => directPutBegin(direct, caller, args, fence.guard, fence.reply,
+        const result = await fence.refusals(() => directPutBegin(direct, caller, args, fence.guard, fence.reply,
           (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING), { checkAccess: check, notAfter }));
+        if (result.upload) this.deps.readWork?.link(result.upload.expiresAt);
+        return result;
       }
       if (check) await check();
       // Without a direct store an upload is held in this process until its commit while all held ones together fit,
@@ -410,13 +422,19 @@ export class ArtifactVerbs {
 
   /** Fetch's gate and digest answer, re-run on every chunk (S7). Returns the attachment's metadata. */
   private async fetchGate(scope: ServeScope, sctx: EpServeContext, command: string, digest: string, from: ArtifactsFetchFrom) {
-    if ("ref" in from) return this.shareGate(sctx, command, digest, from.ref);
+    if ("ref" in from) return this.shareGate(scope, sctx, command, digest, from.ref);
     let channel: string;
     try { channel = concreteChannel(from.channel); } catch (e) { throw notExecuted("bad-request", `${command}: ${(e as Error).message}`); }
-    await this.deps.fenceCaller(sctx.subject.caller, command);
+    const caller = sctx.subject.caller;
+    await this.deps.fenceCaller(caller, command);
     // The read gate first: nothing digest-dependent is read before it.
-    if (!liveArtifactCheck(sctx) && !await this.deps.authorizeChannelRead?.(sctx, channel, () => scope.fence.check(scope.generation, `${command}: release`)))
-      await this.deps.mayReadChannel(sctx.subject.caller, channel, command);
+    if (!liveArtifactCheck(sctx) && !await this.deps.authorizeChannelRead?.(sctx, channel, () => scope.fence.check(scope.generation, `${command}: release`))) {
+      await this.deps.mayReadChannel(caller, channel, command);
+      if (this.deps.readWork) nativeArtifactBeforeReply(scope, sctx, command, async () => {
+        await this.deps.fenceCaller(caller, command);
+        await this.deps.mayReadChannel(caller, channel, command);
+      });
+    }
     await this.deps.hold?.("fetch-gated");
     const { index, objects } = this.stores(command);
     await this.owned(command);
@@ -433,26 +451,34 @@ export class ArtifactVerbs {
 
   /** The same for a share. Only the lifecycle that shared and the one it named open it, and every reason why it
    *  does not open is one answer. */
-  private async shareGate(sctx: EpServeContext, command: string, digest: string, ref: string) {
+  private async shareGate(scope: ServeScope, sctx: EpServeContext, command: string, digest: string, ref: string) {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, command);
     await this.deps.hold?.("fetch-gated");
     const at = this.stores(command);
     await this.owned(command);
     const gone = () => notExecuted("not-found", `${command}: ${SHARE_CLOSED}`);
-    const open = await this.openShare(sctx, at, caller, digest, ref, gone);
+    const open = await this.openShare(scope, sctx, at, caller, command, digest, ref, gone);
     if (open === undefined) throw gone();
     return open;
   }
 
   /** The share under `ref` as it opens for `caller` now, or undefined when it does not. */
-  private async openShare(sctx: EpServeContext, { index, objects }: { index: ArtifactIndex; objects: ArtifactStoreSpace }, caller: Caller, digest: string, ref: string, gone: () => EpEnvelopeError) {
+  private async openShare(scope: ServeScope, sctx: EpServeContext, { index, objects }: { index: ArtifactIndex; objects: ArtifactStoreSpace }, caller: Caller, command: string, digest: string, ref: string, gone: () => EpEnvelopeError) {
     const row = await index.readAttachment(sharePlace(ref), digest);
     if (row === undefined || !standsFor(row.value, caller, this.now())) return undefined;
     const meta = await objects.stat(digest);
     if (meta === undefined || !madeFor(row.value, meta)) return undefined;
-    recheckFileResourceBeforeReply(sctx, async () => {
+    if (liveArtifactCheck(sctx)) recheckFileResourceBeforeReply(sctx, async () => {
       const current = await index.readAttachment(sharePlace(ref), digest);
       if (!current || current.revision !== row.revision || current.value.state !== "attached" || current.value.expiresAt <= this.now()) throw gone();
+    });
+    else if (this.deps.readWork) nativeArtifactBeforeReply(scope, sctx, command, async () => {
+      // Check the share first, but let a caller refusal win, as it does at entry.
+      const current = await index.readAttachment(sharePlace(ref), digest).then(result => ({ result }), error => ({ error }));
+      await this.deps.fenceCaller(sctx.subject.caller, command);
+      if ("error" in current) throw current.error;
+      const { result } = current;
+      if (!result || result.revision !== row.revision || !standsFor(result.value, caller, this.now())) throw gone();
     });
     return { row: row.value, meta, objects, gone };
   }
@@ -478,7 +504,7 @@ export class ArtifactVerbs {
     if (meta === undefined) throw gone();
     const fitting = mine.filter(({ row }) => madeFor(row, meta)).sort((a, b) => b.row.expiresAt - a.row.expiresAt || (a.ref < b.ref ? -1 : 1));
     for (const { ref } of fitting) {
-      const open = await this.openShare(sctx, at, caller, digest, ref, gone);
+      const open = await this.openShare(scope, sctx, at, caller, command, digest, ref, gone);
       if (open !== undefined) return { ...open, ref };
     }
     throw gone();
@@ -499,8 +525,10 @@ export class ArtifactVerbs {
     const direct = this.deps.direct?.();
     if (direct !== undefined) {
       const notAfter = scope.deadlineRequired || direct.objects.direct.supportsRangeLinkDeadline ? scope.expiresAt : undefined;
+      const { readWork } = this.deps;
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
-        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined, notAfter) as Promise<ArtifactsFetchChunkReply>;
+        (what) => scope.fence.check(scope.generation, what), sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined, notAfter,
+        readWork && (expiresAt => readWork.link(expiresAt)));
     }
     if (args.offset > meta.size) throw notExecuted("bad-request", `fetch-chunk: offset ${args.offset} is past the ${meta.size}-byte artifact`);
     if (!sctx.replyFits) throw notExecuted("unavailable", "fetch-chunk: this serving connection cannot measure a reply, so no chunk is sent");
@@ -754,7 +782,7 @@ async function collectChunk(
 
 /** The caller fence (S5) as a reusable function over the daemon's alias read. */
 export async function fenceCallerWith(
-  aclForAlias: (principal: string) => Promise<{ lifecycleUid: string } | undefined>,
+  aclForAlias: (principal: string) => Promise<{ lifecycleUid: string; denied?: true } | undefined>,
   caller: EpCaller,
   command: string,
 ): Promise<Caller> {
@@ -767,12 +795,15 @@ export async function fenceCallerWith(
 
 /** The lifecycle `who` runs now, from the daemon's alias read, or undefined when it runs none. */
 export async function lifecycleWith(
-  aclForAlias: (principal: string) => Promise<{ lifecycleUid: string } | undefined>,
+  aclForAlias: (principal: string) => Promise<{ lifecycleUid: string; denied?: true } | undefined>,
   who: { owner: string; actor: string },
   command: string,
   alias = "that agent's alias",
 ): Promise<string | undefined> {
-  try { return (await aclForAlias(principalKey(who.owner, who.actor).key))?.lifecycleUid; }
+  try {
+    const row = await aclForAlias(principalKey(who.owner, who.actor).key);
+    return row?.denied ? undefined : row?.lifecycleUid;
+  }
   catch (e) {
     if (e instanceof AmbiguousAclAlias) throw notExecuted("failed-precondition", `${command}: two live lifecycles hold ${alias}; an operator must retire one`);
     throw notExecuted("unavailable", `${command}: the read ACL is unreadable right now; retry`);

@@ -1,6 +1,6 @@
 import {
   ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_UNSHARE_COMMAND,
-  EpEnvelopeError, assertDerivedOwnerToken, assertValidOwnerToken, type KickTarget, type ParsedEpRequest,
+  EpEnvelopeError, assertDerivedOwnerToken, assertValidOwnerToken, type KickTarget, type ParsedEpRequest, type ReadRules,
 } from "@cotal-ai/core";
 import { registryLinkReader } from "./agent-link-reader.js";
 import { chatConnectChecks } from "./chat-session-authority.js";
@@ -36,11 +36,24 @@ export function liveFileCapability(endpoint: string, command: string): LiveCapab
   return requiredFileRight(command);
 }
 
-export function serviceLiveRights(options: LiveRightsServiceOptions) {
+export function serviceLiveRights(options: LiveRightsServiceOptions, readRules?: ReadRules) {
   const { dir, space, registry, channelPolicy, assertServing } = options;
   const { jsm } = registryStores(registry);
   const chat = chatConnectChecks({ dir, space, registry, now: Date.now });
   const links = registryLinkReader(registry);
+  async function checkReadRules<T>(target: LiveRightsTarget, answer: Promise<T>): Promise<T> {
+    const result = await answer;
+    const decision = await readRules!.decide(target).catch(() => { throw liveUnavailable(); });
+    if (decision === "undecided") throw liveUnavailable();
+    if (decision === "denied") throw liveDenied("You are not authorized for this operation.");
+    return result;
+  }
+  async function checkedDecision<T>(target: LiveRightsTarget, answer: Promise<T>) {
+    try { return await checkReadRules(target, answer); }
+    catch (error) {
+      return { decision: error instanceof EpEnvelopeError && error.code === "permission-denied" ? "denied" as const : "unavailable" as const };
+    }
+  }
   const authority: LiveRightsAuthority = {
     dir, space,
     async observe(target) {
@@ -102,14 +115,24 @@ export function serviceLiveRights(options: LiveRightsServiceOptions) {
         throw liveUnavailable();
       }
     },
-    readLiveChannel: (target: LiveRightsTarget, action: LiveChannelRight["action"], channel: string) => readLiveChannel(authority, target, action, channel),
-    observeChannelReads: (target: LiveRightsTarget) => observeLiveChannelReads(authority, target),
+    readLiveChannel: (target: LiveRightsTarget, action: LiveChannelRight["action"], channel: string) => {
+      const answer = readLiveChannel(authority, target, action, channel);
+      return readRules ? checkedDecision(target, answer) : answer;
+    },
+    observeChannelReads: (target: LiveRightsTarget) => {
+      const answer = observeLiveChannelReads(authority, target);
+      return readRules ? checkReadRules(target, answer) : answer;
+    },
     readLiveCapability: (target: LiveRightsTarget, capability: LiveCapability) => readLiveCapability(authority, target, capability),
-    readLiveArtifactAccess: (target: LiveRightsTarget, capability: "artifacts-read" | "artifacts", channel?: { name: string; action: LiveChannelRight["action"] }) =>
-      readLiveArtifactAccess(authority, target, capability, channel),
+    readLiveArtifactAccess: (target: LiveRightsTarget, capability: "artifacts-read" | "artifacts", channel?: { name: string; action: LiveChannelRight["action"] }) => {
+      const answer = readLiveArtifactAccess(authority, target, capability, channel);
+      return readRules ? checkedDecision(target, answer) : answer;
+    },
     readLiveFileCommand: (target: LiveRightsTarget, endpoint: string, command: string) => {
       const required = liveFileCapability(endpoint, command);
-      return required === undefined ? Promise.resolve({ decision: "denied" as const }) : readLiveCapability(authority, target, required);
+      if (required === undefined) return Promise.resolve({ decision: "denied" as const });
+      const answer = readLiveCapability(authority, target, required);
+      return readRules ? checkedDecision(target, answer) : answer;
     },
     readLiveManagerCommand: (target: LiveRightsTarget, request: ParsedEpRequest) => {
       const { caller } = request;

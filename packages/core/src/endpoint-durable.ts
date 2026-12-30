@@ -8,7 +8,6 @@ import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { readAcl } from "./acls.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
@@ -44,10 +43,10 @@ export class EndpointDurable {
    *  inside one entry, {@link membershipInAllow}). A leader-served read: the handle is opened without
    *  direct reads, so a row narrowed before this read began is the row it returns. */
   async aclAllows(owner: string, lifecycleUid: string, channel: string): Promise<boolean> {
-    const row = await readAcl(await this.parts.durableBackstop.aclRegistry(), owner, lifecycleUid);
-    if (!row || !membershipInAllow(row.record.allowSubscribe, channel, this.conn.pluginChannelsEnabled)) return false;
+    const row = await this.parts.durableBackstop.exactReadAcl(owner, lifecycleUid);
+    if (!row || !membershipInAllow(row.allowSubscribe, channel, this.conn.pluginChannelsEnabled)) return false;
     return !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel) ||
-      membershipInAllow(row.record.issuedAllowSubscribe ?? [], channel, true);
+      membershipInAllow(row.issuedAllowSubscribe ?? [], channel, true);
   }
 
   /** Idempotently copy the eligible chat messages in `(fromSeqExcl, toSeqIncl]` for `channel` into the
