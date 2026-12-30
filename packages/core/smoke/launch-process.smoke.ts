@@ -185,6 +185,17 @@ try {
     process.kill(threads.pid, "SIGKILL");
     await new Promise((done) => setTimeout(done, 5_000));
     check("and once the rest has ended too, both change", !threads.files() && pinnedProcessState(threads.pinned) === "ended", { files: threads.files(), state: pinnedProcessState(threads.pinned) });
+
+    // Without private files nothing else of the launch runs beside the program, so only its own entry can tell.
+    const bare = spawn("python3", ["-I", "-c", "import ctypes, threading, time; threading.Thread(target=time.sleep, args=(600,)).start(); time.sleep(1); ctypes.CDLL(None).pthread_exit(None)"], { stdio: "ignore", detached: true });
+    started.push(bare.pid!);
+    await new Promise((done) => setTimeout(done, 500));
+    const alone = pinProcess(bare.pid!)!, stat = () => { try { return readFileSync(`/proc/${bare.pid}/stat`, "utf8").replace(/^.*\) /s, "")[0]; } catch { return undefined; } };
+    for (let i = 0; i < 100 && stat() !== "Z"; i++) await new Promise((done) => setTimeout(done, 100));
+    const goesOn = { listed: stat(), state: pinnedProcessState(alone) };
+    check("a program launched without private files counts as running, too, while another of its threads goes on", goesOn.listed === "Z" && goesOn.state === "running", goesOn);
+    await endPinnedProcess(alone);
+    check("and a stop ends it before it says so", stat() === undefined && pinnedProcessState(alone) === "ended", { listed: stat(), state: pinnedProcessState(alone) });
   }
 } finally {
   for (const pid of started) try { process.kill(pid, "SIGKILL"); } catch { /* It has ended. */ }

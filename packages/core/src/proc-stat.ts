@@ -13,3 +13,10 @@ export function processStatFields(pid: number): string[] | undefined {
     return undefined;
   }
 }
+
+/** Whether a process with these {@link processStatFields} still runs. Linux lists one as a zombie as soon as its main
+ *  thread has ended, also while another of its threads goes on. With one thread left, or none, it only waits for its
+ *  parent to collect it. */
+export function statRuns(fields: readonly string[]): boolean {
+  return !/^[ZX]$/.test(fields[0] ?? "") || Number(fields[17]) > 1;
+}

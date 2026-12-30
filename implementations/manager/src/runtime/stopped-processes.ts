@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { assertRecordIdentity, bootIdentity, defaultStartToken, isBootIdentity, managerMachineId, processGroupMembers } from "@cotal-ai/workspace";
-import { processStatFields } from "@cotal-ai/seat";
+import { processStatFields, statRuns } from "@cotal-ai/seat";
 import { rejectionText, type AgentHandle, type Runtime } from "@cotal-ai/core";
 import { withTimeout } from "../manager-timeout.js";
 import type { SeatRecord, StoppedExecution } from "../resume.js";
@@ -87,7 +87,7 @@ export function launchEvidence(handle: Pick<AgentHandle, "pid" | "workReference"
 
 export function recordedProcessExited(identity: { pid: number; start: string }): boolean {
   const fields = process.platform === "linux" ? processStatFields(identity.pid) : undefined;
-  if (fields) return fields[19] !== identity.start || fields[0] === "Z" || fields[0] === "X";
+  if (fields) return fields[19] !== identity.start || !statRuns(fields);
   const verdict = assertRecordIdentity({ pid: identity.pid, token: identity.start });
   return verdict.kind === "gone" || verdict.kind === "mismatch";
 }

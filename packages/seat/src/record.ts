@@ -106,6 +106,13 @@ export function processStatFields(pid: number): string[] | undefined {
   return read.kind === "fields" ? read.fields : undefined;
 }
 
+/** Whether a process with these {@link processStatFields} still runs. Linux lists one as a zombie as soon as its main
+ *  thread has ended, also while another of its threads goes on. With one thread left, or none, it only waits for its
+ *  parent to collect it. */
+export function statRuns(fields: readonly string[]): boolean {
+  return !/^[ZX]$/.test(fields[0] ?? "") || Number(fields[17]) > 1;
+}
+
 /** The one read of `/proc/<pid>/stat`: its parsed fields, a read that failed, or an entry that does not parse. */
 function readStat(pid: number): { kind: "fields"; fields: string[] } | { kind: "unread" } | { kind: "malformed" } {
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return { kind: "malformed" };
@@ -174,7 +181,7 @@ export function processIdentity(pid: number, recorded: ProcessStart): "same" | "
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
   }
   if (read.kind !== "fields" || !ownProcView()) return "unknown";
-  if (read.fields[0] === "Z") return "gone";
+  if (!statRuns(read.fields)) return "gone";
   if (!recorded.comparable) return "unknown";
   return read.fields[19] === recorded.token ? "same" : "gone";
 }
