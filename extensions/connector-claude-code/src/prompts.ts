@@ -3,17 +3,23 @@
  *
  * A `PermissionRequest` opens a prompt that an authorized person or agent can answer over the
  * agent's `agent` endpoint, while Claude's own dialog stays open in the terminal. The module takes
- * three inputs and reads nothing else of a hook event:
+ * these inputs and reads nothing else of a hook event:
  *
  * - hold: a tool permission and the held exchange of its hook (one write, its receipt, a close signal);
+ * - calls: a tool call begins, or calls are over;
  * - turn end: a scope's turn ended;
  * - session end: every scope ended.
  *
- * Claude names no tool call in a `PermissionRequest`, so nothing Claude sends later can be tied to one
- * prompt. A `PostToolBatch` lists calls by name and input, and a call with the same name and input
- * can belong to another request, so the module settles nothing from a batch. A turn end and a closed
- * hook connection show nothing either: an answered prompt settles `unconfirmed`, and one with no
- * answer closes `withdrawn`. It never reports `confirmed`, `local` or a sighting.
+ * Claude keeps a permission's hook running after somebody answered in the terminal, and sends nothing
+ * at that moment. It names no tool call in a `PermissionRequest` either, but the call has begun by then:
+ * its `PreToolUse` came first. So a prompt keeps the ids of the calls it can belong to, which are the
+ * scope's unfinished ones with its name and input. Once every one of them is over, Claude waits for no
+ * answer to it, and a prompt nobody answered here closes `withdrawn`. An identical call that is still
+ * unfinished keeps it open, and a batch that arrives late names an older call and moves nothing.
+ *
+ * None of this shows what Claude did with an answer. A turn end and a closed hook connection don't
+ * either: an answered prompt settles `unconfirmed`, and one with no answer closes `withdrawn`. The
+ * module never reports `confirmed`, `local` or a sighting.
  *
  * {@link launchedSessionHooks} is the hook transport of a session Cotal launched: the control server's
  * held exchange, and every other event handed on, whole and once, to the existing consumer.
@@ -21,7 +27,7 @@
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptInput, type PromptOption } from "@cotal-ai/core";
 import type { Delivery, HookEvent, HookHandle, MeshAgent, PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
 import { CLAUDE_FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
-import { permissionDecision } from "./permission-wire.js";
+import { callDigest, callFacts, permissionDecision, type CallFacts } from "./permission-wire.js";
 import { DISMISSED, answeredInput, questionContent, submitted } from "./question-prompt.js";
 
 /** How long a prompt is offered: a prompt left on a Friday can still be answered on Monday. */
@@ -81,9 +87,11 @@ export interface HeldExchange {
   write(output: Record<string, unknown>, answer?: HeldAnswer): Promise<void>;
 }
 
-/** The module's three inputs. */
+/** The module's inputs. */
 export interface ClaudePrompts {
   hold(permission: ToolPermission, exchange: HeldExchange): void;
+  /** What one event says about the calls of `scope`. */
+  calls(scope: Scope, facts: CallFacts): void;
   turnEnd(scope: Scope): void;
   sessionEnd(): void;
 }
@@ -183,6 +191,9 @@ interface Live {
   readonly scope: Scope;
   /** `deliver` ran: the prompt is `sent`, and what its connection does next shows nothing. */
   answered: boolean;
+  /** The unfinished calls it can belong to. Empty when Claude announced none, and then only its hook
+   *  and its scope's end close it. */
+  readonly calls: Set<string>;
 }
 
 /**
@@ -202,6 +213,8 @@ export function createClaudePrompts(opts: {
   if (gated)
     opts.warn("tool permissions are not served on the agent endpoint on Windows yet, so Claude's own dialog answers each one");
   const live = new Map<Live, PromptHold>();
+  /** The calls that began and are not over, by id. */
+  const unfinished = new Map<string, { scope: Scope; digest: string }>();
   /** Report to every live prompt of `scope` (of every scope for `null`) that the scope's turn ended:
    *  an answered prompt settles `unconfirmed`, one with no answer closes `withdrawn`. */
   const report = (scope: Scope | null): void => {
@@ -222,7 +235,9 @@ export function createClaudePrompts(opts: {
       let hold: PromptHold;
       try {
         const input = canonicalJson(permission.input);
-        p = { scope: permission.scope, answered: false };
+        const digest = callDigest(permission.tool, permission.input);
+        const calls = [...unfinished].filter(([, call]) => call.scope === permission.scope && call.digest === digest);
+        p = { scope: permission.scope, answered: false, calls: new Set(calls.map(([id]) => id)) };
         const ask = permission.tool === "AskUserQuestion" ? questionAsk(permission)
           : permission.tool === PLAN_TOOL ? planWhen(opts.claudeVersion?.(), permission)
           : toolAsk(permission, input);
@@ -251,10 +266,20 @@ export function createClaudePrompts(opts: {
         if (live.has(p) && !p.answered) hold.settle({ kind: "withdrawn" });
       }, { once: true });
     },
+    calls(scope, { begun, finished = [] }) {
+      if (begun) unfinished.set(begun.id, { scope, digest: begun.digest });
+      for (const id of finished) {
+        unfinished.delete(id);
+        for (const [p, hold] of [...live])
+          if (p.calls.delete(id) && p.calls.size === 0 && !p.answered) hold.settle({ kind: "withdrawn" });
+      }
+    },
     turnEnd(scope) {
+      for (const [id, call] of [...unfinished]) if (call.scope === scope) unfinished.delete(id);
       report(scope);
     },
     sessionEnd() {
+      unfinished.clear();
       report(null);
     },
   };
@@ -277,10 +302,14 @@ export function toolPermissionOf(ev: HookEvent): ToolPermission | undefined {
   };
 }
 
-/** Report what one event shows about the prompts `prompts` holds: a scope's turn end, the session
- *  end. Every other event, a `PostToolBatch` included, shows nothing. */
-export function reportPromptEvidence(prompts: ClaudePrompts, ev: HookEvent): void {
+/** Report what one event shows about the prompts `prompts` holds: calls that begin or are over, a
+ *  scope's turn end, the session end. Every other event shows nothing. `facts` are the event's own,
+ *  or what the hook process read from it. */
+export function reportPromptEvidence(prompts: ClaudePrompts, ev: HookEvent, facts: CallFacts = callFacts(ev)): void {
   switch (ev.hook_event_name) {
+    case "PreToolUse":
+    case "PostToolBatch":
+      return prompts.calls(scopeOf(ev), facts);
     case "Stop":
     case "StopFailure":
     case "SubagentStop":
