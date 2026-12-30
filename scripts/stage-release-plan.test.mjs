@@ -11,7 +11,36 @@ import { preflightNpmPublish, classifyDirectPublishPermission } from "./prefligh
 import { closureFromConfig } from "./verify-publish-closure.mjs";
 import { releaseManifests, stageReleasePlan, STAGING_TAG } from "./stage-release-plan.mjs";
 
+import { checkServedManager } from "./check-served-manager.mjs";
+
 const root = join(import.meta.dirname, "..");
+
+test("only a changed Manager contract needs a served dashboard entry, before either publish mode", async () => {
+  const { jobs } = YAML.parse(readFileSync(join(root, ".github/workflows/changesets.yml"), "utf8"));
+  const record = jobs.pack.steps.find(step => step.name === "Record the release candidate");
+  assert.match(record.run, /managerBrowserContractSource\(\)\.clusterDigest/);
+  assert.match(record.run, /"manager":"%s"/);
+  const check = jobs.release.steps.find(step => step.run?.includes("node scripts/check-served-manager.mjs"));
+  assert.equal(check.if, "steps.find.outputs.pack != ''");
+  assert.equal(jobs.publish.needs, "release");
+  assert.equal(check["continue-on-error"], undefined);
+  const before = `sha256:${"a".repeat(64)}`, next = `sha256:${"b".repeat(64)}`;
+  const never = () => assert.fail("unchanged contracts must not contact Cloud");
+  await checkServedManager(before, before, never);
+  await assert.rejects(checkServedManager(undefined, undefined, never), /invalid Manager contract digest/);
+  const module = "/assets/manager-contracts-a_B-1.js";
+  const calls = [];
+  const serve = (text, path = module) => async (url, options) => {
+    calls.push(url);
+    assert.equal(options.redirect, "error");
+    return url.endsWith(".json") ? Response.json({ v: 1, module: path }) : new Response(text);
+  };
+  await checkServedManager(next, before, serve(`export const contracts={"${next}":{}}`));
+  assert.deepEqual(calls, ["https://cotal.cloud/manager-contracts.json", `https://cotal.cloud${module}`]);
+  await assert.rejects(checkServedManager(next, before, serve(`"${before}" "${next}0"`)), /lacks the new digest/);
+  await assert.rejects(checkServedManager(next, before, serve(`"${next}"`, "//other.example/module.js")), /invalid Manager contract manifest/);
+  await assert.rejects(checkServedManager(next, before, async () => new Response(null, { status: 503 })), /HTTP 503/);
+});
 
 test("publisher waits for its uploaded pack in both modes and refuses an unreadable artifact", () => {
   const workflow = YAML.parse(readFileSync(join(root, ".github/workflows/changesets.yml"), "utf8"));
