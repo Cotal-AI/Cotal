@@ -376,7 +376,7 @@ receiver MUST treat it as a notice only under the delivery lease check an anycas
 daemon sends that target a DM from its own principal, on the unicast subject (§3) with the daemon as
 sender. A mention is resolved as above, and a name that matches none or several present agents yields no
 notice, as does a mention of the post's own sender. A notice goes only to a target whose live
-`allowSubscribe` and issued read list (the list its credential was minted with) both cover the
+`allowSubscribe` and issued read list (§7.1) both cover the
 channel. A mention of a target they do not cover is named in the mention notice to the sender
 instead. The daemon reads the target's ACL row again when it builds the notice and sends none if
 the row is gone or either list does not cover the channel. It also sends none when the post's
@@ -915,8 +915,10 @@ enabled, §7's rule applies unchanged.
 
 On a plugin channel, a `durableJoin`, a plugin mention notice (§4), `readHistory` and
 `readPluginMentionHistory` each require that both the caller's live `allowSubscribe` and its issued read
-list cover the channel. The issued read list is the list the caller's credential was minted with, and a
-plain ACL write cannot raise it. In a policy-enabled space (§15) the daemon still requires the caller's
+list cover the channel. The issued read list holds what the credentials of the caller's lifecycle were
+minted with. Issuing again for the same lifecycle replaces it, or adds to it when the issuer reads the
+lifecycle's current grant. A plain ACL write cannot raise it. In a policy-enabled space (§15)
+the daemon still requires the caller's
 ACL row, of the same lifecycle before and after the read. There the retirement fence (Appendix B) is
 an explicit `retiring: true` marker on the row, and a row with the marker refuses every read. An empty
 `allowSubscribe` without the marker is only an empty launch grant, and committed policy decides.
@@ -13649,6 +13651,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-30 | **What the issued read list holds after a repeated start (§4, §7.1), clarification.** The list belongs to the agent's lifecycle and not to one credential. When the same lifecycle is issued again and the issuer reads its current grant, the list keeps what earlier credentials were minted with, so a channel taken away before that can be given back to the same agent. A reader still requires that the live `allowSubscribe` covers the channel. No subject, schema, digest or service revision changes. |
 | 2026-12-29 | **A download link of a direct store lasts 30 seconds (§13.23).** It was 5 minutes. This holds on a store that can end a link then and tells its time. A link handed out before its caller lost the right to the artifact still works until it is over. Upload links keep their 5 minutes. |
 | 2026-12-29 | **A shared file opens by its digest alone (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 6. `fetch-begin` takes a `digest` with neither `channel` nor `ref` and opens, for the recipient's lifecycle and the sharing one only, the share of that digest that lapses last. The answer names its `ref`, which `fetch-chunk` takes as before. A file that a client from before revision 5 showed without its `ref` can so be opened after an update. No command and no capability is added, and the two earlier forms are unchanged. |
 | 2026-12-29 | **The chunks of an upload that never became a file have a latest end (§13.22), clarification.** In the reference it is an hour after the upload began and one second for every 256 KiB of its declared size, also when the service was started again in between. A chunk that lands after its upload was removed goes within about four days, or later when the service was down in that time. |
