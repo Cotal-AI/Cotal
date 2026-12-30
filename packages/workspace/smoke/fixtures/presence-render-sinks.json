@@ -6377,7 +6377,7 @@
     {
       "path": "implementations/cli/src/watch-data.ts",
       "kind": "status-token",
-      "anchor": "s, tone: row.status === \"waiting\" ? \"waiting\" : \"hint\" },",
+      "anchor": "`, tone: row.status === \"waiting\" ? \"waiting\" : \"hint\" },",
       "class": "non-render/control",
       "rationale": "Watch roster table: compares the peer's status to pick the state cell's color tone; the token itself is not rendered."
     },
