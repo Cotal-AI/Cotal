@@ -39,7 +39,8 @@
  *     plain and JSON refuse CONFLICT before any unit, task or receipt, and name both directories.
  *     No override, a service environment that resolves the same home, and `--daemon-home` stay
  *     allowed. A changed `HOME` refuses on Linux and macOS, for install and setup, and another
- *     spelling of the account's own home does not. On Windows the decision runs in process against a stand-in account read: a shell
+ *     spelling of the account's own home does not. On macOS a shell `COTAL_HOME` refuses unless
+ *     launchd gives it to the service as well. On Windows the decision runs in process against a stand-in account read: a shell
  *     `COTAL_HOME`, a redirected `LOCALAPPDATA`, both together, an expandable account value, and a
  *     path that differs only in case. Each refusal's printed PowerShell line is applied to that
  *     shell and the decision is run again. The built CLI covers a redirected shell home with the
@@ -2388,7 +2389,7 @@ function windowsHomeJson(profile: string | null, machine = absentWindowsHomeValu
   return JSON.stringify({ profile, systemDrive: "D:", machine, user });
 }
 
-/** macOS: the account's own home comes from its account record, so this needs no stand-in. The refusal comes before launchd is asked. */
+/** macOS: the account's own home comes from its account record, so this needs no stand-in. launchd is only asked for `COTAL_HOME`. */
 function macosHomeCells(base: string): void {
   const own = userInfo().homedir, other = join(base, "other-home"), linked = join(base, "linked-home"), before = process.env.HOME, cotalHome = process.env.COTAL_HOME;
   mkdirSync(other, { recursive: true, mode: 0o700 });
@@ -2405,8 +2406,18 @@ function macosHomeCells(base: string): void {
     check("N10 a changed HOME with a service set up from it says how to remove that one first", decide(other)?.remedy === `cotal daemon stop && cotal daemon uninstall; export HOME=${own}`, decide(other));
     rmSync(join(other, ".cotal"), { recursive: true });
     check("N10 the account's own home is allowed, also by another spelling", decide(own) === undefined && decide(linked) === undefined);
+    const chosen = join(base, "chosen-home");
+    process.env.COTAL_HOME = chosen;
+    const alone = decide(own), both = decide(other);
+    check("N10 a COTAL_HOME of this shell refuses, names both homes and takes it off", alone?.code === "CONFLICT" && alone.message.includes(`to ${chosen},`) && alone.message.includes(`to ${join(own, ".cotal")}. Nothing was registered.`)
+      && alone.remedy === "unset COTAL_HOME" && both?.remedy === `unset COTAL_HOME; export HOME=${own}`, { alone, both });
+    process.env.COTAL_HOME = join(own, ".cotal");
+    check("N10 a COTAL_HOME that names the service's own folder is allowed", decide(own) === undefined);
+    delete process.env.COTAL_HOME;
     const { COTAL_HOME: _none, ...env } = process.env;
     const child = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "daemon", "install", "--json"], { cwd: base, env: { ...env, HOME: other, ...smokeTelemetryOff }, encoding: "utf8", timeout: 30_000 });
+    const shell = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "daemon", "install", "--json"], { cwd: base, env: { ...env, HOME: own, COTAL_HOME: chosen, ...smokeTelemetryOff }, encoding: "utf8", timeout: 30_000 });
+    check("N10 the command refuses a COTAL_HOME of this shell and doesn't make that folder", shell.status === 2 && shell.stdout.includes("unset COTAL_HOME") && !existsSync(chosen), { status: shell.status, output: `${shell.stdout}${shell.stderr}` });
     check("N10 the command refuses a changed HOME and leaves nothing in it", child.status === 2 && child.stdout.includes(`export HOME=${own}`) && !existsSync(join(other, ".cotal")) && !existsSync(join(other, "Library")), { status: child.status, output: `${child.stdout}${child.stderr}` });
   } finally {
     if (before === undefined) delete process.env.HOME; else process.env.HOME = before;
@@ -2416,8 +2427,13 @@ function macosHomeCells(base: string): void {
 
 /** Registry output decoding and PowerShell quoting, independent of the host OS. */
 function windowsHomeTextCells(): void {
-  check("N10 a macOS account that can't be looked up is unknown and breaks nothing", macosServiceEnvironment(() => { throw new Error("no such account"); }) === undefined
-    && macosServiceEnvironment(() => ({ homedir: "/Users/ana" }))?.get("HOME") === "/Users/ana");
+  const asked: string[] = [], macos = (answer: { status: number | null; stdout: string } | undefined, account = () => ({ homedir: "/Users/ana" })) =>
+    macosServiceEnvironment({}, account, (file, args) => { asked.push([file, ...args].join(" ")); return answer && { ...answer, detail: "" }; });
+  check("N10 a macOS account that can't be looked up is unknown and breaks nothing", macos({ status: 0, stdout: "" }, () => { throw new Error("no such account"); }) === undefined);
+  const none = macos({ status: 0, stdout: "" }), forAll = macos({ status: 0, stdout: "/Users/ana/my cotal\n" });
+  check("N10 the macOS service has the account's home and the COTAL_HOME that launchd gives every program", none?.get("HOME") === "/Users/ana" && !none.has("COTAL_HOME") && forAll?.get("COTAL_HOME") === "/Users/ana/my cotal"
+    && asked.length === 2 && asked.every(line => line === "/bin/launchctl getenv COTAL_HOME"), { asked });
+  check("N10 a launchd that doesn't answer leaves the macOS service unknown", macos(undefined) === undefined && macos({ status: 1, stdout: "" }) === undefined);
   const profile = "D:\\Users\\José";
   const json = windowsHomeJson(profile);
   check("N10 UTF-8 registry output preserves a non-ASCII profile", parseWindowsHome(Buffer.from(json, "utf8").toString("utf8"))?.profile === profile);

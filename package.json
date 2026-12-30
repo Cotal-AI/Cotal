@@ -1526,6 +1526,7 @@
     "smoke:daemon-unbound-cleanup": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-cleanup",
     "smoke:daemon-unbound-signout": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-only-no-id && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-no-id && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-only-with-id && tsx bin/smoke/daemon-service-connect.smoke.ts --hosting-only --account-only --account-hosted --unbound-signout=local-with-id",
     "smoke:daemon-stop": "pnpm --dir bin build && tsx bin/smoke/daemon-stop.smoke.ts",
+    "smoke:daemon-stop-other-terminal": "pnpm --dir bin build && tsx bin/smoke/daemon-stop-other-terminal.smoke.ts",
     "smoke:daemon-status-hint": "pnpm --dir bin build && tsx bin/smoke/daemon-status-hint.smoke.ts",
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
     "smoke:daemon-service-node": "tsx bin/smoke/daemon-service-node.smoke.ts && tsx bin/smoke/service-own-node.smoke.ts && tsx bin/smoke/update-service-down.smoke.ts",
