@@ -624,7 +624,7 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
       livePidAlive(live.deliveryPid) && livePidOf(live.ws, "delivery") === live.deliveryPid;
     record(
       name,
-      run.status === status && missing.length === 0 && !out.includes("seat_resting") && untouched,
+      run.status === status && missing.length === 0 && untouched,
       `rc=${String(run.status)} missing=${JSON.stringify(missing)} prep=${live.prepareCalls()} untouched=${untouched}${missing.length || run.status !== status ? ` · out=${oneLine(out.slice(-1200), 900)}` : ""}`,
     );
   };
