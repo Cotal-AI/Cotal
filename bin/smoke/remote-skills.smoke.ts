@@ -199,6 +199,17 @@ async function unansweredChecks(view: SkillsView, seat: SkillTarget) {
   console.log("unanswered check: a read and a change are refused as unavailable, and a written change says that it was written");
 }
 
+/** The sign-in service rejects the computer's own session, so another try cannot help. */
+async function endedSession(view: SkillsView, seat: SkillTarget) {
+  const restore = fixture.rejectIdp();
+  try {
+    for (const reply of [await view.ask("skill-packages"), await view.ask("change-agent-skills", { from: 1, change: { limits: [{ text: "Not written" }] } }, seat)])
+      assert.match(refused(reply, "unavailable").message, /no longer signed in to Cotal.*Sign in again there/);
+  } finally { restore(); }
+  assert.equal(successful(await view.ask("agent-skills", {}, seat)).selection.revision, 1);
+  console.log("ended session: the refusal says that the computer has to sign in again, and the next request after that is served");
+}
+
 const fixture = await skillsFixture(home);
 const { space } = fixture;
 const scopes = ["agent-skills"];
@@ -340,6 +351,7 @@ try {
   assert.equal(successful(await live.ask("agent-skills", {}, successor)).selection.revision, 0);
   await fixture.command(["host", "skills", "allow"]);
   await unansweredChecks(await fixture.view("skills", id), successor);
+  await endedSession(await fixture.view("skills", id), successor);
   await seat.stop();
   console.log("selection: damaged list, closed report, retired lifecycle and same-name replacement");
   await releasedUploadSlot(await fixture.view("skills", id), "stored");

@@ -40,9 +40,9 @@ export async function skillsFixture(home: ReturnType<typeof privateSkillsHome>, 
   const { root, cotal, env } = home;
   const connections: Awaited<ReturnType<typeof connect>>[] = [];
   const managers: (() => Promise<void>)[] = [];
-  let gate: (() => Promise<void>) | undefined;
+  let gate: (() => Promise<void | "rejected">) | undefined;
   const fixture = await createFixtureSpace({ root: join(root, "space"), machineHome: cotal, runtime, node: process.execPath, env,
-    seatBearerSeconds: undefined, ownerJwtLifetime, beforeIdpToken: async () => { await gate?.(); } });
+    seatBearerSeconds: undefined, ownerJwtLifetime, beforeIdpToken: async () => gate?.() });
   const { space } = fixture;
   const personas = join(fixture.participant, ".cotal", "agents");
   mkdirSync(personas, { recursive: true, mode: 0o700 });
@@ -114,6 +114,11 @@ export async function skillsFixture(home: ReturnType<typeof privateSkillsHome>, 
       const held = new Promise<void>((resolve) => { release = resolve; });
       gate = async () => { if (--n !== 0) return; arrive(); await held; };
       return { arrived, release: () => { gate = undefined; release(); } };
+    },
+    /** The sign-in service rejects the computer's session until the answer is called. */
+    rejectIdp() {
+      gate = async () => "rejected";
+      return () => { gate = undefined; };
     },
     async cleanup() {
       for (const nc of connections) await nc.close();
