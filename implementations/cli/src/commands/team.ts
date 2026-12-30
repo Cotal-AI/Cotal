@@ -1,6 +1,6 @@
 import { basename, join, resolve } from "node:path";
 import { CotalEndpoint, DEFAULT_SERVER, isReachable, realDirNoSymlink, subjectMatches, durableCovers, type ChannelDefaults, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { assertSingleSpaceBroker, recordOperationSpace, authDir, CommandFailure, oneLine, credentialRefusalMessage, brokerAddressForDisplay, canonicalRoot, codeSpan, connectOrThrow, findCotalRoot, findMesh, findPreparedSpace, preparedSpaceAt, jsonFlag, loadMeshes, localMeshesForRoot, nearbyMeshManifest, plainFlag, presentationOf, readMaintenanceJournal, shellPath, spaceFlag, userViewAuth, writeResult, type Report } from "@cotal-ai/workspace";
+import { assertSingleSpaceBroker, recordOperationSpace, authDir, CommandFailure, oneLine, credentialRefusalMessage, brokerAddressForDisplay, canonicalRoot, codeSpan, connectOrThrow, findCotalRoot, findMesh, findPreparedSpace, preparedSpaceAt, jsonFlag, loadMeshes, localMeshesForRoot, nearbyMeshManifest, plainFlag, presentationOf, readMaintenanceJournal, readTeamStartRefusals, teamStartsPath, shellPath, spaceFlag, userViewAuth, writeResult, type Report, type TeamStartRefusal } from "@cotal-ai/workspace";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
 import { displayCmd } from "../lib/self-exec.js";
@@ -149,6 +149,18 @@ function freshRecorded(summary: FreshTeamSummary) {
     nextAction: "inspect-selected-stack" as const };
 }
 
+/** The agents that the Manager of this boot did not start, with its last answer to each. Null when that record can't be read. */
+function freshNotStarted(root: string, deploymentId: string): TeamStartRefusal[] | null {
+  try { return readTeamStartRefusals(root, deploymentId); } catch { return null; }
+}
+
+function notStartedView(rows: TeamStartRefusal[] | null): Report["sections"] {
+  return !rows?.length ? [] : [{ title: "Not started", blocks: [
+    { kind: "lines", lines: rows.slice(0, 100).map((row) => `${oneLine(row.name)} at ${oneLine(row.at)}: ${oneLine(row.reason)}`) },
+    { kind: "lines", lines: [{ text: "These are the manager's last answers when it started this team. An agent that runs from another start stays in this list.", tone: "hint" }] },
+  ] }];
+}
+
 export async function team(args: ParsedArgs): Promise<void> {
   validateTeamArguments(args);
   const values = args.values as TeamValues;
@@ -182,19 +194,21 @@ export async function team(args: ParsedArgs): Promise<void> {
       try { ledgers = listLedgerFiles(catalog.root); }
       catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the additive ledger directory could not be safely read; the fresh run ID was not treated as unique"); }
       if (ledgers.valid.some(({ ledger }) => ledger.runId === subject) || ledgers.refused.some(({ path }) => basename(path) === `${subject}.json`)) throw new CommandFailure("refused", "CONFLICT", "fresh and additive records claim the same deployment ID; neither was used as teardown authority");
-      const row = freshRecorded(summary);
+      const notStarted = freshNotStarted(catalog.root, subject!), row = { ...freshRecorded(summary), notStarted };
       writeResult(presentationOf(values), { command: "team", target: { space: row.space, root: row.root, deploymentId: row.deploymentId }, result: row,
-        ...(row.recordedState !== "broker-boot-returned" ? { completeness: "partial" as const } : {}) }, (data): Report => ({ sections: [
+        ...(notStarted === null ? { partial: { message: "The record of the agents that the manager did not start could not be read, so none of them is named here." }, warnings: [{ code: "DEPLOYMENT_RECORD_UNREADABLE", message: "A local deployment record could not be read or validated; it was not reset.", target: { path: teamStartsPath(row.root, row.deploymentId) } }] } : {}),
+        ...(row.recordedState !== "broker-boot-returned" || notStarted === null ? { completeness: "partial" as const } : {}) }, (data): Report => ({ sections: [
         { title: "Recorded fresh boot", blocks: [{ kind: "fields", rows: [["Deployment", data.deploymentId], ["Kind", teamText(data.kind)], ["Space", data.space], ["Root", data.root], ["Initial broker PID", data.brokerPid === null ? "not recorded" : String(data.brokerPid)], ["Auth mode", authModeText(data.authMode)], ["Recorded state", teamText(data.recordedState)], ["Next action", teamText(data.nextAction)], ["Manager requested", data.managerRequested ? "yes" : "no (broker-only)"], ["Control-plane ensure", data.controlPlaneReturned ? "returned" : "did not confirm return"], ["Auth-service command", data.authServiceReturned ? "returned or not required" : "did not confirm return"], ["Delivery responder", data.deliveryResponder.replaceAll("-", " ")], ["Requested agent readiness", "not checked"], ["Live state", "not checked"], ["Source context", data.manifestPath]] }] },
         { title: "Declared at boot", blocks: [
           { kind: "fields", rows: [["Requested agents", String(data.agents.length)], ["Declared channels", String(data.channels.length)]] },
-          { kind: "lines", lines: data.agents.length ? data.agents.slice(0, 100).map((agent) => `requested agent ${agent.requested} (allocation not checked)`) : ["No agents requested in this fresh boot."] },
+          { kind: "lines", lines: data.agents.length ? data.agents.slice(0, 100).map((agent) => `requested agent ${agent.requested} (${data.notStarted?.some((row) => row.name === agent.requested) ? "not started" : "allocation not checked"})`) : ["No agents requested in this fresh boot."] },
           { kind: "lines", lines: data.channels.length ? data.channels.slice(0, 100).map((channel) => `declared #${channel}`) : ["No channels declared in this fresh boot."] },
           ...((data.agents.length > 100 || data.channels.length > 100) ? [{ kind: "lines" as const, lines: ["Additional declared names are not shown; JSON retains the full summary."] }] : []),
           { kind: "lines", lines: [{ text: "The requested agent names are not allocated identities. A returned boot command does not prove current broker health, agent joins or retained ownership.", tone: "hint" }] },
         ] },
         ...(data.recordedState !== "broker-boot-returned" ? [{ blocks: [{ kind: "lines" as const, lines: ["The fresh boot summary did not verify every returned startup component, or predates delivery-responder observation; this record proves no current ownership."] }] }] : []),
-        { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal down --space ${data.space} --dry-run`, description: "Preview the guarded whole-stack stop" }] }, { kind: "lines", lines: ["The launch summary is not stop authority; stop the stack with `cotal down`."] }] },
+        ...notStartedView(data.notStarted),
+        { title: "Next", blocks: [{ kind: "commands", items: [...(data.notStarted?.length ? [{ command: `cotal ps --space ${data.space}`, description: "List the agents that run now" }] : []), { command: `cotal down --space ${data.space} --dry-run`, description: "Preview the guarded whole-stack stop" }] }, { kind: "lines", lines: ["The launch summary is not stop authority; stop the stack with `cotal down`."] }] },
       ] }));
       return;
     }

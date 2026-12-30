@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { lifecycleBlockedFrom, type ControlReply } from "@cotal-ai/core";
-import { c } from "@cotal-ai/workspace";
+import { lifecycleBlockedFrom, rejectionText, type ControlReply } from "@cotal-ai/core";
+import { c, recordTeamStart } from "@cotal-ai/workspace";
 import { RELEASED_RETRY_STEPS_MS } from "./released-adoption-retry.js";
 
 /** The pauses before an agent whose name is still held is asked for again, about two minutes together. */
@@ -15,8 +15,17 @@ export interface OwnStart {
   start(name?: string): Promise<ControlReply>;
   started(name: string): string;
   refused(error: string | undefined): string;
+  /** Told of every answer, also of a refusal after which it is asked for again. */
+  answered?(reply: ControlReply): void;
   /** It joins before the next one starts, so several heavy agents do not start at once. */
   stagger: boolean;
+}
+
+/** Keep the answer for agent `name` of launch `runId`, so `cotal team show` can say why the agent is missing. A record that
+ *  can't be written stops no agent. */
+export function keepTeamStart(root: string, runId: string, name: string, reply: ControlReply): void {
+  try { recordTeamStart(root, runId, name, reply.ok ? undefined : reply.error || "the manager gave no reason"); }
+  catch (error) { console.error(c.dim(`  the start of ${name} could not be recorded for \`cotal team show ${runId}\`: ${rejectionText(error)}`)); }
 }
 
 /** The mesh name and the retirement a start was refused for. Only the Manager's check of the name says it, before it reserves
@@ -50,6 +59,7 @@ export async function startOwnAgents(
     }
     // Two entries can share one persona, and the second is numbered beside the first as ever.
     const reply = await entry.start(before && !own.has(before.name) ? before.name : undefined);
+    entry.answered?.(reply);
     const held = heldBy(reply);
     if (held && (!before || before.opId === held.opId)) return { entry, ...held, error: reply.error };
     if (!reply.ok) console.error(c.red(`✗ ${entry.refused(reply.error)}`));

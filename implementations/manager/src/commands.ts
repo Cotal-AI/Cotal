@@ -52,7 +52,7 @@ import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { endpointDeregisterAction } from "./operator-deregister.js";
 import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./launch.js";
-import { startOwnAgents, type OwnStart } from "./own-starts.js";
+import { keepTeamStart, startOwnAgents, type OwnStart } from "./own-starts.js";
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
@@ -992,6 +992,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         return mgr.startAgent(launchAgentToStartOpts(la, configPath, launchSpec!.owner, launchSpec!.runId));
       },
       started: (name) => c.green(`✓ launched ${name}`) + c.dim(` (${la.agent})`), refused: (error) => `${la.name}: ${error}`,
+      answered: (reply) => keepTeamStart(managerRoot, launchSpec!.runId, la.name, reply),
     })),
   ], (name) => mgr.waitForPresence(name));
   await new Promise<void>(() => {});
