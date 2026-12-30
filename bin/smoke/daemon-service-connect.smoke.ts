@@ -1049,6 +1049,12 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && (args[3] === "cotal-daemon.service" || /^cotal-update-[a-f0-9]+\\.scope$/.test(args[3]))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
   process.exit(r.status ?? 89);
+} else if (${realManagerUnits && retainedIdleMove} && args[2] === "show" && args.at(-1) === "cotal-daemon.service" && args.some(arg => arg.includes("InvocationID"))) {
+  // This fixture runs the service as a transient unit. The installed service is none, and a Manager takes changes only from that one.
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { encoding: 'utf8', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.stdout.write((r.stdout ?? '').replace(/^Transient=yes$/m, 'Transient=no'));
+  process.stderr.write(r.stderr ?? '');
+  process.exit(r.status ?? 89);
 } else if (${realManagerUnits} && ["show", "stop", "kill"].includes(args[2]) && args.slice(3).some(arg => /^cotal-(?:manager|daemon-worker)-[a-f0-9-]+\\.service$/.test(arg))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
   process.exit(r.status ?? 89);
