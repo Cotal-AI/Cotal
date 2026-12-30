@@ -1,5 +1,22 @@
 # @cotal-ai/cli
 
+## 0.251.0
+
+### Patch Changes
+
+- 0197482: In a folder whose team ran with `cotal up -f` before, `cotal team boot` refused to start its stopped team again, because it read the earlier start as one without a known outcome. It starts the team now, and `--dry-run` no longer reports that start as a blocker. An unsettled boot or an unreadable record still refuses.
+- 0197482: A folder that ran an open space and got credentials later can hold the file of an agent whose end nothing shows. Every later `cotal team boot` there refused, and the commands it named did not help. The boot now names that agent, its runtime and the file, and asks. After your yes it removes the file and starts the team. The first `cotal team boot` in such a folder asks too, where it used to start the team without a word, and `--dry-run` names the agent.
+- 20d770d: `cotal team boot` starts a changed team again only when you type `y` or `yes`. Before, other text such as "ok" or "later" counted as yes at this one question.
+- 281b1f8: `cotal team show <id>` names each agent of a booted team that the manager did not start, with the manager's reason and the time. Until now the reason stood only in the manager's log, and the receipt of `cotal team boot` did not say where to look.
+- Updated dependencies [5c7462d]
+- Updated dependencies [ef47e3b]
+- Updated dependencies [00f18b8]
+- Updated dependencies [281b1f8]
+  - @cotal-ai/core@0.251.0
+  - @cotal-ai/workspace@0.251.0
+  - @cotal-ai/owner-session@0.251.0
+  - @cotal-ai/seat@0.251.0
+
 ## 0.250.2
 
 ### Patch Changes

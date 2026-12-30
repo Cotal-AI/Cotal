@@ -1,5 +1,9 @@
 # @cotal-ai/connector-opencode
 
+## 0.251.0
+
+No changes in this release.
+
 ## 0.250.2
 
 ### Patch Changes
