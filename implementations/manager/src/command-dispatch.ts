@@ -18,7 +18,8 @@ import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.
 import { ManagerSkills } from "./manager-skills.js";
 import { sleepResult } from "./sleep-dispatch.js";
 import { launchCredentialRefusal } from "./starter-channel-access.js";
-import { checkManagerGrants } from "./current-grant.js";
+import { HOST_RESTART_DROP_DETAIL, hostRestartDropText, type HostRestartDrop } from "./host-restart-drops.js";
+import { checkManagerGrants, mayReadDroppedSeatReason } from "./current-grant.js";
 import { liveManagerEffectCheck } from "./live-ingress.js";
 
 // Convert a control failure into the structured error the serve boundary publishes.
@@ -50,6 +51,7 @@ export interface CommandDispatchDeps {
   despawnAuthorized: (...args: Parameters<Manager["despawnAuthorized"]>) => ReturnType<Manager["despawnAuthorized"]>;
   asleepSessionId: (name: string, lifecycleUid: string) => string | undefined;
   asleepShownAs: (name: string) => string[];
+  confirmedRestartDrop: (name: string) => HostRestartDrop | undefined;
   sleep: Manager["sleep"];
   wake: Manager["wake"];
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
@@ -116,6 +118,7 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
       return record?.agent.identity.lifecycleUid === lifecycleUid ? record.sleep.sessionId : undefined;
     },
     asleepShownAs: (name) => [...m["sleepComponent"].asleep.values()].map((entry) => entry.record.agent).filter((agent) => agent.displayName === name).map((agent) => agent.identity.lifecycleUid),
+    confirmedRestartDrop: (name) => m["sleepComponent"].confirmedRestartDrop(name),
     sleep: (...args) => m.sleep(...args),
     wake: (...args) => m.wake(...args),
     executionRefusal: (...args) => m["executionRefusal"](...args),
@@ -305,6 +308,23 @@ export class CommandDispatch {
     return true;
   }
 
+  private async refuseRestartDrop(name: string, ctx: EpServeContext, ownerFilter: string | undefined): Promise<void> {
+    const { caller } = ctx.subject;
+    if (!this.userMode || this.config.execution === "none" || this.lifecycleMembershipRefusal(principalKey(caller.owner, caller.actor).key, caller.uid)) return;
+    const drop = this.deps.confirmedRestartDrop(name);
+    const read = this.state.readCurrentGrant;
+    let allowed: boolean;
+    try {
+      // Hosted inspect already checked admin. Local inspect checks wake on every miss so the
+      // presence of a drop note does not determine whether it makes an authority call.
+      allowed = this.remoteAuthority ? ownerFilter === undefined
+        : read !== undefined && await mayReadDroppedSeatReason(read, this.config.space, ctx, drop?.owner ?? caller.owner);
+    } catch { return; }
+    if (allowed && drop && this.deps.confirmedRestartDrop(name)?.lifecycleUid === drop.lifecycleUid)
+      throw new EpEnvelopeError("failed-precondition", hostRestartDropText(drop),
+        [{ kind: HOST_RESTART_DROP_DETAIL }], "not-executed");
+  }
+
   /** The row of the one agent that shows `name` on the mesh since a rename. Its row keeps the launch
    *  name, while a roster, and the presence lookup before a stop, give the name shown. */
   private rowShownAs(rows: ReturnType<Manager["list"]>, name: string): ReturnType<Manager["list"]>[number] | undefined {
@@ -409,9 +429,11 @@ export class CommandDispatch {
       ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false))),
       inspect: (ctx) => this.serveGated(ctx, async () => {
         const name = String(args(ctx).name ?? "").trim();
-        const rows = this.list(await this.psOwnerFilter(ctx.subject.caller, false));
+        const ownerFilter = await this.psOwnerFilter(ctx.subject.caller, false);
+        const rows = this.list(ownerFilter);
         const row = rows.find((x) => x.name === name) ?? this.rowShownAs(rows, name);
         if (!row) {
+          await this.refuseRestartDrop(name, ctx, ownerFilter);
           // The live hit above stays entirely local. Only a miss widens into durable static state,
           // where `not-found` is honest only after the slot read itself succeeds and returns absent.
           // User-mode lifecycles have no manager-local mgrslot row; their per-name projection remains

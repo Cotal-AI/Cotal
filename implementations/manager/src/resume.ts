@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
@@ -7,8 +7,11 @@ import {
 } from "@cotal-ai/workspace";
 import { z } from "zod";
 import type { ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
+import { clearSupersededHostRestartDrop } from "./host-restart-drops.js";
+import { readOwnedPrivateFile } from "./owned-private-file.js";
 
 export { MAX_RESUME_COMMIT_BYTES, MAX_RESUME_CONTROL_BYTES, parseResumeCommitArgs, parseResumeFinalizeArgs } from "@cotal-ai/workspace";
+export { readOwnedPrivateFile, readOwnedPrivateFileBytes } from "./owned-private-file.js";
 
 export interface ResumeControlArgs {
   attemptId: string;
@@ -207,6 +210,7 @@ export function writeSeatRecord(root: string, record: LiveSeatRecord): void {
   const refreshed = current?.version === "cotal-seat-record/v2" && current.state === "live" ? current : undefined;
   if (hasV2LiveFields(record) || (refreshed && hasV2LiveFields(refreshed))) {
     writeLiveSeatV2(path, record, refreshed);
+    clearRestartDropForRecord(root, record);
     return;
   }
   const { agentUid: _uid, launchBoot: _boot, launchHost: _host, launchProcess: _process, launchWorkReference: _work, lastStoppedAt: _at, ...v1 } = record;
@@ -221,6 +225,12 @@ export function writeSeatRecord(root: string, record: LiveSeatRecord): void {
     throw new HeldSeatRecordError(path, "a version 1 refresh would drop a retained field");
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeSecretFileAtomic(path, bytes);
+  clearRestartDropForRecord(root, record);
+}
+
+function clearRestartDropForRecord(root: string, record: LiveSeatRecord | SeatRecordV2): void {
+  const { space, name, identity } = record.agent;
+  if (identity.mode === "user") clearSupersededHostRestartDrop(root, space, record.instanceId, name, identity.lifecycleUid);
 }
 
 function hasV2LiveFields(record: LaunchEvidence & { lastStoppedAt?: number; agentUid?: string }): boolean {
@@ -354,6 +364,7 @@ export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord): v
     throw new Error(`asleep seat record ${path}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeSecretFileAtomic(path, `${JSON.stringify(parsed.data)}\n`);
+  clearRestartDropForRecord(root, record);
 }
 
 /** Transition an asleep seat record back to live for the exact same instance and lifecycle after keeper fencing succeeds. */
@@ -383,32 +394,6 @@ export function removeAsleepSeatRecord(root: string, space: string, name: string
   if (current.instanceId !== instanceId || current.agent.identity.lifecycleUid !== lifecycleUid) return;
   if (current.version === "cotal-seat-record/v2" && current.agentUid !== undefined) return;
   rmSync(path, { force: true });
-}
-
-/** The text of a private regular file of this user, or undefined for any other. */
-export function readOwnedPrivateFile(path: string, reportMissing = false): string | undefined {
-  return readOwnedPrivateFileBytes(path, reportMissing)?.toString("utf8");
-}
-
-/** Hash and parse the exact bytes when the file is a pinned launch input. */
-export function readOwnedPrivateFileBytes(path: string, reportMissing = false): Buffer | undefined {
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if (reportMissing && (error as NodeJS.ErrnoException).code === "ENOENT") throw error;
-    return undefined;
-  }
-  try {
-    const info = fstatSync(fd);
-    if (!info.isFile()) return undefined;
-    if (process.platform !== "win32") {
-      if (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0) return undefined;
-    }
-    return readFileSync(fd);
-  } finally {
-    closeSync(fd);
-  }
 }
 
 /** The runtime reference of a seat a default stop released while it was still running. The seat

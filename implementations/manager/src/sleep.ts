@@ -31,6 +31,8 @@ import { RetainedAgentRefusalError } from "./remote-authority.js";
 import { watchProvedExit } from "./runtime/index.js";
 import { reopensStoppedRun } from "./seat-custody.js";
 import type { SessionRecovery } from "./session-recovery.js";
+import { hostRestartDropText, readHostRestartDrop, rememberHostRestartDrop, type HostRestartDropReason } from "./host-restart-drops.js";
+import { INLINE_OPENCODE_PERMISSION_MISSING, usesInlineOpenCodePermission } from "./inline-opencode-permission.js";
 
 export interface SleepCaller {
   caller: string;
@@ -136,7 +138,8 @@ export class ManagerSleep {
     const sessionId = agent.launch.sessionId;
     if (!sessionId) throw new NotStartableAgain("there is no proved conversation to keep");
     const integrity = this.m["inventoryReferenceError"](agent, true);
-    if (integrity) throw new NotStartableAgain(integrity);
+    if (integrity) throw new NotStartableAgain(integrity,
+      usesInlineOpenCodePermission(agent) && integrity === INLINE_OPENCODE_PERMISSION_MISSING ? "permission-map-missing" : "launch-unavailable");
     try {
       const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep-stopped"), 8_000, "the authority did not answer");
       agent = { ...agent, role: (authority.role || undefined) === agent.role ? agent.role : undefined, launch: { ...agent.launch, ...authority.access } };
@@ -213,8 +216,10 @@ export class ManagerSleep {
         // Nothing can start this run again, so its record must not keep the name. The record of a static
         // or a released seat goes with its retirement, which needs it until then.
         if (this.state.userMode && (error instanceof NotStartableAgain || retainedAuthorityEnded(error)) &&
-            readReleasedSeatReference(this.config.workspaceRoot, this.config.space, agent.name)?.lifecycleUid !== agent.identity.lifecycleUid)
+            readReleasedSeatReference(this.config.workspaceRoot, this.config.space, agent.name)?.lifecycleUid !== agent.identity.lifecycleUid) {
+          if (bootChanged) this.recordHostRestartDrop(record, error instanceof NotStartableAgain ? error.dropReason : "authority-ended");
           this.m["dropSeatRecord"]({ name: agent.name, lifecycleUid: agent.identity.lifecycleUid });
+        }
         return false;
       }
     });
@@ -437,6 +442,26 @@ export class ManagerSleep {
       if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) continue;
       await this.restoreBootKeeper(entry);
     }
+  }
+
+  private recordHostRestartDrop(record: SeatRecord, reason: HostRestartDropReason): void {
+    const { name, identity } = record.agent;
+    const { workspaceRoot, space } = this.config;
+    if (identity.mode !== "user") return;
+    try { rememberHostRestartDrop(workspaceRoot, space, record.instanceId, { name, owner: identity.owner, lifecycleUid: identity.lifecycleUid, reason }); }
+    catch (error) {
+      const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+      console.error(`! ${name}: host-restart-drops: its wake refusal could not be written (${reason}, ${code ?? "write-failed"}): ${rejectionText(error)}`);
+    }
+  }
+
+  confirmedRestartDrop(name: string) {
+    const { managerInstanceId, userMode } = this.state;
+    if (!managerInstanceId || !userMode || this.m["agents"].has(name) || this.asleep.has(name)) return;
+    const { workspaceRoot, space } = this.config;
+    try {
+      if (!readSeatRecord(workspaceRoot, space, name)) return readHostRestartDrop(workspaceRoot, space, managerInstanceId, name);
+    } catch { return undefined; }
   }
 
   private restoreInterruptedWake(entry: AsleepSeatEntry): boolean {
@@ -880,7 +905,12 @@ export class ManagerSleep {
         return { ok: true, data: { name, lifecycleUid: live.lifecycleUid, sessionId: live.launch.sessionId, asleepForMs: 0, conversation: "same" } };
       }
     }
-    if (!entry) return { ok: false, code: "TARGET_NOT_FOUND", error: `no sleeping agent ${name} on this Manager`, outcome: "not-executed" };
+    if (!entry) {
+      // Calls through the targeted mesh door resolve their authorized refusal at inspect.
+      const drop = callerOpts === undefined ? this.confirmedRestartDrop(name) : undefined;
+      if (drop) return { ok: false, code: "LIFECYCLE_BLOCKED", error: hostRestartDropText(drop), outcome: "not-executed" };
+      return { ok: false, code: "TARGET_NOT_FOUND", error: `no sleeping agent ${name} on this Manager`, outcome: "not-executed" };
+    }
     const userOwner = entry.record.agent.identity.mode === "user" ? entry.record.agent.identity.owner : undefined;
     const denied = await this.authorizeSeatTarget({ name, spawner: entry.record.agent.spawner, userOwner }, callerOpts);
     if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
@@ -1240,7 +1270,9 @@ function observedStop(handle: ManagedAgent["handle"], reason?: "requested"): Sto
 }
 
 /** This run cannot be started again, however often it is asked. */
-class NotStartableAgain extends Error {}
+class NotStartableAgain extends Error {
+  constructor(message: string, readonly dropReason: HostRestartDropReason = "launch-unavailable") { super(message); }
+}
 
 const withCause = (error: unknown): unknown[] => [error, error instanceof Error ? error.cause : undefined];
 
