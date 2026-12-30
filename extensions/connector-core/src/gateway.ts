@@ -31,6 +31,7 @@ import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview
 import { briefing } from "./briefing.js";
 import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
+import { wakesForAttention } from "./agent-inbox-model.js";
 import type { AgentConfig } from "./config.js";
 import { channelAccessLine } from "./channel-access.js";
 import type { AttachmentFolders } from "./tool-specs-artifacts.js";
@@ -358,7 +359,7 @@ export interface GatewayOptions {
 /** How an embedder wakes its client when a connection has something to read. */
 export interface GatewayWake {
   /** Called when a connection gets something that ends a `cotal_wait` while none holds it, and
-   *  not again until a read or explicit rearm. A true return means a reader heard the signal. */
+   *  again on explicit rearm or once at turn end for an unread head. True means a reader heard it. */
   signal(connection: GatewayConnection, preview: RenderedInboxPreview): boolean;
   /** Offer complete messages eligible to wake the reader. Return true while it owns an offer. */
   inline?(connection: GatewayConnection, check: () => void): boolean;
@@ -694,12 +695,24 @@ export function registerCotalGatewayTools(
       signalled.delete(c.agent);
       if (fireNow) fire();
     };
+    // A turn may have heard the notice without reading. Remind once for the oldest eligible
+    // delivery, without offering its body again or touching the read/inline ownership latch.
+    let reminded: string | undefined;
+    const remind = (boundary?: string) => {
+      const agent = c.agent;
+      if (boundary !== "turn-end" || agent.stopping || !signalled.has(agent) || (holding.get(agent) ?? 0) > 0) return;
+      const head = agent.peekInbox("automatic").find(item => wakesForAttention(item, agent.attention));
+      if (!head || head.recvKey === reminded || agent.isInFlight(head.recvKey)) return;
+      if (wake.signal(c, { unread: agent.inboxCount("automatic"), rows: [] })) reminded = head.recvKey;
+    };
+    c.agent.on("wake", remind);
     watched.set(c, replay);
     checks.set(c.agent, fire);
     c.agent.on("incoming", fire);
     c.agent.on("mention-wake", fire);
     c.agent.once("stopping", () => {
       watched.delete(c);
+      c.agent.off("wake", remind);
       c.agent.off("incoming", fire);
       c.agent.off("mention-wake", fire);
     });

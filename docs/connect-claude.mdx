@@ -593,6 +593,7 @@ After the owner revokes access, an existing connection can keep it for up to 60 
 
 In a supported Code host, the installed native hooks module binds the conversation's own session first, and follows a pending decision to tell the conversation to finish connecting.
 It can deliver complete short messages at idle or supported busy boundaries. Larger messages retain a preview and the inbox path.
+If a turn ends without reading the oldest eligible message, the reader gets one reminder for that message. The reminder does not repeat the message or mark it read.
 An unread preview leaves later short messages eligible for automatic delivery. Ask the same conversation to read its inbox for any messages that remain pending.
 If the module is unavailable or blocked, use `cotal_wait`; an attached reader does not prove the host can start a turn.
 

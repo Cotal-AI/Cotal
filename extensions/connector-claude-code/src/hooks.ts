@@ -685,6 +685,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    *  `StopFailure`, see {@link stopFailure}), reset presence, and wake a held channel if anything is
    *  still pending. */
   const settleTurnEnd = async (agent: MeshAgent, ev: HookEvent, event: string): Promise<Record<string, unknown>> => {
+    const completed = turnOpen && event === "Stop" && deps.delivery === false;
     closeTurn(agent, event === "Stop");
     const stoppedAt = Date.now();
     const finish = async (position?: string | null): Promise<void> => {
@@ -715,7 +716,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       // Mode-and-channel-aware (pendingWake): open flushes held normal ambient too; dnd/focus and
       // per-channel `quiet` wake only for held DIRECTED items (quiet ambient remains pull-only).
       // This runs after a presence write that can fail; it must NOT be sequenced behind one.
-      if (agent.pendingWake() > 0) agent.requestWake();
+      if (agent.pendingWake() > 0) agent.requestWake(completed && !turnOpen ? "turn-end" : undefined);
       deps.idle?.();
     };
     const answer = events() ? stopAnswer(ev) : undefined;
