@@ -114,8 +114,8 @@ for (const stdout of ["exchange-unanswered", "retry-after 60", ""]) {
   await credentials.refreshBearer();
   assert.equal(ep.retryAfterManagerRecovery(), stdout === "exchange-unanswered");
   assert.equal(ep.retryAfterManagerRecovery(), false);
+  await delay(10); // a renewal starts once the one before it has ended
   assert.equal(attempts, stdout === "exchange-unanswered" ? 2 : 1);
-  await Promise.resolve();
   lifecycle.stopped = true;
   reconnection.kickBackoff();
   await sleeping;
