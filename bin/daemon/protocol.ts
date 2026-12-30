@@ -267,6 +267,8 @@ export interface DaemonStatus {
   /** Requests that asked for an acknowledgement: still awaiting one, and ended without one. Counts only. */
   readonly handoff?: { readonly unsettled: number; readonly unacknowledged: number };
   readonly runtimeNotice?: string;
+  /** Why the service of the app from a Linux package goes on starting with the Node of another version of the app. */
+  readonly serviceNodeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager/vitals").ComputerVitals;
   readonly vitalsError?: string;
   readonly computer?: string;

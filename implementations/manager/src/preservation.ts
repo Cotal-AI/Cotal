@@ -4,6 +4,7 @@ import { bootToken, identityVerdict, parseSeatRecord, readRecord, recordPath, so
 import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { keepsLaunchFile, readClaudePermissionMode, recordedClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
@@ -14,7 +15,7 @@ import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./in
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
-import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readOwnedPrivateFile, readPrivateSeatRecord, readReleasedSeatReference, removeProvedReleasedSeatReference, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference, type SeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readOwnedPrivateFile, readPrivateSeatRecord, readReleasedSeatReference, releasedSeatNames, removeProvedReleasedSeatReference, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference, type SeatRecord } from "./resume.js";
 import { custodyRoot, custodyStopWasRequested, observedCustodyExit } from "./runtime/custodial-pty.js";
 import { launchEvidence, processHost, processHostRefusal, recordedProcessExited, stoppedProcessRefusal } from "./runtime/stopped-processes.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
@@ -72,19 +73,6 @@ function custodyDirsBySeatName(space: string, managerInstanceId: string): Map<st
     } catch { continue; }
   }
   return byName;
-}
-
-/** The names of the seats a default stop released. Only a missing folder means there are none. */
-function listReleasedSeats(dir: string): string[] {
-  let files: string[];
-  try {
-    files = readdirSync(dir);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw e;
-  }
-  const ending = ".runtime-ref";
-  return files.filter((file) => file.endsWith(ending) && file !== ending).map((file) => file.slice(0, -ending.length)).sort();
 }
 
 function custodianProvedGoneOrExited(reference: RuntimeReference): boolean {
@@ -158,7 +146,7 @@ export interface PreservationDeps {
   deprovision: (...args: Parameters<Manager["deprovision"]>) => ReturnType<Manager["deprovision"]>;
   dropInlineSnapshot: (...args: Parameters<Manager["dropInlineSnapshot"]>) => ReturnType<Manager["dropInlineSnapshot"]>;
   dropSeatRecord: (...args: Parameters<Manager["dropSeatRecord"]>) => ReturnType<Manager["dropSeatRecord"]>;
-  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle) => boolean;
+  recordPendingRetirement: (target: TeardownTarget, exited: boolean, handle?: AgentHandle, ordered?: boolean) => boolean;
   retirementPending: (lifecycleUid: string) => boolean;
   seatExited: (a: { name: string; lifecycleUid: string }) => void;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
@@ -672,8 +660,9 @@ export class Preservation {
   }
 
   inventoryReferenceError(entry: ManagerResumeAgent, forWake = false): string | undefined {
-    if (forWake && usesInlineOpenCodePermission(entry)) {
-      try { readInlineOpenCodePermission(this.config.workspaceRoot, entry); }
+    const readSaved = usesInlineOpenCodePermission(entry) ? readInlineOpenCodePermission : usesClaudePermissionMode(entry) ? readClaudePermissionMode : undefined;
+    if (forWake && readSaved) {
+      try { readSaved(this.config.workspaceRoot, entry); }
       catch (error) { return rejectionText(error); }
       return this.inventoryIntegrityError(entry);
     }
@@ -704,7 +693,7 @@ export class Preservation {
       // has left the process group keeps running after `cotal down`. The runtime still escalates to
       // SIGKILL after its grace.
       this.recordContinuityAtStop(a, "shutdown");
-      if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false, a.handle)) mayGo.add(a);
+      if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false, a.handle, true)) mayGo.add(a);
       if ((process.platform !== "win32" || a.handle.kind !== "pty") && !recordsItsStop(a.handle)) {
         this.agents.delete(a.name);
         if (mayGo.has(a)) this.dropSeatRecord(a);
@@ -737,7 +726,7 @@ export class Preservation {
     await Promise.allSettled(
       managed.filter((a) => !a.suppressCleanup).map((a) => {
         // Retired here on every mesh, the open mesh included, which runs no teardown of its own.
-        const settled = a.launch.source.kind !== "inline" || this.dropInlineSnapshot(a.name, a.lifecycleUid);
+        const settled = !keepsLaunchFile(a.agent, a.launch) || this.dropInlineSnapshot(a.name, a.lifecycleUid);
         removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
         return this.deprovision({ ...this.parts.seatStop.teardownTarget(a), ...(settled ? { snapshotSettled: true as const } : {}) }).catch((e) => console.error(`deprovision ${a.name} (${a.id}) on shutdown: ${rejectionText(e)}`));
       }),
@@ -919,10 +908,9 @@ export class Preservation {
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;
-    const dir = join(this.config.workspaceRoot, ".cotal", "seat-records", this.config.space);
     let names: string[], custodyDirs: Map<string, string[]>;
     try {
-      names = listReleasedSeats(dir);
+      names = releasedSeatNames(this.config.workspaceRoot, this.config.space);
       custodyDirs = names.length ? custodyDirsBySeatName(this.config.space, this.managerInstanceId) : new Map();
     } catch (e) {
       return this.failedAdoption("", "the released seats could not be listed", e);
@@ -1183,6 +1171,7 @@ export class Preservation {
         sessionId: launch.sessionId,
         seatMode: launch.seatMode,
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
+        claudePermissionMode: recordedClaudePermissionMode(this.config.workspaceRoot, record.agent),
       },
     };
     if (refused) return this.endRefusedSeat(agent, refused);
@@ -1226,7 +1215,7 @@ export class Preservation {
     // From here the retirement goes on by itself. Only a record whose retirement could not be written down stays.
     if (!owed || this.deps.recordPendingRetirement(target, true)) this.dropSeatRecord(a);
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
-    if (a.launch.source.kind === "inline") this.dropInlineSnapshot(a.name, a.lifecycleUid);
+    if (keepsLaunchFile(a.agent, a.launch)) this.dropInlineSnapshot(a.name, a.lifecycleUid);
     removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
     // Nothing starts this lifecycle again, so its local secrets go whatever the service answers.
     const unshredded: CleanupFailure[] = [];

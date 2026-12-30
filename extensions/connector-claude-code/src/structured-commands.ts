@@ -29,7 +29,8 @@ export class StructuredOptions implements OptionDispatcher {
   /** The mode of the last read, only to tell when it moved. No answer is made from it. */
   private last?: ClaudePermissionMode;
 
-  constructor(private readonly ask: AskClaude, private readonly fixed: FixedOptions | undefined) {}
+  /** `recordMode` keeps the mode for the launch that starts this seat again. */
+  constructor(private readonly ask: AskClaude, private readonly fixed: FixedOptions | undefined, private readonly recordMode: (mode: ClaudePermissionMode) => void = () => {}) {}
 
   watchOptions(changed: () => void): void { this.changed = changed; }
 
@@ -37,6 +38,8 @@ export class StructuredOptions implements OptionDispatcher {
   observe(value: unknown): ClaudePermissionMode | undefined {
     const mode = readMode(value);
     if (this.last !== mode) {
+      // The first one is the launch's own, which is recorded already.
+      if (this.last !== undefined && mode !== undefined) this.recordMode(mode);
       this.last = mode;
       this.changed?.();
     }
@@ -79,13 +82,20 @@ export class StructuredOptions implements OptionDispatcher {
     const now = await this.permissionMode();
     if (!now) throw new OptionRefused("Claude Code does not say which permission mode it is in, so it was not changed.", "unavailable");
     if (this.locked(now)) throw new OptionRefused(LOCKED);
+    // Until Claude Code confirms the change, a seat that ends here comes back asking.
+    this.recordMode("default");
     try { await this.ask({ subtype: "set_permission_mode", mode }); }
     catch (error) {
-      if (error instanceof ClaudeControlRefused) throw new OptionRefused("Claude Code refused the permission mode.");
+      if (error instanceof ClaudeControlRefused) {
+        this.recordMode(now);
+        throw new OptionRefused("Claude Code refused the permission mode.");
+      }
       this.observe(undefined);
       throw error;
     }
-    if (await this.permissionMode() !== mode) throw new Error("Claude Code did not confirm the permission mode it applied.");
+    const applied = await this.permissionMode();
+    if (applied !== undefined) this.recordMode(applied);
+    if (applied !== mode) throw new Error("Claude Code did not confirm the permission mode it applied.");
   }
 }
 

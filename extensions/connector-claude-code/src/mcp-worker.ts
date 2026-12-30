@@ -20,7 +20,7 @@ import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.j
 import { armManagedWakeReport, managedWake, watchManagedWake } from "./managed-wake.js";
 import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { claudeLocalStore, claudeSessionInStore } from "./saved-session-record.js";
+import { claudeLocalStore, assertClaudeSessionInReach } from "./saved-session-record.js";
 import { claudeSessionCommands } from "./session-commands.js";
 import { createSessionGate } from "./session-gate.js";
 import { terminalSkills } from "./terminal-skills.js";
@@ -116,11 +116,6 @@ function runsUnder(pid: number): boolean {
   catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
-/** On macOS a seat sleeps only while a wake would find its conversation. Elsewhere the Manager alone judges that. */
-function reopenableHere(env: NodeJS.ProcessEnv): ((session: { id: string; transcript: string }) => boolean) | undefined {
-  return process.platform === "darwin" ? (session) => claudeSessionInStore(session, realpathSync(process.cwd()), env) : undefined;
-}
-
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
   const { env, config, warn } = surface;
   let channelActive = handoff ? handoff.negotiated.claudeChannel : surface.negotiated.claudeChannel;
@@ -175,7 +170,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),
   });
-  const gate = createSessionGate(agent, hooks.handle, handoff, reopenableHere(env), claudeVersion);
+  const gate = createSessionGate(agent, hooks.handle, handoff, (session) => assertClaudeSessionInReach(session, realpathSync(process.cwd()), env), claudeVersion);
 
   wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);

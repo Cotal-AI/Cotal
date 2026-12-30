@@ -149,6 +149,18 @@ export async function serviceEnded(paths: DaemonPaths, waitMs: number): Promise<
   }
 }
 
+/** Whether the recorded service has ended, for a caller that gets no answer from it. A terminal with another `XDG_RUNTIME_DIR` gets
+ *  none from a running service either, so only the lock and the system together prove it. What can't be read proves nothing. */
+export async function recordedServiceEnded(paths: DaemonPaths, daemonHome: string | undefined): Promise<boolean> {
+  try {
+    const { receipt, service } = serviceToStop(paths, daemonHome, true);
+    if (!await serviceEnded(paths, 0)) return false;
+    if (service) return service.stopped(receipt);
+    const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", receipt.unit, "--property=ActiveState", "--value"], daemonUserServiceEnv());
+    return read.status === 0 && ["inactive", "failed"].includes(read.stdout.trim());
+  } catch { return false; }
+}
+
 /** End the process that holds this home's lifetime lock, and no other: its start time has to match the one it recorded. */
 function endServiceProcess(paths: DaemonPaths): void {
   const owner = readLifetimeRecord(paths.lock);

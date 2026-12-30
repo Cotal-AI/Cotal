@@ -16,11 +16,8 @@ interface ClaudeHost {
   exe: string;
 }
 
-/** Resolve the `claude` a once launch starts to its absolute real path, so the seat can tell its
- *  parent is that file. Linux only, where the seat can read its parent's identity; elsewhere, or
- *  when nothing resolves, it answers undefined and the launch passes no path. */
-export function resolveHostExe(binary: string, env: Record<string, string>): string | undefined {
-  if (process.platform !== "linux") return undefined;
+/** The absolute real path of the program that a launch starts on Linux and macOS, or undefined when nothing resolves. */
+export function programPath(binary: string, env: Record<string, string>): string | undefined {
   const candidates = binary.includes("/") ? [binary] : (env.PATH ?? "").split(delimiter).filter((d) => isAbsolute(d)).map((d) => join(d, binary));
   for (const c of candidates) {
     try {
@@ -30,6 +27,12 @@ export function resolveHostExe(binary: string, env: Record<string, string>): str
     } catch { /* not this one */ }
   }
   return undefined;
+}
+
+/** The path of the `claude` a once launch starts, so the seat can tell its parent is that file. Linux
+ *  only, where the seat can read its parent's identity; elsewhere the launch passes no path. */
+export function resolveHostExe(binary: string, env: Record<string, string>): string | undefined {
+  return process.platform === "linux" ? programPath(binary, env) : undefined;
 }
 
 type HostState = "same" | "gone" | "unknown";

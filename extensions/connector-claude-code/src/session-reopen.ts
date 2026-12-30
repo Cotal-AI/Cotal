@@ -18,18 +18,18 @@ import { runClaudeTranscriptChild } from "./saved-copy-child.js";
 /** The argv that reopens `opts.reopenSession` or continues `opts.continueSession`, or nothing when
  *  the launch does neither. It writes nothing, so a validate-only launch runs it too: a batch is
  *  then refused before any of its seats starts. A session that is a retained fork of this seat is
- *  first held to its retained copy. */
-export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): string[] {
-  return prepareReopen(opts, env, false);
+ *  first held to its retained copy. With `writersChecked` the caller looks at the access lists itself. */
+export function reopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv, writersChecked = false): string[] {
+  return prepareReopen(opts, env, false, writersChecked);
 }
 
 export async function managedReopenArgs(opts: LaunchOpts, env: NodeJS.ProcessEnv): Promise<string[]> {
   return prepareReopen(opts, env, true);
 }
 
-function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: false): string[];
+function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: false, writersChecked: boolean): string[];
 function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: true): string[] | Promise<string[]>;
-function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: boolean): string[] | Promise<string[]> {
+function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: boolean, writersChecked = false): string[] | Promise<string[]> {
   const continuing = opts.continueSession !== undefined;
   const id = opts.reopenSession ?? opts.continueSession;
   if (id === undefined) return [];
@@ -55,7 +55,7 @@ function prepareReopen(opts: LaunchOpts, env: NodeJS.ProcessEnv, inChild: boolea
   assertRetainedForkKept(opts, env, id);
   const args = ["--resume", path];
   try {
-    const checked = assertOwnTranscript(path, cwd, id, refuse, inChild);
+    const checked = assertOwnTranscript(path, cwd, id, refuse, inChild, writersChecked);
     return checked instanceof Promise ? checked.then(() => {
       assertProject();
       assertRetainedForkKept(opts, env, id);
@@ -75,14 +75,14 @@ function assertOwnProject(project: string, cwd: string, path: string, folderWrit
 }
 
 /** The transcript itself, checked the same way. */
-function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why: string) => never, inChild: boolean): void | Promise<void> {
+function assertOwnTranscript(path: string, cwd: string, id: string, refuse: (why: string) => never, inChild: boolean, writersChecked: boolean): void | Promise<void> {
   const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!entry) return refuse(`no transcript at ${path}`);
   if (!entry.isFile() || entry.nlink !== 1n) return refuse(`${path} is not a plain file`);
   if (entry.size === 0n) return refuse(`${path} is empty`);
   // Looked at before the read and again after it, as the file itself is.
   const assertNoAccessList = () => {
-    const listed = macAccessListGap([dirname(path), path]);
+    const listed = writersChecked ? undefined : macAccessListGap([dirname(path), path]);
     if (listed) refuse(`the ${listed.path === path ? "conversation file" : "project folder"} ${listed.reason}, and only this user may write it: ${listed.path}`);
   };
   assertNoAccessList();

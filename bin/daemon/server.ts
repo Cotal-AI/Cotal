@@ -100,6 +100,7 @@ export interface ServeOptions {
   readonly retainPlatform?: string;
   readonly holdRetainStopUpdate?: () => () => void;
   readonly runtimeNotice?: string;
+  readonly serviceNodeNotice?: () => string | undefined;
   readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
 

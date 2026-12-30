@@ -6,7 +6,7 @@ import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type FullAc
 import { aclEnv, controlEndpoint, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv, npmProgram, skillsEnv } from "@cotal-ai/connector-core";
 import { modeSettings } from "./launch-fields.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
-import { resolveHostExe } from "./once-exit.js";
+import { programPath } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { STRUCTURED_FLOOR, structuredArgs, structuredVersionRefusal } from "./structured-transport.js";
 import { claudeOnboarding, claudeProfile, folderRestricts, folderTrust } from "./structured-trust.js";
@@ -68,7 +68,7 @@ export function claudeSeatMode(opts: FullAccessLaunch, platform: NodeJS.Platform
 
 export function firstRunStructured(opts: LaunchOpts, platform = process.platform): boolean {
   if (opts.claudeSeatMode === "first-run-structured") return true;
-  if (platform !== "linux" || opts.claudeSeatMode !== "choose-first-run" || !opts.cwd || opts.carried || opts.resume || opts.reopenSession || opts.continueSession || opts.prompt?.trimStart().startsWith("/")
+  if (platform === "win32" || opts.claudeSeatMode !== "choose-first-run" || !opts.cwd || opts.carried || opts.resume || opts.reopenSession || opts.continueSession || opts.prompt?.trimStart().startsWith("/")
     || Object.keys(opts.launchOptions ?? {}).some(key => key !== PERMISSION_MODE_ID)) return false;
   const env = structuredChildEnv({ childEnvAllow: opts.envAllow ?? [], sharedServers: opts.mcpServers ?? {} });
   return claudeOnboarding(env) === "open" && "bin" in qualifiedBinary(opts, env);
@@ -79,7 +79,7 @@ export function firstRunStructured(opts: LaunchOpts, platform = process.platform
  *  Claude itself reports as the session opens. */
 function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record<string, string>): { bin: string } | { refusal: string } {
   if (process.platform === "win32") return { bin: npmProgram(opts.resolvedBinaries?.claude ?? "claude", env) };
-  const bin = resolveHostExe(opts.resolvedBinaries?.claude ?? "claude", env);
+  const bin = programPath(opts.resolvedBinaries?.claude ?? "claude", env);
   if (!bin) return { refusal: "Claude Code was not found on this host" };
   const version = spawnSync(bin, ["--version"], { env, encoding: "utf8", timeout: 2_000, maxBuffer: 8192, windowsHide: true });
   if (version.status !== 0) return { refusal: "Claude Code did not report its version" };
@@ -102,15 +102,22 @@ export function claudeNeedsFullAccess(opts: FullAccessLaunch, platform: NodeJS.P
   return opts.launchOptions?.[PERMISSION_MODE_ID] === FULL_ACCESS_MODE && claudeSeatMode(opts, platform) === "structured";
 }
 
+/** The permission mode a structured launch names, or the one it starts in when it names none, and whether nobody chose it. */
+export function structuredStartMode(opts: LaunchOpts): { mode: string; unchosen: boolean } {
+  const named = opts.launchOptions?.[PERMISSION_MODE_ID];
+  // A managed terminal seat starts in Auto, so a seat that is structured only because of its system does too.
+  const unchosen = named === undefined && !opts.askPermissions && (opts.launchOptions?.["seat-mode"] === undefined || opts.claudeSeatMode === "first-run-structured");
+  return { mode: named === undefined ? unchosen ? "auto" : "default" : String(named), unchosen };
+}
+
 function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMode" | "permissionFallback"> {
   const named = opts.launchOptions?.[PERMISSION_MODE_ID];
   if (opts.askPermissions && named !== undefined) throw new Error("Use askPermissions or a structured Claude Code permission-mode, not both.");
   if (named === FULL_ACCESS_MODE && opts.fullAccess !== true) {
     throw new Error("This computer hasn't allowed Full access for this launch, and the seat has no terminal where Claude Code could ask. Choose Auto, Ask or Auto-approve edits.");
   }
-  // A managed terminal seat starts in Auto, so a seat that is structured only because of its system does too.
-  const unchosen = named === undefined && !opts.askPermissions && (opts.launchOptions?.["seat-mode"] === undefined || opts.claudeSeatMode === "first-run-structured");
-  const value = readMode(named ?? (unchosen ? "auto" : "default"));
+  const { mode, unchosen } = structuredStartMode(opts);
+  const value = readMode(mode);
   const modes = STRUCTURED_PERMISSION_MODES.join(", ");
   if (!value) throw new Error(`Structured Claude Code starts in one of these permission modes: ${modes}.`);
   const fixed = opts.fixedOptions?.[PERMISSION_MODE_ID];
@@ -155,7 +162,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(opts.variant)) throw new Error("Claude Code does not support that effort level.");
   if (opts.model?.startsWith("-")) throw new Error("Claude Code model ids cannot begin with a hyphen.");
   const qualified = qualifiedBinary(opts, nativeEnv);
-  if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or a later 2.1 release on the direct Linux runtime: ${qualified.refusal}.`);
+  if (!("bin" in qualified)) throw new Error(`Structured Claude Code requires Claude Code ${STRUCTURED_FLOOR} or a later 2.1 release: ${qualified.refusal}.`);
   const { bin } = qualified;
   const folderSettings = takesFolderSettings(opts.cwd, nativeEnv);
   const { permissionMode, permissionFallback } = permission(opts);
@@ -217,7 +224,7 @@ function materializeStructuredLaunch(opts: LaunchOpts, controller: string, env: 
   const artifacts: string[] = [];
   try {
     const control = controlEndpoint(opts.space, opts.name, artifacts);
-    const pin = pinSession(opts, plan.sessionId);
+    const pin = pinSession(opts, plan.permissionMode, plan.sessionId);
     plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;

@@ -148,6 +148,7 @@ export class CmuxRuntime implements Runtime {
       name,
       kind: "cmux",
       get reference() { return agent.reference; },
+      get program() { return agent.program; },
       referenceReady: () => agent.ready(() => cmux.workspaceState(workspace) === "running", close),
       ...(launch ? { startupOutcome: launch.startupOutcome } : {}),
       status: () => agent.status(() => {

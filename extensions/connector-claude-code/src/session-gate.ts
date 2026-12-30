@@ -6,7 +6,7 @@ import { lstatSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import type { HookEvent, HookHandle, MeshAgent, QuiesceReply, SleepCheckReply } from "@cotal-ai/connector-core";
 import { claudeReleaseRefusal } from "./claude-release.js";
-import { isClaudeSessionId } from "./saved-session-record.js";
+import { ClaudeSessionOutOfReach, isClaudeSessionId } from "./saved-session-record.js";
 
 export interface SessionGate {
   /** The hook handler to serve: it records the main session's state, then hands the event on. */
@@ -49,8 +49,8 @@ export function createSessionGate(
   agent: MeshAgent,
   next: HookHandle,
   initial?: Partial<SessionGateState>,
-  /** Whether a wake would find this conversation. Without it, only the Manager judges where the file lies. */
-  reopenable?: (session: { id: string; transcript: string }) => boolean,
+  /** Refuses a conversation that a wake would not find. */
+  assertInReach?: (session: { id: string; transcript: string }) => void,
   claudeVersion?: () => string | undefined,
 ): SessionGate {
   let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
@@ -73,10 +73,7 @@ export function createSessionGate(
   const held = () => background === "schedule" && schedulesReturn(claudeVersion?.()) ? "none" : background;
   const checked = () => {
     const session = current;
-    return session && reopenable ? () => {
-      if (!reopenable(session)) throw new Error(FILE_UNAVAILABLE);
-      return session;
-    } : session;
+    return session && assertInReach ? () => { assertInReach(session); return session; } : session;
   };
   return {
     handle,
@@ -136,7 +133,7 @@ function sleepAnswer(agent: MeshAgent, session: HeldSession, busy?: string, back
     held = typeof session === "function" ? session() : session;
     const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
     if (!file?.isFile() || file.size === 0) held = { id: held.id };
-  } catch { return { ok: false, reason: FILE_UNAVAILABLE }; }
+  } catch (error) { return { ok: false, reason: error instanceof ClaudeSessionOutOfReach ? error.message : FILE_UNAVAILABLE }; }
   return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : {}) };
 }
 
