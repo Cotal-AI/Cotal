@@ -12,8 +12,6 @@ import { coversProjectedCall, projectedCallValues, projectedTargetPositions } fr
 import { subjectTarget, type EpVerbTarget } from "./endpoint-call.js";
 
 export interface EndpointDiscoveryOptions extends DescribeOptions {
-  /** Return explicit broker evidence that no endpoint instance serves the class. */
-  reportNoResponders?: boolean;
   /** Presented credential coordinates for a listing generation on a legacy service rail. */
   listing?: { connId: string; exp: number };
   /** Native publish permissions of the authenticated credential on this connection. */
