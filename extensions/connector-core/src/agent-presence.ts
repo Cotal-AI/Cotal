@@ -96,8 +96,9 @@ export class AgentPresence {
 
   /** `failure` says the turn ending here failed, and why, so its run turns yield `blocked` with it
    *  rather than `done`. Such an end may read `waiting`, for a seat that holds its messages for
-   *  another try. */
-  async setStatus(status: PresenceStatus, activity?: string, failure?: string): Promise<void> {
+   *  another try. `turns` names the run turns that end here, for a status that is written later than
+   *  it was reached: the seat may have been shown others since. */
+  async setStatus(status: PresenceStatus, activity?: string, failure?: string, turns?: readonly string[]): Promise<void> {
     if (this.quiesced) return;
     await this.inOrder(async () => {
     if (this.quiesced) return;
@@ -117,7 +118,7 @@ export class AgentPresence {
       // hooks set idle), so the automatic `done` yield and the immediate re-poll live here once
       // instead of per connector. `waiting` is not a boundary — a seat blocked on a permission has
       // not finished, and its deadline is what bounds a stuck one.
-      if (prev === "working" && (status === "idle" || failure !== undefined)) this.onTurnBoundary(failure);
+      if (prev === "working" && (status === "idle" || failure !== undefined)) this.endRunTurns(turns ?? this.shownTurns(), failure);
     }
     });
   }
@@ -215,9 +216,9 @@ export class AgentPresence {
     this.ep.noteActivity(at);
   }
 
-  /** The working→idle boundary: end every run turn that was shown to the seat as a whole. */
-  private onTurnBoundary(failure: string | undefined): void {
-    this.endRunTurns([...this.activeTurns.values()].filter((t) => !t.endsApart).map((t) => t.goalId), failure);
+  /** The run turns shown to the seat as a whole. The working→idle boundary ends them. */
+  shownTurns(): string[] {
+    return [...this.activeTurns.values()].filter((t) => t.surfaced && !t.endsApart).map((t) => t.goalId);
   }
 
   /** The host turn that `goalIds` were shown in is over: yield every SURFACED one of them (its

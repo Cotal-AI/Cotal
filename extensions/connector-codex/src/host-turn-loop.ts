@@ -28,6 +28,8 @@ export class CodexTurnLoop {
   private awaitingTurnEnd: boolean;
   private surfaced: string[];
   private surfacedEmptyId = false;
+  /** The run turns in the prompt Codex is being given, until they are marked as shown. */
+  private handedTurns: string[] = [];
   private briefed: boolean;
   private pendingPullHint: string | undefined;
   private steerSettled: Promise<unknown> = Promise.resolve();
@@ -148,7 +150,6 @@ export class CodexTurnLoop {
       const parts: string[] = [];
       let ids: string[] = [];
       let hasEmptyId = false;
-      let turnIds: string[] = [];
       const turnPeek = this.agent.peekPendingTurns();
       if (override) {
         parts.push(override);
@@ -171,7 +172,7 @@ export class CodexTurnLoop {
           if (inj) parts.push(inj);
         }
       }
-      if (turnPeek) { turnIds = turnPeek.goalIds; parts.push(turnPeek.text); }
+      if (turnPeek) parts.push(turnPeek.text);
       if (parts.length === 0) return;
       // The broker redelivers what a turn carries unless it is held until the turn's end.
       if (!this.agent.holdInFlight(ids)) return;
@@ -183,10 +184,12 @@ export class CodexTurnLoop {
       this.surfaced = ids;
       this.surfacedEmptyId = hasEmptyId;
       this.awaitingTurnEnd = true;
+      this.handedTurns = turnPeek?.goalIds ?? [];
       await driver.startTurn(parts.join("\n\n"));
       if (override && override === this.pendingPullHint) this.pendingPullHint = undefined;
-      if (turnIds.length) this.agent.commitSurfacedTurns(turnIds);
+      this.showHandedTurns();
     } catch (e) {
+      this.handedTurns = [];
       this.dropSurfaced();
       this.awaitingTurnEnd = false;
       this.surface.log(`drive failed: ${(e as Error).message}`);
@@ -195,6 +198,11 @@ export class CodexTurnLoop {
       this.driving = false;
       resolveDrive();
     }
+  }
+
+  private showHandedTurns(): void {
+    if (this.handedTurns.length) this.agent.commitSurfacedTurns(this.handedTurns);
+    this.handedTurns = [];
   }
 
   async steerPending(): Promise<void> {
@@ -262,6 +270,8 @@ export class CodexTurnLoop {
     if (!owned) { this.completeUnownedTurn(failure); return; }
     const settle = this.steerSettled;
     void settle.finally(() => {
+      // A turn can end before `drive` hears that it began. What ends with it is what it was given.
+      this.showHandedTurns();
       const gen = ++this.boundaryGen;
       const wasOpen = this.awaitingTurnEnd;
       this.awaitingTurnEnd = false;
