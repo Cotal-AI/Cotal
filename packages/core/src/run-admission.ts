@@ -305,17 +305,37 @@ export interface RunAdmissionView {
 }
 
 /** Cancellation distinguishes absent authority from unreadable trusted state without parsing messages. */
-export async function readCancellationAdmission(jsm: JetStreamManager, space: string, endpoint: string, runId: string): Promise<RunAdmissionView> {
+export function readCancellationAdmission(jsm: JetStreamManager, space: string, endpoint: string, runId: string): Promise<RunAdmissionView> {
+  return readClassifiedRunAdmission(jsm, space, endpoint, runId, {
+    missing: "run-cancel request is not authorized",
+    unreadableAdmission: "run-cancel admission is unreadable",
+    unreadableAdmissionOrMarker: "run-cancel admission or marker is unreadable",
+  });
+}
+
+/** Read the admission and marker for credential issuance, distinguishing absence from unreadable state. */
+export function readRunIssuanceAdmission(jsm: JetStreamManager, space: string, endpoint: string, runId: string): Promise<RunAdmissionView> {
+  return readClassifiedRunAdmission(jsm, space, endpoint, runId, {
+    missing: `run ${runId} has no admission record on endpoint ${endpoint}; a run with no admission runs no channel effect (SPEC 14.8)`,
+    unreadableAdmission: `run ${runId}'s admission record is unreadable`,
+    unreadableAdmissionOrMarker: `run ${runId}'s admission record or revocation marker is unreadable`,
+  });
+}
+
+async function readClassifiedRunAdmission(
+  jsm: JetStreamManager, space: string, endpoint: string, runId: string,
+  messages: { missing: string; unreadableAdmission: string; unreadableAdmissionOrMarker: string },
+): Promise<RunAdmissionView> {
   let entry: Awaited<ReturnType<typeof readLeader>>;
   try { entry = await readLeader(jsm, space, admissionKey(endpoint, runId)); }
-  catch { throw new EpEnvelopeError("unavailable", "run-cancel admission is unreadable"); }
-  if (!entry) throw new EpEnvelopeError("permission-denied", "run-cancel request is not authorized");
+  catch { throw new EpEnvelopeError("unavailable", messages.unreadableAdmission); }
+  if (!entry) throw new EpEnvelopeError("permission-denied", messages.missing);
   try {
     const admission = admissionSnapshot(entry.value);
     if (admission.space !== space || admission.endpoint !== endpoint || admission.runId !== runId) throw new Error("coordinates differ");
     const marker = await readLeader(jsm, space, revocationKey(endpoint, runId));
     return { admission, revoked: marker ? revocationSnapshot(marker.value, runId) : undefined };
-  } catch { throw new EpEnvelopeError("unavailable", "run-cancel admission or marker is unreadable"); }
+  } catch { throw new EpEnvelopeError("unavailable", messages.unreadableAdmissionOrMarker); }
 }
 
 /** The admission a host acts on: the record must exist, match its coordinates, and carry no
