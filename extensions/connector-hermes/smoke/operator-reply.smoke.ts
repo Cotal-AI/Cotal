@@ -59,6 +59,8 @@ check("another chat and a cancelled operator turn send no checkpoint hint", !out
 const told = (name: string): string => JSON.stringify(out[name]!.frames);
 check("the end of a turn the sidecar handed over names it, before the busy count without it", told("handed") === '[1,1,["turn-7","success","s-op"],0]', told("handed"));
 check("a turn that never called its model names no session", told("handed_no_model") === '[1,1,["turn-7","success",null],0]', told("handed_no_model"));
+check("a turn the gateway puts aside while it starts ends once, when the gateway has run it", told("handed_at_start") === '[1,1,"up",["turn-7","success","s-op"],0]', told("handed_at_start"));
+check("such a turn is journaled once", kinds("handed_at_start") === "start | assistant:done it | done", kinds("handed_at_start"));
 check("a stopped turn is told as cancelled", told("handed_stopped") === '[1,1,["turn-7","cancelled","s-op"],0]', told("handed_stopped"));
 check("a turn whose chat was compacted names the session it went on in, and no other chat's", told("handed_compacted") === '[1,1,["turn-7","success","s-op-2"],0]', told("handed_compacted"));
 check("a message that is not such a turn tells no turn's end", ["model", "command", "peer_chat"].every((name) => out[name]!.frames.every((f) => typeof f === "number")), told("model"));

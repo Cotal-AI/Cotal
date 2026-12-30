@@ -276,6 +276,8 @@ class CotalAdapter(BasePlatformAdapter):
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         """The gateway began processing a message: a turn starts (journal.py)."""
+        if (self._busy.get(id(event)) or (None, None))[1]:
+            return  # a turn it had set aside (_set_aside), whose start is written
         if getattr(event.source, "chat_id", None) == OPERATOR_CHAT:
             self._operator_turns += 1
             journal.operator_turn_started()
@@ -288,6 +290,8 @@ class CotalAdapter(BasePlatformAdapter):
     async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
         """The gateway finished a message, however it ended, its reply delivered or not. The journal
         is written before the busy count, which can end the turn's presence (src/hermes-hooks.ts)."""
+        if id(event) in self._turns and self._set_aside(event):
+            return
         entry = self._busy.pop(id(event), None)
         key = entry[1] if entry else None
         ended = str(getattr(outcome, "value", outcome))
@@ -306,6 +310,12 @@ class CotalAdapter(BasePlatformAdapter):
             self._client.turn_done(turn, ended, session)
         # Hermes has persisted this turn before calling the processing completion hook.
         self._client.busy(len(self._busy), checkpoints_changed=entry is not None and operator and ended == "success")
+
+    def _set_aside(self, event: MessageEvent) -> bool:
+        """Whether the gateway, still starting, put ``event`` aside. It reports such a message as
+        processed at once, and processes the same event again when it is up."""
+        queue = getattr(getattr(self, "gateway_runner", None), "_startup_restore_queue", None)
+        return any(waiting is event for waiting in queue or ())
 
     def _set_busy(self, event: MessageEvent, key: Optional[str]) -> None:
         self._busy[id(event)] = (event.source, key)
