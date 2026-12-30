@@ -1087,10 +1087,14 @@ export class MeshAgent extends EventEmitter {
   }
 
   /** The channels of a `recallAmbient` result a reader has not been warned about yet this focus
-   *  episode, marking them warned. Only a caller about to render the warning calls this; see
-   *  {@link AgentInbox.takeUnshownDropped}. */
-  takeUnshownDropped(channels: readonly string[]): string[] {
-    return this.inboxState.takeUnshownDropped(channels);
+   *  episode; see {@link AgentInbox.unshownDropped}. */
+  unshownDropped(channels: readonly string[]): string[] {
+    return this.inboxState.unshownDropped(channels);
+  }
+
+  /** The reader was warned about these channels; see {@link AgentInbox.noteDroppedShown}. */
+  noteDroppedShown(channels: readonly string[]): void {
+    this.inboxState.noteDroppedShown(channels);
   }
 
   /** The live holders of `role` on a fresh roster read, or undefined when the read failed. */

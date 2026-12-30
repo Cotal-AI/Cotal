@@ -20,7 +20,7 @@ import { hasPluginRoot, ROUTING_UNKNOWN } from "./agent-channels.js";
 import { buildOrientation, presenceLiveness, renderOrientation, type OrientationTool } from "./orientation.js";
 import { runDocs } from "./docs.js";
 import { connectorVersion } from "./connector-version.js";
-import { awayNotice, ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
+import { awayNotice, ok, err, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs, runReadToolSpecs } from "./tool-specs-manager.js";
@@ -102,25 +102,6 @@ export function parseToolArgs(spec: CotalToolSpec, args: unknown): Record<string
       .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
       .join("; ")}`,
   );
-}
-
-/** The closed EMPTY input, for an adapter that republishes a tool with no arguments of its own.
- *  A host given this refuses extras itself; a host given no `inputSchema` at all forwards them. */
-export const NO_TOOL_ARGS: CotalToolInput = z.strictObject({});
-
-/**
- * Refuse ANY caller-supplied argument to a tool an adapter publishes with none — returning the
- * refusal text, or `undefined` when the call is clean.
- *
- * `cotal_inbox` is the case: two adapters override it to pull quiet ambient only and supply the
- * `scope` themselves, so the caller's object is replaced wholesale. Replacing it is correct;
- * *ignoring* it is not — an `owner`/`actor` the model believes it sent would vanish on that one
- * tool while every sibling refuses it. The wording matches {@link parseToolArgs} so a caller cannot
- * tell which mechanism turned it away, and this stays dependency-free for hosts that bundle.
- */
-export function refuseAnyArgs(name: string, args: unknown): string | undefined {
-  const keys = args && typeof args === "object" ? Object.keys(args as Record<string, unknown>) : [];
-  return keys.length ? `${name}: unknown argument(s): ${keys.join(", ")} — this tool takes no arguments` : undefined;
 }
 
 const STATUS_GLYPH: Record<PresenceStatus, string> = {
