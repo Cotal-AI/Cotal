@@ -43,7 +43,7 @@ import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
 export { pinnedPath } from "./desktop-path.js";
 export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
-import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
+import { assertServiceRepairPair, namesVersion, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { presenceRounds, serviceSource } from "./install-presence-observe.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked, UNFINISHED_MOVE } from "./install-source-edit.js";
@@ -832,11 +832,9 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
     const previousSource = intent?.previousSource ?? readFileSync(receipt.unitPath, "utf8");
     const { argv, node } = repairServiceProgram(paths, node => daemonServeArgv(daemonHome, node), intent?.argv);
     const entry = argv[argv.indexOf("daemon") - 1]!;
-    const manifest = JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8"));
-    if (manifest.name !== "cotal-ai" || typeof manifest.version !== "string" || !manifest.version) throw failure("this Cotal installation's package could not be verified");
-    const installedVersion = manifest.version as string;
-    const version = intent?.version ?? installedVersion;
-    if (installedVersion !== version) throw new Error("the recorded repair destination version changed; no service was stopped");
+    // What this installation starts now. After a self-update the package's own number is the one before. A record's number decides nothing.
+    // Loaded here, not at the top: the worker that looks who started this service loads this file, and there the entry file would start the program.
+    const version = (await import("../cotal.js")).observeExecutionVersion(dirname(dirname(entry)));
     let hostedSpaces = intent?.hostedSpaces ?? [];
     const renderedUnit = linux && !intent ? renderDaemonUnit(dirname(receipt.unitPath), daemonHome, undefined, node) : undefined;
     const next = intent ? { text: intent.nextSource, sha256: sourceDigest(intent.nextSource) }
@@ -853,7 +851,9 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (!owner?.start || answer.pid !== owner.pid || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed before service repair");
       const matchedInvocation = linux ? systemd(receipt) : undefined;
       if ((matchedInvocation?.pid ?? nativePid(receipt)) !== answer.pid || (linux && processBirth(owner.pid) !== owner.start)) throw new Error("the answering daemon is not the recorded native job");
-      if (intent && published && recordedSourceIdentity(receipt, plan.mechanism, intent.argv).same && answer.version === version) {
+      // The service that the record published runs again, so the repair is done. After an npm update it can still be the program from before;
+      // then the usual change of version follows, as on every other computer.
+      if (intent && published && recordedSourceIdentity(receipt, plan.mechanism, intent.argv).same && namesVersion(answer.version)) {
         if (hostedSpaces.some(space => !answer.managers?.some(manager => manager.space === space && manager.state === "answering"))) throw new Error("the repaired daemon's recorded Managers have not answered yet");
         rmSync(serviceRepairFile(paths.state));
         return true;
@@ -877,7 +877,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (published && !native.settled) throw new Error("the previously repaired unit has an unconfirmed native start");
     }
     intent ??= { v: 1, receipt, previousSource, nextSource: next.text, enabled, argv, version, hostedSpaces, phase: "prepared" };
-    intent = { ...intent, hostedSpaces };
+    intent = { ...intent, version, hostedSpaces };
     writeSecretFileAtomic(serviceRepairFile(paths.state), `${JSON.stringify(intent)}\n`);
     if (!linux) service!.remove(current, true);
     else if (!published && !native!.settled) {
