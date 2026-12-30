@@ -23,7 +23,8 @@ const python = ["python3", "python"].find((bin) => spawnSync(bin, ["-c", ""], { 
 if (!python) throw new Error("python is not on PATH, so what the plugin tells its host cannot be verified");
 const probe = spawnSync(python, ["-I", path("./connected-turns.probe.py"), path("../plugin/cotal/connected_plugin.py"), CHAT], { encoding: "utf8", timeout: 60_000 });
 if (probe.status !== 0) throw new Error(`the plugin probe failed: ${probe.stderr}`);
-const steps = new Map(probe.stdout.trim().split("\n").map((line) => { const { step, told } = JSON.parse(line) as { step: string; told: object[] }; return [step, told]; }));
+const lines = probe.stdout.trim().split("\n").map((line) => JSON.parse(line) as { step: string; told: object[]; raised: string | null });
+const steps = new Map(lines.map(({ step, told }) => [step, told]));
 
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const home = join(dir, "home"), project = join(dir, "project"), journals = join(dir, "journals"), cli = join(dir, "cli.cjs"), setup = join(dir, "setup.json");
@@ -82,6 +83,12 @@ try {
   check("Hermes's own review of the chat, refused or not, is no turn of the chat",
     ["own review starts", "own review is refused", "own review ends"].every((step) => steps.get(step)!.length === 0), probe.stdout);
   check("a chat that is not connected tells the host nothing", steps.get("another chat")!.length === 0, probe.stdout);
+  await shows("a turn shows as working before its chat is archived", "start before archiving", { status: "working" });
+  await shows("it is idle when that turn ends in the archived chat", "end after archiving", { status: "idle" });
+  check("later turns of the archived chat tell the host nothing", ["start after archiving", "end of that one"].every((step) => steps.get(step)!.length === 0), probe.stdout);
+  await shows("a turn shows as working also when Hermes's mark of its own review can't be read", "start without the review mark", { status: "working" });
+  await shows("and as idle when it ends", "end without the review mark", { status: "idle" });
+  check("no hook raises an error into Hermes", lines.every(({ raised }) => raised === null), lines.filter(({ raised }) => raised !== null));
 } catch (error) {
   check("the connected chat ran to completion", false, (error as Error).stack ?? String(error));
 } finally {

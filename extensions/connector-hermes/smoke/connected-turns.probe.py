@@ -17,11 +17,28 @@ spec = importlib.util.spec_from_file_location("connected_plugin", sys.argv[1])
 plugin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)
 CHAT = sys.argv[2]
-plugin.bound_journal = lambda home, journals, session: ("journal", False) if session == CHAT else None
+archived = []
+
+
+def bound_journal(home, journals, session):
+    if archived and session == CHAT:
+        raise ValueError("not a person-owned Hermes chat")
+    return ("journal", False) if session == CHAT else None
+
+
+plugin.bound_journal = bound_journal
 
 reviewing = []
+
+
+def is_background_review():
+    if "unreadable" in reviewing:
+        raise RuntimeError("no context")
+    return bool(reviewing)
+
+
 sys.modules["tools"] = types.ModuleType("tools")
-sys.modules["tools.skill_provenance"] = types.SimpleNamespace(is_background_review=lambda: bool(reviewing))
+sys.modules["tools.skill_provenance"] = types.SimpleNamespace(is_background_review=is_background_review)
 
 hooks, told = {}, []
 plugin.register_turns(types.SimpleNamespace(register_hook=hooks.__setitem__), None, None, told.append)
@@ -29,8 +46,12 @@ plugin.register_turns(types.SimpleNamespace(register_hook=hooks.__setitem__), No
 
 def step(name, hook, session=CHAT, **more):
     told.clear()
-    hooks[hook](session_id=session, turn_id="turn", **more)
-    print(json.dumps({"step": name, "told": told}))
+    raised = None
+    try:
+        hooks[hook](session_id=session, turn_id="turn", **more)
+    except Exception as error:
+        raised = type(error).__name__
+    print(json.dumps({"step": name, "told": told, "raised": raised}))
 
 
 def refused(name, status, reason, retryable, tried, session=CHAT):
@@ -55,3 +76,12 @@ refused("own review is refused", 401, "auth", False, 0)
 step("own review ends", "on_session_end", completed=True, interrupted=False)
 reviewing.clear()
 refused("another chat", 401, "auth", False, 0, session="another-chat")
+step("start before archiving", "pre_llm_call")
+archived.append(True)
+step("end after archiving", "on_session_end", completed=True, interrupted=False)
+step("start after archiving", "pre_llm_call")
+step("end of that one", "on_session_end", completed=True, interrupted=False)
+archived.clear()
+reviewing.append("unreadable")
+step("start without the review mark", "pre_llm_call")
+step("end without the review mark", "on_session_end", completed=True, interrupted=False)
