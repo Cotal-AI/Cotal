@@ -34,6 +34,7 @@ import { observeServiceProcess, serviceInstances, type ServiceInstanceSnapshot, 
 import { startProcessService } from "../lib/service-process.js";
 import { acquireStackOperationLock, isStackMember, readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { skipUpdateStack, type OwnUpdateManager } from "../lib/update-managers.js";
+import { unusableTempFolder } from "./update-services.js";
 import { selectUpdateManagers } from "./update-target.js";
 import { c } from "../ui.js";
 
