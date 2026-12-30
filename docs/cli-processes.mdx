@@ -764,6 +764,10 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 `connect-check`, `register`, `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
+On Linux and macOS, `cotal daemon install` and setup refuse when this terminal's `HOME` isn't the one that the service starts with, because `cotal daemon status` would then look in another folder. On macOS the service starts with the account's own home folder. On Linux it starts with the `HOME` of the systemd user manager, which is nearly always the same folder. On Linux they also refuse when only the systemd user manager has a `COTAL_HOME`: the service would use that folder, and this terminal another one. On macOS a terminal with a `COTAL_HOME` isn't checked. The refusal names both folders and the line that puts this terminal right, and nothing is set up.
+
+A service that an older version set up from such a terminal can be removed only from there. Run `cotal daemon stop` first, then `cotal daemon uninstall`, and change `HOME` after that. When the refusal finds such a service, it names these steps in this order.
+
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. If a start fails, a service you had stopped has its automatic start turned off again. A service you hadn't stopped keeps automatic start on when it was on. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, and asks first. If it can't read which agents are running, it says so and asks. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
 A confirmed stop always goes ahead. It doesn't depend on the list of agents, on an answer from the service, or on another change that is still running. It also goes ahead while other accounts can change a folder that leads to the service's file, as long as the file itself is the one Cotal recorded, and when the list of installed extensions can't be read. A service that hasn't ended by itself after 15 seconds has its process ended. A Manager that hasn't stopped by then is ended through its service manager, once that confirms that it is the recorded one. With `--json`, `result.autostart` is `off` when automatic start is off. If it is `on` or `unknown`, the service may start again by itself, and the output says so. `result.unconfirmed` lists the spaces whose Manager wasn't confirmed gone. An update never stops a service this way.
@@ -799,11 +803,11 @@ On macOS and Windows, setting up the background service also takes over one that
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
 this shell resolves a different directory from the one the background service resolves.
-The service environment supplies that directory: the systemd user manager on Linux, and the
-account profile and machine and user environment on Windows. The refusal names both directories
+The service environment supplies that directory: the systemd user manager on Linux, the account's
+home folder on macOS, and the account profile and machine and user environment on Windows. The refusal names both directories
 and says nothing was registered. Change this shell as instructed, then run the same command again.
 On Linux, unset `COTAL_HOME` when the manager has no `COTAL_HOME` of its own.
-Unsetting it does not fix the mismatch if the shell's `HOME` differs from the systemd user manager's `HOME`.
+If the shell's `HOME` differs from the manager's as well, set `HOME` to the manager's too. The refusal prints both steps.
 When the manager has its own `COTAL_HOME`, set the shell's `COTAL_HOME` to that directory.
 On Windows, a user `COTAL_HOME` takes precedence over the machine value. If either registry scope
 sets `LOCALAPPDATA`, the home check adds no refusal because the service may use a different logon

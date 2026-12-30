@@ -38,7 +38,8 @@
  *  N10 a default install whose shell home differs from the home the service environment resolves:
  *     plain and JSON refuse CONFLICT before any unit, task or receipt, and name both directories.
  *     No override, a service environment that resolves the same home, and `--daemon-home` stay
- *     allowed. On Windows the decision runs in process against a stand-in account read: a shell
+ *     allowed. A changed `HOME` refuses on Linux and macOS, for install and setup, and another
+ *     spelling of the account's own home does not. On Windows the decision runs in process against a stand-in account read: a shell
  *     `COTAL_HOME`, a redirected `LOCALAPPDATA`, both together, an expandable account value, and a
  *     path that differs only in case. Each refusal's printed PowerShell line is applied to that
  *     shell and the decision is run again. The built CLI covers a redirected shell home with the
@@ -53,7 +54,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { availableParallelism, homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
@@ -76,7 +77,7 @@ import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, se
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
-import { daemonCommandCopy, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
+import { daemonCommandCopy, macosServiceEnvironment, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
 import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -1560,8 +1561,8 @@ try {
         check(`N7 ${kind} plain preview refuses ${expected}`, plain.status === 2 && `${plain.stdout}${plain.stderr}`.includes(expected), { status: plain.status, stdout: plain.stdout, stderr: plain.stderr });
         check(`N7 ${kind} JSON preview and apply refuse ${expected}`, results.every((r) => r.status === 2 && r.doc.outcome === "refused" && r.doc.error?.code === expected), results);
         const calls = readFileSync(context.calls, "utf8").slice(before.length).trim().split("\n").map((line) => JSON.parse(line) as { operation: string });
-        // When the daemon home already exists, the real install reads the manager directory once more before its lock (install-service-node.ts decideBeforeLock). The default kind's home does not exist, so its plan refuses before that read.
-        check(`N7 ${kind} reads only the manager directory before refusing`, calls.length === (kind === "unrecorded-uninspectable" ? 4 : kind === "unrecorded-default" ? 6 : 7) && calls.every((c) => c.operation === "directory-read"), calls);
+        // When the daemon home already exists, the real install reads the manager directory once more before its lock (install-service-node.ts decideBeforeLock). The default kind's home does not exist, so its plan refuses before that read. Each of its three runs also asks the manager for the home folder that the service starts with.
+        check(`N7 ${kind} reads only the manager directory before refusing`, calls.length === (kind === "unrecorded-uninspectable" ? 4 : kind === "unrecorded-default" ? 9 : 7) && calls.every((c) => c.operation === "directory-read"), calls);
         const unchanged = kind === "unrecorded-uninspectable" ? readFileSync(join(context.config, "systemd"), "utf8") === foreign
           : kind === "unrecorded-directory" ? lstatSync(unitPath).isDirectory()
           : kind === "unrecorded-symlink" ? lstatSync(unitPath).isSymbolicLink() && readlinkSync(unitPath) === missing && !existsSync(missing)
@@ -2183,7 +2184,8 @@ try {
 
   console.log("N10 default install refuses a shell home the service cannot resolve");
   windowsHomeTextCells();
-  if (process.platform === "linux" || process.platform === "win32") {
+  if (process.platform === "darwin") macosHomeCells(join(root, "home-mismatch"));
+  else if (process.platform === "linux" || process.platform === "win32") {
     const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
     const base = join(root, "home-mismatch");
     mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -2258,6 +2260,40 @@ try {
           : refused.output.includes("CONFLICT") && refused.output.includes(cell.shell) && refused.output.includes(serviceHome) && refused.output.includes("Nothing was registered.") && refused.output.includes(cell.remedy);
         check(`N10 ${cell.name} refuses before registration`, refused.status === 2 && expected, { status: refused.status, output: refused.output });
       }
+      const otherHome = join(base, "other-home"), linkedHome = join(base, "linked-home"), managerHome = join(base, "manager-home");
+      mkdirSync(otherHome, { mode: 0o700 });
+      symlinkSync(fixtureHome, linkedHome);
+      writeFileSync(join(base, "manager-context.json"), JSON.stringify({ home: fixtureHome, config: fixtureConfig, calls: fixtureCalls, cotalHome: managerHome, units: ["cotal-daemon.service"] }), { mode: 0o600 });
+      const other = { ...shared, HOME: otherHome }, back = `export HOME=${fixtureHome}`;
+      for (const cell of [
+        { name: "changed HOME", args: ["--json"], env: other, shell: join(otherHome, ".cotal"), service: serviceHome, remedy: back },
+        { name: "changed HOME preview", args: ["--dry-run", "--json"], env: other, shell: join(otherHome, ".cotal"), service: serviceHome, remedy: back },
+        { name: "changed HOME and COTAL_HOME", args: ["--json"], env: { ...other, COTAL_HOME: shellHome }, shell: shellHome, service: serviceHome, remedy: `unset COTAL_HOME; ${back}` },
+        { name: "COTAL_HOME of the user manager alone", args: ["--json"], env: { ...shared, DAEMON_UNIT_FIXTURE: join(base, "manager-context.json") }, shell: serviceHome, service: managerHome, remedy: `export COTAL_HOME=${managerHome}` },
+      ]) {
+        const { status, doc, output } = invoke(cell.name, cell.args, cell.env);
+        check(`N10 ${cell.name} refuses before registration`, status === 2 && doc?.outcome === "refused" && doc.error?.code === "CONFLICT" && doc.error.message?.includes(`to ${cell.shell},`) === true
+          && doc.error.message.includes(`to ${cell.service}. Nothing was registered.`) && doc.error.remedy === cell.remedy, { status, output });
+      }
+      const setup = spawnSync(process.execPath, [cli, "daemon", "setup", "--no-browser", "--json"], { cwd: base, env: other, encoding: "utf8", timeout: 30_000 });
+      check("N10 changed HOME refuses setup before it signs anybody in", setup.status === 2 && setup.stdout.includes(back), { status: setup.status, output: `${setup.stdout}${setup.stderr}` });
+      check("N10 changed HOME leaves nothing in either home", !existsSync(join(otherHome, ".cotal")) && !existsSync(join(serviceHome, "daemon", "service-unit.json")), readdirSync(otherHome));
+      const earlier = join(otherHome, ".cotal", "daemon", "service-unit.json");
+      mkdirSync(dirname(earlier), { recursive: true, mode: 0o700 });
+      const removeFirst = (said: ReturnType<typeof invoke>): boolean => said.status === 2 && said.doc?.error?.remedy === `cotal daemon stop && cotal daemon uninstall; ${back}`
+        && said.doc.error.message?.endsWith("Nothing was registered. An earlier service was set up from this shell, and it can be removed only from here. Remove it first.") === true;
+      const without = invoke("changed HOME with a daemon folder and no record", ["--json"], other);
+      check("N10 a daemon folder without a record of a service names the shell's line alone", without.status === 2 && without.doc?.error?.remedy === back, without);
+      writeFileSync(earlier, "{}", { mode: 0o600 });
+      const again = invoke("changed HOME with an earlier service", ["--json"], other);
+      check("N10 changed HOME with a service set up from it says how to remove that one first", removeFirst(again) && readFileSync(earlier, "utf8") === "{}", again);
+      chmodSync(dirname(earlier), 0);
+      const closed = spawnSync(process.execPath, [cli, "daemon", "install", "--json"], { cwd: base, env: other, encoding: "utf8", timeout: 30_000 });
+      chmodSync(dirname(earlier), 0o700);
+      check("N10 a record that can't be looked at counts as there", process.getuid?.() === 0 || closed.status === 2 && closed.stdout.includes(`cotal daemon stop && cotal daemon uninstall; ${back}`), { status: closed.status, output: `${closed.stdout}${closed.stderr}` });
+      rmSync(join(otherHome, ".cotal"), { recursive: true });
+      const linked = invoke("another spelling of the account's home", ["--dry-run", "--json"], { ...shared, HOME: linkedHome });
+      check("N10 another spelling of the account's home reaches registration", linked.status === 0 && linked.doc?.result?.state === "would-install", linked);
     } finally {
       if (existsSync(serviceHome)) rmSync(join(inside(serviceHome), "daemon"), { recursive: true, force: true });
     }
@@ -2352,8 +2388,36 @@ function windowsHomeJson(profile: string | null, machine = absentWindowsHomeValu
   return JSON.stringify({ profile, systemDrive: "D:", machine, user });
 }
 
+/** macOS: the account's own home comes from its account record, so this needs no stand-in. The refusal comes before launchd is asked. */
+function macosHomeCells(base: string): void {
+  const own = userInfo().homedir, other = join(base, "other-home"), linked = join(base, "linked-home"), before = process.env.HOME, cotalHome = process.env.COTAL_HOME;
+  mkdirSync(other, { recursive: true, mode: 0o700 });
+  symlinkSync(own, linked);
+  const decide = (home: string): CommandFailure | undefined => { process.env.HOME = home; return serviceHomeMismatch(); };
+  try {
+    delete process.env.COTAL_HOME;
+    const refused = decide(other);
+    check("N10 a changed HOME refuses and names both homes", refused?.code === "CONFLICT" && refused.message.includes(`to ${join(other, ".cotal")},`) && refused.message.includes(`to ${join(own, ".cotal")}. Nothing was registered.`)
+      && refused.remedy === `export HOME=${own}`, refused);
+    const earlier = join(other, ".cotal", "daemon", "service-unit.json");
+    mkdirSync(dirname(earlier), { recursive: true, mode: 0o700 });
+    writeFileSync(earlier, "{}", { mode: 0o600 });
+    check("N10 a changed HOME with a service set up from it says how to remove that one first", decide(other)?.remedy === `cotal daemon stop && cotal daemon uninstall; export HOME=${own}`, decide(other));
+    rmSync(join(other, ".cotal"), { recursive: true });
+    check("N10 the account's own home is allowed, also by another spelling", decide(own) === undefined && decide(linked) === undefined);
+    const { COTAL_HOME: _none, ...env } = process.env;
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cotal.js", import.meta.url)), "daemon", "install", "--json"], { cwd: base, env: { ...env, HOME: other, ...smokeTelemetryOff }, encoding: "utf8", timeout: 30_000 });
+    check("N10 the command refuses a changed HOME and leaves nothing in it", child.status === 2 && child.stdout.includes(`export HOME=${own}`) && !existsSync(join(other, ".cotal")) && !existsSync(join(other, "Library")), { status: child.status, output: `${child.stdout}${child.stderr}` });
+  } finally {
+    if (before === undefined) delete process.env.HOME; else process.env.HOME = before;
+    if (cotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = cotalHome;
+  }
+}
+
 /** Registry output decoding and PowerShell quoting, independent of the host OS. */
 function windowsHomeTextCells(): void {
+  check("N10 a macOS account that can't be looked up is unknown and breaks nothing", macosServiceEnvironment(() => { throw new Error("no such account"); }) === undefined
+    && macosServiceEnvironment(() => ({ homedir: "/Users/ana" }))?.get("HOME") === "/Users/ana");
   const profile = "D:\\Users\\José";
   const json = windowsHomeJson(profile);
   check("N10 UTF-8 registry output preserves a non-ASCII profile", parseWindowsHome(Buffer.from(json, "utf8").toString("utf8"))?.profile === profile);
