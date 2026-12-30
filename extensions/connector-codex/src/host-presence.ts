@@ -12,11 +12,11 @@ export function hostPresence(agent: MeshAgent) {
   // turn while the endpoint is still connecting; dropping that "working" would leave the roster
   // showing the default `idle` for the whole first turn. So the latest desired status is latched
   // and replayed once the endpoint is up (last write wins — a stale one is never resurrected).
-  type Presence = { status: "idle" | "working" | "waiting" | "offline"; activity?: string; presenceOnly?: boolean; failure?: string };
+  type Presence = { status: "idle" | "working" | "waiting" | "offline"; activity?: string; presenceOnly?: boolean; failure?: string; turns: readonly string[] };
   let desired: Presence | undefined;
-  // The end of a failed turn that a newer status replaced before it went out. It goes out ahead of that status,
-  // because it ends the turn's run turns as `blocked`.
-  let ended: Presence | undefined;
+  // The ends of turns that a newer status replaced before they went out, one for each run turn they end. They go out
+  // ahead of that status, so that a run turn ends with the turn it was shown in.
+  let ended: Presence[] = [];
   let desiredCondition: PresenceCondition | null | undefined;
   let flushTimer: ReturnType<typeof setInterval> | undefined;
   // Presence writes go out IN CALL ORDER. `agent.setStatus("working")` clears the condition before
@@ -34,12 +34,15 @@ export function hostPresence(agent: MeshAgent) {
   };
   /** Take what is latched, the oldest first. */
   const takeStatus = (): Presence[] => {
-    const want = [ended, desired].filter((p) => p !== undefined);
-    ended = desired = undefined;
+    const want = desired === undefined ? ended : [...ended, desired];
+    ended = [];
+    desired = undefined;
     return want;
   };
   const latch = (status: Presence): void => {
-    if (desired?.failure !== undefined) ended = desired;
+    const last = desired;
+    const ends = last !== undefined && !last.presenceOnly && (last.status === "idle" || last.failure !== undefined);
+    if (ends && last.turns.some((id) => !ended.some((e) => e.turns.includes(id)))) ended.push(last);
     desired = status;
   };
   /** Put back what did not go out, behind it whatever was latched since. */
@@ -51,7 +54,7 @@ export function hostPresence(agent: MeshAgent) {
       // presence from disarming the working-to-idle completion of the same native turn.
       // A later command or MCP item is not required for a completed turn to yield done.
       if (p.presenceOnly) await agent.resetStatus(p.status, p.activity);
-      else await agent.setStatus(p.status, p.activity, p.failure);
+      else await agent.setStatus(p.status, p.activity, p.failure, p.turns);
       want.shift();
     }
   };
@@ -84,7 +87,7 @@ export function hostPresence(agent: MeshAgent) {
   }
   /** `failure` is why the turn that ends here failed. */
   const safeStatus = async (status: Presence["status"], activity?: string, presenceOnly = false, failure?: string): Promise<void> => {
-    latch({ status, activity, presenceOnly, failure });
+    latch({ status, activity, presenceOnly, failure, turns: agent.shownTurns() });
     if (!agent.connected) return armStatusFlush();
     const want = takeStatus();
     await inOrder(async () => {

@@ -414,6 +414,20 @@ for (const status of ["blocked", "handoff"] as const) {
   check("a turn that was never shown is not ended", yielded("apart-4") === "" && a.peekPendingTurns()?.goalIds.join() === "apart-4", state.yields);
 }
 
+// ── 3c) a status written late ends the turns it names ─────────────────────────────────────────
+{
+  console.log("3c — a status written late ends the turns that were shown when it was reached");
+  const { a, state, poll } = rig();
+  await a.setStatus("working");
+  const before = a.shownTurns();
+  state.pending = [row("since", "work")];
+  await poll();
+  a.commitSurfacedTurns(["since"]);
+  await a.setStatus("idle", undefined, "The turn failed.", before);
+  await tick();
+  check("a turn shown since then goes on", state.yields.length === 0 && a.shownTurns().join() === "since", state.yields);
+}
+
 // ── 4) an unseen payload is never "done" ──────────────────────────────────────────────────────
 {
   console.log("4 — an UNSURFACED turn never auto-yields");
@@ -1774,7 +1788,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 91;
+const EXPECTED_CELLS = 92;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
