@@ -15,7 +15,7 @@ export type PolicyWriteBuild = (head: RegistrationHead, documents: Readonly<Reco
 export type PolicyWriteReads = (head: RegistrationHead) => readonly string[];
 export type PolicyWriteResult = Exclude<Built, { status: "next" }> | { status: "landed"; head: RegistrationHead; position: PolicyPosition }
   | { status: "unproved" | "moved" | "unknown" | "unavailable" | "full" };
-export type PolicyRead = { status: "read"; head: RegistrationHead; position: PolicyPosition; documents: Readonly<Record<string, Uint8Array>> }
+export type PolicyRead = { status: "read"; head: RegistrationHead; position: PolicyPosition; documents: Readonly<Record<string, Uint8Array>>; points: Readonly<RequestLogHistory["points"]> }
   | { status: "unavailable" };
 
 const position = (store: PolicyHeadStore, history: RequestLogHistory): PolicyPosition => ({
@@ -82,7 +82,7 @@ async function classifyUnknown(store: PolicyHeadStore, sent: RequestLogHistory, 
 }
 
 /** Stores documents first and appends one policy head on the exact retained-log position it read. */
-export async function writePolicyHead(store: PolicyHeadStore, input: { reads: PolicyWriteReads; build: PolicyWriteBuild }): Promise<PolicyWriteResult> {
+export async function writePolicyHead(store: PolicyHeadStore, input: { reads: PolicyWriteReads; build: PolicyWriteBuild; admitted?: () => boolean }): Promise<PolicyWriteResult> {
   for (let collision = 0; collision < 8; collision++) {
     let history: RequestLogHistory;
     try { history = await readRequestLog(store.log); }
@@ -99,7 +99,7 @@ export async function writePolicyHead(store: PolicyHeadStore, input: { reads: Po
     if (await proveBuiltDocuments(store, head, built) !== "proved") return { status: "unproved" };
     const id = randomUUID();
     let result: Awaited<ReturnType<typeof appendRequestLog>>;
-    try { result = await appendRequestLog(store.log, history, built.head, { kind, epoch: store.log.epoch }, id); }
+    try { result = await appendRequestLog(store.log, history, built.head, { kind, epoch: store.log.epoch }, id, undefined, undefined, input.admitted); }
     catch (error) { if (error instanceof ChannelTagStoreUnavailable) return { status: "unavailable" }; throw error; }
     const written = { incarnation: store.log.placement.incarnation, sequence: (history.points.at(-1)?.seq ?? 0) + 1 };
     if (result === "landed") return { status: "landed", head: built.head, position: written };
@@ -120,5 +120,5 @@ export async function readPolicy(store: PolicyHeadStore): Promise<PolicyRead> {
   const head = history.snapshot?.head;
   if (head === undefined) return { status: "unavailable" };
   const documents = await readNamed(store, policyHeadDocuments(head));
-  return documents === "unavailable" ? { status: "unavailable" } : { status: "read", head, position: position(store, history), documents };
+  return documents === "unavailable" ? { status: "unavailable" } : { status: "read", head, position: position(store, history), documents, points: history.points };
 }

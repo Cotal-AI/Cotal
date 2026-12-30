@@ -716,22 +716,23 @@ function dormancy() {
   const files = readdirSync(dir).filter(name => name.endsWith(".ts") && name !== "channel-tag-policy-head.ts");
   const text = new Map(files.map((name): [string, string] => [name, readFileSync(dir + name, "utf8")]));
   const mentions = files.filter(name => text.get(name)!.includes("policy-head")).sort();
-  assert.deepEqual(mentions, ["channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "policy-head-room.ts", "policy-head-write.ts"], "control: the known importers are found");
+  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts"], "control: the known importers are found");
   const names = (file: string) => [...text.get(file)!.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/channel-tag-policy-head\.js"/g)]
     .flatMap(found => found[1]!.split(",").map(item => item.trim().replace(/^type\s+/, ""))).sort();
   assert.deepEqual(names("channel-tag-store.ts"), ["PolicyHeadState", "policyFieldsReadable"]);
   assert.deepEqual(names("channel-tag-save-records.ts"), ["nextPolicyRevision"]);
+  assert.deepEqual(names("access-rule-policy.ts"), ["Built", "MAX_REVISION_DIGITS", "commitPersonReadForbid", "personReadForbidden", "policyOf", "removePersonReadForbid"]);
   assert.deepEqual(names("cut-agent-authority.ts"), ["PolicyHeadState", "nextPolicyRevision", "ownerKey", "policyFieldsReadable", "policyOf", "receiptKey"]);
   assert.deepEqual(names("cut-fence-reads.ts"), ["PolicyHeadState", "ownerKey"]);
   assert.deepEqual(names("cut-standing.ts"), ["PolicyChangeEntry", "changeKey"]);
   const importers = (module: string) => files.filter(name => text.get(name)!.includes(`"./${module}.js"`)).sort();
   assert.deepEqual(importers("policy-lifecycle-run"), ["cut-standing.ts", "policy-store-broker.ts"], "of the files under src only the standing, builders and run store read a run");
-  assert.deepEqual(importers("policy-head-write"), [], "no file under src imports the policy writer");
-  assert.deepEqual(importers("policy-store-broker"), ["policy-head-write.ts"], "only the dormant policy writer imports the policy stores");
+  assert.deepEqual(importers("policy-head-write"), ["access-rule-policy.ts"]);
+  assert.deepEqual(importers("policy-store-broker"), ["local-policy-service.ts", "policy-head-write.ts"]);
   assert.deepEqual(importers("cut-standing"), [], "no file under src imports the standing of a cut");
   for (const word of ["policy-head", "channel-tag", "tag-store"]) assert.ok(!text.get("service.ts")!.includes(word), `service.ts names no ${word} module`);
   const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!)).sort();
-  assert.deepEqual(readers, ["cut-agent-authority.ts", "cut-agent-request.ts", "cut-fence-reads.ts", "cut-standing.ts", "policy-head-room.ts"], "only the fence reads, cut request checks, authority, standing and size projection read the new fields from a head");
+  assert.deepEqual(readers, ["cut-agent-authority.ts", "cut-agent-request.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-service.ts", "policy-head-room.ts"]);
   assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
   const fenceImport = /["']\.{1,2}\/(?:src\/)?cut-fence-reads\.js["']/;
   assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)), [], "no file under src imports the fence reads");
@@ -752,6 +753,18 @@ function dormancy() {
   for (const root of ["implementations", "packages", "extensions", "bin"]) walk(`${repo}/${root}`);
   console.log(`POLICY-HEAD-CENSUS auth/src: ${files.length + 1} TypeScript files; implementations, packages, extensions and bin shipped sources: ${shipped.length} TypeScript files`);
   const relative = (path: string) => path.slice(repo.length + 1);
+  const rulePolicyModule = /["'][^"']*access-rule-policy\.js["']/;
+  assert.deepEqual(shipped.filter(path => rulePolicyModule.test(readFileSync(path, "utf8"))).map(relative).sort(),
+    ["implementations/auth/src/local-policy-service.ts", "implementations/auth/src/local-policy-socket.ts"]);
+  const commandModule = /["'][^"']*local-policy-command\.js["']/;
+  assert.deepEqual(shipped.filter(path => commandModule.test(readFileSync(path, "utf8"))).map(relative), [], "no runtime entry registers the local command");
+  const localServiceModule = /["'][^"']*local-policy-service\.js["']/;
+  assert.deepEqual(shipped.filter(path => localServiceModule.test(readFileSync(path, "utf8"))).map(relative), ["implementations/auth/src/service-host.ts"]);
+  assert.match(text.get("service-host.ts")!, /async function openLocalPolicy\([^\n]*\) \{\n +if \(o\.localPolicy !== undefined\) \{(?:(?!\n  \})[\s\S])*?await import\("\.\/local-policy-service\.js"\);(?:(?!\n  \})[\s\S])*?return await startLocalPolicyService\(/,
+    "the host loads and starts the private service only with an explicit placement");
+  assert.equal(text.get("service-host.ts")!.match(/\bimport\("\.\/local-policy-service\.js"\)/g)?.length, 1);
+  assert.ok(!/^import\s+(?!type\b)[^\n]*from\s+"\.\/local-policy-service\.js"/m.test(text.get("service-host.ts")!));
+  assert.deepEqual(files.filter(name => text.get(name)!.includes('"@cotal-ai/seat"')), [], "auth does not load the native Unix adapter");
   const definitions = new Set([
     "implementations/auth/src/channel-tag-policy.ts",
     "implementations/auth/src/channel-tag-store.ts",
@@ -762,9 +775,10 @@ function dormancy() {
   assert.deepEqual(shipped.filter(path => /from\s*["'][^"']*cut-fence-reads\.js["']/.test(readFileSync(path, "utf8"))).map(relative), [],
     "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
   const policyEntry = /\b(?:provisionPolicyStores|openPolicyStores|writePolicyHead)\s*\(/;
-  const policyDefinitions = new Set(["implementations/auth/src/policy-store-broker.ts", "implementations/auth/src/policy-head-write.ts"]);
+  const policyDefinitions = new Set(["implementations/auth/src/access-rule-policy.ts", "implementations/auth/src/local-policy-service.ts",
+    "implementations/auth/src/policy-store-broker.ts", "implementations/auth/src/policy-head-write.ts"]);
   assert.deepEqual(shipped.filter(path => !policyDefinitions.has(relative(path)) && policyEntry.test(readFileSync(path, "utf8"))).map(relative), [],
-    "no shipped source calls the dormant policy store or writer entry points");
+    "policy store entry points have no calls outside the dormant modules");
   assert.deepEqual(shipped.filter(path => /\bimport\s*\{[^}]*\bdropAttempt\b[^}]*\}/.test(readFileSync(path, "utf8"))).map(relative), []);
   assert.deepEqual(shipped.filter(path => /\bimport\s*\{[^}]*\bwidestPolicyHead\b[^}]*\}/.test(readFileSync(path, "utf8"))).map(relative),
     ["implementations/auth/src/channel-tag-log-broker.ts"]);
@@ -838,6 +852,28 @@ function sizeBound() {
   assert.ok(refused(withReceipt("9".repeat(21))), "a 21-digit revision in a record is refused");
 }
 
+function personForbidTableBound() {
+  const caps = POLICY_HEAD_CAPS, count = caps.personReadForbids;
+  assert.equal(count, 8);
+  const cut = wideCut(MAX_CHANNEL_LENGTH);
+  const entryOf = (n: number) => {
+    const rule = { v: 1, id: hex(300 + n), who: { kind: "person", id: personKey(n) }, action: "read",
+      which: { kind: "channel", id: channelOf(MAX_CHANNEL_LENGTH) }, effect: "may-not", createdAt: MAX };
+    const audit = { v: 1, seq: 2 * n - 1, op: "write", writer: "local operator", at: MAX, before: null, after: rule };
+    const removal = { v: 1, seq: 2 * n, op: "remove", writer: "local operator", at: MAX, before: rule, after: null };
+    return [rule.id, { rule, audit, removal }] as const;
+  };
+  const personReadForbids = Object.fromEntries(Array.from({ length: count }, (_, n) => entryOf(n + 1)));
+  const full = { ...fullHead(MAX_CHANNEL_LENGTH), auditSeq: 2 * count, cut: { ...cut, personReadForbids } };
+  assert.ok(!refused(full), "the two full tables decode together");
+  const copies = JSON.stringify(full).split(channelOf(MAX_CHANNEL_LENGTH)).length - 1;
+  assert.equal(copies, 2 * caps.rules + caps.intents + 3 * count, "each removed person forbid holds its channel in the rule and both audit entries");
+  const limits = { subject: "$KV.cotal_tag_operations_tagspace.entry.v1", maxMessageSize: 262_144, maxPayload: 1_048_576 };
+  assert.ok(tagRecordFits(limits, bytes(full).byteLength, 300), "this actual head fits one record");
+  const [id, entry] = entryOf(count + 1);
+  assert.ok(refused({ ...full, cut: { ...full.cut, personReadForbids: { ...personReadForbids, [id]: entry } } }), "one person forbid past its own count is refused");
+}
+
 function revisionBound() {
   const rule = ruleFor(1), id = hex(5), edge = `1${"0".repeat(19)}`, over = `1${"0".repeat(20)}`, bound = /policy-head: .*at most 20 digits/;
   const at = (revision: string, intents: Record<string, unknown> = {}) => cutHead({ ...emptyCut, intents }, { policy: { v: 1, revision, assignments: [] } });
@@ -895,11 +931,12 @@ for (const [name, run] of [
   ["G1 a genesis head carrying owners or cut is refused", genesis],
   ["No shipped module imports the builders or the fence reads, and only the fence reads, the cut request checks, the cut authority and the standing read the new fields", dormancy],
   ["The head at every count cap with 4096-character channels fits one record, and one step past a bound is refused", sizeBound],
+  ["The person forbid table decodes at its own count cap beside all cuts and refuses one more", personForbidTableBound],
   ["The widest parsed cut and end rows fit the started-head projection", widestRows],
   ["Cut records and builders refuse a policy revision of more than 20 digits", revisionBound],
   ["The one revision helper raises known pairs, beyond 2^53, and refuses a malformed revision", revisionHelper],
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 31) suite.check(`cell count: ran ${total}, expected 31`, false);
+if (total !== 32) suite.check(`cell count: ran ${total}, expected 32`, false);
 suite.finish();

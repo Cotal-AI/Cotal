@@ -43,6 +43,7 @@ import {
   spaceIssuer,
 } from "./store.js";
 import { authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
+import type { startLocalPolicyService } from "./local-policy-service.js";
 import {
   type AuthAuthorityPlane,
   type AuthServiceRuntimeOptions,
@@ -67,6 +68,7 @@ interface AuthDaemonLifecycle extends AuthServiceRuntimeOptions {
   readonly onReady: () => void | Promise<void>;
   readonly onClosed: () => void | Promise<void>;
   readonly quiet?: true;
+  readonly localPolicy?: Omit<Parameters<typeof startLocalPolicyService>[0], "stateDir" | "assertServing">;
 }
 
 /** Run the auth service. Flags: `--space` (required), `--server` (broker URL, required), `--port`
@@ -85,6 +87,8 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
   const interactiveManagerSelection = runtimeSelection(options);
   const lifecycle = "root" in options ? options : undefined;
   const { space, spaces, server, port, publicFace, serviceEndpoints, admitServiceRequests, registry: registryEnabled, calloutOnly, calloutLimits: limits } = authServiceConfiguration(args);
+  if (lifecycle?.localPolicy !== undefined && (store !== undefined || spaces !== undefined || calloutOnly))
+    throw new Error("local policy requires the primary self-hosted auth service");
   if (calloutOnly && (options.registry !== undefined || options.registryCredentialTtlSeconds !== undefined))
     throw new Error("auth-service: a callout-only replica cannot host a registry");
   const registry = options.registry ?? (registryEnabled ? await extensionRegistry.load<RegistryService>("registry-service", "builtin") : undefined);
@@ -130,6 +134,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     identityRoot: root,
     secrets,
     hostedStore: store !== undefined,
+    ...(lifecycle?.localPolicy !== undefined ? { localPolicy: lifecycle.localPolicy } : {}),
     ...(publicFace !== undefined ? { publicFace } : {}),
     ...(endpoints.option !== undefined ? { serviceEndpoints: endpoints.option } : {}),
     // The CLI composition's local manager is this workspace root's persisted instance, re-read per
@@ -539,6 +544,7 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   hostedStore: boolean;
   publicFace?: PublicFaceInput;
   localManager: () => ManagerInstanceIdentity | undefined;
+  localPolicy?: AuthDaemonLifecycle["localPolicy"];
   /** Present only for a hosted context: the assigned account the loaded data account must match. */
   context?: HostedContextKey;
   /** Present only for a hosted platform composition: builds the platform control door. */
@@ -574,6 +580,19 @@ function drainingCallout(
     calloutDrained = true;
     return flushing();
   };
+}
+
+async function openLocalPolicy(o: AuthContextOptions, account: string, nc: NatsConnection, plane: AuthAuthorityPlane) {
+  if (o.localPolicy !== undefined) {
+    if (o.hostedStore || o.localPolicy.account !== account || o.localPolicy.space !== o.space)
+      throw new Error("local policy placement does not match the auth service");
+    const calloutConnection = nc;
+    const { startLocalPolicyService } = await import("./local-policy-service.js");
+    return await startLocalPolicyService({ ...o.localPolicy, stateDir: o.dir, assertServing: () => {
+      plane.assertServing();
+      if (calloutConnection.isClosed() || calloutConnection.isDraining()) throw new Error("local auth authority is unavailable");
+    } });
+  }
 }
 
 async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
@@ -637,6 +656,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;
   let publicHttp: ReturnType<typeof createServer> | undefined;
+  let localPolicy: Awaited<ReturnType<typeof startLocalPolicyService>> | undefined;
   try {
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
@@ -665,6 +685,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // The subscription must be ON the broker before readiness is signaled — an `up` that recorded a
     // usable user mesh while the SUB was still in flight would intermittently deny first connects.
     await nc.flush();
+    localPolicy = await openLocalPolicy(o, keys.dataAccount.pub, nc, plane);
 
     // ---- Plane 1: the exchange + JWKS, loopback HTTP ----
     const bridgeIdp = { issuer: idp.issuer, audience: idp.audience, key: pinnedJwksResolver(idp.jwksUri) };
@@ -805,7 +826,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       if (state === "ready") state = "draining";
       const flight = (async () => {
         const admissionFlight = closeAdmission ??= (async () => {
-          await Promise.all([closeServer(http), closeServer(publicHttp)]);
+          await Promise.all([closeServer(http), closeServer(publicHttp), localPolicy?.close()]);
           await reader?.client.then((c) => c.close(), () => {});
         })();
         const [admission] = await Promise.allSettled([admissionFlight, drainCallout()]);
@@ -971,6 +992,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
      *  leave the claim row as the failed close left it. */
     const abandon = async (): Promise<void> => {
       for (const srv of [http, publicHttp]) if (srv?.listening) { srv.closeAllConnections(); srv.close(); }
+      await localPolicy?.close().catch(() => {});
       await owned.closeRemaining().catch(() => {});
       owned.complete();
     };
@@ -979,6 +1001,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // A failed start releases only what THIS context acquired, in reverse order.
     await closeServer(publicHttp).catch(() => {});
     await closeServer(http).catch(() => {});
+    await localPolicy?.close().catch(() => {});
     await nc?.close().catch(() => {});
     await plane.close().catch((r: unknown) => log(r instanceof Error ? r.message : String(r)));
     throw e;

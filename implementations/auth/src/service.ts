@@ -1183,7 +1183,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       refuseIfFenced();
       return await serveIssuanceGateKv(authKv, space, { endpoint, instanceId }).observe();
     },
-    fenced,
+    fenced, assertServing: refuseIfFenced,
     ...(serviceHost !== undefined ? { serviceEndpointHost: serviceHost.handle } : {}),
     ...(serviceHost && opts.serviceEndpoints?.admitRequests === true ? { admitServiceRequest: serviceRequestAdmission({
       registry, reader: () => reader.current(), engine: serviceHost, issuer, dir: opts.dir, assertOpen: refuseIfFenced,

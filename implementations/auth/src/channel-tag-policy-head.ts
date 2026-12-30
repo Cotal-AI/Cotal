@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { isDerivedOwner, isWellFormedUnicode, parseAgentUid } from "@cotal-ai/core";
+import { EpEnvelopeError, isDerivedOwner, isWellFormedUnicode, parseAgentUid } from "@cotal-ai/core";
 import type { AccessRule } from "./access-evaluator.js";
 import { parseRule } from "./access-records.js";
+import { assertLiteralReadTarget, type PersonReadForbid } from "./access-rule-record.js";
 import { isTagPolicyRevision } from "./channel-tag-input.js";
 import type { RegistrationHead } from "./channel-tag-store.js";
 import { parsePolicyLifecycleRun, type PolicyLifecycleRun } from "./policy-lifecycle-run.js";
@@ -12,7 +13,7 @@ import {
   type PolicyEntity, type PolicyObligation, type PolicyPlanDocument,
 } from "./policy-change-document.js";
 
-export const POLICY_HEAD_CAPS = { rules: 8, receipts: 8, reservations: 8, intents: 8, cuts: 64, owners: 16 } as const;
+export const POLICY_HEAD_CAPS = { rules: 8, personReadForbids: 8, receipts: 8, reservations: 8, intents: 8, cuts: 64, owners: 16 } as const;
 export const KEPT_FINISHED_ENDS = 8;
 export const MAX_REVISION_DIGITS = 20;
 // An abandoned attempt must not block a membership end indefinitely.
@@ -20,6 +21,11 @@ const MAX_ATTEMPT_MS = 3_600_000;
 
 type CutAudit = { v: 1; seq: number; op: "write"; writer: PolicyEntity; at: number; before: null; after: AccessRule };
 type CutRule = { rule: AccessRule; audit: CutAudit };
+type PersonForbidEntry = {
+  rule: PersonReadForbid;
+  audit: { v: 1; seq: number; op: "write"; writer: "local operator"; at: number; before: null; after: PersonReadForbid };
+  removal?: { v: 1; seq: number; op: "remove"; writer: "local operator"; at: number; before: PersonReadForbid; after: null };
+};
 type CutReceipt = {
   v: 1; caller: PolicyEntity; requestId: string; inputDigest: string; target: string; ruleId: string; revision: string;
   changed: boolean; affected: number; at: number;
@@ -37,6 +43,7 @@ export type PolicyChangeEntry = {
 export type PolicyHeadState = {
   forbidWrite?: true; started?: true;
   rules: Record<string, CutRule>;
+  personReadForbids?: Record<string, PersonForbidEntry>;
   receipts: Record<string, CutReceipt>;
   reservations: Record<string, Reservation>;
   intents: Record<string, Intent>;
@@ -113,6 +120,36 @@ function parseAudit(value: unknown): CutAudit {
 function parseRuleEntry(value: unknown): CutRule {
   const row = exact(value, ["rule", "audit"]), rule = cutRule(row.rule), audit = parseAudit(row.audit);
   return isDeepStrictEqual(rule, audit.after) ? { rule, audit } : fail("audit names another rule");
+}
+
+function personReadForbid(value: unknown): PersonReadForbid {
+  const row = exact(value, ["v", "id", "who", "action", "which", "effect", "createdAt"]);
+  const who = exact(row.who, ["kind", "id"]), which = exact(row.which, ["kind", "id"]);
+  if (row.v !== 1 || row.action !== "read" || row.effect !== "may-not" || who.kind !== "person" || which.kind !== "channel"
+    || typeof who.id !== "string" || typeof which.id !== "string") return fail("a local forbid names one person and channel");
+  assertLiteralReadTarget(who.id, which.id);
+  const id = text(row.id, ID32, "id");
+  if (id.length !== 32) return fail("id is malformed");
+  const parsed: PersonReadForbid = { v: 1, id, who: { kind: "person", id: who.id }, action: "read",
+    which: { kind: "channel", id: which.id }, effect: "may-not", createdAt: positive(row.createdAt, "createdAt") };
+  return isDeepStrictEqual(parsed, value) ? parsed : fail("a local forbid is not a closed record");
+}
+
+function parsePersonForbidEntry(value: unknown): PersonForbidEntry {
+  const row = exact(value, ["rule", "audit"], ["removal"]), rule = personReadForbid(row.rule);
+  const audit = exact(row.audit, ["v", "seq", "op", "writer", "at", "before", "after"]);
+  if (audit.v !== 1 || audit.op !== "write" || audit.writer !== "local operator" || audit.before !== null
+    || !isDeepStrictEqual(rule, audit.after) || audit.at !== rule.createdAt) return fail("audit does not match the local forbid");
+  const seq = positive(audit.seq, "seq");
+  const entry: PersonForbidEntry = { rule, audit: { v: 1, seq, op: "write", writer: audit.writer, at: rule.createdAt, before: null, after: rule } };
+  if (Object.hasOwn(row, "removal")) {
+    const removal = exact(row.removal, ["v", "seq", "op", "writer", "at", "before", "after"]);
+    const removedSeq = positive(removal.seq, "seq");
+    if (removal.v !== 1 || removal.op !== "remove" || removal.writer !== "local operator" || removal.after !== null
+      || removedSeq <= seq || !isDeepStrictEqual(rule, removal.before)) return fail("removal audit does not match the local forbid");
+    entry.removal = { v: 1, seq: removedSeq, op: "remove", writer: removal.writer, at: positive(removal.at, "at"), before: rule, after: null };
+  }
+  return entry;
 }
 
 function parseReceipt(value: unknown): CutReceipt {
@@ -193,7 +230,7 @@ function uniqueAttempts(reservations: Record<string, Reservation>, intents: Reco
 }
 
 function parseState(value: unknown): PolicyHeadState {
-  const row = exact(value, ["rules", "receipts", "reservations", "intents", "changes"], ["forbidWrite", "started"]);
+  const row = exact(value, ["rules", "receipts", "reservations", "intents", "changes"], ["forbidWrite", "started", "personReadForbids"]);
   for (const name of ["forbidWrite", "started"]) if (Object.hasOwn(row, name) && row[name] !== true) return fail(`${name} is malformed`);
   const state = {
     ...(row.forbidWrite === true ? { forbidWrite: true as const } : {}), ...(row.started === true ? { started: true as const } : {}),
@@ -204,7 +241,12 @@ function parseState(value: unknown): PolicyHeadState {
     changes: table(row.changes, POLICY_HEAD_CAPS.cuts, (key, entry) => { const id = key.startsWith("policychange.") ? key.slice("policychange.".length) : ""; text(id, ID32, "change key"); return parseChangeEntry(entry); }, isCut),
   };
   uniqueAttempts(state.reservations, state.intents);
-  return state;
+  if (!Object.hasOwn(row, "personReadForbids")) return state;
+  const personReadForbids = table(row.personReadForbids, POLICY_HEAD_CAPS.personReadForbids, (key, entry) => {
+    const parsed = parsePersonForbidEntry(entry);
+    return parsed.rule.id === key && !Object.hasOwn(state.rules, key) ? parsed : fail("person forbid key mismatch or shared rule ID");
+  });
+  return { ...state, personReadForbids };
 }
 
 function parseOwners(value: unknown): Record<string, true> {
@@ -312,6 +354,32 @@ function cutCommitTransition(previous: RegistrationHead, next: RegistrationHead,
     && policyRevisionOnly(previous, next);
 }
 
+function recordedMember(head: RegistrationHead, person: string): boolean {
+  const key = ownerKey(person), interval = head.members[key];
+  return Object.hasOwn(head.members, key) && (interval === null || typeof interval === "string" && interval.length > 0 && isWellFormedUnicode(interval));
+}
+
+function personForbidIdFree(state: PolicyHeadState, id: string): boolean {
+  return !Object.hasOwn(state.personReadForbids ?? {}, id) && !Object.hasOwn(state.rules, id)
+    && held(state.reservations, reservationKey(id)) === undefined && held(state.intents, intentKey(id)) === undefined
+    && held(state.changes, changeKey(id)) === undefined;
+}
+
+function activePersonForbid(rules: PolicyHeadState["personReadForbids"], person: string, channel: string): PersonForbidEntry | undefined {
+  return Object.values(rules ?? {}).find(entry => entry.removal === undefined && entry.rule.who.id === person && entry.rule.which.id === channel);
+}
+
+function personForbidTransition(previous: RegistrationHead, next: RegistrationHead, before: PolicyHeadState, after: PolicyHeadState): boolean {
+  const oldRules = before.personReadForbids ?? {}, newRules = after.personReadForbids ?? {};
+  const key = oneChangedKey(oldRules, newRules);
+  if (key === undefined || !before.forbidWrite || !equalExcept(before, after, ["personReadForbids"]) || !policyRevisionOnly(previous, next)) return false;
+  const entry = newRules[key], old = oldRules[key], seq = (previous.auditSeq ?? 0) + 1;
+  if (entry === undefined || next.auditSeq !== seq) return false;
+  if (old !== undefined) return old.removal === undefined && entry.removal?.seq === seq && isDeepStrictEqual({ ...old, removal: entry.removal }, entry);
+  return entry.removal === undefined && entry.audit.seq === seq && personForbidIdFree(before, key)
+    && recordedMember(previous, entry.rule.who.id) && activePersonForbid(oldRules, entry.rule.who.id, entry.rule.which.id) === undefined;
+}
+
 function endCommitTransition(previous: RegistrationHead, next: RegistrationHead, before: PolicyHeadState, after: PolicyHeadState): boolean {
   const change = addedKey(before.changes, after.changes), intentKeyChanged = oneChangedKey(before.intents, after.intents);
   if (change === undefined || intentKeyChanged === undefined || after.intents[intentKeyChanged] !== undefined) return false;
@@ -372,6 +440,7 @@ export function policyTransition(previous: RegistrationHead, next: RegistrationH
     if (marks) return !membersChanged && !auditChanged ? "policy" : undefined;
     if (!raised) return undefined;
     if (!membersChanged && cutCommitTransition(previous, next, before, after)) return "policy";
+    if (!membersChanged && personForbidTransition(previous, next, before, after)) return "policy";
     return !auditChanged && endCommitTransition(previous, next, before, after) ? "end" : undefined;
   } catch { return undefined; }
 }
@@ -390,6 +459,36 @@ function withState(head: RegistrationHead, state: PolicyHeadState, raise: boolea
   const next: RegistrationHead & { policy?: unknown } = { ...head, ...patch, cut: parseState(state) };
   if (raise) next.policy = { ...policyOf(head), revision: nextPolicyRevision(policyOf(head).revision) };
   return { status: "next", head: next, documents };
+}
+
+export function personReadForbidden(head: RegistrationHead, person: string, channel: string): boolean {
+  return activePersonForbid(stateOf(head).personReadForbids, person, channel) !== undefined;
+}
+
+export function commitPersonReadForbid(head: RegistrationHead, input: PersonReadForbid, expectedRevision: string): Built {
+  const state = stateOf(head), rule = personReadForbid(input);
+  if (!state.forbidWrite) throw new EpEnvelopeError("failed-precondition", "the space's forbid-write marker is unset");
+  if (!recordedMember(head, rule.who.id)) throw new EpEnvelopeError("failed-precondition", "the target has no readable space membership binding");
+  if (policyOf(head).revision !== expectedRevision) return { status: "restart" };
+  if (activePersonForbid(state.personReadForbids, rule.who.id, rule.which.id)) return { status: "unchanged" };
+  if (!personForbidIdFree(state, rule.id)) return { status: "no-commit" };
+  if (Object.keys(state.personReadForbids ?? {}).length >= POLICY_HEAD_CAPS.personReadForbids) return { status: "full" };
+  const auditSeq = (head.auditSeq ?? 0) + 1;
+  const entry: PersonForbidEntry = { rule, audit: { v: 1, seq: auditSeq, op: "write", writer: "local operator", at: rule.createdAt, before: null, after: rule } };
+  return withState(head, { ...state, personReadForbids: { ...state.personReadForbids, [rule.id]: entry } }, true, { auditSeq });
+}
+
+export function removePersonReadForbid(head: RegistrationHead, person: string, channel: string, expectedRevision: string, at: number): Built {
+  const state = stateOf(head);
+  assertLiteralReadTarget(person, channel);
+  if (!state.forbidWrite) throw new EpEnvelopeError("failed-precondition", "the space's forbid-write marker is unset");
+  if (policyOf(head).revision !== expectedRevision) return { status: "restart" };
+  const entry = activePersonForbid(state.personReadForbids, person, channel);
+  if (entry === undefined) throw new EpEnvelopeError("not-found", "the person read forbid is not stored");
+  const auditSeq = (head.auditSeq ?? 0) + 1;
+  // Keep the removed entry's audit in its existing slot, even when the table is full.
+  const removal: NonNullable<PersonForbidEntry["removal"]> = { v: 1, seq: auditSeq, op: "remove", writer: "local operator", at, before: entry.rule, after: null };
+  return withState(head, { ...state, personReadForbids: { ...state.personReadForbids, [entry.rule.id]: { ...entry, removal } } }, true, { auditSeq });
 }
 
 /** Reserves one attempt. A reservation authorizes its writer but fences and commits nothing. */
@@ -412,6 +511,7 @@ export function reserveChange(head: RegistrationHead, value: unknown, now: numbe
   const oldIntent = held(state.intents, intentKey(reservation.changeId));
   if (oldIntent !== undefined || stored !== undefined && stored.attempt !== reservation.attempt) return { status: "replay" };
   if (Object.values(state.rules).some(row => row.rule.id === reservation.changeId)
+    || Object.hasOwn(state.personReadForbids ?? {}, reservation.changeId)
     || Object.values(state.receipts).some(row => row.ruleId === reservation.changeId)
     || held(state.changes, changeKey(reservation.changeId)) !== undefined) return { status: "replay" };
   if (stored !== undefined) {

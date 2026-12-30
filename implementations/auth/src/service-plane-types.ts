@@ -141,6 +141,7 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
    *  kept minting would look healthy while a successor reclaims its scanners). Never resolves on a
    *  clean close. */
   fenced: Promise<string>;
+  assertServing(): void;
   /** Present only with `serviceEndpoints`: the in-process service endpoint host (decide, revoke, the
    *  create-only name binding and the operation and proposal reads). Trusted embedder only: the
    *  caller must authenticate the granter it passes. */
