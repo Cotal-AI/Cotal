@@ -19,7 +19,7 @@
 
 import { Journal, RunClock } from "../src/journal.js";
 import { KeyScope, programHashOf, stepKeyString } from "../src/keys.js";
-import { ENGINE_LANGUAGE_VERSION, WALKER_LANGUAGE_VERSION, resolvePins, type RunPins } from "../src/pins.js";
+import { ENGINE_LANGUAGE_VERSION, MANAGED_PARTICIPATION_VERSION, WALKER_LANGUAGE_VERSION, resolvePins, type RunPins } from "../src/pins.js";
 import { EngineUnavailable, InterpreterDefect, RuntimeFault, RunDivergence } from "../src/errors.js";
 import { Cancelled, EffectError, EffectRefused, type EffectContext, type EffectHandler } from "../src/effects.js";
 import type { JournalEntry, JournalStore } from "../src/journal.js";
@@ -2787,6 +2787,10 @@ let n = 1;
   {
     const first = await runWorker(SOURCE, MODULE, { handler: { module: SIM_HANDLER, config: SCRIPT }, file: "boundary.cotal" }).done;
     ok("the request crosses in: source, module, handler module and config", first.ok === true, JSON.stringify(first).slice(0, 140));
+    const managed = await runWorker(SOURCE, MODULE, {
+      handler: { module: SIM_HANDLER, config: SCRIPT }, compiledVersion: MANAGED_PARTICIPATION_VERSION,
+    }).done;
+    ok("the thread honors an explicit managed language version", managed.ok && managed.pins.languageVersion === MANAGED_PARTICIPATION_VERSION);
     const recorded = first as Extract<typeof first, { ok: true }>;
     const again = await runWorker(SOURCE, MODULE, { pins: recorded.pins, entries: recorded.entries, file: "boundary.cotal" }).done;
     ok("and so do the optional fields a resume adds: file, pins, entries", again.ok === true, JSON.stringify(again).slice(0, 140));
@@ -2969,7 +2973,7 @@ let n = 1;
     // `ready` is the boot handshake the host waits on before it posts a root cancellation; its
     // behaviour is celled by root-cancellation.smoke.ts's worker boot and parked cells.
     const KINDS = ["log", "ready", "result"];
-    const REQUEST_FIELDS = ["ceilings", "cutAt", "effectCeiling", "entries", "file", "handler", "module", "pins", "resultBytes", "runId", "seed", "source", "stepBudget"];
+    const REQUEST_FIELDS = ["ceilings", "compiledVersion", "cutAt", "effectCeiling", "entries", "file", "handler", "module", "pins", "resultBytes", "runId", "seed", "source", "stepBudget"];
     const WORKER_DATA = ["bridge", "hostPackageVersion", "request", "stop"];
     const posted = [...new Set([...entrySrc.matchAll(/postMessage\(\{\s*kind: "(\w+)"/g)].map((m) => m[1] as string))].sort();
     ok(`the thread posts exactly the ${KINDS.length} message kinds this table cells`, JSON.stringify(posted) === JSON.stringify(KINDS), { declared: KINDS, found: posted });
