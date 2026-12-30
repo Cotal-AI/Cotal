@@ -1,0 +1,2 @@
+# The agents of a Manager sleep, it moves to a new version, and they wake.
+smoke:update-rest
