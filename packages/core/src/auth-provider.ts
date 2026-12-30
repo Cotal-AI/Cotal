@@ -538,6 +538,9 @@ export interface AuthProvider extends Extension {
      *  logical instance id; a foreground spawn passes `foreground`. A remote-manager row is written
      *  only by the auth service's enrollment, never through this method. */
     custody: Exclude<ManagedGrantCustody, { kind: "remote-manager" }>;
+    /** The served spawn this grant answers: its caller as the message server checked it, and the request's subject. A local
+     *  Manager passes it, so that an agent it starts can use channel display labels. It widens no other right. */
+    start?: { caller: EpCaller; subject: string };
   }): Promise<{
     actorToken: string;
     sentinelCreds: string;

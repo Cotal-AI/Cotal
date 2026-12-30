@@ -56,9 +56,11 @@ export function assertParentAdmissionCeiling(parent: { owner: string; actor: str
   assertBound("parent admission", parent, ceiling, child, enabled);
 }
 
-/** Use the existing transaction's read: no alias-only edge, and no new proof from an old row. */
+/** Use the existing transaction's read: no alias-only edge, and no new proof from an old row. `startOf` names the start a link
+ *  rests on. Only display labels pass one of their own. */
 export function assertManagedParentContinuity(read: Reader, space: string, edge: ManagedParentEdge, enabled: boolean,
-  assertBound: typeof assertWithinRunDelegation, dir: string, allowUnattested = false): boolean {
+  assertBound: typeof assertWithinRunDelegation, dir: string, allowUnattested = false,
+  startOf: (row: ActorRow) => ManagedParentEdge | undefined = row => row.originalDelegation): boolean {
   const seen = new Set([edge.child.lifecycleUid]);
   let link = edge;
   for (;;) {
@@ -76,11 +78,12 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
       child.originalDelegation?.grantOccurrence === link.grantOccurrence ? ceilingOf(child) : link.ceiling;
     assertBound(link.grantOccurrence, parent, row, { ...link.child, ...grant }, enabled);
     if (isIndependentDelegationRoot(row)) return true;
-    if (!row.originalDelegation) {
+    const start = startOf(row);
+    if (!start) {
       if (allowUnattested) return false;
       return deny("has an unattested ancestor");
     }
-    link = row.originalDelegation;
+    link = start;
   }
 }
 

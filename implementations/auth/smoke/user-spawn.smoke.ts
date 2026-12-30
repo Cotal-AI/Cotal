@@ -716,6 +716,13 @@ try {
   } catch (error) {
     check("local Manager checks current grants on open connections and preserves independent and unsupported paths", false, error);
   }
+  const localTags = "an agent that a signed-in person starts through the local Manager can use channel tags, and one the Manager starts itself cannot";
+  try {
+    const { localAgentTags } = await import("./_local-agent-tags.js");
+    const local = manager;
+    await localAgentTags({ root, store, dir, space: SPACE, servers: SERVER, owner: OWNER, instanceId: loadManagerInstanceIdentity(root, SPACE)!.instanceId }, opts => local.startAgent(opts));
+    check(localTags, true);
+  } catch (error) { check(localTags, false, error); }
   observer = new CotalEndpoint({
     space: SPACE, servers: SERVER, bearer: opCreds.bearer, sentinelCreds: opCreds.sentinelCreds,
     channels: [], consume: false, registerPresence: false, watchPresence: true,
@@ -2340,7 +2347,7 @@ try {
   // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
   // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
   // 174 -> 177: ordinary renewal, refused-view no-movement, and renewed elevated-view coverage.
-  const EXPECTED = endpointCliFocus ? 86 : 180;
+  const EXPECTED = endpointCliFocus ? 87 : 181;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
