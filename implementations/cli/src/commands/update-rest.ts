@@ -2,6 +2,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { CommandFailure, localProcessPath, oneLine, shellPath } from "@cotal-ai/workspace";
 import type { ManagerReply } from "@cotal-ai/workspace/control";
+import { installedConnector } from "../lib/legacy-manager-report.js";
 import { legacyStayLine } from "./update-legacy-cutover.js";
 import { listedAgents, restartStep, uncheckedAgentsLine, type RunningAgent, type StayingManager } from "./update-stay.js";
 
@@ -64,6 +65,15 @@ export interface RestDeps {
   /** Wait until the next question. True when the person ended the wait. */
   readonly pause: (ms: number) => Promise<boolean>;
   readonly out: (line: string) => void;
+  /** Asked before each round of sleep. `blind`: the agents that cannot say whether sleep would end a command in the
+   *  background. A reason ends the rest there. */
+  readonly before?: (blind: readonly string[]) => Promise<string | undefined>;
+}
+
+/** Whether the installed connector of an agent can put it to sleep and reopen its conversation. */
+export async function reopensAfterSleep(name: string): Promise<boolean> {
+  const connector = await installedConnector(name);
+  return connector?.supportsSleep === true && connector.supportsSessionReopen === true;
 }
 
 /** `asleep`: no agent runs on the Manager any more. `older`: the Manager cannot say whether an agent could
@@ -254,6 +264,8 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     }
     told = "";
     const blind = free.filter((answer) => answer.blind).map(({ name }) => name);
+    const kept = await deps.before?.(blind);
+    if (kept !== undefined) return { kind: "busy", holders: [{ reason: kept, since: Date.now() }] };
     if (!blindTold) {
       if (blind.length > 0) deps.out(`The update cannot see whether ${named(blind)} ${blind.length > 1 ? "run" : "runs"} a command in the background. Such a command ends when the agent goes to sleep.`);
       if (!runs) deps.out("The update cannot see whether a workflow run is in progress there. A step that asks a sleeping agent fails.");

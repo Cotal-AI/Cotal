@@ -32,6 +32,10 @@
       "types": "./dist/commands/update.d.ts",
       "import": "./dist/commands/update.js"
     },
+    "./update-rest": {
+      "types": "./dist/commands/update-rest.d.ts",
+      "import": "./dist/commands/update-rest.js"
+    },
     "./self-exec": {
       "types": "./dist/lib/self-exec.d.ts",
       "import": "./dist/lib/self-exec.js"

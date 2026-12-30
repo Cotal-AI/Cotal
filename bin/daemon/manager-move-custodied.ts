@@ -4,12 +4,14 @@ import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fetchIdpJwt, loadIdpSession } from "@cotal-ai/auth";
 import { verifyGlobalEntry } from "@cotal-ai/cli/update";
+import { reopensAfterSleep } from "@cotal-ai/cli/update-rest";
 import { findMesh, logicalExecutionEntry, seatRecordPath } from "@cotal-ai/workspace";
 import { selectExecutionProgram } from "../cotal.js";
 import { linuxManagerHost } from "./manager-host-linux.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import type { Live } from "./manager.js";
 import type { MoverDeps, QuietPeriod } from "./manager-move.js";
+import { hostedAsker, type AgentRest } from "./manager-rest.js";
 import { clearMoveNote, pruneMoveNote } from "./manager-move-note.js";
 import { ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
 import { GenerationRefusalError, type HostedGenerationWork } from "./manager-children.js";
@@ -35,7 +37,7 @@ type Eligibility =
   | { kind: "ready"; seatUids: string[]; workflowsActive: boolean }
   | { kind: "workflow-effect-in-flight" }
   | { kind: "transition-workflow-active" }
-  | { kind: "outside-custody" }
+  | { kind: "outside-custody"; seatUids: string[] }
   | { kind: "defer" };
 
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -59,6 +61,12 @@ export async function probeReplacementManagerBoot(home: string, version: string,
   await fetchIdpJwt(entry.userAuth.idp.url, session.token);
   if (process.platform === "linux") await linuxManagerHost.assertAvailable();
 }
+
+/** What a move takes from this computer: the trial start of the replacement, and the way to put agents to sleep. */
+export const hostedMovePorts = (home: string, version: string): Pick<MoverDeps, "probeReplacementBoot" | "rest"> => ({
+  probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
+  rest: { ask: hostedAsker(home), reopens: reopensAfterSleep },
+});
 
 /** Whether on-disk seat records block a custodied move. Live, ended, and durable asleep seats do not block; waking or unreadable records do. */
 export function readBlockingCustodiedSleepers(root: string, space: string): BlockingSleepers {
@@ -122,7 +130,7 @@ async function readCustodiedEligibility(
       return { kind: "ready", seatUids: [], workflowsActive: work.workflowsActive };
     }
     if (data.custody === "legacy" || agents.some(a => a.defaultAction !== "release-custody")) {
-      return { kind: "outside-custody" };
+      return { kind: "outside-custody", seatUids: agents.map(({ lifecycleUid }) => lifecycleUid) };
     }
     if (data.custody !== "custodied") return { kind: "defer" };
     if (sleepers !== "none" || impact.lifecycleInFlight !== STATUS_READ || PENDING_WORK.some(field => impact[field] !== 0)) {
@@ -180,7 +188,8 @@ type MoveBlock = {
   reason: string;
 };
 
-async function runCustodiedPreflight(d: MoverDeps, space: string): Promise<MoveBlock | undefined> {
+/** What would keep the replacement from starting, checked while the old Manager still answers. */
+export async function runCustodiedPreflight(d: MoverDeps, space: string): Promise<MoveBlock | undefined> {
   let stage: keyof typeof PREFLIGHT_FAILURE = "installed version check";
   try {
     if (await d.mismatch()) return { stage, reason: "The connectors do not match the installed version." };
@@ -302,6 +311,7 @@ export function createCustodiedMover(
   d: MoverDeps,
   clock: () => number,
   makeQuiet: () => QuietPeriod,
+  rest?: AgentRest,
 ) {
   const reportedOutside = new WeakSet<ManagerChild>();
   const reportedTransitionWorkflow = new WeakSet<ManagerChild>();
@@ -319,7 +329,7 @@ export function createCustodiedMover(
     const state = await readCustodiedEligibility(d, l, child, space, instance);
     if (l.child !== child) return;
     const now = clock();
-    const ineligible = state.kind === "outside-custody" || state.kind === "transition-workflow-active";
+    const ineligible = state.kind === "outside-custody" && !d.rest || state.kind === "transition-workflow-active";
     pruneMoveNote(l, d.notify, now, ineligible ? "none" : "custodied");
     if (state.kind === "outside-custody") {
       l.quiet = undefined;
@@ -328,6 +338,7 @@ export function createCustodiedMover(
         reportedOutside.add(child);
         console.log(`machine daemon: hosted Manager for ${space} holds seats outside custody; leaving it running`);
       }
+      rest?.begin(l, child, state.seatUids, current);
       return;
     }
     if (state.kind === "transition-workflow-active") {
@@ -365,10 +376,12 @@ export function createCustodiedMover(
     }
     if (l.quietAt !== undefined && now - l.quietAt > QUIET_GAP_MS) l.quiet = undefined;
     l.quietAt = now;
-    const ready = (l.quiet ??= makeQuiet()).observe(state.kind === "ready", now);
+    const quiet = (l.quiet ??= makeQuiet()).observe(state.kind === "ready", now);
+    const ready = quiet || state.kind === "ready" && rest?.asleep(l, child) === true;
     if (!current() || !ready || state.kind !== "ready" || now < (l.moveRetryAt ?? 0)) return;
     clearMoveNote(l, d.notify);
     l.quiet = undefined;
+    rest?.trying(l, child);
     const blocked = await runCustodiedPreflight(d, space);
     if (blocked) {
       await disarmWorkflow(child);

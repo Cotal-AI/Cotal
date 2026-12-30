@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild, type ManagerControl } from "./manager-unit.js";
 import { mayLaunch } from "./hosting.js";
 import { accessUnconfirmed, beforeLaunch, childIsLive, endHostedStart, hostedManagerStatus, nothingLaunched, ownStart, startWaitingHost, takeBackUnlaunched } from "./manager-status.js";
-import { probeReplacementManagerBoot } from "./manager-move-custodied.js";
+import { hostedMovePorts } from "./manager-move-custodied.js";
 import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
@@ -841,7 +841,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const idleMover = createIdleMover({ version, enabled: independentUnits !== undefined, closed: () => closed, held: () => generationPending, probe, generationCall, attempts: generationAttempts, retries, resume: resumeGenerationActivity,
     stop: stopChild, stopCooperative: stopChildCooperative, launch: l => launch(l), failed: (l, error) => launchFailed(l, error), schedule: l => schedule(l), refresh, notify, root: space => daemonManagerRoot(space, home), intent: space => daemonManagerIntentFile(space, home),
-    mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space), probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
+    mismatch: () => repairMismatch(), prerequisites: space => movePrerequisites(home, writer, space), ...hostedMovePorts(home, version),
     reason: error => plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the replacement could not be prepared").slice(0, 1500) });
   const observe = (l: Live) => {
     if (l.healthTimer) { clearTimeout(l.healthTimer); l.healthTimer = undefined; }
@@ -875,7 +875,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
                 if (prevState !== "unreadable") notify();
               }
             }
-            if (current()) await idleMover(l, child, current);
+            await idleMover(l, child, current);
             if (!readable()) return;
             await observeConnection(l, child, readable, describeLoss, refresh, notify);
           }
