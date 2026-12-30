@@ -8,25 +8,28 @@ import {
   changeKey, finished, intentKey, personForbidStep, policyHeadDocuments, policyTransition, recordedMember, waitSnapshot, type Built,
 } from "./channel-tag-policy-head.js";
 import type { RegistrationHead } from "./channel-tag-store.js";
-import { parsePolicyChangeDocument, policyDocumentLocator, policyDocumentName, readPolicyChangeDocument, readPolicyPlanDocument, type CutWaits, type PolicyChangeDocument } from "./policy-change-document.js";
+import { policyDocumentLocator, policyDocumentName, readPolicyChangeDocument, readPolicyPlanDocument,
+  type CutWaits, type PolicyChangeDocument, type PolicyDocumentBytes } from "./policy-change-document.js";
+import { isPolicyPiece, withPolicyPieceRoom } from "./policy-document-pieces.js";
+import { readPolicyInputs } from "./policy-input-document.js";
 import { cutRuleDigest, readPolicyRecord, receiptKey } from "./policy-records.js";
 import type { PolicyStores } from "./policy-store-broker.js";
 
 export type PolicyHeadStore = Readonly<{ log: LogBinding; policy: PolicyStores }>;
 export type PolicyPosition = { readonly incarnation: string; readonly sequence: number };
-export type PolicyWriteBuild<T = undefined> = (head: RegistrationHead, documents: Readonly<Record<string, Uint8Array>>, observation: T) => Built;
+export type PolicyWriteBuild<T = undefined> = (head: RegistrationHead, documents: PolicyDocumentBytes, observation: T) => Built;
 export type PolicyWriteReads = (head: RegistrationHead) => readonly string[];
 export type PolicyWriteResult = Exclude<Built, { status: "next" }> | { status: "landed"; head: RegistrationHead; position: PolicyPosition }
   | { status: "unproved" | "moved" | "unknown" | "unavailable" | "full" }
   | { status: "unobserved"; cause: unknown };
-export type PolicyRead = { status: "read"; head: RegistrationHead; position: PolicyPosition; documents: Readonly<Record<string, Uint8Array>>; points: Readonly<RequestLogHistory["points"]> }
+export type PolicyRead = { status: "read"; head: RegistrationHead; position: PolicyPosition; documents: PolicyDocumentBytes; points: Readonly<RequestLogHistory["points"]> }
   | { status: "unavailable" };
 
 const position = (store: PolicyHeadStore, history: RequestLogHistory): PolicyPosition => ({
   incarnation: store.log.placement.incarnation, sequence: history.snapshot?.revision ?? 0,
 });
 
-async function readNamed(store: PolicyHeadStore, names: readonly string[]): Promise<Readonly<Record<string, Uint8Array>> | "unavailable"> {
+async function readNamed(store: PolicyHeadStore, names: readonly string[]): Promise<PolicyDocumentBytes | "unavailable"> {
   const found = await store.policy.readDocuments([...new Set(names)]);
   return found.status === "read" ? found.documents : "unavailable";
 }
@@ -34,19 +37,6 @@ async function readNamed(store: PolicyHeadStore, names: readonly string[]): Prom
 function newNames(previous: RegistrationHead, next: RegistrationHead): string[] {
   const held = new Set(policyHeadDocuments(previous));
   return policyHeadDocuments(next).filter(name => !held.has(name));
-}
-
-function newInputNames(previous: RegistrationHead, built: Extract<Built, { status: "next" }>): string[] {
-  const previousChanges = new Set(Object.keys(previous.cut?.changes ?? {})), names: string[] = [];
-  const before = previous.cut?.records, after = built.head.cut?.records;
-  const recordName = after && !isDeepStrictEqual(before, after) ? policyDocumentName(after.changeId, after.document) : undefined;
-  for (const [name, bytes] of Object.entries(built.documents)) {
-    if (name === recordName) continue;
-    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    const document = parsePolicyChangeDocument(value), input = document.inputs;
-    if (input !== undefined && !previousChanges.has(`policychange.${document.changeId}`)) names.push(policyDocumentName(document.changeId, input));
-  }
-  return names;
 }
 
 function orderedWaits(waits: CutWaits) {
@@ -57,7 +47,7 @@ function orderedWaits(waits: CutWaits) {
   };
 }
 
-function cutWaitsMatch(store: PolicyHeadStore, previous: RegistrationHead, document: PolicyChangeDocument, priorDocuments: Readonly<Record<string, Uint8Array>>): boolean {
+function cutWaitsMatch(store: PolicyHeadStore, previous: RegistrationHead, document: PolicyChangeDocument, priorDocuments: PolicyDocumentBytes): boolean {
   if (document.kind !== "cut") return false;
   const open: PolicyChangeDocument[] = [];
   for (const [key, entry] of Object.entries(previous.cut?.changes ?? {})) {
@@ -70,7 +60,7 @@ function cutWaitsMatch(store: PolicyHeadStore, previous: RegistrationHead, docum
   return isDeepStrictEqual(orderedWaits(document.waits), orderedWaits(waitSnapshot([...open, document])));
 }
 
-function recordMatchesHeads(previous: RegistrationHead, next: RegistrationHead, documents: Readonly<Record<string, Uint8Array>>): boolean {
+function recordMatchesHeads(previous: RegistrationHead, next: RegistrationHead, documents: PolicyDocumentBytes): boolean {
   const before = previous.cut?.records, after = next.cut?.records;
   if (!after || isDeepStrictEqual(before, after)) return true;
   try {
@@ -96,11 +86,11 @@ function recordMatchesHeads(previous: RegistrationHead, next: RegistrationHead, 
 
 /** Reads skip a closed change, so an entry says that it is closed only when its document is finished. The transition check holds an entry whose bytes stay the same. */
 function openMatchesDocuments(store: PolicyHeadStore, previous: RegistrationHead, next: RegistrationHead,
-  documents: Readonly<Record<string, Uint8Array>>, priorDocuments: Readonly<Record<string, Uint8Array>>): boolean {
+  documents: PolicyDocumentBytes, priorDocuments: PolicyDocumentBytes, inputs: string[]): boolean {
   if (!recordMatchesHeads(previous, next, documents)) return false;
   for (const [key, intent] of Object.entries(next.cut?.intents ?? {})) {
     if (intent.kind !== "cut" || isDeepStrictEqual(previous.cut?.intents[key], intent)) continue;
-    const plan = readPolicyPlanDocument({ ...priorDocuments, ...documents }, intent.plan, { space: next.space,
+    const plan = readPolicyPlanDocument(withPolicyPieceRoom({ ...priorDocuments, ...documents }, store.policy.pieceRoom), intent.plan, { space: next.space,
       incarnation: store.log.placement.incarnation, changeId: intent.changeId, kind: "cut", revision: intent.base });
     if (plan.status !== "read" || plan.document.kind !== "cut" || cutRuleDigest(plan.document.rule) !== intent.rule) return false;
   }
@@ -110,6 +100,7 @@ function openMatchesDocuments(store: PolicyHeadStore, previous: RegistrationHead
       changeId: key.slice("policychange.".length), kind: entry.kind, revision: entry.revision });
     if (read.status !== "read" || entry.open === finished(read.document)) return false;
     const document = read.document;
+    if (document.inputs && !previous.cut?.changes[key]) inputs.push(policyDocumentName(document.changeId, document.inputs));
     if (document.kind === "cut") {
       const old = previous.cut?.changes[key];
       if (!old) return cutWaitsMatch(store, previous, document, priorDocuments);
@@ -125,27 +116,38 @@ function openMatchesDocuments(store: PolicyHeadStore, previous: RegistrationHead
   });
 }
 
-async function proveBuiltDocuments(store: PolicyHeadStore, previous: RegistrationHead, built: Extract<Built, { status: "next" }>, priorDocuments: Readonly<Record<string, Uint8Array>>) {
+async function proveBuiltDocuments(store: PolicyHeadStore, previous: RegistrationHead, built: Extract<Built, { status: "next" }>, priorDocuments: PolicyDocumentBytes) {
   for (const [name, bytes] of Object.entries(built.documents)) {
     const stored = await store.policy.putDocument(name, bytes);
     if (stored !== "stored") return "unproved" as const;
   }
   const tip = built.head.cut?.records;
-  let names: string[];
   try {
     const record = tip && !isDeepStrictEqual(previous.cut?.records, tip) ? [policyDocumentName(tip.changeId, tip.document)] : [];
-    names = [...new Set([...newNames(previous, built.head), ...newInputNames(previous, built), ...record])];
+    const names = [...new Set([...newNames(previous, built.head), ...record])];
+    const stored = await readNamed(store, names);
+    if (stored === "unavailable" || !provedNames(stored, names)) return "unproved" as const;
+    const inputs: string[] = [];
+    if (!openMatchesDocuments(store, previous, built.head, stored, priorDocuments, inputs)) return "unproved" as const;
+    return await proveInputs(store, inputs) ? "proved" as const : "unproved" as const;
   } catch { return "unproved" as const; }
-  const first = await readNamed(store, names);
-  if (first === "unavailable") return "unproved" as const;
+}
+
+function provedNames(documents: PolicyDocumentBytes, names: readonly string[]): boolean {
+  return names.every(name => {
+    const bytes = documents[name], [, token, digest] = name.split(".");
+    return bytes !== undefined && token !== undefined && policyDocumentLocator(token, bytes).sha256 === digest;
+  });
+}
+
+async function proveInputs(store: PolicyHeadStore, names: readonly string[]): Promise<boolean> {
+  if (!names.length) return true;
+  const documents = await readNamed(store, names);
+  if (documents === "unavailable" || !provedNames(documents, names)) return false;
   for (const name of names) {
-    const bytes = first[name];
-    let actual: string;
-    try { actual = bytes === undefined ? "" : policyDocumentLocator(name.split(".")[1] ?? "", bytes).sha256; }
-    catch { return "unproved" as const; }
-    if (bytes === undefined || actual !== name.split(".")[2]) return "unproved" as const;
+    if (isPolicyPiece(documents[name]!)) readPolicyInputs(name, documents, store.policy.pieceRoom);
   }
-  return openMatchesDocuments(store, previous, built.head, first, priorDocuments) ? "proved" as const : "unproved" as const;
+  return true;
 }
 
 async function classifyUnknown(store: PolicyHeadStore, sent: RequestLogHistory, id: string) {
@@ -160,7 +162,7 @@ async function classifyUnknown(store: PolicyHeadStore, sent: RequestLogHistory, 
 }
 
 async function observeHead<T>(input: { observe: (head: RegistrationHead) => Promise<T>; build: PolicyWriteBuild<T> }, head: RegistrationHead,
-  documents: Readonly<Record<string, Uint8Array>>): Promise<Built | { status: "unobserved"; cause: unknown }> {
+  documents: PolicyDocumentBytes): Promise<Built | { status: "unobserved"; cause: unknown }> {
   let observed: T;
   try { observed = await input.observe(head); }
   catch (cause) { return { status: "unobserved", cause }; }

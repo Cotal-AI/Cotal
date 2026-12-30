@@ -7,7 +7,7 @@ import { appendRequestLog, checkpointRequestLog, logTime, openRequestLog, provis
 import { tagAppendHeaders } from "../src/tag-store-broker.js";
 import { encodeCheckpoint, encodeLogEvent, promisedSlots, rawTagPolicy, transitionHeader } from "../src/channel-tag-log-records.js";
 import {
-  changeKey, commitCut as productCommitCut, commitCutDocuments, commitMembershipEnd, commitMembershipEndDocuments, commitStart, dropAttempt, endKey, extendEndDocuments,
+  commitCut as productCommitCut, commitCutDocuments, commitMembershipEnd, commitMembershipEndDocuments, commitStart, dropAttempt, endKey, extendEndDocuments,
   clearOwner, installIntent, installIntentDocuments, intentKey, policyHeadDocuments, policyOf, policyTransition, receiptKey, reservationKey, reserveChange, setForbidMarker, setOwner, setStartedMark, settle, settleDocuments,
   type Built,
 } from "../src/channel-tag-policy-head.js";
@@ -627,29 +627,6 @@ async function largeEndAndDocumentLimit(broker: HostedAuthFixture, account: Host
     assert.equal(await world.store.policy.putDocument(largeName, large), "too-large");
     const absent = await world.observer.policy.readDocuments([largeName]); assert(absent.status === "read"); assert.equal(absent.documents[largeName], undefined);
 
-    const cutId = hex(1206), cutAttempt = "large-cut", rule = cutRule(cutId);
-    await installPlan(world, "cut", cutId, cutAttempt, receiptKey(caller, cutAttempt), { kind: "cut", rule }, [target]);
-    const cutWith = (count: number): PolicyWriteBuild => (current, docs) => commitCut(current, docs, { attempt: cutAttempt, changeId: cutId, rule,
-      audit: { v: 1, seq: (current.auditSeq ?? 0) + 1, op: "write", writer: caller, at: now + 1, before: null, after: rule },
-      receipt: { v: 1, caller, requestId: cutAttempt, inputDigest: hex(1206, 64), target: target.id, ruleId: cutId,
-        revision: String(BigInt(policyOf(current).revision) + 1n), changed: true, affected: 1, at: now + 2 }, altered: [target],
-      obligations: Array.from({ length: count }, (_, index) => ({ principal: target, lifecycle: lifecycle(10_000 + index), superseded: [], replace: false, readSteps: true })), decisions: [], token: hex(1207) });
-    const before = await readPolicy(world.observer); assert(before.status === "read");
-    const sizeWith = (count: number): number => {
-      const built = cutWith(count)(before.head, before.documents, undefined); assert(built.status === "next");
-      const change = built.head.cut?.changes[changeKey(cutId)]; assert(change);
-      const bytes = built.documents[policyDocumentName(cutId, change.document)]; assert(bytes);
-      return bytes.byteLength;
-    };
-    let most = 1, tooMany = 10_000; assert(sizeWith(tooMany) > low);
-    while (tooMany - most > 1) { const middle = Math.floor((most + tooMany) / 2); if (sizeWith(middle) <= low) most = middle; else tooMany = middle; }
-    console.log(`POLICY-STORE-LIMIT lifecycles=${most} document=${sizeWith(most)} limit=${low}`);
-    const documentCount = async () => (await world.store.log.manager.streams.info(`KV_cotal_policy_documents_${account.space}`)).state.messages, held = await documentCount();
-    const refused = await writePolicyHead(world.store, { reads: current => commitCutDocuments(current, cutId), build: cutWith(tooMany) });
-    const unchanged = await readPolicy(world.observer); assert(unchanged.status === "read");
-    assert.deepEqual([refused.status, unchanged.head, unchanged.position, await documentCount()], ["unproved", before.head, before.position, held], "a cut whose document is too large stores no entry and no document");
-    const landed = await writePolicyHead(world.store, { reads: current => commitCutDocuments(current, cutId), build: cutWith(most) });
-    assert.deepEqual([landed.status, await documentCount()], ["landed", held + 2], "the same cut with one lifecycle less commits both documents");
   } finally { await world.tagged.close(); }
 }
 

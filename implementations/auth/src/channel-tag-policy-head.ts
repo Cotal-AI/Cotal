@@ -12,6 +12,7 @@ import {
   type PolicyEntity, type PolicyObligation, type PolicyPlanDocument,
 } from "./policy-change-document.js";
 import type { ActiveRoots, ObligationOwners } from "./policy-root-reading.js";
+import { copyPolicyDocument, documentPieceRoom } from "./policy-document-pieces.js";
 import {
   activePersonForbid, cutRuleDigest, encodePolicyRecord, parseCutAudit, parseCutReceipt, parsePersonReadForbid, parsePolicyRecordTip, receiptKey,
   type ForbidAudit, type LeftCut, type PolicyRecords, type PolicyRecordTip,
@@ -712,12 +713,12 @@ export function commitCut(head: RegistrationHead, documents: PolicyDocumentBytes
   const documentValue = { v: 1 as const, space: head.space, incarnation: incarnationOf(head), changeId: id, kind: "cut" as const, base: intent.base, revision: next,
     at: receipt.at, affected: receipt.affected, obligations, decisions, decisionsServed: decisions.length === 0, unresolved: [],
     waits: { records: [], unresolved: [] } };
-  const document = encodePolicyChangeDocument({ ...documentValue, waits: waitSnapshot([...open, documentValue]) }, input.token);
+  const document = encodePolicyChangeDocument({ ...documentValue, waits: waitSnapshot([...open, documentValue]) }, input.token, documentPieceRoom(documents));
   const { [intentKey(id)]: _removed, ...intents } = state.intents;
   const record = encodePolicyRecord(head, id, input.token, { cut: { audit, receipt }, ...(left.length ? { left } : {}) });
   return withState(head, { ...state, records: record.tip, intents,
     changes: { ...kept, [changeKey(id)]: { kind: "cut", revision: next, document: document.locator, open: !finished(document.document) } } },
-  true, { auditSeq }, { [document.name]: document.bytes, [record.name]: record.bytes });
+  true, { auditSeq }, { ...document.pieces, [record.name]: record.bytes });
 }
 
 type EndCommit = {
@@ -747,11 +748,11 @@ export function commitMembershipEnd(head: RegistrationHead, documents: PolicyDoc
   const encoded = encodePolicyChangeDocument({ v: 1, space: head.space, incarnation: incarnationOf(head), changeId: id, kind: "end-membership", base: intent.base,
     revision: next, at: positive(input.at, "at"), affected: plan.altered.length, obligations, decisions, decisionsServed: decisions.length === 0,
     unresolved: input.unresolved, ...(input.unresolved.length > 0 ? { inputs: input.inputs ?? fail("unresolved end needs inputs") } : {}),
-    keys: [{ person, open: input.open === true, swept: false }] }, input.token);
+    keys: [{ person, open: input.open === true, swept: false }] }, input.token, documentPieceRoom(documents));
   const changes = nameLaterEnds(state.changes, new Set([person]));
   const { [intentKey(id)]: _removed, ...intents } = state.intents;
   return withState(head, { ...state, intents, changes: { ...changes, [changeKey(id)]: { kind: "end-membership", revision: next, document: encoded.locator, open: !finished(encoded.document), person } } },
-    true, { members: { ...head.members, [ownerKey(person)]: null } }, { [encoded.name]: encoded.bytes });
+    true, { members: { ...head.members, [ownerKey(person)]: null } }, encoded.pieces);
 }
 
 function obligationsBelong(person: string, obligations: readonly ObligationInput[], owners: ObligationOwners | undefined): boolean {
@@ -782,10 +783,10 @@ export function commitStart(head: RegistrationHead, documents: PolicyDocumentByt
   const keys = input.keys.map(({ person, open }) => ({ person, open, swept: false }));
   const obligations = nextObligations(id, input.token, input.keys.flatMap(key => key.obligations), "commit");
   const encoded = encodePolicyChangeDocument({ v: 1, space: head.space, incarnation: incarnationOf(head), changeId: id, kind: "start",
-    base: intent.base, revision: intent.base, at: input.at, affected: keys.length, obligations, decisions: [], decisionsServed: true, unresolved: [], keys }, input.token);
+    base: intent.base, revision: intent.base, at: input.at, affected: keys.length, obligations, decisions: [], decisionsServed: true, unresolved: [], keys }, input.token, documentPieceRoom(documents));
   const changes = nameLaterEnds(state.changes, people);
   changes[changeKey(id)] = { kind: "start", revision: intent.base, document: encoded.locator, open: !finished(encoded.document) };
-  return withState(head, { ...state, intents: without(state.intents, intentKey(id)), changes }, false, {}, { [encoded.name]: encoded.bytes });
+  return withState(head, { ...state, intents: without(state.intents, intentKey(id)), changes }, false, {}, encoded.pieces);
 }
 
 export function admissionNeedsRoots(head: RegistrationHead): boolean {
@@ -855,10 +856,10 @@ function updateEndKey(key: EndKey, update: EndKeyUpdate, later: boolean, roots: 
   return { ...key, swept: true };
 }
 
-function replaceEnd(head: RegistrationHead, state: PolicyHeadState, entry: PolicyChangeEntry, document: EndChangeDocument, token: string): Built {
-  const encoded = encodePolicyChangeDocument(document, token), key = changeKey(document.changeId);
+function replaceEnd(head: RegistrationHead, state: PolicyHeadState, entry: PolicyChangeEntry, document: EndChangeDocument, token: string, documents: PolicyDocumentBytes): Built {
+  const encoded = encodePolicyChangeDocument(document, token, documentPieceRoom(documents)), key = changeKey(document.changeId);
   return withState(head, { ...state, changes: { ...state.changes, [key]: { ...entry, document: encoded.locator, open: !finished(encoded.document) } } },
-    false, {}, { [encoded.name]: encoded.bytes });
+    false, {}, encoded.pieces);
 }
 
 export function extendEnd(head: RegistrationHead, documents: PolicyDocumentBytes, input: ExtendEndInput, roots?: ActiveRoots, owners?: ObligationOwners): Built {
@@ -889,7 +890,7 @@ export function extendEnd(head: RegistrationHead, documents: PolicyDocumentBytes
     }
   }
   const updated = { ...next, keys: [...keys.values()] };
-  return isDeepStrictEqual(updated, document) ? { status: "unchanged" } : replaceEnd(head, state, entry, updated, input.token);
+  return isDeepStrictEqual(updated, document) ? { status: "unchanged" } : replaceEnd(head, state, entry, updated, input.token, documents);
 }
 
 export function closeKey(head: RegistrationHead, documents: PolicyDocumentBytes,
@@ -905,7 +906,7 @@ export function closeKey(head: RegistrationHead, documents: PolicyDocumentBytes,
   const additions = nextObligations(input.changeId, input.token, input.obligations, "commit", document.obligations.length);
   const foreign = foreignRecord(all, additions); if (foreign) return foreign;
   const keys = document.keys.map(key => key.person === input.person ? { ...key, open: false } : key);
-  return replaceEnd(head, state, entry, { ...document, keys, obligations: [...document.obligations, ...additions] }, input.token);
+  return replaceEnd(head, state, entry, { ...document, keys, obligations: [...document.obligations, ...additions] }, input.token, documents);
 }
 
 export function extendEndDocuments(head: RegistrationHead): string[] {
@@ -993,14 +994,16 @@ export function settle(head: RegistrationHead, documents: PolicyDocumentBytes, i
     if (updated.kind !== "cut") updated = { ...updated, keys: updated.keys.map(row => !row.open && !row.swept && laterThanKey(head, state, entry, row.person)
       ? { ...row, swept: true } : row) };
     if (isDeepStrictEqual(updated, document)) continue;
-    const encoded = encodePolicyChangeDocument(updated, input.token);
+    const encoded = encodePolicyChangeDocument(updated, input.token, documentPieceRoom(documents));
     changes[key] = { ...entry, document: encoded.locator, open: !finished(updated) };
-    nextDocuments[encoded.name] = encoded.bytes;
+    Object.assign(nextDocuments, encoded.pieces);
   }
   const pruned = pruneEnds({ ...state, changes }, state.changes);
   if (isDeepStrictEqual(pruned.changes, state.changes)) return { status: "unchanged" };
-  const referenced = new Set(changeDocumentNames(pruned, everyChange));
-  const retained = Object.fromEntries(Object.entries(nextDocuments).filter(([name]) => referenced.has(name)));
+  const retained: Record<string, Uint8Array> = {};
+  for (const name of changeDocumentNames(pruned, everyChange)) {
+    if (Object.hasOwn(nextDocuments, name)) copyPolicyDocument(name, nextDocuments, retained);
+  }
   if (!left[0]) return withState(head, pruned, false, {}, retained);
   const record = encodePolicyRecord(head, left[0].changeId, input.token, { left });
   return withState(head, { ...pruned, records: record.tip }, false, {}, { ...retained, [record.name]: record.bytes });
