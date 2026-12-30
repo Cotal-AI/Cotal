@@ -1,5 +1,9 @@
 # @cotal-ai/cmux
 
+## 0.250.2
+
+No changes in this release.
+
 ## 0.250.1
 
 ### Patch Changes
