@@ -2,7 +2,7 @@
 import { activationSummary, appliedUpdateSummary, appUpdateFailure, appUpdateNotice, appUpdateSummary, connectorRepairProgress, continuityLoss, linuxNeedsCheckAgain, linuxResolveAction, linuxScheduleDescription, restartWaitProgress, serviceNotConfirmed, stoppedPartwayRecovery, updateNeedsDownload, updateStillClosing, updateStoppedPartway, updateWentBack, type AppUpdate, type AppUpdateReceipt } from "./app-update";
 import type { Failure } from "./failures";
 import type { Facts } from "./state/context";
-import { anotherVersion, type ServiceState } from "./state/service";
+import { anotherVersion, unsureOf, type ServiceState } from "./state/service";
 import type { UpdatesState } from "./state/updates";
 import { lastChecked, newerVersion, newestKnown, releaseUpdateRow, serviceInstall, serviceUpdates, serviceUpdateSummary, type UpdateStatus } from "./updates";
 
@@ -177,7 +177,7 @@ export function updateView(input: UpdateInput): UpdateView {
       && receipt?.phase === "installed" && app && linuxResolveAction(app) === undefined && app.installPause !== "running"
       && (app.phase === "unsupported" && !newerVersion(app.version, receipt.target)
         || app.phase === "ready" && app.version === receipt.target)
-      && status?.version === receipt.target && newerVersion(receipt.target, facts.version ?? "")) {
+      && (status ? status.version === receipt.target : service.phase === "not-set-up" && !unsureOf(service) || service.phase === "stopped") && newerVersion(receipt.target, facts.version ?? "")) {
     const text = `${appliedUpdateSummary(receipt, facts.version, status, auto, true, facts.platform)} Quit and open this app again to use the new version.`;
     return { policy, summary: text, state: "reopen-app", ended: { text, problem: false } };
   }

@@ -551,9 +551,11 @@ export class Updates extends Store<UpdatesState> {
     this.accept(await this.app.native.invoke(command, args), switches);
   }
 
-  /** A request to the Linux system updater. One it doesn't confirm is said on the row, and what it knows is read again. */
+  /** A request to the Linux system updater, which takes back what was said about the one before. One it doesn't confirm is said on the row,
+   *  and what it knows is read again. */
   private async ofSystem(action: "install" | "switch" | "check", work: () => Promise<void>): Promise<void> {
     const was = this.get().app;
+    this.settled();
     try { await work(); this.settled(); }
     catch (error) {
       this.unsure(error, action, false, was);

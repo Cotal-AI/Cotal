@@ -717,6 +717,11 @@ test("Linux closed request words map by initiating action with no raw word or En
   assert.notEqual(mapRequest("request-unconfirmed", "install"), resultSentence("unconfirmed"), "unknown start stays distinct from unknown finish");
   assert.equal(mapRequest("request-unconfirmed", "switch"), "Cotal couldn’t confirm whether automatic updates are on.");
   assert.equal(mapRequest("request-unconfirmed", "check"), "Cotal couldn’t check for updates.");
+  assert.ok(resultWords.requestWords.includes("request-refused"));
+  assert.equal(mapRequest("request-refused", "install"), "The update didn’t start. If the system asks for a password, it needs an administrator’s.");
+  assert.equal(mapRequest("request-refused", "switch"), "This change to automatic updates didn’t start. If the system asks for a password, it needs an administrator’s.");
+  for (const action of ["install", "switch"] as const) assert.doesNotMatch(mapRequest("request-refused", action), /because|approve|chang(ed|ing)/, "a start beside another run ends the same way, so neither a cause nor what changed is named");
+  assert.equal(mapRequest("request-refused", "check"), "Cotal couldn’t check for updates.");
   for (const unmapped of ["denied", "Permission denied", "Authentication failed", "", null, undefined, new Error("polkit denied")]) {
     const installText = mapRequest(unmapped, "install");
     assert.equal(installText, "Cotal couldn’t confirm whether the update started.", String(unmapped));
