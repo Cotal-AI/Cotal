@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 75. 57 commands.
+Cluster `ai.cotal.manager`, revision 76. 58 commands.
 
 | Command                                                   | Capability                  | Class     | Target modes |
 | --------------------------------------------------------- | --------------------------- | --------- | ------------ |
@@ -50,6 +50,7 @@ Cluster `ai.cotal.manager`, revision 75. 57 commands.
 | [`chat-send`](#manager-chat-send)                         | `manager.sessions.transfer` | ephemeral | untargeted   |
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`             | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle`         | ephemeral | owner, any   |
+| [`stop-keep-chat`](#manager-stop-keep-chat)               | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`sleep`](#manager-sleep)                                 | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`wake`](#manager-wake)                                   | `manager.lifecycle`         | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle`         | ephemeral | owner, any   |
@@ -3902,6 +3903,79 @@ Output schema:
     },
     "graceful": {
       "type": "boolean"
+    }
+  }
+}
+```
+
+### manager stop-keep-chat
+
+Registered declaration:
+
+```json
+{
+  "name": "stop-keep-chat",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
+  "outputDigest": "sha256:a6983048dc150d4fc3cf28bfd344dfa982a5180e8443c48e23edc383d82f36ce"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid",
+    "stopped"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stopped": {
+      "const": true
+    },
+    "savedChat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "title",
+        "handle"
+      ],
+      "properties": {
+        "title": {
+          "const": "Saved conversation"
+        },
+        "handle": {
+          "type": "string",
+          "pattern": "^ncs1_[A-Za-z0-9_-]{24,96}$"
+        }
+      }
     }
   }
 }

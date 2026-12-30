@@ -3,7 +3,7 @@
  * model, the variant, and the mode agents. Kept beside `buildLaunch` so that function stays a
  * sequence of refusals and assignments rather than the config's own assembly.
  */
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
 import { connectorLaunchOptions, launchSkillLinks } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
@@ -35,12 +35,21 @@ export function launchPermission(opts: LaunchOpts): unknown {
   return ASKING_PERMISSION;
 }
 
+/** The asking rules of an agent with a folder of skill links. OpenCode asks before a tool uses a file
+ *  outside the project, and the links lie outside it. That folder holds nothing else, so it is opened. A
+ *  rule's path is a pattern, and one whose own `*` or `?` would match other folders is left out. */
+function askingWithSkills(skills: string): object {
+  return /[*?]/.test(skills) ? ASKING_PERMISSION : { ...ASKING_PERMISSION, external_directory: { "*": "ask", [join(skills, "*")]: "allow" } };
+}
+
 /** Write the inline OpenCode config and the model env onto `env`. Returns nothing. The plugin
  *  reads the config from the env, and the attached TUI inherits the same model. */
 export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpts, pluginDir: string): void {
+  const permission = launchPermission(opts);
+  const skills = launchSkillLinks("opencode", opts.skills);
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    permission: launchPermission(opts),
+    permission: opts.askPermissions && skills !== undefined ? askingWithSkills(skills) : permission,
     plugin: [pluginDir],
     command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
   };
@@ -50,7 +59,6 @@ export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpt
   // converts this to the 1.x shape when the binary it resolves is on that line
   // (`seatSkillsForLine`), because the line is not known until `opencode --version` runs. The one
   // folder is the agent's own and is named even when it is empty, so skills can be added later.
-  const skills = launchSkillLinks("opencode", opts.skills);
   if (skills !== undefined) config.skills = [skills];
   const { model, variant } = opts;
   const cotalAgent: Record<string, unknown> = { mode: "primary" };

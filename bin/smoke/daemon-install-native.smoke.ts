@@ -603,6 +603,22 @@ try {
     power.calls.length = 0;
     powerService.start(receipt, true);
     check("macOS start enables the stopped job and then kickstarts it", power.calls.map((call) => call.args[0]).join(" ") === "print print-disabled enable print kickstart", power.calls);
+    const agents = dirname(plist), agentsMode = lstatSync(agents).mode & 0o777;
+    chmodSync(agents, 0o777);
+    power.calls.length = 0;
+    check("macOS start is refused while others can change the LaunchAgents folder, and not as a changed plist", code(() => powerService.start(receipt, true)) === "PERMISSION_DENIED" && power.calls.length === 0, power.calls);
+    check("only a stop passes the check of the recorded job then", code(() => powerService.check(receipt)) !== "none" && code(() => powerService.check(receipt, true)) === "none");
+    power.calls.length = 0;
+    await powerService.stop(receipt);
+    check("macOS stop goes ahead while others can change the LaunchAgents folder", power.calls.map((call) => call.args[0]).join(" ") === "print disable print print-disabled print bootout", power.calls);
+    const recordedPlist = readFileSync(plist);
+    writeFileSync(plist, `${recordedPlist.toString("utf8")}<!-- changed -->`);
+    power.calls.length = 0;
+    let changedPlist = "none";
+    try { await powerService.stop(receipt); } catch (error) { changedPlist = (error as CommandFailure).code; }
+    check("a changed plist still refuses the macOS stop before any step", changedPlist === "CONFLICT" && power.calls.length === 0, { changedPlist, calls: power.calls });
+    writeFileSync(plist, recordedPlist);
+    chmodSync(agents, agentsMode);
     power.calls.length = 0;
     disabled = true;
     let failEnable = true;
@@ -1798,7 +1814,8 @@ try {
         check(`N8 ${kind} submits no registration after linger`, effects().join(",") === "enable-linger" && readFileSync(lingerFile, "utf8") === "Linger=yes\n", operations());
         check(`N8 ${kind} retains source and receipt for inspection`, receipt.unitPath === unitPath && existsSync(unitPath) && (changedSource ? receipt.unitSha256 !== sha(readFileSync(unitPath)) : receipt.unitSha256 === sha(readFileSync(unitPath)) && (lstatSync(config).mode & 0o777) === 0o777));
         const removal = call("uninstall", ["--dry-run", "--json"]);
-        check(`N8 ${kind} refuses unsafe uninstall without further native effects`, removal.status === 2 && /CONFLICT/.test(removal.output) && effects().join(",") === "enable-linger" && existsSync(unitPath) && existsSync(receiptFile), removal);
+        const refusal = changedDirectory ? removal.output.includes("PERMISSION_DENIED") && removal.output.includes(`chmod go-w ${config}`) : /CONFLICT/.test(removal.output);
+        check(`N8 ${kind} refuses unsafe uninstall without further native effects`, removal.status === 2 && refusal && effects().join(",") === "enable-linger" && existsSync(unitPath) && existsSync(receiptFile), removal);
       } else {
         const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as UnitReceipt;
         check(`N8 ${kind} publication matches its receipt`, receipt.unitPath === unitPath && receipt.unitSha256 === sha(readFileSync(unitPath)) && (lstatSync(unitPath).mode & 0o777) === 0o600);

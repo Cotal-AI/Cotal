@@ -292,14 +292,16 @@ export class AgentMessaging {
     }
   }
 
-  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> {
+  async send(text: string, channel?: string, mentions?: string[], replyTo?: string): Promise<CotalMessage> {
     await this.requireSendConnection();
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
     const access = await this.requireSendConnection();
     const target = channel ?? this.defaultSendTarget(access);
     if (target !== undefined) this.requirePostChannel(target, access);
-    const msg = await this.port.publish.multicast(text, { channel: target, mentions: clean, ...this.stamp().stamp });
+    const { stamp } = this.stamp();
+    const correlation = replyTo === undefined || replyTo === stamp.replyTo ? stamp : { replyTo };
+    const msg = await this.port.publish.multicast(text, { channel: target, mentions: clean, ...correlation });
     this.recordSentExcerpt(msg, text);
     return msg;
   }

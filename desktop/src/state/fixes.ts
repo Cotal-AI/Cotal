@@ -47,6 +47,8 @@ export class Fixes extends Store<FixesState> {
   private later: ReturnType<typeof setTimeout> | undefined;
   private misses = 0;
   private triedRemoved = false;
+  /** What the window says about a folder question that counted for nothing any more. The next press takes it back. */
+  private outdated: number | undefined;
   constructor(private readonly app: Context, private readonly service: Service) { super({ all: {} }); }
 
   of(space = HERE): Fix | undefined { return this.get().all[space]; }
@@ -164,6 +166,7 @@ export class Fixes extends Store<FixesState> {
 
   private async apply(space: string, fix: Fix, { signal, line }: Work, folderDigest?: string): Promise<void> {
     this.put(space, undefined);
+    if (this.outdated !== undefined) this.app.untell(this.outdated);
     let more = false;
     // Windows answers about its folder with the command that restores the old access list, on a line of its own.
     const windowsFolder = folderDigest !== undefined && this.app.facts.get().platform === "win32";
@@ -182,7 +185,7 @@ export class Fixes extends Store<FixesState> {
     } catch (error) {
       if (signal.aborted || codeOf(error) !== "PLAN_CHANGED") throw error;
       if (folderDigest)
-        this.app.tell("Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", true);
+        this.outdated = this.app.tell("Something changed since this check, or it's more than 10 minutes old. Check again. Nothing was changed.", true);
       more = true;
     } finally {
       await this.service.read();

@@ -1,7 +1,7 @@
 // Takes policy changes through the shipped builders for the smoke cells that need one. It checks nothing itself.
 import type { AccessRule } from "../src/access-evaluator.js";
 import {
-  changeKey, installIntent, intentKey, reservationKey, reserveChange, type Built,
+  changeKey, installIntent, intentKey, ownerKey, reservationKey, reserveChange, type Built, type PolicyHeadState,
 } from "../src/channel-tag-policy-head.js";
 import type { RegistrationHead } from "../src/channel-tag-store.js";
 import {
@@ -11,12 +11,13 @@ import {
 import { advanceRun, startRun, type PolicyLifecycleRun, type PolicyRunStep } from "../src/policy-lifecycle-run.js";
 
 export const INCARNATION = "incarnation";
-const DEADLINE = 1_700_000_100_000, ACKNOWLEDGED = 1_700_000_000_500;
+export const ATTEMPT_TIME = 1_700_000_000_000;
+const ACKNOWLEDGED = 1_700_000_000_500;
 
 /** One attempt: what it reserves, and the names its plan holds. */
 export type TestRequest = {
   changeId: string; attempt: string; receiptKey: string; base: string;
-  change: { kind: "cut"; rule: AccessRule } | { kind: "end-membership"; person: string };
+  change: { kind: "cut"; rule: AccessRule } | { kind: "end-membership"; person: string; interval?: string };
   altered: readonly PolicyEntity[]; reach: readonly PolicyEntity[]; unresolved: readonly PolicyEntity[];
 };
 
@@ -55,8 +56,13 @@ export function policyChangeFixture(space: string, incarnation = INCARNATION) {
     Object.assign(documents, built.documents);
     return built.head;
   };
-  const reservationOf = (request: TestRequest) => ({ v: 1 as const, changeId: request.changeId, attempt: request.attempt, kind: request.change.kind,
-    receiptKey: request.receiptKey, base: request.base, deadline: DEADLINE });
+  const reservationOf = (request: TestRequest, head?: RegistrationHead, now = ATTEMPT_TIME): PolicyHeadState["reservations"][string] => {
+    const { change } = request;
+    const row = { v: 1 as const, changeId: request.changeId, attempt: request.attempt, kind: change.kind,
+      receiptKey: request.receiptKey, base: request.base, deadline: now + 100_000 };
+    return change.kind === "cut" ? { ...row, kind: "cut" } : { ...row, kind: "end-membership", person: change.person,
+      interval: change.interval ?? head?.members[ownerKey(change.person)] ?? "interval-1" };
+  };
   const planFor = (request: TestRequest): PolicyDocumentLocator => {
     const encoded = encodePolicyPlanDocument({ v: 1, space, incarnation, changeId: request.changeId, kind: request.change.kind,
       base: request.base, altered: request.altered, reach: request.reach, unresolved: request.unresolved }, nextToken());
@@ -64,10 +70,10 @@ export function policyChangeFixture(space: string, incarnation = INCARNATION) {
     return encoded.locator;
   };
   /** The row a reservation and an intent have in the head, for a cell that writes the head itself. */
-  const reservationRow = (request: TestRequest): [string, Record<string, unknown>] => [reservationKey(request.changeId), reservationOf(request)];
-  const intentRow = (request: TestRequest): [string, Record<string, unknown>] =>
-    [intentKey(request.changeId), { ...reservationOf(request), plan: planFor(request), change: request.change }];
-  const reserve = (head: RegistrationHead, request: TestRequest): Built => reserveChange(head, reservationOf(request));
+  const reservationRow = (request: TestRequest, head?: RegistrationHead): [string, Record<string, unknown>] => [reservationKey(request.changeId), reservationOf(request, head)];
+  const intentRow = (request: TestRequest, head?: RegistrationHead): [string, Record<string, unknown>] =>
+    [intentKey(request.changeId), { ...reservationOf(request, head), plan: planFor(request), ...(request.change.kind === "cut" ? { change: request.change } : {}) }];
+  const reserve = (head: RegistrationHead, request: TestRequest): Built => reserveChange(head, reservationOf(request, head), ATTEMPT_TIME);
   const install = (head: RegistrationHead, request: TestRequest): Built =>
     installIntent(head, documents, { changeId: request.changeId, attempt: request.attempt, change: request.change, plan: planFor(request) });
   /** The document the head names for a change, read as the shipped readers read it. */

@@ -619,7 +619,7 @@ export class Manager {
       managerInstanceId: () => this.managerInstanceId,
       execution: this.execution,
       executionRefusal: this.executionRefusal(),
-      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone,
+      goalReconcileDone: () => this.goalWriterComponent.goalReconcileDone, stopping: () => this.leaseStopping,
       readinessTimeoutMs: () => this.config.readinessTimeoutMs,
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
@@ -675,27 +675,21 @@ export class Manager {
   private readonly servePlane = new ServePlane(this.config, servePlaneDeps(this), this.parts, this.startState);
 
   protected resolveServeTarget(t: { owner: string; actor: string }): { lifecycleUid: string; mappingRevision: number } | undefined {
-          if (this.config.remoteAuthority) {
-            const key = principalKey(t.owner, t.actor).key;
-            for (const a of this.agents.values()) if (a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-            const asleep = this.sleepComponent.findAsleepByActor(t);
-            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-            const participant = [...this.participants.values()].find((p) =>
-              p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
-            return participant ? { lifecycleUid: participant.uid, mappingRevision: 0 } : undefined;
-          }
-          if (t.owner === DEV_OWNER) {
-            for (const a of this.agents.values()) if (!a.userOwner && a.id === t.actor) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-            const asleep = this.sleepComponent.findAsleepByActor(t);
-            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-            return undefined;
-          }
-          const key = principalKey(t.owner, t.actor).key;
-          for (const a of this.agents.values()) if (a.userOwner && a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
-          const asleep = this.sleepComponent.findAsleepByActor(t);
-          if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
-          return undefined;
-
+    const remote = this.config.remoteAuthority;
+    const local = !remote && t.owner === DEV_OWNER;
+    const id = local ? t.actor : principalKey(t.owner, t.actor).key;
+    for (const a of this.agents.values()) {
+      if (a.id === id && (remote || local === !a.userOwner)) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
+    }
+    const asleep = this.sleepComponent.findAsleepByActor(t);
+    if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
+    if (remote) {
+      const participant = [...this.participants.values()].find((p) =>
+        p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
+      if (participant) return { lifecycleUid: participant.uid, mappingRevision: 0 };
+    }
+    const failed = this.seatStopComponent.failedExplicitStop(t.owner, t.actor);
+    return failed && { lifecycleUid: failed.lifecycleUid, mappingRevision: 0 };
   }
   protected readonly retirement = new Retirement(this.config, retirementDeps(this), this.startState);
   private readonly lease = new LeaseKeeper(this.config, leaseKeeperDeps(this), this.startState);

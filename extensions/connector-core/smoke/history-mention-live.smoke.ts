@@ -118,6 +118,20 @@ try {
       const reply = await agent.withCorrelation(scope, () => agent.dm(pub.card.id, "answer to the original asker"));
       check("the original asker can still receive a reply linked to their waiting message",
         reply.msg.to === pub.card.id && reply.msg.replyTo === question.id && reply.msg.contextId === questionContext);
+
+      const send = cotalToolSpecs(config, "history-wake-fixture").find((tool) => tool.name === "cotal_send");
+      assert(send, "fixture could not find the channel send tool");
+      for (const cell of [
+        { text: "explicit channel reply", args: { replyTo: oldPlain.id }, expectedReply: oldPlain.id, expectedContext: undefined },
+        { text: "explicit reply to the turn", args: { replyTo: question.id }, expectedReply: question.id, expectedContext: questionContext },
+        { text: "channel reply from the turn", args: {}, expectedReply: question.id, expectedContext: questionContext },
+      ]) {
+        const sent = await agent.withCorrelation(scope, () => send.run(agent, config, { channel, text: cell.text, ...cell.args }));
+        const id = /message_id: (\S+)/.exec(sent.text)?.[1];
+        const post = (await pub.channelHistory(channel, { limit: 10 })).find((m) => m.id === id);
+        check(`${cell.text} carries the expected reply id and context`,
+          !sent.isError && post?.replyTo === cell.expectedReply && post.contextId === cell.expectedContext, { sent, post });
+      }
       await other.stop();
     }
     await call("cotal_inbox", { connection_id: connection.id });

@@ -664,7 +664,39 @@ try {
     assert.equal(loadIdpSession(f.home, f.idp), undefined);
     assert.deepEqual(loadIdpSession(f.home, f.otherIdp), other);
   }, 1);
-  assert.equal(passed + failed, process.argv.includes("--connected") ? 42 : 40, "every case ran");
+  await check("a-signed-out-account-leaves-the-list-when-it-is-removed", async f => {
+    answer = status(200);
+    const record = join(f.home, "daemon", "signed-out-account.json"), kept = () => existsSync(record) ? (JSON.parse(readFileSync(record, "utf8")) as { idpUrl: string }).idpUrl : undefined;
+    let daemon = await f.start();
+    const listed = async (address: string | undefined, when: string) => {
+      const account = (await f.bridge({ op: "status", idp: undefined })).result?.account as { mode?: string; idpUrl?: string } | undefined;
+      assert.deepEqual([kept(), account?.mode, account?.idpUrl], [address, "signed-out", address], when);
+    };
+    const again = async () => { await daemon.close(); daemon = await f.start(); };
+    const absent = async (idp: string) => {
+      const reply = await f.request({ ...signOut, idp });
+      assert.deepEqual([reply.ok, (reply.result as { localLogin?: string } | undefined)?.localLogin], [true, "absent"], `${reply.error?.code}: ${reply.error?.message}`);
+    };
+    try {
+      expectLocalSignout(await f.request({ ...signOut, idp: f.otherIdp }));
+      assert.equal((await f.request(signOut)).result?.serverRevoked, true);
+      await listed(f.idp, "the account that was signed out last");
+      const read = await logoutReviewViaDaemon({ paths: f.paths, idp: f.idp });
+      assert(read.ok);
+      const { idp, mode, account } = read.result, command = await logoutViaDaemon({ paths: f.paths, idp: f.idp, stopAgents: true, reviewed: { idp, mode, account, spaces: [] } });
+      assert(command.ok);
+      await listed(f.idp, "the command line's sign-out leaves it");
+      await absent(f.otherIdp);
+      await listed(f.idp, "another address says nothing about it");
+      await again();
+      await listed(f.idp, "after a restart");
+      await absent(f.idp);
+      await listed(undefined, "once it was removed");
+      await again();
+      await listed(undefined, "and it stays away");
+    } finally { await daemon.close(); }
+  }, 1);
+  assert.equal(passed + failed, process.argv.includes("--connected") ? 43 : 41, "every case ran");
 } finally {
   provider.closeAllConnections();
   await new Promise<void>(resolve => provider.close(() => resolve()));

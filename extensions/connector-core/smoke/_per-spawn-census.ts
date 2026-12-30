@@ -65,32 +65,39 @@ export const ASSIGN = [
   /\benv\[\s*([A-Za-z_$][\w$]*)\s*\]\s*=(?!=|>)/g,
 ];
 
-/** Every `COTAL_` name a connector source assigns per spawn, mapped to the first file that assigns
- *  it (relative to `extensions/`). Throws when one constant is bound to two different names, since
- *  computed keys resolve by constant name across the tree and could not be disambiguated. */
-export function perSpawnAssignments(): Map<string, string> {
-  const constants = new Map<string, string>();
-  for (const file of sources(repoRoot))
-    for (const m of readFileSync(file, "utf8").matchAll(CONST_DECL)) {
-      const prev = constants.get(m[1]);
-      if (prev !== undefined && prev !== m[2])
-        throw new Error(
-          `two different COTAL_ names are bound to the constant ${m[1]} (${prev} and ${m[2]}); this ` +
-            `census resolves computed keys by constant name across the tree and cannot disambiguate them`,
-        );
-      constants.set(m[1], m[2]);
+/** A source file, by its path relative to `extensions/`. */
+export interface SourceText { file: string; body: string }
+
+const read = function* (dir: string): Generator<SourceText> {
+  for (const file of sources(dir)) yield { file: relative(extensionsRoot, file).split("\\").join("/"), body: readFileSync(file, "utf8") };
+};
+
+/** Every `COTAL_` name a connector source assigns per spawn, mapped to the first file that assigns it. A computed key is
+ *  resolved by the constant its own file declares, else by the one name that constant has across the tree. Throws when
+ *  neither settles it: a file that binds one constant to two names, or one that uses a constant which other files bind
+ *  to different names. */
+export function perSpawnAssignments(declaring: Iterable<SourceText> = read(repoRoot), assigning: Iterable<SourceText> = read(extensionsRoot)): Map<string, string> {
+  const own = new Map<string, string>(); // file and constant -> name
+  const tree = new Map<string, Set<string>>(); // constant -> every name it has anywhere
+  const ambiguous = (constant: string, names: Iterable<string>, file: string): Error =>
+    new Error(`two different COTAL_ names are bound to the constant ${constant} (${[...names].join(" and ")}), and ${file} does not settle which one it means`);
+  for (const { file, body } of declaring)
+    for (const [, constant, name] of body.matchAll(CONST_DECL)) {
+      const key = `${file} ${constant}`, prev = own.get(key);
+      if (prev !== undefined && prev !== name) throw ambiguous(constant, [prev, name], file);
+      own.set(key, name);
+      tree.set(constant, (tree.get(constant) ?? new Set()).add(name));
     }
 
   const assigned = new Map<string, string>(); // name -> first file that assigns it
-  for (const file of sources(extensionsRoot)) {
-    const body = readFileSync(file, "utf8");
-    for (const re of ASSIGN) {
-      for (const m of body.matchAll(re)) {
-        const name = m[1].startsWith("COTAL_") ? m[1] : constants.get(m[1]);
+  for (const { file, body } of assigning)
+    for (const re of ASSIGN)
+      for (const [, key] of body.matchAll(re)) {
+        const names = tree.get(key) ?? new Set<string>();
+        const name = key.startsWith("COTAL_") ? key : own.get(`${file} ${key}`) ?? [...names][0];
         if (name === undefined) continue; // a computed key bound to something that is not a COTAL_ name
-        if (!assigned.has(name)) assigned.set(name, relative(extensionsRoot, file).split("\\").join("/"));
+        if (names.size > 1 && !own.has(`${file} ${key}`)) throw ambiguous(key, names, file);
+        if (!assigned.has(name)) assigned.set(name, file);
       }
-    }
-  }
   return assigned;
 }

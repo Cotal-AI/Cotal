@@ -136,6 +136,7 @@ function Account({ account }: { account: ComputerAccount }) {
   const signedIn = holdsSignIn(account), label = shownAccountLabel(account.label), signIn = !unread && SIGN_IN.has(account.mode), here = signedIn && app.spaces.of(provider).length > 0;
   const actions = question ? null : <>
     {signIn && <Button size="sm" aria-label={`Sign in to ${host}`} onClick={() => app.signIn(provider)}>Sign in</Button>}
+    {signIn && account.mode === "signed-out" && <Button size="sm" variant="ghost" aria-label={`Remove ${host} from this list`} onClick={() => void app.accounts.remove(provider)}>Remove</Button>}
     {here && <Button size="sm" variant="ghost" aria-label={`Turn off spaces: ${host}`} onClick={() => void app.accounts.askSpaces(provider)}>Turn off spaces</Button>}
     {!NO_SIGN_OUT.has(account.mode) && <Button size="sm" variant={signIn ? "ghost" : "outline"} aria-label={`Sign out of ${host}`} onClick={() => void app.accounts.askSignOut(provider)}>Sign out</Button>}
   </>;

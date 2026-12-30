@@ -683,28 +683,42 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
 // ── 7) a cancelled ask's CURRENT attempt is the pause the discharge ends ───────────────────────
 {
   console.log("• 7 — the discharge ends the attempt that is actually armed");
-  const T = token("e");
-  const h = mk("ak-7");
-  const a7 = await spawnSeat(h, "7");
-  const s = stepCtx(T);
-  const attempt = h.ask({ agent: a7, schema: { estimate: "number" }, attempts: 2, deadline: "10m" } as never, s.ctx);
-  attempt.catch(() => undefined);
-  for (let i = 0; i < 100 && s.bound.askToken === undefined; i += 1) await wait(100);
-  await answerToken(T, { estimate: "big" }); // attempt 1 settles non-conforming; attempt 2 arms
-  for (let i = 0; i < 100 && s.bound.attempt !== 2; i += 1) await wait(100);
-  const second = s.bound.askToken as string;
-  s.cancel("race lost");
-  const e = await withDeadline(attempt.then(() => null, (x: unknown) => x as Error), 15_000, "the cancelled ask");
-  c("the cancelled await ends Cancelled within one poll", e instanceof Cancelled, e === null ? "resolved" : (e as Error)?.name);
-  const entry = {
-    kind: "ask", requestId: T, state: "pending",
-    external: { attempt: 2, askToken: second, deadlineAt: s.bound.deadlineAt },
-  } as unknown as JournalEntry;
-  c("the discharge ended within its deadline",
-    await withDeadline(h.discharge([entry], "discharge").then(() => true), 20_000, "the discharge") === true);
-  const settled = await readCheckpointSettle(jsm, SPACE, { endpoint: EP, token: second });
+  /** Cancel an ask in its second attempt, at that attempt's bind or once its pause is armed, and discharge it. */
+  const cancelledOnce = async (when: "bound" | "armed", tag: string, T: string) => {
+    const h = mk(`ak-${tag}`);
+    const agent = await spawnSeat(h, tag);
+    const s = stepCtx(T);
+    const ctx: { bind(facts: Record<string, unknown>): Promise<void> } = s.ctx, bind = ctx.bind;
+    if (when === "bound") ctx.bind = async (facts) => { await bind(facts); if (facts.attempt === 2) s.cancel("race lost"); };
+    const asked = h.ask({ agent, schema: { estimate: "number" }, attempts: 2, deadline: "10m" } as never, s.ctx);
+    asked.catch(() => undefined);
+    for (let i = 0; i < 100 && s.bound.askToken === undefined; i += 1) await wait(100);
+    await answerToken(T, { estimate: "big" }); // attempt 1 settles non-conforming; attempt 2 opens
+    for (let i = 0; i < 100 && s.bound.attempt !== 2; i += 1) await wait(100);
+    const second = { endpoint: EP, token: s.bound.askToken as string };
+    // An attempt is bound, then relayed, then armed.
+    const armed = async () => (await readCheckpointStatus(kv, second))?.value.state === "waiting";
+    for (let i = 0; when === "armed" && i < 100 && !(await armed()); i += 1) await wait(100);
+    const wasArmed = await armed();
+    if (when === "armed") s.cancel("race lost");
+    const e = await withDeadline(asked.then(() => null, (x: unknown) => x as Error), 15_000, "the cancelled ask");
+    const entry = {
+      kind: "ask", requestId: T, state: "pending",
+      external: { attempt: 2, askToken: second.token, deadlineAt: s.bound.deadlineAt },
+    } as unknown as JournalEntry;
+    const discharged = await withDeadline(h.discharge([entry], "discharge").then(() => true), 20_000, "the discharge") === true;
+    return {
+      ended: e === null ? "resolved" : e?.name, cancelled: e instanceof Cancelled, discharged, wasArmed,
+      pause: await readCheckpointSpec(kv, second), settled: await readCheckpointSettle(jsm, SPACE, second),
+    };
+  };
+  const armed = await cancelledOnce("armed", "7", token("e")), bound = await cancelledOnce("bound", "7b", token("eBound"));
+  c("the cancelled await ends Cancelled within one poll, and the discharge ends within its deadline",
+    [armed, bound].every((x) => x.cancelled && x.discharged), JSON.stringify({ armed, bound }));
   c("the discharge settled the CURRENT attempt's pause, so its timer cannot fire into the run",
-    settled !== undefined, settled);
+    armed.wasArmed && armed.settled !== undefined, armed.wasArmed ? armed.settled : "attempt 2's pause was not armed within ten seconds");
+  c("an attempt cancelled between its bind and its arm has no pause, so no timer either",
+    !bound.wasArmed && bound.pause === undefined && bound.settled === undefined, JSON.stringify(bound));
 }
 
 // ── 8) the adoption re-arm inventory addresses the attempt in flight ───────────────────────────

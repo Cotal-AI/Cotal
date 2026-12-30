@@ -49,7 +49,9 @@ const check = (label: string, ok: boolean, extra?: unknown): void => {
 const config = configFromEnv();
 const reached: string[] = [];
 const agent = new Proxy({} as MeshAgent, {
-  get(_t, prop) { reached.push(String(prop)); return () => undefined; },
+  get(_t, prop) {
+    return () => { reached.push(String(prop)); };
+  },
 });
 
 const TOOL = "cotal_status"; // optional args only: the extras are the ONLY reason a call can fail
@@ -69,6 +71,7 @@ try {
   }));
 
   const listed = await client.listTools();
+  const callsAfterList = reached.length;
   const overview = listed.tools.find((t) => t.name === "cotal_overview");
   check("Codex offers the read-only overview with its display-name filter", !!overview?.inputSchema.properties?.agent &&
     overview.annotations?.readOnlyHint === true && overview.annotations.destructiveHint === false && overview.annotations.openWorldHint === false,
@@ -84,10 +87,11 @@ try {
   check(`EVERY Codex-served tool advertises additionalProperties:false (${listed.tools.length}, ${zeroArg.length} of them zero-argument)`,
     open.length === 0, { open: open.map((t) => t.name) });
 
+  const refusedArgs = { status: "working", ...IDENTITY_EXTRA };
   let refusal: string | undefined;
   let succeeded = false;
   try {
-    const r = await client.callTool({ name: TOOL, arguments: { ...IDENTITY_EXTRA } });
+    const r = await client.callTool({ name: TOOL, arguments: refusedArgs, _meta: { threadId: "bound-thread" } });
     succeeded = !r.isError;
     if (r.isError) refusal = textOf(r);
   } catch (e) {
@@ -97,7 +101,7 @@ try {
     !succeeded && !!refusal?.endsWith(NAMES_THE_KEYS),
     { refusal, succeeded });
   check("...and the refusal precedes the effect: the tool never reached the mesh agent",
-    reached.length === 0, { reached });
+    reached.length === callsAfterList, { callsAfterList, reached });
 
   // cotal_inbox is this connector's one override: it passes the arguments on and supplies `scope` itself.
   // Registered without an `inputSchema` that substitution silently ate whatever the caller sent, on
@@ -105,25 +109,26 @@ try {
   let inboxRefusal: string | undefined;
   let inboxSucceeded = false;
   try {
-    const r = await client.callTool({ name: "cotal_inbox", arguments: { ...IDENTITY_EXTRA } });
+    const r = await client.callTool({ name: "cotal_inbox", arguments: { ...IDENTITY_EXTRA }, _meta: { threadId: "bound-thread" } });
     inboxSucceeded = !r.isError;
     if (r.isError) inboxRefusal = JSON.stringify(r.content);
   } catch (e) {
     inboxRefusal = (e as Error).message;
   }
   check("cotal_inbox, whose arguments this connector SUBSTITUTES, refuses the caller's extras rather than discarding them",
-    !inboxSucceeded && !!inboxRefusal && Object.keys(IDENTITY_EXTRA).every((k) => inboxRefusal!.includes(k)) && reached.length === 0,
-    { inboxRefusal, inboxSucceeded, reached });
+    !inboxSucceeded && !!inboxRefusal && Object.keys(IDENTITY_EXTRA).every((k) => inboxRefusal!.includes(k)) && reached.length === callsAfterList,
+    { inboxRefusal, inboxSucceeded, callsAfterList, reached });
 
   // The scope this connector adds must not cost the caller an argument: the shared tool refuses these two together in its own words.
   const both = await client.callTool({ name: "cotal_inbox", arguments: { peek: true, discard: "history" }, _meta: { threadId: "bound-thread" } });
-  check("cotal_inbox passes every argument it was given on to the shared tool", both.isError === true && JSON.stringify(both.content).includes("peek or discard, not both") && reached.length === 0, { both, reached });
+  check("cotal_inbox passes every argument it was given on to the shared tool", both.isError === true && JSON.stringify(both.content).includes("peek or discard, not both") && reached.length === callsAfterList, { both, callsAfterList, reached });
 
   // POSITIVE CONTROL. `reached` is the witness for all three assertions above, and a witness that
   // cannot fire is indistinguishable from a refusal that works.
-  await client.callTool({ name: TOOL, arguments: {}, _meta: { threadId: "bound-thread" } }).catch(() => { /* the stub agent is inert */ });
+  const callsBeforeControl = reached.length;
+  await client.callTool({ name: TOOL, arguments: { status: "working" }, _meta: { threadId: "bound-thread" } }).catch(() => { /* the stub agent is inert */ });
   check("CONTROL: a well-formed call DOES reach the agent — the witness can fire",
-    reached.length > 0, { reached });
+    reached.length > callsBeforeControl, { callsBeforeControl, reached });
 } finally {
   await client.close().catch(() => { /* already down */ });
   await endpoint.close();

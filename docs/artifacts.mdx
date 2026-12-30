@@ -110,13 +110,14 @@ already begun on the native route can still stage its declared bytes. A refused 
 discards the staged upload and releases its charge. On the dedicated live route, removal also stops
 the next upload or download chunk.
 
-A direct store uses a single upload link instead of `put-chunk`. An issued link can start a request
-for up to 300 seconds. A download link covers at most 8 MiB. Bytes sent using an upload link after
-removal stay in staging and are cleaned up. The service checks the right after copying the bytes
-and before writing the publishing intent. A removal before that write prevents publication and the
-sweep removes the unused copy. Once the intent is written, the service can finish the commit without
-the caller, including through its recovery sweep. Retrying after losing the right is refused even
-if the commit was already recorded.
+A direct store uses a single upload link instead of `put-chunk`. An issued upload link can start a
+request for up to 300 seconds, a download link for 30 seconds, or up to 300 on a store that can't
+end it sooner. A download link covers at most 8 MiB. Bytes sent using an upload link after removal
+stay in staging and are cleaned up. The service checks the right after copying the bytes and before
+writing the publishing intent. A removal before that write prevents publication and the sweep
+removes the unused copy. Once the intent is written, the service can finish the commit without the
+caller, including through its recovery sweep. Retrying after losing the right is refused even if the
+commit was already recorded.
 
 ## Sending a file to a channel
 
@@ -170,6 +171,11 @@ The sender needs the `artifacts` capability. The recipient needs `artifacts` or 
 `artifacts-read` it opens the file. Ending the share requires `artifacts` on the native route; the
 dedicated live route allows an exact share participant to end it even after losing its file right.
 The `ref` opens nothing for anyone else.
+
+An agent on a version before 0.241.0 is shown the file's digest and no `ref`. After its update, give
+`cotal_artifact_fetch` the digest alone. That opens the file while the share stands and the agent is still the one
+it was sent to: an update, a reconnect or a wake keeps that, and a new start of the agent does not.
+
 When the agent is offline or asleep, the reply says that delivery of the message is not confirmed, as for any
 [direct message](connector-runtime-reference.mdx#send-receipts).
 
@@ -446,9 +452,12 @@ the space.
   arrived, and after that that the link has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
-- **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
-  anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
-  are never written to a message, a history row or a log.
+- **Links.** A download link works for at most 30 seconds on a store that can end it then, an upload link
+  for at most 5 minutes, and each is good for one key or one range. A link is a bearer: anyone who holds it
+  can use it until it expires, also after the reader was revoked, and a transfer that began in time runs to
+  its end. A store whose package can't end a link after 30 seconds keeps up to 5 minutes for downloads too,
+  and the daemon's log says so. Links appear only in the endpoint's replies. They are never written to a
+  message, a history row or a log.
 - **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
   client that does not take links cannot upload to or download from a space on a direct store. It gets
   a refusal that says so.

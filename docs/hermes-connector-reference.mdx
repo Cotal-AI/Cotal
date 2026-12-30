@@ -173,6 +173,16 @@ relay reads (a surfaced run turn yields `done` there), so `gateway_startup` and 
 moves presence and nothing else: an adapter reconnect or a session start that lands mid-turn is a
 lifecycle event, and treating it as an ending would yield work the model had not finished.
 
+`api_request_error` writes a presence condition while a model request fails. Its code comes from the
+reason Hermes gives, such as `auth`, `billing`, `rate_limit` or `overloaded`, and is `failed` for a
+reason that names no such category. While Hermes sends the request again by itself, the code is
+`retrying`. The condition also holds Hermes's reason and a fixed sentence with the HTTP status. The
+next answer of the model in the same chat clears it. A turn that ends without one keeps the
+condition until the next turn, and a surfaced run turn yields `blocked` with that sentence instead of
+`done`. When several chats run at once and one of them stands failed, the seat's turn ends once the
+gateway is idle, and a surfaced run turn yields `blocked`. Hermes's own background review of a chat
+moves neither presence nor the condition.
+
 ## Event plane
 
 Hermes keeps no append-only record of a turn that a reader can resume at a cursor. Its session

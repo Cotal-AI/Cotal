@@ -234,9 +234,6 @@ export async function runJcodeHost(): Promise<void> {
    *  with no request id, and that error also ends the run already in flight. A run can attribute
    *  the refusal to its own send only when no later plain send was written. */
   hostState.plainSends = 0;
-  // A client-only recovery leaves accepted work owned by the same native session.
-  // In particular an old run() rejecting on client close must not discard that ledger.
-  hostState.nativeTreePreserved = false;
   const unansweredSteers = new Set<() => void>();
   const releaseUnansweredSteers = (): void => {
     for (const release of unansweredSteers) release();

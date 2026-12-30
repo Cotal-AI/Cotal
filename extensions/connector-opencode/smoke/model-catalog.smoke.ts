@@ -8,6 +8,7 @@ import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
 import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
 import type { OpenCodeApi } from "../src/opencode2-http.js";
+import { readPrivateServe } from "../src/private-serve.js";
 
 if (process.platform === "win32") skipSuite("the fake opencode binaries are POSIX shell scripts");
 
@@ -52,7 +53,7 @@ const SOURCE2 = "opencode serve --stdio GET /api/model";
 const FAKE_SERVE = fileURLToPath(new URL("./fixtures/fake-opencode2-serve.mjs", import.meta.url));
 
 /** A fake 2.x binary whose servers settle `settleMs` after their first request (never when null). */
-function fakeServer(name: string, config: { settleMs: number | null; modelBody: string; modelStatus?: number }) {
+function fakeServer(name: string, config: { settleMs: number | null; modelBody: string; modelStatus?: number; watchersUsedUp?: true }) {
   const pidFile = join(dir, `${name}.pids`);
   const configFile = join(dir, `${name}.json`);
   writeFileSync(configFile, JSON.stringify({ ...config, pidFile }));
@@ -138,6 +139,12 @@ try {
     (listed.catalog?.models.length ?? 0) > 0 && !JSON.stringify(listed.catalog).includes(SECRET),
     listed.catalog,
   );
+
+  const unwatched = await list(fakeServer("oc2-watchers", { settleMs: 0, modelBody: JSON.stringify(recorded), watchersUsedUp: true }).bin);
+  check("on 2.x the list is read also when Linux has no file watcher left", unwatched.catalog?.models.length === 3, unwatched);
+  const commands = fakeOpenCode("oc2-commands", "opencode v2.6.7", `echo "watcher off: $OPENCODE_FILEWATCHER_DISABLE" >> "$0.argv"\necho "server listening on http://127.0.0.1:9"\nexec sleep 60`);
+  await readPrivateServe({ bin: commands, cwd: dir, env: { PATH: process.env.PATH ?? "" }, port: "9" }, async () => undefined);
+  check("the server that lists the commands starts without a file watcher too", argv(commands).endsWith("watcher off: 1"), argv(commands));
 
   const root = { id: "original", directory: "/fixture/project" };
   const liveCalls: string[] = [];

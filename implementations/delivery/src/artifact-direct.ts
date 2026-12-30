@@ -10,7 +10,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactSendMs,
+  ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS, ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, artifactSendMs,
   EpEnvelopeError, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactStoreDirect, type ArtifactStoreDirectAt,
   type ArtifactStoreGuard, type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
@@ -501,7 +501,13 @@ async function abort(deps: ClearDeps, caller: Caller, uploadId: string, guard: W
   return { kind: "aborted" };
 }
 
-/** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's. */
+/** Whether a download link of this store ends after {@link ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS}. One that does not tell its
+ *  time signs for as long as it is set to: where this computer's clock is behind, a link that short would be over
+ *  before it is used. */
+export const endsDownloadLinks = (direct: ArtifactStoreDirect): boolean => direct.supportsRangeLinkDeadline === true && direct.now !== undefined;
+
+/** `fetch-chunk` on a direct store, after the fetch gate, which verified that the index is this store's.
+ *  `notAfter` is when the serving credential ends. */
 export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRecord & { uploadId: string; generation: string }, args: { offset: number; accept?: string[] },
   reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined, notAfter?: number) {
   if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkFetch);
@@ -513,13 +519,14 @@ export async function directFetchChunk(deps: DirectDeps, record: ArtifactStoreRe
   if (notAfter !== undefined && deps.objects.direct.supportsRangeLinkDeadline !== true)
     throw notExecuted("failed-precondition", "fetch-chunk: the store cannot sign a bounded download link");
   reply("signing the chunk link");
+  const { direct } = deps.objects, over = endsDownloadLinks(direct) ? Math.floor(direct.now!() / 1000) + ARTIFACT_DOWNLOAD_LINK_TTL_SECONDS : undefined;
+  const end = over === undefined ? notAfter : Math.min(over, notAfter ?? Infinity);
   let link;
   try {
-    link = await deps.objects.direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length,
-      notAfter === undefined ? undefined : { notAfter });
+    link = await direct.at(record.generation).rangeLink(record.digest, record.uploadId, args.offset, length, end === undefined ? undefined : { notAfter: end });
   } catch { throw notExecuted("unavailable", "fetch-chunk: the store could not sign a download link; retry"); }
-  if (notAfter !== undefined && !(Date.parse(link.expiresAt) <= notAfter * 1000))
-    throw notExecuted("unavailable", "fetch-chunk: the signed link exceeds the serving deadline");
+  if (end !== undefined && !(Date.parse(link.expiresAt) <= end * 1000))
+    throw notExecuted("unavailable", "fetch-chunk: the signed link lasts longer than it may");
   const out = { link, length, complete: args.offset + length >= record.size };
   if (!fits(out)) throw notExecuted("failed-precondition", `fetch-chunk: ${DIRECT.linkTooBig}`);
   reply("the chunk reply");

@@ -67,12 +67,12 @@ export class JcodeJournalSource implements OrderedSource<JcodeJournalRecord> {
     this.file = new JsonlFileSource<JcodeJournalRecord>(path);
   }
 
-  end(): Promise<string> {
-    return this.file.end();
+  async end(): Promise<string> {
+    return this.anchor();
   }
 
-  /** The position a delta is journaled at: the journal's end, or the next file's beginning while a
-   *  fold has left no journal. */
+  /** The position a delta is journaled at and a turn's end is reported at: the journal's end, or the
+   *  next file's beginning while a fold has left no journal. */
   anchor(): string {
     return this.currentEnd() ?? NEXT_FILE;
   }
@@ -136,9 +136,10 @@ export class JcodeJournalSource implements OrderedSource<JcodeJournalRecord> {
         const fresh = await this.foldedSince();
         if (fresh === undefined) throw error;
         if (fresh === null) {
-          // A checkpoint can remove the journal until a long tool finishes. Keep the previous
-          // cursor while marking the gap, then read the new file from its first complete record.
-          return { cursor, records: [{ cursor, value: { journal_fold: {} } }] };
+          // A checkpoint can remove the journal until a long tool finishes, or until the next output
+          // after a turn that failed. Mark the gap once and stand at the beginning of the next file:
+          // what the seat journals meanwhile is anchored there, so it is read without waiting for it.
+          return { cursor: NEXT_FILE, records: [{ cursor: NEXT_FILE, value: { journal_fold: {} } }] };
         }
         return {
           cursor: fresh.fresh.cursor,

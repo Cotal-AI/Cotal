@@ -74,8 +74,9 @@ by an older Manager, Pi must reopen the conversation by ID for the wake to succe
 
 A Codex seat woken by a Manager that restarted while it slept reopens its conversation by its
 thread ID in the seat's own Codex home. If Codex cannot reopen that thread, the wake refuses, no
-new conversation starts, and the seat stays asleep with its messages kept. A wake by the Manager
-that put the seat to sleep can start a new conversation if the recorded file is confirmed absent.
+new conversation starts, and the seat stays asleep with its messages kept. The Manager that put the
+seat to sleep checks the recorded file first. If the file is absent, it refuses the wake before it
+starts Codex. Put the file back and wake the seat again, or remove the seat and start a new one.
 
 OpenCode checks the recorded session ID against its own store. If it cannot reopen that session,
 the seat stays asleep.
@@ -90,6 +91,16 @@ inside the seat, for example after `/clear` or `/resume`. When its saved convers
 Code seat's wake refuses and the seat stays asleep. The connector checks the conversation's file
 before Claude opens it, as the operating-system account that runs the seat. Every process of that
 account is trusted: the check does not isolate seats that share an account.
+
+A client offering **Stop** for a running seat can call the targeted `stop-keep-chat` command when the Manager lists it.
+It ends the named lifecycle through the same terminal path as `despawn` and confirms the process
+exited before replying. When the connector can identify the Claude Code conversation in the seat's
+launch store, the Manager retains the ended seat record and can return `savedChat: { title, handle }` to its
+owner. Pass the handle as `resume` in a new `spawn` on the same Manager, with the same caller and
+working directory, within two minutes. The new start forks the saved chat and is a separate action.
+The reply carries no native session ID or path. A user-auth Manager offers handles only to the owner it
+is registered for. An already sleeping seat can be woken with `wake` or retired with `despawn`.
+If Stop's outcome is unknown, check the seat before asking for another operation; do not replay Stop.
 
 A Hermes wake reopens the profile that holds all of its chats. If the recorded profile cannot be
 reopened, the seat stays asleep.
@@ -429,6 +440,14 @@ lists depend on that link: its exchange no longer issues the `tags` capability, 
 replacement occurrence of the same parent does not restore it. The agent keeps its read and post
 access and its role. An agent with no recorded edge keeps its rights.
 
+`grantActor` always starts a new occurrence, also when the grant only gets wider. To add rights to a
+person's grant without ending those links, call `widenInteractiveGrant(dir, row, expected)` with the
+full current row as `expected`. It keeps the occurrence. It refuses and writes nothing unless the new
+row keeps the same lifecycle and every right of the stored one. `InteractiveGrantNotWidened` means that
+the row takes something away or changes another field than the label, or that the stored occurrence is
+not confirmed: `grantActor` can still write it, and the links end. `StoredGrantChanged` means that the
+grant changed since it was read: read it again and decide again.
+
 A grant can name the event channel of another person's agent and still give only the activity there,
 without tool details. `unsupportedEventReads(read, row)` from `@cotal-ai/auth` returns those channels for
 one managed agent's row. `read(owner, actor)` returns the current row of a starter, or `undefined`. A host
@@ -463,7 +482,7 @@ as its authority to spawn. An explicit `spawn` adds owner-mode grants.
 
 A cut changes only the named lifecycle. Cut affected descendants deepest first, including their
 trusted-history ACLs, then cut their starter. A descendant can otherwise retain access on a live
-broker connection, and with plugin channels off the channel resolver does not walk its parents.
+broker connection: its starters are checked again only at its next connect or sign-in renewal.
 Eviction and connection replacement are separate host operations.
 
 If an interrupted write leaves the occurrence unconfirmed, authorization reads refuse that grant

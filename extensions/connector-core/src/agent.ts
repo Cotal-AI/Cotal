@@ -1401,7 +1401,7 @@ export class MeshAgent extends EventEmitter {
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }
   answersQuestion(item: InboxItem): boolean { return this.messaging.answersQuestion(item); }
   private noteDirected(item: InboxItem): void { return this.messaging.noteDirected(item); }
-  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> { return this.messaging.send(text, channel, mentions); }
+  async send(text: string, channel?: string, mentions?: string[], replyTo?: string): Promise<CotalMessage> { return this.messaging.send(text, channel, mentions, replyTo); }
   async sendChatParts(channel: string, text: string, parts: Part[]): Promise<number> { return this.messaging.sendChatParts(channel, text, parts); }
   async describeSendChannel(channel: string): Promise<{ known: boolean; hints: string[]; unchecked?: string }> { return this.messaging.describeSendChannel(channel); }
   async anycast(role: string, text: string): Promise<{

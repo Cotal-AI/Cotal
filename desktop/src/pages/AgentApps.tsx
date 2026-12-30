@@ -56,7 +56,7 @@ export function AgentApps() {
       <FixCard />
       {apps ? <Group label="Agent apps">{apps.map(item => <AppRow key={item.name} item={item} first={item === first} />)}</Group>
         : <Group label="Agent apps"><Row name="Agent apps" title={error ? title : "Reading your agent apps…"} media={error ? <Mark tone="problem" /> : undefined} actions={error && !check ? <Button size="sm" onClick={() => void app.apps.check()}>Try again</Button> : undefined}>{error ? text : undefined}</Row></Group>}
-      <p className="mt-3 max-w-[64ch] text-muted-foreground">Each app comes from its maker's own installer and is installed for your user only.</p>
+      <p className="mt-3 max-w-[64ch] text-muted-foreground">Each app comes from its maker's own installer and is installed only for you on this computer.</p>
     </div>
   );
 }

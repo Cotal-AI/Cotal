@@ -807,7 +807,7 @@ const savedMapper = (threadId: string) => {
   ok(mesh.drained.join() === "m1" && driver.state === "idle", "the automatic retry commits only at its later clean boundary");
 }
 
-// An unconfirmed error stays held during the fixed backoff window before the bounded
+// An unconfirmed error stays held while Pi may still repeat the request itself, before the bounded
 // continuation fires (see the bounded-continuation cells below for what happens once it does).
 {
   const mesh = new FakeMesh();
@@ -824,57 +824,279 @@ const savedMapper = (threadId: string) => {
   await driver.flushPresence();
   ok(
     driver.state === "held" && mesh.drained.length === 0 && mesh.statuses.at(-1)?.status === "waiting",
-    "an error before the backoff window elapses stays held and visible without time-based acknowledgement",
+    "an error before the wait elapses stays held and visible without time-based acknowledgement",
   );
+  driver.requestShutdown();
 }
 
-// Issue #726 acceptance: a non-terminal error with one unconfirmed batch re-dispatches the exact
-// same retained batch content through the same host path, within the bounded backoff window.
+/** A driver that continues a failed turn after `wait` ms, and one failed turn on it. A context of Pi's is idle here
+ *  unless a cell says that Pi still goes on by itself. */
+const continuing = (mesh: FakeMesh, wait = 40): PiDriver => new PiDriver(mesh as unknown as MeshAgent, 200, undefined, undefined, wait);
+const settled = (): ReturnType<typeof context> => Object.assign(context(), { idle: true });
+const failedEnd = [{ role: "assistant", stopReason: "error" }];
+const cleanEnd = [{ role: "assistant", stopReason: "stop" }];
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const saysGoOn = (sent?: { content: string }): boolean => /Go on where it stopped/.test(sent?.content ?? "");
+
+// Issue #726 acceptance: a non-terminal error with one unconfirmed batch continues without external
+// input. Pi's session holds the message by then, so the continuation carries the word to go on.
 {
   const mesh = new FakeMesh();
-  mesh.items = [item("m1")];
+  mesh.items = [item("m1", { text: "body m1" })];
   const host = new FakeHost();
-  const ctx = context();
-  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
+  const ctx = settled();
+  const driver = continuing(mesh);
   driver.bind(host);
   driver.onSessionStart(ctx);
   startBatch(driver, host);
   driver.onAgentStart(ctx);
-  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
+  driver.onAgentEnd(failedEnd, ctx);
   ok(driver.state === "held" && host.sent.length === 1, "a non-terminal error holds before the bounded continuation fires");
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  await pause(120);
+  ok(host.sent.length === 2 && host.sent[1]?.details.ids.join() === "m1", "the bounded continuation goes on with the retained batch once the wait is over");
   ok(
-    host.sent.length === 2 &&
-      host.sent[1]?.content === host.sent[0]?.content &&
-      host.sent[1]?.details.ids.join() === "m1",
-    "the bounded continuation re-dispatches the exact retained batch content within the backoff window",
+    saysGoOn(host.sent[1]) && !host.sent[1]!.content.includes("body m1") && host.sent[0]!.content.includes("body m1"),
+    "a message Pi's session holds is not sent a second time",
   );
-}
-
-// A continuation whose turn ends cleanly commits the retained batch once and returns to idle,
-// exactly as an externally-triggered continuation already does.
-{
-  const mesh = new FakeMesh();
-  mesh.items = [item("m1")];
-  const host = new FakeHost();
-  const ctx = context();
-  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
-  driver.bind(host);
-  driver.onSessionStart(ctx);
-  startBatch(driver, host);
-  driver.onAgentStart(ctx);
-  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  ok(host.sent.length === 2, "the bounded continuation re-dispatches before the retry turn starts");
-  const continuation = context();
+  // A continuation whose turn ends cleanly commits the retained batch once and returns to idle,
+  // exactly as an externally-triggered continuation already does.
+  const continuation = settled();
   driver.onAgentStart(continuation);
-  const details = startBatch(driver, host);
-  confirm(driver, details);
-  driver.onAgentEnd([{ role: "assistant", stopReason: "stop" }], continuation);
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(cleanEnd, continuation);
   ok(
     mesh.drained.join() === "m1" && driver.state === "idle",
     "a clean bounded continuation commits the retained batch once and returns to idle",
   );
+}
+
+// The model takes the message, works, and a later request of the same turn fails. The seat goes on,
+// and takes what waits once that turn is through.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  const details = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, details);
+  driver.onToolStart("bash");
+  driver.onToolEnd();
+  driver.onAgentEnd(failedEnd, ctx);
+  mesh.items.push(item("m2", { text: "body m2" }));
+  driver.onIncoming();
+  ok(driver.state === "held" && host.sent.length === 1, "a turn that fails after its message was taken is held first");
+  await pause(120);
+  ok(host.sent.length === 2 && saysGoOn(host.sent[1]) && !host.sent[1]!.content.includes("body"), "a turn that fails after its message was taken is continued");
+  const continuation = settled();
+  driver.onAgentStart(continuation);
+  driver.onMessageStart({ role: "custom", customType: "cotal-inbox", details: host.sent[1]!.details });
+  ok(host.sent.at(-1)?.details.ids.join() === "m2", "a message that came during the hold goes into the continued turn");
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(cleanEnd, continuation);
+  ok(mesh.drained.join() === "m1,m2" && driver.state === "idle", "the continued turn commits both messages at its clean end");
+}
+
+// Pi repeats most failed requests itself. The driver leaves that to Pi and counts only its own attempts.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1")];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh, 80);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  driver.onAgentEnd(failedEnd, ctx);
+  for (let own = 0; own < 3; own++) {
+    await pause(30);
+    const repeat = settled();
+    driver.onAgentStart(repeat);
+    driver.onAgentEnd(failedEnd, repeat);
+  }
+  ok(host.sent.length === 1, "nothing is sent beside a repeat that Pi makes itself");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await pause(160);
+    const turn = settled();
+    driver.onAgentStart(turn);
+    driver.onAgentEnd(failedEnd, turn);
+  }
+  ok(host.sent.length === 3 && host.sent.slice(1).every(saysGoOn), "Pi's own repeats use up none of the driver's two attempts");
+  driver.requestShutdown();
+}
+
+// Newer Pi reports itself busy until its last repeat is through, however long it waits in between.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1")];
+  const host = new FakeHost();
+  const ctx = context();
+  const driver = continuing(mesh, 20);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  driver.onAgentEnd(failedEnd, ctx);
+  await pause(150);
+  ok(host.sent.length === 1, "a Pi that is not idle yet is left to go on by itself");
+  ctx.idle = true;
+  await pause(100);
+  ok(host.sent.length === 2, "the driver goes on once Pi is idle");
+  driver.requestShutdown();
+}
+
+// A compaction for the failed turn takes longer than a repeat, and Pi goes on itself after it.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1")];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh, 30);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  driver.onAgentEnd(failedEnd, ctx);
+  driver.onBeforeCompact("overflow", true);
+  await pause(150);
+  ok(host.sent.length === 1, "nothing is sent while Pi compacts for the failed turn");
+  await pause(400);
+  ok(host.sent.length === 2, "a compaction that led to nothing does not hold the seat for good");
+  driver.requestShutdown();
+}
+
+// A message steered into the turn that Pi had not taken when it failed is sent with its content,
+// after the word to go on with the first.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  const details = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, details);
+  mesh.items.push(item("m2", { text: "body m2" }));
+  driver.onIncoming();
+  driver.onAgentEnd(failedEnd, ctx);
+  await pause(120);
+  const sent = host.sent.at(-1);
+  ok(
+    host.sent.length === 3 && sent?.details.ids.join() === "m2" && saysGoOn(sent) && sent.content.includes("body m2") && !sent.content.includes("body m1"),
+    "a message Pi's session does not hold yet is sent in full with the word to go on",
+  );
+  driver.requestShutdown();
+}
+
+// A new session in the same Pi holds nothing of the last one. A reload keeps the session.
+for (const replaced of [true, false]) {
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  driver.onAgentEnd(failedEnd, ctx);
+  driver.onSessionShutdown();
+  await pause(70);
+  ok(host.sent.length === 1, "nothing is sent while Pi changes the session");
+  driver.onSessionStart(settled(), replaced);
+  await pause(120);
+  const sent = host.sent[1]?.content ?? "";
+  ok(
+    host.sent.length === 2 && sent.includes("body m1") === replaced && saysGoOn(host.sent[1]) === !replaced,
+    replaced ? "a session that replaced the failed one gets the message in full" : "a reloaded session is told to go on",
+  );
+  driver.requestShutdown();
+}
+
+// Two messages went into the turn that failed. The session that replaced it gets both.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  const first = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, first);
+  mesh.items.push(item("m2", { text: "body m2" }));
+  driver.onIncoming();
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(failedEnd, ctx);
+  driver.onSessionShutdown();
+  const next = settled();
+  driver.onSessionStart(next, true);
+  await pause(120);
+  const sent = host.sent[2];
+  ok(
+    host.sent.length === 3 && sent!.content.includes("body m1") && sent!.content.includes("body m2") && !saysGoOn(sent),
+    "a session that replaced the failed one gets every message of the turn in full, once",
+  );
+  ok(mesh.drained.length === 0 && [...mesh.held].sort().join() === "m1,m2", "none of them counts as done before that session took it");
+  driver.onAgentStart(next);
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(cleanEnd, next);
+  ok(mesh.drained.join() === "m1,m2" && driver.state === "idle" && mesh.held.size === 0, "they are committed at the end of its turn");
+}
+
+// The person who stopped the turn and began a new session decides when the agent goes on.
+{
+  const mesh = new FakeMesh();
+  mesh.items = [item("m1", { text: "body m1" })];
+  const host = new FakeHost();
+  const stop = new AbortController();
+  const ctx = Object.assign(settled(), { signal: stop.signal });
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  const details = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, details);
+  stop.abort();
+  driver.onAgentEnd([{ role: "assistant", stopReason: "aborted" }], ctx);
+  driver.onSessionShutdown();
+  const next = settled();
+  driver.onSessionStart(next, true);
+  await pause(120);
+  ok(host.sent.length === 1 && driver.state === "held", "a stopped turn is not taken up again in a new session by itself");
+  driver.onAgentStart(next);
+  ok(host.sent.length === 2 && host.sent[1]!.content.includes("body m1") && mesh.drained.length === 0, "the next turn the person starts there carries the message in full");
+  confirm(driver, startBatch(driver, host));
+  driver.onAgentEnd(cleanEnd, next);
+  ok(mesh.drained.join() === "m1" && driver.state === "idle", "and commits it");
+}
+
+// A mention in focus is a hint without a message of its own, so the new session needs the hint again.
+{
+  const mesh = new FakeMesh();
+  mesh.attention = "focus";
+  const host = new FakeHost();
+  const ctx = settled();
+  const driver = continuing(mesh);
+  driver.bind(host);
+  driver.onSessionStart(ctx);
+  driver.onMentionWake(item("m1", { kind: "channel", channel: "ops", mentionsMe: true }));
+  const details = startBatch(driver, host);
+  driver.onAgentStart(ctx);
+  confirm(driver, details);
+  driver.onAgentEnd(failedEnd, ctx);
+  driver.onSessionShutdown();
+  driver.onSessionStart(settled(), true);
+  await pause(120);
+  ok(host.sent.length === 2 && host.sent[1]!.content === host.sent[0]!.content && /@mentioned on #ops/.test(host.sent[1]!.content), "a session that replaced the failed one gets the mention hint again");
+  driver.requestShutdown();
 }
 
 // Attempts spent: the same failure on every continuation ends in held with a presence and held
@@ -883,18 +1105,18 @@ const savedMapper = (threadId: string) => {
   const mesh = new FakeMesh();
   mesh.items = [item("m1")];
   const host = new FakeHost();
-  const ctx = context();
-  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
+  const ctx = settled();
+  const driver = continuing(mesh);
   driver.bind(host);
   driver.onSessionStart(ctx);
   startBatch(driver, host);
   driver.onAgentStart(ctx);
-  driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
+  driver.onAgentEnd(failedEnd, ctx);
   for (let attempt = 0; attempt < 2; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    const retry = context();
+    await pause(120);
+    const retry = settled();
     driver.onAgentStart(retry);
-    driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], retry);
+    driver.onAgentEnd(failedEnd, retry);
   }
   await driver.flushPresence();
   ok(driver.state === "held", "attempts spent still ends in a safe held state");
@@ -909,8 +1131,8 @@ const savedMapper = (threadId: string) => {
   const sentBeforeFreshInput = host.sent.length;
   mesh.items.push(item("m2"));
   driver.onIncoming();
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  ok(host.sent.length === sentBeforeFreshInput, "fresh input cannot dispatch once the continuation budget is spent");
+  await pause(120);
+  ok(sentBeforeFreshInput === 3 && host.sent.length === 3, "fresh input cannot dispatch once the continuation budget is spent");
 }
 
 // The error Pi reported reaches the person at the terminal, on one bounded line: a turn that fails
@@ -920,8 +1142,8 @@ const savedMapper = (threadId: string) => {
   const mesh = new FakeMesh();
   mesh.items = [item("m1")];
   const host = new FakeHost();
-  const ctx = context();
-  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
+  const ctx = settled();
+  const driver = continuing(mesh);
   driver.bind(host);
   driver.onSessionStart(ctx);
   startBatch(driver, host);
@@ -933,7 +1155,7 @@ const savedMapper = (threadId: string) => {
   let last = ctx;
   for (let attempt = 0; attempt < 2; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 120));
-    last = context();
+    last = settled();
     driver.onAgentStart(last);
     driver.onAgentEnd([failed], last);
   }
@@ -1065,14 +1287,15 @@ for (const stopReason of ["aborted", "error"]) {
 }
 
 // Controls that must not weaken: a user abort holds without any automatic retry, even past the
-// backoff window.
+// wait.
 {
   const mesh = new FakeMesh();
   mesh.items = [item("m1")];
   const host = new FakeHost();
   const controller = new AbortController();
   const ctx = context(controller.signal);
-  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
+  ctx.idle = true;
+  const driver = continuing(mesh);
   driver.bind(host);
   driver.onSessionStart(ctx);
   startBatch(driver, host);
@@ -1081,7 +1304,7 @@ for (const stopReason of ["aborted", "error"]) {
   driver.onAgentEnd([{ role: "assistant", stopReason: "aborted" }], ctx);
   ok(driver.state === "held" && host.sent.length === 1, "an abort holds immediately without a retry");
   await new Promise((resolve) => setTimeout(resolve, 120));
-  ok(host.sent.length === 1, "an abort still has not auto-replayed past the backoff window");
+  ok(host.sent.length === 1, "an abort still has not auto-replayed past the wait");
 }
 
 // Controls that must not weaken: an external onAgentStart still releases the spent (post-budget)
@@ -1090,8 +1313,8 @@ for (const stopReason of ["aborted", "error"]) {
   const mesh = new FakeMesh();
   mesh.items = [item("m1")];
   const host = new FakeHost();
-  const ctx = context();
-  const driver = new PiDriver(mesh as unknown as MeshAgent, 200);
+  const ctx = settled();
+  const driver = continuing(mesh);
   driver.bind(host);
   driver.onSessionStart(ctx);
   startBatch(driver, host);
@@ -1099,11 +1322,11 @@ for (const stopReason of ["aborted", "error"]) {
   driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], ctx);
   for (let attempt = 0; attempt < 2; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 120));
-    const retry = context();
+    const retry = settled();
     driver.onAgentStart(retry);
     driver.onAgentEnd([{ role: "assistant", stopReason: "error" }], retry);
   }
-  ok(driver.state === "held", "the spent state before external intervention is held");
+  ok(driver.state === "held" && host.sent.length === 3, "the spent state before external intervention is held");
   const rescue = context();
   driver.onAgentStart(rescue);
   ok(driver.state !== "held", "an external onAgentStart releases the spent state exactly as it releases a plain hold");
@@ -1423,12 +1646,13 @@ for (const assistant of [
   const previous = root[symbol];
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   let starts = 0;
+  const replaced: (boolean | undefined)[] = [];
   const runtime = {
     config: { name: "partial-control", space: "reload-fixture", id: "reload-actor", subscribe: [], allowSubscribe: [], allowPublish: [] },
     mesh: {},
     driver: {
       bind(): void {},
-      onSessionStart(): void { starts++; },
+      onSessionStart(_context: unknown, another?: boolean): void { starts++; replaced.push(another); },
     },
   };
   root[symbol] = new Map([["reload-fixture\0reload-actor", runtime]]);
@@ -1442,6 +1666,10 @@ for (const assistant of [
       sessionManager: { getSessionId: () => "reloaded-session", getSessionFile: () => undefined },
     });
     ok(starts === 1, "managed reload rebinds the cached driver after launch material was scrubbed");
+    for (const id of ["reloaded-session", "another-session"])
+      await handlers.get("session_start")?.({ reason: "resume" }, { sessionManager: { getSessionId: () => id, getSessionFile: () => undefined } });
+    ok(starts === 3 && replaced[1] === false, "resuming the session that is open keeps what it holds, so nothing is sent to it a second time");
+    ok(replaced[2] === true, "resuming another session sends that one what the last one held");
   } finally {
     if (previous) root[symbol] = previous;
     else delete root[symbol];

@@ -443,18 +443,25 @@ a file. If you want questions, start the agent with `askPermissions` (see [promp
   before 2.0.24, gets one line in the seat's log that says so. Your denials hold there. An `ask` rule
   waits for an answer, and `"*": "deny"` takes the four tools above too.
 
+An inline managed agent can be kept asleep after a verified host restart if the Manager saved its
+`launchOptions.permission` map. `cotal wake` rechecks the agent's current Cotal authority and
+reopens the same conversation with the saved map in its original order, using the same precedence
+as a new launch. The Manager refuses to reopen the seat if the saved map is missing or changed.
+
 ## Prompts
 
 By default an agent asks nothing (see [permissions](#permissions)). A launch with
 [`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules: every
 tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
-agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. Such a
-launch refuses a `permission` launch option, which would override those rules. A persona whose
-`launchOptions` set an asking permission, such as `{permission: {bash: ask}}`, also makes OpenCode
-ask. An ask then opens a prompt on the agent's `agent` endpoint, on 1.x and 2.x, while
-OpenCode's own dialog stays open. The first reply wins. An ask Cotal cannot turn into a
-prompt stays with OpenCode, to be answered in its dialog. A worker without a terminal viewer
-shows no dialog.
+agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. A file
+outside the project asks too, except in the folder of the agent's chosen skills. When the path of
+your project folder contains `*` or `?`, the files of the chosen skills ask as well, because OpenCode
+reads both as patterns in a rule. A launch with `askPermissions` refuses a `permission` launch
+option, which would override those rules. A persona whose `launchOptions` set an asking permission,
+such as `{permission: {bash: ask}}`, also makes OpenCode ask. An ask then opens a prompt on the
+agent's `agent` endpoint, on 1.x and 2.x, while OpenCode's own dialog stays open. The first reply
+wins. An ask Cotal cannot turn into a prompt stays with OpenCode, to be answered in its dialog. A
+worker without a terminal viewer shows no dialog.
 
 - **A permission ask** offers Allow once, Allow always and Reject. Its subject is the tool call it
   gates, with the tool's name and input as the call started, so a client can show the command or
@@ -478,8 +485,8 @@ subagent in the background stays open after the agent's own turn.
 
 ## Startup diagnostics
 
-The launcher waits 120 seconds for the plugin's session handshake and keeps poking the server throughout that window.
-On 1.x it waits longer while the server answers its health check: until 10 seconds after the last answer, and at most 400 seconds.
+The launcher waits for the plugin's session handshake for 120 seconds on 2.x and 400 seconds on 1.x, and keeps poking the server throughout that window. If the server exits, the launch fails at once.
+On a fresh home OpenCode 1 installs its own dependencies inside the server process first, and the server answers nothing until that ends.
 The manager waits 405 seconds so a timed-out launcher can stop its server and report the failure.
 OpenCode 1.19.5 may spend about 60 seconds recovering dependency-install locks left by a first model-catalog lookup before loading the plugin.
 Cotal does not modify those locks.
@@ -744,13 +751,14 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   `session.execution.failed` type (`provider.auth`, ...). `condition.message` is a fixed sentence
   for the code, with the HTTP status when OpenCode reports one. OpenCode's own message stays in its
   session and in its log, `log/opencode.log` in OpenCode's data folder, for as long as that folder
-  exists: a managed agent's own data folder is removed when the agent is stopped or retired. Only kinds
-  that name one category get a specific code: `ProviderAuthError` and `provider.auth` are `auth`,
+  exists: a managed agent's own data folder is removed when the agent is stopped or retired. A kind
+  that names one category decides the code: `ProviderAuthError` and `provider.auth` are `auth`,
   `MessageOutputLengthError` is `context`, `provider.rate-limit` is `rate_limit`,
   `provider.budget-limit` and `provider.model-budget-limit` are `budget`, `provider.invalid-request`
   is `request`, `provider.no-route` and `provider.unknown` are `model`, and `provider.internal` is
-  `server`. Every other failure is `failed`. A turn you stopped sets none, and the next turn's start
-  clears it.
+  `server`. For any other kind, such as `APIError`, the HTTP status decides: 401 is `auth`, 402 is
+  `billing`, 429 is `rate_limit`, any other 4xx is `request`, and 5xx is `server`. Without a status it
+  is `failed`. A turn you stopped sets none, and the next turn's start clears it.
 - **Failed turns publish run errors.** OpenCode reports a turn that
   died (an upstream API error, a provider auth failure, or an output-length stop) on its own
   `session.error` event, and that turn ends its run with `RUN_ERROR` carrying the fixed message

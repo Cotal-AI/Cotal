@@ -139,7 +139,7 @@ export class ManagerSleep {
   ): Promise<AsleepSeatRecord> {
     const sessionId = agent.launch.sessionId;
     if (!sessionId) throw new NotStartableAgain("there is no proved conversation to keep");
-    const integrity = this.m["inventoryReferenceError"](agent);
+    const integrity = this.m["inventoryReferenceError"](agent, true);
     if (integrity) throw new NotStartableAgain(integrity);
     try {
       const authority = await withTimeout(this.m["validateRetainedAuthority"](agent, stopped.reason === "requested" ? "stop" : "keep-stopped"), 8_000, "the authority did not answer");
@@ -210,6 +210,7 @@ export class ManagerSleep {
           ...(attempt ? { replacementProcesses: [replacementExecution(attempt)] } : {}),
         });
         await this.commitStoppedRecord(kept);
+        if (bootChanged) console.error(`! ${agent.name}: host restart: kept asleep; use cotal wake ${agent.name} to reopen it`);
         return true;
       } catch (error) {
         console.error(`! ${agent.name}: not kept after ${bootChanged ? "host restart" : "its process ended"}: ${rejectionText(error)}`);
@@ -297,8 +298,8 @@ export class ManagerSleep {
     return this.unconfirmedSleepStops.get(agent) === agent.handle;
   }
 
-  orderDespawn(name: string, run: () => ControlReply | Promise<ControlReply>): ControlReply | Promise<ControlReply> {
-    return this.seatLocks.has(name) || this.asleep.has(name) ? this.serializeSeat(name, async () => run()) : run();
+  orderDespawn(name: string, run: () => ControlReply | Promise<ControlReply>, serialize = false): ControlReply | Promise<ControlReply> {
+    return serialize || this.seatLocks.has(name) || this.asleep.has(name) ? this.serializeSeat(name, async () => run()) : run();
   }
 
   constructor(
@@ -752,7 +753,7 @@ export class ManagerSleep {
     try {
       if (this.m["readManagedSession"](a) !== quiesced.sessionId) throw new Error("quiesce returned a different session");
       baseEntry = this.m["resumeEntryOf"](a);
-      const referenceError = this.m["inventoryReferenceError"](baseEntry);
+      const referenceError = this.m["inventoryReferenceError"](baseEntry, true);
       if (referenceError) throw new Error(referenceError);
       if (baseEntry.identity.mode === "user") {
         const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");
@@ -952,7 +953,7 @@ export class ManagerSleep {
     const sleepInfo = entry.record.sleep;
     const retained = entry.record.agent;
     try {
-      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, retained);
+      const source = readRetainedSource(this.config.workspaceRoot, this.config.space, retained, true);
       if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
       previewSeatSkills(name, source.skillChoice, { workspaceRoot: this.config.workspaceRoot, lifecycleUid: retained.identity.lifecycleUid });
     } catch (error) {
@@ -1219,12 +1220,17 @@ export class ManagerSleep {
   }
 }
 
-/** What the caller reads when the agent did not agree to sleep. */
+/** The words the connectors use for a turn that runs. Pi names the state of its driver instead. */
+const TURN_RUNS = /\bturn\b.*\b(?:active|running|in flight)\b|^driver is (?:dispatching|streaming)$/;
+
+/** What the caller reads when the agent did not agree to sleep. The reason is the agent's own, so one
+ *  that names no running turn is passed on as it is. */
 export function quiesceRefusedText(name: string, reason: string): string {
-  if (reason.startsWith("holds workflow turn")) return `${name} ${reason}; it can sleep after it yields the turn`;
-  if (reason.startsWith("an owner's change") || reason === "owner command is in flight") return `${name} is taking a change from its owner; it can sleep once that is settled`;
-  if (reason.startsWith("Claude ") && reason !== "Claude turn is active") return `${name} cannot sleep now: ${reason}`;
-  return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
+  if (reason === "holding workflow turn") return `${name} holds a workflow turn; it can sleep after it yields the turn`;
+  if (reason === "turn pull in flight") return `${name} is asking whether a workflow turn is waiting for it; try again in a moment`;
+  if (reason.startsWith("an owner's change") || /^(?:an )?owner command is in flight$/.test(reason)) return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  if (TURN_RUNS.test(reason)) return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
+  return `${name} cannot sleep now: ${reason}`;
 }
 
 function interruptedExecution(record: AsleepSeatRecord, confirmedExit = false): StoppedExecution {
