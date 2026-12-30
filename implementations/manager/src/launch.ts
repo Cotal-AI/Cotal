@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, lstatSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, lstatSync, renameSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
@@ -190,6 +190,11 @@ export function materializePersona(root: string, runId: string, a: MeshLaunchAge
   writeFileSync(tmp, `---\n${fm}---\n${header}\n\n${body}`, { mode: 0o600, flag: "wx" });
   renameSync(tmp, path);
   return path;
+}
+
+/** Whether launch `runId` already asked for agent `name`: {@link materializePersona} wrote its file before. */
+export function personaMaterialized(root: string, runId: string, name: string): boolean {
+  return existsSync(join(root, ".cotal", "run", runId, "agents", `${name}.md`));
 }
 
 /** The snapshots unsaved inline personas launch from (SPEC 13.7). No spawn may name a file here. */
