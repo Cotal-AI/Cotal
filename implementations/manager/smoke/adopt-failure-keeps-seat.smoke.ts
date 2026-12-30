@@ -259,7 +259,7 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
       retirementPending: () => false,
       validateRetainedAuthority: async (entry: ManagerResumeAgent) => ({ access: retainedAccess(entry.launch) }),
@@ -341,7 +341,7 @@ try {
     const state = { managerInstanceId: "inst", userMode: true } as unknown as ManagerStartState;
     const deps = {
       agents: () => agents,
-      runtimeFor: () => runtime,
+      recordedRuntime: async () => runtime,
       fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
       retirementPending: () => false,
       validateRetainedAuthority: async (entry: ManagerResumeAgent) => ({ access: retainedAccess(entry.launch) }),

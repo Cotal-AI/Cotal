@@ -147,14 +147,19 @@ A successor needs a durable custody reference and the runtime's work-closure ope
 seat-process reap is insufficient. Missing, failed or timed-out proof refuses recovery and retires
 the seat without claiming its tools or remote effects were cancelled. Built-in `pty` provides no
 work-closure guarantee and refuses new `supervise` requests before launch. Its older supervised
-records cannot authorize recovery without proof. Ordinary launches remain available. A seat on a runtime that can adopt a live seat (tmux) and still running when the successor
-starts is adopted in place: the successor checks that the recorded tmux server, window and pane are
-the ones the slot names and that the pane's process still runs, then manages that seat again under
-its existing credential, without a restart. Both paths read the record the manager writes to
+records cannot authorize recovery without proof. Ordinary launches remain available. A seat on a runtime that can adopt a live seat (tmux, Herdr, Orca or cmux) and still running when
+the successor starts is adopted in place, whichever runtime the successor itself uses. For tmux the
+successor checks that the recorded tmux server, window and pane are the ones the slot names and that
+the pane's process still runs. For Herdr, Orca and cmux it checks the agent's own process by its pid,
+its start time and the boot it runs under, so their app may be closed or started again meanwhile.
+When that process has ended but a program it started still runs in its process group, the end is not
+proved. The seat is then not adopted, and its name stays held until that program ends too. On
+Windows these three record no process and a successor cannot adopt their seats. It then manages that
+seat again under its existing credential, without a restart. Both paths read the record the manager writes to
 `.cotal/seat-records/<space>/<name>.json` once a supervised or adoptable seat is ready, rewrites at
 every restart and credential renewal, and removes when the seat is freed. A spent budget, a missing
 record, an expired credential, a persona file or credential that no longer matches the record, or
-an adoptable seat whose pane has exited retires the lifecycle as above. A runtime that custodies its seats reserves that
+an adoptable seat whose pane or process has exited retires the lifecycle as above. A runtime that custodies its seats reserves that
 reference before it launches one, and the manager records it on the slot's first durable row, so a
 manager that dies part-way through a spawn also leaves a seat its successor can address. A
 same-lifecycle restart or a resume records the new seat's reference on the slot the same way, and

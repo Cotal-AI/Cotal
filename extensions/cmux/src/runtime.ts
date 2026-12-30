@@ -2,20 +2,27 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  adoptTabAgent,
+  launchPidFile,
+  reapTabAgent,
   registry,
   SpawnRefused,
+  TabAgent,
   confirmWatch,
   type AgentHandle,
   type ConfirmPane,
   type LaunchSpec,
   type Runtime,
   type RuntimeProvider,
+  type RuntimeReference,
   type StartupOutcome,
 } from "@cotal-ai/core";
 import * as cmux from "./driver.js";
 
 /** Grace window for a clean exit before a graceful stop force-closes the tab. */
 const GRACE_MS = 1_500;
+/** Stands in a reference for a tab whose UUID cmux did not report. No workspace has this name. */
+const NO_UUID = "no-uuid";
 /** Bounds the startup-confirm watch's Enter and close, because the watch runs on the manager's event
  *  loop; the driver bounds its reads. */
 const CONFIRM_CALL = { timeoutMs: 1_000 };
@@ -30,7 +37,7 @@ function shellQuote(s: string): string {
  *  `exec env -i …` (not `exec …`): exec can't take KEY=val assignments, so `env` applies them and
  *  then execs the command, and `-i` makes the pane inherit ONLY the connector-declared env, not the
  *  cmux server's (P3 — the operator's unrelated secrets don't reach a spawned agent). */
-export function paneCommand(pane: { command: string; args?: string[]; cwd?: string; env?: Record<string, string> }): {
+export function paneCommand(pane: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; pidFile?: string }): {
   command: string;
   dir: string;
 } {
@@ -48,7 +55,9 @@ export function paneCommand(pane: { command: string; args?: string[]; cwd?: stri
   // exits instead of running the agent when the removal fails; a caller whose cmux command fails
   // removes `dir` itself, since nothing will run the script.
   const dir = mkdtempSync(join(tmpdir(), "cotal-pane-"));
-  const script = `#!/usr/bin/env bash\nrm -rf -- ${shellQuote(dir)} || exit\n${cd}exec env -i ${cmd}\n`;
+  // The agent keeps this shell's pid through both `exec`s. A script that cannot write it down does not start the agent.
+  const pid = pane.pidFile ? `(umask 077; set -C; echo "$$" > ${shellQuote(pane.pidFile)}) || exit\n` : "";
+  const script = `#!/usr/bin/env bash\nrm -rf -- ${shellQuote(dir)} || exit\n${cd}${pid}exec env -i ${cmd}\n`;
   const scriptPath = join(dir, "launch.sh");
   writeFileSync(scriptPath, script, { mode: 0o600 });
   return { command: `bash ${shellQuote(scriptPath)}`, dir };
@@ -86,11 +95,13 @@ export class CmuxRuntime implements Runtime {
     // launch script that cannot be written is a refusal.
     let launch: { command: string; dir: string };
     let watch: ((pane: ConfirmPane) => void) | undefined;
+    const pidFile = launchPidFile();
     try {
       if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
       watch = spec.confirm === undefined ? undefined : confirmWatch(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
-      launch = paneCommand({ command: spec.command, args: spec.args, env: spec.env, cwd });
+      launch = paneCommand({ command: spec.command, args: spec.args, env: spec.env, cwd, pidFile: pidFile?.path });
     } catch (err) {
+      pidFile?.discard();
       throw new SpawnRefused((err as Error).message);
     }
     // Keep the new tab's workspace ref so we can drive (send keys to its terminal)
@@ -100,6 +111,7 @@ export class CmuxRuntime implements Runtime {
       workspace = cmux.openWorkspace(`cotal-${name}`, JSON.stringify(surface(launch.command)), { focus: false });
     } catch (err) {
       rmSync(launch.dir, { recursive: true, force: true });
+      pidFile?.discard();
       throw err;
     }
 
@@ -119,20 +131,39 @@ export class CmuxRuntime implements Runtime {
       },
     });
 
+    return this.handle(name, workspace, new TabAgent("cmux", cmux.workspaceUuid(workspace) ?? NO_UUID, pidFile), { startupOutcome: () => startup, closed: () => pidFile?.discard() });
+  }
+
+  /** The handle follows its seat's tab and its agent's process, for both spawn and adoption. */
+  private handle(name: string, workspace: string, agent: TabAgent, launch?: { startupOutcome: () => StartupOutcome; closed: () => void }): AgentHandle {
+    const close = (): void => {
+      try {
+        cmux.closeWorkspace(workspace);
+      } finally {
+        launch?.closed();
+      }
+    };
+    const end = (): void => void agent.end().catch((err: unknown) => console.error(`cmux runtime: "${name}": ${(err as Error).message}`));
     return {
       name,
       kind: "cmux",
-      startupOutcome: () => startup,
-      status: () => {
+      get reference() { return agent.reference; },
+      referenceReady: () => agent.ready(() => cmux.workspaceState(workspace) === "running", close),
+      ...(launch ? { startupOutcome: launch.startupOutcome } : {}),
+      status: () => agent.status(() => {
         try {
           return cmux.workspaceState(workspace);
         } catch {
           return "running";
         }
-      },
+      }),
       stop: (opts) => {
         if (opts?.graceful === false) {
-          cmux.closeWorkspace(workspace);
+          try {
+            close();
+          } finally {
+            end();
+          }
           return;
         }
         // Graceful: type `/exit` so the Claude session shuts down cleanly (its
@@ -148,13 +179,14 @@ export class CmuxRuntime implements Runtime {
         // cmux failure rather than let teardown cleanup take the process down.
         setTimeout(() => {
           try {
-            cmux.closeWorkspace(workspace);
+            close();
           } catch (err) {
             console.error(`cmux runtime: failed to close tab for "${name}":`, err);
           }
+          end();
         }, GRACE_MS);
       },
-      waitForExit: () => cmux.waitForWorkspaceExit(workspace),
+      waitForExit: () => agent.waitForExit(() => cmux.waitForWorkspaceExit(workspace)),
       interrupt: () => {
         cmux.sendKey("ctrl+c", { workspace });
       },
@@ -162,6 +194,21 @@ export class CmuxRuntime implements Runtime {
         throw new Error(`cmux runtime: switch to the "cotal-${name}" cmux tab to watch it`);
       },
     };
+  }
+
+  /** Take back an agent an earlier manager started, by the reference its handle carried. The name is the
+   *  reference's workspace; the caller knows the seat's name. */
+  adopt(reference: RuntimeReference): AgentHandle {
+    const { tab: workspace, agent } = adoptTabAgent("cmux", reference);
+    return this.handle(workspace, workspace, agent);
+  }
+
+  /** End an agent an earlier manager started and prove it gone. */
+  reap(reference: RuntimeReference): Promise<{ outcome: "reaped"; detail: string }> {
+    return reapTabAgent("cmux", reference, (workspace) => {
+      if (workspace === NO_UUID) throw new Error("cmux gave no lasting id for it");
+      cmux.closeWorkspace(workspace);
+    });
   }
 }
 

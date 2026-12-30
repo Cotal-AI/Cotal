@@ -18,7 +18,7 @@ import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFil
 import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
 import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
-import { findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
+import { agentsTakenBack, findFreshTeamInputs, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary } from "../lib/team-fresh.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
 import { assertManagerLogin, assertUserStackTransport, preflightUserStack, userLoginState } from "./stack-user-auth.js";
@@ -105,7 +105,7 @@ function teamSources(file: string): Record<string, string> {
  *  agents ran where a stop can leave them running. The team starts from the files as they are now, with the grant of the
  *  person who boots it now, in every case. False when the operator declines. */
 async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<boolean> {
-  const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
+  const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs, plan.mode), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
   const open: string[] = [];
   if (!before) open.push("the last boot of this team left no record of the files it read");
   else {
@@ -234,7 +234,7 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
     const evidence = summaryEvidence(journal);
     let summaryRecorded = false;
     // Without this record the next boot of this stack asks before it starts the team.
-    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name) }); } catch { /* The boot stands. */ }
+    try { writeFreshTeamInputs(plan.root, { schemaVersion: 1, kind: "fresh-team-inputs", deploymentId, sources, runtime: plan.runtime, agents: plan.prepared.agents.map((agent) => agent.name), takenBack: agentsTakenBack(plan.runtime, plan.mode) }); } catch { /* The boot stands. */ }
     try {
       writeFreshTeamSummary(plan.root, {
         schemaVersion: 1, kind: "fresh-team-summary", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode,

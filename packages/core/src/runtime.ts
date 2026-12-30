@@ -52,6 +52,10 @@ export interface AgentHandle {
   readonly headless?: true;
   /** A local durable reference for a runtime that can later adopt this handle. */
   readonly reference?: RuntimeReference;
+  /** Present when the runtime learns {@link reference} only after the start. A manager waits for it before it
+   *  records the handle. It resolves once `reference` is final, which is absent when the agent has already ended.
+   *  It rejects when the agent never started or could not be identified, and the runtime has then closed it. */
+  referenceReady?(): Promise<void>;
   /** A local durable reference for closing the launch's work scope independently of terminal custody. */
   readonly workReference?: RuntimeReference;
   /** OS pid of the spawned child, when the backend owns a real process (pty/host); absent for
