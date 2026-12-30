@@ -1,5 +1,15 @@
 # @cotal-ai/connector-opencode
 
+## 0.250.0
+
+### Patch Changes
+
+- 9353299: Let a Claude Code or OpenCode agent read every file of the skills chosen for it without asking. Those files lie outside the agent's folder, so a Claude Code agent in a mode other than Auto, Plan or Full access was refused or had to ask, and so did an OpenCode agent that asks before it uses a tool.
+- 0641d5d: Channel posts can link to the earlier message they reply to.
+- 4b01c88: On Linux, OpenCode 2 answers nothing when the user has no file watcher left (`fs.inotify.max_user_instances`). A new agent then failed after two minutes with a message about first-run dependencies. The start now ends at once and says that no file watcher is left and what helps. Listing OpenCode 2's models, commands and skills works without a file watcher.
+- 31c6c2a: An OpenCode 1.x agent whose model key was refused shows `auth` in the roster, not only `failed`. The same goes for a rate limit, an unpaid account, a refused request and an error on the provider's side.
+- 259ae5a: Start an agent on a shared OpenCode host again after its channels changed. Its start compared the rights of the first start with the present ones and refused with "shared OpenCode requires the stopped original seat". An agent that an older version started has to start once with its earlier rights first. An agent that got a capability now reads that a shared host gives none.
+
 ## 0.249.2
 
 ### Patch Changes
