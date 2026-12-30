@@ -160,7 +160,8 @@ function startManager(space: string, servers: string, root: string, home: string
     diagnostics += text;
     process.stderr.write(text);
   });
-  const exited = once(child, "close");
+  // Node sends no "close" for a child whose IPC channel the parent disconnected, so wait for the exit and the end of its stderr.
+  const exited = Promise.all([once(child, "exit"), once(stderr, "end")]).then(([exit]) => exit);
   const ready = within(Promise.race([
     once(child, "message").then(([id]) => { assert.equal(typeof id, "string"); return id as string; }),
     exited.then(([code, signal]) => { throw new Error(`Manager exited before readiness: ${code ?? signal}`); }),
