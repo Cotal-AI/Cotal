@@ -194,9 +194,11 @@ export class PendingRetirements {
   }
 
   /** Write down what the entry says now. True when the seat's own record may go. What leads to the agent's program is written
-   *  after its retirement, and goes after the retirement says that the program ended. So a crash in between loses neither. */
+   *  before its retirement, and goes after the retirement says that the program ended. So a Manager that is killed in between
+   *  leaves no retirement without it. What it leaves without a retirement goes at the next start ({@link load}). */
   private save(entry: Entry): boolean {
     const { record } = entry, path = this.path(record.lifecycleUid);
+    if (!record.exited) this.saveStopped(entry);
     try {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeSecretFileAtomic(path, `${JSON.stringify(pendingRetirement.parse(record))}\n`);
@@ -205,7 +207,7 @@ export class PendingRetirements {
       entry.unsaved = true;
       if (this.isNew(record.lifecycleUid, "unsaved")) console.error(`! ${record.name}: its pending retirement could not be written down and is written again later (${rejectionText(e)}); its seat record stays`);
     }
-    if (!entry.unsaved) this.saveStopped(entry);
+    if (record.exited && !entry.unsaved) this.saveStopped(entry);
     return !entry.unsaved && record.exited;
   }
 
