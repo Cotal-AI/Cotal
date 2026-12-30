@@ -895,6 +895,9 @@ export class MeshAgent extends EventEmitter {
     return this.inboxState.isInFlight(id);
   }
 
+  /** The role requests among `ids` belong to the running turn from here on: {@link AgentInbox.carryRequests}. */
+  carryRequests(ids: readonly string[], holds: () => boolean): string[] { return this.inboxState.carryRequests(ids, holds); }
+
   /** One frame's verdict is in (either way). The id is ordinary backlog again only once EVERY frame
    *  holding it has reported — a release from one must not speak for another still in flight. */
   releaseInFlight(ids: readonly string[]): void {
