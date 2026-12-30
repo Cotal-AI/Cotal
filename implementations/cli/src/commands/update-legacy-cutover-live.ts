@@ -56,7 +56,7 @@ import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
 import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
-import { listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
+import { finishLaterLines, listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
@@ -672,7 +672,7 @@ export async function cutoverLocalLegacyManagers(
     });
     // The Manager is asked to prepare its move only when no agent runs on it any more.
     let left: string[] | undefined;
-    if (agents && !rest && agents.running.length > 0) left = [...runningAgentsLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
+    if (agents && !rest && agents.running.length > 0) left = [...finishLaterLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
     else if (agents && (agents.running.length > 0 || readRestRecord(manager))) {
       left = await restForMove(cut(agents.ended), staying, agents, ask, out);
       if (!left) agents = await list();

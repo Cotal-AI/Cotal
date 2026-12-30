@@ -643,7 +643,7 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
   live.reported.version = SOURCE_VERSION;
   await update("an-unreadable-list-of-agents-changes-nothing", [{ status: "exited" }], [`${stays} The update could not check which agents are running on it`], 1);
   // The parent of a self-update takes a failure of this child as a reason to put the earlier version back.
-  await update("a-self-update-goes-on-when-the-manager-stays", [running], [`${stays} Agents are running on it: seat_alpha.`], 0,
+  await update("a-self-update-goes-on-when-the-manager-stays", [running], [`${stays} Agents are running on it: seat_alpha. They keep working.`, `To finish the update, run \`cotal update --space ${SPACE}\`.`], 0,
     { COTAL_UPDATE_TARGET_VERSION: updateRuntime.version(), COTAL_UPDATE_PARENT: String(process.pid) });
 
   // Asked before the connectors are updated, to decide whether a restart command belongs there.
