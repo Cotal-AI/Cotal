@@ -5,7 +5,8 @@ import { authorizeCutAgent, type CutAgentAuthorityInput, type CutAgentAuthorityR
 import { changeKey, commitCut, intentKey, ownerKey, receiptKey, reservationKey, type PolicyHeadState } from "../src/channel-tag-policy-head.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
 import { parseRule } from "../src/access-records.js";
-import { INCARNATION, policyChangeFixture, type TestRequest } from "./_policy-change-fixture.js";
+import { encodePolicyRecord, type CutAudit } from "../src/policy-records.js";
+import { emptyRecords, fixtureRecords, INCARNATION, policyChangeFixture, type TestRequest } from "./_policy-change-fixture.js";
 
 export type CutAuthorityCheck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
 
@@ -26,7 +27,7 @@ const personEntity = (id: string): { readonly kind: "person"; readonly id: strin
 const personCaller = (id: string): CutCaller => caller({ kind: "person", id });
 const agentCaller = (id: string, currentLink = true): CutCaller => caller({ kind: "agent", id }, currentLink);
 const body = (extra: Record<string, unknown> = {}) => ({ requestId: "req-1", agent: T, action: "read", which: { kind: "channel", id: "work.pay" }, ...extra });
-const emptyCut = (): PolicyHeadState => ({ start: { changeId: "f".repeat(32), done: true }, forbidWrite: true, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
+const emptyCut = (): PolicyHeadState => ({ start: { changeId: "f".repeat(32), done: true }, forbidWrite: true, reservations: {}, intents: {}, changes: {} });
 const { documents, nextToken, keep, reservationRow, intentRow, reserve, install } = policyChangeFixture(SPACE);
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 
@@ -63,7 +64,7 @@ function world(): World {
 }
 
 function input(w: World, extra: Partial<CutAgentAuthorityInput> = {}): CutAgentAuthorityInput {
-  return { raw: w.raw, head: w.head, assignments: [], agents: w.agents, grants: w.grants, pluginChannelsEnabled: w.plugin,
+  return { raw: w.raw, head: w.head, records: fixtureRecords(w.head, documents), assignments: [], agents: w.agents, grants: w.grants, pluginChannelsEnabled: w.plugin,
     boundEndpoints: w.bound, ruleId: hex(9), now: CREATED, ...extra,
     ...(Object.hasOwn(extra, "caller") ? { caller: extra.caller } : { caller: w.caller }) };
 }
@@ -114,7 +115,7 @@ function orderCell(ck: CutAuthorityCheck): void {
   const lostRoute = { ...replay, head: { ...replay.head, owners: {} } };
   ck.eq("A1 route before receipt: the same caller after losing space ownership gets the no-route answer, not a replay", serial(result(lostRoute)), serial(noRoute));
   ck.eq("A1 route before receipt: the same caller and changed body after losing space ownership gets the no-route answer, not a conflict", serial(result(lostRoute, { raw: body({ which: { kind: "channel", id: "other" } }) })), serial(noRoute));
-  const key = receiptKey({ kind: "person", id: SPACE_OWNER }, "req-1"), savedReceipt = replay.head.cut?.receipts[key];
+  const key = receiptKey({ kind: "person", id: SPACE_OWNER }, "req-1"), savedReceipt = fixtureRecords(replay.head, documents).receipts.get(key);
   ck.eq("A1 route/receipt control: restoring the same caller's space ownership replays the stored receipt", result(replay), { status: "replay", receipt: savedReceipt });
   ck.eq("A1 route/receipt control: restoring the same caller's space ownership exposes the whole conflict error",
     refusalError(result(replay, { raw: body({ which: { kind: "channel", id: "other" } }) })), conflictError());
@@ -210,7 +211,7 @@ function admittedRule(base: World, who: CutCaller, request: unknown): AccessRule
   if (who.entity.kind === "person" && who.entity.id === OWNER) addAccess(w, OWNER);
   return admitted(result(w, { ruleId: hex(40) })).rule;
 }
-function audit(value: AccessRule, writer: CutEntity): PolicyHeadState["rules"][string]["audit"] {
+function audit(value: AccessRule, writer: CutEntity): CutAudit {
   return { v: 1, seq: 1, op: "write", writer, at: CREATED + 1, before: null, after: value };
 }
 function requestFor(value: AccessRule, who: CutCaller, requestId = "req-1"): TestRequest {
@@ -225,7 +226,7 @@ function stored(base: World, who: CutCaller, raw = base.raw): World {
   const request = requestFor(value, who, requestId);
   const receipt = { v: 1, caller: entityOf(who), requestId, inputDigest: digest(raw), target: T, ruleId: value.id, revision: "6", changed: true, affected: 1, at: CREATED + 2 };
   return { ...base, raw, caller: who, head: keep(commitCut(open(base, request), documents, { attempt: request.attempt, changeId: value.id, rule: value,
-    audit: audit(value, entityOf(who)), receipt, altered: request.altered, obligations: [], decisions: [], token: nextToken() })) };
+    audit: audit(value, entityOf(who)), receipt, altered: request.altered, obligations: [], decisions: [], token: nextToken() }, emptyRecords())) };
 }
 
 /** An attempt that has reserved its change and stored no intent yet is already in progress for its caller, and for nobody else. */
@@ -244,7 +245,7 @@ function receiptsCell(ck: CutAuthorityCheck): void {
   const ordinaryNoRoute = result({ ...world(), caller: personCaller(OTHER) });
   ck.eq("A4 same caller and matching receipt after losing its route gets the route refusal", serial(result(lost)), serial(ordinaryNoRoute));
   ck.eq("A4 same caller and changed body after losing its route gets the same route refusal", serial(result(lost, { raw: body({ which: { kind: "channel", id: "other" } }) })), serial(result(lost)));
-  const key = receiptKey({ kind: "person", id: SPACE_OWNER }, "req-1"), receipt = saved.head.cut?.receipts[key];
+  const key = receiptKey({ kind: "person", id: SPACE_OWNER }, "req-1"), receipt = fixtureRecords(saved.head, documents).receipts.get(key);
   ck.eq("A4 restoring space ownership for the same caller replays the stored receipt", result(saved), { status: "replay", receipt });
   ck.eq("A4 restoring space ownership for the same caller exposes the whole conflict error",
     refusalError(result(saved, { raw: body({ which: { kind: "channel", id: "other" } }) })), conflictError());
@@ -254,7 +255,7 @@ function receiptsCell(ck: CutAuthorityCheck): void {
   ck.eq("A4 another caller's receipt does not match", answer(result(foreign)), "admitted");
   const a = body({ same: ["a", "b"] }), b = { same: ["a", "b"], which: { id: "work.pay", kind: "channel" }, action: "read", agent: T, requestId: "req-1" };
   const keyed = stored(world(), personCaller(SPACE_OWNER), a);
-  const keyedReceipt = keyed.head.cut?.receipts[key];
+  const keyedReceipt = fixtureRecords(keyed.head, documents).receipts.get(key);
   ck.eq("A4 object key order does not change the digest and replays the stored receipt", result(keyed, { raw: b }), { status: "replay", receipt: keyedReceipt });
   ck.eq("A4 same array order changes the digest and returns the whole conflict error", refusalError(result(keyed, { raw: body({ same: ["b", "a"] }) })), conflictError());
 }
@@ -335,22 +336,18 @@ function fixtureRule(id: string): AccessRule {
 /** A head with every table filled as the authority reads it. It holds locators only: this reader opens no document. */
 function populatedHead(): RegistrationHead {
   const rule = fixtureRule(hex(70)), other = "held-request", holder = personEntity(SPACE_OWNER), document = { token: hex(1), sha256: hex(1, 64) };
-  const receipt = { v: 1, caller: holder, requestId: other, inputDigest: hex(1, 64), target: T, ruleId: rule.id, revision: "5", changed: false, affected: 0, at: CREATED };
+  const receipt = { v: 1 as const, caller: holder, requestId: other, inputDigest: hex(1, 64), target: T, ruleId: rule.id, revision: "5", changed: false, affected: 0, at: CREATED };
   const intended = requestFor(fixtureRule(hex(75)), personCaller(SPACE_OWNER), "intent-request"), waiting = requestFor(fixtureRule(hex(76)), personCaller(SPACE_OWNER), "reserved-request");
   const end = { kind: "end-membership", revision: "5", document, person: DEPARTED };
-  return headOf({ cut: { ...emptyCut(), receipts: { [receiptKey(holder, other)]: receipt }, reservations: Object.fromEntries([reservationRow(waiting)]), intents: Object.fromEntries([intentRow(intended)]),
+  const record = encodePolicyRecord(headOf(), rule.id, nextToken(), { cut: { audit: audit(rule, holder), receipt } });
+  documents[record.name] = record.bytes;
+  return headOf({ auditSeq: 1, cut: { ...emptyCut(), records: record.tip, reservations: Object.fromEntries([reservationRow(waiting)]), intents: Object.fromEntries([intentRow(intended)]),
     changes: { [changeKey(rule.id)]: { kind: "cut", revision: "5", document, open: true }, [changeKey(hex(71))]: { ...end, open: true }, [changeKey(hex(77))]: { ...end, open: false, later: true } } } });
-}
-
-function receiptWithoutDigest(): RegistrationHead {
-  const caller = personEntity(SPACE_OWNER), requestId = "held-request", key = receiptKey(caller, requestId);
-  return malformedCutTable("receipts", { [key]: { v: 1, caller, requestId, target: T, ruleId: hex(72), revision: "5", changed: false,
-    affected: 0, at: CREATED } });
 }
 
 function unreadableCell(ck: CutAuthorityCheck): void {
   const badOwner = changedHead(head => { if (head.owners === undefined) throw new Error("the fixture head has no owners"); Reflect.set(head.owners, ownerKey(SPACE_OWNER), false); });
-  const missing = (name: "receipts" | "reservations" | "intents" | "changes") => changedHead(head => { if (head.cut === undefined) throw new Error("the fixture head has no cut state"); Reflect.deleteProperty(head.cut, name); });
+  const missing = (name: "reservations" | "intents" | "changes") => changedHead(head => { if (head.cut === undefined) throw new Error("the fixture head has no cut state"); Reflect.deleteProperty(head.cut, name); });
   const cases: readonly (readonly [string, Partial<CutAgentAuthorityInput>])[] = [
     ["record reader throws", { grants: [unreadableGrant()] }],
     ["member key is not a person", { head: { ...headOf(), members: { bad: "interval" } } }],
@@ -359,8 +356,8 @@ function unreadableCell(ck: CutAuthorityCheck): void {
     ["membership is an object", { head: decodedMember({}) }],
     ["owner entry is not true", { head: badOwner }],
     ["endpoint is bound twice", { boundEndpoints: [["billing", OWNER], ["billing", OWNER]] }],
-    ["receipt has no digest", { head: receiptWithoutDigest() }],
-    ["receipts table is absent", { head: missing("receipts") }],
+    ["the head still has a receipts table", { head: malformedCutTable("receipts", {}) }],
+    ["record reading is for another head", { head: populatedHead(), records: emptyRecords() }],
     ["intents table is absent", { head: missing("intents") }],
     ["intent is null", { head: malformedCutTable("intents", { [intentKey(hex(73))]: null }) }],
     ["reservations table is absent", { head: missing("reservations") }],
@@ -368,7 +365,7 @@ function unreadableCell(ck: CutAuthorityCheck): void {
     ["changes table is absent", { head: missing("changes") }],
     ["change entry is malformed", { head: malformedCutTable("changes", { [changeKey(hex(74))]: {} }) }],
     ["end's change entry names no person", { head: malformedCutTable("changes", { [changeKey(hex(74))]: { kind: "end-membership", revision: "5", document: { token: hex(1), sha256: hex(1, 64) }, open: true } }) }],
-    ["audit entry is malformed", { head: malformedCutTable("rules", { [hex(1)]: { rule: fixtureRule(hex(1)), audit: null } }) }],
+    ["the head still has a rules table", { head: malformedCutTable("rules", {}) }],
     ["policy revision is absent", { head: withoutPolicy() }],
     ["policy revision is unreadable", { head: decodedPolicy("bad") }],
     ["policy revision has 21 digits", { head: decodedPolicy("9".repeat(21)) }],

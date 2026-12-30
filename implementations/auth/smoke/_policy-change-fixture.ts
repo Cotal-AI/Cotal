@@ -1,18 +1,64 @@
 // Takes policy changes through the shipped builders for the smoke cells that need one. It checks nothing itself.
 import type { AccessRule } from "../src/access-evaluator.js";
 import {
-  changeKey, extendEnd, installIntent, intentKey, ownerKey, reservationKey, reserveChange, type Built, type PolicyHeadState,
+  changeKey, commitCut, extendEnd, installIntent, intentKey, ownerKey, reservationKey, reserveChange, type Built, type PolicyHeadState,
 } from "../src/channel-tag-policy-head.js";
 import type { RegistrationHead } from "../src/channel-tag-store.js";
 import {
-  encodePolicyPlanDocument, openRecord, readPolicyChangeDocument,
+  encodePolicyPlanDocument, openRecord, policyDocumentName, readPolicyChangeDocument,
   type OpenPolicyRecord, type PolicyChangeDocument, type PolicyDocumentBytes, type PolicyDocumentLocator, type PolicyEntity,
 } from "../src/policy-change-document.js";
 import { advanceRun, startRun, type PolicyLifecycleRun, type PolicyRunStep } from "../src/policy-lifecycle-run.js";
+import { cutRuleDigest, readPolicyRecord, readPolicyRecords, receiptKey, type PolicyRecords, type PolicyRecordTip } from "../src/policy-records.js";
+import type { PolicyHeadStore } from "../src/policy-head-write.js";
+import type { PolicyStores } from "../src/policy-store-broker.js";
 
 export const INCARNATION = "incarnation";
 export const ATTEMPT_TIME = 1_700_000_000_000;
 const ACKNOWLEDGED = 1_700_000_000_500;
+
+export const emptyRecords = (): PolicyRecords => ({ at: undefined, rules: new Map(), receipts: new Map(), left: new Map(), forbids: new Map(), active: new Map() });
+
+export async function brokerRecords(store: PolicyHeadStore, head: RegistrationHead): Promise<PolicyRecords> {
+  const found = await readPolicyRecords(store.policy, head);
+  if ("status" in found) throw new Error(`expected readable policy records, got ${found.status}`);
+  return found;
+}
+
+export async function brokerRecord(store: { policy: PolicyStores }, head: RegistrationHead, tip = head.cut?.records) {
+  if (!tip) throw new Error("fixture expected a policy record tip");
+  const name = policyDocumentName(tip.changeId, tip.document), found = await store.policy.readDocuments([name]);
+  if (found.status !== "read" || !found.documents[name]) throw new Error("fixture expected stored policy record bytes");
+  return readPolicyRecord(head, tip, found.documents[name]);
+}
+
+/** Indexes the immutable documents held by a pure builder fixture. Broker cells use the shipped reader. */
+export function fixtureRecords(head: RegistrationHead, documents: PolicyDocumentBytes): PolicyRecords {
+  const rules = new Map(), receipts = new Map(), left = new Map(), forbids = new Map();
+  const at = head.cut?.records;
+  for (let tip: PolicyRecordTip | undefined = at; tip;) {
+    const bytes = documents[policyDocumentName(tip.changeId, tip.document)];
+    if (!bytes) throw new Error("fixture has no policy record for this head");
+    const record = readPolicyRecord(head, tip, bytes);
+    if (record.cut) {
+      rules.set(record.cut.receipt.ruleId, record.cut.audit.after);
+      receipts.set(receiptKey(record.cut.receipt.caller, record.cut.receipt.requestId), record.cut.receipt);
+    }
+    for (const entry of record.left ?? []) left.set(entry.changeId, entry);
+    const audit = record.forbid?.audit;
+    if (audit) {
+      const rule = audit.op === "write" ? audit.after : audit.before;
+      if (!forbids.has(rule.id)) forbids.set(rule.id, { rule, removed: audit.op === "remove" });
+    }
+    tip = record.previous ?? undefined;
+  }
+  const active = new Map([...forbids.values()].filter(({ removed }) => !removed).map(({ rule }) => [JSON.stringify([rule.who.id, rule.which.id]), rule]));
+  return { at, rules, receipts, left, forbids, active };
+}
+
+export function fixtureCommitCut(head: RegistrationHead, documents: PolicyDocumentBytes, input: Parameters<typeof commitCut>[2]): Built {
+  return commitCut(head, documents, input, fixtureRecords(head, documents));
+}
 
 /** One attempt: what it reserves, and the names its plan holds. */
 export type TestRequest = {
@@ -66,15 +112,17 @@ export function policyChangeFixture(space: string, incarnation = INCARNATION) {
   };
   const planFor = (request: TestRequest): PolicyDocumentLocator => {
     const encoded = encodePolicyPlanDocument({ v: 1, space, incarnation, changeId: request.changeId, kind: request.change.kind,
-      base: request.base, altered: request.altered, reach: request.reach, unresolved: request.unresolved }, nextToken());
+      base: request.base, altered: request.altered, reach: request.reach, unresolved: request.unresolved,
+      ...(request.change.kind === "cut" ? { rule: request.change.rule } : {}) }, nextToken());
     documents[encoded.name] = encoded.bytes;
     return encoded.locator;
   };
   /** The row a reservation and an intent have in the head, for a cell that writes the head itself. */
   const reservationRow = (request: TestRequest, head?: RegistrationHead): [string, Record<string, unknown>] => [reservationKey(request.changeId), reservationOf(request, head)];
   const intentRow = (request: TestRequest, head?: RegistrationHead): [string, Record<string, unknown>] =>
-    [intentKey(request.changeId), { ...reservationOf(request, head), plan: planFor(request), ...(request.change.kind === "cut" ? { change: request.change } : {}) }];
-  const reserve = (head: RegistrationHead, request: TestRequest): Built => reserveChange(head, reservationOf(request, head), ATTEMPT_TIME);
+    [intentKey(request.changeId), { ...reservationOf(request, head), plan: planFor(request), ...(request.change.kind === "cut" ? { rule: cutRuleDigest(request.change.rule) } : {}) }];
+  const reserve = (head: RegistrationHead, request: TestRequest): Built => reserveChange(head, reservationOf(request, head), ATTEMPT_TIME,
+    request.change.kind === "cut" ? fixtureRecords(head, documents) : undefined);
   const install = (head: RegistrationHead, request: TestRequest): Built =>
     installIntent(head, documents, { changeId: request.changeId, attempt: request.attempt, change: request.change, plan: planFor(request) });
   /** The document the head names for a change, read as the shipped readers read it. */

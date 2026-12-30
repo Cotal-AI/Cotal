@@ -17,6 +17,7 @@ import { recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/wo
 import { SignJWT } from "jose";
 import { localPolicyUnix } from "../../../bin/daemon/endpoint.js";
 import { managerCommandDefs } from "../../manager/src/manager-service-contract.js";
+import type { PersonReadForbid } from "../src/access-rule-record.js";
 import { openRequestLog, provisionRequestLog } from "../src/channel-tag-log-broker.js";
 import type { RequestLogAuthority } from "../src/channel-tag-log-proof.js";
 import { ownerKey, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
@@ -29,6 +30,7 @@ import { startLocalPolicyService } from "../src/local-policy-service.js";
 import { requestLocalPolicy as requestSocket, serveLocalPolicySocket } from "../src/local-policy-socket.js";
 import { holdLocalPolicyWitness } from "../src/local-policy-witness.js";
 import { writePolicyHead } from "../src/policy-head-write.js";
+import type { ForbidAudit } from "../src/policy-records.js";
 import { openPolicyStores, provisionPolicyStores } from "../src/policy-store-broker.js";
 import { handle, makePublicHandler, type HandlerCtx } from "../src/service.js";
 import { makePublicPolicy } from "../src/service-exchange-routes.js";
@@ -36,7 +38,7 @@ import { ensureOwnerSecret, ensurePinnedIdp } from "../src/store.js";
 import { validateUserToken, type ValidatedUserToken } from "../src/token.js";
 import { limitsFor, openConnection, person } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { policyChangeFixture } from "./_policy-change-fixture.js";
+import { brokerRecord, policyChangeFixture } from "./_policy-change-fixture.js";
 import { completeEmptyStart } from "./_policy-store-cells.js";
 
 type ServiceOptions = Parameters<typeof startLocalPolicyService>[0];
@@ -140,7 +142,7 @@ async function open(pins: Pins) {
 }
 type Serving = Awaited<ReturnType<typeof open>>;
 
-async function checkAuditClock(service: Serving) {
+async function checkAuditClock(service: Serving, pins: Pins) {
   let revision = await service.check(person.id, "clock.one");
   const bounds = [];
   for (const target of ["clock.one", "clock.two"]) {
@@ -149,14 +151,23 @@ async function checkAuditClock(service: Serving) {
     bounds.push({ before, after: Date.now(), target });
     if (target === "clock.one") await delay(30);
   }
-  const { connection: { nc } } = service;
-  const manager = await jetstreamManager(nc);
-  const { state: { last_seq } } = await manager.streams.info(requestLogStream);
-  const stored = await manager.streams.getMessage(requestLogStream, { seq: last_seq });
-  assert(stored);
-  const head = decodeRegistrationHead(stored.data, account.space, last_seq)?.head;
-  assert(head);
-  const entries = Object.values(head.cut?.personReadForbids ?? {});
+  const observer = await openConnection(broker, account);
+  const entries: { rule: PersonReadForbid; audit: ForbidAudit }[] = [];
+  try {
+    const manager = await jetstreamManager(observer.nc);
+    const { state: { last_seq } } = await manager.streams.info(requestLogStream);
+    const stored = await manager.streams.getMessage(requestLogStream, { seq: last_seq });
+    assert(stored);
+    const head = decodeRegistrationHead(stored.data, account.space, last_seq)?.head;
+    assert(head);
+    const policy = await openPolicyStores({ ...observer, ...placement, created: pins.storesCreated });
+    for (let tip = head.cut?.records; tip && entries.length < bounds.length;) {
+      const record = await brokerRecord({ policy }, head, tip), audit = record.forbid?.audit;
+      assert(audit?.op === "write");
+      entries.push({ rule: audit.after, audit });
+      tip = record.previous ?? undefined;
+    }
+  } finally { await observer.nc.close(); }
   const times = bounds.map(({ before, after, target }) => {
     const entry = entries.find(({ rule }) => rule.which.id === target);
     assert(entry);
@@ -484,7 +495,7 @@ try {
     assert.equal(await serving.check(person.id, channel), current);
     await refuseWitnessLoss(serving, await mutations(serving));
     await checkCLI(serving);
-    await checkAuditClock(serving);
+    await checkAuditClock(serving, pins);
   } finally { await serving.close(); }
   await restartAfterCrash(pins);
   const latestWitness = readFileSync(witnessPath);

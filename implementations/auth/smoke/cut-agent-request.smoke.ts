@@ -31,7 +31,7 @@ const billing = ["billing", M];
 const callAction = { call: ["send"], endpoint: billing, instanceId: INSTANCE };
 
 const bare = { v: 1, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, agents: {}, registrations: {}, fence: 0, policyVersion: 1, incarnation: "incarnation" };
-const emptyCut = { rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} };
+const emptyCut = { reservations: {}, intents: {}, changes: {} };
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 
 function headOf(cut?: unknown): RegistrationHead {

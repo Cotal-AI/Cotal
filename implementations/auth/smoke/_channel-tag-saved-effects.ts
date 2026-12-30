@@ -152,7 +152,7 @@ async function controllerAdmission(broker: HostedAuthFixture, account: HostedAut
 
 // Auth sources that reach the private tag files and do not carry their prefix. They are private too: only a private source may import one.
 const privateNames = ["access-rule-policy", "cut-agent-authority", "cut-fence-reads", "cut-standing", "local-policy-command", "local-policy-service", "local-policy-socket",
-  "local-policy-witness", "policy-change-document", "policy-head-room", "policy-head-write", "policy-lifecycle-run", "policy-root-reading", "policy-store-broker"];
+  "local-policy-witness", "policy-change-document", "policy-head-room", "policy-head-write", "policy-lifecycle-run", "policy-records", "policy-root-reading", "policy-store-broker"];
 const privatePath = new RegExp(`(?:^|/)(?:_?channel-tag-[^/]+|(?:${privateNames.join("|")})(?:\\.[^/]+)?)$`);
 
 type Loads = { literals: string[]; computed: string[] };

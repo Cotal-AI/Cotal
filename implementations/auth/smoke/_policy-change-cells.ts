@@ -4,7 +4,7 @@
 import { canonicalJson } from "@cotal-ai/core";
 import type { AccessRule } from "../src/access-evaluator.js";
 import {
-  changeKey, commitCut, commitMembershipEnd, endKey, extendEnd, installIntent, ownerKey, policyOf, policyTransition, receiptKey, reserveChange, setOwner, settle,
+  changeKey, commitMembershipEnd, endKey, extendEnd, installIntent, ownerKey, policyOf, policyTransition, receiptKey, reserveChange, setOwner, settle,
   type Built, type EndResult, type PolicyHeadState,
 } from "../src/channel-tag-policy-head.js";
 import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
@@ -15,7 +15,7 @@ import {
   type PolicyDocumentBytes, type PolicyEntity,
 } from "../src/policy-change-document.js";
 import { advanceRun, parsePolicyLifecycleRun, startRun, type PolicyLifecycleRun, type PolicyRunStep } from "../src/policy-lifecycle-run.js";
-import { completeRun, INCARNATION, policyChangeFixture, runSteps, sweepOrdinary, type TestRequest } from "./_policy-change-fixture.js";
+import { completeRun, emptyRecords, fixtureCommitCut as commitCut, fixtureRecords, INCARNATION, policyChangeFixture, runSteps, sweepOrdinary, type TestRequest } from "./_policy-change-fixture.js";
 
 export type PolicyChangeCheck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
 type Ck = PolicyChangeCheck;
@@ -42,7 +42,7 @@ const agentOf = (n: number): PolicyEntity => ({ kind: "agent", id: agent(n) });
 
 const alice = person(1), bob = person(2), carol = person(3), dave = person(4);
 const ALICE = personOf(alice), BOB = personOf(bob), TARGET = agentOf(1);
-const EMPTY: PolicyHeadState = { rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} };
+const EMPTY: PolicyHeadState = { reservations: {}, intents: {}, changes: {} };
 const INPUTS = { token: hex(91), sha256: hex(91, 64) };
 const POSITION = { incarnation: INCARNATION, sequence: 7 };
 const OWN = ["eviction", "consumer", "purge"];
@@ -66,7 +66,7 @@ function ruleFor(n: number): AccessRule {
 /** Whether a call throws one of the policy modules' own refusals. Another error is a fault of the cell and goes on. */
 function refused(run: () => unknown): boolean {
   try { run(); return false; }
-  catch (error) { if (error instanceof Error && error.message.startsWith("policy-")) return true; throw error; }
+  catch (error) { if (error instanceof Error && /^policy[- ]/.test(error.message)) return true; throw error; }
 }
 
 function readHead(value: unknown): RegistrationHead {
@@ -124,7 +124,8 @@ function world(extra: Record<string, unknown> = {}) {
     settle(head, held, { token: nextToken(), runs: [], ...edit });
   const taken = (head: RegistrationHead, run: PolicyLifecycleRun): RegistrationHead => landed(settled(head, { runs: [run] }));
   const close = (head: RegistrationHead, ...lifecycles: number[]): RegistrationHead => landed(settled(head, { runs: lifecycles.map(n => runOf(head, n)) }));
-  const standing = (head: RegistrationHead, n: number, runs: Readonly<Record<string, PolicyLifecycleRun>> = {}, held: PolicyDocumentBytes = documents) => cutStanding(head, held, runs, hex(n));
+  const standing = (head: RegistrationHead, n: number, runs: Readonly<Record<string, PolicyLifecycleRun>> = {}, held: PolicyDocumentBytes = documents) =>
+    cutStanding(head, held, runs, hex(n), fixtureRecords(head, documents));
   const waiting = (head: RegistrationHead, n: number, ...runs: PolicyLifecycleRun[]): unknown => {
     const found = standing(head, n, Object.fromEntries(runs.map(run => [run.lifecycle, run])));
     return found.status === "read" ? [...found.waiting] : found.status;
@@ -358,21 +359,13 @@ function roomCell(ck: Ck): void {
     });
     return readHead({ ...w.start, policy: { v: 1, revision: String(count + 5), assignments: [] }, cut: { ...EMPTY, changes: Object.fromEntries(rows) } });
   };
-  const withCuts = (count: number): RegistrationHead => {
-    const head = filled(80), state = cutOf(head), changes = { ...state.changes };
-    for (const n of range(count)) changes[changeKey(hex(n + 10))] = { kind: "cut", revision: "5", document: INPUTS, open: false };
-    return readHead({ ...head, cut: { ...state, changes } });
-  };
-  ck.eq("with 63 cuts another cut commits and with 64 it is full, regardless of ends", [w.cutBuilt(withCuts(63), 1).status, w.cutBuilt(withCuts(64), 1).status], ["next", "full"]);
   const ending = (count: number, finished = 0): RegistrationHead => { const head = filled(count, finished); return w.opened(head, w.endRequest(head, 1)); };
   const ends = (head: RegistrationHead): Built => commitMembershipEnd(head, w.documents, w.endInput(1));
   ck.eq("with 64 and with 79 changes a membership ends", [ends(ending(64)).status, ends(ending(79)).status], ["next", "next"]);
   const full = ending(80, 8), done = w.landed(ends(full));
   ck.eq("the 81st end commits without waiting for any older end to leave", [changesOf(done).length, done.members[ownerKey(bob)]], [81, null]);
-  const eight = range(8).reduce((head, n) => w.cut(head, n), w.start), { rules, receipts } = cutOf(eight), firstReceipt = receiptKey(ALICE, "req-1");
-  const ninth = (cut: Partial<PolicyHeadState>): string => w.cutBuilt(readHead({ ...eight, cut: { ...cutOf(eight), ...cut } }), 9).status;
-  ck.eq("the ninth rule alone and the ninth receipt alone are full; with room in both the cut commits",
-    [ninth({ receipts: without(receipts, firstReceipt) }), ninth({ rules: without(rules, hex(1)) }), ninth({ receipts: without(receipts, firstReceipt), rules: without(rules, hex(1)) })], ["full", "full", "next"]);
+  const ten = range(10).reduce((head, n) => w.cut(head, n), w.start), records = fixtureRecords(ten, w.documents);
+  ck.eq("the tenth cut retains ten rules and receipts while its oldest work leaves", [records.rules.size, records.receipts.size, records.left.has(hex(1))], [10, 10, true]);
 }
 
 function subjectsOf(owner: string, n: number): [string, FenceSubject][] {
@@ -466,7 +459,7 @@ function oneDocumentCell(ck: Ck): void {
 }
 
 function fullTablesCell(ck: Ck): void {
-  const w = world(), request = (n: number): TestRequest => w.cutRequest(w.start, n);
+  const w = world({ owners: { [ownerKey(alice)]: true } }), request = (n: number): TestRequest => w.cutRequest(w.start, n);
   const reserved = (count: number): RegistrationHead => range(count).reduce((head, n) => w.landed(w.reserve(head, request(n))), w.start), planned = range(8).reduce((head, n) => w.opened(head, request(n)), w.start);
   ck.eq("the eighth reservation is stored and the ninth is full", [w.reserve(reserved(7), request(8)).status, w.reserve(reserved(8), request(9)).status], ["next", "full"]);
   const waiting = w.landed(w.reserve(planned, request(9)));
@@ -554,7 +547,7 @@ function revisionWidthCell(ck: Ck): void {
   const head = near.cut(near.start, 1, { decisions: [TARGET] });
   ck.ok("a served revision of 21 digits or with a leading zero is refused", [over, "07"].every(servedRevision => refused(() => near.settled(head, { servedRevision }))));
   ck.eq("control: the head's own of 20 digits is taken, and a higher one of 20 digits is not committed", [policyOf(head).revision, last].map(servedRevision => near.settled(head, { servedRevision }).status), ["next", "restart"]);
-  const plan = (base: string) => encodePolicyPlanDocument({ v: 1, space: SPACE, incarnation: INCARNATION, changeId: hex(1), kind: "cut", base, altered: [], reach: [], unresolved: [] }, hex(1)).document.base;
+  const plan = (base: string) => encodePolicyPlanDocument({ v: 1, space: SPACE, incarnation: INCARNATION, changeId: hex(1), kind: "cut", rule: ruleFor(1), base, altered: [], reach: [], unresolved: [] }, hex(1)).document.base;
   ck.eq("a plan holds a base of 20 digits and not one of 21", [plan(last), refused(() => plan(over))], [last, true]);
 }
 
@@ -570,8 +563,8 @@ function boundIntentCell(ck: Ck): void {
   const members = w.landed(commitMembershipEnd(ending, w.documents, w.endInput(2))).members;
   ck.eq("the end that commits ends the intent's person and nobody else", [members[ownerKey(bob)], members[ownerKey(carol)] === null], [null, false]);
   ck.eq("a second change id at one receipt key is refused for the attempt that holds it, and sends another attempt to the first", [
-    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-1", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }, AT).status,
-    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-3", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }, AT).status], ["no-commit", "replay"]);
+    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-1", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }, AT, emptyRecords()).status,
+    reserveChange(open, { v: 1, changeId: hex(3), attempt: "attempt-3", kind: "cut", receiptKey: receiptKey(ALICE, "req-1"), base: "5", deadline: AT }, AT, emptyRecords()).status], ["no-commit", "replay"]);
 }
 
 function waitedEndCell(ck: Ck): void {
@@ -579,10 +572,9 @@ function waitedEndCell(ck: Ck): void {
   const byRecord = w.sweep(w.close(w.cut(w.end(w.start, 1, { obligations: [obligation(BOB, 1)] }), 2), 1), 1);
   const byName = w.sweep(w.resolve(w.cut(w.end(w.start, 1, { unresolved: [TARGET] }), 2), 1, { principal: TARGET, kind: "unchanged" }), 1);
   for (const [label, waited] of [["an obligation id", byRecord], ["an unresolved principal", byName]] as const) {
-    const after = finish(waited), cut = cutOf(after), name = policyDocumentName(hex(1), w.entry(after, 1).document);
-    ck.eq(`the oldest of nine finished ends stays while a kept cut names it by ${label}`, [changesOf(after), w.waiting(after, 2)], [keysOf(1, 2, ...more), []]);
-    ck.eq(`without that end's entry, or without its document, the cut named by ${label} is unreadable and never in force`,
-      [w.standing(readHead({ ...after, cut: { ...cut, changes: without(cut.changes, changeKey(hex(1))) } }), 2).status, w.standing(after, 2, {}, without(w.documents, name)).status], ["unreadable", "unreadable"]);
+    const after = finish(waited), name = policyDocumentName(hex(1), w.entry(waited, 1).document);
+    ck.eq(`the oldest finished end leaves and a cut that names it by ${label} stays in force`, [changesOf(after), w.waiting(after, 2)], [keysOf(2, ...more), []]);
+    ck.eq(`a missing document while its end still stands is unreadable (${label})`, w.standing(waited, 2, {}, without(w.documents, name)).status, "unreadable");
   }
   ck.eq("control: with no cut that names it the oldest of the nine leaves", changesOf(finish(w.finishedEnd(w.start, 1))), keysOf(...more));
 }
@@ -592,12 +584,11 @@ function keptChainCell(ck: Ck): void {
   const second = w.close(w.cut(w.sweep(w.close(first, 1), 1), 3, { obligations: [obligation(agentOf(3), 3)] }), 2), crowded = more.reduce(w.finishedEnd, second);
   ck.eq("the last cut names the one before it, and only that one names the end", [w.documentOf(crowded, hex(3)), w.documentOf(crowded, hex(2))].map(document => document.kind === "cut" ? document.waits.records.map(row => row.lifecycle).sort() : []),
     [[lifecycle(2), lifecycle(3)], [lifecycle(1), lifecycle(2)]]);
-  // No builder removes a receipt, so the cell takes them out by hand.
-  const unnamed = w.finishedEnd(readHead({ ...crowded, cut: { ...cutOf(crowded), receipts: {} } }), 19), newest = [...more.slice(1), 19];
-  ck.eq("an open cut keeps the cut it names and, through it, the end", changesOf(unnamed), keysOf(1, 2, 3, ...newest));
+  const unnamed = w.finishedEnd(crowded, 19), newest = [...more.slice(1), 19];
+  ck.eq("an open cut does not hold a finished end through another cut", changesOf(unnamed), keysOf(2, 3, ...newest));
   const last = w.close(unnamed, 3);
-  ck.eq("the write that finishes the last cut keeps it with all that it names", changesOf(last), keysOf(1, 2, 3, ...newest));
-  ck.eq("when nothing names them any more all three leave in the next one", changesOf(w.landed(w.settled(last, {}))), keysOf(...newest));
+  ck.eq("the newest finished cuts stay and their answers remain in force", [changesOf(last), w.waiting(last, 2), w.waiting(last, 3)], [keysOf(2, 3, ...newest), [], []]);
+  ck.eq("control: settling again changes nothing", w.settled(last, {}).status, "unchanged");
 }
 
 function leavingEndCell(ck: Ck): void {
@@ -682,8 +673,8 @@ function replacementCell(ck: Ck): void {
   ck.eq("a close that is not there, or belongs to another lifecycle, is refused", [replaced(again, hex(803)).status, replaced(again, first, lifecycle(2)).status], ["restart", "restart"]);
   ck.eq("a token that is already a close is not used again, and a new one is taken", [w.settled(again, { token: first, servedRevision: "6" }).status, w.settled(again, { servedRevision: "6" }).status], ["restart", "unchanged"]);
   ck.eq("a run that only confirms says nothing about a replacement", said(w.taken(joined, w.runOf(single, 1)), 1, 2), ["confirmed", "open"]);
-  const several = closeWith(w.cut(w.start, 1, { obligations: [obligation(TARGET, 1, { replace: true }), obligation(TARGET, 1, { replace: true, superseded: [credential(9)] }), obligation(TARGET, 2, { replace: true })] }), first, 1, 2);
-  ck.eq("the count is of lifecycles, not of obligations", [reissued(w.landed(replaced(several, first)), 1), reissued(w.landed(replaced(w.landed(replaced(several, first)), first, lifecycle(2))), 1)], [[1, true], [2, true]]);
+  const several = closeWith(w.cut(w.start, 1, { obligations: [obligation(TARGET, 1, { replace: true }), obligation(TARGET, 2, { replace: true })] }), first, 1, 2);
+  ck.eq("each lifecycle counts once its own replacement is made", [reissued(w.landed(replaced(several, first)), 1), reissued(w.landed(replaced(w.landed(replaced(several, first)), first, lifecycle(2))), 1)], [[1, true], [2, true]]);
 }
 
 export const policyChangeCells: readonly (readonly [string, (ck: Ck) => void])[] = [
@@ -713,8 +704,8 @@ export const policyChangeCells: readonly (readonly [string, (ck: Ck) => void])[]
   ["One lifecycle has one principal", onePrincipalCell],
   ["A policy revision never passes 20 digits", revisionWidthCell],
   ["An intent binds the rule or the person that its commit stores", boundIntentCell],
-  ["A finished end stays while a kept cut waited for it", waitedEndCell],
-  ["What a kept entry names stays with it, and leaves with it", keptChainCell],
+  ["A finished end leaves and the cut standing stays right", waitedEndCell],
+  ["An open cut does not pin a finished end through another cut", keptChainCell],
   ["An end leaves only after a stored head said that it is closed", leavingEndCell],
   ["One token on two lifecycles", sharedTokenCell],
   ["A later change with the same token never stands in for the earlier one", laterSameTokenCell],

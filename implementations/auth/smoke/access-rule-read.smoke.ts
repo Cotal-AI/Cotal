@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
+import { canonicalJson } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { accessRulePolicy } from "../src/access-rule-policy.js";
 import type { PersonReadForbid } from "../src/access-rule-record.js";
-import { commitPersonReadForbid, nextPolicyRevision, policyFieldsReadable, policyOf, policyTransition, removePersonReadForbid, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
+import { commitPersonReadForbid, nextPolicyRevision, policyFieldsReadable, policyOf, policyTransition, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
 import { readPolicy, writePolicyHead } from "../src/policy-head-write.js";
 import type { RegistrationHead } from "../src/channel-tag-store.js";
+import { policyDocumentLocator, policyDocumentName } from "../src/policy-change-document.js";
+import { readPolicyRecord } from "../src/policy-records.js";
 import { fixture, person } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { completeEmptyStart, openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
+import { brokerRecord, brokerRecords, emptyRecords } from "./_policy-change-fixture.js";
 
 type World = Awaited<ReturnType<typeof openPolicyTestWorld>>;
 const suite = createSuite();
@@ -27,33 +31,39 @@ async function checkRule(world: World) {
   const base = policyOf(marked.head).revision;
   assert.equal(await check(person.id, channel), base, "a proved empty head preserves the independent allow");
 
-  const built = commitPersonReadForbid(marked.head, rule, base);
+  const built = commitPersonReadForbid(marked.head, rule, base, emptyRecords());
   assert.equal(built.status, "next");
   const { head } = built;
   assert.ok(policyFieldsReadable({ ...head }));
-  assert.equal(policyTransition(marked.head, head), "policy");
+  assert.equal(policyTransition(marked.head, head), "end");
   const cut = head.cut!;
   const audit = { v: 1 as const, seq: 1, op: "write" as const, writer: "local operator" as const, at: rule.createdAt, before: null, after: rule };
-  const entry = { rule, audit };
-  assert.deepEqual(cut.personReadForbids?.[rule.id], entry);
-  const withRule = (value: unknown, after: unknown) => ({ ...head, cut: { ...cut, personReadForbids: { [rule.id]: { rule: value, audit: { ...audit, after } } } } });
-  const wrapped = withRule({ record: rule, side: "object", scope: { kind: "space" }, writerGrantOccurrence: "fixture-writer" }, rule);
-  assert.ok(!policyFieldsReadable(wrapped), "an object-side wrapper of a valid rule with matching audit is unreadable");
-  await assert.rejects(writePolicyHead(store, { reads: () => [], build: () => ({ ...built, head: wrapped as unknown as RegistrationHead }) }),
-    /ChannelTagTransitionUnproved/);
+  const tip = cut.records!;
+  const record = readPolicyRecord(head, tip, built.documents[policyDocumentName(tip.changeId, tip.document)]!);
+  assert.deepEqual(record.forbid?.audit, audit);
+  const withAudit = (edit: Record<string, unknown>) => {
+    const bytes = Buffer.from(canonicalJson({ ...record, forbid: { audit: { ...audit, ...edit } } }));
+    const document = policyDocumentLocator(tip.document.token, bytes);
+    return { bytes, next: { ...tip, document } };
+  };
+  const wrapped = withAudit({ after: { record: rule, side: "object", scope: { kind: "space" }, writerGrantOccurrence: "fixture-writer" } });
+  assert.throws(() => readPolicyRecord(head, wrapped.next, wrapped.bytes), "an object-side wrapper is unreadable");
+  assert.deepEqual(await writePolicyHead(store, { reads: () => [], build: () => ({ ...built,
+    head: { ...head, cut: { ...cut, records: wrapped.next } }, documents: { [policyDocumentName(tip.changeId, wrapped.next.document)]: wrapped.bytes } }) }), { status: "unproved" });
   assert.equal(await check(person.id, channel), base);
   const wrongPerson = { ...rule, who: { kind: "person", id: ["https://synthetic.example", "reader"] } };
-  assert.ok(!policyFieldsReadable(withRule(wrongPerson, wrongPerson)), "a person without a recorded key is unreadable");
-  assert.ok(!policyFieldsReadable(withRule(rule, { ...rule, createdAt: 2 })), "the rule must match its audit");
+  const unreadable = (edit: Record<string, unknown>) => { const { bytes, next } = withAudit(edit); assert.throws(() => readPolicyRecord(head, next, bytes)); };
+  unreadable({ after: wrongPerson });
+  unreadable({ after: { ...rule, createdAt: 2 } });
   const badChannel = { ...rule, which: { ...rule.which, id: `${channel}\n` } };
-  assert.ok(!policyFieldsReadable(withRule(badChannel, badChannel)), "a stored channel cannot contain whitespace");
-  const falseAudit = { ...head, auditSeq: 2, cut: { ...cut, personReadForbids: { [rule.id]: { rule, audit: { ...audit, seq: 2 } } } } };
+  unreadable({ after: badChannel });
+  const falseAudit = { ...head, auditSeq: 2 };
   assert.equal(policyTransition(marked.head, falseAudit), undefined, "an addition must advance the audit by one");
   assert.equal(policyTransition(marked.head, { ...head, owners: { [JSON.stringify(person.id)]: true } }), undefined, "a rule cannot also set an owner");
-  assert.ok(!policyFieldsReadable({ ...head, cut: { ...cut, rules: { [rule.id]: entry } } }), "a cut table refuses a person rule");
+  assert.ok(!policyFieldsReadable({ ...head, cut: { ...cut, rules: { [rule.id]: { rule, audit } } } }), "the old rule table is refused");
 
   const priorInfo = await store.log.manager.streams.info(store.log.stream);
-  const landed = await writePolicyHead(store, { reads: () => [], build: head => commitPersonReadForbid(head, rule, base) });
+  const landed = await writePolicyHead(store, { reads: () => [], observe: head => brokerRecords(observer, head), build: (head, _docs, records) => commitPersonReadForbid(head, rule, base, records) });
   assert.equal(landed.status, "landed");
   const snapshot = await readPolicy(observer);
   assert.equal(snapshot.status, "read");
@@ -144,16 +154,16 @@ async function checkRemoval({ store, observer }: World, before: Awaited<ReturnTy
   assert.equal(removed, nextPolicyRevision(current));
   const after = await readPolicy(observer);
   assert.equal(after.status, "read");
-  const state = after.head.cut!, original = before.head.cut?.personReadForbids?.[rule.id];
-  assert(original);
+  const state = after.head.cut!, beforeRecords = await brokerRecords(observer, before.head), records = await brokerRecords(observer, after.head);
+  assert.deepEqual(beforeRecords.forbids.get(rule.id), { rule, removed: false });
   assert.equal(after.head.auditSeq, (before.head.auditSeq ?? 0) + 1);
   assert.equal(after.position.sequence, before.position.sequence + 1);
-  const entry = state.personReadForbids?.[rule.id];
-  assert(entry?.removal);
-  assert.deepEqual(entry, { ...original, removal: { v: 1, seq: after.head.auditSeq, op: "remove", writer: "local operator",
-    at: entry.removal.at, before: rule, after: null } });
+  const removal = (await brokerRecord(observer, after.head)).forbid?.audit;
+  assert(removal?.op === "remove");
+  assert.deepEqual(removal, { v: 1, seq: after.head.auditSeq, op: "remove", writer: "local operator", at: removal.at, before: rule, after: null });
+  assert.deepEqual(records.forbids.get(rule.id), { rule, removed: true });
   assert.equal(after.head.owners, undefined);
-  assert.deepEqual(state.rules, before.head.cut?.rules);
+  assert.deepEqual(records.rules, beforeRecords.rules);
   assert.equal(await policy.check(person.id, channel), removed);
   await assert.rejects(policy.check(person.id, "during-removal"), /withdrawn/);
   await assert.rejects(policy.remove(person.id, channel, removed), { code: "not-found" });
@@ -162,21 +172,14 @@ async function checkRemoval({ store, observer }: World, before: Awaited<ReturnTy
   assert.equal(sends, 0);
   suite.check("removal commits atomically with the full rule in the audit before field", true);
 
-  const { [rule.id]: _removed, ...others } = state.personReadForbids ?? {};
-  for (const cut of [{ ...state, rules: {} }, { ...state, personReadForbids: others }, { ...state, personReadForbids: { [rule.id]: entry } }]) {
+  const { records: _removed, ...withoutTip } = state;
+  for (const cut of [{ ...state, rules: {} }, withoutTip, { ...state, records: before.head.cut?.records }]) {
     const invalid = { ...after.head, cut, policy: { ...policyOf(after.head), revision: nextPolicyRevision(removed) } };
-    await assert.rejects(writePolicyHead(store, { reads: () => [], build: () => ({ status: "next", head: invalid, documents: {} }) }), /ChannelTagTransitionUnproved/);
+    await assert.rejects(writePolicyHead(store, { reads: () => [], build: () => ({ status: "next", head: invalid as RegistrationHead, documents: {} }) }), /ChannelTagTransitionUnproved/);
   }
   assert.deepEqual(await readPolicy(observer), after);
   suite.check("a different rule cannot disappear, and the removed forbid keeps its audit", true);
 
-  const removal = removePersonReadForbid(before.head, person.id, channel, current, 2);
-  assert.equal(removal.status, "next");
-  const removedCut = removal.head.cut!, removedEntry = removedCut.personReadForbids?.[rule.id];
-  assert(removedEntry?.removal);
-  const badRemoval = { ...removedEntry.removal, before: { ...rule, createdAt: 3 } };
-  assert.equal(policyTransition(before.head, { ...removal.head, cut: { ...removedCut,
-    personReadForbids: { ...removedCut.personReadForbids, [rule.id]: { ...removedEntry, removal: badRemoval } } } }), undefined);
 }
 
 const broker = await startHostedAuthFixture("access-read", 1);
