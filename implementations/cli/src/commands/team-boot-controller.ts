@@ -18,7 +18,7 @@ import { buildLaunchSpec, genRunId, launchSpecOwner, manifestToChannels, teamFil
 import { personaReferences } from "../lib/manifest/resolve.js";
 import { observeServiceProcess, serviceInstances } from "../lib/service-instances.js";
 import { acquireStackOperationLock, readStackJournal, stackStartedWithoutManager, STACK_DEFINITION, type StackJournal } from "../lib/stack-journal.js";
-import { agentsTakenBack, findFreshTeamInputs, findLeftAgents, removeLeftAgents, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary, type LeftAgent } from "../lib/team-fresh.js";
+import { agentsTakenBack, findFreshTeamInputs, findLeftAgents, leftAgentText, removeLeftAgents, teamTabsToClose, writeFreshTeamAttempt, writeFreshTeamInputs, writeFreshTeamSummary, type LeftAgent } from "../lib/team-fresh.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { startControllerStack, stackMembersView, stackUpForegroundNotice } from "./stack-up.js";
 import { assertManagerLogin, assertUserStackTransport, preflightUserStack, userLoginState } from "./stack-user-auth.js";
@@ -100,12 +100,13 @@ function teamSources(file: string): Record<string, string> {
   return Object.fromEntries([file, ...personas].map((path) => [path, digest(path)]));
 }
 
-/** The checks before a team that an earlier boot of this stack started is started again. Another signed-in person is
- *  refused. The operator says yes when a file changed since, when the earlier boot left no record to compare, when its
- *  agents ran where a stop can leave them running, or when an earlier stop let the agents in `left` go on. The team starts
- *  from the files as they are now, with the grant of the person who boots it now, in every case. False when the operator
- *  declines. */
-async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>, left: readonly LeftAgent[]): Promise<boolean> {
+/** What the operator says yes to, in words. `tabs` is the part about tabs that an earlier boot's agents can go on in. */
+interface ToConfirm { open: string[]; tabs: string | undefined }
+
+/** What an earlier boot of this stack leaves the operator to confirm before the team is started again: a file changed since,
+ *  that boot left no record to compare, or its agents ran where a stop can leave them running. Another signed-in person is
+ *  refused. */
+async function sinceEarlierBoot(plan: FreshTeamBootPlan, earlierBoot: string, sources: Record<string, string>): Promise<ToConfirm> {
   const inputs = findFreshTeamInputs(plan.root, earlierBoot), before = inputs?.sources, tabs = teamTabsToClose(inputs, plan.mode), target = { root: plan.root, space: plan.space, deploymentId: earlierBoot };
   const open: string[] = [];
   if (!before) open.push("the last boot of this team left no record of the files it read");
@@ -121,11 +122,20 @@ async function startAgain(request: ControllerTeamBootRequest, plan: FreshTeamBoo
     else if (owner !== login.owner) throw new CommandFailure("refused", "CONFLICT", "another person booted this team before; nothing was started", { target, remedy: "sign in as that person with `cotal login`, or boot the file as a new space in another folder prepared with `cotal space create <space>`" });
   }
   if (tabs) open.push(tabs);
-  for (const { name, runtime, path } of left) {
-    const message = `an earlier stop let the agent ${name} go on in ${runtime ?? "a runtime that its file does not name"}, and nothing shows that its program ended, so close it first (a yes removes its file ${path})`;
+  return { open, tabs };
+}
+
+/** The question before a team is started: about its earlier boot, when it had one, and about the agents in `left` that an
+ *  earlier stop let go on. The team starts from the files as they are now, with the grant of the person who boots it now, in
+ *  every case. False when the operator declines. */
+async function agreed(request: ControllerTeamBootRequest, plan: FreshTeamBootPlan, earlierBoot: string | undefined, sources: Record<string, string>, left: readonly LeftAgent[]): Promise<boolean> {
+  const target = { root: plan.root, space: plan.space, ...(earlierBoot !== undefined ? { deploymentId: earlierBoot } : {}) };
+  const { open, tabs }: ToConfirm = earlierBoot === undefined ? { open: [], tabs: undefined } : await sinceEarlierBoot(plan, earlierBoot, sources);
+  for (const agent of left) {
+    const message = leftAgentText(agent);
     open.push(message);
     // A yes given in advance answers for a program the operator may not know of, so it is still named.
-    if (request.yes) recordOperationWarning({ code: "AGENT_MAY_STILL_RUN", target: { space: plan.space, agent: name, path }, message: oneLine(message) }, { echo: request.presentation !== "json" });
+    if (request.yes) recordOperationWarning({ code: "AGENT_MAY_STILL_RUN", target: { space: plan.space, agent: agent.name, path: agent.path }, message: oneLine(message) }, { echo: request.presentation !== "json" });
   }
   if (!open.length || request.yes) return true;
   const why = open.join("; ");
@@ -180,8 +190,8 @@ export async function controllerTeamBoot(request: ControllerTeamBootRequest): Pr
     await assertManagerLogin(plan.root, plan.space, request.retry, "nothing was started or written");
   }
   if (readMaintenanceJournal(plan.root)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "this root retains a maintenance or recovery attempt; team boot cannot substitute an ordinary startup", { target: { root: plan.root, space: plan.space } });
-  const left = binding?.earlierBoot !== undefined ? findLeftAgents(plan.root, plan.space) : [];
-  if (binding?.earlierBoot !== undefined && !await startAgain(request, plan, binding.earlierBoot, sources, left)) {
+  const left = findLeftAgents(plan.root, plan.space);
+  if (!await agreed(request, plan, binding?.earlierBoot, sources, left)) {
     prompts.cancel("Nothing was started.");
     return;
   }
@@ -207,7 +217,7 @@ async function startTeamBoot(request: ControllerTeamBootRequest, plan: FreshTeam
   let storeWarnings: OutputWarning[] = [];
   try {
     if (binding) recheckStackResume(binding, plan.manifestPath); else await recheckFreshTeamBoot(plan);
-    removeLeftAgents(left);
+    removeLeftAgents(plan.root, plan.space, left, `${request.retry()}${request.yes ? " and --yes" : ""}`);
     const deploymentId = genRunId();
     try { writeFreshTeamAttempt(plan.root, { schemaVersion: 1, kind: "fresh-team-attempt", deploymentId, space: plan.space, root: plan.root, server: plan.server, authMode: plan.mode, manifestPath: plan.manifestPath, createdAt: new Date().toISOString() }); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "fresh boot intent creation or its durability did not confirm; no trust preparation, launch spec or listener was requested", { target: { space: plan.space, deploymentId, root: plan.root }, remedy: "inspect the exact intent path before deciding whether any further boot can be attempted" }); }

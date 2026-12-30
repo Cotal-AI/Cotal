@@ -1,6 +1,6 @@
 /** Offline: which agents a team boot finds as left by an earlier stop, what it removes, and which files among the seat records
  *  keep a stop from counting as one that ended every agent. */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -26,15 +26,23 @@ try {
   check("only a reference without its seat record is found, by agent, runtime and file; one that names no runtime is found too",
     JSON.stringify(seen) === JSON.stringify([["one", undefined, join(seats, "one.runtime-ref")], ["two", "tmux", join(seats, "two.runtime-ref")]]), seen);
 
-  writeFileSync(join(seats, "one.runtime-ref"), reference("orca"), { mode: 0o600 });
-  writeFileSync(join(seats, "new.runtime-ref"), reference("tmux"), { mode: 0o600 });
-  removeLeftAgents(found);
-  const stay = readdirSync(seats).sort().join();
-  check("of these files only one that still has the bytes it was found with is removed", stay === [".runtime-ref", "asleep.json", "kept.json", "kept.runtime-ref", "new.runtime-ref", "one.runtime-ref"].join(), stay);
-  removeLeftAgents(found);
-  check("one that is already gone is no error", !existsSync(join(seats, "two.runtime-ref")));
+  // What the boot does under its lock, after the operator was asked about `found`.
+  const retry = "`cotal team boot team.yaml`", remove = () => removeLeftAgents(root, space, found, retry), files = () => readdirSync(seats).sort().join(), before = files();
+  for (const [what, name, text] of [["is new", "new", reference("tmux")], ["has other bytes", "one", reference("orca")]] as const) {
+    const path = join(seats, `${name}.runtime-ref`), was = existsSync(path) ? readFileSync(path, "utf8") : undefined;
+    writeFileSync(path, text, { mode: 0o600 });
+    const all = files(), refused = refusal(remove), kept = files();
+    check(`a reference that ${what} since the boot looked refuses with the same command as the way out, and every file stays`,
+      refused?.code === "CONFLICT" && (refused.target as { agents?: string[] }).agents?.join() === name && refused.remedy?.includes(retry) === true && kept === all, { refused: refused?.message, target: refused?.target, remedy: refused?.remedy, kept });
+    if (was === undefined) rmSync(path); else writeFileSync(path, was, { mode: 0o600 });
+  }
+  rmSync(join(seats, "two.runtime-ref"));
+  const late = refusal(remove), stay = files();
+  check("otherwise the references that were named are removed and nothing else, and one that is gone by then is no error",
+    before.includes("two.runtime-ref") && late === undefined && stay === [".runtime-ref", "asleep.json", "kept.json", "kept.runtime-ref"].join(), { late: late?.message, stay });
 
   if (process.platform !== "win32") {
+    writeFileSync(join(seats, "new.runtime-ref"), reference("tmux"), { mode: 0o600 });
     chmodSync(join(seats, "new.runtime-ref"), 0o644);
     const open = refusal(() => findLeftAgents(root, space));
     check("a reference that other accounts can read is refused by its path", open?.code === "PERMISSION_DENIED" && open.message.includes(join(seats, "new.runtime-ref")), open?.message);

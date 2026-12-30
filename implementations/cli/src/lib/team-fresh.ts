@@ -124,10 +124,18 @@ export function findLeftAgents(root: string, space: string): LeftAgent[] {
   });
 }
 
-/** Remove the references of these agents, each one only while it still has the bytes it was found with. */
-export function removeLeftAgents(agents: readonly LeftAgent[]): void {
-  for (const { path, bytes } of agents) {
-    if (!readLocalRecordSource(path, MAX_BYTES, true)?.equals(bytes)) continue;
+/** What the operator should know about such an agent before a boot starts the team beside it. */
+export const leftAgentText = ({ name, runtime, path }: LeftAgent): string =>
+  `an earlier stop let the agent ${name} go on in ${runtime ?? "a runtime that its file does not name"}, and nothing shows that its program ended, so close it first (a yes removes its file ${path})`;
+
+/** Remove the references of the agents that a boot named, under its lock and before it writes anything. Another stop can have
+ *  let an agent go on since the boot looked. The operator was not asked about that one, so a reference that is new or has
+ *  other bytes refuses, and every file stays. One that is gone by now needs nothing. */
+export function removeLeftAgents(root: string, space: string, named: readonly LeftAgent[], retry: string): void {
+  const now = findLeftAgents(root, space), unnamed = now.filter((agent) => !named.some((one) => one.path === agent.path && one.bytes.equals(agent.bytes)));
+  if (unnamed.length) throw new CommandFailure("refused", "CONFLICT", "the agents left in this folder changed since this boot looked for them; nothing was started",
+    { target: { root, space, agents: unnamed.map((agent) => agent.name) }, remedy: `retry with ${retry}, which names them` });
+  for (const { path } of now) {
     try { rmSync(path, { force: true }); }
     catch (error) { throw new CommandFailure("refused", "PERMISSION_DENIED", `${path} could not be removed; nothing was started`, { cause: error, target: { path } }); }
   }
