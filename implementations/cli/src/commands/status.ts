@@ -69,6 +69,7 @@ import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { cliPackageRoot } from "../seed/paths.js";
 import { automaticUpdateNotes } from "./update-fallback-notice.js";
+import { readRestRecord, restingLines } from "./update-rest.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
@@ -293,6 +294,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (recovery) hints.unshift(recovery);
   const recoveringOtherSpace = sourceMissing && maintenance !== null && (target.space !== maintenance.space || target.root !== undefined && !sameDir(target.root, maintenance.root));
   if (!recovery || recoveringOtherSpace) hints.push(...selectedHints);
+  if (selected.ok) readRestingAgents(selected.target, gaps, hints);
   if (sourceMissing && maintenance?.space) withdrawOperationNote("FOLDER_SPACE_NOT_RUNNING", maintenance.space);
   if (!blocked) readStackStoreWarnings(root, gaps, hints);
   if (selected.ok && selected.target.origin === "up" && !sameDir(root, selected.target.root))
@@ -379,6 +381,16 @@ function folderReadProblem(root: string): string | undefined {
 function unreadFolder(root: string, code: string): StatusResult["folder"] {
   const error = `${root} cannot be read by this account (${code})`;
   return { root, auth: { state: "unreadable", spaces: [], userAuth: false, error }, personas: { root: personaDir(root), default: "unreadable", demo: null, error }, launches: null, processes: null, processSpace: null, storedState: false, controllerStack: false, stackJournal: "unreadable", noManager: false, stackBlock: null };
+}
+
+/** Name the agents an update left asleep and what it waits for. */
+function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[]): void {
+  try {
+    const lines = restingLines(readRestRecord(target));
+    if (lines.length > 0) hints.push(lines.join("\n"));
+  } catch (error) {
+    gaps.add("UPDATE_RECORD_UNREADABLE", (error as Error).message, target);
+  }
 }
 
 /** The folder's maintenance journal, read only. An unreadable one is reported, never taken for none. */

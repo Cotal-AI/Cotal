@@ -65,8 +65,8 @@ export function unusableTempFolder(env: NodeJS.ProcessEnv = process.env): { prob
   };
 }
 
-/** How the services came out of an update. `stayed`: a Manager was left on its earlier version and
- *  nothing failed. `interrupted`: a Manager's move began and did not finish. */
+/** How the services came out of an update. `stayed`: a Manager was left on its earlier version, or an
+ *  agent the update put to sleep did not wake, and nothing failed. `interrupted`: a Manager's move began and did not finish. */
 export type ServicesOutcome = "done" | "stayed" | "interrupted";
 
 /** Every step of an update that starts a service, and the one place such a step belongs.
@@ -80,7 +80,7 @@ export function updateServices(rt: UpdateRuntime, target: Record<string, unknown
     if (rt.cutoverLegacyManagers) {
       const eligible = rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true;
       if (eligible) {
-        const cutover = await rt.cutoverLegacyManagers(target, current);
+        const cutover = await rt.cutoverLegacyManagers(target, current, (line) => rt.out(line));
         for (const line of cutover.userLines ?? []) rt.out(line);
         outcome = !cutover.ok ? "interrupted" : cutover.stayed ? "stayed" : "done";
       }

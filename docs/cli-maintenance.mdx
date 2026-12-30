@@ -87,16 +87,58 @@ reports that repair is needed.
 ### Agents that run during an update [#running-agents]
 
 After `npm install -g cotal-ai@<version>`, plain `cotal update` moves the manager of a local stack to
-the new version when no agent runs on it. An agent held asleep has no process, so it does not hold
-the update up.
+the new version. When agents run on it, the update puts them to sleep, starts the manager on the new
+version and wakes them. Each agent keeps its name and its conversation. Messages sent meanwhile are kept,
+and the agent reads them when it is awake. The manager has to run 0.251.0 or later for this. See
+[an earlier manager](#earlier-manager) otherwise.
 
-When agents run, `cotal update` leaves the manager on its version, names the agents and exits 1. The
-agents keep working. The manager refuses to start new agents, or to put one to sleep, until it
-restarts, because the installed connectors belong to the new version. `cotal update --self` also leaves
-such a manager as it is. It exits 0, and the manager can still start agents.
+The update asks every agent whether it could sleep, right before the first one sleeps. Agents that
+another agent started sleep before it and wake after it. An agent you had put to sleep yourself stays
+asleep.
 
-On Linux you can update a stack and keep its Claude Code agents in their conversations. Do this before
-you install the new version:
+The update waits for:
+
+- an agent in a turn, or one with a background command or a wake-up that sleep would lose
+- an agent with a terminal attached to it
+- a workflow run in progress on that manager, because a step that asks a sleeping agent fails
+
+It names each of them, with the `cotal sleep <name> --now` command that puts that agent to sleep at once.
+`--now` ends what the agent is doing and keeps its conversation. The update never uses it by itself.
+Ctrl-C ends the wait. Without a terminal, the update does not wait before the first agent sleeps. It
+names what is busy, changes nothing on the manager and exits 1.
+
+Not every connector [reports its background commands](cli-agents.mdx#sleep-and-wake). For an agent where
+Cotal can't see them, the update says so and goes on, and such a command ends.
+
+An agent can start a turn after others went to sleep. The update then waits for that agent, also without
+a terminal. If it waits for an answer from one of the sleeping agents, only its `--now` command ends that
+turn.
+
+An update that ends in between leaves a record of the agents it put to sleep. `cotal status` names them,
+what the update waited for and since when. Run `cotal update` to go on. `cotal up` wakes them too, once
+the manager runs the installed version. An agent that does not wake holds up none of the others: the
+update names it with its `cotal wake` command and exits 1.
+
+One agent that can't sleep keeps the whole manager, and all its agents, on the earlier version. The
+update names that agent and the reason, and prints the restart command, which ends the agents. These
+can't sleep:
+
+- agents on an open mesh, or in a runtime other than the manager's own terminal (`pty`), such as tmux
+- agents started for one task with `--once`
+- Claude Code agents on Windows
+- an agent whose conversation the manager can't prove it could reopen
+
+The manager refuses to start new agents while it stays on its earlier version, because the installed
+connectors belong to the new one. `cotal update --self` puts no agent to sleep and leaves such a manager
+as it is. It exits 0, and the manager can still start agents.
+
+#### An earlier manager [#earlier-manager]
+
+A manager from before 0.251.0 can't say whether an agent could sleep. When agents run on it,
+`cotal update` leaves it on its version, names the agents and exits 1. The agents keep working.
+
+On Linux you can update such a stack and keep its Claude Code agents in their conversations. Do this
+before you install the new version:
 
 1. Run `cotal ps` to see which agents run.
 2. Run `cotal sleep <name>` for each of them. If it refuses an agent, it says why, and the agent keeps
@@ -117,8 +159,7 @@ with both versions filled in when all of this is true:
 - The manager runs 0.239.0 or later, and Cotal was installed with npm.
 
 In every other case, let the agents finish their work. Then run `cotal down --with-agents` in the project
-folder and start the stack again the way you started it. This ends the agents. Agents can't sleep on an open mesh or in tmux, and Claude
-Code agents can't sleep on macOS.
+folder and start the stack again the way you started it. This ends the agents.
 
 ### Repair of a split stack
 

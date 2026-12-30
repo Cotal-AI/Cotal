@@ -68,6 +68,7 @@ import {
   replaceDeadOrdinaryResumeListener,
   localProcessOwnerStatus,
   readMaintenanceJournal,
+  recordedLocalProcessPaths,
   parseResumeInventory,
   readMaintenanceResumeDocument,
   readStoreIdentity,
@@ -101,6 +102,8 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { liveManagerWouldApplyMaxSessions, managerHasDeliveryMarker, managerRecordState } from "../lib/manager-proc.js";
 import { loadManifest } from "../lib/manifest/index.js";
 import { checkNewUpSpace, preparedUpRoot, restoreUpCwd } from "./up-target.js";
+import { REST_RECORD } from "./update-rest.js";
+import { cliVersion } from "../lib/version.js";
 import { cleanedManifestStart, interruptedStartBroker } from "../lib/legacy-start.js";
 import { canonicalServer } from "../lib/broker-service.js";
 import {
@@ -396,6 +399,9 @@ export async function upCommand(args: ParsedArgs): Promise<void> {
   } catch (error) {
     throw seedMovedFailure(error);
   }
+  const root = args.values.root === undefined ? cotalRoot() : preparedUpRoot(String(args.values.root));
+  if (args.values.foreground !== true && recordedLocalProcessPaths(REST_RECORD, root).length > 0)
+    await (await import("./update-legacy-cutover-live.js")).wakeAfterUp(root, cliVersion(), (line) => console.error(line));
   const warning = upSystemdSupervisionWarning(args.values);
   if (warning) console.error(c.yellow(warning));
 }

@@ -1,0 +1,319 @@
+import { readFileSync, rmSync } from "node:fs";
+import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { CommandFailure, localProcessPath, oneLine, shellPath } from "@cotal-ai/workspace";
+import type { ManagerReply } from "@cotal-ai/workspace/control";
+import { legacyStayLine } from "./update-legacy-cutover.js";
+import { listedAgents, restartStep, uncheckedAgentsLine, type RunningAgent, type StayingManager } from "./update-stay.js";
+
+/** How often a busy agent is asked again. */
+export const REST_POLL_MS = 3_000;
+const CHECK_MS = 20_000;
+const SLEEP_MS = 60_000;
+const WAKE_MS = 60_000;
+/** Waking starts an agent's program, so only a few start at the same time. */
+const WAKES_AT_ONCE = 3;
+/** How long a Manager that has just started may take to list the agents it holds asleep. */
+const LISTED_MS = 30_000;
+
+/** The record of an update whose agents are asleep, under a stack's `.cotal`. */
+export const REST_RECORD = "update-rest.{space}.json";
+
+/** An agent an update put to sleep. */
+export interface RestingAgent {
+  readonly name: string;
+  readonly lifecycleUid: string;
+  /** Agents sleep before the agent that started them and wake after it: the highest round wakes first. */
+  readonly round: number;
+  readonly askedAt: number;
+  /** The start of the sleep, as the Manager answered. Missing when the update ended before the answer. */
+  readonly asleepAt?: number;
+}
+
+/** What keeps an update waiting. `agent` is absent for a workflow run. */
+export interface Holder {
+  readonly agent?: string;
+  readonly reason: string;
+  readonly since: number;
+}
+
+export interface RestRecord {
+  readonly v: 1;
+  readonly space: string;
+  readonly targetVersion: string;
+  readonly agents: readonly RestingAgent[];
+  readonly waitingFor: readonly Holder[];
+}
+
+/** The Manager whose agents rest while a new version of it starts. */
+export interface RestHost {
+  readonly space: string;
+  readonly root: string;
+  readonly targetVersion: string;
+}
+
+export interface RestDeps {
+  readonly ask: (command: string, args: Record<string, unknown> | undefined, timeoutMs: number) => Promise<ManagerReply>;
+  /** Whether the new version's connector can put an agent to sleep and reopen its conversation. */
+  readonly reopens: (connector: string) => Promise<boolean>;
+  /** A person is at the terminal and can end the wait. */
+  readonly watched: boolean;
+  /** Wait until the next question. True when the person ended the wait. */
+  readonly pause: (ms: number) => Promise<boolean>;
+  readonly out: (line: string) => void;
+}
+
+/** `asleep`: no agent runs on the Manager any more. `older`: the Manager cannot say whether an agent could
+ *  sleep. `unread`: its list could not be read. `cannot`: agents that can never sleep, and nothing was changed.
+ *  `busy`: agents or runs the update did not wait for any longer. */
+export type RestOutcome =
+  | { readonly kind: "asleep" }
+  | { readonly kind: "older" }
+  | { readonly kind: "unread" }
+  | { readonly kind: "cannot"; readonly holders: readonly Holder[] }
+  | { readonly kind: "busy"; readonly holders: readonly Holder[] };
+
+const recordPath = (host: Pick<RestHost, "root" | "space">): string => localProcessPath(REST_RECORD, host);
+
+/** The agents an update left asleep, or undefined when it left none. */
+export function readRestRecord(host: Pick<RestHost, "root" | "space">): RestRecord | undefined {
+  const path = recordPath(host);
+  let raw: string;
+  try { raw = readFileSync(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const record = JSON.parse(raw) as RestRecord;
+    if (record.v === 1 && record.space === host.space && Array.isArray(record.waitingFor) && Array.isArray(record.agents) &&
+      record.agents.every((agent) => typeof agent.name === "string" && typeof agent.lifecycleUid === "string" && Number.isInteger(agent.round) && Number.isInteger(agent.askedAt)))
+      return record;
+  } catch { /* It is named below. */ }
+  throw new CommandFailure("refused", "SCHEMA_INVALID", `the record of the agents an update put to sleep could not be read: ${path}`, { remedy: "`cotal ps` lists the agents that are asleep, and `cotal wake <name>` wakes one. Remove the file when they are awake" });
+}
+
+function saveRestRecord(host: RestHost, record: RestRecord): void {
+  if (record.agents.length === 0) rmSync(recordPath(host), { force: true });
+  else writeSecretFileAtomic(recordPath(host), `${JSON.stringify(record, null, 2)}\n`);
+}
+
+const named = (names: readonly string[]): string =>
+  names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+
+/** The command that puts a busy agent to sleep at once and keeps its conversation. */
+export const nowLine = (space: string, agent: string): string => `    cotal sleep ${shellPath(agent)} --now --space ${shellPath(space)}`;
+
+/** What holds the update, each with the command that ends it. */
+export function holderLines(space: string, holders: readonly Holder[]): string[] {
+  return holders.flatMap(({ agent, reason }) => [`  ${reason}`, ...(agent === undefined ? [] : [nowLine(space, agent)])]);
+}
+
+type Answer =
+  | { readonly kind: "free"; readonly lifecycleUid: string; readonly blind: boolean; readonly parent: boolean }
+  | { readonly kind: "busy" | "never"; readonly reason: string }
+  | { readonly kind: "gone" | "older" };
+
+/** Ask, without changing anything, whether one agent could sleep now. */
+async function askAgent({ name, connector }: RunningAgent, host: RestHost, deps: RestDeps): Promise<Answer> {
+  if (!await deps.reopens(connector))
+    return { kind: "never", reason: `${name} runs on a connector that Cotal ${host.targetVersion} cannot put to sleep and wake again` };
+  const reply = await asked(deps, "sleep", { name, check: true }, CHECK_MS);
+  if (reply.ok) {
+    const { lifecycleUid, check } = (reply.data ?? {}) as { lifecycleUid?: unknown; check?: { background?: unknown; terminals?: unknown; children?: unknown; moreChildren?: unknown } };
+    if (typeof lifecycleUid !== "string" || !check) return { kind: "busy", reason: `${name}: the agent host's answer could not be read` };
+    if (check.moreChildren === true) return { kind: "never", reason: `${name} has running agents it started, and this sign-in cannot reach all of them` };
+    if (typeof check.terminals === "number" && check.terminals > 0) return { kind: "busy", reason: `${name} has a terminal attached to it` };
+    return { kind: "free", lifecycleUid, blind: check.background !== "none", parent: Array.isArray(check.children) && check.children.length > 0 };
+  }
+  // A Manager from before the question refuses the argument, and one from before sleep has no such command.
+  if (reply.code === "bad-request" || (reply.code === "unimplemented" && reply.preSubmitRefusal)) return { kind: "older" };
+  if (reply.code === "not-found") return { kind: "gone" };
+  return { kind: reply.code === "unimplemented" || reply.code === "permission-denied" ? "never" : "busy", reason: refusal(name, reply) };
+}
+
+async function asked(deps: Pick<RestDeps, "ask">, command: string, args: Record<string, unknown> | undefined, timeoutMs: number): Promise<ManagerReply> {
+  try { return await deps.ask(command, args, timeoutMs); }
+  catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+}
+
+function refusal(name: string, reply: ManagerReply): string {
+  const reason = oneLine(reply.error ?? "the agent host gave no reason");
+  return reason.includes(name) ? reason : `${name}: ${reason}`;
+}
+
+/** Workflow runs in progress. A run whose next step asks a sleeping agent would fail. */
+async function liveRuns(deps: RestDeps): Promise<string[]> {
+  const reply = await asked(deps, "runPs", undefined, CHECK_MS);
+  if (reply.ok && Array.isArray(reply.data))
+    return (reply.data as { runId?: unknown; state?: unknown }[]).filter((run) => run.state === "running").map((run) => `workflow run ${oneLine(String(run.runId))} is in progress`);
+  return [`the workflow runs on the agent host could not be read: ${oneLine(reply.error ?? "no list")}`];
+}
+
+/** Put every running agent of a Manager to sleep, the agents another one started before it.
+ *
+ *  All of them are asked before each round of sleep, so the first one sleeps only when all could. An agent that
+ *  starts a turn after that is named and waited for. Each sleep is written down before it is asked for: an update
+ *  that ends in between leaves a record, and the next `cotal update` or `cotal up` goes on from it. */
+export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOutcome> {
+  let record: RestRecord = { v: 1, space: host.space, targetVersion: host.targetVersion, agents: readRestRecord(host)?.agents ?? [], waitingFor: [] };
+  const keep = (change: Partial<RestRecord>): void => { record = { ...record, ...change }; saveRestRecord(host, record); };
+  let round = Math.max(0, ...record.agents.map((agent) => agent.round));
+  let refused: Omit<Holder, "since">[] = [];
+  let told = "";
+  let blindTold = false;
+  for (;;) {
+    const listed = await asked(deps, "ps", undefined, CHECK_MS);
+    const running = listed.ok ? listedAgents(listed.data)?.running : undefined;
+    if (!running) return { kind: "unread" };
+    // An agent of the record that runs again was woken, or its sleep never came about.
+    const resting = record.agents.filter((agent) => !running.some(({ name }) => name === agent.name));
+    if (running.length === 0 || resting.length < record.agents.length) keep({ agents: resting, waitingFor: [] });
+    if (running.length === 0) return { kind: "asleep" };
+    const answers = await Promise.all(running.map(async (agent) => ({ name: agent.name, ...await askAgent(agent, host, deps) })));
+    const began = record.agents.length > 0;
+    if (answers.some((answer) => answer.kind === "older")) return { kind: "older" };
+    const never = answers.flatMap((answer) => answer.kind === "never" ? [{ agent: answer.name, reason: answer.reason, since: Date.now() }] : []);
+    if (never.length > 0 && !began) return { kind: "cannot", holders: never };
+    const busy = answers.flatMap((answer) => answer.kind === "busy" ? [{ agent: answer.name, reason: answer.reason }] : []);
+    const free = answers.flatMap((answer) => answer.kind === "free" ? [answer] : []);
+    const holds = [...never, ...busy, ...refused.filter(({ agent }) => free.some(({ name }) => name === agent)), ...(await liveRuns(deps)).map((reason) => ({ reason }))];
+    refused = [];
+    if (holds.length > 0) {
+      const holders = holds.map(({ agent, reason }: Omit<Holder, "since">): Holder => ({ ...(agent === undefined ? {} : { agent }), reason, since: record.waitingFor.find((before) => before.agent === agent && before.reason === reason)?.since ?? Date.now() }));
+      if (!began && !deps.watched) return { kind: "busy", holders };
+      record = { ...record, waitingFor: holders };
+      if (began) saveRestRecord(host, record);
+      const now = JSON.stringify(holds);
+      if (now !== told) for (const line of waitLines(host, record, deps.watched)) deps.out(line);
+      told = now;
+      if (await deps.pause(REST_POLL_MS)) return { kind: "busy", holders };
+      continue;
+    }
+    told = "";
+    const blind = free.filter((answer) => answer.blind).map(({ name }) => name);
+    if (blind.length > 0 && !blindTold) {
+      deps.out(`The update cannot see whether ${named(blind)} ${blind.length > 1 ? "run" : "runs"} a command in the background. Such a command ends when the agent goes to sleep.`);
+      blindTold = true;
+    }
+    // Each agent another one started sleeps first. Agents that name only each other sleep together.
+    const childless = free.filter((answer) => !answer.parent);
+    const next = childless.length > 0 ? childless : free;
+    if (next.length === 0) {
+      if (await deps.pause(REST_POLL_MS)) return { kind: "busy", holders: [] };
+      continue;
+    }
+    round++;
+    const askedAt = Date.now();
+    const others = (names: readonly string[]) => record.agents.filter((agent) => !names.includes(agent.name));
+    keep({ waitingFor: [], agents: [...others(next.map(({ name }) => name)), ...next.map(({ name, lifecycleUid }) => ({ name, lifecycleUid, round, askedAt }))] });
+    await Promise.all(next.map(async ({ name, lifecycleUid }) => {
+      const reply = await asked(deps, "sleep", { name }, SLEEP_MS);
+      const asleepAt = reply.ok ? (reply.data as { asleepAt?: unknown } | undefined)?.asleepAt : undefined;
+      if (typeof asleepAt === "number") keep({ agents: [...others([name]), { name, lifecycleUid, round, askedAt, asleepAt }] });
+      // It keeps its place in the record: without a definite answer it may be asleep. The next list tells.
+      else refused.push({ agent: name, reason: refusal(name, reply) });
+    }));
+  }
+}
+
+/** What a person reads while the update waits. */
+function waitLines(host: RestHost, record: RestRecord, watched: boolean): string[] {
+  const space = host.space, asleep = record.agents.map((agent) => agent.name), waiting = record.waitingFor.flatMap(({ agent }) => agent === undefined ? [] : [agent]);
+  return [
+    `The agent host for ${space} moves to Cotal ${host.targetVersion} when its agents are asleep. The update waits, because:`,
+    ...holderLines(space, record.waitingFor),
+    ...(asleep.length > 0 ? [`  Asleep until then: ${named(asleep)}.`] : []),
+    ...(waiting.length > 0 ? ["  A `--now` line above ends what that agent is doing and keeps its conversation."] : []),
+    ...(asleep.length > 0 ? waiting.map((name) => `  If ${name} waits for an answer from one of the sleeping agents, its turn can't end by itself; the line above ends it.`) : []),
+    ...(watched ? [asleep.length > 0 ? "  Ctrl-C stops the wait. `cotal update` goes on from here later." : "  Ctrl-C stops the wait. Nothing has changed on the agent host yet."] : []),
+  ];
+}
+
+/** What a person reads when the agents did not all go to sleep, so the Manager stays on its earlier version. */
+export function restStayLines(manager: StayingManager, rest: Exclude<RestOutcome, { kind: "asleep" | "older" }>, record: RestRecord | undefined): string[] {
+  const stay = legacyStayLine(manager.space, manager.oldVersion), left = restingLines(record);
+  if (rest.kind === "unread") return [uncheckedAgentsLine(manager), ...left];
+  if (left.length > 0) return [stay, ...left];
+  const waiting = "Its agents keep working, but no new agent can start there until it restarts.", end = `This ends its agents: ${restartStep(manager, manager.stack)}`;
+  if (rest.kind === "cannot") return [
+    `${stay} The update moves it only when all its agents can go to sleep and wake again. ${waiting}`,
+    ...rest.holders.map(({ reason }) => `  ${reason}`),
+    `To finish the update, restart it. ${end}`,
+  ];
+  return [
+    `${stay} The update moves it when its agents are asleep, and these are busy. ${waiting}`,
+    ...holderLines(manager.space, rest.holders),
+    "Run `cotal update` again when they are done. A `--now` line above ends what that agent is doing and keeps its conversation.",
+    `To restart it instead, without keeping its agents: ${restartStep(manager, manager.stack)}`,
+  ];
+}
+
+/** What a person reads about agents an update left asleep, or nothing. */
+export function restingLines(record: RestRecord | undefined): string[] {
+  if (!record || record.agents.length === 0) return [];
+  const names = record.agents.map((agent) => agent.name), since = new Date(Math.min(...record.agents.map((agent) => agent.askedAt))).toISOString();
+  return [
+    `An update to Cotal ${record.targetVersion} put ${named(names)} to sleep on the agent host for ${record.space} at ${since}. Messages for ${names.length > 1 ? "them" : "it"} are kept.`,
+    ...record.waitingFor.flatMap(({ agent, reason, since: from }) => [`  Waiting since ${new Date(from).toISOString()}: ${reason}`, ...(agent === undefined ? [] : [nowLine(record.space, agent)])]),
+    `Run \`cotal update\` to finish it. That wakes ${names.length > 1 ? "them" : "it"}.`,
+  ];
+}
+
+export interface WakeDeps extends Pick<RestDeps, "ask"> {
+  readonly pause: (ms: number) => Promise<unknown>;
+  /** The start of an agent's present sleep, as the space shows it. Given when another update or a person may have
+   *  acted since the record was written: only the recorded sleep is ended. */
+  readonly sleepStart?: (lifecycleUid: string) => Promise<number | undefined>;
+}
+
+/** How the agents of a finished update came back. */
+export interface WakeOutcome {
+  readonly awake: readonly string[];
+  readonly asleep: readonly { readonly name: string; readonly reason: string }[];
+  /** Agents the Manager does not list any more. */
+  readonly gone: readonly string[];
+}
+
+/** Wake the agents an update put to sleep, and no other. One that does not wake holds up none of the others and
+ *  stays in the record. */
+export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOutcome> {
+  let left = readRestRecord(host);
+  const awake: string[] = [], gone: string[] = [], asleep: { name: string; reason: string }[] = [];
+  if (!left) return { awake, asleep, gone };
+  const drop = (agent: RestingAgent): void => { left = { ...left!, agents: left!.agents.filter((other) => other !== agent) }; saveRestRecord(host, left); };
+  const rows = async (): Promise<Map<string, unknown> | undefined> => {
+    const reply = await asked(deps, "ps", undefined, CHECK_MS);
+    return reply.ok && Array.isArray(reply.data) ? new Map((reply.data as { lifecycleUid?: unknown; status?: unknown }[]).map((row) => [String(row.lifecycleUid), row.status])) : undefined;
+  };
+  const agents = left.agents;
+  let listed = await rows();
+  for (const giveUpAt = Date.now() + LISTED_MS; (!listed || agents.some((agent) => !listed!.has(agent.lifecycleUid))) && Date.now() < giveUpAt; listed = await rows()) await deps.pause(1_000);
+  if (!listed) return { awake, gone, asleep: agents.map(({ name }) => ({ name, reason: `${name}: the agent host did not list its agents` })) };
+  const wake = async (agent: RestingAgent): Promise<void> => {
+    const { name, lifecycleUid } = agent, status = listed!.get(lifecycleUid);
+    if (status === undefined) { gone.push(name); return drop(agent); }
+    if (status !== "asleep" && status !== "waking") return drop(agent);
+    if (deps.sleepStart) {
+      const at = await deps.sleepStart(lifecycleUid);
+      if (at === undefined) { asleep.push({ name, reason: `${name}: the space does not show since when it sleeps` }); return; }
+      if (agent.asleepAt === undefined ? at < agent.askedAt : at !== agent.asleepAt) return drop(agent);
+    }
+    const reply = await asked(deps, "wake", { name }, WAKE_MS);
+    if (reply.ok || (await rows())?.get(lifecycleUid) === "running") { awake.push(name); return drop(agent); }
+    asleep.push({ name, reason: refusal(name, reply) });
+  };
+  for (const round of [...new Set(agents.map((agent) => agent.round))].sort((a, b) => b - a)) {
+    const waiting = agents.filter((agent) => agent.round === round);
+    while (waiting.length > 0) await Promise.all(waiting.splice(0, WAKES_AT_ONCE).map(wake));
+  }
+  return { awake, asleep, gone };
+}
+
+/** What a person reads once the agents were woken. */
+export function wokenLines(space: string, { awake, asleep, gone }: WakeOutcome): string[] {
+  return [
+    ...(awake.length > 0 ? [`Awake again in the space ${space}, each in its conversation: ${named(awake)}.`] : []),
+    ...(gone.length > 0 ? [`The agent host for ${space} no longer lists ${named(gone)}, which the update had put to sleep.`] : []),
+    ...asleep.flatMap(({ name, reason }) => [`Still asleep: ${reason}`, `    cotal wake ${shellPath(name)} --space ${shellPath(space)}`]),
+  ];
+}

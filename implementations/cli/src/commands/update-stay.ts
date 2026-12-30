@@ -8,7 +8,7 @@ import { legacyStayLine } from "./update-legacy-cutover.js";
 const SLEEP_SINCE = "0.239.0";
 const NAMED_AGENTS = 8;
 
-interface RunningAgent {
+export interface RunningAgent {
   readonly name: string;
   readonly connector: string;
   /** What the Manager runs it in: a terminal of its own (`pty`), tmux and so on. */
@@ -95,9 +95,10 @@ export function uncheckedAgentsLine(manager: StayingManager): string {
   return `${legacyStayLine(manager.space, manager.oldVersion)} The update could not check which agents are running on it, so it changed nothing there. Run \`cotal update\` again.`;
 }
 
-/** What a person reads when the Manager answered before the connectors were updated, and not after. */
-export function silentManagerLine(manager: LocalManager): string {
-  return `The agent host for ${manager.space} did not answer when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
+/** What a person reads when the Manager answered before the connectors were updated, and not after. `failure`
+ *  is why it could not even be asked, such as a sign-in that failed. */
+export function silentManagerLine(manager: LocalManager, failure?: string): string {
+  return `The agent host for ${manager.space} ${failure === undefined ? "did not answer" : `could not be asked (${failure})`} when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
 }
 
 /** What a person reads when agents are running on the Manager. */

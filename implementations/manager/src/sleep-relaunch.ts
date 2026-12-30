@@ -46,6 +46,7 @@ import { controlSessionBy } from "./control-session.js";
 import { decideFullAccess } from "./full-access.js";
 import { otherPerson } from "./other-person.js";
 import { SESSION_PROOF_MS } from "./session-recovery.js";
+import { MANAGER_VERSION, replacedByVersion } from "./status-and-models.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
 import { readRetainedSource, type RetainedSource } from "./retained-source.js";
@@ -496,7 +497,10 @@ async function resolveWakeLaunchSpec(
   wakeEntry: ManagerResumeAgent,
   source: RetainedSource,
 ) {
-  const connector = await deps.m["resolveConnector"](wakeEntry.launch.connector);
+  const connector = await deps.m["resolveConnector"](wakeEntry.launch.connector).catch((error: unknown) => {
+    const installed = replacedByVersion();
+    throw installed === undefined ? error : new Error(`this agent host runs Cotal ${MANAGER_VERSION}, and Cotal ${installed} is installed now. Run \`cotal update\` to move the agent host to it, then wake ${wakeEntry.name} again`);
+  });
   if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
     return { ok: false as const, error: `${connector.name} cannot continue the sleeping conversation` };
   }

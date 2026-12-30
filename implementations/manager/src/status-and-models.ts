@@ -17,6 +17,14 @@ import type { ManagerStartState } from "./manager-start-state.js";
 // Capture the loaded package version before an installation can replace its files.
 export const MANAGER_VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
+/** The version that is installed now where this Manager was loaded from, when it is another one. */
+export function replacedByVersion(): string | undefined {
+  try {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: unknown };
+    return typeof version === "string" && version !== MANAGER_VERSION ? version : undefined;
+  } catch { return undefined; }
+}
+
 let machineRead: { machine?: string } | undefined;
 
 /** This machine as status and presence name it (`machine`), or undefined when its OS identity
