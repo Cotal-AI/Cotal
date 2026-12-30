@@ -31,7 +31,7 @@ const ENDED = "The person's membership ended, so a head that was absent or unsta
 const UNRECORDED = "No membership was ever recorded for this key (SPEC 10231), so a signed-in person who is not a member cannot mint a root.";
 const UNUSABLE = "The stored membership value is neither an ended mark nor a non-empty interval, so the read cannot tell an active membership from a damaged one and admits nothing.";
 
-const enablementStarted = (head: RegistrationHead): boolean => head.cut !== undefined && (head.cut.started === true || head.cut.forbidWrite === true);
+const enablementStarted = (head: RegistrationHead): boolean => head.cut?.start !== undefined || head.cut?.forbidWrite === true;
 
 function keyOf(profile: MembershipProfile): string {
   switch (profile.kind) {
@@ -83,7 +83,7 @@ type ChainFailure = "absent-chain" | "chain-mismatch" | "unreadable-chain";
 type FailClosedWhy = ChainFailure | "unreadable-subject" | "no-revision";
 
 type FenceRead =
-  | { answer: "fenced"; why: "reached" | "unresolved" | "unreadable-document" | FailClosedWhy; intents: string[]; records: string[]; ends: string[]; reason: string; position: FencePosition }
+  | { answer: "fenced"; why: "reached" | "open-key" | "unresolved" | "unreadable-document" | FailClosedWhy; intents: string[]; records: string[]; ends: string[]; reason: string; position: FencePosition }
   | { answer: "unfenced-by-reach"; revision: string; open: { key: string; intent: Intent }[]; reason: string; position: FencePosition }
   | { answer: "clear"; position: FencePosition };
 
@@ -99,6 +99,7 @@ const CHAIN_REASONS: Record<ChainFailure, string> = { "absent-chain": ABSENT_CHA
 const NO_REVISION = "The head carries no policy revision, so an open intent's base revision cannot be compared with it and the read answers fenced rather than let a release pass.";
 const BY_REACH = "No open intent reaches the principal or its chain and none of its records is open, but an intent's result at its new revision can still differ from the current one: a release made without that check could outrun the change.";
 const UNRESOLVED = "A membership end has not finished comparing the principal's access, so releasing a credential could preserve access that its result must remove.";
+const OPEN_KEY = "A membership end has not finished reading the person's lifecycles, so their credentials and those of their agents and chat sessions cannot be released.";
 
 const sameEntity = (a: Principal, b: Principal): boolean => a.kind === b.kind && a.id === b.id;
 
@@ -150,10 +151,11 @@ const reaches = (reach: readonly Principal[], who: Principal, chain: readonly Ag
 
 function subjectOwner(subject: FenceSubject): string | undefined {
   switch (subject.kind) {
+    case "person": return subject.person;
+    case "chat-session": return subject.row.owner;
     case "agent": return subject.record.owner;
     case "pending-first-link":
     case "pending-later-link": return subject.journal.owner;
-    default: return undefined;
   }
 }
 
@@ -197,7 +199,9 @@ export function issuanceFenceRead(snapshot: FenceSnapshot, documents: PolicyDocu
     if (!entry.open) continue;
     const changeId = key.slice("policychange.".length), read = readPolicyChangeDocument(documents, entry.document,
       { space: head.space, incarnation: position.incarnation, changeId, kind: entry.kind, revision: entry.revision });
-    if (read.status === "unreadable") return failClosed("unreadable-document", "A change document cannot be read, so its obligations cannot be proven clear.", [], [], [changeId], position);
+    if (read.status === "unreadable" || read.document.kind === "end-membership" && read.document.keys[0]?.person !== entry.person) {
+      return failClosed("unreadable-document", "A change document cannot be read, so its obligations cannot be proven clear.", [], [], [changeId], position);
+    }
     changes.push(read.document);
   }
   if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored, [], [], position);
@@ -206,17 +210,19 @@ export function issuanceFenceRead(snapshot: FenceSnapshot, documents: PolicyDocu
     if (record !== undefined && "status" in record) return failClosed("unreadable-document", "A lifecycle names obligations of two principals, so its fence cannot be proven clear.", [], [lifecycle], [record.changeId], position);
   }
   const records = [...new Set(changes.flatMap(document => document.obligations.filter(row => row.mark.state !== "closed" && sameEntity(row.principal, who)).map(row => row.lifecycle)))].sort();
+  const owner = subjectOwner(subject);
+  const openKeys = changes.filter(document => document.kind !== "cut" && document.keys.some(key => key.open && key.person === owner)).map(document => document.changeId);
   const ends = changes.filter(document => document.kind === "end-membership" && document.unresolved.some(name => sameEntity(name, who))).map(document => document.changeId);
   const unresolvedIntents = plans.filter(([, , read]) => read.status === "read" && read.document.unresolved.some(name => sameEntity(name, who))).map(([key]) => key);
   const read = chainFor(head, subject, open.length > 0);
-  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, records, ends, position);
+  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, records, [...new Set([...ends, ...openKeys])], position);
   const { chain } = read;
-  const owner = subjectOwner(subject);
-  const intents = plans.filter(([, intent, plan]) => plan.status === "read" && (reaches(plan.document.reach, who, chain)
-    || intent.kind === "end-membership" && (owner === intent.person
-      || who.kind === "person" && who.id === intent.person))).map(([key]) => key);
+  const intents = plans.filter(([, intent, plan]) => plan.status === "read" && (intent.kind === "start"
+    ? plan.document.reach.some(person => person.id === owner)
+    : reaches(plan.document.reach, who, chain) || intent.kind === "end-membership" && owner === intent.person)).map(([key]) => key);
   const allIntents = [...new Set([...intents, ...unresolvedIntents])];
   if (intents.length > 0 || records.length > 0) return { answer: "fenced", why: "reached", intents: allIntents, records, ends, reason: REACHED, position };
+  if (openKeys.length > 0) return { answer: "fenced", why: "open-key", intents: unresolvedIntents, records, ends: openKeys, reason: OPEN_KEY, position };
   if (unresolvedIntents.length > 0 || ends.length > 0) return { answer: "fenced", why: "unresolved", intents: unresolvedIntents, records, ends, reason: UNRESOLVED, position };
   if (open.length === 0) return { answer: "clear", position };
   const { revision } = readChannelTagPolicy(head);

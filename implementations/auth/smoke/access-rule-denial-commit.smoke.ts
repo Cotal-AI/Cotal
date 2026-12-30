@@ -3,11 +3,11 @@ import { EpEnvelopeError } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { accessRulePolicy } from "../src/access-rule-policy.js";
 import { logTime } from "../src/channel-tag-log-broker.js";
-import { ownerKey, POLICY_HEAD_CAPS, policyOf, setForbidMarker } from "../src/channel-tag-policy-head.js";
+import { ownerKey, POLICY_HEAD_CAPS, policyOf, setForbidMarker, setStartedMark } from "../src/channel-tag-policy-head.js";
 import { readPolicy, writePolicyHead } from "../src/policy-head-write.js";
 import { fixture, person } from "./_channel-tag-decision-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
+import { completeEmptyStart, openPolicyTestWorld, preparePolicyCut } from "./_policy-store-cells.js";
 
 const reader = person.id, other = `u_${"b".repeat(26)}`;
 const verify = async () => {};
@@ -105,6 +105,9 @@ async function checkCommit(world: World) {
   const first = await policy.check(reader, "restricted");
   await assert.rejects(policy.withdraw(reader, "restricted", first), /forbid-write marker is unset/);
   assert.equal(await policy.check(reader, "restricted"), first);
+  const startId = "e".repeat(32);
+  assert.equal((await writePolicyHead(store, { reads: () => [], build: head => setStartedMark(head, startId) })).status, "landed");
+  await completeEmptyStart(world, startId);
   assert.equal((await writePolicyHead(store, { reads: () => [], build: setForbidMarker })).status, "landed");
   const revision = await policy.check(reader, "restricted");
   await assert.rejects(policy.withdraw(`u_${"c".repeat(26)}`, "restricted", revision), /no readable space membership binding/);
