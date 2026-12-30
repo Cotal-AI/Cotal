@@ -167,4 +167,7 @@ export async function packageUpdate(options) {
     return 'the Codex agent host PID and kernel start time are unchanged';
   });
   await step('second-reply', same, secondReply);
+  // What the command line says about the extensions after an update of the app alone.
+  for (const [when, args] of [['right after the update', ['--version']], ['an ordinary command', ['ps', '--json']], ['after it', ['--version']]])
+    console.log(`COMMAND LINE, ${when}:\n${String(await cli(args, 120_000).catch(error => `${error.message}\n${error.stdout ?? ''}`)).slice(0, 1200)}`);
 }
