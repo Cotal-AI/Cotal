@@ -27,7 +27,7 @@ hosted connection checks in the `PreToolUse` and `PostToolUse` rows. The presenc
 
 | Hook | Matcher | What the plugin does |
 |---|---|---|
-| `SessionStart` | all | Surfaces the channel briefing and waiting messages, sets `idle` when no turn is open, resets attention to `open`, and records the session's model when none is pinned. On `startup`, `resume` or `fork` it also records the session's directory. |
+| `SessionStart` | all | Surfaces the channel briefing, and waiting messages only inside an open turn. Sets `idle` when no turn is open, resets attention to `open`, and records the session's model when none is pinned. On `startup`, `resume` or `fork` it also records the session's directory. |
 | `UserPromptSubmit` | all | Sets `working` and surfaces waiting messages and run turns. |
 | `PreToolUse` | all | Records the pending tool so a permission wait can name it. In a Cotal session, a main-agent tool hook can deliver a pending `once` task as context. The hook denies Cotal tools from other servers in a Cotal session and denies a hosted `connection_id` opened by another session in a plain session. |
 | `PermissionRequest` | all | In a Cotal session, opens the tool permission on the agent endpoint and hands Claude a remote allow or deny, while Claude's own dialog stays open. `AskUserQuestion` opens a question form whose answers Claude gets as the call's `answers`. `ExitPlanMode` stays with the dialog. On Windows the hook answers with no decision. See [tool permissions](https://docs.cotal.ai/docs/claude-connector-reference/#tool-permissions). |

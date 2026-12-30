@@ -351,10 +351,13 @@ try {
   await waitFor("activation to reconcile the buffered pre-handshake DM", () => nudges.length === 1);
   check("activation emits one batch wake for the buffered pre-handshake DM", nudges[0].includes("Cotal message"), nudges);
 
-  // Boot: SessionStart surfaces whatever was waiting.
+  // Boot: a session start begins no turn, so what waits stays for the turn its wake starts.
   const boot = await fireHook({ hook_event_name: "SessionStart", model: "claude-opus-5" });
-  check("SessionStart injects the messages that arrived before the session was up", injected(boot).includes("pre-handshake dm"), injected(boot));
-  check("a delivered SessionStart batch is committed", !stillPending("pre-handshake dm"));
+  check("a SessionStart outside a turn shows no waiting message and acks none", !injected(boot).includes("pre-handshake dm") && stillPending("pre-handshake dm"), injected(boot));
+  const firstTurn = await fireHook({ hook_event_name: "UserPromptSubmit" });
+  check("the turn that wake started carries the message that arrived before the session was up", injected(firstTurn).includes("pre-handshake dm"), injected(firstTurn));
+  check("a delivered first batch is committed", !stillPending("pre-handshake dm"));
+  await fireHook({ hook_event_name: "Stop" });
 
   // Real relay presence: permission waits name the tool, never its command or other input.
   const presence = () => pub.getRoster().find((p) => p.card.id === ottoId);
@@ -707,6 +710,8 @@ try {
 
   // Real relay, same >10KB batch as the host reproduction. Each reply is bounded, and its
   // own verdict clears only the complete bodies it carried. A late mention remains readable.
+  // Both compactions below land in an open turn.
+  await fireHook({ hook_event_name: "UserPromptSubmit" });
   for (let n = 0; n < 12; n++) await dmOtto(`bounded-${String(n).padStart(2, "0")}: ${"z".repeat(1_000)}`);
   await waitFor("the bounded batch to buffer", () => agent.inboxCount("automatic") === 12);
   const firstBounded = injected((await fireHookViaRealRelay({ hook_event_name: "SessionStart", source: "compact" })).stdout);
@@ -720,6 +725,7 @@ try {
     remainder.includes("bounded-11:") && carried.every((mark) => !remainder.includes(mark)) && agent.inboxCount("automatic") === 0);
   await fireHook({ hook_event_name: "Stop" });
 
+  await fireHook({ hook_event_name: "UserPromptSubmit" });
   await dmOtto("briefing-overflow: must remain unread");
   await waitFor("the briefing overflow body", () => stillPending("briefing-overflow"));
   const realBriefing = agent.channelBriefing.bind(agent);

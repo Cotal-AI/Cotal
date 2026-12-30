@@ -138,6 +138,9 @@ try {
   const names = observe ? ["idle-no-channel-seat"] : ["idle-command-no-channel", "idle-command-channel", "idle-command-delayed", "idle-command-busy", "idle-command-old-no-channel", "idle-command-mismatch-no-channel", "idle-no-channel-mods-off", "idle-channel-no-reader", "idle-command-drop-no-channel", "idle-command-late-no-channel", "idle-command-pending-no-channel", "idle-command-pending-unproved-no-channel"];
   const onceNames = observe ? [] : ["idle-command-once-no-channel", "idle-no-channel-once", "idle-command-held-once-no-channel", "idle-command-held-no-channel",
     "idle-command-held-self-no-channel", "idle-command-held-self-once-no-channel", "idle-command-held-parent-no-channel", "idle-command-held-parent-once-no-channel", "idle-command-held-unproved-no-channel", "idle-command-held-first-no-channel", "idle-command-held-ended-no-channel", "idle-command-held-ended-once-no-channel", "idle-command-old-child-no-channel"];
+  // Each has a role of its own, so a request can wait for it before it exists.
+  const firstNames = observe ? [] : ["first-request", "idle-command-first-request-no-channel"];
+  for (const name of firstNames) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: ${name}\n---\nClaude seat.\n`);
   for (const name of [...names, ...onceNames]) writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\n---\nClaude seat.\n`);
   Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -312,6 +315,18 @@ try {
     assert.ok(await until(() => entries().some((entry) => entry.seat === "idle-command-busy" && entry.hook === "UserPromptSubmit" && entry.reply?.includes("arrived while busy")), 10_000));
     const busy = entries().filter((entry) => entry.seat === "idle-command-busy");
     assert.equal(busy.filter((entry) => entry.commandWake).length, 2, "busy delivery waits for the next turn instead of interrupting");
+
+    // A request that waited for a role before any agent had it: the first agent answers it in a turn of its own, by either wake.
+    for (const name of firstNames) {
+      await peer.anycastAttributed(name, `request for ${name}`);
+      const first = await manager.startAgent({ name, agent: "claude", events: false });
+      assert.equal(first.ok, true, `${name} starts: ${first.error}`);
+      const handed = () => entries().filter((entry) => entry.seat === name && entry.reply?.includes(`request for ${name}`));
+      assert.ok(await until(() => handed().length > 0, 20_000), `${name} gets the request that waited for its role`);
+      await wait(1_000);
+      assert.deepEqual(handed().map((entry) => entry.hook), ["UserPromptSubmit"], `${name} gets it once, in a turn, and not from the session's start`);
+      assert.equal(entries().filter((entry) => entry.seat === name && (name === "first-request" ? entry.channel : entry.commandWake) !== undefined).length, 1, `one wake starts the turn of ${name}`);
+    }
 
     // A once task wakes its seat the same way, and a seat that cannot be woken is not handed one.
     const instrument = await mintControlInstrument({ server: broker.servers, space, tlsRequired: false, auth }, "admin");
