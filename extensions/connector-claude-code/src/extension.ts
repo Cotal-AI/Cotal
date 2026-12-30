@@ -12,6 +12,7 @@ import { HOOK_CONTEXT_CHARS } from "./hooks.js";
 import { launchFieldArgs } from "./launch-fields.js";
 import { CLAUDE_EFFORT_LEVELS, listClaudeModels, resolveClaudeModel } from "./models.js";
 import { imageFolder } from "./turn-images.js";
+import { COTAL_TOOL, UNASKED_TOOLS } from "./unasked-tools.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
@@ -367,6 +368,8 @@ function buildClaudeLaunch(opts: LaunchOpts, managed: boolean): LaunchSpec | Pro
     // can look something up under `npx` (no repo on disk) without prompting the operator
     // mid-demo. Additive under the default permission mode — leaves other tools as-is.
     args.push("--allowedTools", "WebFetch(domain:github.com),WebFetch(domain:raw.githubusercontent.com)");
+    // Whoever wrote to a managed agent waits for its answer, and in a mode that asks nobody may sit at its terminal.
+    if (opts.cwd !== undefined) args.push("--allowedTools", [...UNASKED_TOOLS].map((tool) => COTAL_TOOL + tool).join(","));
 
     // Keep Claude's native MCP sources and policy by default. Explicit sharing selections and
     // carried private homes remain isolated. The plugin stays enabled for hooks and channel wakes.
