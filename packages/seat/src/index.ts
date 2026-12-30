@@ -18,6 +18,7 @@ export { censusCustodians, drainSeats, identityVerdict, reapSeat, type Custodian
 export { seatsLeftBy, stopHeldSeat, stopSeatsOf, type SeatsLeft, type StopHeldOutcome } from "./stop-held.js";
 export { SeatClient, type ReleaseOutcome } from "./client.js";
 export { flockExclusiveNb, peerCredentials, type PeerCredentials } from "./peercred.js";
+export { checkUnixControlDir, checkUnixControlSocket, ensureUnixControlDir, unixControlUid } from "./unix-control.js";
 export { connectPipe, darwinLaunchdJob, darwinUserCacheDir, execCurrentProcess, listenPipe, localPeerCredentials, lockExclusiveNb, processStartTime, windowsDirSecurity, windowsUserSid, type DarwinLaunchdJob, type DarwinLaunchdLookup, type PipeListener, type PipePeer, type PipeRefused, type WindowsAce, type WindowsDirSecurity } from "./host.js";
 export { runCustodian, type CustodianLaunch } from "./custodian.js";
 export { SEAT_OOM_SCORE_ADJ, preferSeatForOomKill, type OomPreference } from "./oom.js";

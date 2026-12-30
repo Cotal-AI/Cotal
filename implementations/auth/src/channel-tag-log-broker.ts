@@ -329,7 +329,7 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   if ((event.kind === "registration" || event.kind === "control" || event.kind === "policy" || event.kind === "end") && !requestRegFits(bound, head)) return "unavailable";
   if (!fits(bound, { ...history, rows }, body, encodedHeader, event)) {
     if (!checkpointTarget(event)) return "unavailable";
-    const compacted = await checkpointRequestLog(bound, history, head, event);
+    const compacted = await checkpointRequestLog(bound, history, head, event, undefined, undefined, admitted);
     return "terminalId" in event ? "unavailable" : compacted;
   }
   const at = logTime(bound);
@@ -342,13 +342,13 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
     try { ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 }); }
     catch (error) {
       if (isCasLoss(error) || error instanceof JetStreamApiError && error.code === 10070) {
-        bound.proofs.witness.settle(point, "excluded");
+        try { bound.proofs.witness.settle(point, "excluded"); } catch { return "unknown"; }
         return "moved";
       }
       return "unknown";
     }
     if (ack.duplicate || ack.stream !== bound.stream || ack.seq !== point.seq) return "unknown";
-    bound.proofs.witness.settle(point, "landed");
+    try { bound.proofs.witness.settle(point, "landed"); } catch { return "unknown"; }
     return "landed";
   });
   return result === "authority" ? "unavailable" : result;
@@ -432,7 +432,7 @@ export function checkpointFits(bound: LogBinding, history: RequestLogHistory, he
 }
 
 export async function checkpointRequestLog(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
-  target: RequestLogEvent, leaving?: CheckpointLeaving, nonce = randomUUID(),
+  target: RequestLogEvent, leaving?: CheckpointLeaving, nonce = randomUUID(), admitted?: () => boolean,
 ): Promise<ChannelTagAppendResult> {
   const previous = history.points.at(-1);
   const plan = checkpointPlan(bound, history, head, target, leaving, nonce);
@@ -443,6 +443,7 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
     floor: liveFloor(checkpoint.head) ?? checkpoint.head.floor, ...(leaving ? { audit: leaving.audit } : {}) }, async (): Promise<ChannelTagAppendResult> => {
     // A newest open marker needs the next position, so a checkpoint takes it only when that result is proved not to come.
     if (newestOpenMarker(history) && !bound.proofs.witness.excludes(point.seq, bound.epoch)) return "unavailable";
+    if (admitted && !admitted()) return "unavailable";
     if (!bound.proofs.witness.begin(previous, point)) return "unknown";
     try {
       const ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 });
@@ -451,7 +452,7 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
       return "moved";
     } catch (error) {
       if (isCasLoss(error) || error instanceof JetStreamApiError && error.code === 10070) {
-        bound.proofs.witness.settle(point, "excluded");
+        try { bound.proofs.witness.settle(point, "excluded"); } catch { return "unknown"; }
         return "moved";
       }
       return "unknown";

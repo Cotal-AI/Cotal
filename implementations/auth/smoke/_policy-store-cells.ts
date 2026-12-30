@@ -449,6 +449,17 @@ async function retainedRoomLimit(): Promise<void> {
     try {
       await tagged.register(person, revision);
       const before = await readPolicy(world.observer); assert(before.status === "read");
+      if (!firstBuild) {
+        let atCheckpoint = false;
+        tagged.placementAuthority.beforeAccept = async cut => { atCheckpoint = cut.kind === "checkpoint"; };
+        try {
+          const refused = await writePolicyHead(world.store, { reads: () => [], build: head => setOwner(head, `u_${"k".repeat(26)}`),
+            admitted: () => !atCheckpoint });
+          assert.equal(refused.status, "unavailable");
+          assert(atCheckpoint, "admission was refused at the checkpoint");
+          assert.deepEqual(await readPolicy(world.observer), before, "a refused admission appends no checkpoint");
+        } finally { tagged.placementAuthority.beforeAccept = undefined; }
+      }
       let builds = 0;
       const first = await writePolicyHead(world.store, { reads: () => [], build: head => { builds++; return setOwner(head, `u_${"k".repeat(26)}`); } });
       assert.deepEqual([first.status, builds], ["landed", firstBuild ? 1 : 2]);
@@ -1893,6 +1904,84 @@ async function endAfterMissedRemoval(broker: HostedAuthFixture, account: HostedA
   } finally { await f.close(); }
 }
 
+async function settleLoss(broker: HostedAuthFixture, account: HostedAuthAccount, checkpoint: boolean): Promise<void> {
+  const { tagged, store, observer } = await openWorld(broker, account);
+  try {
+    const basis = await readRequestLog(store.log), before = basis.snapshot;
+    assert(before);
+    const built = setOwner(before.head, person.id);
+    assert(built.status === "next");
+    const witness = tagged.placementAuthority.witness, settle = witness.settle;
+    const id = randomUUID(), event = { kind: "policy" as const, epoch: store.log.epoch };
+    let failed = 0;
+    witness.settle = () => { failed++; throw new Error("witness settlement unavailable"); };
+    try {
+      const result = checkpoint ? await checkpointRequestLog(store.log, basis, built.head, event, undefined, id)
+        : await appendRequestLog(store.log, basis, built.head, event, id);
+      assert.equal(result, checkpoint ? "moved" : "unknown");
+      assert.equal(failed, 1);
+      assert.deepEqual(witness.snapshot().pending.map(([, point]) => point.id), checkpoint ? [] : [`${store.log.placement.incarnation}:${id}`]);
+    } finally { witness.settle = settle; }
+    const recovered = await readRequestLog(observer.log);
+    assert.equal(recovered.snapshot?.revision, before.revision + 1);
+    assert.equal(recovered.points.at(-1)?.id, `${store.log.placement.incarnation}:${id}`);
+    assert.deepEqual(recovered.snapshot?.head, checkpoint ? before.head : built.head);
+    assert.equal(witness.snapshot().pending.length, 0);
+
+    const retry = await writePolicyHead(store, { reads: () => [], build: head => setOwner(head, person.id) });
+    assert.equal(retry.status, checkpoint ? "landed" : "unchanged");
+    const after = await readRequestLog(observer.log);
+    assert.deepEqual(after.snapshot?.head, built.head);
+    assert.equal(after.snapshot?.revision, before.revision + (checkpoint ? 2 : 1));
+    assert.equal(after.points.filter(point => point.id === `${store.log.placement.incarnation}:${id}`).length, 1);
+  } finally { await tagged.close(); }
+}
+
+async function excludedSettlementLoss(world: Opened, checkpoint: boolean, n: number): Promise<void> {
+  const { tagged, store, observer } = world;
+  const basis = await readRequestLog(store.log), before = basis.snapshot;
+  assert(before);
+  const owner = `u_${"b".repeat(25)}${n === 1 ? "b" : "c"}`, other = `u_${"c".repeat(25)}${n === 1 ? "b" : "c"}`;
+  const built = setOwner(before.head, owner), winner = setOwner(before.head, other);
+  assert(built.status === "next" && winner.status === "next");
+  const witness = tagged.placementAuthority.witness, settle = witness.settle;
+  const event = { kind: "policy" as const, epoch: store.log.epoch }, nonce = randomUUID(), winningNonce = randomUUID();
+  const id = `${store.log.placement.incarnation}:${nonce}`, winningId = `${store.log.placement.incarnation}:${winningNonce}`;
+  const nc = tagged.writer.nc, original = nc.request;
+  let overtook = false, failed = 0;
+  nc.request = async function(subject, data, options) {
+    if (!overtook && subject === tagged.subject && options?.headers?.get("Nats-Msg-Id") === id) {
+      overtook = true;
+      assert.equal(await appendRequestLog(observer.log, basis, winner.head, event, winningNonce), "landed");
+    }
+    return original.call(this, subject, data, options);
+  };
+  witness.settle = function(point, disposition) {
+    if (point.id === id && disposition === "excluded") { failed++; throw new Error("witness exclusion settlement unavailable"); }
+    settle.call(this, point, disposition);
+  };
+  try {
+    const result = checkpoint ? await checkpointRequestLog(store.log, basis, built.head, event, undefined, nonce)
+      : await appendRequestLog(store.log, basis, built.head, event, nonce);
+    assert.equal(result, checkpoint ? "moved" : "unknown");
+    assert(overtook);
+    assert.equal(failed, 1);
+  } finally { nc.request = original; witness.settle = settle; }
+  const observed = await readRequestLog(observer.log);
+  assert.equal(observed.snapshot?.revision, before.revision + 1);
+  assert.equal(observed.points.at(-1)?.id, winningId);
+  assert.deepEqual(observed.snapshot?.head, winner.head);
+  assert(!observed.points.some(point => point.id === id));
+  assert.equal(witness.snapshot().pending.length, 0);
+  const retry = await writePolicyHead(store, { reads: () => [], build: head => setOwner(head, owner) });
+  assert.equal(retry.status, "landed");
+  const after = await readRequestLog(observer.log);
+  assert.equal(after.snapshot?.revision, before.revision + 2);
+  assert.deepEqual(after.snapshot?.head.owners, { ...winner.head.owners, [JSON.stringify(owner)]: true });
+  assert.equal(after.points.filter(point => point.id === winningId).length, 1);
+  assert(!after.points.some(point => point.id === id));
+}
+
 export const policyStoreCells: readonly [string, (broker: HostedAuthFixture, account: HostedAuthAccount) => Promise<void>][] = [
   ["01 cut through settle and membership end through swept, observed on a second connection", fullCutAndEnd],
   ["02 documents stored before a stopped append do not move the head and the operation can commit", documentsBeforeHead],
@@ -1921,4 +2010,11 @@ export const policyStoreCells: readonly [string, (broker: HostedAuthFixture, acc
     await retrySaveAfterRecovery(broker, account);
   }],
   ["24 an end lands when one checkpoint reports that its old prefix was not removed", endAfterMissedRemoval],
+  ["25 failed settlement reports an unknown append and a fresh read recovers it once", (broker, account) => settleLoss(broker, account, false)],
+  ["26 failed settlement of a checkpoint is cleared by the new reading", (broker, account) => settleLoss(broker, account, true)],
+  ["27 failed exclusion settlement leaves only the competing append before one retry", async (broker, account) => {
+    const world = await openWorld(broker, account);
+    try { await excludedSettlementLoss(world, false, 1); await excludedSettlementLoss(world, true, 2); }
+    finally { await world.tagged.close(); }
+  }],
 ];
