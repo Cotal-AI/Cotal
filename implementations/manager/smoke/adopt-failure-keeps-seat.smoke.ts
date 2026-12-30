@@ -5,6 +5,7 @@
  * Cells:
  *  - C1 live-custodian-keeps-seat: `runtime.adopt` throws while the custodian answers -> no reap/signal, custodian and child stay live, seat record and `.runtime-ref` stay on disk.
  *  - C2 gone-custodian-reaped: custodian proved gone -> reaped as today, custody record removed, lifecycle retired.
+ *  - C7 adopted-seat-names-its-start-mode: the record of an adopted Claude Code seat goes on naming the permission mode it was started in.
  *  - C3 to C6: an ended record holds its exact released seat until custody exit is proved and retirement is recorded.
  */
 import { createHash } from "node:crypto";
@@ -31,6 +32,7 @@ const LINES = [
   "C4 ended-record-retires-exact-proved-exit",
   "C5 ended-record-leaves-other-lifecycle-alone",
   "C6 ended-record-retries-when-custody-cannot-be-proved",
+  "C7 adopted-seat-names-its-start-mode",
 ] as const;
 
 type Line = (typeof LINES)[number];
@@ -122,6 +124,33 @@ let fatal = false;
 function isHeld(run: () => void): boolean {
   try { run(); return false; }
   catch (error) { return error instanceof HeldSeatRecordError; }
+}
+
+async function checkAdoptedStartMode() {
+  const root = wsRoot2, space = "demo", name = "modeSeat", instanceId = "inst", uid = "cccccccccccccccccccccccccc";
+  const file = join(root, ".cotal", "run", "inline", `${uid}.claude-permission-mode.auto`);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, "", { mode: 0o600 });
+  const { launch, dependencies, ...rest } = seatEntry(root, name, uid);
+  writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId, crashes: [],
+    agent: { ...rest, launch: { ...launch, connector: "claude", unresolvedLaunchOptionKeys: ["permission-mode"] }, dependencies: [...dependencies, file] } });
+  writeReleasedSeatReference(root, space, name, { version: "cotal-released-seat/v1", lifecycleUid: uid, kind: "pty", id: "c".repeat(32) });
+  const agents = new Map<string, ManagedAgent>();
+  const runtime = { kind: "pty" as const, adopt: (reference: RuntimeReference) => ({ name, kind: "pty", reference, status: () => "running", stop: () => {}, release: () => {} }) };
+  const deps = {
+    agents: () => agents,
+    recordedRuntime: async () => runtime,
+    fileDigest: (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex"),
+    retirementPending: () => false,
+    validateRetainedAuthority: async (entry: ManagerResumeAgent) => ({ access: retainedAccess(entry.launch) }),
+    watchExit: () => {},
+  } as unknown as PreservationDeps;
+  const config = { workspaceRoot: root, space, execution: "local" } as unknown as ManagerConfig;
+  const preservation = new Preservation(config, deps, { managerInstanceId: instanceId, userMode: true } as unknown as ManagerStartState, { seatStop: {} as never });
+  await preservation.adoptReleasedSeats();
+  preservation.stopReleasedAdoptionRetry();
+  const adopted = agents.has(name), named = agents.get(name)?.launch.claudePermissionMode === "auto";
+  grade(LINES[6], adopted && named, { adopted, named });
 }
 
 async function checkEndedRelease() {
@@ -363,6 +392,7 @@ try {
     });
   }
   await checkEndedRelease();
+  await checkAdoptedStartMode();
 } catch {
   fatal = true;
   console.log("FATAL adopt-failure-keeps-seat aborted");

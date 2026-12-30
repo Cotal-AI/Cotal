@@ -161,7 +161,7 @@ const claudeFixture: Connector = { ...fixture, name: "claude", buildLaunch(opts)
   const spec = fixture.buildLaunch(opts) as LaunchSpec;
   if (!opts.validateOnly) {
     const { session } = JSON.parse(spec.env!.FIXTURE_LAUNCH!) as { session: string };
-    writeFileSync(spec.sessionStatePath!, JSON.stringify({ version: 1, sessionId: session, status: "running" }));
+    writeFileSync(spec.sessionStatePath!, JSON.stringify({ version: 1, sessionId: session, status: "running", permissionMode: opts.launchOptions?.["permission-mode"] }));
   }
   return spec;
 } };
@@ -828,8 +828,11 @@ async function checkInlinePermissionAfterHostRestart(manager: TestManager, root:
   assert.equal(launches.length, count + 1);
 }
 
-/** A start from a page sends Claude Code's permission mode as a launch option. That agent must be kept like any other. */
-async function checkClaudePermissionMode(manager: TestManager, root: string, space: string): Promise<void> {
+/** A start from a page sends Claude Code's permission mode as a launch option. That agent must be kept like any other, and
+ *  start again in that mode: after a crash, after a crash under the Manager that took it over, and after a restart of its
+ *  computer. The connector's part, which lowers the mode to the last one, is in claude-permission-kept.smoke.ts. */
+async function checkClaudePermissionMode(manager: TestManager, root: string, space: string, restart: RestartManager): Promise<TestManager> {
+  const own = manager["runtime"], instanceId = manager["managerInstanceId"];
   registry.register(claudeFixture);
   try {
     const begin = async (name: string, mode: string) => {
@@ -837,23 +840,62 @@ async function checkClaudePermissionMode(manager: TestManager, root: string, spa
         persona: { prompt: "Work." }, launchOptions: { "permission-mode": mode } });
       assert.ok(started.ok, JSON.stringify(started));
       assert.equal(launches.at(-1)?.permissionMode, mode);
-      const statePath = join(root, `${manager.row(name)!.lifecycleUid}.json`);
-      return { statePath, uid: manager.row(name)!.lifecycleUid, session: (JSON.parse(readFileSync(statePath, "utf8")) as { sessionId: string }).sessionId };
+      const { lifecycleUid: uid, pid } = manager.row(name)!, statePath = join(root, `${uid}.json`);
+      assert.ok(pid);
+      return { statePath, uid, pid, session: (JSON.parse(readFileSync(statePath, "utf8")) as { sessionId: string }).sessionId };
+    };
+    const settled = (name: string) => until(() => {
+      const row = manager.row(name);
+      return row === undefined ? "gone" : row.status === "asleep" ? "asleep" : undefined;
+    });
+    /** The mode of its next launch, which must reopen the same conversation. */
+    const wakesIn = async (name: string, session: string) => {
+      const count = launches.length, woke = await manager.wake(name);
+      assert.ok(woke.ok, JSON.stringify(woke));
+      assert.equal(launches.length, count + 1);
+      assert.equal(launches.at(-1)?.reopen, session);
+      assert.ok((await manager.despawn(name)).ok);
+      return launches.at(-1)?.permissionMode;
     };
     const crashed = await begin("mode-crashed", "auto");
     process.kill(agentPid(crashed.statePath), "SIGKILL");
-    const afterCrash = await until(() => {
-      const row = manager.row("mode-crashed");
-      return row === undefined ? "gone" : row.status === "asleep" ? "asleep" : undefined;
-    });
-    await begin("mode-stopped", "acceptEdits");
+    const afterCrash = await settled("mode-crashed");
+    const stopped = await begin("mode-stopped", "acceptEdits");
     const stop = await manager.sleep("mode-stopped", undefined, { now: true });
     // Both are read before either is judged, so one run shows the two outcomes.
     assert.deepEqual({ afterCrash, stop: stop.ok ? "kept" : stop.error }, { afterCrash: "asleep", stop: "kept" },
       "a Claude Code agent started with a permission mode is not kept");
     assert.equal(readSeatRecord(root, space, "mode-crashed")?.state, "asleep");
+    assert.equal(await wakesIn("mode-crashed", crashed.session), "auto", "after a crash it starts in another mode");
+    assert.equal(await wakesIn("mode-stopped", stopped.session), "acceptEdits", "after a stop it starts in another mode");
+
+    const rebooted = await begin("mode-rebooted", "auto");
+    const live = readSeatRecord(root, space, "mode-rebooted");
+    assert.ok(live?.state === "live" && live.launchBoot && live.launchHost);
+    const child = agentPid(rebooted.statePath);
+    manager.forget("mode-rebooted");
+    process.kill(child, "SIGKILL");
+    await until(() => probeLiveness(rebooted.pid) === "dead" && probeLiveness(child) === "dead" ? true : undefined);
+    writeSeatRecord(root, { version: "cotal-seat-record/v1", instanceId: live.instanceId, agent: live.agent, crashes: live.crashes,
+      launchBoot: differentBoot(live.launchBoot), launchHost: live.launchHost });
+    manager = await restart();
+    await manager["staticLifecycle"].startupRecovery;
+    assert.equal(readSeatRecord(root, space, "mode-rebooted")?.state, "asleep", "it is not kept after a restart of its computer");
+    assert.equal(await wakesIn("mode-rebooted", rebooted.session), "auto", "after a restart of its computer it starts in another mode");
+
+    // The terminals of a hosted Manager outlive it, so the next Manager takes the running agent over.
+    const hosted = createRuntime("pty", "mode-adopted", { space, managerInstanceId: instanceId });
+    useRuntime(manager, hosted);
+    const adopted = await begin("mode-adopted", "auto");
+    manager = await restart(undefined, hosted);
+    assert.equal(manager.row("mode-adopted")?.pid, adopted.pid, "the next Manager did not take the running agent over");
+    process.kill(agentPid(adopted.statePath), "SIGKILL");
+    assert.equal(await settled("mode-adopted"), "asleep", "the next Manager does not keep it after a crash");
+    assert.equal(await wakesIn("mode-adopted", adopted.session), "auto", "under the next Manager it starts in another mode");
+    return manager;
   } finally {
-    for (const name of ["mode-crashed", "mode-stopped"]) if (manager.row(name)) await manager.despawn(name);
+    for (const name of ["mode-crashed", "mode-stopped", "mode-rebooted", "mode-adopted"]) if (manager.row(name)) await manager.despawn(name);
+    useRuntime(manager, own);
     registry.unregister("connector", "claude");
   }
 }
@@ -1376,7 +1418,7 @@ async function main(): Promise<void> {
     await cell(checkBootWake(manager, root, space, restart));
     if (process.platform === "linux") await cell(checkCustodiedHostRestart(manager, root, space, restart));
     if (process.platform === "linux") await cell(checkInlinePermissionAfterHostRestart(manager, root, space, restart));
-    if (process.platform === "linux") await cell(checkClaudePermissionMode(manager, root, space));
+    if (process.platform === "linux") await cell(checkClaudePermissionMode(manager, root, space, restart));
     if (process.platform !== "win32") {
       await cell(checkInterruptedWakeOnBoot(manager, root, restart));
       await cell(checkRenewedAdoptedExit(manager, root, space));

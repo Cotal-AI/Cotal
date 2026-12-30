@@ -10,8 +10,10 @@
  *     changes nothing.
  *  e. A session change and a mode change close together lose neither.
  *  f. Where this computer doesn't allow Full access any more, an agent that started with it isn't started again.
- *  g. An agent whose saved start mode is gone, damaged, another agent's or none that Cotal keeps is refused by name,
- *     and so is one that was started with a second option. The saved mode goes when the agent is removed.
+ *  g. The Manager's record of the agent names the mode it was started in. What the agent changes in its folder raises
+ *     nothing. An agent whose record names no mode, or whose file for it is gone, is refused by name, and so is one that
+ *     was started with a second option. The file goes when the agent is removed.
+ *  h. An agent whose program is killed is kept, and comes back in the mode it was last in.
  *
  * No shipped runtime restarts a crashed Claude Code seat in place, so the crash part of a. builds that launch and
  * starts nothing. The resume part stops before its process starts too.
@@ -22,7 +24,7 @@
  * Run: pnpm smoke:manager-claude-permission-kept
  */
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -68,7 +70,7 @@ async function until<T>(probe: () => T | undefined | false, ms: number): Promise
 const said: string[] = [], print = console.error;
 console.error = (...args: unknown[]) => { said.push(args.map(String).join(" ")); print(...args); };
 
-type LogEntry = { seat?: string; argv?: string[]; hook?: string; reply?: string };
+type LogEntry = { seat?: string; pid?: number; argv?: string[]; hook?: string; reply?: string };
 const logEntries = (): LogEntry[] => {
   const path = join(root, "claude-log.jsonl");
   if (!existsSync(path)) return [];
@@ -94,7 +96,10 @@ let provisioner: CotalEndpoint | undefined;
 
 const uids = new Map<string, string>();
 const statePath = (name: string): string => join(root, ".cotal", "claude-sessions", `${name}-${uids.get(name)}.json`);
-const savedModePath = (name: string): string => join(root, ".cotal", "run", "inline", `${uids.get(name)}.claude-permission-mode.json`);
+const inline = join(root, ".cotal", "run", "inline");
+const modeFile = (name: string, mode: string): string => join(inline, `${uids.get(name)}.claude-permission-mode.${mode}`);
+/** Every file about its mode that lies there for an agent. */
+const modeFiles = (name: string): string[] => existsSync(inline) ? readdirSync(inline).filter((file) => file.startsWith(`${uids.get(name)}.claude-permission-mode.`)).map((file) => join(inline, file)) : [];
 const recorded = (name: string): Record<string, unknown> => JSON.parse(readFileSync(statePath(name), "utf8")) as Record<string, unknown>;
 const roster = (name: string) => peer!.getRoster().find((p) => p.card.name === name);
 
@@ -226,42 +231,74 @@ try {
   await until(() => starts("full").length > runs, 10_000);
   check("f2. it starts again with Full access once that is allowed", allowed.ok && starts("full").length === runs + 1 && startedIn("full") === "bypassPermissions", { allowed, starts: starts("full").length - runs, mode: startedIn("full") });
 
-  // g. The saved start mode.
-  const target = "starts-default";
-  await turn(target);
-  const asleep = await manager.sleep(target, undefined, { now: true });
-  const saved = existsSync(savedModePath(target)) ? readFileSync(savedModePath(target), "utf8") : undefined;
-  const before = starts(target).length;
+  // g. The agent runs as the same user, so it can write in the folder of its files, and into the record of its last mode.
+  const auto = "starts-auto";
+  const says = (permissionMode: string): string => `${JSON.stringify({ version: 1, lifecycleUid: uids.get(auto), permissionMode })}\n`;
+  await turn(auto, "auto");
+  const full = (): void => writeFileSync(statePath(auto), JSON.stringify({ ...recorded(auto), permissionMode: "bypassPermissions" }), { mode: 0o600 });
+  const changed = await comesBack(auto, () => { for (const file of modeFiles(auto)) writeFileSync(file, says("bypassPermissions"), { mode: 0o600 }); full(); });
+  check("g1. an agent started with auto comes back in auto although its file and the record of its last mode say Full access", same(changed, "auto"), changed);
+  await turn(auto, "auto");
+  const beside = await comesBack(auto, () => { writeFileSync(modeFile(auto, "bypassPermissions"), says("bypassPermissions"), { mode: 0o600 }); full(); });
+  check("g2. and although a file for Full access lies beside it", same(beside, "auto"), beside);
+
+  await turn(auto, "auto");
+  const asleep = await manager.sleep(auto, undefined, { now: true });
+  const before = starts(auto).length, own = modeFile(auto, "auto"), was = existsSync(own);
+  rmSync(own, { force: true });
+  const gone = await manager.wake(auto);
+  check("g3. an agent whose own file for the mode is gone isn't started", asleep.ok && was && !gone.ok && (gone.error ?? "").includes(own) && starts(auto).length === before, { asleep, was, gone });
+  writeFileSync(own, "", { mode: 0o600 });
+  const held = manager["sleepComponent"]["asleep"].get(auto)!, kept = held.record;
+  const others = kept.agent.dependencies.filter((path) => path !== own);
   const refusals: Record<string, string | undefined> = {};
-  const parsed = saved === undefined ? {} : JSON.parse(saved) as Record<string, unknown>;
-  for (const [what, text] of [["gone", undefined], ["damaged", "{"], ["another agent's", JSON.stringify({ ...parsed, lifecycleUid: uids.get("starts-auto") })],
-    ["a mode Cotal doesn't keep", JSON.stringify({ ...parsed, permissionMode: "dontAsk" })]] as const) {
-    if (text === undefined) rmSync(savedModePath(target), { force: true }); else if (saved !== undefined) writeFileSync(savedModePath(target), text, { mode: 0o600 });
-    const refused = await manager.wake(target);
+  for (const [what, files] of [["names none", []], ["names two", [own, modeFile(auto, "bypassPermissions")]], ["names another agent's", [modeFile("starts-bypasspermissions", "bypassPermissions")]],
+    ["names a mode Cotal doesn't keep", [modeFile(auto, "dontAsk")]], ["names a file elsewhere", [join(root, `${uids.get(auto)}.claude-permission-mode.auto`)]]] as const) {
+    held.record = { ...kept, agent: { ...kept.agent, dependencies: [...others, ...files] } };
+    const refused = await manager.wake(auto);
     refusals[what] = refused.ok ? "started" : refused.error;
   }
-  check("g1. an agent whose saved start mode is gone, damaged, another agent's or none that Cotal keeps isn't started",
-    asleep.ok && saved !== undefined && starts(target).length === before && Object.values(refusals).every((error) => /permission.mode/.test(error ?? "") && error !== "started"), { asleep, refusals });
-  if (saved !== undefined) writeFileSync(savedModePath(target), saved, { mode: 0o600 });
-  const restored = await manager.wake(target);
-  await until(() => starts(target).length > before, 10_000);
-  check("g2. with the saved mode in place it starts again", restored.ok && startedIn(target) === "default" && starts(target).length === before + 1, { restored, mode: startedIn(target) });
+  held.record = kept;
+  check("g4. a record that doesn't name this agent's own file for one mode starts nothing", others.length < kept.agent.dependencies.length && starts(auto).length === before &&
+    Object.values(refusals).every((error) => /imperative launch options have no non-secret durable source \(permission-mode\)/.test(error ?? "")), refusals);
+  const restored = await manager.wake(auto);
+  await until(() => starts(auto).length > before, 10_000);
+  check("g5. with its own record and file it starts again", restored.ok && startedIn(auto) === "auto" && starts(auto).length === before + 1, { restored, mode: startedIn(auto) });
+  const target = "starts-default";
   await turn(target);
-  rmSync(savedModePath(target), { force: true });
+  delete manager["agents"].get(target)!.launch.claudePermissionMode;
   const earlier = await manager.sleep(target, undefined, { now: true });
-  check("g3. an agent started before Cotal saved the mode is refused as before", !earlier.ok && /imperative launch options have no non-secret durable source \(permission-mode\)/.test(earlier.error ?? ""), earlier);
+  check("g6. an agent started before Cotal recorded the mode is refused as before", !earlier.ok && /imperative launch options have no non-secret durable source \(permission-mode\)/.test(earlier.error ?? ""), earlier);
   await start("two-options", { "permission-mode": "auto", verbose: "" });
   await turn("two-options");
   const second = await manager.sleep("two-options", undefined, { now: true });
-  check("g4. an agent started with a second option is refused as before", !second.ok && /\(permission-mode, verbose\)/.test(second.error ?? "") && !existsSync(savedModePath("two-options")), second);
+  check("g7. an agent started with a second option is refused as before", !second.ok && /\(permission-mode, verbose\)/.test(second.error ?? "") && !modeFiles("two-options").length, second);
   await start("never-asks", { "permission-mode": "dontAsk" });
   await turn("never-asks");
   const other = await manager.sleep("never-asks", undefined, { now: true });
-  check("g5. and so is one started with a mode Cotal doesn't keep", !other.ok && /\(permission-mode\)/.test(other.error ?? "") && !existsSync(savedModePath("never-asks")), other);
-  const gone = savedModePath("starts-auto"), was = existsSync(gone);
-  await manager["opStop"]({ name: "starts-auto", graceful: true }, "owner", true);
-  await until(() => !existsSync(gone), 20_000);
-  check("g6. the saved mode goes when the agent is removed", was && !existsSync(gone), { was, now: existsSync(gone) });
+  check("g8. and so is one started with a mode Cotal doesn't keep", !other.ok && /\(permission-mode\)/.test(other.error ?? "") && !modeFiles("never-asks").length, other);
+
+  // h. The program ends by itself, so its hooks say nothing more.
+  const crashes = async (name: string): Promise<{ mode?: string; conversation?: string; error?: string }> => {
+    const runs = starts(name).length;
+    process.kill(logEntries().filter((e) => e.seat === name && e.argv).at(-1)!.pid!, "SIGKILL");
+    if (!await until(() => manager.list().find((row) => row.name === name)?.status === "asleep", 20_000)) return { error: `not kept: ${manager.list().find((row) => row.name === name)?.status ?? "gone"}` };
+    const woke = await manager.wake(name);
+    if (!woke.ok) return { error: `not started again: ${woke.error}` };
+    await until(() => starts(name).length > runs, 10_000);
+    return { mode: startedIn(name), conversation: (woke.data as { conversation?: string }).conversation };
+  };
+  await turn(auto, "auto");
+  const killed = await crashes(auto);
+  check("h1. an agent started with auto whose program is killed is kept and comes back in auto", same(killed, "auto"), killed);
+  await turn(auto, "default");
+  const lowered = await crashes(auto);
+  check("h2. and in Ask when it was last in that", same(lowered, "default"), lowered);
+
+  const lay = modeFiles(auto).length;
+  await manager["opStop"]({ name: auto, graceful: true }, "owner", true);
+  await until(() => !modeFiles(auto).length, 20_000);
+  check("g9. every file for its mode goes when the agent is removed", lay === 2 && !modeFiles(auto).length, { lay, now: modeFiles(auto).length });
 } catch (error) {
   check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
 } finally {
@@ -273,7 +310,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 24;
+const EXPECTED_CHECKS = 29;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
