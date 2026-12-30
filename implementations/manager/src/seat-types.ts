@@ -27,7 +27,7 @@ export interface ForkProvenance {
   source: string;
   title?: string;
   transcriptSha256: string;
-  /** A carried resume (#1499): the host the transcript came from, and when its bytes were staged. */
+  /** A carried resume: the host the transcript came from, and when its bytes were staged. */
   host?: string;
   transferredAt?: string;
 }
@@ -66,7 +66,7 @@ export interface ManagerResumeAgent {
     shareTools?: readonly string[];
     /** Original connector fork source, not a captured id for the currently running host session. */
     forkSource?: string;
-    /** Where the fork came from, as the seat recorded it once it forked (#1500). */
+    /** Where the fork came from, as the seat recorded it once it forked. */
     resumed?: ForkProvenance;
     /** Exact current host session reported by a continuation-capable connector. */
     sessionId?: string;
@@ -83,7 +83,7 @@ export interface ManagerResumeAgent {
   /** User-auth ledger delegation parent; distinct from manager process-ownership spawner. */
   authorityParent?: string;
   startedAt: string;
-  /** The CHAT stream frontier at the preservation cut (issue #545): the resumed launch carries it
+  /** The CHAT stream frontier at the preservation cut: the resumed launch carries it
    *  as the seat's backfill floor so its boot backfill reads only what came after this incarnation
    *  had already consumed, instead of replaying the whole retained window. Absent when the manager
    *  held no local space authority to read the frontier at the cut (a remote-authority manager). */
