@@ -466,7 +466,8 @@ export class CommandDispatch {
             if (observed !== undefined && observed.slotPhase !== "retired")
               throw new EpEnvelopeError("failed-precondition", `no live agent "${name}"; durable state contradicts absence ${renderStaticSlotObservation(observed)}`, [observed]);
           }
-          throw new EpEnvelopeError("not-found", `no agent "${name}"`, undefined, "not-executed");
+          const waits = this.config.waitingStarts, comes = waits?.has(name) && (ownerFilter === undefined || waits.get(name) === ownerFilter);
+          throw new EpEnvelopeError("not-found", comes ? `no agent "${name}" yet: it starts by itself once its name is free, and \`cotal down\` ends that wait` : `no agent "${name}"`, undefined, "not-executed");
         }
         return row;
       }),
