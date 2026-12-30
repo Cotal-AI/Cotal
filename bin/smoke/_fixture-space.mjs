@@ -47,7 +47,7 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
     }
     if (req.url === '/api/auth/jwks') { res.end(JSON.stringify({ keys: [jwk] })); return; }
     if (req.url === '/api/auth/token' && req.headers.authorization === `Bearer ${session}`) {
-      await beforeIdpToken?.();
+      if (await beforeIdpToken?.() === 'rejected') { res.writeHead(401).end('{}'); return; }
       const token = await new SignJWT({ email: 'fixture@example.test' }).setProtectedHeader({ alg: 'EdDSA', kid: 'fixture' }).setIssuer(origin).setAudience(origin).setSubject('fixture-owner').setIssuedAt().setExpirationTime(ownerJwtLifetime ?? (beforeIdpToken ? '25s' : '1h')).sign(key.privateKey);
       res.end(JSON.stringify({ token })); return;
     }
