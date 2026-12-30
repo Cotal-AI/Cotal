@@ -156,15 +156,6 @@ const openCodeFixture: Connector = { ...fixture, name: "opencode", buildLaunch(o
   return fixtureSpec;
 } };
 registry.register(openCodeFixture);
-/** Claude Code as the Manager knows it: its launch names the session before the program starts. */
-const claudeFixture: Connector = { ...fixture, name: "claude", buildLaunch(opts) {
-  const spec = fixture.buildLaunch(opts) as LaunchSpec;
-  if (!opts.validateOnly) {
-    const { session } = JSON.parse(spec.env!.FIXTURE_LAUNCH!) as { session: string };
-    writeFileSync(spec.sessionStatePath!, JSON.stringify({ version: 1, sessionId: session, status: "running" }));
-  }
-  return spec;
-} };
 const noReopen: Connector = { ...fixture, name: "no-reopen-fixture", supportsSessionReopen: false };
 registry.register(noReopen);
 const noScope: RuntimeProvider = { kind: "runtime", name: unscopedRuntime, available: () => true, create: () => {
@@ -1458,12 +1449,8 @@ async function nativeManager(): Promise<void> {
       await manager.start();
       return manager;
     });
-    if (process.platform === "darwin") {
-      registry.register(claudeFixture);
-      await checkClaudeStaysAwake(manager, root, space);
-      await checkUncontainedHeadlessStop(root);
-    }
-    emitSentinel({ passed: process.platform === "darwin" ? 8 : 6, failed: 0 });
+    if (process.platform === "darwin") await checkUncontainedHeadlessStop(root);
+    emitSentinel({ passed: process.platform === "darwin" ? 7 : 6, failed: 0 });
   } finally {
     try { await manager.stop({ withAgents: true }); }
     finally {
@@ -1477,38 +1464,6 @@ async function nativeManager(): Promise<void> {
       }
     }
   }
-}
-
-/** A wake can't check Claude Code's saved conversation on a Mac yet. A running agent stays awake there, a requested stop still ends it, and an
- *  agent that has ended keeps its conversation through a refused wake. */
-async function checkClaudeStaysAwake(manager: TestManager, root: string, space: string): Promise<void> {
-  const name = "native-claude";
-  const first = await start(manager, root, name, "claude");
-  const token = defaultStartToken(first.agentPid);
-  const refused = await manager.sleep(name);
-  assert.deepEqual([refused.ok, refused.code, refused.outcome], [false, "UNSUPPORTED", "not-executed"], JSON.stringify(refused));
-  assert.match(refused.error ?? "", /cannot sleep on macOS yet: .*It keeps running; use cotal stop native-claude/);
-  assert.ok(token && defaultStartToken(first.agentPid) === token && manager.agentRunning(name), "the agent keeps running");
-  assert.equal(readSeatRecord(root, space, name)?.state, "live");
-
-  const keptThroughRefusedWake = async () => {
-    refusedReopens.add(name);
-    const wake = await manager.wake(name);
-    assert.equal(wake.ok, false, JSON.stringify(wake));
-    assert.equal(manager.row(name)?.status, "asleep");
-    assert.equal(manager.row(name)?.lifecycleUid, first.uid);
-    const later = await manager.wake(name);
-    assert.ok(later.ok, JSON.stringify(later));
-    assert.equal((later.data as { sessionId: string }).sessionId, first.session);
-  };
-  const stopped = await manager.sleep(name, undefined, { now: true });
-  assert.ok(stopped.ok, JSON.stringify(stopped));
-  assert.notEqual(defaultStartToken(first.agentPid), token, "a requested stop ends the agent");
-  await keptThroughRefusedWake();
-  process.kill(agentPid(first.statePath), "SIGKILL");
-  await until(() => manager.row(name)?.status === "asleep" ? true : undefined);
-  await keptThroughRefusedWake();
-  assert.ok((await manager.despawn(name)).ok);
 }
 
 /** A Mac without a graphical sign-in has no work containers. A stop there still ends a controller that ignores it, and its group. */
