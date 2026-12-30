@@ -198,7 +198,7 @@ export interface UpdateRuntime {
   /** Whether a registered same-home local legacy Manager is eligible for CLI boundary-hold cutover. */
   hasEligibleLegacyCutover?(target: Record<string, unknown>): Promise<boolean>;
   /** Cut over eligible local legacy Managers after connector seeding has completed. */
-  cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string, out: (line: string) => void): Promise<{ ok: boolean; stayed?: boolean; userLines?: readonly string[] }>;
+  cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string, out: (line: string) => void, rest: boolean): Promise<{ ok: boolean; stayed?: boolean; userLines?: readonly string[] }>;
   /** Put the delivery record of a local root an earlier release left split back on the daemon that
    *  serves it. It runs whether or not a cut ran, and its outcome does not change the update's. */
   repairSplitDelivery?(target: Record<string, unknown>): Promise<{ userLines?: readonly string[] }>;
@@ -928,7 +928,7 @@ async function reconcileCurrent(
   } finally {
     releaseMutation();
   }
-  const services = extensionsCurrent ? await updateServices(rt, target, current) : "interrupted";
+  const services = extensionsCurrent ? await updateServices(rt, target, current, selfUpdate) : "interrupted";
   const clientsOk = services !== "interrupted" && await refreshClients(rt);
   // A self-update runs this in a child whose failure puts the earlier version back, and a Manager that
   // stays is no reason for that.

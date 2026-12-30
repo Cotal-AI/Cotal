@@ -8,7 +8,9 @@ import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { localProcessPath, stackJournalPath } from "@cotal-ai/workspace";
 import type { ManagerReply } from "@cotal-ai/workspace/control";
 import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
+import { updateServices } from "../src/commands/update-services.js";
 import { managerStack, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
+import type { UpdateRuntime } from "../src/commands/update.js";
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
@@ -41,7 +43,7 @@ class StandIn {
   older?: ManagerReply;
   /** What it answers when asked for its workflow runs, in place of the list. */
   runsAnswer?: ManagerReply;
-  clock = 1_000;
+  clock = 0;
   afterSleep: (name: string) => void = () => {};
 
   add(name: string, more: Partial<Agent> = {}): Agent {
@@ -63,7 +65,7 @@ class StandIn {
     if (agent.busy && !now) return refuse(`${name} ${agent.busy}`);
     if (this.children(name).length > 0 && !now) return refuse(`${name} has running agents it started (${this.children(name).join(", ")})`);
     agent.status = "asleep";
-    agent.asleepAt = this.clock++;
+    agent.asleepAt = this.clock = Math.max(this.clock + 1, Date.now());
     delete agent.busy;
     this.order.push(`sleep ${name}`);
     this.afterSleep(name);
@@ -119,7 +121,7 @@ try {
     assert.deepEqual(manager.order, ["sleep first", "sleep child", "sleep parent"]);
     assert.deepEqual(asked.lines, []);
     check("an agent goes to sleep after the agents it started");
-    assert.deepEqual(readRestRecord(at)!.agents.map(({ name, lifecycleUid, asleepAt }) => [name, lifecycleUid, asleepAt]), [["first", "uid-first", 1000], ["child", "uid-child", 1001], ["parent", "uid-parent", 1002]]);
+    assert.deepEqual(readRestRecord(at)!.agents.map(({ name, lifecycleUid, asleepAt }) => [name, lifecycleUid, asleepAt]), ["first", "child", "parent"].map((name) => [name, `uid-${name}`, manager.agents.get(name)!.asleepAt]));
     check("the record names each agent the update put to sleep, with the start of its sleep");
     manager.send("first", "while asleep");
     const woken = await wakeRested(at, wakeDeps(manager));
@@ -201,7 +203,6 @@ try {
     manager.add("resting", { status: "asleep", asleepAt: 7 });
     manager.afterSleep = (name) => { if (name === "child") manager.agents.get("parent")!.busy = "is in a turn (waiting for child)"; };
     assert.equal((await restAgents(at, deps(manager, () => true))).kind, "busy");
-    manager.clock = Date.now() + 1;
     manager.sleep("parent", true);
     if (next === "cotal update") assert.deepEqual(await restAgents(at, deps(manager)), { kind: "asleep" });
     const shown = async (uid: string) => [...manager.agents.values()].find((agent) => agent.uid === uid)?.asleepAt;
@@ -231,6 +232,41 @@ try {
     assert.deepEqual([...manager.agents].map(([name, { status }]) => `${name} ${status}`), ["first asleep", "second running", "third running"]);
     assert.equal(existsSync(recordFile(at)), false);
     check("the next run wakes only the sleep the update began");
+  }
+  {
+    const at = host(), manager = new StandIn();
+    for (const name of ["first", "second", "third"]) manager.add(name);
+    // A person puts the second to sleep after the update asked about it, and before the update's own request.
+    const person: RestDeps["ask"] = async (command, args, timeoutMs) => {
+      if (command === "sleep" && args?.name === "second" && args.check !== true && manager.agents.get("second")!.status === "running") {
+        manager.sleep("second");
+        manager.agents.get("second")!.asleepAt! -= 60_000;
+      }
+      return manager.ask(command, args, timeoutMs);
+    };
+    assert.deepEqual(await restAgents(at, { ...deps(manager), ask: person }), { kind: "asleep" });
+    assert.deepEqual(readRestRecord(at)!.agents.map(({ name }) => name).sort(), ["first", "third"]);
+    await wakeRested(at, wakeDeps(manager));
+    assert.deepEqual([...manager.agents].map(([name, { status }]) => `${name} ${status}`), ["first running", "second asleep", "third running"]);
+    check("an agent that a person put to sleep a moment earlier stays asleep");
+  }
+  {
+    const at = host(), manager = new StandIn();
+    for (const name of ["first", "second", "third", "fourth"]) manager.add(name);
+    let sleeps = 0;
+    const cut: RestDeps["ask"] = (command, args, timeoutMs) =>
+      command === "sleep" && args?.check !== true && ++sleeps === 4 ? (manager.sleep("fourth"), new Promise<never>(() => {})) : manager.ask(command, args, timeoutMs);
+    void restAgents(at, { ...deps(manager), ask: cut });
+    const recorded = () => readRestRecord(at)?.agents.filter(({ asleepAt }) => asleepAt !== undefined).length;
+    for (let i = 0; i < 200 && recorded() !== 3; i++) await new Promise((done) => setTimeout(done, 10));
+    // A person woke the first and put it to sleep again, and stopped the second.
+    manager.agents.get("first")!.asleepAt! += 5_000;
+    manager.agents.delete("second");
+    assert.deepEqual(await restAgents(at, deps(manager)), { kind: "asleep" });
+    assert.deepEqual(readRestRecord(at)!.agents.map(({ name, asleepAt }) => [name, asleepAt]).sort(), ["fourth", "third"].map((name) => [name, manager.agents.get(name)!.asleepAt]));
+    await wakeRested(at, wakeDeps(manager));
+    assert.deepEqual([...manager.agents].map(([name, { status }]) => `${name} ${status}`), ["first asleep", "third running", "fourth running"]);
+    check("an update that goes on asks the manager which of the recorded sleeps are still its own, also for one without an answer");
   }
   {
     const at = host(), manager = new StandIn();
@@ -362,6 +398,14 @@ try {
     check("an attached terminal and a workflow run in progress are waited for");
     assert.equal(asked.lines.at(-1), "The update cannot see whether first runs a command in the background. Such a command ends when the agent goes to sleep.");
     check("where background commands are not known, the update says so before the first sleep");
+  }
+  {
+    const asked: boolean[] = [];
+    const runtime = { out: () => {}, cutoverLegacyManagers: async (_target: unknown, _version: string, _out: unknown, rest: boolean) => { asked.push(rest); return { ok: true }; } } as unknown as UpdateRuntime;
+    await updateServices(runtime, {}, "9.9.9", false);
+    await updateServices(runtime, {}, "9.9.9", true);
+    assert.deepEqual(asked, [true, false]);
+    check("a self-update, the background one too, puts no agent to sleep");
   }
   {
     const at = host();

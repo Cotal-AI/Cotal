@@ -113,10 +113,11 @@ function waitForAgents(): { watched: boolean; pause: (ms: number) => Promise<boo
   };
 }
 
-/** Put the running agents of a Manager to sleep, so that it can move. Undefined when all sleep, else what a person reads. */
+/** Put the running agents of a Manager to sleep, so that it can move, and check the sleeps an earlier update left.
+ *  Undefined when all sleep, else what a person reads. */
 async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManager, agents: ListedAgents, ask: AskManager, out: (line: string) => void): Promise<string[] | undefined> {
   // Nobody is put to sleep for a move that is refused.
-  if (await cutoverRefusal(cut) !== undefined) return runningAgentsLines(staying, agents.running);
+  if (agents.running.length > 0 && await cutoverRefusal(cut) !== undefined) return runningAgentsLines(staying, agents.running);
   const wait = waitForAgents();
   try {
     const rest = await restAgents(staying, {
@@ -599,6 +600,8 @@ export async function cutoverLocalLegacyManagers(
   target: Record<string, unknown>,
   targetVersion: string,
   out: (line: string) => void = console.log,
+  /** False for a self-update: it puts no agent to sleep, and a Manager with running agents stays. */
+  rest = true,
 ): Promise<{ ok: boolean; stayed: boolean; userLines: string[] }> {
   const userLines: string[] = [];
   // An interrupted cut reached the call that stops the source Manager and did not finish the move.
@@ -669,7 +672,8 @@ export async function cutoverLocalLegacyManagers(
     });
     // The Manager is asked to prepare its move only when no agent runs on it any more.
     let left: string[] | undefined;
-    if (agents && agents.running.length > 0) {
+    if (agents && !rest && agents.running.length > 0) left = [...runningAgentsLines(staying, agents.running), ...restingLines(readRestRecord(manager), manager.root)];
+    else if (agents && (agents.running.length > 0 || readRestRecord(manager))) {
       left = await restForMove(cut(agents.ended), staying, agents, ask, out);
       if (!left) agents = await list();
     }

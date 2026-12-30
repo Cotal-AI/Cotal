@@ -74,13 +74,13 @@ export type ServicesOutcome = "done" | "stayed" | "interrupted";
  *  What starts here keeps running after the update, so it gets the person's own temporary folder.
  *  The update deletes its private folder when it ends: a Manager that kept that folder could start no
  *  agent, and an agent it had already started would lose its launch files. */
-export function updateServices(rt: UpdateRuntime, target: Record<string, unknown>, current: string): Promise<ServicesOutcome> {
+export function updateServices(rt: UpdateRuntime, target: Record<string, unknown>, current: string, selfUpdate: boolean): Promise<ServicesOutcome> {
   return withCallerTemp(async () => {
     let outcome: ServicesOutcome = "done";
     if (rt.cutoverLegacyManagers) {
       const eligible = rt.hasEligibleLegacyCutover ? await rt.hasEligibleLegacyCutover(target) : true;
       if (eligible) {
-        const cutover = await rt.cutoverLegacyManagers(target, current, (line) => rt.out(line));
+        const cutover = await rt.cutoverLegacyManagers(target, current, (line) => rt.out(line), !selfUpdate);
         for (const line of cutover.userLines ?? []) rt.out(line);
         outcome = !cutover.ok ? "interrupted" : cutover.stayed ? "stayed" : "done";
       }

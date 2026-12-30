@@ -386,8 +386,7 @@ function unreadFolder(root: string, code: string): StatusResult["folder"] {
 /** Name the agents an update left asleep and what it waits for. */
 function readRestingAgents(target: { root: string; space: string }, gaps: Gaps, hints: string[]): void {
   try {
-    const lines = restingLines(readRestRecord(target), target.root);
-    if (lines.length > 0) hints.push(lines.join("\n"));
+    hints.push(...restingLines(readRestRecord(target), target.root).map((line) => line.trim()));
   } catch (error) {
     gaps.add("UPDATE_RECORD_UNREADABLE", (error as Error).message, target);
   }

@@ -176,6 +176,19 @@ async function liveRuns(deps: RestDeps): Promise<string[] | undefined> {
   return [`the workflow runs on the agent host could not be read: ${oneLine(reply.error ?? "no list")}`];
 }
 
+/** Whether a recorded agent still sleeps the sleep this update began. A Manager answers `sleep` on a sleeping agent
+ *  with the start of that sleep. Undefined when it did not tell. */
+async function stillOurs(agent: RestingAgent, deps: RestDeps): Promise<RestingAgent | "gone" | undefined> {
+  const from = Date.now();
+  const reply = await asked(deps, "sleep", { name: agent.name }, SLEEP_MS);
+  if (!reply.ok) return reply.code === "not-found" && !unlisted(reply) ? "gone" : undefined;
+  const { lifecycleUid, asleepAt } = (reply.data ?? {}) as { lifecycleUid?: unknown; asleepAt?: unknown };
+  if (typeof asleepAt !== "number") return undefined;
+  // Awake since the list was read, it fell asleep by this very request.
+  const ours = asleepAt >= from || (agent.asleepAt === undefined ? asleepAt >= agent.askedAt : asleepAt === agent.asleepAt);
+  return ours && lifecycleUid === agent.lifecycleUid ? { ...agent, asleepAt } : "gone";
+}
+
 /** Put every running agent of a Manager to sleep, the agents another one started before it.
  *
  *  All of them are asked before each round of sleep, so the first one sleeps only when all could. An agent that
@@ -186,6 +199,8 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
   let record: RestRecord = { v: 1, space: host.space, targetVersion: host.targetVersion, agents: begun?.agents ?? [], waitingFor: begun?.waitingFor ?? [] };
   const keep = (change: Partial<RestRecord>): void => { record = { ...record, ...change }; saveRestRecord(host, record); };
   let refused: Omit<Holder, "since">[] = [];
+  /** The recorded sleeps this run began or has seen to be the update's own. */
+  const known = new Set<RestingAgent>();
   let told = "";
   let blindTold = false;
   for (;;) {
@@ -193,12 +208,17 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     const running = listed.ok ? listedAgents(listed.data)?.running : undefined;
     if (!running) return { kind: "unread" };
     // An agent of the record that runs again was woken, or its sleep never came about.
-    const resting = restingWith(record, listed.data).filter((agent) => !running.some(({ name }) => name === agent.name));
+    const still = restingWith(record, listed.data).filter((agent) => !running.some(({ name }) => name === agent.name));
+    const seen = await Promise.all(still.map(async (agent) => known.has(agent) ? agent : await stillOurs(agent, deps)));
+    // One that a person put to sleep, before or since, stays asleep, so it leaves the record.
+    const resting = seen.flatMap((agent, i) => agent === "gone" ? [] : [agent ?? still[i]!]);
+    for (const agent of seen) if (typeof agent === "object") known.add(agent);
+    if (resting.length !== record.agents.length || resting.some((agent) => !record.agents.includes(agent))) keep({ agents: resting });
+    if (seen.includes(undefined)) return { kind: "unread" };
     if (running.length === 0) {
-      keep({ agents: resting, waitingFor: [] });
+      keep({ waitingFor: [] });
       return { kind: "asleep" };
     }
-    if (resting.length !== record.agents.length || resting.some((agent) => !record.agents.includes(agent))) keep({ agents: resting });
     const answers = await Promise.all(running.map(async (agent) => ({ name: agent.name, ...await askAgent(agent, host, deps) })));
     const began = record.agents.length > 0;
     if (answers.some((answer) => answer.kind === "older")) return { kind: "older" };
@@ -243,7 +263,13 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     await Promise.all(next.map(async ({ name, lifecycleUid }) => {
       const reply = await asked(deps, "sleep", { name }, SLEEP_MS);
       const asleepAt = reply.ok ? (reply.data as { asleepAt?: unknown } | undefined)?.asleepAt : undefined;
-      if (typeof asleepAt === "number") keep({ agents: [...others([name]), { name, lifecycleUid, round, askedAt, asleepAt }] });
+      // An earlier sleep is a person's, who was faster than this request.
+      if (typeof asleepAt === "number" && asleepAt < askedAt) keep({ agents: others([name]) });
+      else if (typeof asleepAt === "number") {
+        const agent = { name, lifecycleUid, round, askedAt, asleepAt };
+        known.add(agent);
+        keep({ agents: [...others([name]), agent] });
+      }
       // It keeps its place in the record: without a definite answer it may be asleep. The next list tells.
       else refused.push({ agent: name, reason: refusal(name, reply) });
     }));
@@ -297,8 +323,8 @@ export function restingLines(record: RestRecord | undefined, root: string): stri
 
 export interface WakeDeps extends Pick<RestDeps, "ask"> {
   readonly pause: (ms: number) => Promise<unknown>;
-  /** The start of an agent's present sleep, as the space shows it. Given when another update or a person may have
-   *  acted since the record was written: only the recorded sleep is ended. */
+  /** The start of an agent's present sleep, as the space shows it. Given when this run did not put the agents to sleep
+   *  itself: only the recorded sleep is ended. */
   readonly sleepStart?: (lifecycleUid: string) => Promise<number | undefined>;
 }
 
