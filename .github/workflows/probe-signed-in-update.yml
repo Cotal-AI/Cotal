@@ -1,12 +1,12 @@
 name: Signed-in Linux update between two releases (trial)
 on:
   push:
-    branches: ['lane/probe-released-linux-update-2501']
+    branches: ['lane/probe-released-linux-update-2502']
 permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
-  VERSION: '0.250.0'
+  VERSION: '0.250.1'
 jobs:
   ubuntu:
     runs-on: ubuntu-24.04
@@ -88,7 +88,7 @@ jobs:
                 sleep 1
               done
               if ((i==20)); then export TRIAL_SEAT_REASON="could not activate the local seat0 session"; fi
-              exec "$@"' bash "$node_bin" --import tsx probe/released-onboarding.mjs codex 0.250.0 ubuntu signed-in-update || status=$?
+              exec "$@"' bash "$node_bin" --import tsx probe/released-onboarding.mjs codex 0.250.1 ubuntu signed-in-update || status=$?
             transcript=$(timeout 20 sudo -n journalctl -u cotal-trial-session --no-pager -o cat)
             printf '%s\n' "$transcript"
             if grep -q '^RESULT ' <<< "$transcript"; then exit "$status"; fi
@@ -100,7 +100,7 @@ jobs:
           else
             export TRIAL_SEAT_REASON='no foreground console is available on the hosted runner'
           fi
-          node --import tsx probe/released-onboarding.mjs codex 0.250.0 ubuntu signed-in-update
+          node --import tsx probe/released-onboarding.mjs codex 0.250.1 ubuntu signed-in-update
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
