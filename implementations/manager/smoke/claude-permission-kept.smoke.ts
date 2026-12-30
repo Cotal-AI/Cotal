@@ -282,7 +282,8 @@ try {
   const crashes = async (name: string): Promise<{ mode?: string; conversation?: string; error?: string }> => {
     const runs = starts(name).length;
     process.kill(logEntries().filter((e) => e.seat === name && e.argv).at(-1)!.pid!, "SIGKILL");
-    if (!await until(() => manager.list().find((row) => row.name === name)?.status === "asleep", 20_000)) return { error: `not kept: ${manager.list().find((row) => row.name === name)?.status ?? "gone"}` };
+    const status = (): string | undefined => manager["list"]().find((row) => row.name === name)?.status;
+    if (!await until(() => status() === "asleep", 20_000)) return { error: `not kept: ${status() ?? "gone"}` };
     const woke = await manager.wake(name);
     if (!woke.ok) return { error: `not started again: ${woke.error}` };
     await until(() => starts(name).length > runs, 10_000);
