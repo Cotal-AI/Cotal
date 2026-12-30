@@ -16,6 +16,8 @@
 //                start and slow to open its session can: past the 30 s readiness budget, inside 15 s of
 //                the launch, and so inside 15 s of the join that follows it;
 //   idle-no-channel-* starts at once without showing the channel prompt and ignores channel notifications;
+//   background-* reports in `Stop` what the suite wrote to `<name>.json`; without a terminal, its task list follows the messages
+//                START_STRUCTURED_TASK and END_STRUCTURED_TASK;
 //   any other    starts at once and, on each `claude/channel` notification, writes a user row to its
 //                transcript, fires UserPromptSubmit and Stop, and logs what the hook handed it. Once the
 //                suite writes `switch-<name>` it switches to a new session, as `/clear` does: a
@@ -66,6 +68,8 @@ if (flag("--input-format") === "stream-json") {
       const end = Date.now() + 15_000;
       while (!existsSync(join(process.cwd(), "release-structured-turn")) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    for (const [word, tasks] of [["START_STRUCTURED_TASK", [{ task_id: "task-1", run_id: "run-1", task_type: "local_bash" }]], ["END_STRUCTURED_TASK", []]])
+      if (text.includes(word)) send({ type: "system", subtype: "background_tasks_changed", session_id: sessionId, tasks });
     send({ type: "result", subtype: "success", uuid: randomUUID(), session_id: sessionId });
   }
   process.exit(0);
@@ -131,7 +135,8 @@ const turn = async () => {
   row(text, origin);
   hook({ hook_event_name: "UserPromptSubmit", prompt: text });
   if (name === "idle-command-busy" && turnCount === 1) await new Promise((resolve) => setTimeout(resolve, 1_000));
-  hook({ hook_event_name: "Stop" });
+  const reported = join(process.cwd(), `${name}.json`);
+  hook({ hook_event_name: "Stop", ...(name.startsWith("background-") && existsSync(reported) ? JSON.parse(readFileSync(reported, "utf8")) : {}) });
   turning = false;
   dispatchCommandWake();
   void turn();

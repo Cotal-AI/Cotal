@@ -1,10 +1,13 @@
-import type { AgentConfig, HookEvent, MeshAgent, QuiesceReply, ToolResult } from "@cotal-ai/connector-core";
+import type { AgentConfig, HookEvent, MeshAgent, QuiesceReply, SleepCheckReply, ToolResult } from "@cotal-ai/connector-core";
 import type { ClaudeNegotiatedCapabilities } from "./seat-guards.js";
+import type { ClaudeBackground } from "./session-gate.js";
 
 export interface ClaudeHandoffState {
   readonly agent: unknown;
   readonly session: { id: string; transcript: string } | undefined;
   readonly turnOpen: boolean;
+  /** Absent from an earlier worker. */
+  readonly background?: ClaudeBackground;
   readonly lastDelivery: { count: number; event: string } | undefined;
   readonly negotiated: ClaudeNegotiatedCapabilities;
 }
@@ -37,6 +40,8 @@ export interface ClaudeWorkerHandle {
   session(): string | undefined;
   savedChat?(directory: unknown): { sessionId: string; store: string } | undefined;
   quiesce(): QuiesceReply;
+  /** What `quiesce` would answer now, without pausing the seat. An earlier worker has no such answer. */
+  sleepCheck?(): SleepCheckReply;
   /** Validate and refuse a fork request without starting a transcript read. */
   onQuiescedForkSource?(frame: Record<string, unknown>): Record<string, unknown>;
   onForkSource?(frame: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>;

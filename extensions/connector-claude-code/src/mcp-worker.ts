@@ -164,12 +164,13 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   plane = armed ? createClaudeEventPlane(agent, config, env) : undefined;
   events = plane?.events;
 
-  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn, claudeVersion: () => feed?.claudeVersion?.() });
+  const claudeVersion = () => feed?.claudeVersion?.();
+  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn, claudeVersion });
   const hooks = launchedSessionHooks(prompts, claude, warn, {
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),
   });
-  const gate = createSessionGate(agent, hooks.handle, handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined, (session) => assertClaudeSessionInReach(session, realpathSync(process.cwd()), env));
+  const gate = createSessionGate(agent, hooks.handle, handoff, (session) => assertClaudeSessionInReach(session, realpathSync(process.cwd()), env), claudeVersion);
 
   wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);
@@ -214,6 +215,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       } catch { return undefined; }
     },
     quiesce: () => gate.quiesce(),
+    sleepCheck: () => gate.sleepCheck(),
     ...fork,
     setChannelActive: (active: boolean) => {
       channelActive = active;
@@ -238,6 +240,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
         agent: agentHandoff,
         session: gateState.session,
         turnOpen: gateState.turnOpen || hookState.turnOpen,
+        background: gateState.background,
         lastDelivery: hookState.lastDelivery,
         negotiated: { claudeChannel: channelActive },
       };

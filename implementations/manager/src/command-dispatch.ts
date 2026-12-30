@@ -742,15 +742,16 @@ export class CommandDispatch {
           const denied = this.lifecycleMembershipRefusal(caller);
           if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         },
+        mayTarget: async (other: ManagedAgent) => !await this.authorizeNamed(other, caller, await this.epAnyModeAdmin(ctx), ctx.subject.caller),
       };
-      const now = (ctx.request.args as { now?: true } | undefined)?.now;
+      const { now, check } = (ctx.request.args ?? {}) as { now?: true; check?: true };
       const privateSessionIds = () => {
         const running = this.agents.get(agent.name);
         return [running?.lifecycleUid === agent.lifecycleUid ? running.launch.sessionId : undefined, this.deps.asleepSessionId(agent.name, agent.lifecycleUid)];
       };
       const before = privateSessionIds();
       const reply = command === "sleep"
-        ? await this.deps.sleep(agent.name, authorized, { now })
+        ? await this.deps.sleep(agent.name, authorized, { now, check })
         : await this.deps.wake(agent.name, authorized);
       return sleepResult(command, reply, [...new Set([...before, ...privateSessionIds()])].filter((id): id is string => !!id));
     });

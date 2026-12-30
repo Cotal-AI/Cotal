@@ -3,7 +3,8 @@ export const WAKE_INPUT_SCHEMA = { type: "object", additionalProperties: false, 
 export const SLEEP_INPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  properties: { now: { const: true } },
+  maxProperties: 1,
+  properties: { now: { const: true }, check: { const: true } },
 } as const;
 
 const identity = {
@@ -20,11 +21,29 @@ export const STOP_KEEP_CHAT_OUTPUT_SCHEMA = {
   } },
 } as const;
 
-export const SLEEP_OUTPUT_SCHEMA = {
+const SLEEP_CHECK_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["name", "lifecycleUid", "asleepAt"],
-  properties: { ...identity, asleepAt: milliseconds(), wakeBy: milliseconds() },
+  required: ["background"],
+  properties: {
+    background: { enum: ["none", "unknown"] },
+    terminals: { type: "integer", minimum: 0 },
+    children: { type: "array", minItems: 1, items: identity.name },
+    moreChildren: { const: true },
+  },
+} as const;
+
+/** `check` answers whether the agent could sleep now. Every other reply says that it sleeps. */
+export const SLEEP_OUTPUT_SCHEMA = {
+  oneOf: [
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["name", "lifecycleUid", "asleepAt"],
+      properties: { ...identity, asleepAt: milliseconds(), wakeBy: milliseconds() },
+    },
+    { type: "object", additionalProperties: false, required: ["name", "lifecycleUid", "check"], properties: { ...identity, check: SLEEP_CHECK_SCHEMA } },
+  ],
 } as const;
 
 export const WAKE_OUTPUT_SCHEMA = {

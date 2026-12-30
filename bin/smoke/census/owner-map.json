@@ -1887,6 +1887,7 @@
   "ep:manager:slots#ephemeral/manager.read": "current:ps --slots",
   "ep:manager:sleep": "current:sleep",
   "ep:manager:sleep#ephemeral/manager.lifecycle": "current:sleep",
+  "ep:manager:sleep.check": "current:invoke --args",
   "ep:manager:sleep.now": "current:sleep --now",
   "ep:manager:sleep@any": "current:sleep",
   "ep:manager:sleep@owner": "current:sleep",

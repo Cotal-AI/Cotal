@@ -1454,7 +1454,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 76. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 78. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1542,12 +1542,28 @@ under the same owner can also act.
 `sleep` stops an agent and keeps its lifecycle and name so its owner can start it again. Waiting
 messages are kept within their retention and the agent's current rights. `despawn` ends the
 lifecycle for good. `wake` starts a kept agent again.
-`sleep` takes the closed input `{ now?: true }` and returns
-`{ name, lifecycleUid, asleepAt, wakeBy? }`. Without `now` it refuses a running turn. With
-`now: true` the interrupted turn ends as failed and MUST NOT run again. Failing the turn does not
+`sleep` takes the closed input `{ now?: true }` or `{ check: true }`. Without `check` it returns
+`{ name, lifecycleUid, asleepAt, wakeBy? }`. Without `now` it refuses a running turn. It also refuses
+while the agent's connector reports work outside a turn that sleep would end. That refusal is
+`failed-precondition` with outcome `not-executed` and MUST NOT carry a command or a prompt of the
+agent. A connector that cannot tell does not hold sleep. With `now: true` the interrupted turn ends as
+failed and MUST NOT run again. Work outside a turn ends with it. Failing the turn does not
 undo what it already did. A Manager that cannot end the turn this way MUST refuse `unimplemented`
-before changing the agent. `asleepAt` and `wakeBy` are integer Unix milliseconds. When present,
-`wakeBy` is an exclusive deadline.
+before changing the agent. For an agent that is already asleep, `sleep` returns the values of that
+sleep. `asleepAt` and `wakeBy` are integer Unix milliseconds. When present, `wakeBy` is an exclusive
+deadline.
+`check: true`, added by revision 78, asks whether `sleep` without `now` would go ahead at this moment.
+It uses the same authorization. The Manager makes the same decision and refuses with the same code,
+except for running agents that the agent started. It MUST NOT pause or stop the agent, send it a
+message, or write its record or presence. Otherwise it returns
+`{ name, lifecycleUid, check: { background, terminals?, children?, moreChildren? } }`.
+`background` is `none` when the connector knows that sleep would end no work outside a turn, and
+`unknown` when it cannot tell. `terminals` counts the terminals attached to the agent; when it is
+absent, the number is not known. `children` names the running agents it started that the caller may
+put to sleep. `moreChildren: true` says that there are others, without naming them. For an agent that is
+already asleep, a check refuses as `failed-precondition` with outcome `not-executed`. A check reserves
+nothing, and a later `sleep` decides again. A Manager of an earlier revision refuses the field as
+`bad-request` with outcome `not-executed`. A caller MUST NOT read that refusal as permission to sleep.
 `wake` takes the closed input `{}` and returns `{ name, lifecycleUid, asleepForMs, conversation }`.
 After ordinary sleep, `conversation` is `same` or `fresh`. `asleepForMs` is a duration in milliseconds.
 Neither command carries credentials, enrolls an agent or exposes a harness session ID in a
@@ -13657,6 +13673,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-30 | **A caller can ask whether an agent could sleep now (§9), additive.** Manager revision 78 adds `check: true` to `sleep`. It answers with the refusal that `sleep` would give, or says what the connector knows about work outside a turn, how many terminals are attached and which running agents it started. It changes nothing. Plain `sleep` refuses while the connector reports work outside a turn that sleep would end; `now: true` is unchanged. Earlier Managers refuse the field before they act. |
 | 2026-12-30 | **What the issued read list holds after a repeated start (§4, §7.1), clarification.** The list belongs to the agent's lifecycle and not to one credential. When the same lifecycle is issued again and the issuer reads its current grant, the list keeps what earlier credentials were minted with, so a channel taken away before that can be given back to the same agent. A reader still requires that the live `allowSubscribe` covers the channel. No subject, schema, digest or service revision changes. |
 | 2026-12-29 | **A download link of a direct store lasts 30 seconds (§13.23).** It was 5 minutes. This holds on a store that can end a link then and tells its time. A link handed out before its caller lost the right to the artifact still works until it is over. Upload links keep their 5 minutes. |
 | 2026-12-29 | **A shared file opens by its digest alone (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 6. `fetch-begin` takes a `digest` with neither `channel` nor `ref` and opens, for the recipient's lifecycle and the sharing one only, the share of that digest that lapses last. The answer names its `ref`, which `fetch-chunk` takes as before. A file that a client from before revision 5 showed without its `ref` can so be opened after an update. No command and no capability is added, and the two earlier forms are unchanged. |
