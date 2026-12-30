@@ -173,6 +173,20 @@ async function selectExchangeManagerInstance(
   }
 }
 
+interface ExchangeBody {
+  idpToken?: unknown;
+  actor?: unknown;
+  actorToken?: unknown;
+  owner?: unknown;
+  ttlSec?: unknown;
+  view?: unknown;
+  managerInstanceId?: unknown;
+  sessionGrant?: unknown;
+  transferWriter?: unknown;
+  conversationResume?: unknown;
+  conversationResumeGrant?: unknown;
+}
+
 /** The exchange body, shared by every face; `policy` says how this face proves and attributes the
  *  caller, and whether authenticated manager-selection refusals use the public face's two
  *  per-principal class windows (`pinned` and `unpinned`) or the loopback face's existing
@@ -215,19 +229,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const reason = "exchange body must be a JSON object";
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an exchange: ${reason}`, 400, { error: reason });
   }
-  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume, conversationResumeGrant } = body as {
-    idpToken?: unknown;
-    actor?: unknown;
-    actorToken?: unknown;
-    owner?: unknown;
-    ttlSec?: unknown;
-    view?: unknown;
-    managerInstanceId?: unknown;
-    sessionGrant?: unknown;
-    transferWriter?: unknown;
-    conversationResume?: unknown;
-    conversationResumeGrant?: unknown;
-  };
+  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume, conversationResumeGrant } = body as ExchangeBody;
   if ((view === "session-caller") !== (sessionGrant !== undefined))
     return send(res, 400, { error: 'view "session-caller" and sessionGrant come together or not at all' });
   if ((view === "transfer-writer") !== (transferWriter !== undefined))

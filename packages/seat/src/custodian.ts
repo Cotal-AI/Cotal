@@ -124,16 +124,7 @@ function recordObservedExit(target: RunEndingTarget | undefined): void {
   EndingNote.unasked(target, hostShutdownObserved() ? "shutdown" : "unexplained", "custodian-observed-exit", at);
 }
 
-export async function runCustodian(launch: CustodianLaunch): Promise<void> {
-  if (process.platform !== "linux") {
-    throw new Error(`custody transport unsupported on ${process.platform}`);
-  }
-  const assignment = assignmentOf(launch);
-  const holdLifecycle = holdLifecycleOf(launch.holdLifecycleUid, assignment !== undefined);
-
-  mkdirSync(dirname(launch.socket), { recursive: true, mode: 0o700 });
-  removeIfPresent(launch.socket);
-
+function custodianDiagnostics(launch: CustodianLaunch) {
   // Removes the launch's files, logging rather than throwing: a refused path must not take down the
   // custodian of a live seat.
   const discardArtifacts = (artifacts: readonly string[] | undefined): void => {
@@ -151,7 +142,20 @@ export async function runCustodian(launch: CustodianLaunch): Promise<void> {
       /* the seat directory may already be gone */
     }
   };
+  return { note, discardArtifacts };
+}
 
+export async function runCustodian(launch: CustodianLaunch): Promise<void> {
+  if (process.platform !== "linux") {
+    throw new Error(`custody transport unsupported on ${process.platform}`);
+  }
+  const assignment = assignmentOf(launch);
+  const holdLifecycle = holdLifecycleOf(launch.holdLifecycleUid, assignment !== undefined);
+
+  mkdirSync(dirname(launch.socket), { recursive: true, mode: 0o700 });
+  removeIfPresent(launch.socket);
+
+  const { note, discardArtifacts } = custodianDiagnostics(launch);
   let confirmGate: StartupConfirmGate | undefined;
   let proc: pty.IPty;
   try {

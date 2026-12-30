@@ -15,7 +15,7 @@ function readHostShutdown(): boolean {
   const tool = ["/usr/bin/systemctl", "/bin/systemctl"].find((path) => existsSync(path));
   if (!tool) return false;
   const result = spawnSync(tool, ["--system", "is-system-running"], {
-    encoding: "utf8", timeout: 500, killSignal: "SIGKILL", maxBuffer: 4096,
+    windowsHide: true, encoding: "utf8", timeout: 500, killSignal: "SIGKILL", maxBuffer: 4096,
     stdio: ["ignore", "pipe", "ignore"], env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
   });
   return !result.error && result.stdout?.trim() === "stopping";
