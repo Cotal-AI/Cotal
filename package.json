@@ -1646,6 +1646,7 @@
     "smoke:current-grant-lock": "tsx implementations/auth/smoke/current-grant-lock.smoke.ts",
     "smoke:manager-mint-census": "tsx implementations/auth/smoke/manager-mint-census.smoke.ts",
     "smoke:run-caller-record": "tsx implementations/auth/smoke/run-caller-record.smoke.ts",
+    "smoke:sign-in-notes": "tsx implementations/auth/smoke/sign-in-notes.smoke.ts",
     "smoke:artifacts-bind-proof": "tsx implementations/delivery/smoke/artifacts-bind-proof.smoke.ts",
     "smoke:broker-revocation": "tsx implementations/delivery/smoke/broker-revocation.smoke.ts",
     "smoke:broker-revocation-barrier": "tsx implementations/cli/smoke/broker-revocation-barrier.smoke.ts",

@@ -132,6 +132,7 @@ import {
   dataAccountAuth,
   type ServiceKeys,
 } from "./store.js";
+import { signInNoteSweep } from "./managed-parent-admission.js";
 import { managedRetirementAuthority } from "./service-managed-retirement.js";
 export { authServiceConfiguration, parseAuthHostManifest, checkAdvertisedServer, checkAgentProvisioningUrl } from "./service-config.js";
 export type { AuthHostEntry, PublicFaceInput } from "./service-config.js";
@@ -1047,18 +1048,18 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     now: Date.now,
     log,
   });
-  // Bounded chat and transfer sweeps retry on the next interval; authority decisions read their own records.
+  // Bounded chat, transfer and sign-in note sweeps retry on a later interval; authority decisions read their own records.
   const chatSweepMs = opts.chatSweepMs ?? 60_000;
   if (!Number.isSafeInteger(chatSweepMs) || chatSweepMs < 100 || chatSweepMs > 3_600_000)
     throw new Error(`chatSweepMs must be an integer between 100 and 3600000 (got ${chatSweepMs})`);
-  let chatSweepTimer: ReturnType<typeof setTimeout> | undefined;
-  let chatSweepFlight: Promise<void> = Promise.resolve();
+  const sweepSignInNotes = signInNoteSweep(opts.dir);
+  let chatSweepTimer: ReturnType<typeof setTimeout> | undefined, chatSweepFlight: Promise<void> = Promise.resolve();
   const scheduleChatSweep = (): void => {
     if (closing || fatalReason !== undefined) return;
     chatSweepTimer = setTimeout(() => {
       const failed = (what: string) => (e: unknown): void => { if (!closing) log(`auth-plane: ${what}: ${e instanceof Error ? e.message : String(e)}`); };
       chatSweepFlight = Promise.all([
-        chat.sweepPass().catch(failed("chat sweep pass failed")),
+        chat.sweepPass().catch(failed("chat sweep pass failed")), sweepSignInNotes().catch(failed("cleanup of old sign-in notes failed")),
         managedRetirement.retireEndedSessionTransfers().catch(failed("cleanup of ended session transfers failed")),
       ]).then(scheduleChatSweep);
     }, chatSweepMs);

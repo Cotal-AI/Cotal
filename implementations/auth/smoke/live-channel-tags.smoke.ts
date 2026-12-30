@@ -12,7 +12,7 @@
  */
 import nodeAssert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -36,7 +36,7 @@ import { isMediatedChannelProfile } from "../src/live-channel-admission.js";
 import type { LiveRightsAuthority } from "../src/live-rights-policy.js";
 import { editLiveRights } from "../src/live-rights.js";
 import { withManagedGrantTransaction } from "../src/ledger.js";
-import { captureGrantOccurrence, generationKey, readGenerationRoot, recordGrantOccurrence } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, generationKey, readGenerationRoot, recordGrantOccurrence, removeEndedSignInNotes } from "../src/managed-parent-admission.js";
 import { calloutPermissions, type ResolvedAcl } from "../src/permissions.js";
 import { rotateRootCredential } from "../src/root-rotation.js";
 import type { ValidatedUserToken } from "../src/token.js";
@@ -351,6 +351,18 @@ async function rootRecordMissing(host: Host) {
   await allowed(await host.signIn(agent), base, "status:recorded-again");
 }
 
+/** STAND-IN: the age of the notes is set by hand. */
+async function notesRemoved(host: Host) {
+  const agent = host.enroll("swept"), session = await host.signIn(agent), record = rootRecord(host, session.issued);
+  await removeEndedSignInNotes(host.dir);
+  await allowed(session, base, "status:standing");
+  const folder = join(host.dir, "parent-evidence"), old = new Date(Date.now() - 2 * 60 * 60_000);
+  for (const name of readdirSync(folder)) utimesSync(join(folder, name), old, old);
+  await removeEndedSignInNotes(host.dir);
+  assert.equal(existsSync(record), false);
+  await allowed(await host.signIn(agent), base, "status:next-sign-in");
+}
+
 const rowsOf = (permissions: Record<string, unknown>) => {
   const { pub, sub } = permissions as { pub: { allow: string[] }; sub: { allow: string[] } };
   return { pub: pub.allow, sub: sub.allow };
@@ -448,7 +460,10 @@ try {
     const host = await openHost(kind, idp);
     try {
       for (const [name, run] of cells) await cell(`${kind}: ${name}`, () => run(host));
-      if (kind === "issued") await cell("issued: a sign-in without a recorded root credential is refused", () => rootRecordMissing(host));
+      if (kind === "issued") {
+        await cell("issued: a sign-in without a recorded root credential is refused", () => rootRecordMissing(host));
+        await cell("issued: removing the notes of ended sign-ins disturbs neither a standing sign-in nor the next one", () => notesRemoved(host));
+      }
     } finally { await host.stop(); }
   }
 } finally { await idp.close(); }
