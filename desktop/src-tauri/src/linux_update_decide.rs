@@ -216,7 +216,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, LEGACY_FAILURE_REASONS, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, LEGACY_FAILURE_REASONS, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, unit_to_start, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
