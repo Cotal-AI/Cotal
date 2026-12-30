@@ -17,8 +17,8 @@
  * waits, fences or proof that an earlier write cannot still land. */
 import type { MsgRequest } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, canonicalJson, contractArtifactCanonicalBytes, epAuthBucket, contractDigest, contractStoreContext, endpointRegistrationBarrier, epgateKey, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
-import { openAuthorityClient, serviceHostEffectGrants, serviceHostEffectLabel, type ServiceHostEffectReads } from "./authority-client.js";
+import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, canonicalJson, contractArtifactCanonicalBytes, epAuthBucket, contractDigest, contractStoreContext, endpointRegistrationBarrier, epgateKey, nativeNkeySigner, newIdentity, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistration, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
+import { encodeAuthorityUserJwt, openAuthorityClient, oversizedServiceHostEffectJwtBytes, serviceHostEffectGrants, serviceHostEffectLabel, type ServiceHostEffectReads } from "./authority-client.js";
 import { findInteractiveActor } from "./ledger.js";
 import { currentServiceAppointment } from "./service-appointment.js";
 import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -129,6 +129,32 @@ function serviceHostScopeReads(t: ServiceHostScopeTarget): ServiceHostEffectRead
   const contract = t.operation === "serve" && t.serve === "register" ? [...(t.contract ?? [])] : [];
   return Object.freeze({ records: Object.freeze([...new Set(serveRecordKeys(t).reads)]), contract: Object.freeze([...new Set(contract)]) });
 }
+
+const contractScope = (artifacts: readonly unknown[]) => artifacts.map((artifact) => contractDigest(artifact).slice("sha256:".length));
+
+type ServiceRegistrationCoordinates = { endpoint: string; instanceId: string; registration: ServiceRegistration };
+
+/** Price the exact approved-phase grants without opening a connection or reading the assignment. */
+async function oversizedRegistrationEffectBytes(
+  space: string, dataAccount: ServiceKeys["dataAccount"] | undefined,
+  { endpoint, instanceId, registration }: ServiceRegistrationCoordinates, operationId: string,
+): Promise<number | undefined> {
+  if (!dataAccount) throw new Error("the service host has no data account for registration preflight");
+  const target: ServiceHostScopeTarget = { endpoint, instanceId, operation: "serve", serve: "register", operationId,
+    proposalId: null, owner: null, lifecycleUid: null, contract: contractScope(registration.contractArtifacts) };
+  const keys = serviceHostScopeKeys({ space, accountPublicKey: dataAccount.pub }, target);
+  // The actual effect uses a different user NKey of the same encoded length.
+  const { id } = newIdentity();
+  const grants = serviceHostEffectGrants(space, id, keys, serviceHostScopeReads(target));
+  // Use the full invocation lifetime when pricing the encoded expiry claim.
+  const exp = Math.ceil((Date.now() + S2A_INVOCATION_MS) / 1000);
+  const signer = nativeNkeySigner(new TextEncoder().encode(dataAccount.signingSeed));
+  try {
+    const jwt = await encodeAuthorityUserJwt({ label: serviceHostEffectLabel(space), dataAccount }, id, grants, signer, exp);
+    return oversizedServiceHostEffectJwtBytes(jwt);
+  } finally { signer.clear(); }
+}
+
 const NO_WRITES: ServiceWriteScope = Object.freeze({ records: Object.freeze([]), auth: Object.freeze([]), authFamilies: Object.freeze([]) });
 
 function servingApprovalLive(authority: ServiceGateAuthority, now: number, instanceId: string): boolean {
@@ -174,6 +200,8 @@ export interface ServiceHostOperationsOptions {
   /** A standing read-only registry used only to locate an invocation's keys. */
   discovery: LifecycleRegistry;
   openEffect(scope: ServiceHostEffectScope): Promise<ServiceHostEffect>;
+  /** The hosted door's account, used to size its effect before it admits a proposal. */
+  dataAccount?: ServiceKeys["dataAccount"];
   /** This process's genuine plane-claim hold; every invocation's custody host checks it. */
   hold: PlaneClaimHold;
   accountPublicKey: string;
@@ -239,6 +267,8 @@ type ServiceRegisterResult = { v: 1; kind: "service-endpoint-host"; operation: "
 export interface ServiceHostOperations {
   readonly space: string;
   readonly accountPublicKey: string;
+  /** Size the approved-phase credential for the public door before it compiles a registration. */
+  oversizedRegistrationEffectBytes(request: ServiceRegistrationCoordinates, operationId: string): Promise<number | undefined>;
   /** Internal register admission; the public register route that verifies the owner calls it. */
   register(raw: unknown): Promise<ServiceRegisterResult>;
   /** Owner and operator decisions plus the native reads implemented by this host. */
@@ -305,6 +335,8 @@ function parseServiceRegisterRequest(raw: unknown): ServiceRegisterRequest {
 export async function openServiceHostOperations(opts: ServiceHostOperationsOptions): Promise<ServiceHostOperations> {
   if (opts.startup === undefined) throw new EpEnvelopeError("failed-precondition", "service host operations require an explicit startup kind");
   if (opts.startup.kind !== "normal") throw new EpEnvelopeError("unimplemented", "restore startup is not supported; a restored store stays closed");
+  if (opts.dataAccount && opts.dataAccount.pub !== opts.accountPublicKey)
+    throw new EpEnvelopeError("permission-denied", "the registration preflight account differs from the service host's account");
   // Discovery only reads: its host writes nothing at all.
   const discovery = openServiceCustodyHost({ registry: opts.discovery, hold: opts.hold, accountPublicKey: opts.accountPublicKey, writes: NO_WRITES });
   const space = discovery.host.space, accountPublicKey = opts.accountPublicKey;
@@ -795,7 +827,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       owner: o, endpoint: e, instanceId: i, requestId: req.requestId, requestDigest: req.requestDigest,
       registrationRequestId: req.witness?.registrationRequestId ?? null, witnessDigest: req.witness === null ? null : serviceWitnessDigest(req.witness),
       admittedAtMs: Date.now() };
-    const contract = req.register?.artifacts.map((a) => contractDigest(a).slice("sha256:".length)) ?? [];
+    const contract = req.register ? contractScope(req.register.artifacts) : [];
     const bound = b;
     try {
       return await invoke({ operation: "serve", serve: req.operation, operationId: id, proposalId: null, owner: o, endpoint: e, instanceId: i,
@@ -1109,6 +1141,9 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
 
   return Object.freeze({
     space, accountPublicKey,
+    oversizedRegistrationEffectBytes(request: ServiceRegistrationCoordinates, operationId: string) {
+      return oversizedRegistrationEffectBytes(space, opts.dataAccount, request, operationId);
+    },
     register: (raw: unknown) => tracked(register(raw)),
     handle: (raw: unknown) => tracked(handle(raw)),
     serviceState: (owner: string, endpoint: string, instanceId: string) => tracked(serviceState(owner, endpoint, instanceId)),
