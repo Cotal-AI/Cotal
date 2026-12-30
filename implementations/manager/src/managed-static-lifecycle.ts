@@ -4,6 +4,7 @@ import { CotalEndpoint, lowerPersonaEndpoints, DEFAULT_SERVER, DEV_OWNER, dialer
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, heldSeatRecordRemedies, materializeSecretToFile } from "@cotal-ai/workspace";
 import type { RuntimeReference } from "@cotal-ai/core";
 import { makeManagerEndpointEvictionEvidence } from "./endpoint-evict.js";
+import { forgetLaunchOptions } from "./kept-launch-options.js";
 import { inlineSnapshotPath, removeInlineSnapshot } from "./launch.js";
 import { rejectionText, attemptCleanup, describeCleanupFailures, type CleanupFailure } from "@cotal-ai/core";
 import { type SeatRecord } from "./resume.js";
@@ -218,6 +219,9 @@ export class ManagedStaticLifecycle {
       if (!a.snapshotSettled) {
         const snapshot = inlineSnapshotPath(this.config.workspaceRoot, a.lifecycleUid);
         await attemptCleanup(failed, `file ${snapshot}`, () => removeInlineSnapshot(this.config.workspaceRoot, a.lifecycleUid));
+        // Whether its start named options isn't known here.
+        void forgetLaunchOptions(this.config, this.managerInstanceId, a.lifecycleUid, true)
+          .catch((error: unknown) => console.error(`! ${a.name}: its kept launch options could not be removed: ${rejectionText(error)}`));
       }
       await attemptCleanup(failed, "broker teardown", async () => {
         try {

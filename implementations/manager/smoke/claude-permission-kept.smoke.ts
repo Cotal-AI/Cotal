@@ -11,9 +11,13 @@
  *  e. A session change and a mode change close together lose neither.
  *  f. Where this computer doesn't allow Full access any more, an agent that started with it isn't started again.
  *  g. The Manager's record of the agent names the mode it was started in. What the agent changes in its folder raises
- *     nothing. An agent whose record names no mode, or whose file for it is gone, is refused by name, and so is one that
- *     was started with a second option. The file goes when the agent is removed.
+ *     nothing. An agent whose record names no mode, or whose file for it is gone, is refused by name. The file goes when
+ *     the agent is removed.
  *  h. An agent whose program is killed is kept, and comes back in the mode it was last in.
+ *  i. Every other launch option comes back with its value, which only the secret store holds: after a sleep, after a crash
+ *     and from the next process of the same Manager. No record, answer or log has the value. Where one value of them is
+ *     gone or changed, or another Manager asks, nothing starts, and a running agent goes on. The checks of a first start
+ *     run on them again. An agent starts, stops and goes also when the store fails, and what stays behind is removed later.
  *
  * No shipped runtime restarts a crashed Claude Code seat in place, so the crash part of a. builds that launch and
  * starts nothing. The resume part stops before its process starts too.
@@ -32,6 +36,7 @@ import { CotalEndpoint, createSpaceAuth, discardLaunchArtifacts, mintCreds, mint
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { authDir, saveSpaceAuth, setFullAccess, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../dist/index.js";
+import { wireRefusal } from "../src/sleep-dispatch.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
@@ -49,7 +54,7 @@ writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { c
 // Its first setup is finished, so each seat gets a terminal.
 writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
 const MODES = ["default", "acceptEdits", "auto", "bypassPermissions"] as const;
-for (const name of ["asked", ...MODES.map((mode) => `starts-${mode.toLowerCase()}`), "full", "two-options", "never-asks"])
+for (const name of ["asked", ...MODES.map((mode) => `starts-${mode.toLowerCase()}`), "full", "two-options", "never-asks", "with-options", "store-fails", "no-options", "late-store", "no-file"])
   writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
 Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
@@ -93,6 +98,7 @@ const manager = new Manager({ space, servers: broker.servers, runtime: "pty", wo
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let peer: CotalEndpoint | undefined;
 let provisioner: CotalEndpoint | undefined;
+let next: Manager | undefined;
 
 const uids = new Map<string, string>();
 const statePath = (name: string): string => join(root, ".cotal", "claude-sessions", `${name}-${uids.get(name)}.json`);
@@ -268,15 +274,16 @@ try {
   await turn(target);
   delete manager["agents"].get(target)!.launch.claudePermissionMode;
   const earlier = await manager.sleep(target, undefined, { now: true });
-  check("g6. an agent started before Cotal recorded the mode is refused as before", !earlier.ok && /imperative launch options have no non-secret durable source \(permission-mode\)/.test(earlier.error ?? ""), earlier);
+  check("g6. an agent started before Cotal recorded the mode can't sleep, and the answer names the option", !earlier.ok && earlier.outcome === "not-executed" && /were not kept \(permission-mode\)/.test(earlier.error ?? ""), earlier);
   await start("two-options", { "permission-mode": "auto", verbose: "" });
   await turn("two-options");
-  const second = await manager.sleep("two-options", undefined, { now: true });
-  check("g7. an agent started with a second option is refused as before", !second.ok && /\(permission-mode, verbose\)/.test(second.error ?? "") && !modeFiles("two-options").length, second);
+  await turn("two-options", "acceptEdits");
+  const second = await comesBack("two-options");
+  check("g7. an agent started with a second option comes back with it, in the lower mode it was last in", same(second, "acceptEdits") && starts("two-options").at(-1)!.includes("--verbose") && !modeFiles("two-options").length, second);
   await start("never-asks", { "permission-mode": "dontAsk" });
   await turn("never-asks");
-  const other = await manager.sleep("never-asks", undefined, { now: true });
-  check("g8. and so is one started with a mode Cotal doesn't keep", !other.ok && /\(permission-mode\)/.test(other.error ?? "") && !modeFiles("never-asks").length, other);
+  const other = await comesBack("never-asks");
+  check("g8. and so does one started with a mode that has no file of its own", same(other, "dontAsk") && !modeFiles("never-asks").length, other);
 
   // h. The program ends by itself, so its hooks say nothing more.
   const crashes = async (name: string): Promise<{ mode?: string; conversation?: string; error?: string }> => {
@@ -296,22 +303,141 @@ try {
   const lowered = await crashes(auto);
   check("h2. and in Ask when it was last in that", same(lowered, "default"), lowered);
 
+  // i. A value can be a key, so it is looked for in everything that the Manager writes about the agent and says.
+  const VALUE = `value-${randomUUID()}`, options = "with-options";
+  const kept7 = { betas: VALUE, "max-turns": "7" }, names = "betas, max-turns";
+  const optionFiles = (name: string): string[] => readdirSync(inline).filter((file) => file.startsWith(`${uids.get(name)}.launch-options.`));
+  const instance = manager["startState"].managerInstanceId!;
+  const stored = (name: string): string => join(root, ".cotal", "auth", "launch-options", instance, `${uids.get(name)}.json`);
+  const has = (name: string): boolean => [["--betas", VALUE], ["--max-turns", "7"]].every(([flag, value]) => { const argv = starts(name).at(-1)!, at = argv.indexOf(flag); return at >= 0 && argv[at + 1] === value; });
+  const recordOf = (name: string): string => readFileSync(join(root, ".cotal", "seat-records", space, `${name}.json`), "utf8");
+  const answers: unknown[] = [], records: string[] = [];
+  const mark = said.length;
+  answers.push(await start(options, kept7));
+  await turn(options);
+  records.push(recordOf(options));
+  const asked = await manager.sleep(options, undefined, { check: true });
+  const rested = await manager.sleep(options);
+  records.push(recordOf(options));
+  const runsBefore = starts(options).length;
+  const back1 = await manager.wake(options);
+  await until(() => starts(options).length > runsBefore, 10_000);
+  answers.push(asked, rested, back1);
+  check("i1. an agent started with two options sleeps and comes back with both, in its conversation",
+    asked.ok && rested.ok && back1.ok && (back1.data as { conversation?: string }).conversation === "same" && starts(options).length === runsBefore + 1 && has(options), { asked, rested, back1 });
+  await turn(options);
+  const crashed = await crashes(options);
+  records.push(recordOf(options));
+  check("i2. and after its program was killed", crashed.conversation === "same" && has(options), crashed);
+  await turn(options);
+
+  const digest = optionFiles(options)[0]?.split(".").at(-1) ?? "none";
+  const running = manager["agents"].get(options)!, live = manager["resumeEntryOf"](running), leaves = manager["resumeEntry"](running);
+  check("i3. the record names the options and holds a digest of them, and what leaves this computer has neither value nor digest",
+    records.every((text) => text.includes('"unresolvedLaunchOptionKeys":["betas","max-turns"]') && text.includes(digest)) && live.dependencies.some((path) => path.endsWith(digest)) && !JSON.stringify(leaves).includes(digest) && /^[0-9a-f]{64}$/.test(digest));
+  const stranger = new Manager({ space, runtime: "pty", workspaceRoot: root });
+  stranger["startState"].managerInstanceId = "another";
+  check("i4. another Manager on this computer refuses the record by the option names",
+    manager["inventoryReferenceError"](live, true) === undefined && stranger["inventoryReferenceError"](live, true) === `imperative launch options have no non-secret durable source (${names})`);
+
+  // Nothing of it, or a part of it: neither may stop a running agent, and neither may start one that sleeps.
+  const entry7 = readFileSync(stored(options), "utf8"), pid = running.handle.pid;
+  const parsed = JSON.parse(entry7) as { options: string };
+  const part = JSON.stringify({ ...parsed, options: JSON.stringify({ betas: VALUE }) });
+  rmSync(stored(options));
+  const lost = [await manager.sleep(options), await manager.sleep(options, undefined, { now: true }), await manager.sleep(options, undefined, { check: true })];
+  answers.push(...lost);
+  check("i5. a running agent whose options are gone from the store isn't stopped by any kind of sleep, and each answer names them with the code that an update takes as never",
+    lost.every((reply) => !reply.ok && wireRefusal(reply).code === "unimplemented" && reply.outcome === "not-executed" && (reply.error ?? "").includes(`(${names})`)) && manager["agents"].get(options)?.handle.pid === pid && roster(options)?.status === "idle", lost);
+  writeFileSync(stored(options), entry7, { mode: 0o600 });
+  const again7 = await manager.sleep(options, undefined, { now: true }), atRest = starts(options).length;
+  const wakes: ControlReply[] = [];
+  for (const text of [part, "{", undefined]) {
+    if (text === undefined) rmSync(stored(options)); else writeFileSync(stored(options), text, { mode: 0o600 });
+    wakes.push(await manager.wake(options));
+  }
+  writeFileSync(stored(options), entry7, { mode: 0o600 });
+  answers.push(again7, ...wakes);
+  check("i6. a sleeping agent isn't started with a part of its options, with a damaged entry or without one, and stays asleep",
+    again7.ok && wakes.every((reply) => !reply.ok && (reply.error ?? "").includes(`(${names})`)) && starts(options).length === atRest && manager["sleepComponent"]["asleep"].has(options), wakes);
+  const policy = join(root, ".cotal", "config.json");
+  writeFileSync(policy, JSON.stringify({ modelPolicy: { worker: { models: ["m-allowed"] } } }));
+  const governed = await manager.wake(options);
+  rmSync(policy);
+  answers.push(governed);
+  check("i7. a model policy that came while it slept refuses the wake, as it refuses a start with options", !governed.ok && /modelPolicy\.worker/.test(governed.error ?? "") && starts(options).length === atRest, governed);
+
+  // The store fails for this agent: it starts, and it can be stopped.
+  const secrets = manager["config"].secrets, away = (key: string): void => { if (key.includes("launch-options")) throw new Error("the store is not there"); };
+  const failing = Object.assign(Object.create(secrets) as typeof secrets, {
+    put: async (key: string, value: string) => { away(key); await secrets.put(key, value); },
+    delete: async (key: string) => { away(key); await secrets.delete(key); },
+  });
+  const store = (value: typeof secrets): void => { (manager["config"] as { secrets: unknown }).secrets = value; };
+  store(failing);
+  answers.push(await start("store-fails", kept7));
+  await turn("store-fails");
+  const unkept = await manager.sleep("store-fails", undefined, { now: true });
+  answers.push(unkept);
+  check("i8. where the store fails the agent starts and works, and a sleep is refused by the option names", has("store-fails") && !unkept.ok && unkept.code === "UNSUPPORTED" && (unkept.error ?? "").includes(`(${names})`), unkept);
+  await manager["opStop"]({ name: "store-fails", graceful: true }, "owner", true);
+  const stoppedAnyway = await until(() => !manager["agents"].has("store-fails"), 20_000);
+  store(secrets);
+  check("i9. and it stops, with its file left for later", stoppedAnyway === true && optionFiles("store-fails").length === 1);
+
+  const removed: string[] = [];
+  let wrote = false;
+  store(Object.assign(Object.create(secrets) as typeof secrets, {
+    put: async (key: string, value: string) => { if (key.includes("launch-options")) await new Promise((done) => setTimeout(done, 6_000)); await secrets.put(key, value); wrote ||= key.includes("launch-options"); },
+    delete: async (key: string) => { if (key.includes("launch-options")) removed.push(key); await secrets.delete(key); },
+  }));
+  await start("no-options");
+  await start("late-store", kept7);
+  check("i14. what the store writes after the start stopped waiting for it doesn't stay there", await until(() => wrote && !existsSync(stored("late-store")), 10_000) === true && manager["agents"].has("late-store"));
+  removed.length = 0;
+  await manager["opStop"]({ name: "no-options", graceful: true }, "owner", true);
+  const plain = await until(() => !manager["agents"].has("no-options"), 20_000) === true && removed.length === 0;
+  store(secrets);
+  await start("no-file", kept7);
+  const written = existsSync(stored("no-file"));
+  for (const file of optionFiles("no-file")) rmSync(join(inline, file));
+  await manager["opStop"]({ name: "no-file", graceful: true }, "owner", true);
+  check("i15. the entry of an agent goes also when it removed the file for it, and an agent without options doesn't touch the store",
+    written && plain && await until(() => !existsSync(stored("no-file")), 20_000) === true, { written, plain });
+
   const lay = modeFiles(auto).length;
   await manager["opStop"]({ name: auto, graceful: true }, "owner", true);
   await until(() => !modeFiles(auto).length, 20_000);
   check("g9. every file for its mode goes when the agent is removed", lay === 2 && !modeFiles(auto).length, { lay, now: modeFiles(auto).length });
+  await manager["opStop"]({ name: "two-options", graceful: true }, "owner", true);
+  check("i10. the entry and the file of an agent's options go when it is removed", await until(() => !optionFiles("two-options").length && !existsSync(stored("two-options")), 20_000) === true);
+
+  // The next process of this Manager. Only the sleeping agent is left for it.
+  for (const name of [...manager["agents"].keys()]) await manager["opStop"]({ name, graceful: true }, "owner", true);
+  await until(() => manager["agents"].size === 0, 40_000);
+  await manager.stop();
+  next = new Manager({ space, servers: broker.servers, runtime: "pty", workspaceRoot: root });
+  await next.start();
+  const later = starts(options).length, woke = await next.wake(options);
+  await until(() => starts(options).length > later, 10_000);
+  answers.push(woke);
+  check("i11. the next process of the same Manager wakes the agent with its options", woke.ok && next["startState"].managerInstanceId === instance && starts(options).length === later + 1 && has(options), woke);
+  check("i12. and removes what an earlier one left for an agent that is gone", await until(() => !optionFiles("store-fails").length, 10_000) === true && optionFiles(options).length === 1 && existsSync(stored(options)));
+  const texts = [...records, ...answers.map((answer) => JSON.stringify(answer)), recordOf(options)], logs = said.slice(mark);
+  check("i13. the value is in no record, answer or log, and the digest in no answer or log",
+    !texts.some((text) => text.includes(VALUE)) && !logs.some((line) => line.includes(VALUE) || line.includes(digest)) && !answers.some((answer) => JSON.stringify(answer).includes(digest)) && logs.length > 0, { records: records.length, answers: answers.length, logs: logs.length });
 } catch (error) {
   check(`scenario threw: ${(error as Error).stack ?? String(error)}`, false);
 } finally {
   await peer?.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
-  try { await manager.stop({ withAgents: true }); } catch { /* not started */ }
+  for (const running of [manager, next]) try { await running?.stop({ withAgents: true }); } catch { /* not started, or stopped */ }
   try { await delivery?.stop(); } catch { /* not started */ }
   await broker.stop();
   rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 29;
+const EXPECTED_CHECKS = 44;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

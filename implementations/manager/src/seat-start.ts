@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { CLAUDE_FIRST_RUN_NOTICE, agentEnrollmentLabel, agentFilePath, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, EventStateConflictError, grantOverreach, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, mayFetchArtifacts, takesStarterFiles, withCapabilities, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkills, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type StartupOutcome, type UserAuthLaunch } from "@cotal-ai/core";
-import { saveClaudePermissionMode } from "./claude-permission-mode.js";
+import { keepLaunchOptions } from "./kept-launch-options.js";
 import { checkEventStartupName, LegacyEventCountPermissionError } from "./event-startup-name.js";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, personaSkillChoice, prepareSeatSkills, previewSeatSkills, type SkillChoice, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
@@ -860,6 +860,7 @@ export class SeatStart {
     // The lifecycle whose inline snapshot this spawn wrote: removed by the finally unless a live seat
     // took it. A write that failed sets nothing, so the finally never removes a file it did not make.
     let snapshotUid: string | undefined;
+    let unresolvedLaunchOptionKeys: string[] = [];
     let skillStoreUid: string | undefined;
     // The start record of a run that no live seat took yet.
     let unplaced: { name: string; lifecycleUid: string } | undefined;
@@ -1211,9 +1212,9 @@ export class SeatStart {
       const controlPath = this.retainControlRecord(name, lifecycleUid, spec?.control, provisioned);
       // Keep only this known non-secret selector. Other imperative options remain opaque.
       const structuredClaude = connector.name === "claude" && opts.launchOptions?.["seat-mode"] === "structured";
-      const unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
-      const claudePermissionMode = spec && connector.supportsSleep ? saveClaudePermissionMode(this.config.workspaceRoot, lifecycleUid, agent, unresolvedLaunchOptionKeys, opts.launchOptions) : undefined;
-      if (claudePermissionMode) snapshotUid = lifecycleUid;
+      unresolvedLaunchOptionKeys = Object.keys(opts.launchOptions ?? {}).filter(key => !structuredClaude || key !== "seat-mode").sort();
+      if (unresolvedLaunchOptionKeys.length) snapshotUid = lifecycleUid;
+      const keptLaunch = spec && connector.supportsSleep ? await keepLaunchOptions(this.config, this.managerInstanceId, { name, lifecycleUid, connector: agent, unresolved: unresolvedLaunchOptionKeys, options: opts.launchOptions, inline: inline ? launchOptions : undefined }) : {};
       const starting: Omit<ManagedAgent, "handle"> = {
         name,
         role,
@@ -1272,7 +1273,7 @@ export class SeatStart {
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
           ...(spec?.claudeSeatMode === "first-run-structured" ? { seatMode: "first-run-structured" as const } : structuredClaude ? { seatMode: "structured" as const } : {}),
           unresolvedLaunchOptionKeys: unresolvedLaunchOptionKeys.length ? unresolvedLaunchOptionKeys : undefined,
-          claudePermissionMode,
+          ...keptLaunch,
         },
         // A delegated agent is never restarted (SPEC 13.16), and a once seat never runs its task
         // twice, so neither slot arms recovery.
@@ -1426,7 +1427,7 @@ export class SeatStart {
       if (unplaced) this.seatCustody.dropSeatRecord(unplaced);
       if (seatHome) rmSync(seatHome, { recursive: true, force: true });
       // A failed removal is logged, never thrown, so the grant's teardown below is still scheduled.
-      const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid);
+      const snapshotGone = snapshotUid === undefined || this.dropInlineSnapshot(name, snapshotUid, { unresolvedLaunchOptionKeys });
       if (skillStoreUid) removeSeatStore(this.config.workspaceRoot, skillStoreUid);
       // Minted but never handed to a live slot (buildLaunch / runtime.spawn threw after mint) → tear the
       // orphan down (detached, fail-loud) so a failed spawn leaves no creds/durables behind (#159 B).

@@ -4,7 +4,8 @@ import { constants, hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { buildExecutionLaunch } from "./execution-connector.js";
-import { keepsLaunchFile, recordedClaudePermissionMode } from "./claude-permission-mode.js";
+import { keepsLaunchFile } from "./claude-permission-mode.js";
+import { recordedKeptLaunch } from "./kept-launch-options.js";
 import { removeRetainedControlRecord, writeRetainedControlRecord } from "./control-custody.js";
 import {
   SpawnRefused,
@@ -15,6 +16,7 @@ import {
   inspectCredHealth,
   loadCotalConfig,
   modelPolicyEnv,
+  modelPolicyRefusal,
   ownedLaunchArtifactDirs,
   parsePrincipalKey,
   principalKey,
@@ -50,7 +52,7 @@ import { SESSION_PROOF_MS } from "./session-recovery.js";
 import { MANAGER_VERSION, replacedByVersion } from "./status-and-models.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
-import { readRetainedSource, type RetainedSource } from "./retained-source.js";
+import { readWakeSource, type RetainedSource } from "./retained-source.js";
 import { inspectSleepSessionFile } from "./sleep-session-file.js";
 import { USER_SLEEP_WAKE_BY_MARGIN_MS } from "./presence-keeper.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -244,7 +246,7 @@ export async function retireFencedSleepingSeat(
       : agentLifecycleSecretFilePaths(config.workspaceRoot, config.space, name, uid);
 
   m["turnRelay"].failSeatTurns(name, uid);
-  const snapshotSettled = !keepsLaunchFile(record.agent.launch.connector, record.agent.launch) || m["dropInlineSnapshot"](name, uid);
+  const snapshotSettled = !keepsLaunchFile(record.agent.launch) || m["dropInlineSnapshot"](name, uid, record.agent.launch);
   removeSeatStore(config.workspaceRoot, uid);
   const target: TeardownTarget = {
     id: seatIdOf(record),
@@ -417,7 +419,7 @@ export async function relaunchSleepingSeat(
   const match = wakeConversation(record, recovered);
   if ("refusal" in match) return wakeDidNotStart(name, match.refusal);
   const { conversation, owned, sessionFile } = match;
-  const source = readRetainedSource(deps.config.workspaceRoot, deps.config.space, record.agent, true);
+  const source = await readWakeSource(deps.config, deps.state.managerInstanceId!, record.agent);
   if ("refusal" in source) return wakeDidNotStart(name, source.refusal);
   let tempDir: string | undefined;
   let wakeEntry: ManagerResumeAgent;
@@ -523,6 +525,9 @@ async function resolveWakeLaunchSpec(
   const authority = await deps.m["validateRetainedAuthority"](record.agent,
     record.stopped && record.agent.identity.mode === "static" ? "keep-stopped" : "wake");
   const config = loadCotalConfig(deps.config.workspaceRoot, isTrustedProject);
+  const { model, variant } = wakeEntry.launch;
+  const policyRefusal = source.namedOptions && modelPolicyRefusal(config, { persona: wakeEntry.name, role: authority.role, model, variant, modelFlag: false, variantFlag: false, launchOptions });
+  if (policyRefusal) return { ok: false as const, error: policyRefusal };
   const retainedSession = wakeEntry.launch.sessionId;
   const launchOpts: LaunchOpts & RetainedAccess = {
     name: wakeEntry.name,
@@ -715,7 +720,7 @@ async function spawnWokenProcess(
       sessionId: retainedSession,
       seatMode: wakeEntry.launch.seatMode,
       unresolvedLaunchOptionKeys: wakeEntry.launch.unresolvedLaunchOptionKeys,
-      claudePermissionMode: recordedClaudePermissionMode(deps.config.workspaceRoot, wakeEntry),
+      ...recordedKeptLaunch(deps.config.workspaceRoot, deps.state.managerInstanceId!, wakeEntry),
     },
     ...(record.supervise || spec.sessionStatePath
       ? {

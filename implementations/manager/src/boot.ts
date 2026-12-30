@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
 import { localManagerGrantReader } from "./current-grant.js";
 import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
+import { forgetLeftLaunchOptions } from "./kept-launch-options.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -522,6 +523,7 @@ export class ManagerBoot {
     if (this.staticLifecycle.stopping) return;
     this.deps.pendingRetirements().start();
     await this.deps.recoverBootSleepers();
+    void forgetLeftLaunchOptions(this.config, this.managerInstanceId).catch((error: unknown) => console.error(`manager startup: left launch options could not be removed: ${rejectionText(error)}`));
     if (this.staticLifecycle.stopping) return;
     // Stand up the standing goal-writer connection for spawn-as-action — AFTER
     // registration (it writes this endpoint's goal facts/records), disjoint from the serve cred.

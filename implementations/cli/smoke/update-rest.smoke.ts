@@ -379,6 +379,12 @@ try {
     assert.equal((await restAgents(at, { ...deps(manager), reopens: async () => false })).kind, "cannot");
     check("one agent that can never sleep, or that the new version could not wake, keeps all awake");
     delete manager.agents.get("task")!.never;
+    manager.agents.get("task")!.busy = "has no record: imperative launch options have no non-secret durable source (model)";
+    const options = await restAgents(at, deps(manager));
+    assert.deepEqual([options.kind, manager.order], ["cannot", []]);
+    assert.equal(restStayLines(staying(at), options as Extract<typeof options, { kind: "cannot" }>, undefined)[1], "  task was started with launch options that the running agent host does not keep, so it cannot come back with them after a sleep");
+    check("an update from a version that kept no launch options does not wait for an agent that was started with some");
+    delete manager.agents.get("task")!.busy;
     manager.add("child", { startedBy: "first" });
     manager.afterSleep = () => { manager.agents.get("first")!.never = "was handed to another program and cannot sleep"; };
     const later = await restAgents(at, deps(manager, undefined, false));

@@ -131,6 +131,7 @@ can't sleep:
 - agents started for one task (`once`)
 - Claude Code agents on Windows
 - an agent whose conversation the manager can't prove it could reopen
+- an agent started with `--opt` whose option values the manager did not keep
 
 The manager refuses to start new agents while it stays on its earlier version, because the installed
 connectors belong to the new one. `cotal update --self` puts no agent to sleep and leaves such a manager

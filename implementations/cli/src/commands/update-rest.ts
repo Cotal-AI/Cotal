@@ -133,6 +133,9 @@ type Answer =
   | { readonly kind: "busy" | "never"; readonly reason: string }
   | { readonly kind: "older" };
 
+/** Words of a Manager from before launch options were kept. It refuses an agent started with some, however often it is asked. */
+const OPTIONS_NOT_KEPT = "imperative launch options have no non-secret durable source";
+
 /** Ask, without changing anything, whether one agent could sleep now. */
 async function askAgent({ name, connector }: RunningAgent, host: RestHost, deps: RestDeps): Promise<Answer> {
   if (!await deps.reopens(connector))
@@ -147,6 +150,8 @@ async function askAgent({ name, connector }: RunningAgent, host: RestHost, deps:
   }
   // A Manager from before the question refuses the argument, and one from before sleep has no such command.
   if (reply.code === "bad-request" || (reply.code === "unimplemented" && reply.preSubmitRefusal) || unlisted(reply)) return { kind: "older" };
+  if (reply.error?.includes(OPTIONS_NOT_KEPT))
+    return { kind: "never", reason: `${name} was started with launch options that the running agent host does not keep, so it cannot come back with them after a sleep` };
   return { kind: reply.code === "unimplemented" || reply.code === "permission-denied" ? "never" : "busy", reason: refusal(name, reply) };
 }
 

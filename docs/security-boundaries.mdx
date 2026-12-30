@@ -92,6 +92,8 @@ On a static mesh a spawner hands on a role it was given as its own or as a `role
 
 Launch options are passed through without an allow-list or deny-list. A `capabilities: [spawn]` persona can use the connector's full launch options on the manager host, including Claude `--mcp-config`, `--add-dir`, and permission flags, or OpenCode agent-configuration keys.
 
+The Manager keeps the option values of a start request in the secret store of its computer until the agent is removed, so that the agent can be started again after a sleep or a crash. The agent's record and Cotal's own logs name the options without their values.
+
 The capability authenticates who may launch. It does not restrict which connector flags that caller may pass. [Launch agents](agents.mdx) describes the launch surface.
 
 ## Filesystem access [#filesystem-access]

@@ -4,7 +4,8 @@ import { bootToken, identityVerdict, parseSeatRecord, readRecord, recordPath, so
 import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { keepsLaunchFile, readClaudePermissionMode, recordedClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
+import { keepsLaunchFile, readClaudePermissionMode, usesClaudePermissionMode } from "./claude-permission-mode.js";
+import { recordedKeptLaunch, recordsLaunchOptions, withoutKeptOptions } from "./kept-launch-options.js";
 import { triggerLiveConnectorMove } from "./connector-live-move.js";
 import { adoptRetainedControlEndpoint } from "./control-custody.js";
 import { credRenewIntervalMs } from "./credential-renewal.js";
@@ -660,6 +661,8 @@ export class Preservation {
   }
 
   inventoryReferenceError(entry: ManagerResumeAgent, forWake = false): string | undefined {
+    if (forWake && recordsLaunchOptions(this.config.workspaceRoot, this.managerInstanceId, entry))
+      return this.inventoryIntegrityError(withoutKeptOptions(this.config.workspaceRoot, entry));
     const readSaved = usesInlineOpenCodePermission(entry) ? readInlineOpenCodePermission : usesClaudePermissionMode(entry) ? readClaudePermissionMode : undefined;
     if (forWake && readSaved) {
       try { readSaved(this.config.workspaceRoot, entry); }
@@ -726,7 +729,7 @@ export class Preservation {
     await Promise.allSettled(
       managed.filter((a) => !a.suppressCleanup).map((a) => {
         // Retired here on every mesh, the open mesh included, which runs no teardown of its own.
-        const settled = !keepsLaunchFile(a.agent, a.launch) || this.dropInlineSnapshot(a.name, a.lifecycleUid);
+        const settled = !keepsLaunchFile(a.launch) || this.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch);
         removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
         return this.deprovision({ ...this.parts.seatStop.teardownTarget(a), ...(settled ? { snapshotSettled: true as const } : {}) }).catch((e) => console.error(`deprovision ${a.name} (${a.id}) on shutdown: ${rejectionText(e)}`));
       }),
@@ -1171,7 +1174,7 @@ export class Preservation {
         sessionId: launch.sessionId,
         seatMode: launch.seatMode,
         unresolvedLaunchOptionKeys: launch.unresolvedLaunchOptionKeys,
-        claudePermissionMode: recordedClaudePermissionMode(this.config.workspaceRoot, record.agent),
+        ...recordedKeptLaunch(this.config.workspaceRoot, this.managerInstanceId, record.agent),
       },
     };
     if (refused) return this.endRefusedSeat(agent, refused);
@@ -1215,7 +1218,7 @@ export class Preservation {
     // From here the retirement goes on by itself. Only a record whose retirement could not be written down stays.
     if (!owed || this.deps.recordPendingRetirement(target, true)) this.dropSeatRecord(a);
     this.logSeatReaped(a, { kind: "stopped-shutdown" });
-    if (keepsLaunchFile(a.agent, a.launch)) this.dropInlineSnapshot(a.name, a.lifecycleUid);
+    if (keepsLaunchFile(a.launch)) this.dropInlineSnapshot(a.name, a.lifecycleUid, a.launch);
     removeSeatStore(this.config.workspaceRoot, a.lifecycleUid);
     // Nothing starts this lifecycle again, so its local secrets go whatever the service answers.
     const unshredded: CleanupFailure[] = [];

@@ -19,6 +19,7 @@ import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { readRetainedSource } from "./retained-source.js";
+import { keptOptionsFile, withoutKeptOptions } from "./kept-launch-options.js";
 import { claudePermissionModePath } from "./launch.js";
 import { retainedAccess, type RetainedAccess } from "./retained-access.js";
 import { foreignEventChannels } from "./seat-launch.js";
@@ -253,7 +254,7 @@ export class PreservedResume {
   resumeEntry(a: ManagedAgent, backfillFloor?: number): ManagerResumeAgent {
     // A preservation cut is a stop boundary too, so a manifest launch after it reopens what a resume would.
     this.recordContinuityAtStop(a, "preservation");
-    return this.resumeEntryOf(a, backfillFloor);
+    return withoutKeptOptions(this.config.workspaceRoot, this.resumeEntryOf(a, backfillFloor));
   }
 
   /** The resume entry of one live seat, with no side effect: a preservation cut and a supervised
@@ -294,6 +295,7 @@ export class PreservedResume {
     if (a.launch.source.kind === "manifest" && a.launch.source.runId)
       dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${a.launch.source.runId}.json`));
     if (a.launch.claudePermissionMode) dependencies.push(claudePermissionModePath(this.config.workspaceRoot, a.lifecycleUid, a.launch.claudePermissionMode));
+    dependencies.push(...keptOptionsFile(this.config.workspaceRoot, this.managerInstanceId, a));
     return structuredClone({
       space: this.config.space,
       name: a.name,
