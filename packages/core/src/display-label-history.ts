@@ -37,7 +37,7 @@ async function historyHead(jsm: JetStreamManager, space: string) {
   if (!info) return undefined;
   if (typeof info.created !== "string" || !Number.isFinite(Date.parse(info.created)) ||
       !Number.isSafeInteger(info.lastSeq) || info.lastSeq < 0) throw new Error("display labels: invalid history stream INFO");
-  // Native restore preserves the copy's creation time. Include the restored description so a
+  // A native restore can keep the copy's creation time. Include the restored description so a
   // position taken on that store before it was put back does not pass on the restored store.
   // A restored store takes no more records, so its end tells two copies of one store apart.
   const store = info.restore ? `${info.created}\n${info.config.description}\n${info.lastSeq}` : info.created;
