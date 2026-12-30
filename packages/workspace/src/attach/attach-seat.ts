@@ -230,7 +230,7 @@ async function establishAttachSession(
   }
   // A refusal's report names the mesh in its heading, so this block names it once, in a field.
   if (first) console.error(renderReport({ sections: [{ title: "Attach", blocks: [{ kind: "fields", rows: [["Space", t.space], ["Agent", v.name], ["Manager", on ?? t.auth.managerInstanceId ?? "native selection"]] }] }] }, "rich", process.stderr));
-  const reply = await askManager(v.control, t.space, t.server, "attach", { name: v.name }, t.auth, reach, undefined, { instanceId: on, expectedTarget: v.expectedTarget, expectedSeat: v.expectedSeat });
+  const reply = await askForSession(v, t, reach, on);
   if (!reply.ok) {
     // The one refusal no attach can work around: this seat's runtime streams no terminal. It is
     // said once, with the runtime's own guidance for watching the agent where it really runs, and
@@ -338,6 +338,15 @@ async function establishAttachSession(
     ...(reconnect ? { pingInterval: 10_000 } : {}),
   });
   return { ok: true, nc, grant, link, inbox: id.id, server: t.server, ...(resumedFrom ? { resumedFrom } : {}) };
+}
+
+/** A yes ties this attach to the run it was given for. The name can belong to another one when a later attempt asks again. */
+async function askForSession(v: AttachTarget & AttachCaller, t: Awaited<ReturnType<typeof resolveControlTarget>>, reach: "owner" | "any", on: string | undefined) {
+  let run: AttachTarget["expectedTarget"];
+  const reply = await askManager(v.control, t.space, t.server, "attach", { name: v.name }, t.auth, reach, undefined, { instanceId: on, expectedTarget: v.expectedTarget, expectedSeat: v.expectedSeat,
+    beforeTargetSubmit: ({ id, lifecycleUid }) => { run = { id, lifecycleUid }; } });
+  if (reply.ok && !v.expectedSeat) v.expectedTarget ??= run;
+  return reply;
 }
 
 /** Nobody answered in time. Which link was down can't be seen from here, and the agent runs on. */
