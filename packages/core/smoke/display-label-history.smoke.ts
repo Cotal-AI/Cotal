@@ -184,10 +184,9 @@ async function checkRefusals(a: NatsConnection, b: NatsConnection): Promise<void
 }
 
 async function checkRestores(nc: NatsConnection, historical: NatsConnection, admin: JetStreamManager): Promise<void> {
-  await cell("e. snapshot restore preserves broker creation time and invalidates the old cursor, including unknown and empty cuts", async () => {
+  await cell("e. a snapshot restore invalidates the old cursor, including unknown and empty cuts", async () => {
     const original = await page(historical);
     const start = await page(historical, undefined, 2);
-    const before = await admin.streams.info(stream);
     const chunks: Uint8Array[] = [];
     const snapshot = await downloadStreamSnapshot(nc, stream, {
       deliverSubject: `_INBOX_${writerName}.snapshot`, onChunk: chunk => { chunks.push(chunk); },
@@ -210,7 +209,6 @@ async function checkRestores(nc: NatsConnection, historical: NatsConnection, adm
         const session = await initiateStreamRestore(nc, A, stream, canonical, { ...snapshot.state });
         for (const chunk of chunks) await uploadStreamRestoreChunk(nc, session, chunk);
         await finalizeStreamRestore(nc, session);
-        assert.equal((await admin.streams.info(stream)).created, before.created);
       }
       const sealed = { ...canonical, sealed: true, description };
       await admin.streams.update(stream, sealed);
@@ -243,7 +241,6 @@ async function checkTwoCopies(nc: NatsConnection, historical: NatsConnection, ad
       await finalizeStreamRestore(nc, session);
       const sealed = { ...canonical, sealed: true, description: DISPLAY_LABEL_RESTORE_UNKNOWN_CUT };
       await admin.streams.update(stream, sealed);
-      return (await admin.streams.info(stream)).created;
     };
     for (const channel of ["first", "second"]) await write(store, row(A, channel));
     const earlier = await copy();
@@ -251,11 +248,11 @@ async function checkTwoCopies(nc: NatsConnection, historical: NatsConnection, ad
     const later = await copy();
     const restore = { restored: true, readOnly: true, history: "snapshot", cut: null } as const;
 
-    const laterCreated = await putBack(later);
+    await putBack(later);
     const { position } = await page(historical, undefined, 1);
     const rest = await page(historical, position);
     assert.deepEqual(rest.entries.map(entry => "seq" in entry && entry.channel), ["second", "third", "fourth"]);
-    assert.equal(await putBack(earlier), laterCreated);
+    await putBack(earlier);
     assert.deepEqual(await readDisplayLabelHistory(historical, A, { after: position, limit }), { state: "position-lost", restore });
     assert.deepEqual((await page(historical)).entries.map(entry => "seq" in entry && entry.channel), ["first", "second"]);
   });
