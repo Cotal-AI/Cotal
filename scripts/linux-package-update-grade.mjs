@@ -2,6 +2,8 @@
 // apart and never folded into one pass: who started the install, which versions run, and whether the
 // seat and its conversation carried across.
 
+import { readdirSync } from 'node:fs';
+
 const liveMoveReason = 'the seat is a stand-in the live mover does not move';
 const invocation = /^[0-9a-f]{32}$/;
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -134,68 +136,11 @@ const seatCrashOrigins = new Set(['uncaughtException', 'unhandledRejection']);
 export const bearerFailures = [['timeout', 'the bearer command timed out after '], ['killed', 'the bearer command was killed by '], ['exit', 'the bearer command exited with code ']];
 const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
 
-// The files @cotal-ai/core's dist and the @nats-io packages ship, the only places a crash frame is named. A cell checks these
-// lists against the installed packages, so a new or removed file fails there rather than reading as "other" unnoticed.
+// The files @cotal-ai/core's dist and the @nats-io packages ship, the only places a crash frame is named. Core's are read from its
+// source, so a new module there needs no line here. A cell checks all of them against the installed packages, so a new or removed
+// file of another package fails there rather than reading as "other" unnoticed.
 export const seatFrameFiles = {
-  core: new Set([
-    'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
-    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agent-selection.js',
-    'agent-session-steer-schema.js', 'agui-kind.js',
-    'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-source.js', 'artifact-store.js', 'artifact.js',
-    'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
-    'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-away.js', 'broker-floor.js', 'broker-identity.js',
-    'broker-protected.js', 'broker-tls.js', 'browser-control.js', 'browser-validators-build.js', 'call-forbid.js',
-    'canonical-json.js', 'canonical.js',
-    'channel-grants.js', 'channel-policy.js', 'channels.js', 'checkpoint-answer.js', 'cleanup.js', 'command.js',
-    'connection-cleanup.js', 'connector-config.js', 'connector-setup.js', 'connector.js', 'contract-manifest.js',
-    'contract-validator.js', 'control-exchange.js', 'conversation-approval.js', 'conversation-selection.js',
-    'creds-authenticator.js', 'deadline.js', 'delegated-recovery.js', 'delivery-history.js', 'deprovision.js', 'digest-id.js',
-    'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-history.js', 'display-label-kv.js',
-    'display-label-record.js', 'display-label-reply.js', 'dm-address-fence.js', 'endpoint-action.js', 'endpoint-anycast.js',
-    'endpoint-auth-digest.js', 'endpoint-binding.js', 'endpoint-boot-memberships.js', 'endpoint-call.js', 'endpoint-caller.js',
-    'endpoint-capability-policy.js', 'endpoint-channel-access.js', 'endpoint-channel-discovery.js', 'endpoint-channel-positions.js',
-    'endpoint-channel-registry-state.js',
-    'endpoint-channel-route.js', 'endpoint-checkpoint.js', 'endpoint-cluster.js', 'endpoint-connection-state.js',
-    'endpoint-connection.js', 'endpoint-consumers.js', 'endpoint-contract-store.js', 'endpoint-control-plane.js',
-    'endpoint-coverage.js', 'endpoint-credential-state.js', 'endpoint-credentials.js', 'endpoint-delivery-frame.js',
-    'endpoint-delivery-lease.js', 'endpoint-delivery-plane.js', 'endpoint-delivery-state.js', 'endpoint-deregister.js',
-    'endpoint-describe-observation.js', 'endpoint-dial.js', 'endpoint-discovery.js', 'endpoint-durable-backstop.js',
-    'endpoint-durable.js', 'endpoint-effects.js', 'endpoint-envelope.js', 'endpoint-epname.js', 'endpoint-error.js',
-    'endpoint-family-copy.js', 'endpoint-goal-follow.js', 'endpoint-goaleff.js', 'endpoint-grants.js', 'endpoint-guard.js', 'endpoint-handle.js',
-    'endpoint-history.js', 'endpoint-identity.js', 'endpoint-inbound.js', 'endpoint-invoke.js', 'endpoint-journal.js',
-    'endpoint-lifecycle-state.js', 'endpoint-liveness.js', 'endpoint-messages.js', 'endpoint-messaging.js',
-    'endpoint-options.js', 'endpoint-parts.js', 'endpoint-presence.js', 'endpoint-principal-serve.js', 'endpoint-provenance.js',
-    'endpoint-provisioning.js', 'endpoint-publish-denial.js', 'endpoint-receipt.js', 'endpoint-reconcile.js',
-    'endpoint-reconnect.js', 'endpoint-records.js', 'endpoint-reply-waits.js', 'endpoint-schema-diff.js', 'endpoint-sealed.js', 'endpoint-serve-kv.js',
-    'endpoint-serve.js', 'endpoint-service-grant.js', 'endpoint-service-replies.js', 'endpoint-service-spec.js',
-    'endpoint-service.js', 'endpoint-session-rail.js', 'endpoint-session.js', 'endpoint-signing.js', 'endpoint-subjects.js',
-    'endpoint-subscriptions.js', 'endpoint-supervisor.js', 'endpoint-traits.js', 'endpoint-verbs.js', 'endpoint-virtual.js',
-    'endpoint-work.js', 'endpoint.js', 'environment-manager-grants.js', 'environment.js', 'event-channel.js',
-    'event-payloads.js', 'event-state.js', 'evict.js', 'file-sharer.js', 'fixed-options.js', 'fs-safe.js', 'goal-result-fact.js', 'grant-bound.js',
-    'identity.js', 'inbox-reader.js', 'index.js', 'issued-accepted.js', 'issued-authority.js', 'issued-store-recreate.js', 'issuer-session.js',
-    'jetstream-missing.js', 'kv-read-view.js', 'kv-scan.js', 'launch-artifacts.js', 'launch-choice.js', 'launch-material.js',
-    'launch.js', 'lease.js', 'lifecycle-saga.js', 'lifecycle-state.js', 'link.js', 'live-channel-authority.js',
-    'live-channel-client.js', 'live-channel-contract.js', 'live-manager-client.js', 'live-rights-wire.js', 'liveness.js', 'local-consumer-custody.js',
-    'loopback.js', 'managed-handoff.js', 'manager-caller.js', 'manager-contract.js', 'manager-skill-commands.js', 'mediated-channel-post.js', 'members.js', 'membership-feed.js',
-    'native-connection.js', 'native-uid-custody.js', 'nkey-signer.js', 'one-line.js', 'parts.js', 'peer-label.js',
-    'permission-denied.js', 'persona-endpoints.js', 'plugin-channel-projection.js', 'plugin-channel-route.js',
-    'plugin-channel-space-state.js', 'presence-ages.js', 'presence-heartbeat.js', 'presence-text.js', 'private-tool-results.js',
-    'process-runtime.js', 'provision-jwt.js', 'provision-observer-permissions.js', 'provision-permission-builders.js',
-    'provision-permissions.js', 'provision-resources.js', 'provision-server-config.js', 'provision-service-permissions.js',
-    'provision.js', 'pull-window.js', 'registry-call-coverage.js', 'registry-client.js', 'registry-contract.js', 'registry-service.js',
-    'registry.js', 'remote-endpoint-deregister.js', 'remote-manager-authority.js', 'remote-manager-capability-authorization.js', 'remote-service-authority.js',
-    'renewal-overlap.js', 'renewal.js', 'replace-file.js', 'request-account.js', 'request-safe-reconnect.js', 'resolve.js', 'run-admission.js', 'run-cancel.js',
-    'run-driver-grants.js', 'run-host.js', 'run-journal.js', 'run-migration.js', 'run-notice.js', 'run-program.js',
-    'run-record.js', 'run-submission-client.js', 'run-submission.js', 'runtime.js', 'safe-pattern.js', 'schema-bounds.js',
-    'schema-profile.js', 'sealed-reply.js', 'seat-store.js', 'secret-fs-entry.js', 'secret-fs.js', 'secret-store.js',
-    'service-authority-limits.js', 'service-gate.js', 'service-request-admission.js', 'session-browser.js', 'session-terminal-frames.js', 'session-transfer.js', 'settled-adds.js',
-    'signing-key-rotation.js', 'skill-package.js', 'slow-connects.js', 'space-auth.js', 'space-deletion-targets.js', 'space-initialization-diff.js',
-    'space-initialization-observation.js', 'space-quiescence-resources.js', 'space-resource-creation.js',
-    'space-resource-definitions.js', 'space-schema-diff.js', 'space-schema-observation.js', 'spaces.js', 'standalone-connect.js',
-    'startup-confirm.js', 'stream-read-config.js', 'stream-read.js', 'stream-schema-diff.js', 'streams.js', 'subject-grammar.js',
-    'subjects.js', 'text-encoding.js', 'tool-view.js', 'transfer.js', 'turn-contract.js', 'types.js', 'wait-budget.js',
-    'websocket-dial.js',
-  ]),
+  core: new Set(readdirSync(new URL('../packages/core/src/', import.meta.url)).filter(name => name.endsWith('.ts')).map(name => name.replace(/\.ts$/, '.js'))),
   'nats-core': new Set([
     'authenticator.js', 'bench.js', 'codec.js', 'core.js', 'databuffer.js', 'denobuffer.js', 'encoders.js', 'errors.js',
     'headers.js', 'heartbeats.js', 'idleheartbeat_monitor.js', 'internal_mod.js', 'ipparser.js', 'mod.js', 'msg.js',
