@@ -108,6 +108,20 @@ export function holderLines(space: string, holders: readonly Holder[]): string[]
   return holders.flatMap(({ agent, reason }) => [`  ${reason}`, ...(agent === undefined ? [] : [nowLine(space, agent)])]);
 }
 
+/** The agents a Manager holds asleep, as its list names them. */
+const asleepRows = (rows: unknown): { name: string; lifecycleUid: string }[] =>
+  (Array.isArray(rows) ? rows as { name?: unknown; lifecycleUid?: unknown; status?: unknown }[] : [])
+    .flatMap(({ name, lifecycleUid, status }) => status === "asleep" && typeof name === "string" && typeof lifecycleUid === "string" ? [{ name, lifecycleUid }] : []);
+
+/** The agents of a record, with those it waited for that sleep by now: the printed `--now` line put them to sleep
+ *  for the update, so the update wakes them as well. They sleep last and wake first. */
+function restingWith(record: RestRecord, rows: unknown): RestingAgent[] {
+  const round = Math.max(0, ...record.agents.map((agent) => agent.round)) + 1;
+  const used = asleepRows(rows).filter(({ name }) => !record.agents.some((agent) => agent.name === name))
+    .flatMap((row) => record.waitingFor.filter(({ agent }) => agent === row.name).slice(0, 1).map(({ since }) => ({ ...row, round, askedAt: since })));
+  return [...record.agents, ...used];
+}
+
 type Answer =
   | { readonly kind: "free"; readonly lifecycleUid: string; readonly blind: boolean; readonly parent: boolean }
   | { readonly kind: "busy" | "never"; readonly reason: string }
@@ -155,9 +169,9 @@ async function liveRuns(deps: RestDeps): Promise<string[]> {
  *  starts a turn after that is named and waited for. Each sleep is written down before it is asked for: an update
  *  that ends in between leaves a record, and the next `cotal update` or `cotal up` goes on from it. */
 export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOutcome> {
-  let record: RestRecord = { v: 1, space: host.space, targetVersion: host.targetVersion, agents: readRestRecord(host)?.agents ?? [], waitingFor: [] };
+  const begun = readRestRecord(host);
+  let record: RestRecord = { v: 1, space: host.space, targetVersion: host.targetVersion, agents: begun?.agents ?? [], waitingFor: begun?.waitingFor ?? [] };
   const keep = (change: Partial<RestRecord>): void => { record = { ...record, ...change }; saveRestRecord(host, record); };
-  let round = Math.max(0, ...record.agents.map((agent) => agent.round));
   let refused: Omit<Holder, "since">[] = [];
   let told = "";
   let blindTold = false;
@@ -166,9 +180,12 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     const running = listed.ok ? listedAgents(listed.data)?.running : undefined;
     if (!running) return { kind: "unread" };
     // An agent of the record that runs again was woken, or its sleep never came about.
-    const resting = record.agents.filter((agent) => !running.some(({ name }) => name === agent.name));
-    if (running.length === 0 || resting.length < record.agents.length) keep({ agents: resting, waitingFor: [] });
-    if (running.length === 0) return { kind: "asleep" };
+    const resting = restingWith(record, listed.data).filter((agent) => !running.some(({ name }) => name === agent.name));
+    if (running.length === 0) {
+      keep({ agents: resting, waitingFor: [] });
+      return { kind: "asleep" };
+    }
+    if (resting.length !== record.agents.length || resting.some((agent) => !record.agents.includes(agent))) keep({ agents: resting });
     const answers = await Promise.all(running.map(async (agent) => ({ name: agent.name, ...await askAgent(agent, host, deps) })));
     const began = record.agents.length > 0;
     if (answers.some((answer) => answer.kind === "older")) return { kind: "older" };
@@ -202,8 +219,7 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
       if (await deps.pause(REST_POLL_MS)) return { kind: "busy", holders: [] };
       continue;
     }
-    round++;
-    const askedAt = Date.now();
+    const round = Math.max(0, ...record.agents.map((agent) => agent.round)) + 1, askedAt = Date.now();
     const others = (names: readonly string[]) => record.agents.filter((agent) => !names.includes(agent.name));
     keep({ waitingFor: [], agents: [...others(next.map(({ name }) => name)), ...next.map(({ name, lifecycleUid }) => ({ name, lifecycleUid, round, askedAt }))] });
     await Promise.all(next.map(async ({ name, lifecycleUid }) => {
@@ -223,7 +239,7 @@ function waitLines(host: RestHost, record: RestRecord, watched: boolean): string
     `The agent host for ${space} moves to Cotal ${host.targetVersion} when its agents are asleep. The update waits, because:`,
     ...holderLines(space, record.waitingFor),
     ...(asleep.length > 0 ? [`  Asleep until then: ${named(asleep)}.`] : []),
-    ...(waiting.length > 0 ? ["  A `--now` line above ends what that agent is doing and keeps its conversation."] : []),
+    ...(waiting.length > 0 ? ["  A `--now` line above ends what that agent is doing and keeps its conversation. The update wakes it with the others."] : []),
     ...(asleep.length > 0 ? waiting.map((name) => `  If ${name} waits for an answer from one of the sleeping agents, its turn can't end by itself; the line above ends it.`) : []),
     ...(watched ? [asleep.length > 0 ? "  Ctrl-C stops the wait. `cotal update` goes on from here later." : "  Ctrl-C stops the wait. Nothing has changed on the agent host yet."] : []),
   ];
@@ -243,7 +259,7 @@ export function restStayLines(manager: StayingManager, rest: Exclude<RestOutcome
   return [
     `${stay} The update moves it when its agents are asleep, and these are busy. ${waiting}`,
     ...holderLines(manager.space, rest.holders),
-    "Run `cotal update` again when they are done. A `--now` line above ends what that agent is doing and keeps its conversation.",
+    "Run `cotal update` again when they are done. A `--now` line above ends what that agent is doing and keeps its conversation. It then sleeps until you run `cotal wake <name>`.",
     `To restart it instead, without keeping its agents: ${restartStep(manager, manager.stack)}`,
   ];
 }
@@ -283,11 +299,13 @@ export async function wakeRested(host: RestHost, deps: WakeDeps): Promise<WakeOu
   const drop = (agent: RestingAgent): void => { left = { ...left!, agents: left!.agents.filter((other) => other !== agent) }; saveRestRecord(host, left); };
   const rows = async (): Promise<Map<string, unknown> | undefined> => {
     const reply = await asked(deps, "ps", undefined, CHECK_MS);
-    return reply.ok && Array.isArray(reply.data) ? new Map((reply.data as { lifecycleUid?: unknown; status?: unknown }[]).map((row) => [String(row.lifecycleUid), row.status])) : undefined;
+    if (!reply.ok || !Array.isArray(reply.data)) return undefined;
+    left = { ...left!, agents: restingWith(left!, reply.data) };
+    return new Map((reply.data as { lifecycleUid?: unknown; status?: unknown }[]).map((row) => [String(row.lifecycleUid), row.status]));
   };
-  const agents = left.agents;
   let listed = await rows();
-  for (const giveUpAt = Date.now() + LISTED_MS; (!listed || agents.some((agent) => !listed!.has(agent.lifecycleUid))) && Date.now() < giveUpAt; listed = await rows()) await deps.pause(1_000);
+  for (const giveUpAt = Date.now() + LISTED_MS; (!listed || left.agents.some((agent) => !listed!.has(agent.lifecycleUid))) && Date.now() < giveUpAt; listed = await rows()) await deps.pause(1_000);
+  const agents = left.agents;
   if (!listed) return { awake, gone, asleep: agents.map(({ name }) => ({ name, reason: `${name}: the agent host did not list its agents` })) };
   const wake = async (agent: RestingAgent): Promise<void> => {
     const { name, lifecycleUid } = agent, status = listed!.get(lifecycleUid);

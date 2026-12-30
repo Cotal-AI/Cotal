@@ -103,9 +103,10 @@ The update waits for:
 - a workflow run in progress on that manager, because a step that asks a sleeping agent fails
 
 It names each of them, with the `cotal sleep <name> --now` command that puts that agent to sleep at once.
-`--now` ends what the agent is doing and keeps its conversation. The update never uses it by itself.
-Ctrl-C ends the wait. Without a terminal, the update does not wait before the first agent sleeps. It
-names what is busy, changes nothing on the manager and exits 1.
+`--now` ends what the agent is doing and keeps its conversation. The update never uses it by itself, and
+it wakes an agent you put to sleep this way with the others. Ctrl-C ends the wait. Without a terminal,
+the update does not wait before the first agent sleeps. It names what is busy, changes nothing on the
+manager and exits 1.
 
 Not every connector [reports its background commands](cli-agents.mdx#sleep-and-wake). For an agent where
 Cotal can't see them, the update says so and goes on, and such a command ends.
@@ -124,7 +125,7 @@ update names that agent and the reason, and prints the restart command, which en
 can't sleep:
 
 - agents on an open mesh, or in a runtime other than the manager's own terminal (`pty`), such as tmux
-- agents started for one task with `--once`
+- agents started for one task (`once`)
 - Claude Code agents on Windows
 - an agent whose conversation the manager can't prove it could reopen
 

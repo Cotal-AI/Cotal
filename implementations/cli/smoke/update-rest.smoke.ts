@@ -150,7 +150,7 @@ try {
       "  parent is in a turn (working)",
       "    cotal sleep parent --now --space lab",
       "  Asleep until then: first and child.",
-      "  A `--now` line above ends what that agent is doing and keeps its conversation.",
+      "  A `--now` line above ends what that agent is doing and keeps its conversation. The update wakes it with the others.",
       "  If parent waits for an answer from one of the sleeping agents, its turn can't end by itself; the line above ends it.",
       "  Ctrl-C stops the wait. `cotal update` goes on from here later.",
     ]);
@@ -190,6 +190,22 @@ try {
     await wakeRested(at, wakeDeps(manager));
     assert.deepEqual([...manager.agents.values()].map(({ status }) => status), ["running", "running"]);
     check("a turn that waits for a sleeping agent ends by the printed command, and both wake");
+  }
+  for (const next of ["cotal update", "cotal up"]) {
+    const at = host(), manager = new StandIn();
+    manager.add("parent");
+    manager.add("child", { startedBy: "parent" });
+    manager.add("resting", { status: "asleep", asleepAt: 7 });
+    manager.afterSleep = (name) => { if (name === "child") manager.agents.get("parent")!.busy = "is in a turn (waiting for child)"; };
+    assert.equal((await restAgents(at, deps(manager, () => true))).kind, "busy");
+    manager.clock = Date.now() + 1;
+    manager.sleep("parent", true);
+    if (next === "cotal update") assert.deepEqual(await restAgents(at, deps(manager)), { kind: "asleep" });
+    const shown = async (uid: string) => [...manager.agents.values()].find((agent) => agent.uid === uid)?.asleepAt;
+    await wakeRested(at, { ...wakeDeps(manager), sleepStart: shown });
+    assert.deepEqual([...manager.agents].map(([name, { status }]) => `${name} ${status}`), ["parent running", "child running", "resting asleep"]);
+    assert.equal(existsSync(recordFile(at)), false);
+    check(`the printed command used after the wait was ended: ${next} wakes that agent as well`);
   }
   {
     const at = host(), manager = new StandIn();
