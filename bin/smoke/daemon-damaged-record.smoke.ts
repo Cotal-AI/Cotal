@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -57,7 +57,8 @@ if (process.argv[2] === "--dies-between") {
 privateUserHome();
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_TELEMETRY = "off";
-const root = mkdtempSync(join(tmpdir(), "ddr-"));
+// The physical folder: on macOS the temporary folder lies behind a link, and Cotal reads no record through one.
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ddr-")));
 let passed = 0, failed = 0, number = 0;
 async function cell(name: string, body: () => Promise<void> | void) {
   try { await body(); passed++; console.log(`PASS ${name}`); }
