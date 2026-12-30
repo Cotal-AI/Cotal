@@ -73,7 +73,7 @@ class StandIn {
     if (command === "ps") return { ok: true, data: [...this.agents].map(([name, agent]) => ({ name, agent: "claude", mode: "pty", status: agent.status, lifecycleUid: agent.uid })) };
     if (command === "runPs") return this.runsAnswer ?? { ok: true, data: this.runs };
     const name = String(args?.name), agent = this.agents.get(name);
-    if (!agent) return { ok: false, code: "not-found", nativeOutcome: "not-executed", error: `no agent ${name} on this Manager` };
+    if (!agent) return { ok: false, code: "not-found", nativeOutcome: "not-executed", answered: true, error: `no agent ${name} on this Manager` };
     if (command === "wake") {
       if (agent.wakeFails) return { ok: false, code: "unavailable", nativeOutcome: "not-executed", error: `${name}'s wake did not start; ${name} is still asleep: ${agent.wakeFails}` };
       agent.status = "running";
@@ -174,7 +174,7 @@ try {
     assert.deepEqual(record.agents.map(({ name }) => name), ["child"]);
     const stay = restStayLines(staying(at), rest as Extract<typeof rest, { kind: "busy" }>, record).join("\n");
     assert.match(stay, /^The agent host for lab stays on 9\.9\.8\.\nAn update to Cotal 9\.9\.9 put child to sleep on the agent host for lab at .+\. Messages for it are kept\.\n  Waiting since .+: parent is in a turn \(working\)\n    cotal sleep parent --now --space lab\nRun `cotal update` to finish it\. That wakes it\.$/);
-    assert.deepEqual(restingLines(record), stay.split("\n").slice(1));
+    assert.deepEqual(restingLines(record, at.root), stay.split("\n").slice(1));
     check("a person who ends the wait reads who sleeps, who is waited for since when, and how to go on");
     delete manager.agents.get("parent")!.busy;
     assert.deepEqual(await restAgents(at, deps(manager)), { kind: "asleep" });
@@ -221,7 +221,7 @@ try {
     const recorded = () => readRestRecord(at)?.agents.map(({ name, asleepAt }) => `${name} ${asleepAt === undefined ? "asked" : "asleep"}`).sort();
     for (let i = 0; i < 200 && recorded()?.join() !== "first asleep,second asleep,third asked"; i++) await new Promise((done) => setTimeout(done, 10));
     assert.deepEqual(recorded(), ["first asleep", "second asleep", "third asked"]);
-    assert.equal(restingLines(readRestRecord(at))[0]?.includes("first") && restingLines(readRestRecord(at))[0]?.includes("second"), true);
+    assert.equal(restingLines(readRestRecord(at), at.root)[0]?.includes("first") && restingLines(readRestRecord(at), at.root)[0]?.includes("second"), true);
     check("an update that ends after the second sleep leaves a record of all it asked");
     // Meanwhile a person woke the first and put it to sleep again.
     manager.agents.get("first")!.asleepAt = 5_000;
@@ -288,7 +288,7 @@ try {
     const manager = new StandIn();
     manager.add("first");
     const ask: RestDeps["ask"] = async (command, args, timeoutMs) => {
-      if (command !== "sleep" || !manager.agents.has("late")) return manager.ask(command, args, timeoutMs);
+      if (command !== "sleep" || args?.name !== "late") return manager.ask(command, args, timeoutMs);
       manager.agents.delete("late");
       return { ok: false, code: "not-found", preSubmitRefusal: true, nativeOutcome: "not-executed", error: "could not resolve \"late\": no agent late" };
     };
@@ -300,6 +300,36 @@ try {
     check("an agent that ends while it is asked is not taken for an older Manager");
     assert.equal(asked.lines.at(-1), "The update cannot see whether a workflow run is in progress there. A step that asks a sleeping agent fails.");
     check("where the workflow runs are not shown, the update says so before the first sleep and goes on");
+  }
+  {
+    const at = host(), manager = new StandIn();
+    manager.add("first");
+    manager.runsAnswer = { ok: false, code: "unimplemented", nativeOutcome: "not-executed", answered: true, error: "this manager hosts no workflow runs" };
+    const asked = deps(manager);
+    assert.deepEqual(await restAgents(at, asked), { kind: "asleep" });
+    assert.deepEqual(asked.lines, []);
+    check("a Manager that hosts no workflow runs has none to wait for");
+    const failing = new StandIn();
+    failing.add("first");
+    failing.runsAnswer = { ok: false, code: "unavailable", nativeOutcome: "not-executed", answered: true, error: "the run store did not answer" };
+    assert.equal((await restAgents(host(), deps(failing, undefined, false))).kind, "busy");
+    check("a list of workflow runs that could not be read holds the update");
+  }
+  {
+    const at = host(), manager = new StandIn();
+    manager.add("parent");
+    manager.add("child", { startedBy: "parent" });
+    const inside = await restAgents(at, { ...deps(manager), self: "uid-parent" });
+    assert.deepEqual(inside, { kind: "inside", agent: "parent" });
+    assert.deepEqual(manager.order, []);
+    // The update of a person ended after the child went to sleep, and the parent goes on with it.
+    manager.afterSleep = (name) => { if (name === "child") manager.agents.get("parent")!.busy = "is in a turn (working)"; };
+    await restAgents(at, deps(manager, () => true));
+    const again = await restAgents(at, { ...deps(manager, undefined, false), self: "uid-parent" });
+    const lines = restStayLines(staying(at), again as Extract<typeof again, { kind: "inside" }>, readRestRecord(at));
+    assert.equal(lines[0], "The agent host for lab stays on 9.9.8. parent runs this update, and it would have to go to sleep for it. Run `cotal update` in a terminal outside the agents of this agent host.");
+    assert.match(lines[1]!, /put child to sleep/);
+    check("an update that one of the agents runs itself ends at once, also when it goes on from a record");
   }
   {
     const at = host(), manager = new StandIn();
@@ -316,7 +346,9 @@ try {
     manager.afterSleep = () => { manager.agents.get("first")!.never = "was handed to another program and cannot sleep"; };
     const later = await restAgents(at, deps(manager, undefined, false));
     assert.equal(later.kind, "cannot");
-    assert.match(restStayLines(staying(at), later as Extract<typeof later, { kind: "cannot" }>, readRestRecord(at)).join("\n"), /put task and child to sleep .+\n  Waiting since .+: first was handed to another program and cannot sleep\n/);
+    const lines = restStayLines(staying(at), later as Extract<typeof later, { kind: "cannot" }>, readRestRecord(at));
+    assert.match(lines.join("\n"), /put task and child to sleep .+\n  Waiting since .+: first was handed to another program and cannot sleep\nThe update can't go on while that agent runs\. To restart the agent host, which ends the agents that still run: `cd .+ && cotal down --with-agents --yes`/);
+    assert.ok(!lines.some((line) => line.includes("--now")));
     check("an agent that can't sleep any more ends the update also after others went to sleep, and names all of them");
   }
   {

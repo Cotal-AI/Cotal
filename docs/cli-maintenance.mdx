@@ -111,6 +111,9 @@ manager and exits 1.
 Not every connector [reports its background commands](cli-agents.mdx#sleep-and-wake). For an agent where
 Cotal can't see them, the update says so and goes on, and such a command ends.
 
+Run the update in a terminal outside these agents. One that an agent of this manager runs would have to
+put that agent to sleep, so it changes nothing and exits 1.
+
 An agent can start a turn after others went to sleep. The update then waits for that agent, also without
 a terminal. If it waits for an answer from one of the sleeping agents, only its `--now` command ends that
 turn.

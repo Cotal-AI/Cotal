@@ -29,11 +29,13 @@ export interface RestingAgent {
   readonly asleepAt?: number;
 }
 
-/** What keeps an update waiting. `agent` is absent for a workflow run. */
+/** What keeps an update waiting. `agent` is absent for a workflow run. `never`: neither time nor `--now` puts that
+ *  agent to sleep. */
 export interface Holder {
   readonly agent?: string;
   readonly reason: string;
   readonly since: number;
+  readonly never?: true;
 }
 
 export interface RestRecord {
@@ -57,6 +59,8 @@ export interface RestDeps {
   readonly reopens: (connector: string) => Promise<boolean>;
   /** A person is at the terminal and can end the wait. */
   readonly watched: boolean;
+  /** The lifecycle of the agent the update itself runs in, if it runs in one. */
+  readonly self?: string;
   /** Wait until the next question. True when the person ended the wait. */
   readonly pause: (ms: number) => Promise<boolean>;
   readonly out: (line: string) => void;
@@ -64,11 +68,13 @@ export interface RestDeps {
 
 /** `asleep`: no agent runs on the Manager any more. `older`: the Manager cannot say whether an agent could
  *  sleep. `unread`: its list could not be read. `cannot`: agents that can never sleep.
- *  `busy`: agents or runs the update did not wait for any longer. */
+ *  `busy`: agents or runs the update did not wait for any longer. `inside`: the update runs in one of the agents
+ *  that would have to sleep. */
 export type RestOutcome =
   | { readonly kind: "asleep" }
   | { readonly kind: "older" }
   | { readonly kind: "unread" }
+  | { readonly kind: "inside"; readonly agent: string }
   | { readonly kind: "cannot"; readonly holders: readonly Holder[] }
   | { readonly kind: "busy"; readonly holders: readonly Holder[] };
 
@@ -103,22 +109,22 @@ const named = (names: readonly string[]): string =>
 /** The command that puts a busy agent to sleep at once and keeps its conversation. */
 export const nowLine = (space: string, agent: string): string => `    cotal sleep ${shellPath(agent)} --now --space ${shellPath(space)}`;
 
-/** What holds the update, each with the command that ends it. */
-export function holderLines(space: string, holders: readonly Holder[]): string[] {
-  return holders.flatMap(({ agent, reason }) => [`  ${reason}`, ...(agent === undefined ? [] : [nowLine(space, agent)])]);
+/** What holds the update, each with the command that ends it. `mark` begins the line of a reason. */
+export function holderLines(space: string, holders: readonly Holder[], mark: (holder: Holder) => string = () => ""): string[] {
+  return holders.flatMap((holder) => [`  ${mark(holder)}${holder.reason}`, ...(holder.agent === undefined || holder.never ? [] : [nowLine(space, holder.agent)])]);
 }
 
-/** The agents a Manager holds asleep, as its list names them. */
-const asleepRows = (rows: unknown): { name: string; lifecycleUid: string }[] =>
+/** The agents of a Manager's list with their lifecycles. */
+const agentRows = (rows: unknown): { name: string; lifecycleUid: string; status: unknown }[] =>
   (Array.isArray(rows) ? rows as { name?: unknown; lifecycleUid?: unknown; status?: unknown }[] : [])
-    .flatMap(({ name, lifecycleUid, status }) => status === "asleep" && typeof name === "string" && typeof lifecycleUid === "string" ? [{ name, lifecycleUid }] : []);
+    .flatMap(({ name, lifecycleUid, status }) => typeof name === "string" && typeof lifecycleUid === "string" ? [{ name, lifecycleUid, status }] : []);
 
 /** The agents of a record, with those it waited for that sleep by now: the printed `--now` line put them to sleep
  *  for the update, so the update wakes them as well. They sleep last and wake first. */
 function restingWith(record: RestRecord, rows: unknown): RestingAgent[] {
   const round = Math.max(0, ...record.agents.map((agent) => agent.round)) + 1;
-  const used = asleepRows(rows).filter(({ name }) => !record.agents.some((agent) => agent.name === name))
-    .flatMap((row) => record.waitingFor.filter(({ agent }) => agent === row.name).slice(0, 1).map(({ since }) => ({ ...row, round, askedAt: since })));
+  const used = agentRows(rows).filter(({ name, status }) => status === "asleep" && !record.agents.some((agent) => agent.name === name))
+    .flatMap(({ name, lifecycleUid }) => record.waitingFor.filter(({ agent }) => agent === name).slice(0, 1).map(({ since }) => ({ name, lifecycleUid, round, askedAt: since })));
   return [...record.agents, ...used];
 }
 
@@ -158,11 +164,13 @@ function refusal(name: string, reply: ManagerReply): string {
   return reason.includes(name) ? reason : `${name}: ${reason}`;
 }
 
-/** Workflow runs in progress, or undefined where the Manager shows this sign-in none. A run whose next step asks a
- *  sleeping agent would fail. */
+/** Workflow runs in progress, or undefined where the Manager does not list them for this sign-in. A run whose next
+ *  step asks a sleeping agent would fail. */
 async function liveRuns(deps: RestDeps): Promise<string[] | undefined> {
   const reply = await asked(deps, "runPs", undefined, CHECK_MS);
   if (unlisted(reply)) return undefined;
+  // The Manager's own answer where it hosts no workflow runs at all.
+  if (reply.code === "unimplemented" && reply.answered) return [];
   if (reply.ok && Array.isArray(reply.data))
     return (reply.data as { runId?: unknown; state?: unknown }[]).filter((run) => run.state === "running").map((run) => `workflow run ${oneLine(String(run.runId))} is in progress`);
   return [`the workflow runs on the agent host could not be read: ${oneLine(reply.error ?? "no list")}`];
@@ -194,7 +202,10 @@ export async function restAgents(host: RestHost, deps: RestDeps): Promise<RestOu
     const answers = await Promise.all(running.map(async (agent) => ({ name: agent.name, ...await askAgent(agent, host, deps) })));
     const began = record.agents.length > 0;
     if (answers.some((answer) => answer.kind === "older")) return { kind: "older" };
-    const never = answers.flatMap((answer) => answer.kind === "never" ? [{ agent: answer.name, reason: answer.reason, since: Date.now() }] : []);
+    // The turn or the background command that runs this update would have to end first.
+    const inside = agentRows(listed.data).find(({ name, lifecycleUid }) => lifecycleUid === deps.self && running.some((agent) => agent.name === name));
+    if (inside) return { kind: "inside", agent: inside.name };
+    const never = answers.flatMap((answer) => answer.kind === "never" ? [{ agent: answer.name, reason: answer.reason, since: Date.now(), never: true as const }] : []);
     if (never.length > 0) {
       // Waiting does not change it, so the update ends here also when others sleep already.
       if (began) keep({ waitingFor: never });
@@ -254,8 +265,9 @@ function waitLines(host: RestHost, record: RestRecord, watched: boolean): string
 
 /** What a person reads when the agents did not all go to sleep, so the Manager stays on its earlier version. */
 export function restStayLines(manager: StayingManager, rest: Exclude<RestOutcome, { kind: "asleep" | "older" }>, record: RestRecord | undefined): string[] {
-  const stay = legacyStayLine(manager.space, manager.oldVersion), left = restingLines(record);
+  const stay = legacyStayLine(manager.space, manager.oldVersion), left = restingLines(record, manager.root);
   if (rest.kind === "unread") return [uncheckedAgentsLine(manager), ...left];
+  if (rest.kind === "inside") return [`${stay} ${rest.agent} runs this update, and it would have to go to sleep for it. Run \`cotal update\` in a terminal outside the agents of this agent host.`, ...left];
   if (left.length > 0) return [stay, ...left];
   const waiting = "Its agents keep working, but no new agent can start there until it restarts.", end = `This ends its agents: ${restartStep(manager, manager.stack)}`;
   if (rest.kind === "cannot") return [
@@ -271,13 +283,14 @@ export function restStayLines(manager: StayingManager, rest: Exclude<RestOutcome
   ];
 }
 
-/** What a person reads about agents an update left asleep, or nothing. */
-export function restingLines(record: RestRecord | undefined): string[] {
+/** What a person reads about agents an update left asleep in the folder `root`, or nothing. */
+export function restingLines(record: RestRecord | undefined, root: string): string[] {
   if (!record || record.agents.length === 0) return [];
   const names = record.agents.map((agent) => agent.name), since = new Date(Math.min(...record.agents.map((agent) => agent.askedAt))).toISOString();
   return [
     `An update to Cotal ${record.targetVersion} put ${named(names)} to sleep on the agent host for ${record.space} at ${since}. Messages for ${names.length > 1 ? "them" : "it"} are kept.`,
-    ...record.waitingFor.flatMap(({ agent, reason, since: from }) => [`  Waiting since ${new Date(from).toISOString()}: ${reason}`, ...(agent === undefined ? [] : [nowLine(record.space, agent)])]),
+    ...holderLines(record.space, record.waitingFor, ({ since: from }) => `Waiting since ${new Date(from).toISOString()}: `),
+    ...(record.waitingFor.some(({ never }) => never) ? [`The update can't go on while that agent runs. To restart the agent host, which ends the agents that still run: ${restartStep({ space: record.space, root })}`] : []),
     `Run \`cotal update\` to finish it. That wakes ${names.length > 1 ? "them" : "it"}.`,
   ];
 }

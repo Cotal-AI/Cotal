@@ -120,7 +120,7 @@ async function restForMove(cut: LocalLegacyCutoverOptions, staying: StayingManag
   const wait = waitForAgents();
   try {
     const rest = await restAgents(staying, {
-      ask, watched: wait.watched, pause: wait.pause, out,
+      ask, watched: wait.watched, pause: wait.pause, out, self: process.env.COTAL_LIFECYCLE_UID,
       reopens: async (name) => { const connector = await installedConnector(name); return connector?.supportsSleep === true && connector.supportsSessionReopen === true; },
     });
     if (rest.kind === "asleep") return undefined;
@@ -141,13 +141,18 @@ async function wakeOnNewVersion(manager: OwnUpdateManager, targetVersion: string
 const shownSleepStart = (manager: OwnUpdateManager): WakeDeps["sleepStart"] => async (lifecycleUid) =>
   (await rosterOf({ space: manager.space, server: manager.server })).find((seen) => seen.lifecycleUid === lifecycleUid && seen.status === "asleep")?.sleep?.at;
 
-/** `cotal up` goes on from an update that ended while agents were asleep: it wakes them once the Manager has the installed version. */
+/** `cotal up` goes on from an update that ended while agents were asleep: it wakes them once the Manager has the installed
+ *  version. The stack is up by then, so what goes wrong here is said and does not change the result of `up`. */
 export async function wakeAfterUp(root: string, version: string, out: (line: string) => void): Promise<void> {
   for (const { space } of recordedLocalProcessPaths(REST_RECORD, root)) {
     if (space === undefined) continue;
-    const manager = (await selectUpdateManagers({ space })).managers.find((own) => canonicalRoot(own.root) === canonicalRoot(root));
-    if (manager && await managerToMove(manager, version) === "current") await wakeOnNewVersion(manager, version, out, shownSleepStart(manager));
-    else for (const line of restingLines(readRestRecord({ root, space }))) out(line);
+    try {
+      const manager = (await selectUpdateManagers({ space })).managers.find((own) => canonicalRoot(own.root) === canonicalRoot(root));
+      if (manager && await managerToMove(manager, version) === "current") await wakeOnNewVersion(manager, version, out, shownSleepStart(manager));
+      else for (const line of restingLines(readRestRecord({ root, space }), root)) out(line);
+    } catch (error) {
+      out(`The space ${space} is up. The agents an update had put to sleep there could not be woken: ${oneLine(error instanceof Error ? error.message : String(error))}. Run \`cotal update\` to wake them.`);
+    }
   }
 }
 
@@ -669,7 +674,7 @@ export async function cutoverLocalLegacyManagers(
       if (!left) agents = await list();
     }
     if (!agents || left) {
-      userLines.push(...(left ?? [uncheckedAgentsLine(staying), ...restingLines(readRestRecord(manager))]));
+      userLines.push(...(left ?? [uncheckedAgentsLine(staying), ...restingLines(readRestRecord(manager), manager.root)]));
       stayed = true;
       continue;
     }
@@ -678,7 +683,7 @@ export async function cutoverLocalLegacyManagers(
     if (outcome.userLine) userLines.push(outcome.userLine);
     if (outcome.kind === "interrupted") ok = false;
     if (outcome.kind === "stayed") stayed = true;
-    if (outcome.kind !== "moved") userLines.push(...restingLines(readRestRecord(manager)));
+    if (outcome.kind !== "moved") userLines.push(...restingLines(readRestRecord(manager), manager.root));
     else if (!await wakeOnNewVersion(manager, targetVersion, out)) stayed = true;
   }
   return { ok, stayed, userLines };
