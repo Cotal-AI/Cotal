@@ -975,7 +975,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // logged but non-fatal, so healthy agents stay up and the operator can fix it without the supervisor crash-looping.
   await startOwnAgents([
     ...roster.map((entry): OwnStart => ({
-      ref: entry.name, owner: entry.owner, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
+      ref: entry.name, owner: "owner" in entry ? entry.owner : undefined, stagger: false, start: (identity) => mgr.startAgent(identity === undefined ? entry : { ...entry, identity }),
       started: (name) => c.green(`✓ started ${c.bold(name)}`) + c.dim(` (${entry.agent})`), refused: (error) => `${entry.name}: ${error}`,
     })),
     // Pre-spawn teammates the manager owns (e.g. the demo's david/sven), so they're despawnable.
