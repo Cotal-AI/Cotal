@@ -28,9 +28,10 @@ A Cotal folder that is a link or a junction is refused as well, also one that wo
 ## A team's file permission after 0.249.2
 
 When the Manager starts an agent of a [team file](manifest.mdx) again, a file permission that the agent got from you is never more than your grant still holds. Before, a restarted Manager gave it the permission also when you had lost it.
-On a mesh with its own sign-in, this counts the grant that you started the team with. `cotal actor grant` replaces your grant, also when nothing in it changes. After that, a restarted Manager starts these agents without files, and its log says why. Run `cotal down` and `cotal up -f` to hand on what you hold now.
-On such a mesh, a Manager of 0.249.2 or earlier does not start a team that a later version saved with your file permission. It refuses the saved team as a whole. After going back, run `cotal down` and `cotal up -f` to start the team again.
-A team that was started with an earlier version keeps its saved permission until you start it again with `cotal up -f`.
+On a mesh with its own sign-in, this counts the grant that you started the team with. `cotal actor grant` replaces your grant, also when nothing in it changes. After that, a restarted Manager starts these agents without files, and its log says why. If `cotal up -f` started the team, run `cotal down` and `cotal up -f` to hand on what you hold now.
+If `cotal team boot` started it, run `cotal down` and `cotal team boot` with the same file.
+On such a mesh, a Manager of 0.249.2 or earlier does not start a team that a later version saved with your file permission. It refuses the saved team as a whole. After going back, `cotal down` and `cotal up -f` start the team again if `cotal up -f` started it before. Going back loses a team that `cotal team boot` started, because those versions do not boot a team again in its folder: start its agents one by one with `cotal spawn`.
+A team that was started with an earlier version keeps its saved permission until you start it again.
 
 A third-party `AuthProvider` must return `lifecycleUid` from `actorGrant`, the lifecycle of the grant it read. Without it, the agents of a team file get no file permission on a mesh with its own sign-in.
 

@@ -5,7 +5,7 @@ import { isAbsolute, join, sep } from "node:path";
 import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, holdsNoPresenceKey, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type MeshLaunchAgent, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { decideFullAccess, type LaunchCaller } from "./full-access.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";
-import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, userAuthStateDir } from "@cotal-ai/workspace";
+import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, stackJournalPath, userAuthStateDir } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
 import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
@@ -804,8 +804,11 @@ export class SeatLaunch {
     let now: { held?: string; grant?: string };
     try { now = owner === undefined ? {} : await this.readFileCapability({ owner, actor: CLI_USER_ACTOR }, channelMode); }
     catch (e) { return without(`it starts without the file permission it had from the person who started the team: their grant could not be read (${rejectionText(e)}). A later restart reads it again`); }
+    // In a folder that holds a controller stack, as after `cotal team boot`, `cotal up -f` refuses.
     if (now.grant !== filesFromStarter)
-      return without("it starts without the file permission it had from the person who started the team: the grant they started it with has ended or was replaced. Start the team again with `cotal down` and `cotal up -f` to hand on what they hold now");
+      return without(`it starts without the file permission it had from the person who started the team: the grant they started it with has ended or was replaced. ${existsSync(stackJournalPath(this.config.workspaceRoot))
+        ? "Start the team again with `cotal down` and `cotal team boot` with its file to hand on what they hold now"
+        : "Start the team again with `cotal down` and `cotal up -f` to hand on what they hold now"}`);
     if (now.held === undefined) return without("it starts without the file permission it had from the person who started the team: they hold none now");
     if (now.held === given || now.held === ARTIFACTS_CAPABILITY) return { capabilities };
     return { capabilities: [...new Set([...others, now.held])], lost: "it can open files and not send any: the person who started the team can only open them now" };
