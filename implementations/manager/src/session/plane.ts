@@ -387,6 +387,11 @@ export class ManagerSessionPlane {
     }
   }
 
+  /** How many terminals are attached to one target incarnation now. */
+  terminalsOf(name: string, lifecycleUid: string): number {
+    return this.#registry.forTarget(name, lifecycleUid).filter((id) => this.#live.has(id)).length;
+  }
+
   /** End every session bound to a target incarnation, with a distinct reason — the despawn/restart
    *  hook (the successor incarnation's differing epoch already refuses old-epoch redemptions; this
    *  proactively tears the live bridges down and surfaces the reason to each client). The bridge's

@@ -7,7 +7,7 @@ import {
   type ControlEndpoint,
   type SealedReply,
 } from "@cotal-ai/core";
-import type { HookEvent, QuiesceReply, UnquiesceReply } from "@cotal-ai/connector-core";
+import { sessionReply, type HookEvent, type QuiesceReply, type UnquiesceReply } from "@cotal-ai/connector-core";
 import type { ClaudeSupervisorGuards } from "./seat-guards.js";
 import type { ClaudeWorkerHandle } from "./seat-surface.js";
 import { unquiesceClaudeSession } from "./session-gate.js";
@@ -143,8 +143,7 @@ export function startClaudeControlServer(endpoint: ControlEndpoint, deps: Claude
       return;
     }
     if (op === "session") {
-      const sessionId = worker.session();
-      sendSealed(sock, seal, sessionId ? { ok: true, sessionId } : { ok: false, error: "session not ready" });
+      sendSealed(sock, seal, sessionReply(worker.session(), worker.sleepCheck?.()));
       return;
     }
     if (op === "saved-chat") {

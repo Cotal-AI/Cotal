@@ -284,8 +284,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 76 under manager.sessions.read",
-    managerClusterDocument().revision === 76 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 78 under manager.sessions.read",
+    managerClusterDocument().revision === 78 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -669,8 +669,8 @@ try {
   } as const;
   const psDigest = current.get("ps")?.outputDigest;
   const inspectDigest = current.get("inspect")?.outputDigest;
-  cell("revision 76 retains the closed ps and inspect row output changes from revision 67",
-    managerClusterDocument().revision === 76 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
+  cell("revision 78 retains the closed ps and inspect row output changes from revision 67",
+    managerClusterDocument().revision === 78 && typeof psDigest === "string" && typeof inspectDigest === "string" &&
       psDigest !== shippedR67.ps && inspectDigest !== shippedR67.inspect,
     { revision: managerClusterDocument().revision, shippedR67, current: { ps: psDigest, inspect: inspectDigest } });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);

@@ -12,7 +12,7 @@ import { withTimeout } from "./manager-timeout.js";
 import type { ManagedAgent, Manager, ManagerResumeAgent } from "./manager.js";
 import {
   PresenceKeeper, buildKeeperAuthorityDeps, buildKeeperTarget,
-  callControlQuiesce, callControlUnquiesce, checkUserSleepExpiry, fencePresenceKeepers, USER_SLEEP_WAKE_BY_MARGIN_MS, type KeeperAuthorityDeps,
+  callControlQuiesce, callControlSleepCheck, callControlUnquiesce, checkUserSleepExpiry, fencePresenceKeepers, USER_SLEEP_WAKE_BY_MARGIN_MS, type KeeperAuthorityDeps,
 } from "./presence-keeper.js";
 import {
   HeldSeatRecordError, clearAsleepSeatRecordToLive, readSeatRecord, removeAsleepSeatRecord,
@@ -41,10 +41,14 @@ export interface SleepCaller {
   epCaller?: EpCaller;
   confirmTarget?: () => void | Promise<void>;
   recheckTarget?: () => void;
+  /** Whether the caller may put another agent of this Manager to sleep. */
+  mayTarget?: (agent: ManagedAgent) => Promise<boolean>;
 }
 
 export interface SleepOptions {
   now?: true;
+  /** Answer whether plain sleep would go ahead now, and leave the agent as it is. */
+  check?: true;
 }
 
 export interface AsleepSeatEntry {
@@ -554,6 +558,8 @@ export class ManagerSleep {
   async sleep(rawName: string, callerOpts?: SleepCaller, opts?: SleepOptions): Promise<ControlReply> {
     const name = rawName.trim();
     if (!name) return { ok: false, code: "BAD_REQUEST", error: "name required" };
+    const now = opts?.now === true, check = opts?.check === true;
+    if (now && check) return { ok: false, code: "BAD_REQUEST", error: "a check asks about plain sleep, so it can't be combined with now", outcome: "not-executed" };
     if (this.config.execution === "none") return { ok: false, code: "UNSUPPORTED", error: this.m["executionRefusal"]() };
     const release = this.m["beginLifecycle"]();
     if (!release) return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: this.m["maintenanceError"]() };
@@ -561,7 +567,7 @@ export class ManagerSleep {
       return await this.serializeSeat(name, async () => {
         if (callerOpts?.confirmTarget) await callerOpts.confirmTarget();
         callerOpts?.recheckTarget?.();
-        return this.sleepSerialized(name, callerOpts, opts?.now === true);
+        return this.sleepSerialized(name, callerOpts, now, check);
       });
     } finally {
       release();
@@ -593,7 +599,7 @@ export class ManagerSleep {
     return authorizeSleepTarget(this.m, this.config, this.state, target, callerOpts);
   }
 
-  private async sleepSerialized(name: string, callerOpts: SleepCaller | undefined, now: boolean): Promise<ControlReply> {
+  private async sleepSerialized(name: string, callerOpts: SleepCaller | undefined, now: boolean, check: boolean): Promise<ControlReply> {
     const sleeping = this.asleep.get(name);
     if (sleeping) {
       const denied = await this.authorizeSeatTarget({
@@ -603,6 +609,7 @@ export class ManagerSleep {
       }, callerOpts);
       if (denied) return { ok: false, code: "PERMISSION_DENIED", error: denied, outcome: "not-executed" };
       if (sleeping.record.state === "waking") return { ok: false, code: "OPERATION_UNKNOWN", error: heldProcessText(sleeping.record) };
+      if (check) return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is asleep already`, outcome: "not-executed" };
       const { at, sessionId, wakeBy } = sleeping.record.sleep;
       return { ok: true, data: { name, lifecycleUid: sleeping.record.agent.identity.lifecycleUid, sessionId, asleepAt: at, ...(wakeBy !== undefined ? { wakeBy } : {}) } };
     }
@@ -613,7 +620,7 @@ export class ManagerSleep {
     if (this.m["agents"].get(name) !== a || a.terminalizing || a.restart?.recovering || a.handle.status() !== "running") {
       return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
     }
-    const refusal = await this.checkSleepEligibility(a, false, now);
+    const refusal = await this.checkSleepEligibility(a, false, now, check);
     if (refusal) return refusal;
     let wakeBy: number | undefined;
     if (this.state.userMode) {
@@ -630,23 +637,45 @@ export class ManagerSleep {
       return { ok: false, code: "UNSUPPORTED", error: `${name} has no authenticated control socket for cooperative sleep`, outcome: "not-executed" };
     }
     try {
-      const q = await callControlQuiesce(a.control);
+      const q = check ? await callControlSleepCheck(a.control) : await callControlQuiesce(a.control);
       if (!q.ok) {
         if (now) return this.stopAndKeep(a, wakeBy);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: quiesceRefusedText(name, q.reason), outcome: "not-executed" };
       }
       if (this.m["agents"].get(name) !== a || a.terminalizing || a.handle.status() !== "running") {
-        await callControlUnquiesce(a.control);
+        if (!check) await callControlUnquiesce(a.control);
         return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
       }
-      if (!now && a.agent === "claude" && !q.sessionFile) {
-        return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" });
-      }
+      if ("background" in q) return await this.answerSleepCheck(a, q, callerOpts);
       return now ? this.stopAndKeep(a, wakeBy) : this.commitQuiescedSleep(a, q, wakeBy);
     } catch (error) {
       if (now) return this.stopAndKeep(a, wakeBy);
-      return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not quiesce ${name}: ${rejectionText(error)}`, outcome: "not-executed" });
+      const reply: ControlReply = { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not quiesce ${name}: ${rejectionText(error)}`, outcome: "not-executed" };
+      return check ? reply : this.refusedSleep(a, reply);
     }
+  }
+
+  /** Nothing stands against the sleep of this agent now. Name what the caller may want to know before it asks for one. */
+  private async answerSleepCheck(
+    a: ManagedAgent, { background, conversation }: { background: "none" | "unknown"; conversation?: { sessionId: string; sessionFile?: string } }, callerOpts: SleepCaller | undefined,
+  ): Promise<ControlReply> {
+    const kept = conversation && await this.keepableConversation(a, conversation);
+    if (kept && "refusal" in kept) return kept.refusal;
+    const running = this.runningChildren(a), children: string[] = [];
+    for (const child of running) {
+      const may = callerOpts?.mayTarget ? await callerOpts.mayTarget(child) : !await this.authorizeSeatTarget(child, callerOpts);
+      if (may) children.push(child.name);
+    }
+    const terminals = this.m["servePlane"].sessionPlane?.terminalsOf(a.name, a.lifecycleUid);
+    return { ok: true, data: { name: a.name, lifecycleUid: a.lifecycleUid, check: {
+      background, ...(terminals === undefined ? {} : { terminals }),
+      ...(children.length > 0 ? { children } : {}), ...(children.length < running.length ? { moreChildren: true } : {}),
+    } } };
+  }
+
+  private runningChildren(a: ManagedAgent): ManagedAgent[] {
+    const parentPrincipal = this.m["managedPrincipal"](a);
+    return [...this.m["agents"].values()].filter((c) => c.spawner === parentPrincipal);
   }
 
   /** The reply to a sleep that did not happen, once the agent takes work again. An agent that does not confirm that may
@@ -660,7 +689,7 @@ export class ManagerSleep {
     return reply;
   }
 
-  private async checkSleepEligibility(a: ManagedAgent, exited = false, now = false): Promise<ControlReply | undefined> {
+  private async checkSleepEligibility(a: ManagedAgent, exited = false, now = false, check = false): Promise<ControlReply | undefined> {
     const { name } = a;
     const identityRefusal = this.sleepIdentityRefusal(a);
     if (identityRefusal) return { ok: false, code: "UNSUPPORTED", error: identityRefusal, outcome: "not-executed" };
@@ -691,9 +720,9 @@ export class ManagerSleep {
     if (sleepPolicy !== "stop" || !a.handle.waitForExit) {
       return { ok: false, code: "UNSUPPORTED", error: `runtime ${runtime.kind} does not support sleep in this release, so ${name} cannot sleep; stop it instead if it should end`, outcome: "not-executed" };
     }
-    const parentPrincipal = this.m["managedPrincipal"](a);
-    const liveChildren = [...this.m["agents"].values()].filter((c) => c.spawner === parentPrincipal).map((c) => c.name);
-    if (!exited && !now && liveChildren.length > 0) {
+    const liveChildren = this.runningChildren(a).map((c) => c.name);
+    // A check names them in its answer: a caller can put them to sleep first.
+    if (!exited && !now && !check && liveChildren.length > 0) {
       return {
         ok: false,
         code: "LIFECYCLE_BLOCKED",
@@ -773,36 +802,9 @@ export class ManagerSleep {
     wakeBy: number | undefined,
   ): Promise<ControlReply> {
     const asleepAt = Date.now();
-    let baseEntry: ManagerResumeAgent;
-    let sessionFile: string | undefined;
-    let sessionDigest: string | undefined;
-    try {
-      if (this.m["readManagedSession"](a) !== quiesced.sessionId) throw new Error("quiesce returned a different session");
-      baseEntry = this.m["resumeEntryOf"](a);
-      const referenceError = this.m["inventoryReferenceError"](baseEntry, true);
-      if (referenceError) throw new Error(referenceError);
-      if (baseEntry.identity.mode === "user") {
-        const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");
-        Object.assign(baseEntry.launch, access);
-        if ((role || undefined) !== baseEntry.role) baseEntry.role = undefined;
-      }
-      if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
-      if (quiesced.sessionFile) {
-        const path = canonicalSleepSessionFile(quiesced.sessionFile);
-        if (a.agent === "claude") {
-          const reason = claudeSleepFolderRefusal(path);
-          if (reason) return this.refusedSleep(a, { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" });
-        }
-        const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
-        if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
-        if (file.state === "present") sessionDigest = file.digest;
-        // A Codex rollout already absent at sleep is left to Codex's own exact reopen.
-        if (file.state === "present" || a.agent !== "codex") sessionFile = path;
-      }
-    } catch (error) {
-      return this.refusedSleep(a, { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not record ${a.name}'s conversation: ${privateSessionError(error, quiesced.sessionId)}`, outcome: "not-executed" });
-    }
-    const resumeAgent: ManagerResumeAgent = { ...baseEntry, launch: { ...baseEntry.launch, sessionId: quiesced.sessionId } };
+    const kept = await this.keepableConversation(a, quiesced);
+    if ("refusal" in kept) return this.refusedSleep(a, kept.refusal);
+    const { resumeAgent, sessionFile, sessionDigest } = kept;
     // As during a wake, the record names the process that may still run. It says `asleep` only after that process has exited.
     const running = launchEvidence(a.handle);
     const currentRecord: AsleepSeatRecord = {
@@ -896,6 +898,44 @@ export class ManagerSleep {
       ok: true,
       data: { name: a.name, lifecycleUid: a.lifecycleUid, sessionId: quiesced.sessionId, asleepAt, ...(wakeBy !== undefined ? { wakeBy } : {}) },
     };
+  }
+
+  /** What plain sleep records of the agent and its conversation, or why it can't. It reads, and changes nothing. */
+  private async keepableConversation(a: ManagedAgent, quiesced: { sessionId: string; sessionFile?: string }): Promise<
+    { resumeAgent: ManagerResumeAgent; sessionFile?: string; sessionDigest?: string } | { refusal: ControlReply }
+  > {
+    if (a.agent === "claude" && !quiesced.sessionFile) {
+      return { refusal: { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} has no saved Claude conversation to reopen; try sleep after its first turn`, outcome: "not-executed" } };
+    }
+    try {
+      if (this.m["readManagedSession"](a) !== quiesced.sessionId) throw new Error("quiesce returned a different session");
+      const baseEntry = this.m["resumeEntryOf"](a);
+      let sessionFile: string | undefined;
+      let sessionDigest: string | undefined;
+      const referenceError = this.m["inventoryReferenceError"](baseEntry, true);
+      if (referenceError) throw new Error(referenceError);
+      if (baseEntry.identity.mode === "user") {
+        const { access, role } = await withTimeout(this.m["validateRetainedAuthority"](baseEntry, "stop"), 8_000, "the authority did not answer");
+        Object.assign(baseEntry.launch, access);
+        if ((role || undefined) !== baseEntry.role) baseEntry.role = undefined;
+      }
+      if (!quiesced.sessionFile && a.agent === "pi") throw new Error("Pi did not report its conversation file");
+      if (quiesced.sessionFile) {
+        const path = canonicalSleepSessionFile(quiesced.sessionFile);
+        if (a.agent === "claude") {
+          const reason = claudeSleepFolderRefusal(path);
+          if (reason) return { refusal: { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} cannot sleep: ${reason}`, outcome: "not-executed" } };
+        }
+        const file = path === undefined ? undefined : inspectSleepSessionFile(path, true);
+        if (!file || file.state === "unknown") throw new Error("its conversation file could not be verified");
+        if (file.state === "present") sessionDigest = file.digest;
+        // A Codex rollout already absent at sleep is left to Codex's own exact reopen.
+        if (file.state === "present" || a.agent !== "codex") sessionFile = path;
+      }
+      return { resumeAgent: { ...baseEntry, launch: { ...baseEntry.launch, sessionId: quiesced.sessionId } }, sessionFile, sessionDigest };
+    } catch (error) {
+      return { refusal: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not record ${a.name}'s conversation: ${privateSessionError(error, quiesced.sessionId)}`, outcome: "not-executed" } };
+    }
   }
 
   private async rollbackSleep(a: ManagedAgent, keeper: PresenceKeeper, keepLiveRecord = false): Promise<void> {
@@ -1268,6 +1308,10 @@ export function quiesceRefusedText(name: string, reason: string): string {
   if (reason === "holding workflow turn") return `${name} holds a workflow turn; it can sleep after it yields the turn`;
   if (reason === "turn pull in flight") return `${name} is asking whether a workflow turn is waiting for it; try again in a moment`;
   if (reason.startsWith("an owner's change") || /^(?:an )?owner command is in flight$/.test(reason)) return `${name} is taking a change from its owner; it can sleep once that is settled`;
+  const background = /^a background (command|task) is running$/.exec(reason);
+  if (background) return `${name} has a background ${background[1]} running. It can sleep when that has ended; \`cotal sleep ${name} --now\` ends it.`;
+  if (reason === "a wake-up is scheduled") return `${name} has a scheduled wake-up, and sleep can drop it. It can sleep when that has run; \`cotal sleep ${name} --now\` puts it to sleep now.`;
+  if (reason === "a repeating wake-up is scheduled") return `${name} has a repeating wake-up scheduled, and sleep can drop it. \`cotal sleep ${name} --now\` puts it to sleep now.`;
   if (TURN_RUNS.test(reason)) return `${name} is in a turn (${reason}); it can sleep when the turn ends`;
   return `${name} cannot sleep now: ${reason}`;
 }

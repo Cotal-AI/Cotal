@@ -19,7 +19,7 @@ import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
-import { quiesceClaudeSession, unquiesceClaudeSession } from "./session-gate.js";
+import { checkClaudeSleep, quiesceClaudeSession, unquiesceClaudeSession, type ClaudeBackground } from "./session-gate.js";
 import { reopenArgs } from "./session-reopen.js";
 import { claudeLocalStore } from "./saved-session-record.js";
 
@@ -143,26 +143,28 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   agent.on("error", () => {});
+  const savedConversation = (): { id: string; transcript?: string } => {
+    const cwd = process.cwd();
+    const store = claudeLocalStore(cwd, childEnv);
+    if (!store) throw new Error("Claude conversation folder could not be verified");
+    const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
+    // Like the terminal connector, report the session without a file before the first turn.
+    if (!file || (file.isFile() && file.size === 0)) return { id: threadId };
+    // The Manager checks the project's group and ACL before it stops the quiesced seat.
+    const [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
+      cwd, reopenSession: threadId, folderWriterGap: () => undefined }, childEnv);
+    return { id: threadId, transcript };
+  };
+  const askSleep = <T>(answer: (of: MeshAgent, session: typeof savedConversation, busy: undefined, background: ClaudeBackground) => T): T | { ok: false; reason: string } => {
+    if (process.platform !== "linux") return { ok: false, reason: "sleep quiesce is not supported by this connector" };
+    if (stopping || !seat) return { ok: false, reason: "Claude session is not ready" };
+    const busy = seat.sleepRefusal();
+    return busy ? { ok: false, reason: busy } : answer(agent, savedConversation, undefined, tasks.background());
+  };
   try {
     controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop, onSession: () => threadId,
-      onQuiesce: () => {
-        if (process.platform !== "linux") return { ok: false, reason: "sleep quiesce is not supported by this connector" };
-        if (stopping || !seat) return { ok: false, reason: "Claude session is not ready" };
-        const busy = seat.sleepRefusal();
-        if (busy) return { ok: false, reason: busy };
-        return quiesceClaudeSession(agent, () => {
-          const cwd = process.cwd();
-          const store = claudeLocalStore(cwd, childEnv);
-          if (!store) throw new Error("Claude conversation folder could not be verified");
-          const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
-          // Like the terminal connector, report the session without a file before the first turn.
-          if (!file || (file.isFile() && file.size === 0)) return { id: threadId };
-          // The Manager checks the project's group and ACL before it stops the quiesced seat.
-          const [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
-            cwd, reopenSession: threadId, folderWriterGap: () => undefined }, childEnv);
-          return { id: threadId, transcript };
-        });
-      },
+      onQuiesce: () => askSleep(quiesceClaudeSession),
+      onSleepCheck: () => askSleep(checkClaudeSleep),
       onUnquiesce: async () => {
         await unquiesceClaudeSession(agent, () => seat?.resumeAfterQuiesce());
         return { ok: true };

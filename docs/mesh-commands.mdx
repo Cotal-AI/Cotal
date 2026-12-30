@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 76. 58 commands.
+Cluster `ai.cotal.manager`, revision 78. 58 commands.
 
 | Command                                                   | Capability                  | Class     | Target modes |
 | --------------------------------------------------------- | --------------------------- | --------- | ------------ |
@@ -3995,8 +3995,8 @@ Registered declaration:
     "any"
   ],
   "capability": "manager.lifecycle",
-  "inputDigest": "sha256:1c590c3fe92b21682bfad8c8df7c53f98256096418d3c57ca0f862d8b211c2b7",
-  "outputDigest": "sha256:d8bfdeace3fd95a4189fe62ca0475eaec5a096ad0cce80cfd2b75d07cd7f8ae4"
+  "inputDigest": "sha256:3460b7033d2513333f4994492c6acd9406d13ca20627ee1a99cab870e5150823",
+  "outputDigest": "sha256:ba20ff4d8e01fcfd392330808316590a7ad4acabe75400d1a3f68adccfef3858"
 }
 ```
 
@@ -4006,8 +4006,12 @@ Input schema:
 {
   "type": "object",
   "additionalProperties": false,
+  "maxProperties": 1,
   "properties": {
     "now": {
+      "const": true
+    },
+    "check": {
       "const": true
     }
   }
@@ -4018,31 +4022,84 @@ Output schema:
 
 ```json
 {
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "name",
-    "lifecycleUid",
-    "asleepAt"
-  ],
-  "properties": {
-    "name": {
-      "type": "string",
-      "minLength": 1
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lifecycleUid",
+        "asleepAt"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lifecycleUid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "asleepAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wakeBy": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     },
-    "lifecycleUid": {
-      "type": "string",
-      "minLength": 1
-    },
-    "asleepAt": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "wakeBy": {
-      "type": "integer",
-      "minimum": 0
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "lifecycleUid",
+        "check"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lifecycleUid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "check": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "background"
+          ],
+          "properties": {
+            "background": {
+              "enum": [
+                "none",
+                "unknown"
+              ]
+            },
+            "terminals": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "children": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "moreChildren": {
+              "const": true
+            }
+          }
+        }
+      }
     }
-  }
+  ]
 }
 ```
 

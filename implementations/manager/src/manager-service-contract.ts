@@ -1266,9 +1266,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  75 = selected Manager commands check the caller's current grant; dedicated live requests use
  *  the same command contracts.
  *
- *  76 = `stop-keep-chat` confirms a terminal stop and can offer a saved conversation to its owner. */
+ *  76 = `stop-keep-chat` confirms a terminal stop and can offer a saved conversation to its owner.
+ *
+ *  78 = `sleep` takes `check: true` and answers whether the agent could sleep now, without changing it. The
+ *  input schema is closed, so an earlier contract rejects this field. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 76, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 78, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

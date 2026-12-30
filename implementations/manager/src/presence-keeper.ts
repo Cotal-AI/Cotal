@@ -386,28 +386,51 @@ export const USER_SLEEP_WAKE_BY_MARGIN_MS = 3_600_000;
 const QUIESCE_CALL_TIMEOUT_MS = 5_000;
 const MAX_CONTROL_REPLY_BYTES = 16 * 1024;
 
-export async function callControlQuiesce(endpoint: ControlEndpoint): Promise<
-  | { ok: true; sessionId: string; sessionFile?: string }
-  | { ok: false; reason: string }
-> {
+type QuiesceAnswer = { ok: true; sessionId: string; sessionFile?: string } | { ok: false; reason: string };
+
+function quiesceAnswer(parsed: { ok?: unknown; sessionId?: unknown; sessionFile?: unknown; reason?: unknown }): QuiesceAnswer {
+  if (parsed.ok === true && typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
+    return {
+      ok: true,
+      sessionId: parsed.sessionId.trim(),
+      ...(typeof parsed.sessionFile === "string" && parsed.sessionFile.trim() ? { sessionFile: parsed.sessionFile.trim() } : {}),
+    };
+  }
+  return { ok: false, reason: typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason : "quiesce refused" };
+}
+
+/** Ask again for a moment while the connector asks whether a workflow turn is waiting. */
+async function pastTurnPull<T extends { ok: true } | { ok: false; reason: string }>(ask: () => Promise<T>): Promise<T> {
   const deadline = Date.now() + 2_000;
   for (;;) {
-    const raw = await controlCall(endpoint, { op: "quiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
-    const parsed = JSON.parse(raw) as { ok?: unknown; sessionId?: unknown; sessionFile?: unknown; reason?: unknown };
-    if (parsed.ok === true && typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
-      return {
-        ok: true,
-        sessionId: parsed.sessionId.trim(),
-        ...(typeof parsed.sessionFile === "string" && parsed.sessionFile.trim() ? { sessionFile: parsed.sessionFile.trim() } : {}),
-      };
-    }
-    const reason = typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason : "quiesce refused";
-    if (/turn pull in flight/i.test(reason) && Date.now() + 100 < deadline) {
-      await new Promise((r) => setTimeout(r, 75));
-      continue;
-    }
-    return { ok: false, reason };
+    const answer = await ask();
+    if (answer.ok || !/turn pull in flight/i.test(answer.reason) || Date.now() + 100 >= deadline) return answer;
+    await new Promise((r) => setTimeout(r, 75));
   }
+}
+
+async function askConnector(endpoint: ControlEndpoint, op: "quiesce" | "session"): Promise<Record<string, unknown>> {
+  return JSON.parse(await controlCall(endpoint, { op }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES })) as Record<string, unknown>;
+}
+
+export function callControlQuiesce(endpoint: ControlEndpoint): Promise<QuiesceAnswer> {
+  return pastTurnPull(async () => quiesceAnswer(await askConnector(endpoint, "quiesce")));
+}
+
+/** What the connector would answer to a quiesce now. The agent is not paused. A connector that doesn't say it
+ *  leaves `background` unknown and names no conversation. */
+export function callControlSleepCheck(endpoint: ControlEndpoint): Promise<
+  | { ok: true; background: "none" | "unknown"; conversation?: { sessionId: string; sessionFile?: string } }
+  | { ok: false; reason: string }
+> {
+  return pastTurnPull(async () => {
+    const { sleep } = await askConnector(endpoint, "session");
+    if (typeof sleep !== "object" || sleep === null) return { ok: true as const, background: "unknown" as const };
+    const answer = quiesceAnswer(sleep);
+    if (!answer.ok) return answer;
+    const { ok, ...conversation } = answer;
+    return { ok, conversation, background: (sleep as { background?: unknown }).background === "none" ? "none" as const : "unknown" as const };
+  });
 }
 
 /** Lift the sleep gate that a `quiesce` raised. True once the connector confirmed it. */

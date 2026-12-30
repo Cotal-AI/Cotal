@@ -23,6 +23,7 @@ export function sleepResult(command: "sleep" | "wake", reply: ControlReply, priv
   if (reply.ok && reply.data && typeof reply.data === "object") {
     const data = reply.data as Record<string, unknown>;
     const { name, lifecycleUid } = data;
+    if (command === "sleep" && data.check !== undefined) return { name, lifecycleUid, check: data.check };
     return command === "sleep"
       ? { name, lifecycleUid, asleepAt: data.asleepAt, ...(data.wakeBy !== undefined ? { wakeBy: data.wakeBy } : {}) }
       : { name, lifecycleUid, asleepForMs: data.asleepForMs, conversation: data.conversation };
