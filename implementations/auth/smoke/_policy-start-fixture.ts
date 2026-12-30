@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { agentIdentityKey, createEndpointStreams } from "@cotal-ai/core";
+import { agentIdentityKey, createEndpointStreams, mintLifecycleUid } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -58,7 +58,7 @@ export type StartFixture = Awaited<ReturnType<typeof startFixture>>;
 
 export async function root(f: StartFixture, owner: string, n: number, actor = `root_${n}`, exp = Math.floor(Date.now() / 1000) + 3600) {
   const { mapping: { lifecycleUid } } = await activateLifecycle(f.registry, { owner, actor, managerInstance: "policy-start" });
-  const credentialId = `sha256-${hex(n, 64)}`;
+  const credentialId = mintLifecycleUid();
   const staged = await stageAgentMint(f.registry, { lifecycleUid, credentialId, holderPrincipal: `${owner}.${actor}`, sourceChain: ["root"], exp });
   await finalizeAgentMint(f.registry, staged);
   return { lifecycle: lifecycleUid, credentialId, rowKey: staged.rowKey,

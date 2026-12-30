@@ -125,7 +125,7 @@ async function installPlan(world: Pick<Opened, "store" | "observer" | "change">,
 }
 
 export async function preparePolicyCut(world: Opened, n: number, options: { rule?: AccessRule; caller?: PolicyEntity;
-  obligations?: Parameters<typeof productCommitCut>[2]["obligations"]; requestId?: string; skipPlan?: boolean; token?: string;
+  obligations?: Parameters<typeof productCommitCut>[2]["obligations"]; requestId?: string; skipPlan?: boolean; token?: string; at?: number;
   edit?: (built: Built, head: RegistrationHead) => Built; reads?: (head: RegistrationHead, names: string[]) => readonly string[]; inputDigest?: string } = {}) {
   const changeId = hex(n), attempt = `archive-cut-${n}`, requestId = `archive-cut-${n}`;
   const writer = options.caller ?? caller, request = options.requestId ?? requestId;
@@ -135,10 +135,11 @@ export async function preparePolicyCut(world: Opened, n: number, options: { rule
   const receiptTarget = "id" in rule.who && typeof rule.who.id === "string" ? rule.who.id : target.id;
   return async (store: PolicyHeadStore) => writePolicyHead(store, { reads: head => { const names = commitCutDocuments(head, changeId); return options.reads?.(head, names) ?? names; },
     observe: head => brokerRecords(world.observer, head), build: (head, documents, records) => {
+      const at = options.at ?? now + n + 1;
       const built = commitCut(head, documents, { attempt, changeId, rule,
-        audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer, at: now + n, before: null, after: rule },
+        audit: { v: 1, seq: (head.auditSeq ?? 0) + 1, op: "write", writer, at: at - 1, before: null, after: rule },
         receipt: { v: 1, caller: writer, requestId: request, inputDigest: options.inputDigest ?? hex(n, 64), target: receiptTarget, ruleId: changeId,
-          revision: String(BigInt(policyOf(head).revision) + 1n), changed: altered.length > 0, affected: altered.length, at: now + n + 1 },
+          revision: String(BigInt(policyOf(head).revision) + 1n), changed: altered.length > 0, affected: altered.length, at },
         altered, obligations, decisions: [], token: options.token ?? hex(2_000 + n) }, records);
       return options.edit?.(built, head) ?? built;
     },
@@ -580,12 +581,12 @@ async function runStoreProgress(broker: HostedAuthFixture, account: HostedAuthAc
     assert.equal(advanceRun(run, stale, record, { step: "complete", ackAt: now, missed: [] }).status, "restart", "advanceRun refuses a stale read");
 
     const foreign = { ...run, lifecycle: lifecycle(111) }, bytes = new TextEncoder().encode(JSON.stringify(foreign));
-    await world.store.log.manager.jetstream().publish(`$KV.cotal_policy_runs_${account.space}.${run.lifecycle}`, bytes, { expect: { lastSubjectSequence: stored.position } });
-    assert.deepEqual(await world.observer.policy.readRun(run.lifecycle), { status: "unreadable" });
+    const wrongRow = await world.store.log.manager.jetstream().publish(`$KV.cotal_policy_runs_${account.space}.${run.lifecycle}`, bytes, { expect: { lastSubjectSequence: stored.position } });
+    assert.deepEqual(await world.observer.policy.readRun(run.lifecycle), { status: "unreadable", position: wrongRow.seq });
     assert.equal(await world.store.policy.putRun(foreign, 0), "stored");
     const own = await world.observer.policy.readRun(foreign.lifecycle); assert(own.status === "read"); assert.deepEqual(own.run, foreign);
-    await world.store.log.manager.jetstream().publish(`$KV.cotal_policy_runs_${account.space}.${lifecycle(112)}`, new TextEncoder().encode("not json"));
-    assert.deepEqual(await world.observer.policy.readRun(lifecycle(112)), { status: "unreadable" });
+    const malformed = await world.store.log.manager.jetstream().publish(`$KV.cotal_policy_runs_${account.space}.${lifecycle(112)}`, new TextEncoder().encode("not json"));
+    assert.deepEqual(await world.observer.policy.readRun(lifecycle(112)), { status: "unreadable", position: malformed.seq });
   } finally { await world.tagged.close(); }
 }
 

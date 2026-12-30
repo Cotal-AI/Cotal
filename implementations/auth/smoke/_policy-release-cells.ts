@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { actorLedgerSource, epAuthBucket, epgateKey, epRequestSubject, importNativeSubjectPermissions, mintGeneration, mintLifecycleUid, newIdentity,
   remoteManagerActors, withIssuerSession, type RemoteManagedAgentEnrollmentRequest } from "@cotal-ai/core";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { SignJWT } from "jose";
 import { userAuthStateDir } from "@cotal-ai/workspace";
 import { readPolicy } from "../src/policy-head-write.js";
-import { changeKey, closeKey, dropAttempt, endKey, extendEnd, extendEndDocuments, installIntent, installIntentDocuments, policyOf, reserveChange } from "../src/channel-tag-policy-head.js";
+import { changeKey, closeKey, dropAttempt, endKey, extendEnd, extendEndDocuments, installIntent, installIntentDocuments, ownerKey, policyOf, reserveChange } from "../src/channel-tag-policy-head.js";
 import { logTime } from "../src/channel-tag-log-broker.js";
 import { policyDocumentName } from "../src/policy-change-document.js";
 import { chatHolderHash } from "../src/chat-session-authority.js";
 import { openChatAuthorityStore } from "../src/chat-session-store.js";
 import { credRowKey, parseLedgerRow } from "../src/credential-ledger.js";
 import { ConnectLimiter } from "../src/connect-limit.js";
-import { startAuthCallout } from "../src/callout.js";
+import { startAuthCallout, type StartAuthCalloutOpts } from "../src/callout.js";
 import { openCalloutLaneInternal } from "../src/callout-lane.js";
 import { AttestedWriteRefusal } from "../src/managed-attested-write.js";
 import { recordedParentProof } from "../src/managed-hosted-admission.js";
@@ -27,7 +29,7 @@ import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-v
 import { readRenewalAudit } from "../src/root-renewal-audit.js";
 import { loadCalloutAuth, loadIssuer } from "../src/store.js";
 import { checkServiceCustody } from "./_policy-release-service.js";
-import { USER_TOKEN_VIEWS, type UserTokenView, type ValidatedUserToken } from "../src/token.js";
+import { CLOCK_TOLERANCE_SEC, USER_TOKEN_VER, USER_TOKEN_VIEWS, type UserTokenView, type ValidatedUserToken } from "../src/token.js";
 import { completeEmptyStart, preparePolicyCut } from "./_policy-store-cells.js";
 import { hex, key } from "./_policy-start-fixture.js";
 import { authImage, begin, entity, human, managed, openEnd, ownerFor, person, withHttp, withWorld, write, type ReleaseCell, type ReleaseWorld } from "./_policy-release-world.js";
@@ -138,6 +140,7 @@ const retry = withWorld(async world => {
     assert(end);
     await end.drop();
     world.hold.beforeRelease = undefined;
+    await delay(2_000);
     await assertHttp(await exchange(routes, grant), 200);
     assert.deepEqual(await root(world, grant.owner, grant.actor), staged);
   });
@@ -162,7 +165,7 @@ const byKind = withWorld(async world => {
   await assert.rejects(world.plane.mintConnectCredential(child), IssuanceFenced);
   assert(await world.plane.mintConnectCredential(control));
   await end.drop();
-  const commit = await preparePolicyCut(world, 621, { obligations: [{ principal: unresolved, lifecycle: child.lifecycleUid, superseded: [`sha256-${hex(1, 64)}`], replace: false, readSteps: true }] });
+  const commit = await preparePolicyCut(world, 621, { obligations: [{ principal: unresolved, lifecycle: child.lifecycleUid, superseded: [hex(1)], replace: false, readSteps: true }] });
   assert.equal((await commit(world.store)).status, "landed");
   await assert.rejects(world.plane.mintConnectCredential(child), IssuanceFenced);
   assert(await world.plane.mintConnectCredential(control));
@@ -192,6 +195,7 @@ const missingChain = withWorld(async world => {
     assert.equal(fenced.headers.get("retry-after"), "2");
     await assertHttp(fenced, 503);
     await end.drop();
+    await delay(2_000);
     const refused = await routes.post(request);
     assert.equal(refused.headers.get("retry-after"), null);
     await assertHttp(refused, 401, /starters of this agent aren't recorded.*A person can start it again/);
@@ -352,6 +356,52 @@ const chatWithNewParent = withWorld(async world => {
   assert.equal((await root(world, grant.owner, grant.actor)).state, "active");
 }, { retires: true });
 
+const damagedMembership = withWorld(async world => {
+  const damaged = human(world, "damaged-member"), ended = human(world, "ended-member"), control = human(world, "current-member");
+  await begin(world, [damaged.owner, ended.owner, control.owner]);
+  await (await openEnd(world, ended.owner, 676)).commit();
+  await world.tagged.editFixtureHead(head => ({ ...head, members: { ...head.members, [ownerKey(damaged.owner)]: "" } }));
+  const snapshot = await readPolicy(world.observer);
+  assert(snapshot.status === "read" && snapshot.head.members[ownerKey(damaged.owner)] === "");
+  const before = await authImage(world);
+  await withHttp(world, async routes => {
+    const reply = await exchange(routes, damaged);
+    assert.equal(reply.headers.get("retry-after"), "2");
+    assert.equal((await assertHttp(reply, 503)).code, "FENCED");
+    await assertHttp(await exchange(routes, ended), 401, /isn't a member/);
+    assert.deepEqual(await authImage(world), before);
+    await assertHttp(await exchange(routes, control), 200);
+  });
+});
+
+const chatAfterFootprint = withWorld(async world => {
+  const ended = human(world, "footprint-ended"), held = human(world, "footprint-held");
+  await begin(world, [ended.owner, held.owner]);
+  for (const grant of [ended, held]) assert(await world.plane.mintConnectCredential(grant));
+  const args = { holderHash: chatHolderHash("footprint holder"), read: [], post: [], ttlSec: 60 };
+  const { authKv, jsm } = registryStores(world.registry), store = openChatAuthorityStore(authKv, jsm, world.account.space);
+  let calls = 0, intent: Awaited<ReturnType<typeof openEnd>> | undefined;
+  world.hold.beforeRelease = async subject => {
+    assert.equal(subject.kind, "chat-session");
+    if (++calls % 2 !== 0) return;
+    intent = await openEnd(world, subject.owner, subject.owner === ended.owner ? 677 : 678);
+    if (subject.owner === ended.owner) await intent.commit();
+  };
+  await assert.rejects(world.plane.openChatSession({ ...args, owner: ended.owner }), { outcome: "executed", code: "permission-denied" });
+  assert.equal((await store.readHolder(ended.owner, args.holderHash))?.value.state, "retired");
+  assert.equal((await store.readQuota(ended.owner))?.value.live.length ?? 0, 0);
+  await assert.rejects(world.plane.openChatSession({ ...args, owner: held.owner }), { outcome: "unknown", name: "IssuanceFenced" });
+  assert.equal(calls, 4);
+  const pending = await store.readHolder(held.owner, args.holderHash);
+  assert.equal(pending?.value.state, "provisioning");
+  assert(intent);
+  await intent.drop();
+  world.hold.beforeRelease = undefined;
+  const resumed = await world.plane.openChatSession({ ...args, owner: held.owner });
+  assert.equal(resumed.lifecycleUid, pending?.value.lifecycleUid);
+  assert.equal((await store.readHolder(held.owner, args.holderHash))?.value.state, "active");
+}, { retires: true });
+
 const http = withWorld(async world => {
   const grant = managed(world, ownerFor("limited"), "limited");
   await begin(world, [grant.owner]);
@@ -367,6 +417,7 @@ const http = withWorld(async world => {
       await assertHttp(await routes.post({ ...request, actorToken: "wrong" }, path), 401);
     }
     await intent.commit();
+    await delay(2_000);
     for (let i = 0; i < 29; i++) await assertHttp(await routes.post({ owner: grant.owner, actor: grant.actor, actorToken: grant.actorToken }), 401, /isn't a member/);
     await assertHttp(await routes.post({ owner: grant.owner, actor: grant.actor, actorToken: grant.actorToken }), 429);
   });
@@ -437,39 +488,123 @@ const callout = withWorld(async world => {
   assert.equal((await root(world, humanGrant.owner, humanGrant.actor)).state, "active");
 });
 
-const brokerCallout = withWorld(async world => {
-  const account = world.account, grant = human(world, "connect"), other = human(world, "control");
-  await begin(world, [grant.owner, other.owner]);
-  const issuer = createUserTokenIssuer({ issuer: "policy-release-callout", key: await generateSigningKey() });
-  const credentialId = await world.plane.mintConnectCredential(grant);
-  const bearer = await issuer.issue({ ...grant, space: account.space, credentialId });
+export async function withBrokerCallout(world: ReleaseWorld, run: (callout: {
+  issue: (grant: Pick<Human, "owner" | "actor" | "lifecycleUid" | "scope">, credentialId: string) => Promise<string>;
+  expired: (grant: Pick<Human, "owner" | "actor">) => Promise<string>;
+  dial: (bearer: string) => ReturnType<typeof connect>;
+  logs: string[];
+}) => Promise<void>, { actorPerMinute = 2, ownerPerMinute = 8, responseDeadlineMs, permissionsFor }: {
+  actorPerMinute?: number; ownerPerMinute?: number; responseDeadlineMs?: number; permissionsFor?: StartAuthCalloutOpts["permissionsFor"];
+} = {}) {
+  const { account } = world;
+  const key = await generateSigningKey(), issuer = createUserTokenIssuer({ issuer: "policy-release-callout", key });
   const material = await loadCalloutAuth(account.store, account.space);
   assert(material);
   const nc = await connect({ servers: world.broker.servers, authenticator: credsAuthenticator(new TextEncoder().encode(material.calloutCreds)) });
-  const limiter = new ConnectLimiter({ actorPerMinute: 2, ownerPerMinute: 2 }), logs: string[] = [];
+  const limiter = new ConnectLimiter({ actorPerMinute, ownerPerMinute }), logs: string[] = [];
+  const clients = new Set<Awaited<ReturnType<typeof connect>>>();
   const callout = startAuthCallout(nc as never, { space: account.space, xkeySeed: material.xkey.seed,
     authAccount: { pub: material.account.pub, signingSeed: material.account.signingSeed },
     dataAccount: { pub: account.accountPublicKey, signingSeed: account.auth.account.signingSeed! }, token: { issuer: issuer.issuer, key: issuer.localKeySet() },
-    authorizeActor: world.plane.authorizeConnect, recordIssuance: world.plane.recordIssuance, connectLimiter: limiter,
-    permissionsFor: (_token, nonce) => ({ pub: { allow: [`_INBOX_${nonce}.>`] }, sub: { allow: [`_INBOX_${nonce}.>`] } }), log: line => logs.push(line),
+    authorizeActor: world.plane.authorizeConnect, recordIssuance: world.plane.recordIssuance, connectLimiter: limiter, limits: { responseDeadlineMs },
+    permissionsFor: permissionsFor ?? ((_token, nonce) => ({ pub: { allow: [`_INBOX_${nonce}.>`] }, sub: { allow: [`_INBOX_${nonce}.>`] } })), log: line => logs.push(line),
   });
   try {
     await nc.flush();
     const { standaloneConnectOpts } = await import("@cotal-ai/core");
-    const dial = () => connect({ servers: world.broker.servers, ...standaloneConnectOpts({ bearer, sentinelCreds: account.sentinelCreds, tls: false }), reconnect: false });
-    const end = await openEnd(world, grant.owner, 920);
-    for (let i = 0; i < 2; i++) await assert.rejects(dial(), /authorization/i);
-    assert.equal(logs.filter(line => line.includes("FENCED retry-after 2s:")).length, 2);
-    await end.drop();
-    const passed = await dial(); await passed.close();
-    assert.equal((await root(world, grant.owner, grant.actor)).state, "active");
+    const expired = ({ owner, actor }: Pick<Human, "owner" | "actor">) => {
+      const exp = Math.floor(Date.now() / 1000) - CLOCK_TOLERANCE_SEC - 1;
+      return new SignJWT({ ver: USER_TOKEN_VER, act: { owner, actor } }).setProtectedHeader({ alg: "EdDSA", kid: key.kid })
+        .setSubject(owner).setAudience(account.space).setIssuer(issuer.issuer).setIssuedAt(exp - 60).setNotBefore(exp - 60).setExpirationTime(exp).sign(key.privateKey);
+    };
+    await run({ logs, expired, issue: (grant, credentialId) => issuer.issue({ ...grant, space: account.space, credentialId }),
+      async dial(bearer) {
+        const client = await connect({ servers: world.broker.servers,
+          ...standaloneConnectOpts({ bearer, sentinelCreds: account.sentinelCreds, tls: false }), reconnect: false });
+        clients.add(client);
+        void client.closed().then(() => clients.delete(client));
+        return client;
+      } });
+  } finally {
+    await Promise.all([...clients].map(client => client.close()));
+    await callout.drain();
+    await nc.close();
+  }
+}
 
+const brokerLateCheck = withWorld(async world => {
+  const grant = human(world, "released-before-intent"), other = human(world, "late-control");
+  await begin(world, [grant.owner, other.owner]);
+  await withBrokerCallout(world, async ({ dial, issue, logs }) => {
+    const bearer = await issue(grant, await world.plane.mintConnectCredential(grant));
+    const control = await issue(other, await world.plane.mintConnectCredential(other));
+    world.checks.length = 0;
+    world.hold.beforeRelease = async subject => {
+      if (subject.owner !== grant.owner) return;
+      assert.deepEqual(world.checks, [["admit", person(grant.owner)], ["release", person(grant.owner)]]);
+      await openEnd(world, grant.owner, 919);
+    };
+    const before = await authImage(world);
+    await assert.rejects(dial(bearer), /authorization/i);
+    assert.equal(logs.filter(line => line.includes("FENCED retry-after 2s:")).length, 1);
+    assert((await authImage(world)).last > before.last);
+    const passed = await dial(control);
+    try { await passed.flush(); } finally { await passed.close(); }
+    assert.equal(logs.filter(line => line.includes("outcome=minted")).length, 1);
+  });
+});
+
+const brokerCooldown = withWorld(async world => {
+  const sibling = human(world, "connect", "sibling"), starter = human(world, "connect-starter");
+  const grant = managed(world, sibling.owner, "connect", `${starter.owner}.${starter.actor}`);
+  await begin(world, [grant.owner, starter.owner]);
+  await withBrokerCallout(world, async ({ dial, expired, issue, logs }) => {
+    assert.deepEqual(grant.stored.startChain, [entity(starter.owner)]);
+    const bearer = await issue({ ...grant, scope: grant.stored.scope }, await world.plane.mintConnectCredential(grant));
+    const siblingBearer = await issue(sibling, await world.plane.mintConnectCredential(sibling));
+    const control = await dial(bearer); await control.close();
+    const stale = await expired(grant);
+    const staleReason = async () => {
+      await assert.rejects(dial(stale), /authorization/i);
+      return logs.at(-1)?.split(" reason=").at(-1);
+    };
+    const expiredCopy = await staleReason();
+    assert.match(expiredCopy ?? "", /exp.*claim timestamp check failed/);
+    await withHttp(world, async routes => {
+      const request = { owner: grant.owner, actor: grant.actor, actorToken: grant.actorToken };
+      const wrong = { ...request, actorToken: "wrong" };
+      const wrongCopy = await assertHttp(await routes.post(wrong), 401, /unknown agent or wrong secret/);
+      const end = await openEnd(world, starter.owner, 920);
+      await assertHttp(await routes.post(request), 503);
+      assert.deepEqual(await assertHttp(await routes.post(wrong), 401), wrongCopy);
+      const first = world.documentReads(), started = Date.now();
+      for (let i = 0; i < 200; i++) {
+        await assert.rejects(dial(bearer), /authorization/i);
+        if (i === 0) assert.equal(await staleReason(), expiredCopy);
+      }
+      const reads = world.documentReads() - first;
+      assert.equal(logs.filter(line => line.includes("FENCED retry-after 2s:")).length, 200);
+      assert(reads >= 1 && reads <= 1 + Math.floor((Date.now() - started) / 2_000), `${reads} policy reads for 200 connects`);
+      const siblingConnected = await dial(siblingBearer);
+      try { await siblingConnected.flush(); } finally { await siblingConnected.close(); }
+      await end.drop();
+    });
+    await delay(2_000);
+    const passed = await dial(bearer); await passed.close();
+    assert.equal((await root(world, grant.owner, grant.actor)).state, "active");
+  }, { actorPerMinute: 4 });
+});
+
+const brokerCallout = withWorld(async world => {
+  const other = human(world, "control");
+  await begin(world, [other.owner]);
+  await withBrokerCallout(world, async ({ dial, issue, logs }) => {
     const helper = managed(world, other.owner, "stoptest");
     const id = await world.plane.mintConnectCredential(helper);
-    const oldBearer = await issuer.issue({ owner: helper.owner, actor: helper.actor, space: account.space, lifecycleUid: helper.lifecycleUid, credentialId: id });
-    const old: ValidatedUserToken = { owner: helper.owner, space: account.space, exp: Math.floor(Date.now() / 1000) + 60, ver: 1,
+    const oldBearer = await issue({ ...helper, scope: helper.stored.scope }, id);
+    const old: ValidatedUserToken = { owner: helper.owner, space: world.account.space, exp: Math.floor(Date.now() / 1000) + 60, ver: 1,
       scope: [], credentialId: id, act: { owner: helper.owner, actor: helper.actor, scope: [], lifecycleUid: helper.lifecycleUid, credentialId: id } };
-    const legacy = ledgerAuthorizeConnect(account.stateDir, world.plane.links);
+    const dir = world.account.stateDir, legacy = ledgerAuthorizeConnect(dir, world.plane.links);
     const ordinary = async (re: RegExp) => {
       let expected: string | undefined;
       await assert.rejects(legacy(old), error => error instanceof Error && (expected = error.message, re.test(error.message)));
@@ -477,21 +612,20 @@ const brokerCallout = withWorld(async world => {
     };
     const removal = await openEnd(world, other.owner, 921);
     await assert.rejects(world.plane.authorizeConnect(old), IssuanceFenced);
-    narrowManagedActor(account.stateDir, helper, helper.stored, { allowSubscribe: [] });
-    assert.deepEqual(findManagedActor(account.stateDir, helper.owner, helper.actor)?.allowSubscribe, []);
-    assert(revokeManagedActor(account.stateDir, helper.owner, helper.actor));
-    assert.equal(findManagedActor(account.stateDir, helper.owner, helper.actor), undefined);
+    narrowManagedActor(dir, helper, helper.stored, { allowSubscribe: [] });
+    assert.deepEqual(findManagedActor(dir, helper.owner, helper.actor)?.allowSubscribe, []);
+    assert(revokeManagedActor(dir, helper.owner, helper.actor));
+    assert.equal(findManagedActor(dir, helper.owner, helper.actor), undefined);
     await ordinary(/not.*granted/);
     assert.equal((await world.plane.retireManagedLifecycle(helper)).retired, true);
     assert.equal((await readLifecycleHeadForOperation(world.registry, helper.owner, helper.actor))?.mapping.state, "retired");
     managed(world, helper.owner, helper.actor);
     await ordinary(/not the actor's current incarnation/);
-    const dialOld = () => connect({ servers: world.broker.servers, ...standaloneConnectOpts({ bearer: oldBearer, sentinelCreds: account.sentinelCreds, tls: false }), reconnect: false });
-    for (let i = 0; i < 3; i++) await assert.rejects(dialOld(), /authorization/i);
+    for (let i = 0; i < 3; i++) await assert.rejects(dial(oldBearer), /authorization/i);
     assert(logs.some(line => line.includes("RATE_LIMITED") && line.includes("stoptest")));
     assert.equal(logs.filter(line => line.includes("stoptest") && line.includes("current incarnation")).length, 2);
     await removal.drop();
-  } finally { await callout.drain(); await nc.close(); }
+  });
 }, { retires: true });
 
 const managedAdmission = withWorld(async world => {
@@ -620,9 +754,48 @@ const replica = withWorld(async world => {
     const pass = await dial(controlToken);
     await pass.close();
     await end.drop();
+    await delay(2_000);
     const again = await dial(blockedToken);
     await again.close();
   } finally { await lane.close(); }
+});
+
+const besideWrites = withWorld(async world => {
+  const grant = human(world, "reader"), other = human(world, "unrelated");
+  await begin(world, [grant.owner, other.owner]);
+  const { log } = world.observer, { manager } = log, { streams } = manager, { witness } = world.tagged.placementAuthority;
+  // An unrelated change is written inside a read of the log: after its first look and before its first record.
+  let looks = 0, writes = 0, first = false, writing = false, n = 700;
+  const info: typeof streams.info = name => { if (!writing) first = true; return streams.info(name); };
+  const getMessage: typeof streams.getMessage = async (name, query) => {
+    if (!writing && first && name === log.stream) {
+      first = false; looks++;
+      if (writes > 0) {
+        writes--; writing = true;
+        try { await (await openEnd(world, other.owner, n++)).drop(); } finally { writing = false; }
+      }
+    }
+    return streams.getMessage(name, query);
+  };
+  log.manager = Object.create(manager, { streams: { value: Object.create(streams, { info: { value: info }, getMessage: { value: getMessage } }) } });
+  try {
+    writes = 2;
+    assert(await world.plane.mintConnectCredential(grant));
+    assert.equal(writes, 0);
+    assert(looks >= 4, "two reads were repeated");
+    // A log that moves under every look is not read for ever.
+    looks = 0; writes = 9;
+    await assert.rejects(world.live.release(person(grant.owner)), IssuanceFenced);
+    assert.deepEqual([looks, writes], [8, 1]);
+    // Any other reason is not read again.
+    looks = 0; writes = 0; witness.refuseReads = true;
+    try { await assert.rejects(world.live.release(person(grant.owner)), IssuanceFenced); } finally { witness.refuseReads = false; }
+    assert.equal(looks, 1);
+    await world.live.release(person(grant.owner));
+    looks = 0; world.tagged.placementAuthority.advanceEpoch();
+    await assert.rejects(world.live.release(person(grant.owner)), IssuanceFenced);
+    assert.equal(looks, 0);
+  } finally { log.manager = manager; }
 });
 
 export const policyReleaseCells: readonly [string, ReleaseCell][] = [
@@ -636,14 +809,19 @@ export const policyReleaseCells: readonly [string, ReleaseCell][] = [
   ["8: missing starter chains yield the refusal appropriate to the head", missingChain],
   ["9: outside-reach issuance remains visible unless the plan alters its owner", outsideReach],
   ["10: unreadable documents and an unavailable read release and revoke nothing", unreadable],
+  ["a sign-in goes through while an unrelated change is written, and only a moved log is read again", besideWrites],
   ["11: a late refusal finds a committed renewal audit and revokes the replacement", renewal],
   ["12: chat rolls back a refusal and a fenced holder resumes the same session", chat],
   ["12: chat on a virgin parent checks both roots and rolls back only the reservation", chatWithNewParent],
+  ["damaged membership fences while an ended one refuses", damagedMembership],
+  ["chat checks again after the footprint; an end rolls back and a fence lets the holder resume", chatAfterFootprint],
   ["13: both HTTP faces give retry metadata without spending the refusal budget", http],
   ["14: concurrent exchanges cannot release a root across an end", concurrent],
   ["15: request and byte cost at one and one hundred members", cost],
   ["callout: all ordinary views reach the admission check; late refusal keeps the prior root", callout],
-  ["callout: a signed fence returns both connects and allows a retry", brokerCallout],
+  ["callout: stopped and old bearers keep their ordinary refusals and spend connects", brokerCallout],
+  ["callout: an intent between admission and release refuses an already issued bearer", brokerLateCheck],
+  ["callout: 200 fenced connects read policy at most once per cooldown without holding a sibling", brokerCooldown],
   ["replica: the same policy seam fences one owner and leaves another connecting", replica],
   ["17: native service custody skips the ordinary policy even when it refuses everyone", withWorld(checkServiceCustody)],
   ["18: managed-admission refusals add nothing to the observed note; a stale note grants no access", managedAdmission],

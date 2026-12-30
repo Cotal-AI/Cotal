@@ -268,7 +268,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       const grant = await ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken, readRouting);
       if (typeof grant.lifecycleUid !== "string" || !grant.lifecycleUid)
         throw new Error(`actor "${actor}" has no lifecycleUid on its ledger row - respawn it (bearers are lifecycle-bound from v0.4)`);
-      ctx.connectLimiter.check({ owner, actor });
+      ctx.connectLimiter.checkVerified({ owner, actor });
       let selectedManagerInstanceId: string | undefined;
       if (view === "manager-caller") {
         selectedManagerInstanceId = await selectExchangeManagerInstance(
@@ -286,7 +286,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       // Credential-BIND the bearer (SPEC 13.1, R1): the incarnation's live root credential is
       // ensured (minted release-last on first exchange) BEFORE the bearer bytes are signed,
       // and rides act.credentialId — the connect arm requires it against the LIVE cred row.
-      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid });
+      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid }).catch(error => ctx.connectLimiter.rememberFence({ owner, actor }, error));
       const token = await ctx.issuer.issue({
         owner,
         space: ctx.space,

@@ -23,6 +23,10 @@ export class ChannelTagStoreUnavailable extends Error {
     this.name = "ChannelTagStoreUnavailable";
   }
 }
+/** Another record landed while the log was read. The log is whole: read it again. */
+export class ChannelTagLogMoved extends ChannelTagStoreUnavailable {
+  constructor() { super("the log moved during the read"); }
+}
 
 function requestLogCoordinates(space: string) {
   const bucket = `cotal_tag_operations_${space}`;
@@ -277,6 +281,10 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   if (!finite(first_seq) || !finite(last_seq) || messages < 1 || messages > bound.limits.maxMessages || first_seq > last_seq) {
     throw new ChannelTagStoreUnavailable("incomplete retained history");
   }
+  const moved = async () => {
+    const { state } = await inspectRequestLog(bound);
+    return state.first_seq !== first_seq || state.last_seq !== last_seq || state.messages !== messages || state.bytes !== bytes;
+  };
   let history: RequestLogHistory | undefined, readableStart = -1;
   try {
     const retained: StoredMsg[] = [];
@@ -301,14 +309,19 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
     for (const message of retained.slice(1)) {
       decodeMessage(bound, history, message);
     }
-  } catch (cause) { throw new ChannelTagStoreUnavailable("invalid retained history transition", cause); }
-  const latest = await inspectRequestLog(bound);
+  } catch (cause) {
+    if (await moved()) throw new ChannelTagLogMoved();
+    throw new ChannelTagStoreUnavailable("invalid retained history transition", cause);
+  }
+  if (await moved()) throw new ChannelTagLogMoved();
   logTime(bound);
-  if (!history || latest.state.first_seq !== first_seq || latest.state.messages !== messages || latest.state.last_seq !== last_seq
-    || latest.state.bytes !== bytes
-    || first_seq === readableStart && (history.spent !== bytes || history.retained !== messages)
+  if (!history || first_seq === readableStart && (history.spent !== bytes || history.retained !== messages)
     || first_seq < readableStart && (messages <= history.retained || bytes <= history.spent || messages > last_seq - first_seq + 1)
-    || !bound.proofs.witness.check(history.points, bound.epoch)) throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
+    || !bound.proofs.witness.check(history.points, bound.epoch)) {
+    // The witness also refuses while a record it knows of is on its way to the log.
+    if (await moved()) throw new ChannelTagLogMoved();
+    throw new ChannelTagStoreUnavailable("checkpoint cannot prove current history through possible suffix");
+  }
   history.spent = bytes;
   history.retained = messages;
   return history;

@@ -44,16 +44,17 @@ async function openReleaseWorld(broker: HostedAuthFixture, account: HostedAuthAc
   assert.notEqual(tagged.inspector.nc, tagged.writer.nc);
   const registry = await openLifecycleRegistry(tagged.inspector.nc, account.space);
   let documentReads = 0;
+  const hold: { beforeRelease?: (subject: ReleaseSubject) => Promise<void>; afterRelease?: (subject: ReleaseSubject) => Promise<void>;
+    afterAdmit?: (subject: ReleaseSubject) => Promise<void> } = {};
   const counted = { ...world.observer, policy: { ...world.observer.policy, readDocuments: (names: readonly string[]) => {
     documentReads++;
     return world.observer.policy.readDocuments(names);
   } } };
   const live = policyRelease({ store: counted, registry, dir: account.stateDir });
   const checks: ["admit" | "release", ReleaseSubject][] = [];
-  const hold: { beforeRelease?: (subject: ReleaseSubject) => Promise<void>; afterAdmit?: (subject: ReleaseSubject) => Promise<void> } = {};
   const policy: ReleasePolicy = {
     admit: async subject => { checks.push(["admit", subject]); await live.admit(subject); await hold.afterAdmit?.(subject); },
-    release: async subject => { checks.push(["release", subject]); await hold.beforeRelease?.(subject); await live.release(subject); },
+    release: async subject => { checks.push(["release", subject]); await hold.beforeRelease?.(subject); await live.release(subject); await hold.afterRelease?.(subject); },
   };
   const plane = await openAuthAuthorityPlaneWithCustody({ server: broker.servers, space: account.space, dir: account.stateDir,
     identityRoot: account.stateDir, identityStore: account.store, dataAccount: { pub: account.accountPublicKey, signingSeed: account.auth.account.signingSeed! },
@@ -62,11 +63,12 @@ async function openReleaseWorld(broker: HostedAuthFixture, account: HostedAuthAc
 }
 
 /** With `retires` the stock delivery service runs beside the plane: a lifecycle retires only after it has verified that no connection is left. */
-export function withWorld(run: (world: ReleaseWorld) => Promise<void>, { inject = true, retires = false } = {}): ReleaseCell {
+export function withWorld(run: (world: ReleaseWorld) => Promise<void>, { inject = true, retires = false, pluginChannels = false } = {}): ReleaseCell {
   return async (broker, account) => {
     const tagged = await fixture(broker, account, { maxRetainedMessages: 128 });
     try {
-      await setupSpaceStreams({ space: account.space, servers: broker.servers, creds: await mintCreds(account.auth, newIdentity(), "provisioner") });
+      await setupSpaceStreams({ space: account.space, servers: broker.servers, pluginChannels,
+        creds: await mintCreds(account.auth, newIdentity(), "provisioner", { pluginChannelsEnabled: pluginChannels }) });
       const rail = retires ? await startEvictionRail(account, broker.servers) : undefined;
       try {
         const world = await openReleaseWorld(broker, account, tagged, inject);
@@ -116,8 +118,9 @@ export async function openEnd(world: ReleaseWorld, owner: string, n: number, alt
     plan: name,
     changeId,
     drop: () => write(world, head => dropAttempt(head, { changeId, attempt })),
-    commit: (open?: true) => write(world, (head, docs) => commitMembershipEnd(head, docs, { changeId, attempt, altered, unresolved, open,
-      inputs, decisions: [], obligations: [], at: logTime(world.store.log), token: world.change.nextToken() }), head => commitMembershipEndDocuments(head, changeId)),
+    commit: (open?: true, obligations: Parameters<typeof commitMembershipEnd>[2]["obligations"] = []) => write(world,
+      (head, docs) => commitMembershipEnd(head, docs, { changeId, attempt, altered, unresolved, open,
+        inputs, decisions: [], obligations, at: logTime(world.store.log), token: world.change.nextToken() }), head => commitMembershipEndDocuments(head, changeId)),
   };
 }
 
@@ -159,10 +162,11 @@ async function httpRoutes(world: ReleaseWorld) {
   const signing = await generateSigningKey(), issuer = createUserTokenIssuer({ issuer: "policy-release-smoke", key: signing });
   const idp = { issuer: idpIssuer, audience, key: createLocalJWKSet({ keys: [signing.publicJwk] }) };
   const authorizeActor = ledgerAuthorizeGrant(dir), mintConnectCredential = world.plane.mintConnectCredential;
-  const bridge = createIdpBridge({ idp, space, spaceSecret: ownerSecret, issuer, authorizeActor, mintConnectCredential, dmReaderAudience: dmAudience });
+  const connectLimiter = new ConnectLimiter();
+  const bridge = createIdpBridge({ idp, space, spaceSecret: ownerSecret, issuer, authorizeActor, mintConnectCredential, dmReaderAudience: dmAudience, connectLimiter });
   const instanceId = mintLifecycleUid();
   const ctx = { ...world.plane, bridge, bridgeIdp: idp, ownerSecret, authorizeActor, issuer, dir, space, mintConnectCredential,
-    failures: [], badCaps: [], cap: capability, connectLimiter: new ConnectLimiter(),
+    failures: [], badCaps: [], cap: capability, connectLimiter,
     selectManagerInstance: async () => instanceId,
     verifySession: async () => ({ endpoint: "smoke", sessionId: "s".repeat(22), epoch: 1, instanceId, exp: Math.floor(Date.now() / 1000) + 60 }),
   } as unknown as HandlerCtx;

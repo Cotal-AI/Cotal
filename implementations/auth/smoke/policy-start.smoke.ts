@@ -16,7 +16,7 @@ try {
     }
   }
   const total = suite.passed() + suite.failed();
-  if (total !== 20) suite.check(`cell count: ran ${total}, expected 20`, false);
+  if (total !== 21) suite.check(`cell count: ran ${total}, expected 21`, false);
 } finally {
   await broker.close();
   suite.finish();

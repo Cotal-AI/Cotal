@@ -86,7 +86,7 @@ const tableOf = (...pairs: [string, unknown][]): Record<string, unknown> => Obje
 /** The entry of a committed change whose document leaves one obligation open: the principal's enforcement record on that lifecycle. */
 function openRecord(n: number, principal: PolicyEntity): [string, unknown] {
   const id = hex(n), encoded = encodePolicyChangeDocument({ v: 1, space, incarnation: INCARNATION, changeId: id, kind: "cut", base: "5", revision: "6", at: 1_700_000_000_002, affected: 1,
-    obligations: [{ id: `${id}.${hex(3)}.1`, principal, lifecycle: lifecycle(n), superseded: [`sha256-${hex(n, 64)}`], replace: true, readSteps: false, from: "commit", mark: { state: "open" } }],
+    obligations: [{ id: `${id}.${hex(3)}.1`, principal, lifecycle: lifecycle(n), superseded: [hex(n)], replace: true, readSteps: false, from: "commit", mark: { state: "open" } }],
     decisions: [], decisionsServed: true, unresolved: [], waits: { records: [], unresolved: [] } }, nextToken());
   documents[encoded.name] = encoded.bytes;
   return [changeKey(id), { kind: "cut", revision: "6", document: encoded.locator, open: true }];
@@ -152,7 +152,7 @@ const unresolvedEnd = (n: number, ...names: PolicyEntity[]): RegistrationHead =>
 const resolvedOn = (head: RegistrationHead, endId: string, result: EndResult): RegistrationHead => landed(extendEnd(head, documents, { changeId: endId, token: nextToken(), results: [result] }));
 const unchangedResult = (principal: PolicyEntity): EndResult => ({ principal, kind: "unchanged" });
 const narrowedResult = (principal: PolicyEntity): EndResult => ({ principal, kind: "obligations",
-  obligations: [{ principal, lifecycle: lifecycle(90), superseded: [`sha256-${hex(90, 64)}`], replace: false, readSteps: true }] });
+  obligations: [{ principal, lifecycle: lifecycle(90), superseded: [hex(90)], replace: false, readSteps: true }] });
 function byReach(head: RegistrationHead, subject: FenceSubject): Extract<FenceRead, { answer: "unfenced-by-reach" }> {
   const read = fenceRead(head, subject);
   if (read.answer !== "unfenced-by-reach") throw new Error(`expected unfenced-by-reach, got ${read.answer}`);
