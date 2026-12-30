@@ -122,7 +122,7 @@ export function noMoveLines(manager: StayingManager, right: Exclude<MoveRight, "
   if (right === "unknown") return [`${stay} It did not answer when the update asked whether it may move it, so the update changed nothing there. Run \`cotal update\` again.`];
   return [
     `${stay} Moving it needs the \`admin\` scope in this space, which your grant does not have. Its agents keep working${startsAgents ? "" : ", but no new agent can start there until it restarts"}.`,
-    "To finish the update, add `admin` to the `--scope` of your grant with `cotal auth grant`, then run `cotal update` again.",
+    "To finish the update, whoever runs this space stores your grant again with `cotal auth grant` and `admin` added to its `--scope`. That replaces the whole grant, so they name its other fields as `cotal auth grants` shows them. Then run `cotal update` again.",
     `To restart it instead, which ends its agents: ${restartStep(manager, manager.stack)}`,
   ];
 }

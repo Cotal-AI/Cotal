@@ -9317,6 +9317,13 @@
     {
       "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
       "kind": "derived-output",
+      "anchor": "noMoveLines(staying, right, !rest)",
+      "class": "non-render/control",
+      "rationale": "Says why a Manager stays on its version: the sign-in may not move it, or the Manager did not answer. No agent and no peer status is named."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
       "anchor": "restForMove(cut(agents.ended), staying, agents, askerOver(manager, controlTarget), out)",
       "class": "non-render/control",
       "rationale": "Passes the Manager and its listed agents to the step that puts them to sleep; no peer status is rendered."

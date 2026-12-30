@@ -439,7 +439,7 @@ try {
     const staying: StayingManager = { ...at, oldVersion: "0.253.0", stack: "recorded", localKey: false, packaged: false };
     const denied = noMoveLines(staying, "denied", false);
     assert.match(denied[0]!, /^The agent host for lab stays on 0\.253\.0\. Moving it needs the `admin` scope in this space, which your grant does not have\./);
-    assert.match(denied[1]!, /`cotal auth grant`, then run `cotal update` again\.$/);
+    assert.match(denied[1]!, /`admin` added to its `--scope`\. That replaces the whole grant, .* Then run `cotal update` again\.$/);
     assert.deepEqual(noMoveLines(staying, "unknown", false), ["The agent host for lab stays on 0.253.0. It did not answer when the update asked whether it may move it, so the update changed nothing there. Run `cotal update` again."]);
     check("a missing scope and a check without an answer read differently");
   }
