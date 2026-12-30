@@ -92,7 +92,8 @@ See [Launch agents from the CLI](launch-agents.mdx) for persona and manager sele
 On Linux and macOS, use `cotal sleep <name>` and `cotal wake <name>` on a managed Jcode seat in an
 authenticated space. Wake reopens the same saved conversation. If Jcode cannot reopen it, the seat
 stays asleep. Sleep closes the seat's Jcode terminal, and wake opens it again. Text typed there and
-not sent is lost. A seat with an active turn or waiting messages refuses ordinary sleep.
+not sent is lost. A seat with an active turn, or with a message that is about to start one, refuses
+ordinary sleep.
 See [Put an agent to sleep](cli-agents.mdx#sleep-and-wake) for the runtime and authority requirements.
 
 ### Choose a model

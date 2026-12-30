@@ -48,7 +48,8 @@ export function jcodeHostControl(agent: MeshAgent, state: HostTurnState, home: s
     if (!state.initialized || !state.client || !state.sessionId) return "the Jcode session is not ready";
     if (!checkpoint) return "this Jcode launch has no managed session record";
     if (state.turnActive || state.hostRun) return "a Jcode turn is running";
-    if (state.pendingKickoff !== undefined || state.pendingMentionWake || agent.inboxCount() > 0 || agent.queuedCommands > 0 || state.reservedIds.size > 0 || state.surfacedIds.length > 0)
+    // A message that only waits to be read starts no turn, so it holds no sleep.
+    if (state.pendingKickoff !== undefined || state.pendingMentionWake || agent.inboxCount("automatic") > 0 || agent.queuedCommands > 0 || state.reservedIds.size > 0 || state.surfacedIds.length > 0)
       return "a message or command is waiting to be delivered";
     const workflow = agent.quiesceTurnRefusalReason();
     if (workflow) return workflow;

@@ -81,10 +81,10 @@ async function ready(seat: Seat): Promise<string> {
   return waitFor("authenticated session proof", async () => (await control(seat.control, "session").catch(() => undefined))?.sessionId, seat);
 }
 
-async function idle(seat: Seat, expectEmptyInbox = false): Promise<Reply> {
+async function idle(seat: Seat): Promise<Reply> {
   return waitFor("idle quiesce", async () => {
     const answer = await control(seat.control, "quiesce");
-    return answer.ok || (expectEmptyInbox && answer.reason?.includes("waiting to be delivered")) ? answer : undefined;
+    return answer.ok ? answer : undefined;
   }, seat);
 }
 
@@ -101,13 +101,13 @@ const framesFor = (seat: Seat, text: string) => seat.requests().filter((frame) =
 const checkpointIs = (seat: Seat, sessionId: string, status: "running" | "quit") =>
   readFileSync(seat.state, "utf8") === `${JSON.stringify({ version: 1, sessionId, status })}\n`;
 
-async function bufferedQuietMessage(seat: Seat, text: string): Promise<Reply> {
+/** Post on the quiet channel, give the post time to arrive, and ask the seat to sleep. */
+async function sleepBesideQuietMessage(seat: Seat, text: string): Promise<Reply> {
   await sender.multicast(text, { channel: "quiet" });
-  return waitFor("the quiet message to reach the inbox", async () => {
-    const answer = await control(seat.control, "quiesce");
-    if (answer.ok) await control(seat.control, "unquiesce");
-    return !answer.ok && answer.reason?.includes("waiting to be delivered") ? answer : undefined;
-  }, seat);
+  await sleep(700);
+  const answer = await control(seat.control, "quiesce");
+  if (answer.ok) assert((await control(seat.control, "unquiesce")).ok);
+  return answer;
 }
 
 async function freshAndQuiesce(): Promise<string> {
@@ -135,8 +135,8 @@ async function freshAndQuiesce(): Promise<string> {
   check("unquiesce releases delivery", (await control(seat.control, "unquiesce")).ok);
   await waitFor("the held message to finish", () => seat.rows().find((row) => row.ev === "turn_done_emitted" && row.content?.includes("hold-behind-quiesce")), seat);
   check("the held message was sent once", framesFor(seat, "hold-behind-quiesce").length === 1);
-  await bufferedQuietMessage(seat, "quiet message waits for a pull");
-  check("quiesce refuses a buffered message even when it would not wake the seat", framesFor(seat, "quiet message waits").length === 0);
+  const beside = await sleepBesideQuietMessage(seat, "quiet message waits for a pull");
+  check("a message that only waits to be read holds no sleep and starts no turn", beside.ok && framesFor(seat, "quiet message waits").length === 0, beside);
   await stop(seat);
   check("an authenticated shutdown request records quit for the same session", checkpointIs(seat, sessionId, "quit"));
   return sessionId;
@@ -157,15 +157,12 @@ async function exactRelaunch(sessionId: string, mode: "continueSession" | "reope
     !requests().some((frame) => frame.req === "create_session" || frame.no_reply || frame.content?.includes("old kickoff") || frame.content?.includes("CONTINUATION_BRIEFING_MARKER")));
   check(`${mode} applies the launch model and variant before readiness`, seat.rows().some((row) =>
     row.ev === "turn_run" && row.content?.includes("Call the cotal_orientation") && row.model === base.model && row.effort === base.variant));
-  const quiesced = await idle(seat, true);
-  check(`${mode} can quiesce on the same subscription without the old buffered message`, quiesced.ok && quiesced.sessionId === sessionId, quiesced);
-  if (quiesced.ok) {
-    assert((await control(seat.control, "unquiesce")).ok);
-    // A new post proves the replacement really joined and buffers this channel as pull-only.
-    const pending = await bufferedQuietMessage(seat, `${mode} new quiet message`);
-    check(`${mode} still buffers new messages on the quiet subscription`, pending.reason?.includes("waiting to be delivered") === true &&
-      framesFor(seat, `${mode} new quiet message`).length === 0, pending);
-  }
+  const quiesced = await idle(seat);
+  check(`${mode} can quiesce on the same subscription`, quiesced.ok && quiesced.sessionId === sessionId, quiesced);
+  assert((await control(seat.control, "unquiesce")).ok);
+  const pending = await sleepBesideQuietMessage(seat, `${mode} new quiet message`);
+  check(`${mode} starts no turn for a new message on the quiet subscription`, pending.ok &&
+    framesFor(seat, `${mode} new quiet message`).length === 0, pending);
   await stop(seat);
 }
 

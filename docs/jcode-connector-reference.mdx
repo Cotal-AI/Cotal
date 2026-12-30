@@ -78,7 +78,8 @@ Jcode must list it in that seat's private home for the same working directory. A
 or mismatched session refuses the launch. The launch applies its model and reasoning effort without
 sending the briefing or first prompt again.
 
-Ordinary sleep requires an idle host with no pending deliveries or recovery. The terminal talks to
+Ordinary sleep requires an idle host with no recovery and no message that is about to start a turn.
+A message that only waits to be read, such as a post on a quiet channel, does not hold the sleep. The terminal talks to
 Jcode directly, so the host closes it first and then checks again that no turn runs. When that check
 refuses the sleep, or the Manager lifts the gate, the host opens the terminal again. After the host
 accepts quiesce, mesh deliveries cannot start a turn until the Manager lifts the gate.
