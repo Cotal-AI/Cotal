@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import type { Connector, EndpointReply, IssuedCaller, ResolvedService, RunListRow, RunStatusView, SpaceAuth } from "@cotal-ai/core";
+import type { Connector, EndpointReply, IssuedCaller, ResolvedService, RunListRow, RunStatusView, RunSubmissionView, SpaceAuth } from "@cotal-ai/core";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 
 const [, , mode, childSpace, childServers, childRoot] = process.argv;
@@ -24,7 +24,8 @@ const source = 'await checkpoint("hold", "Hold before starting the helper");\naw
 const input = { source, file: "admission-restart.cotal.js" };
 const commands = ["run-start", "run-start-keyed", "run-submission-status", "run-status", "run-ps", "run-resume"];
 const missingId = `run-${"0".repeat(32)}`;
-const incarnationRefusal = "run submission belongs to another caller generation or manager incarnation";
+const repeatRefusal = "an earlier epoch of this manager accepted this submission, and it is not started again; run-submission-status reads it";
+const unknownStart = "an earlier epoch of this manager accepted the submission; it is not known whether its run started or can still start";
 const callerDeadlineMs = 12_000;
 const core = await import("@cotal-ai/core");
 const { connect } = await import("@nats-io/transport-node");
@@ -311,11 +312,16 @@ async function parked(call: Call, runId: string, epoch: number): Promise<RunStat
 }
 
 async function control(call: Call, restart: () => Promise<Call>): Promise<void> {
-  const start = await call("run-start", input);
+  const id = core.mintLifecycleUid();
+  const start = await call("run-start-keyed", input, { id, deadlineMs: callerDeadlineMs });
   assert.equal(start.ok, true, JSON.stringify(start));
   const { runId } = start.data as { runId: string };
   const first = await parked(call, runId, 1);
-  const after = await parked(await restart(), runId, 2);
+  const successor = await restart();
+  const after = await parked(successor, runId, 2);
+  const read = await successor("run-submission-status", { submissionId: id });
+  const { state, runId: bound, reason } = read.data as RunSubmissionView;
+  assert.deepEqual({ state, bound, reason }, { state: "activated", bound: runId, reason: undefined }, JSON.stringify(read));
   const activations = after.journal.filter(row => row.kind === "activation");
   assert.deepEqual(first.journal.filter(row => row.kind === "activation").map(row => row.epoch), [1]);
   assert.deepEqual(activations.map(row => row.epoch), [1, 2]);
@@ -323,7 +329,7 @@ async function control(call: Call, restart: () => Promise<Call>): Promise<void> 
   assert.equal(after.status?.fencingToken, 2);
   assert.equal(new Set(activations.map(row => row.holder)).size, 2);
   assert.ok(!after.journal.some(row => row.kind === "step" && row.effect === "spawn"));
-  console.log("RUN_ADMISSION_RESTART control tookBack=true status=running epochs=1,2 fences=1,2 pending=checkpoint");
+  console.log("RUN_ADMISSION_RESTART control tookBack=true status=running epochs=1,2 fences=1,2 pending=checkpoint read=activated");
 }
 
 function agentActivity(root: string, relay: Awaited<ReturnType<typeof activationRelay>>): void {
@@ -383,14 +389,15 @@ async function cells(root: string, home: string, space: string, servers: string,
     const afterKeyed = await restart();
     const repeat = await afterKeyed("run-start-keyed", input, { id, deadlineMs: callerDeadlineMs });
     const read = await afterKeyed("run-submission-status", { submissionId: id });
-    for (const reply of [repeat, read]) {
-      assert.equal(reply.ok, false, JSON.stringify(reply));
-      assert.equal(reply.error?.code, "failed-precondition", JSON.stringify(reply));
-      assert.equal(reply.error?.message, incarnationRefusal);
-    }
+    assert.equal(repeat.ok, false, JSON.stringify(repeat));
+    assert.equal(repeat.error?.code, "failed-precondition", JSON.stringify(repeat));
+    assert.equal(repeat.error?.message, repeatRefusal);
+    const { fingerprint, callbackDeadline } = before.binding;
+    assert.deepEqual(read.data, { submissionId: id, state: "admitted", runId: keyed, fingerprint, callbackDeadline, instanceId,
+      processEpoch: current.epoch, reason: unknownStart }, JSON.stringify(read));
     assert.deepEqual(await submission(space, servers, auth, keyed, caller, id), before);
     await admissionOnly(keyed);
-    console.log("RUN_ADMISSION_RESTART keyed first=deadline-exceeded/unknown admission=present binding=unchanged repeat=failed-precondition read=failed-precondition journal=0");
+    console.log("RUN_ADMISSION_RESTART keyed first=deadline-exceeded/unknown admission=present binding=unchanged repeat=failed-precondition read=admitted reason=not-known journal=0");
 
     await control(afterKeyed, async () => { await hardStop(); return restart(); });
     await admissionOnly(plain);
