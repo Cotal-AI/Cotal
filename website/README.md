@@ -57,6 +57,22 @@ Open menu links to Markdown and AI applications using the public page URL.
 Reviewed pages use direct MDX. Project pages await their writing pass.
 The normative specification remains Markdown, and the MCP catalog is generated MDX.
 
+## Specification pages
+
+`/SPEC.md` stays one file. An agent reads a page in one piece and drops what does not
+fit, so the sync publishes it as one page per section (`scripts/split-spec.mjs`):
+
+- Each `##` section is a page at `/docs/spec-<heading>/`. A note in brackets at the end of
+  a heading, such as a version, is left out of the address.
+- A section over 90,000 characters publishes its `###` sections as pages of their own. Its
+  own page keeps the opening text and lists them.
+- A page that is still over the limit continues on numbered parts, cut between blocks.
+- `/docs/spec/` lists every page. Text above the first `##` heading appears there.
+
+Headings keep their text, so links keep working: a link to `SPEC.md#anchor` from any page
+goes to the section page that carries the heading. Renaming a heading changes its page
+address, as it already changes its anchor.
+
 The shared build package converts supported components to complete Markdown.
 Card links and descriptions, all tab alternatives, warnings, and code remain in
 the downloads. Unknown components and executable expressions fail the export.
