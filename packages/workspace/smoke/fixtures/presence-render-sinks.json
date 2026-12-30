@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1348,
+    "total": 1356,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1097
+    "non-render/control": 1105
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -889,13 +889,6 @@
       "kind": "status-token",
       "anchor": "\"offline\"",
       "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
-      "kind": "derived-output",
-      "anchor": "runningAgentsLines(staying, agents.running)",
-      "class": "non-render/control",
-      "rationale": "The update names the agents whose process runs, because they keep a Manager on its version. It says nothing about their work."
     },
     {
       "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
@@ -9295,10 +9288,73 @@
     },
     {
       "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
-      "kind": "derived-output",
-      "anchor": "buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch)",
+      "kind": "status-token",
+      "anchor": ";\n    if (rest.kind === \"asleep\") return undefined;\n    ",
       "class": "non-render/control",
-      "rationale": "Builds the live cutover's dependency bundle from the resolved Manager and control target; construction, not peer presence."
+      "rationale": "The outcome of putting a Manager's agents to sleep for its move; the token ends that step and is never rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "status-token",
+      "anchor": "eUid && seen.status === \"asleep\")?.sleep?.at;\n\n/** `cota",
+      "class": "non-render/control",
+      "rationale": "Finds the roster row of a sleeping agent by its lifecycle to read since when it sleeps; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "finishLaterLines(staying, agents.running)",
+      "class": "non-render/control",
+      "rationale": "The update names the agents whose process runs, because they keep a Manager on its version. It says nothing about their work."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "restForMove(cut(agents.ended), staying, agents, ask, out)",
+      "class": "non-render/control",
+      "rationale": "Passes the Manager and its listed agents to the step that puts them to sleep; no peer status is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": " =\n  | { readonly kind: \"asleep\" }\n  | { readonly kind: ",
+      "class": "non-render/control",
+      "rationale": "Names an outcome of the step that puts a Manager's agents to sleep; a type, not a rendered state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": "status }) => status === \"asleep\" && !record.agents.some(",
+      "class": "non-render/control",
+      "rationale": "Finds agents of a Manager's list that sleep already, to add them to the update's record; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": ");\n      return { kind: \"asleep\" };\n    }\n    const answ",
+      "class": "non-render/control",
+      "rationale": "The outcome that lets the Manager move, once none of its agents runs; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": "de<RestOutcome, { kind: \"asleep\" | \"older\" }>, record: R",
+      "class": "non-render/control",
+      "rationale": "Leaves out the outcomes that need no text; a type, not a rendered state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "status-token",
+      "anchor": "); }\n    if (status !== \"asleep\" && status !== \"waking\")",
+      "class": "non-render/control",
+      "rationale": "Drops an agent from the update's record when it is awake again; a comparison that renders nothing."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-rest.ts",
+      "kind": "derived-output",
+      "anchor": "waiting.splice(0, WAKES_AT_ONCE).map(wake)",
+      "class": "non-render/control",
+      "rationale": "Wakes the next few agents of the update's record; a request, not a rendered state."
     },
     {
       "path": "implementations/cli/src/seed/verify.ts",

@@ -8,7 +8,7 @@ import { legacyStayLine } from "./update-legacy-cutover.js";
 const SLEEP_SINCE = "0.239.0";
 const NAMED_AGENTS = 8;
 
-interface RunningAgent {
+export interface RunningAgent {
   readonly name: string;
   readonly connector: string;
   /** What the Manager runs it in: a terminal of its own (`pty`), tmux and so on. */
@@ -95,19 +95,34 @@ export function uncheckedAgentsLine(manager: StayingManager): string {
   return `${legacyStayLine(manager.space, manager.oldVersion)} The update could not check which agents are running on it, so it changed nothing there. Run \`cotal update\` again.`;
 }
 
-/** What a person reads when the Manager answered before the connectors were updated, and not after. */
-export function silentManagerLine(manager: LocalManager): string {
-  return `The agent host for ${manager.space} did not answer when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
+/** What a person reads when the Manager answered before the connectors were updated, and not after. `failure`
+ *  is why it could not even be asked, such as a sign-in that failed. */
+export function silentManagerLine(manager: LocalManager, failure?: string): string {
+  return `The agent host for ${manager.space} ${failure === undefined ? "did not answer" : `could not be asked (${failure})`} when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
+}
+
+/** The agents that run on the Manager, by name. */
+function runningOn(manager: StayingManager, running: readonly RunningAgent[]): string {
+  const more = running.length - NAMED_AGENTS;
+  const names = running.slice(0, NAMED_AGENTS).map(agent => agent.name).join(", ") + (more > 0 ? ` and ${more} more. \`cotal ps --space ${shellPath(manager.space)}\` lists them all` : "");
+  return `${legacyStayLine(manager.space, manager.oldVersion)} Agents are running on it: ${names}. They keep working`;
+}
+
+/** What a person reads after `cotal update --self`, which puts no agent to sleep. The Manager is not asked then
+ *  whether it could move: plain `cotal update` asks it, and prints the other steps where it can't. */
+export function finishLaterLines(manager: StayingManager, running: readonly RunningAgent[]): string[] {
+  return [
+    `${runningOn(manager, running)}.`,
+    `To finish the update, run \`cotal update --space ${shellPath(manager.space)}\`. It puts these agents to sleep, moves the agent host and wakes them in their conversations. Where it can't, it says why and what to do.`,
+  ];
 }
 
 /** What a person reads when agents are running on the Manager. */
 export function runningAgentsLines(manager: StayingManager, running: readonly RunningAgent[], platform: NodeJS.Platform = process.platform): string[] {
   const space = shellPath(manager.space);
-  const more = running.length - NAMED_AGENTS;
-  const names = running.slice(0, NAMED_AGENTS).map(agent => agent.name).join(", ") + (more > 0 ? ` and ${more} more. \`cotal ps --space ${space}\` lists them all` : "");
   const inFolder = `cd ${shellPath(manager.root)} && `;
   const end = restartStep(manager, manager.stack);
-  const stay = `${legacyStayLine(manager.space, manager.oldVersion)} Agents are running on it: ${names}. They keep working, but no new agent can start there until it restarts.`;
+  const stay = `${runningOn(manager, running)}, but no new agent can start there until it restarts.`;
   if (!canKeep(manager, running, platform)) return [stay, `To finish the update, restart it. This ends these agents: ${end}`];
   return [
     stay,

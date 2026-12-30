@@ -277,6 +277,12 @@ async function checkPreHoldGates(
   return undefined;
 }
 
+/** What speaks against the move before anything is held or stopped, or undefined when nothing does. */
+export async function cutoverRefusal(opts: LocalLegacyCutoverOptions): Promise<string | undefined> {
+  const refused = await checkPreHoldGates(opts, []);
+  return refused?.detail ?? refused?.reason;
+}
+
 async function holdAllSeatsWithinCap(
   opts: LocalLegacyCutoverOptions,
   holdLoop: BoundaryHoldHandle,
