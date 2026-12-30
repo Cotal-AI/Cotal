@@ -1005,6 +1005,32 @@ function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
   return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
 
+/** Put an agent to sleep while the installed connector has another version than this Manager, then wake it when the versions match again. */
+async function checkSleepAfterInstallation(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "sleep-after-installation", text = `a message for ${name}`;
+  writePersona(workspace, name);
+  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(started.ok, JSON.stringify(started));
+  const shows = (status: string) => until(() => peer.getRoster().find((row) => row.card.name === name && row.status === status));
+  assert.ok(await shows("idle"));
+  await sendPeerDm(peer, name, text);
+  assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await shows("idle"));
+  const loader = manager["resolveConnector"], differs = "smoke: the installed connector has another version";
+  manager["resolveConnector"] = async () => { throw new Error(differs); };
+  try {
+    const slept = await manager.sleep(name);
+    check("an agent can sleep after a new version was installed", slept.ok && Boolean(await shows("asleep")), slept);
+    const early = await manager.wake(name);
+    check("its wake waits for a Manager of the installed version", !early.ok && early.error?.includes(differs) === true && manager["sleepComponent"].asleep.has(name), early);
+    manager["resolveConnector"] = loader;
+    const woken = await manager.wake(name);
+    check("and then it wakes", woken.ok && Boolean(await shows("idle")), woken);
+  } finally {
+    manager["resolveConnector"] = loader;
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 /** Refuse a sleep after the agent paused for it, once while the agent can't be told to go on and once while it can. */
 async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
   const name = "sleep-refused-late", text = `a message after the refused sleep of ${name}`;
@@ -2581,6 +2607,7 @@ try {
 
     await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
     await checkRefusedSleep(mgr, peerA, staticWs);
+    await checkSleepAfterInstallation(mgr, peerA, staticWs);
     await checkTurnDuringSleep(mgr, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth);
     await checkKeeperFenceWords(mgr, peerA, staticWs,
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
