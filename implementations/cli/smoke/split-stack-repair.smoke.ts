@@ -14,6 +14,11 @@
  * same folder. The extension-pass checks prove the update reached the gate behind which the repair
  * runs. A line from the step itself proves the step ran.
  *
+ * The daemon a repair starts outlives the update that started it, so on Linux the cells read which
+ * temporary folder it was given. The repair cell's update has none set, and the daemon must have none.
+ * The locked cell's second update is given the private folder of another update, as an update started by
+ * `cotal update --self` is, and the daemon must get the folder around it.
+ *
  * Each cell stops the stack it started and proves it. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
  * name or an argument pattern, and ends every one that outlived `cotal down` by that exact recorded
@@ -29,7 +34,7 @@
  * Usage: pnpm smoke:split-stack-repair
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -219,6 +224,12 @@ function memberPid(ws: string, cotalHome: string, space: string): number | undef
   });
 }
 
+/** The temporary folders a running process was started with. Linux only. */
+function tempFolders(pid: number | undefined): string {
+  if (pid === undefined) return "no process";
+  return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter((row) => /^(TMPDIR|TMP|TEMP)=/.test(row)).join(" ");
+}
+
 /** The creation identity of the service instance the journal's delivery member names. */
 function memberIdentity(ws: string, cotalHome: string, space: string): ProcessIdentityRecord | undefined {
   return withCotalHome(cotalHome, () => {
@@ -287,7 +298,8 @@ interface ControllerStackFixture {
   /** The `up` the fixture started this stack with, flags included, for the cell that repeats it. */
   readonly upArgs: readonly string[];
   readonly cli: (args: readonly string[], timeoutMs?: number) => Promise<CliRun>;
-  readonly update: () => Promise<CliRun>;
+  /** `temp` is the update's TMPDIR. Without it the update has no temporary folder set. */
+  readonly update: (temp?: string) => Promise<CliRun>;
   /** Add this folder's recorded pids to the set the teardown proves gone. A `down` that works
    *  removes the records with them, so every generation is read while its records are still there. */
   readonly notePids: () => void;
@@ -382,9 +394,10 @@ async function openControllerStack(
     const auth = withCotalHome(cotalHome, (): SpaceAuth | undefined => loadSpaceAuth(authDir(ws), space));
     if (!auth) throw new Error("space-auth-written-by-up-not-readable");
 
-    const update = async (): Promise<CliRun> => await runCliAsync([distCli, "update", "--space", space], {
+    const { TMPDIR: _tmpdir, TMP: _tmp, TEMP: _temp, ...updateEnv } = env;
+    const update = async (temp?: string): Promise<CliRun> => await runCliAsync([distCli, "update", "--space", space], {
       cwd: ws,
-      env: sandboxedCliEnv(cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" }),
+      env: { ...updateEnv, ...(temp ? { TMPDIR: temp } : {}) },
       timeoutMs: 300_000,
     });
 
@@ -514,6 +527,11 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
       `oldPlain=${splitPlain} identity=${assertRecordIdentity(splitPlainIdentity).kind}`,
     );
 
+    if (process.platform === "linux") {
+      const given = tempFolders(repaired);
+      check(`${name}-the-daemon-has-no-temporary-folder-set-either`, given === "", `given=${given || "not set"}`);
+    }
+
     // The replacement daemon takes shard 0 over from the one the repair stopped, and that handover
     // waits out the stopped holder's lease, so the row is polled to a deadline rather than read once.
     const bare = await readBareRowUntilBound(distCli, live, sharedXdgHome, REPAIR_SPACE);
@@ -616,7 +634,10 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
     // A declined root is declined once, not forever. The same entry point, the same folder, the
     // hold gone: this run has to repair it, and it is also what leaves the teardown a stack
     // `cotal down` can stop, since `down` refuses a split folder.
-    const second = await live.update();
+    const callerTemp = join(scratchRoot, "caller-tmp");
+    const outerUpdate = join(callerTemp, "cotal-update-Ab12Cd");
+    mkdirSync(outerUpdate, { recursive: true, mode: 0o700 });
+    const second = await live.update(outerUpdate);
     const secondOut = stripAnsi(`${second.stdout}\n${second.stderr}`);
     live.notePids();
     const repaired = memberPid(live.ws, live.cotalHome, LOCKED_SPACE);
@@ -633,6 +654,10 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
       `${control} · member=${repaired ?? "none"} plain=${repairedPlain ?? "none"}`
       + ` sameIdentity=${sameIdentity(repairedIdentity, repairedPlainIdentity)} alive=${livePidAlive(repaired)}`,
     );
+    if (process.platform === "linux") {
+      const given = tempFolders(repaired);
+      check(`${name}-the-daemon-gets-the-folder-around-the-outer-updates`, given === `TMPDIR=${callerTemp}`, `given=${given || "not set"}`);
+    }
     check(
       `${name}-the-next-update-ends-the-old-plain-daemon`,
       assertRecordIdentity(splitPlainIdentity).kind === "gone",
