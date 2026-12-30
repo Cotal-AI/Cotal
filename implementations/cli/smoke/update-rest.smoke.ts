@@ -3,11 +3,11 @@
 import nodeAssert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { localProcessPath, stackJournalPath } from "@cotal-ai/workspace";
+import { daemonManagerRoot, homeCotalDir, localProcessPath, stackJournalPath } from "@cotal-ai/workspace";
 import type { ManagerReply } from "@cotal-ai/workspace/control";
-import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
+import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
 import { updateServices } from "../src/commands/update-services.js";
 import { managerStack, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
@@ -426,6 +426,16 @@ try {
     assert.match(silentManagerLine(at, "the sign-in was refused"), /^The agent host for lab could not be asked \(the sign-in was refused\) when the update came to it, so it stays on its earlier version\./);
     assert.match(silentManagerLine(at), /^The agent host for lab did not answer when the update came to it,/);
     check("a sign-in that failed is not reported as silence");
+  }
+  {
+    process.env.COTAL_HOME = join(folder, "home");
+    const hosted: RestHost = { space: "lab", root: daemonManagerRoot("lab", homeCotalDir()), targetVersion: "9.9.9" }, stack = host();
+    mkdirSync(dirname(recordFile(hosted)), { recursive: true });
+    assert.equal(serviceMovesLine(hosted), undefined);
+    for (const at of [hosted, stack]) writeFileSync(recordFile(at), "{}");
+    assert.equal(serviceMovesLine(hosted), "The background service is moving the agent host for lab to Cotal 9.9.9 and has put its agents to sleep for that. It wakes them by itself. `cotal daemon status` shows how it goes.");
+    assert.equal(serviceMovesLine(stack), undefined, "the record of a stack is the update's own");
+    check("agents that the background service has asleep for a move are left to it");
   }
 } finally { rmSync(folder, { recursive: true, force: true }); }
 emitSentinel({ passed: counted.cells(), failed: 0 });

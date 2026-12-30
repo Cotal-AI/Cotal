@@ -188,7 +188,9 @@ export function updateView(input: UpdateInput): UpdateView {
   const wrong = receipt?.phase === "failed" || receipt?.phase === "installed" && (!linux && receipt.target !== facts.version || !!continuityLoss(receipt));
   const again = Boolean(app?.version) && ["available", "ready", "failed"].includes(app!.phase);
   // A service of another version has a row of its own, which says when it changes over.
-  const activation = status && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
+  // This window compares the service with itself, so on Linux one that runs the newly installed version already is not unconfirmed.
+  const switched = linux && app?.phase === "ready" && status?.version === app.version && newerVersion(app.version, facts.version ?? "");
+  const activation = status && !switched && (status.generation != null || !older) ? activationSummary(status, receipt) : undefined;
   const ended: UpdateView["ended"] = progress || older && !wrong && receipt?.phase === "installed" ? undefined : activation ? { text: activation, ...((status?.generation as { state?: unknown } | undefined)?.state === "attempt-failed" ? { problem: true } : { problem: false, waits: true }) }
     : said ? { text: updates.retrying && receipt?.phase === "failed" ? RETRYING : said, problem: wrong, ...(wrong && !continuityLoss(receipt) && !updates.retrying && (!updateWentBack(receipt) || tookBack(receipt, app)) ? { action: again ? { step: "update", label: "Try again", ...(linux ? {} : { intent: updateIntent(app!, receipt) }) } as const : INSTALLER } : {}) } : undefined;
   const putting = progress ? !progress.failed && receipt?.phase === "installed" && app?.phase !== "installing" && app?.phase !== "downloading" ? progress.text : undefined : activation;

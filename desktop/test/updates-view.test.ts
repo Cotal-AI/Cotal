@@ -171,6 +171,9 @@ test("a verified Linux install already running in the service only needs the app
   assert.notEqual(view({ app, receipt }, linux, phase("not-set-up", { unsure: true })).state, "reopen-app", "nobody could tell whether a service is set up");
   const noReceipt = view({ app }, linux, ready({ version: NEXT }));
   assert.equal(noReceipt.summary, expected, "the install is told before anybody read how it ended");
+  assert.equal(view({ app }, linux, ready({ version: NEXT, generation: { state: "not-confirmed" } })).summary, expected, "the service has switched, and only this window is of the version before");
+  assert.equal(view({ app }, linux, ready({ version: OLD, generation: { state: "switching" } })).summary, "Switching to the new version of Cotal…", "control: it still switches");
+  assert.equal(view({ app }, linux, ready({ version: OLD, generation: { state: "not-confirmed" } })).summary, "Cotal couldn't confirm the new version is running.", "control: it runs the version before");
   assert.equal(view({ app }, linux, ready({ version: OLD })).summary, expected, "the service still runs the version before");
   assert.equal(view({ app, receipt }, linux, phase("silent")).summary, expected, "the service doesn't answer");
   assert.equal(view({ app: { ...app, version: VERSION } }, linux).summary, `Cotal ${VERSION} is installed.`, "control: this window runs it already");

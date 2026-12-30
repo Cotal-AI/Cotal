@@ -719,7 +719,7 @@ export class Preservation {
       }
       const refused = this.stopHandle(a, true, { kind: "stopped-shutdown" });
       if (refused === undefined || refused === UNSAVED_STOP) stopped.push(a);
-      if (refused !== undefined) failures.push(`${a.name}: ${refused}`);
+      if (refused !== undefined) failures.push(`${a.name}: ${refused === UNSAVED_STOP ? refused : `stop failed: ${refused}`}`);
     }
     // A runtime stop request is not exit proof. Do not release the manager lease or registration
     // while any seat may still hold this instance's broker rails: that creates the exact orphan

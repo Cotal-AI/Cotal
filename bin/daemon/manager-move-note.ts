@@ -2,7 +2,7 @@ import type { Live } from "./manager.js";
 import type { ManagerChild } from "./manager-unit.js";
 
 export type MoveNote = { child: ManagerChild; next: string } & (
-  | { kind: "idle" | "custodied"; until: number }
+  | { kind: "idle" | "custodied" | "asleep"; until: number }
   | { kind: "waiting-for-exit" }
 );
 
@@ -17,6 +17,8 @@ type Candidate = "idle" | "custodied" | "none";
 function validNote(l: Live, note: MoveNote, now: number, candidate?: Candidate): boolean {
   if (note.child !== l.child) return false;
   if (note.kind === "waiting-for-exit") return l.stopping && l.view.state === "stopping";
+  // It names agents, whichever version their Manager has.
+  if (note.kind === "asleep") return !l.stopping && now < note.until;
   return !l.stopping && now < note.until && candidate !== "none" && (candidate !== "custodied" || note.kind === "custodied");
 }
 

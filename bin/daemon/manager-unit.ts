@@ -206,6 +206,11 @@ export class ManagerUnit extends EventEmitter {
     return reply.observations as Frame[];
   }
 
+  /** Whether this Manager takes a hold or a stop from the service. On Linux it refuses both without a verified binding to it. */
+  async takesChanges(): Promise<boolean> {
+    return process.platform !== "linux" || (await this.observations()).some(frame => frame.kind === "manager-supervisor" && frame.state === "pinned");
+  }
+
   verifyNative(): Promise<string> { return this.host.verify(this.where, this.id, this.ticket); }
 
   async withdrawalTarget(): Promise<ManagerInvocation | undefined> {

@@ -12,8 +12,9 @@ import type { Live } from "./manager.js";
 import type { HostedManager } from "./protocol.js";
 import { ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
 import { managerStartupCode } from "./manager-start-failure.js";
-import { createCustodiedMover, readBlockingCustodiedSleepers } from "./manager-move-custodied.js";
+import { createCustodiedMover, readBlockingCustodiedSleepers, runCustodiedPreflight } from "./manager-move-custodied.js";
 import { clearMoveNote, pruneMoveNote } from "./manager-move-note.js";
+import { createAgentRest, type RestPorts } from "./manager-rest.js";
 
 export const MOVE_QUIET_MS = 60_000;
 const MOVE_RETRY_MS = 300_000;
@@ -169,6 +170,8 @@ export type MoverDeps = {
   reason: (error: unknown) => string;
   prerequisites: (space: string) => Promise<void>;
   probeReplacementBoot?: (space: string) => Promise<void>;
+  /** Puts agents to sleep and wakes them. Without it a Manager whose agents would end with it stays. */
+  rest?: RestPorts;
 };
 
 /** A replacement that fails to start is retried once by the daemon's own backoff. That retry's failure is the daemon's refusal. */
@@ -182,15 +185,22 @@ function replacementLauncher(d: MoverDeps) {
   }).finally(() => { l.starting = undefined; });
 }
 
-/** One call per health tick of a Manager. Moves an idle Manager after a quiet minute, or a custodied Manager once its release is confirmed. */
+/** One call per health tick of a Manager. Moves an idle Manager after a quiet minute, a custodied Manager once its release is confirmed,
+ *  and a Manager whose agents would end with it while they sleep. */
 export function createIdleMover(d: MoverDeps) {
   const replacement = replacementLauncher(d);
   const clock = d.now ?? Date.now;
-  const custodied = createCustodiedMover(d, clock, quietPeriod);
+  const rest = createAgentRest(d, clock, quietPeriod, space => runCustodiedPreflight(d, space));
+  const custodied = createCustodiedMover(d, clock, quietPeriod, rest);
   return async (l: Live, child: ManagerChild, current: () => boolean): Promise<void> => {
     if (l.child !== child) return;
     const space = l.view.space, instance = l.view.instanceId;
     const rows = l.agents?.state === "read" ? l.agents.agents : undefined;
+    if (d.enabled && child instanceof ManagerUnit && l.view.state === "answering" && !l.starting && rest.step(l, child, child.version === d.version)) {
+      l.quiet = undefined;
+      return;
+    }
+    if (!current()) return;
     const candidate = d.enabled && child instanceof ManagerUnit && child.version !== d.version && !!instance;
     pruneMoveNote(l, d.notify, clock(), candidate ? undefined : "none");
     if (!candidate || l.view.state !== "answering" || l.starting || !rows) {

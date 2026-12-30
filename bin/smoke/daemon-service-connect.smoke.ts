@@ -105,6 +105,7 @@
  * Idle move of a kept Manager, with --retain-hosted-repro --real-manager-units (any one):
  * --retained-idle-move, --idle-move-start (a start sent during the move runs once),
  * --idle-move-launch-fails-once, --idle-move-launch-fails, --idle-move-sleeper (an asleep seat record keeps the Manager),
+ * --idle-move-agents (an agent that runs in the Manager's process sleeps, the Manager moves, and it wakes in its conversation),
  * --idle-move-slow-start (a start still provisioning when the quiet minute ends keeps the Manager),
  * --idle-move-setup (the request setup sends, repeated through the move, never gets the old restart advice),
  * --idle-move-account-poll (the daemon signed in to an account, so it probes the Manager every 5 s, and a login shell that takes a second to start).
@@ -217,12 +218,14 @@ const idleMoveFails = process.argv.includes("--idle-move-launch-fails");
 const idleMoveSleeper = process.argv.includes("--idle-move-sleeper");
 const idleMoveSlowStart = process.argv.includes("--idle-move-slow-start");
 const idleMoveSetup = process.argv.includes("--idle-move-setup");
+const idleMoveAgents = process.argv.includes("--idle-move-agents");
 const idleMoveAccountPoll = process.argv.includes("--idle-move-account-poll");
-const retainedIdleMove = process.argv.includes("--retained-idle-move") || idleMoveStart || idleMoveFailsOnce || idleMoveFails || idleMoveSleeper || idleMoveSlowStart || idleMoveSetup || idleMoveAccountPoll;
+const retainedIdleMove = process.argv.includes("--retained-idle-move") || idleMoveStart || idleMoveFailsOnce || idleMoveFails || idleMoveSleeper || idleMoveSlowStart || idleMoveSetup || idleMoveAccountPoll || idleMoveAgents;
 if (retainedIdleMove) assert.ok(retainHostedRepro && upgrading, "the idle move cells require the occupied installed-upgrade cell");
 const realUserRuntime = `/run/user/${process.getuid!()}`;
 const realUserBus = `unix:path=${realUserRuntime}/bus`;
-const realFixtureUnit = retainedAutoUpdate || repairMoveArm ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
+// A Manager takes a move only from the service it was started under, which it knows by this name.
+const realFixtureUnit = retainedAutoUpdate || repairMoveArm || retainedIdleMove ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
 if (realManagerUnits) assert.ok(retainHostedRepro && upgrading, "real user units require the occupied installed-upgrade cell");
 const manualAdmissionEmpty = process.argv.includes("--manual-admission-empty-repro");
 const restoreWait = process.argv.includes("--round-three-rollback-private");
@@ -1045,6 +1048,12 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
   console.log(${JSON.stringify(join(config, "systemd", "user", "cotal-daemon.service"))});
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && (args[3] === "cotal-daemon.service" || /^cotal-update-[a-f0-9]+\\.scope$/.test(args[3]))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.exit(r.status ?? 89);
+} else if (${realManagerUnits && retainedIdleMove} && args[2] === "show" && args.at(-1) === "cotal-daemon.service" && args.some(arg => arg.includes("InvocationID"))) {
+  // This fixture runs the service as a transient unit. The installed service is none, and a Manager takes changes only from that one.
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { encoding: 'utf8', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  process.stdout.write((r.stdout ?? '').replace(/^Transient=yes$/m, 'Transient=no'));
+  process.stderr.write(r.stderr ?? '');
   process.exit(r.status ?? 89);
 } else if (${realManagerUnits} && ["show", "stop", "kill"].includes(args[2]) && args.slice(3).some(arg => /^cotal-(?:manager|daemon-worker)-[a-f0-9-]+\\.service$/.test(arg))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
@@ -2767,6 +2776,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "daemon-smoke-connector", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
       const coreUrl = pathToFileURL(upgrading ? join(root, "global-cli/lib/node_modules/cotal-ai/node_modules/@cotal-ai/core/dist/index.js") : join(repo, "packages/core/dist/index.js")).href;
+      const connectorCoreUrl = pathToFileURL(join(repo, "extensions/connector-core/dist/index.js")).href;
       const seatScript = join(root, "seat.mjs");
       const starterRunWitness = process.argv.includes("--hosted-default-persona-repro") ? join(root, "starter-run.json") : undefined;
        writeFileSync(seatScript, `import {CotalEndpoint, partsToText} from ${JSON.stringify(coreUrl)}; import {readFileSync, appendFileSync} from 'node:fs'; import {execFile} from 'node:child_process';
@@ -2783,7 +2793,17 @@ ep.on('message', (message, delivery) => {
   const text = partsToText(message.parts);
   if (!text.startsWith('retain-hosted:')) { delivery.ack(); return; }
   void ep.unicast(message.from.id, process.pid + ':' + text, { replyTo: message.id }).then(() => delivery.ack());
-});` : ""}
+});` : ""}${idleMoveAgents ? `
+const { control, state, session } = JSON.parse(process.env.COTAL_SMOKE_REST);
+const { writeFileSync } = await import('node:fs');
+const { startControlServer } = await import(${JSON.stringify(connectorCoreUrl)});
+const say = status => writeFileSync(state, JSON.stringify({ version: 1, sessionId: session, status }));
+const end = () => { say('quit'); process.exit(0); };
+say('running');
+startControlServer({}, control, async () => ({}), { onShutdown: end, onSession: () => session, onUnquiesce: () => ({ ok: true }),
+  onSleepCheck: () => ({ ok: true, sessionId: session, background: 'none' }), onQuiesce: () => ({ ok: true, sessionId: session }) });
+process.on('SIGTERM', end);
+` : ""}
 await ep.start();
 ${starterRunWitness ? `if (process.env.COTAL_NAME === 'run_default') {
   const permitted = async channel => { try { await ep.multicast('starter grant smoke', { channel }); return true; } catch { return false; } };
@@ -2791,11 +2811,21 @@ ${starterRunWitness ? `if (process.env.COTAL_NAME === 'run_default') {
     channels: JSON.parse(process.env.COTAL_SMOKE_CHANNELS),
     post: [await permitted('general'), await permitted('newly_granted')],
   }));
-}` : ""}`);
+}` : ""}${idleMoveAgents ? `
+if (process.env.COTAL_NAME === 'rest_seat') appendFileSync(evidence + '.rest', process.pid + ' ' + session + '\\n');` : ""}`);
       // A self-update rebinds the extension's core peer to the generation importing it.
       const registryImport = retainHostedRepro || retainedSelfUpdate || deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
       const starterRunEnv = starterRunWitness ? "COTAL_SMOKE_CHANNELS:JSON.stringify([o.subscribe,o.allowSubscribe,o.allowPublish])," : "";
       writeFileSync(join(pkg, "index.js"), `import {registry} from ${JSON.stringify(registryImport)}; registry.register({kind:"connector",name:"daemon-smoke",requires:["node"],${process.argv.includes("--dashboard-shape-repro") ? 'eventChannel: p=>"events."+p.owner+"."+p.actor,' : ""}buildLaunch:o=>({command:process.execPath,args:[${JSON.stringify(seatScript)}],env:{${starterRunEnv}PATH:process.env.PATH,HOME:process.env.HOME,XDG_CONFIG_HOME:process.env.XDG_CONFIG_HOME,COTAL_HOME:process.env.COTAL_HOME,COTAL_SKIP_CONNECTOR_SEED:'1',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}})});`);
+      if (idleMoveAgents) {
+        // An agent without a terminal runs in the Manager's own process on Linux as well, as every agent does on macOS and Windows.
+        const index = join(pkg, "index.js"), plain = readFileSync(index, "utf8"), launch = "buildLaunch:o=>(";
+        assert.equal(plain.split(launch).length, 2);
+        writeFileSync(index, `import {randomUUID} from "node:crypto"; import {join} from "node:path"; import {controlEndpoint} from ${JSON.stringify(connectorCoreUrl)};
+function rest(o,spec){const artifacts=[],control=controlEndpoint(o.space,o.name,artifacts),state=join(o.workspaceRoot,o.lifecycleUid+".session.json"),session=o.reopenSession??o.continueSession??randomUUID();
+return{...spec,artifacts,control,sessionStatePath:state,...(o.name==="rest_seat"?{headless:true}:{}),env:{...spec.env,COTAL_SMOKE_REST:JSON.stringify({control,state,session})}};}
+${plain.replace(launch, `supportsSleep:true,supportsSessionReopen:true,supportsSessionContinuation:true,buildLaunch:o=>rest(o,`)}`);
+      }
       writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "daemon-smoke-connector", version: "1.0.0", spec: "daemon-smoke-connector@1.0.0", provides: [{ kind: "connector", name: "daemon-smoke" }], commands: [], connectors: [{ name: "daemon-smoke", requires: ["node"], eventPlane: process.argv.includes("--dashboard-shape-repro") }] }] }));
       const hostedSeedRepro = process.argv.includes("--hosted-seed-repro");
       const daemonSeedRepro = process.argv.includes("--daemon-seed-repro");
@@ -7989,7 +8019,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               const cgroup = (pid: number) => readFileSync(`/proc/${pid}/cgroup`, "utf8");
               assert.notEqual(cgroup(manager.pid), cgroup(before.pid));
               assert.match(cgroup(manager.pid), /cotal-manager-[a-f0-9-]+\.service/);
-              assert.equal(cgroup(previous.pid), cgroup(manager.pid));
+              if (idleMoveAgents) assert.match(cgroup(previous.pid), /cotal-work-[a-z0-9]+\.scope/, "an agent that can sleep has a scope of its own");
+              else assert.equal(cgroup(previous.pid), cgroup(manager.pid));
             }
             const lease = async () => {
               const row = await leaseReader!.readOwnManagerLease(manager.instanceId);
@@ -8497,7 +8528,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.notEqual(fresh?.pid, manager.pid);
             check("RH a Manager first started after activation runs B", true);
             if (retainedIdleMove) try {
-              const moveBoundMs = 300_000;
+              // A look that meets the agent while it starts is repeated after five minutes.
+              const moveBoundMs = idleMoveAgents ? 480_000 : 300_000;
               if (idleMoveAccountPoll) {
                 // A computer signed in to an account: the daemon asks the account service for its spaces every 5 s and, for every space it hosts, probes the
                 // Manager with a pinned status request that reads the login shell's PATH. Every other cell runs per-space, where there is no such poll.
@@ -8553,6 +8585,15 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               let endedAt = Date.now();
               const ended = await call("stop", { name });
               assert.equal(ended.ok, true, ended.error);
+              const restSeat = async () => ((await call("ps")).data as { name: string; status: string; pid?: number; lifecycleUid: string }[] | undefined)?.find(row => row.name === "rest_seat");
+              let resting: Awaited<ReturnType<typeof restSeat>>;
+              if (idleMoveAgents) {
+                const started = await call("start", { name: "rest_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Owned rest probe, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                assert.equal(started.ok, true, started.error);
+                endedAt = Date.now();
+                resting = await restSeat();
+                assert.ok(resting?.lifecycleUid);
+              }
               try {
                 if (idleMoveSleeper) {
                   for (const until = Date.now() + 100_000; Date.now() < until; await sleep(1000)) {
@@ -8711,6 +8752,19 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                 if (idleMoveFailsOnce) assert.ok(states.some(state => state === "refused" || state === "restarting"), `the failed start must be visible before the retry: ${states.join(" > ")}`);
                 assert.equal(((await call("managerStatus")).data as { version: string }).version, "0.151.3");
                 assert.equal((await lease()).instanceId, leaseBefore!.instanceId, "the moved Manager holds the same mesh lease identity");
+                if (idleMoveAgents) {
+                  let woken = await restSeat();
+                  // The agent writes its line once it is on the mesh, a moment after its process runs.
+                  const started = () => readFileSync(join(root, "seat-processes.log.rest"), "utf8").trimEnd().split("\n").map(line => line.split(" "));
+                  for (const until = Date.now() + 90_000; (woken?.status !== "running" || started().length < 2) && Date.now() < until; woken = await restSeat()) await sleep(3_000);
+                  const starts = started();
+                  console.log("RH rest", JSON.stringify({ secondsToAwake: Math.round((Date.now() - endedAt) / 1000), before: resting, after: woken, starts }));
+                  assert.equal(woken?.status, "running", "the agent is awake again");
+                  assert.equal(woken?.lifecycleUid, resting!.lifecycleUid, "it is the same agent");
+                  assert.equal(starts.length, 2, "it started once before the move and once after");
+                  assert.equal(starts[0]![1], starts[1]![1], "it woke in its conversation");
+                  assert.notEqual(starts[0]![0], starts[1]![0]);
+                }
                 if (idleMoveStart) {
                   await duringMove;
                   assert.equal(readFileSync(join(root, "seat-processes.log.move"), "utf8").trimEnd().split("\n").length, 1, "a start sent during the move must run once");
@@ -8718,7 +8772,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                   assert.deepEqual(rows.map(row => row.name), ["move_seat"]);
                   await call("stop", { name: "move_seat" });
                   check("RH a start sent during the move runs once", true);
-                } else check(idleMoveSleeper ? "RH an asleep seat record keeps the Manager for longer than the quiet period, and removing it lets the Manager move" : idleMoveFailsOnce ? "RH a new start that fails once is retried onto the installed version" : "RH a kept Manager moves to the installed version after its last agent ended, with the same instance id", true);
+                } else check(idleMoveAgents ? "RH an agent that runs in the Manager's process sleeps, the Manager moves, and the agent wakes in its conversation" : idleMoveSleeper ? "RH an asleep seat record keeps the Manager for longer than the quiet period, and removing it lets the Manager move" : idleMoveFailsOnce ? "RH a new start that fails once is retried onto the installed version" : "RH a kept Manager moves to the installed version after its last agent ended, with the same instance id", true);
               }
             } catch (error) {
               throw new Error(`RH idle move cell (${process.argv.filter(arg => /^--(retained-idle-move|idle-move-)/.test(arg)).join(" ")}): ${error instanceof Error ? error.message : String(error)}`, { cause: error });
