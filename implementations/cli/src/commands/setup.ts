@@ -1283,7 +1283,7 @@ async function reconcileOtherConnectorSkills(
 }
 
 /** Update reports refreshes and throws after the pass; migration stops at the first failure; a deferral is returned. */
-export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
+export async function refreshConnectorInstalls(report?: (line: string) => void, selfUpdate = false, owed?: (provider: ConnectorSetupProvider) => boolean): Promise<{ lines: string[]; deferred: RefreshDeferral[] }> {
   const lines: string[] = [], failures: string[] = [], deferred: RefreshDeferral[] = [];
   let programs: ReturnType<typeof connectorPrograms> | undefined;
   const names = [...new Set([...registry.all<Connector>("connector").map((c) => c.name), ...manifestExtensionNames("connector")])].sort();
@@ -1295,8 +1295,8 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     if (setupSkew) { console.error(`! ${setupSkew}`); continue; }
     // Refresh owns installed state even when a harness executable disappeared. Its provider must
     // distinguish an absent integration from one it cannot update; availability must not hide it.
-    const refresh = (await connectorSetupProvider(connector))?.refresh;
-    if (!refresh) continue;
+    const provider = await connectorSetupProvider(connector), refresh = provider?.refresh;
+    if (!provider || !refresh || owed?.(provider) === false) continue;
     const input = { ...(programs ??= connectorPrograms()), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
     const started = Date.now();
     console.error(refresh.title);

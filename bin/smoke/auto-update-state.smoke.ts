@@ -190,5 +190,38 @@ try {
    assert.match(updater.status().lastResult, /Automatic installation is unavailable on freebsd in this release\. Run `cotal update --self` here/);
   }
  } finally { Object.defineProperty(process, "platform", platform); }
+ // The service looks for an agent app's old copy a minute after its start and then once a day.
+ {
+  const { owedRefresh } = await import("../daemon/owed-refresh.js");
+  const clock = Date.now, minute = 60_000, day = 24 * 60 * minute, said: string[] = [];
+  let now = clock(), may: boolean | "pending" = "pending", runs = 0, answer: () => Promise<string[] | undefined> = async () => undefined, given: AbortSignal | undefined;
+  Date.now = () => now;
+  try {
+   const owed = owedRefresh({ version: "1.0.0", eligible: () => may, report: line => { said.push(line); } }, async (_version, signal) => { runs++; given = signal; return answer(); });
+   const look = async (later = 0) => { now += later; owed.look(); await new Promise(done => setImmediate(done)); return runs; };
+   may = true;
+   assert.equal(await look(minute - 1), 0, "nothing in the first minute");
+   may = "pending";
+   assert.equal(await look(1), 0, "nothing while the service's ownership is not confirmed");
+   may = true;
+   assert.equal(await look(), 1, "then it looks");
+   assert.equal(await look(5 * minute - 1), 1);
+   answer = async () => ["Refresh the Claude Code plugin: current"];
+   assert.equal(await look(1), 2, "connectors that were not set up yet: again after five minutes");
+   assert.deepEqual(said.splice(0), ["daemon: Refresh the Claude Code plugin: current"], "what was refreshed is logged");
+   assert.equal(await look(day - 1), 2, "after an answer not before the next day");
+   answer = async () => { throw new Error("it could not run"); };
+   assert.equal(await look(1), 3);
+   assert.deepEqual(said.splice(0), ["daemon: it could not run"]);
+   assert.equal(await look(day - 1), 3, "a failure waits a day as well");
+   answer = () => new Promise((_done, refuse) => given!.addEventListener("abort", () => refuse(new Error("stopped"))));
+   assert.equal(await look(1), 4);
+   assert.equal(await look(2 * day), 4, "one look at a time");
+   owed.close();
+   await new Promise(done => setImmediate(done));
+   assert.equal(given!.aborted, true, "closing ends a look that is under way");
+   assert.deepEqual(said, [], "and logs nothing about it");
+  } finally { Date.now = clock; }
+ }
  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally { await updater.close(); rmSync(home, { recursive: true, force: true }); }

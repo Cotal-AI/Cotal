@@ -16,6 +16,7 @@ import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUn
 import { UPDATE_RETRY_SUFFIX } from "./update-handoff-limit.js";
 import { daemonServiceRequirement } from "./guidance.js";
 import { automaticUpdateRetainHold } from "./retain-admission.js";
+import { owedRefresh } from "./owed-refresh.js";
 
 const unreadableInventory = "Cotal couldn't read its extensions list, so it can't tell whether its connectors are up to date. Run `cotal ext list` to see why.";
 const windowsInterruptionCleared = "Windows automatic update interruption cleared";
@@ -366,12 +367,12 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       persist(); host.report(state.result);
     } finally { if (!closed) await host.abort(); }
   };
-  const timer = scheduleUpdateTick(() => {
+  const owed = owedRefresh(host), timer = scheduleUpdateTick(() => {
     if (busy || closed || retainStop.held()) return;
-    busy = tick().catch(error => { host.report(`automatic update: ${String(error)}`); }).finally(() => { busy = undefined; });
+    owed.look(); busy = tick().catch(error => { host.report(`automatic update: ${String(error)}`); }).finally(() => { busy = undefined; });
   });
   return { status, async check() { await check(); return status(); }, updating, holdRetainStop: retainStop.hold, async close() {
-    closed = true; clearInterval(timer);
+    closed = true; clearInterval(timer); owed.close();
     if (child) {
       child.stdout?.destroy(); child.stderr?.destroy(); child.unref();
     } else await busy;

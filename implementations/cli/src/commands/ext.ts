@@ -120,6 +120,14 @@ export async function ext(args: ParsedArgs): Promise<void> {
     }
     return;
   }
+  if (sub === "__refresh-owed" && !rest.length) {
+    // The background service starts this. Only a provider that is sure that its copy is behind runs, and one that cannot tell is left alone.
+    const { refreshConnectorInstalls } = await import("./setup.js");
+    const input = { version: cliVersion(), skillsRemedy: `${displayCmd()} setup --skills` };
+    const { deferred } = await refreshConnectorInstalls((line) => console.log(line), true, (provider) => provider.refreshOwed?.(input) === true);
+    for (const { message } of deferred) console.log(message);
+    return;
+  }
   if (sub === "remove") return remove(rest[0]!);
   // `cotal ext root` prints just the prefix path — a one-line scripting primitive (cf. `npm root -g`,
   // `brew --prefix`) so tooling can locate the store without parsing the human inventory.
