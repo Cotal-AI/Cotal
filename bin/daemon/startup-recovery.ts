@@ -55,7 +55,8 @@ import {
 import { queryDaemon } from "./client.js";
 import { checkDir, DAEMON_PROTOCOL_VERSION, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { nativeRun } from "./install-native-run.js";
-import { unitReceiptFile } from "./install-receipt.js";
+import { readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { brokenServiceNode } from "./install-service-node.js";
 import type { NativeRun } from "./install.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { observeSystemdStart } from "./systemd-start-observer.js";
@@ -759,7 +760,7 @@ export async function startSystemdDaemonUnit(
     }
 
     if (!startFailed) return {};
-    const unconfirmed = () => unconfirmedStartFailure(style, unit, startDetail);
+    const unconfirmed = () => brokenServiceNode(paths.state, readReceipt(paths), daemonHome) ?? unconfirmedStartFailure(style, unit, startDetail);
     if (!preProof || !hasPostStartClearedTombstone(preProof.recoveryPath)) throw unconfirmed();
 
     const pollMs = deps.pollMs ?? 200;

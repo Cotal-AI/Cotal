@@ -1,16 +1,54 @@
 import { accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { acquireLock, acquireLockAsync, inspectLock, type HeldLock } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, isCommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, isCommandFailure, oneLine, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
 import { checkDir, daemonUnitName, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { processBirth, readLifetimeRecord } from "./lifetime.js";
+import { registeredServiceSpaces } from "./service-records.js";
 import type { UnitReceipt } from "./install.js";
-import { isLinuxServiceNode, linuxServiceNodePath, retainLinuxServiceNode, verifyLinuxServiceNode } from "./service-node.js";
+import { isLinuxServiceNode, linuxServiceNodePath, matchingLinuxServiceNode, OTHER_SERVICE_NODE, retainLinuxServiceNode, serviceNodeProblem, verifyLinuxServiceNode } from "./service-node.js";
 
 export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   const node = recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0]!;
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
+}
+
+/** What else an uninstall removes, and how to get it back: the registrations that `register` made. Undefined without one. The sign-in, the spaces
+ *  this computer hosts and the records of their agents stay. */
+export function removedRegistrations(home: string, daemonHome?: string): string | undefined {
+  const spaces = registeredServiceSpaces(home);
+  if (!spaces.length) return undefined;
+  const run = (mode: string) => spaces.map(space => codeSpan(daemonCommandCopy(mode, daemonHome, [["--space", space]]))).join(" and ");
+  return `That also removes this computer's registration in ${spaces.map(space => oneLine(space)).join(" and ")}. To get it back, run ${run("register")}, have it approved again, then run ${run("service-connect")}.`;
+}
+
+/** Why the recorded service can't start: the copy of Node that it was set up with doesn't run by itself. Nothing when the copy runs, when it
+ *  can't be told, or when the service has no such copy. */
+export function brokenServiceNode(state: string, receipt: UnitReceipt | undefined, daemonHome?: string): (CommandFailure & { readonly remedy: string }) | undefined {
+  if (process.platform !== "linux" || !receipt || (receipt.mechanism ?? "systemd-user") !== "systemd-user") return undefined;
+  let node: string;
+  try {
+    node = recordedSystemdArgv(readLocalRecordSource(receipt.unitPath, 64 * 1024, true)!.toString("utf8"))[0]!;
+    if (!matchingLinuxServiceNode(state, node)) return undefined;
+  } catch { return undefined; }
+  const problem = serviceNodeProblem(node);
+  if (!problem?.sure) return undefined;
+  const removed = removedRegistrations(daemonHome ?? dirname(state), daemonHome);
+  const remedy = `${OTHER_SERVICE_NODE}, then run ${codeSpan(`${daemonCommandCopy("uninstall", daemonHome, ["--yes"])} && ${daemonCommandCopy("install", daemonHome)}`)}.${removed ? ` ${removed}` : ""}`;
+  return Object.assign(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `The background service can't start with the Node.js that it was set up with. ${problem.said}`, { remedy }), { remedy });
+}
+
+/** Refuse an installed service whose own Node doesn't run. It can't start, so calling it installed would be wrong. A service that runs proves more
+ *  than this look: the person can have told systemd where the libraries are. */
+export function assertServiceNodeRuns(paths: DaemonPaths, receipt: UnitReceipt | undefined, daemonHome?: string): true {
+  const live = readLifetimeRecord(paths.lock);
+  if (live?.start && processBirth(live.pid) === live.start) return true;
+  const broken = brokenServiceNode(paths.state, receipt, daemonHome);
+  if (broken) throw broken;
+  return true;
 }
 
 /** Which plan reads the home: real recovery with the lock it holds and its listing under it, or the install dry run, with the

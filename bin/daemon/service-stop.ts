@@ -15,6 +15,7 @@ import { nativeRun, stopIncomplete } from "./install-native-run.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan, type UnitReceipt } from "./install.js";
 import { system32 } from "./install-win32.js";
+import { assertServiceNodeRuns } from "./install-service-node.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
 import { clearPersonStop, markPersonStop, personStopped } from "./install-linux-autostart.js";
 export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
@@ -48,6 +49,8 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   const recorded = recordedUnit(paths, daemonHome);
   const { receipt, plan } = recorded;
   const service = probe?.service ?? recorded.service;
+  // It would only fail and be tried again and again, so nothing is turned on for it.
+  if (!service) assertServiceNodeRuns(paths, receipt, daemonHome);
   let automaticOn = false;
   if (!service && resume && process.platform === "linux") {
     let state = resumeAccountInstall ? prepareLinuxAccountResume(recorded) : undefined;
