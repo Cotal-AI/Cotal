@@ -1,12 +1,12 @@
 name: The released app from its installer to a second agent app (trial)
 on:
   push:
-    branches: ['lane/probe-released-2492-skills']
+    branches: ['lane/probe-released-2500']
 permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
-  VERSION: '0.249.2'
+  VERSION: '0.250.0'
 jobs:
   windows:
     runs-on: windows-2022
@@ -62,7 +62,7 @@ jobs:
         run: |
           $File = "$env:RUNNER_TEMP/Cotal_$($env:VERSION)_x64-setup.exe"
           Invoke-WebRequest -Uri "https://github.com/Cotal-AI/Cotal/releases/download/v$($env:VERSION)/Cotal_$($env:VERSION)_x64-setup.exe" -OutFile $File
-          if ((Get-FileHash $File -Algorithm SHA256).Hash -ne "7beb347039f93226bc1539e8ed0e1b56b5747a18f4c5ce7de111192e4d429ba0") { throw "checksum" }
+          if ((Get-FileHash $File -Algorithm SHA256).Hash -ne "0fbc6cdb989b0c3e0bdb4d29ce7bd95d533e035ce9474e9bcc5951189f1f629a") { throw "checksum" }
       - run: WAY=skills node --import tsx probe/released-onboarding.mjs ${{ matrix.app }}
         shell: bash
         timeout-minutes: 30
@@ -115,7 +115,7 @@ jobs:
           sudo -n systemctl mask --runtime cotal-package-update@scheduled.service
           mkdir "$RUNNER_TEMP/package"
           curl --max-time 300 -fsSL "https://github.com/Cotal-AI/Cotal/releases/download/v$VERSION/Cotal_${VERSION}_amd64.deb" -o "$RUNNER_TEMP/package/Cotal_${VERSION}_amd64.deb"
-          echo "bb0584f2657d2598a884462f8d4e050b2498d7cd005f7bbc4a1b8cced6e635ac  $RUNNER_TEMP/package/Cotal_${VERSION}_amd64.deb" | sha256sum -c
+          echo "bd77a70838ec069b8fcf9d8ac564d15de0dac6832f4647df1a27018ef1d6e4af  $RUNNER_TEMP/package/Cotal_${VERSION}_amd64.deb" | sha256sum -c
       - name: The trial
         timeout-minutes: 30
         run: |
