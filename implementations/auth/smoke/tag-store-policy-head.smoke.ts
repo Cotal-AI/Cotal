@@ -728,7 +728,7 @@ function dormancy() {
   const files = readdirSync(dir).filter(name => name.endsWith(".ts") && name !== "channel-tag-policy-head.ts");
   const text = new Map(files.map((name): [string, string] => [name, readFileSync(dir + name, "utf8")]));
   const mentions = files.filter(name => text.get(name)!.includes("policy-head")).sort();
-  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts"], "control: the known importers are found");
+  assert.deepEqual(mentions, ["access-rule-policy.ts", "channel-tag-log-broker.ts", "channel-tag-log-records.ts", "channel-tag-save-records.ts", "channel-tag-store.ts", "cut-agent-authority.ts", "cut-fence-reads.ts", "cut-standing.ts", "local-policy-socket.ts", "policy-head-room.ts", "policy-head-write.ts", "policy-store-broker.ts"], "control: the known importers are found");
   const names = (file: string) => [...text.get(file)!.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/channel-tag-policy-head\.js"/g)]
     .flatMap(found => found[1]!.split(",").map(item => item.trim().replace(/^type\s+/, ""))).sort();
   assert.deepEqual(names("channel-tag-store.ts"), ["PolicyHeadState", "policyFieldsReadable"]);
@@ -741,7 +741,7 @@ function dormancy() {
   assert.deepEqual(importers("policy-lifecycle-run"), ["cut-standing.ts", "policy-store-broker.ts"], "of the files under src only the standing, builders and run store read a run");
   assert.deepEqual(importers("policy-head-write"), ["access-rule-policy.ts"]);
   assert.deepEqual(importers("policy-store-broker"), ["local-policy-service.ts", "policy-head-write.ts", "policy-records.ts"]);
-  assert.deepEqual(importers("policy-records"), ["access-rule-policy.ts", "cut-agent-authority.ts", "cut-standing.ts", "policy-head-write.ts"]);
+  assert.deepEqual(importers("policy-records"), ["access-rule-policy.ts", "cut-agent-authority.ts", "cut-standing.ts", "policy-document-bounds.ts", "policy-head-write.ts"]);
   assert.deepEqual(importers("cut-standing"), [], "no file under src imports the standing of a cut");
   for (const word of ["policy-head", "channel-tag", "tag-store"]) assert.ok(!text.get("service.ts")!.includes(word), `service.ts names no ${word} module`);
   const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!)).sort();
@@ -798,7 +798,7 @@ function dormancy() {
   const builders = new Set(["implementations/auth/src/channel-tag-policy-head.ts", "implementations/auth/src/policy-root-reading.ts"]);
   assert.deepEqual(shipped.filter(path => !builders.has(relative(path)) && builderCall.test(readFileSync(path, "utf8"))).map(relative), []);
   const recordReaders = new Set(["implementations/auth/src/access-rule-policy.ts", "implementations/auth/src/channel-tag-policy-head.ts",
-    "implementations/auth/src/cut-agent-authority.ts", "implementations/auth/src/cut-standing.ts", "implementations/auth/src/policy-head-write.ts"]);
+    "implementations/auth/src/cut-agent-authority.ts", "implementations/auth/src/cut-standing.ts", "implementations/auth/src/policy-document-bounds.ts", "implementations/auth/src/policy-head-write.ts"]);
   const recordModule = /["'][^"']*policy-records\.js["']/;
   assert.deepEqual(shipped.filter(path => recordModule.test(readFileSync(path, "utf8"))).map(relative).sort(), [...recordReaders].sort());
   assert.deepEqual(shipped.filter(path => /\bimport\s*\{[^}]*\bwidestPolicyHead\b[^}]*\}/.test(readFileSync(path, "utf8"))).map(relative),

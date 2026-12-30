@@ -144,7 +144,7 @@ export function readPolicyRecord(head: RegistrationHead, tip: PolicyRecordTip, b
   return record;
 }
 
-export function encodePolicyRecord(head: RegistrationHead, changeId: string, token: string, contents: RecordContents) {
+export function encodePolicyRecord(head: Pick<RegistrationHead, "space" | "cut"> & { incarnation?: unknown }, changeId: string, token: string, contents: RecordContents) {
   const previous = head.cut?.records ?? null, record = parseRecord({ v: 1, space: head.space,
     incarnation: "incarnation" in head ? head.incarnation : undefined, n: (previous?.n ?? 0) + 1, previous, ...contents });
   const bytes = new TextEncoder().encode(canonicalJson(record)), document = policyDocumentLocator(token, bytes);

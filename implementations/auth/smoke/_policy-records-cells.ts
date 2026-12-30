@@ -29,6 +29,7 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { brokerRecord, brokerRecords, completeRun, emptyRecords, policyChangeFixture, sweepOrdinary, type TestRequest } from "./_policy-change-fixture.js";
 import { completeEmptyStart, openPolicyTestWorld, preparePolicyCut, type Opened } from "./_policy-store-cells.js";
+import { policyMemberRoom } from "./_policy-member-room.js";
 import { hex, key } from "./_policy-start-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 
@@ -874,46 +875,6 @@ const forbidDamage: Cell = async (broker, account) => {
   for (const damage of cases) await inWorld(broker, account, world => damagedRecord(world, damage));
 };
 
-const memberRoom: Cell = (broker, account) => inWorld(broker, account, async world => {
-  const member = (n: number) => key(10_000 + n);
-  const seeded = 244;
-  await world.tagged.editFixtureHead(head => ({ ...head,
-    members: { [ownerKey(person.id)]: "interval-1", ...Object.fromEntries(Array.from({ length: seeded }, (_, n) => [ownerKey(member(n)), hex(n)])) },
-  }));
-  await world.tagged.editPolicyHere({ assignments: tagInventory(100, 8) });
-  await enable(world);
-  const policy = accessRulePolicy(world.store, () => {});
-  let at = revision((await snapshot(world)).head);
-  for (let n = 1; n <= 20; n++) at = await policy.withdraw(person.id, `capacity.forbid.${n}`, at);
-  let n = seeded;
-  while (true) {
-    const before = await storeState(world), docs = await documentCount(world);
-    const result = await write(world, admission(member(n), n), admitMemberDocuments);
-    if (result.status === "full") {
-      assert.deepEqual(await storeState(world), before);
-      assert.equal(await documentCount(world), docs);
-      break;
-    }
-    assert.equal(result.status, "landed");
-    n++;
-  }
-  const count = n + 1, atEdge = await snapshot(world);
-  assert.equal(Object.values(atEdge.head.members).filter(value => value !== null).length, count);
-  assert.equal((policyOf(atEdge.head).assignments as unknown[]).length, 100);
-  assert.equal(atEdge.head.cut?.records?.forbids, 20);
-  console.log(`POLICY-RECORDS head-limit=262144 members=${count}`);
-  assert(n - seeded >= 5 && count >= 250);
-  assert.equal((await cut(world, 800)).status, "landed");
-  for (const [index, name] of Object.keys(atEdge.head.members).entries()) {
-    await end(world, 1100 + index, JSON.parse(name) as string);
-    const pruned = await write(world, (head, docs) => settle(head, docs, { token: world.change.nextToken(), runs: [] }), settleDocuments);
-    assert(pruned.status === "landed" || pruned.status === "unchanged");
-  }
-  const done = (await snapshot(world)).head;
-  assert.equal(Object.values(done.members).filter(value => value === null).length, count);
-  assert.equal(done.cut?.records?.forbids, 20);
-}, { maxHeadBytes: 262_144 });
-
 async function checkLogStep(world: Opened, kind: "policy" | "end", built: Built, damage?: (head: RegistrationHead) => RegistrationHead) {
   assert(built.status === "next");
   const before = await storeState(world), history = await readRequestLog(world.observer.log);
@@ -1201,7 +1162,7 @@ export const policyRecordsCells: readonly [string, Cell][] = [
   ["10a the writer refuses any wrong or missing wait", wrongWaits],
   ["10b the writer compares all waits in either order at commit time", rightWaits],
   ["11 cold and warm readers read exactly the needed records", recordReads],
-  ["12 member room with one hundred tags and twenty active person rules", memberRoom],
+  ["12 member room with one hundred tags and twenty active person rules", policyMemberRoom],
   ["23 the ninth and hundredth person rules", manyForbids],
   ["24 setting and an end fit through the kept place; removal needs room", forbidAtFullLog],
   ["25 a reader releases only from a proved current head", readerHandoff],
