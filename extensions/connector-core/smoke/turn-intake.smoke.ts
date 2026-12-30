@@ -435,13 +435,20 @@ for (const status of ["blocked", "handoff"] as const) {
   /** A seat that works on the run turn it was shown. Its endpoint is the real one: `link` lets it report its connection. */
   const seat = async (goalId: string, begun = true) => {
     const a = new MeshAgent(cfg);
-    const state = { pending: [row(goalId, "work")], yields: [] as string[], shows: "", lose: 0 };
+    const state = { pending: [row(goalId, "work")], yields: [] as string[], shows: "", lose: 0, faults: 0, limitedUntil: 0, pulls: 0 };
     const { ep, turns } = a as unknown as { ep: { emit(event: string, data: unknown): void }; turns: { turnNoticeArmed: boolean } };
     Object.assign(ep, {
       setStatus: async (status: string) => { state.shows = status; },
       setCondition: async () => {},
-      invokeService: async (_ep: string, command: string, args: { goalId?: string; status?: string; note?: string }) => {
-        if (command === "turn-pending") return { reply: { ok: true, data: { turns: [...state.pending], notices: true } } };
+      invokeService: async (_ep: string, command: string, args: { goalId?: string; status?: string; to?: string; note?: string }) => {
+        if (command === "turn-pending") state.pulls += 1;
+        const refuse = (code: string) => ({ reply: { ok: false, error: { code, message: "not now" } } });
+        if (Date.now() < state.limitedUntil) return refuse("resource-exhausted");
+        if (command === "turn-yield" && state.faults > 0) { state.faults -= 1; return refuse("internal"); }
+        // The manager's input schema takes no empty `to`.
+        if (args?.to === "") return { reply: { ok: false, error: { code: "bad-request", message: "args.to is too short" } } };
+        // The manager lists no turn past its deadline.
+        if (command === "turn-pending") return { reply: { ok: true, data: { turns: state.pending.filter((t) => (t.deadlineAt ?? Infinity) > Date.now()), notices: true } } };
         if (state.lose-- > 0) throw new Error("the connection closed");
         if (!state.pending.some((t) => t.goalId === args.goalId)) return { reply: { ok: true, data: { goalId: args.goalId, state: "cancelled" } } };
         state.yields.push([args.goalId, args.status, args.note].filter(Boolean).join(" "));
@@ -569,6 +576,48 @@ for (const status of ["blocked", "handoff"] as const) {
       await link(true);
       check("a turn keeps the result its agent gave when a later turn's agent gives one too",
         [...state.yields].sort().join() === "after blocked no disk,away-11 blocked no key", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-12");
+      await link(false);
+      await a.yieldTurn("blocked", { to: "", note: "no key" }).catch(() => {});
+      await refused(a.setStatus("idle"));
+      await link(true);
+      check("a yield with an empty `to` that names nobody goes out too", state.yields.join() === "away-12 blocked no key", state.yields);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-13");
+      await link(false);
+      void refused(a.setStatus("idle"));
+      await sleep(OUTAGE_MS);
+      state.limitedUntil = Date.now() + 2_000;
+      await link(true);
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a sign-in that has to wait for its turn after the outage delays the result and does not lose it", state.yields.join() === "away-13 done", state);
+    })(),
+    (async () => {
+      const { a, state, link } = await seat("away-14");
+      const yieldNow = () => cotalToolSpecs(cfg, "smoke").find((t) => t.name === "cotal_yield")!.run(a, cfg, { status: "blocked", note: "too late" });
+      await link(false);
+      await refused(a.setStatus("idle"));
+      await yieldNow();
+      state.faults = 1;
+      await link(true);
+      const said = await yieldNow();
+      check("a yield that names no turn is refused when only a turn is left whose session turn is over",
+        said.isError === true && JSON.stringify(said).includes("ended with your session turn") && state.yields.length === 0, { said, yields: state.yields });
+      await sleep(TURN_PULL_RETRY_MS + 1_000);
+      check("a result that the manager could not record is sent again, unchanged", state.yields.join() === "away-14 done", state.yields);
+    })(),
+    (async () => {
+      const { a, state } = await seat("away-15");
+      state.pending = state.pending.map((t) => ({ ...t, deadlineAt: Date.now() + 10_000 }));
+      state.faults = 5;
+      const before = state.pulls;
+      await a.setStatus("idle");
+      await sleep(2 * TURN_PULL_RETRY_MS + 1_000);
+      check("a result that the manager never records is let go with the turn's deadline, and nothing asks on",
+        state.faults === 4 && state.pulls === before + 1 && a.activeTurnCount() === 0, { left: state.faults, pulls: state.pulls - before, held: a.activeTurnCount() });
     })(),
   ]);
 }
@@ -1933,7 +1982,7 @@ await spawn(
   }
 }
 
-const EXPECTED_CELLS = 104;
+const EXPECTED_CELLS = 109;
 const ran = pass + fail;
 console.log(`\nturn-intake.smoke: ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {
