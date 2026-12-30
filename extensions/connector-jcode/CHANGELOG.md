@@ -1,5 +1,18 @@
 # @cotal-ai/connector-jcode
 
+## 0.250.2
+
+No changes in this release.
+
+## 0.250.1
+
+### Patch Changes
+
+- 3a380c2: A workflow step whose Jcode agent's turn failed, such as one the model provider refused, now ends as `blocked` with the reason. It reported nothing until the step's deadline. The same holds for the one task of a `once` helper, and for a turn that ends because the connection to Jcode is lost. A turn that the agent's own terminal started still ends as done when it fails.
+- 3a380c2: A Jcode agent with a terminal stays online when its Jcode server dies. The connector reconnected to the session, but the terminal then took the session over from it, and the agent went offline about two seconds later. The terminal is now stopped and started again with the server.
+- 3a380c2: A Jcode agent that loses its connection to Jcode a second time during a turn no longer counts that turn as finished. Its messages stay for the agent's next start, and a workflow step it carried ends as `blocked`. They were marked as answered, and the step ended as `done`.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+
 ## 0.250.0
 
 ### Patch Changes

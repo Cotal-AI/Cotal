@@ -5,7 +5,7 @@
 import { lstatSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import type { HookHandle, MeshAgent, QuiesceReply } from "@cotal-ai/connector-core";
-import { isClaudeSessionId } from "./saved-session-record.js";
+import { ClaudeSessionOutOfReach, isClaudeSessionId } from "./saved-session-record.js";
 
 export interface SessionGate {
   /** The hook handler to serve: it records the main session's state, then hands the event on. */
@@ -36,6 +36,8 @@ export function createSessionGate(
   agent: MeshAgent,
   next: HookHandle,
   initial?: { session?: { id: string; transcript: string }; turnOpen?: boolean },
+  /** Refuses a conversation that a wake would not find. */
+  assertInReach?: (session: { id: string; transcript: string }) => void,
 ): SessionGate {
   let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
   let turnOpen = initial?.turnOpen ?? false;
@@ -53,7 +55,11 @@ export function createSessionGate(
   return {
     handle,
     session: () => current?.id,
-    quiesce: () => quiesceClaudeSession(agent, current, turnOpen ? "Claude turn is active" : undefined),
+    quiesce: () => {
+      const session = current;
+      const checked = session && assertInReach ? () => { assertInReach(session); return session; } : session;
+      return quiesceClaudeSession(agent, checked, turnOpen ? "Claude turn is active" : undefined);
+    },
     exportState: () => ({ session: current ? { ...current } : undefined, turnOpen }),
   };
 }
@@ -71,7 +77,7 @@ export function quiesceClaudeSession(agent: MeshAgent, session: { id: string; tr
     held = typeof session === "function" ? session() : session;
     const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
     if (!file?.isFile() || file.size === 0) held = { id: held.id };
-  } catch { return { ok: false, reason: FILE_UNAVAILABLE }; }
+  } catch (error) { return { ok: false, reason: error instanceof ClaudeSessionOutOfReach ? error.message : FILE_UNAVAILABLE }; }
   if (!agent.quiesced) agent.quiesce();
   return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : {}) };
 }

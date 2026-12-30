@@ -165,6 +165,7 @@ export class OrcaRuntime implements Runtime {
       name,
       kind: "orca",
       get reference() { return agent.reference; },
+      get program() { return agent.program; },
       referenceReady: () => agent.ready(() => orca.terminalAlive(terminal), close),
       ...(launch ? { startupOutcome: launch.startupOutcome } : {}),
       status: () => agent.status(() => (orca.terminalAlive(terminal) ? "running" : "exited")),

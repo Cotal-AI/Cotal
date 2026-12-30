@@ -49,6 +49,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
 - **Tool permissions.** Managed terminal launches use `--permission-mode auto` unless you pass
   `permission-mode` or `dangerously-skip-permissions`. Claude checks actions in Auto. A foreground
   launch keeps Claude's own mode. For normal prompts, pass `--opt permission-mode=default`.
+  An agent that is started again keeps its mode: see [The mode after a stop](#permissions-after-a-stop).
   The owner can answer [tool permissions](#tool-permissions) from another session.
   Cotal never accepts Full access in Claude Code or changes your personal Auto preference for you.
   A session without a terminal can't ask you, so this computer's
@@ -551,8 +552,11 @@ through an at-most-once core subscription. A durable message sent while the agen
 or offline waits on the stream. Two things move a message from inbox to model; one
 delivers, the other only wakes:
 
-- **Hook drain (delivery).** `SessionStart` / `UserPromptSubmit` hooks read automatic inbox items and
-  inject them as `additionalContext` for a session using classic hooks. If the automatic queue
+- **Hook drain (delivery).** The `UserPromptSubmit` hook reads automatic inbox items and
+  injects them as `additionalContext` for a session using classic hooks. `SessionStart` does so only
+  inside an open turn, as after a compaction. A session that only starts gets the orientation card and
+  the session briefing. Messages, role requests, run turns and `once` tasks that already wait stay unacknowledged
+  until the turn their wake starts, or until the next prompt if nothing can wake the session. If the automatic queue
   makes no progress for ten minutes, the next main-conversation `PostToolBatch` also retries delivery.
   This runs before the next model request and does not change delivery timing for a healthy queue.
   A successful batch that moves the queue head ends the retry for that stall. Any remaining
@@ -599,6 +603,22 @@ delivers, the other only wakes:
   surfaced again and flagged as a possible repeat. A duplicate injection is noise; a buried DM stops
   the peer answering at all. A confirmation that lands while a reconnect has the connection down
   is acknowledged once the new connection is bound, so a reconnect on its own repeats nothing.
+- **A role request stays with its turn.** Any agent of the role could do it, so the receipt alone does
+  not acknowledge it. The connector keeps it for as long as the turn runs that was shown it, also while
+  that turn waits for a person's answer. A turn that finishes, or that a person stops, acknowledges it.
+  A turn that fails leaves it unacknowledged, and so does an agent that crashes, is removed or is put to
+  sleep in the middle of its turn. A minute later the queue hands it to an agent of the role, which can be the
+  same one. The message then says that the request was handed out before and that part of it may
+  already be done. A request whose turns keep failing comes back each time.
+  A turn that runs no hook for an hour, with no question open, gives its request back too. An agent
+  that runs without a terminal has no such limit. It keeps the request until its turn has a result or its
+  process ends.
+  Two agents can work on one request at the same time. An agent that loses only its connection goes on
+  with its turn. If the connection is back within half a minute, the agent keeps the request. After a minute
+  another one gets it. When the first one then finishes, the request stays with the other one.
+  While its turn runs, the request counts as read. `cotal_inbox`, the count of waiting messages, the
+  wakes and the stalled state leave it out. A role request read with `cotal_inbox`, and one shown in a
+  chat that was connected through the plugin, are acknowledged as soon as they are shown.
 - **Idle nudge (wake).** When the command reader is attached, an arriving message submits one
   connector-authored notice through the command module. Otherwise it fires a
   `notifications/claude/channel` event. One policy chooses the route, so an attached reader and an
@@ -781,7 +801,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 
 | Hook | → state |
 |---|---|
-| `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
+| `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox only inside an open turn; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
 | `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
@@ -919,6 +939,39 @@ no decision before it reads the control endpoint, and the connector warns once a
 endpoint itself is still served for the agent's commands, so the seat's presence still carries
 `prompts`, with `open` at 0. A structured seat, the default there, serves them through its own prompt
 path.
+
+### The mode after a stop [#permissions-after-a-stop]
+
+An agent that Cotal starts again comes back in the mode of its first launch or in the one it was last
+in, whichever asks more. From the one that asks for most, the order is `default`,
+`acceptEdits`, `auto`, `bypassPermissions`. `plan` and any mode Cotal doesn't know count as `default`.
+A new agent that takes a copy of the conversation starts in its own launch's mode.
+
+The Manager's record of an agent names the `permission-mode` of its launch by listing the file
+`.cotal/run/inline/<lifecycle-uid>.claude-permission-mode.<mode>`, which goes with the agent. What is in
+that file, or lies beside it, changes nothing. Without the file the agent isn't started again. Cotal keeps
+the four modes above. An agent launched with another one, or with any other `--opt` beside it except
+`seat-mode=structured`, can't be put to sleep and isn't kept after a crash. The refusal names those
+options.
+
+An agent launched with a mode can be started again after `cotal sleep`, after a crash, after a restart of
+its computer and under a Manager that took it over. `cotal down --preserve-state` still refuses while it
+runs.
+
+The connector records the last mode beside the conversation's ID, in
+`.cotal/claude-sessions/<name>-<lifecycle-uid>.json`. For an agent in its terminal it does so with each
+hook of a turn, so a change right before the agent stops can be missed. For a structured session it
+records each change as it is made. An agent whose Auto was paused when it stopped may come back in
+`default`.
+
+Through these two files an agent can't get above the mode of its launch. It can undo a mode that you
+lowered, because the files belong to the user the agent runs as. So does the Manager's record, so this is
+no protection from an agent that rewrites Cotal's own records. One that runs shell commands without
+asking can. So can one in `acceptEdits` whose working folder holds the `.cotal` folder, because Claude
+Code lets it change files there without asking. In `default` an agent needs your yes.
+
+A structured session launched with Full access starts again only where this computer still allows that,
+even if you lowered its mode since.
 
 ### A linked conversation's permissions [#linked-permissions]
 

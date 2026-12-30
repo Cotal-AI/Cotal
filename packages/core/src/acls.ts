@@ -156,7 +156,8 @@ async function enumerateLiveAclRows(
 }
 
 /**
- * Raise the mint-time history ceiling (`issuedAllowSubscribe`) to match `allowSubscribe`.
+ * Raise the mint-time history ceiling (`issuedAllowSubscribe`) to match `allowSubscribe`. With
+ * `currentReads` it keeps the stored ceiling and adds to it.
  *
  * CALL PATH: only {@link provisionAgent} (and tests of that path). Ordinary registry writers use
  * {@link commitAcl}, which cannot raise the ceiling — a boolean flag on commitAcl would let any
@@ -174,7 +175,10 @@ async function enumerateLiveAclRows(
  * list of the committed grant and throws when the grant is gone, retiring or of another lifecycle. The
  * record then gets only what `allowSubscribe` and that list share, and the list is read after the
  * record this write replaces, so a delayed call never writes back a channel that
- * {@link narrowGrantedReads} took away. Where there is no record, a closed one (`[]`) is written first
+ * {@link narrowGrantedReads} took away. The ceiling of an existing record is then kept, and what this
+ * call writes is added to it: it holds what any start of this lifecycle was given, so
+ * {@link restoreGrantedReads} can give a channel back after a repeated start. No reader opens a channel
+ * on the ceiling alone. Where there is no record, a closed one (`[]`) is written first
  * and then replaced, so the list never comes from a read that an edit without a record to narrow could
  * have missed. A call that stops in between leaves the agent closed. `pluginChannelsEnabled` then also
  * says what the two lists share ({@link intersectReadLists}).
@@ -196,7 +200,8 @@ export async function reissueAcl(
 /**
  * Write the live read ACL. Never raises the mint-time ceiling: create sets ceiling = allow;
  * updates that exceed the ceiling throw. A retiring row accepts only an empty read list. For a
- * broaden that also remints the JWT, use {@link reissueAcl} from the provisioning path only.
+ * broaden that also remints the JWT, use {@link reissueAcl} from the provisioning path only. That
+ * call replaces the ceiling, or adds to it when it reads the committed grant (`currentReads`).
  */
 export async function commitAcl(
   kv: KV,
@@ -217,8 +222,9 @@ export async function commitAcl(
  * (the reader then DROPS the owner's entries) — distinct from {@link deleteAcl}, which removes the row.
  *
  * The shared write both {@link commitAcl} and {@link reissueAcl} delegate to. Only `opts.reissue`
- * can raise the mint-time ceiling. Both refuse a nonempty write to a retiring row and preserve its
- * marker on an empty write.
+ * can raise the mint-time ceiling: it replaces the ceiling, and with `opts.currentReads` it keeps the
+ * stored one and adds what this write opens. Both refuse a nonempty write to a retiring row and
+ * preserve its marker on an empty write.
  */
 async function writeAcl(
   kv: KV,
@@ -242,8 +248,13 @@ async function writeAcl(
     // Ceiling is writable ONLY by create and by reissueAcl (provision/remint). Plain commitAcl
     // MUST NOT raise it. Legacy rows missing the field treat their then-current allowSubscribe
     // as the ceiling.
+    const first = cur?.record.issuedAllowSubscribe ?? cur?.record.allowSubscribe;
     let issued: string[];
-    if (opts.reissue || !cur) {
+    if (current && isNameList(first)) {
+      // A repeated start of the same lifecycle: an edit in between cut `allowSubscribe` alone, and a
+      // later one may give the channel back.
+      issued = [...first, ...allow.filter((a) => !patternInAllow(first, a, opts.pluginChannelsEnabled))];
+    } else if (opts.reissue || !cur) {
       issued = [...allow];
     } else {
       issued = [...(cur.record.issuedAllowSubscribe ?? cur.record.allowSubscribe)];

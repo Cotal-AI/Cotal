@@ -624,6 +624,7 @@ export class Manager {
       adoptsSeats: () => this.auth !== undefined && !this.userMode,
       onceSeatReconciling: (uid) => this.staticLifecycle.pendingLifecycle(uid),
       lastStoppedAt: (seat) => this.sleepComponent.lastStoppedAt(seat),
+      sleepRefusal: (seat) => this.sleepComponent.turnRefusal(seat),
       assertGoalWriterEpochCurrent: (epoch) => this.assertGoalWriterEpochCurrent(epoch),
       emitGoalProgress: (ref, epoch, event) => this.emitGoalProgress(ref, epoch, event),
       noticeSeatTurns: (seat) => this.noticeSeatTurns(seat),

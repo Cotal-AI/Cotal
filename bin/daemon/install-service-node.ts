@@ -8,8 +8,18 @@ import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.
 import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { registeredServiceSpaces } from "./service-records.js";
+import { readReceipt } from "./install-receipt.js";
 import type { UnitReceipt } from "./install.js";
 import { isLinuxServiceNode, linuxServiceNodePath, matchingLinuxServiceNode, OTHER_SERVICE_NODE, retainLinuxServiceNode, serviceNodeProblem, verifyLinuxServiceNode } from "./service-node.js";
+
+/** The Node that the recorded service starts with, for display, and whether it is Cotal's own copy. */
+export function recordedServiceNode(paths: Pick<DaemonPaths, "state">): { readonly path: string; readonly own: boolean } | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const path = recordedSystemdArgv(readLocalRecordSource(readReceipt(paths)!.unitPath, 64 * 1024, true)!.toString("utf8"))[0]!;
+    return { path, own: isLinuxServiceNode(paths.state, path) };
+  } catch { return undefined; }
+}
 
 export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   const node = recordedSystemdArgv(readFileSync(unitPath, "utf8"))[0]!;

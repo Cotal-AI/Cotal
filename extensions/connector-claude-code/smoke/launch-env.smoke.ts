@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
 import { readRules, skillPluginArgs } from "../src/skill-plugins.js";
+import { UNASKED_TOOLS } from "../src/unasked-tools.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -307,6 +308,18 @@ if (process.platform !== "win32") {
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);
   discardLaunchArtifacts(spec.artifacts ?? []);
   check("discarding the launch's artifacts removes the folder", !existsSync(dir));
+}
+
+// A managed agent in a mode that asks still answers whoever wrote to it. What reaches beyond the agent keeps asking.
+{
+  const rules = (args: readonly string[]) => args.flatMap((a, i) => (a === "--allowedTools" ? (args[i + 1] ?? "").split(",") : [])).filter((rule) => rule.startsWith("mcp__"));
+  const base = { space: "smoke", name: "claude-11", events: false }, wanted = [...UNASKED_TOOLS].map((tool) => `mcp__cotal__${tool}`);
+  const managed = claudeConnector.buildLaunch({ ...base, cwd: managedCwd, launchOptions: { "permission-mode": "default" } } as never), foreground = claudeConnector.buildLaunch(base as never);
+  check("a managed agent may answer, read and listen without a question", ["cotal_dm", "cotal_send", "cotal_yield", "cotal_inbox"].every((tool) => UNASKED_TOOLS.has(tool)) && JSON.stringify(rules(managed.args)) === JSON.stringify(wanted), rules(managed.args));
+  check("each rule names one tool, so none allows a tool that is added later", rules(managed.args).every((rule) => /^mcp__cotal__cotal_[a-z_]+$/.test(rule)), rules(managed.args));
+  check("starting and ending agents, personas, runs, services and files ask", ["spawn", "despawn", "persona", "run", "invoke", "artifact_send", "artifact_fetch", "artifact_unshare"].every((tool) => !rules(managed.args).includes(`mcp__cotal__cotal_${tool}`)), rules(managed.args));
+  check("an agent in the person's own terminal gets no such rule", rules(foreground.args).length === 0, rules(foreground.args));
+  for (const spec of [managed, foreground]) discardLaunchArtifacts(spec.artifacts ?? []);
 }
 
 // The rule that lets Claude Code read a chosen skill's folder names that folder and no other.

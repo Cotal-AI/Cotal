@@ -23,6 +23,8 @@ export async function serveSharedSeat(directory: string, token: string) {
     tool: {
       async hook(name, fn) { hooks.set(name, fn); },
       async transform(edit) { await edit({ add: tool => tools.push(tool), list: () => [] }); },
+      // The shared host offers one fixed list for all its seats.
+      async reload() {},
     },
     event: { async *subscribe({signal}) {
       for await (const [event] of on(events, 'native', {signal})) yield event as OpenCode2Event;

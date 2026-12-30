@@ -185,7 +185,7 @@ function seeMintCells(cell: CellFn, sources: readonly Parsed[]): void {
   // native service signer, renewal of the callout account's own service and sentinel, and the reader of
   // the request account, a user of another account that reads one endpoint's requests and publishes nothing.
   const signers = listDiff(collectCalls(sources, "encodeUser", 0, 3).map(siteLabel), [
-    "encodeUser @ implementations/auth/src/authority-client.ts :: opts.label",
+    "encodeUser @ implementations/auth/src/authority-client.ts :: label",
     'encodeUser @ implementations/auth/src/callout.ts :: "callout"',
     'encodeUser @ implementations/auth/src/callout.ts :: "sentinel"',
     "encodeUser @ implementations/auth/src/callout.ts :: name",

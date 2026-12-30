@@ -3,7 +3,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { dirname, join } from "node:path";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { openVerified, queryDaemon } from "../../daemon/client.js";
@@ -60,7 +60,7 @@ if (${replacement} && process.argv.includes('--apply') && process.env.COTAL_TEST
     try { request = JSON.parse(String(data)); } catch {}
     if (request?.op === 'daemon-retain-stop' && request.commit === true) {
       moveFs.writeFileSync(${JSON.stringify(marker)}, 'commit-boundary');
-      if (${arm === "killed"}) process.kill(process.pid, 'SIGKILL');
+      if (${["killed", "line-changed"].includes(arm)}) process.kill(process.pid, 'SIGKILL');
       const emit = this.emit;
       let reply = '';
       this.emit = function(event, ...values) {
@@ -177,6 +177,14 @@ export async function startRepairMoveFixture({ arm, cliNode, cliEntry, root, env
   const apply = (digest: string, cut = false) => run(second, ["repair", "--apply", digest, "--yes"], cut ? { COTAL_TEST_CUT_MOVE: "1" } : {});
   const exercise = async (probe: Exercise) => {
     const { manager, before, previous, space } = probe;
+    if (arm === "line-changed") {
+      // An update names another copy of Node for the service's next start. The process that runs keeps the one it began with.
+      const node = join(root, "another-node"), was = readFileSync(sourcePath, "utf8"), now = was.replace(`ExecStart=${unitValue(cliNode, true)} `, `ExecStart=${unitValue(node, true)} `);
+      assert.notEqual(now, was);
+      copyFileSync(cliNode, node);
+      writeFileSync(sourcePath, now, { mode: 0o600 });
+      writeFileSync(receiptPath, `${JSON.stringify({ ...JSON.parse(readFileSync(receiptPath, "utf8")), unitSha256: createHash("sha256").update(now).digest("hex") })}\n`, { mode: 0o600 });
+    }
     const oldSource = readFileSync(sourcePath, "utf8"), oldReceipt = readFileSync(receiptPath, "utf8");
     const managerBirth = processBirth(manager.pid), seatBirth = processBirth(previous.pid), ownerBirth = processBirth(before.pid);
     assert.ok(managerBirth && seatBirth && ownerBirth);
@@ -216,13 +224,14 @@ export async function startRepairMoveFixture({ arm, cliNode, cliEntry, root, env
       await plan();
     } else {
       const partial = arm === "before-unit" || arm === "between-files";
-      const result = await apply(reviewed.digest, partial || ["cut", "killed", "manager-gone"].includes(arm));
+      const killed = arm === "killed" || arm === "line-changed";
+      const result = await apply(reviewed.digest, partial || killed || ["cut", "manager-gone"].includes(arm));
       if (arm === "restore") assert.match(JSON.stringify(result.doc), /RETAINED_MOVE_RESTORED/);
       else if (arm === "cut") {
         assert.equal(readFileSync(marker, "utf8"), "commit-reply-cut");
         assert.equal(result.exit, 0, JSON.stringify(result));
-      } else if (partial || arm === "killed" || arm === "manager-gone") {
-        assert.equal(readFileSync(marker, "utf8"), partial ? arm : arm === "killed" ? "commit-boundary" : "commit-accepted");
+      } else if (partial || killed || arm === "manager-gone") {
+        assert.equal(readFileSync(marker, "utf8"), partial ? arm : killed ? "commit-boundary" : "commit-accepted");
         assert.equal(readFileSync(sourcePath, "utf8").includes(second), arm !== "before-unit");
         assert.equal(result.signal, "SIGKILL");
         if (partial) {

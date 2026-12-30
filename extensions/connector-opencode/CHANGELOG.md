@@ -1,5 +1,20 @@
 # @cotal-ai/connector-opencode
 
+## 0.250.2
+
+### Patch Changes
+
+- b64cd14: An OpenCode 2 agent's list of Cotal tools now follows its rights while it runs. On a host that checks rights live, the list was built once before the agent signed in, so tools for files, starting agents, workflows and tags stayed missing.
+
+## 0.250.1
+
+### Patch Changes
+
+- 8563e2e: An OpenCode agent's permission rules now hold for the helpers it starts. If a persona's `launchOptions` deny a tool, such as `permission: {bash: deny}`, a helper the agent started with OpenCode's subagent tool could still use it. Tools the rules don't match keep their existing permissions. A rule that allows a tool now holds for the helpers as well, also where your OpenCode config denies it. An agent definition of your own that allows a tool keeps it. Restart the agent for the rules to apply.
+- f0b8de1: The Cotal app offers Remove for OpenCode, and it removes the program for real. OpenCode's own uninstaller leaves the program in place, so Cotal now deletes the files it installed itself. If another copy of OpenCode is still on the computer, that one stays and the app says so.
+- c82a845: An idle agent on a host without live rights asks the delivery service for them less and less often, up to five minutes apart, instead of every ten seconds. An agent that lost its channel tags tool doesn't see the tool again while its current rights can't be read.
+- 1044409: A workflow step that an agent finishes while its mesh connection is away now ends once the connection is back, with its own result: `done`, `blocked` with the reason, or what the agent yielded itself. Until now that result was sent once and then dropped. The step stayed open until its deadline or took the result of the agent's next turn, and the roster went on showing the agent as working.
+
 ## 0.250.0
 
 ### Patch Changes

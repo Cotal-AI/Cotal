@@ -10,7 +10,8 @@
  */
 import { MeshAgent, cotalToolSpecs, type AgentConfig } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { PLAN_TOOLS, StructuredPrompts } from "../src/structured-prompts.js";
+import { StructuredPrompts } from "../src/structured-prompts.js";
+import { UNASKED_TOOLS } from "../src/unasked-tools.js";
 import { StructuredSeat } from "../src/structured-seat.js";
 import type { ClaudeStructuredTransport } from "../src/structured-transport.js";
 
@@ -86,7 +87,7 @@ async function rig(mode: string | undefined) {
   const id = await question("mcp__cotal__cotal_dm", {}, { to: "peer", text: "hi" });
   check("in plan the agent answers a message without a question to its owner", asked.length === 0 && shown.length === 0
     && JSON.stringify(answer(id)) === JSON.stringify({ behavior: "allow", updatedInput: { to: "peer", text: "hi" } }), { asked: asked.length, shown, said: answer(id) });
-  for (const tool of PLAN_TOOLS) await question(`mcp__cotal__${tool}`);
+  for (const tool of UNASKED_TOOLS) await question(`mcp__cotal__${tool}`);
   check("and uses every other tool of the list", asked.length === 0, asked.map((a) => a.title));
 }
 
@@ -119,7 +120,7 @@ async function rig(mode: string | undefined) {
   const config = { space: "s", name: "n", servers: "nats://127.0.0.1:1", kind: "agent", tls: false, subscribe: [], allowSubscribe: [], allowPublish: [],
     capabilities: ["spawn", "run", "artifacts", "tags"] } as unknown as AgentConfig;
   const has = cotalToolSpecs(config, "claude-code", {}).map((spec) => spec.name).sort();
-  check("each tool of a seat either runs in plan or asks", JSON.stringify([...PLAN_TOOLS, ...ASKS].sort()) === JSON.stringify(has), { has, listed: [...PLAN_TOOLS, ...ASKS].sort() });
+  check("each tool of a seat either runs without a question or asks", JSON.stringify([...UNASKED_TOOLS, ...ASKS].sort()) === JSON.stringify(has), { has, listed: [...UNASKED_TOOLS, ...ASKS].sort() });
 }
 
 // ── what the roster says ──

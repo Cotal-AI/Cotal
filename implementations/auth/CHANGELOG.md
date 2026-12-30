@@ -1,5 +1,40 @@
 # @cotal-ai/auth
 
+## 0.250.2
+
+### Patch Changes
+
+- 0a5b394: An agent whose channel access is checked live can use channel tags. Its sign-in names no channel, so the Auth service refused `cotal_tags` on every one. The service now asks the same live decision that serves the agent's channel reads: a grant opens the tags of a channel on the same connection, and the end of the grant closes them. On a host with the dedicated Manager or file entry, an agent that signed in before this update is refused until it signs in again.
+- 033668a: The Auth service now removes the small files it writes at a sign-in, about an hour later. They used to stay in its state folder for good, up to three for each sign-in. The files of grants, started agents and workflows stay as they are.
+- f1e6269: Prepares the next step of changes to who may access what: the storage can now record the start and the end of a membership. No command uses it yet, so nothing changes for you.
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/lang@0.250.2
+
+## 0.250.1
+
+### Patch Changes
+
+- faa92c8: Add groundwork for access rules in the auth service. It is not switched on, and nothing changes for existing spaces. The checks on the local service's folder and socket moved to `@cotal-ai/seat` and are the same.
+- f5876ce: Agent owners and admins who govern an agent can see and decline its live rights requests even when they do not hold the requested rights. Other governing reviewers can decline a request when they hold every requested right. Approving a request still requires authority to give each approved right.
+- 70dd847: Signed-in agents recover their endpoint listing when they retry a failed first connection. The retry uses a fresh connection name so the auth service can issue permissions for that connection.
+- 7fee120: For hosts that enroll agents through the `commit` input of the enrollment door: an agent whose start got no answer starts when you start it again the same way. The repeated start gets the agent that is already enrolled, with the rights it has now. Until now the door refused it with `replay unresolved`, and the name could not be used on that Manager. A repeat on a connection that takes access changes live is still refused.
+- 5d99189: Service endpoints registered through the sign-in service's API can submit more command schemas in one cluster. The sign-in service checks that the broker credential for the submitted artifacts fits before it compiles the contract or asks for approval. A sign-in service from an earlier release still refuses such a registration, so update the service first.
+- 58a3c03: A workflow run attempt for a run that has no admission record is refused again with a sentence that names the run and says it has no admission record. When the record or its revocation marker cannot be read, the refusal names the run and no longer speaks of a cancel request.
+- Updated dependencies [70dd847]
+- Updated dependencies [5d99189]
+- Updated dependencies [58a3c03]
+- Updated dependencies [b2acbbb]
+- Updated dependencies [24d7fb3]
+  - @cotal-ai/core@0.250.1
+  - @cotal-ai/workspace@0.250.1
+  - @cotal-ai/lang@0.250.1
+
 ## 0.250.0
 
 ### Minor Changes

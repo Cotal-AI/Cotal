@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1333,
+    "total": 1337,
     "honest-text": 77,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1083
+    "non-render/control": 1087
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -889,6 +889,20 @@
       "kind": "status-token",
       "anchor": "\"offline\"",
       "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "runningAgentsLines(staying, agents.running)",
+      "class": "non-render/control",
+      "rationale": "The update names the agents whose process runs, because they keep a Manager on its version. It says nothing about their work."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "uncheckedAgentsLine(staying)",
+      "class": "non-render/control",
+      "rationale": "The update reports that it could not read the list of agents, not what an agent does."
     },
     {
       "path": "implementations/cli/src/commands/update-process.ts",
@@ -3839,23 +3853,23 @@
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "this.askEnding(id, status, opts)",
+      "anchor": "this.askEnding(id, result)",
       "class": "non-render/control",
-      "rationale": "Turn-yield request: passes the caller's yield status to the manager; it is a request field, not a rendered presence status."
+      "rationale": "Turn-yield request: passes the caller's yield result to the manager; it is a request field, not a rendered presence status."
     },
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "this.sendYield(t.goalId, status, opts)",
+      "anchor": "this.sendYield(t.goalId, result)",
       "class": "non-render/control",
-      "rationale": "Turn-yield request: passes the caller's yield status to the manager; it is a request field, not a rendered presence status."
+      "rationale": "Turn-yield request: passes the caller's yield result to the manager; it is a request field, not a rendered presence status."
     },
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": ", opts);\n    if (!r.ok) return r;\n    this.yieldedSincePu",
+      "anchor": " if (canPass(r.code)) { t.result = result; this.pullLater(); }\n  ",
       "class": "non-render/control",
-      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
+      "rationale": "Turn-yield control flow: keeps a result the manager could not take, to send it again; it is not presence status."
     },
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
@@ -3867,23 +3881,30 @@
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "s const } : {}) });\n    return r;\n  }\n\n  private sendYiel",
+      "anchor": "s const } : {}) });\n    return r;\n  }\n\n  /** The turns wh",
       "class": "non-render/control",
       "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
     },
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "this.sendYield(goalId, status, opts)",
+      "anchor": "is.pullLater(); }\n      return r;\n    }\n    this.yieldedS",
       "class": "non-render/control",
-      "rationale": "Turn-yield request: passes the caller's yield status to the manager; it is a request field, not a rendered presence status."
+      "rationale": "Turn-yield control flow: returns the manager's refusal to the caller early; the status is a request field, not a rendered presence status."
     },
     {
       "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "   const state = r.ok ? endingOf(r) : undefined;\n    // An ",
+      "anchor": "held.result = result",
       "class": "non-render/control",
-      "rationale": "Turn-yield control flow: reads the ending the manager named for a turn, to word a refusal; it is not presence status."
+      "rationale": "Turn-yield control flow: keeps the result an ended turn still owes the run; it is not presence status."
+    },
+    {
+      "path": "extensions/connector-core/src/agent-turns.ts",
+      "kind": "derived-output",
+      "anchor": "`turn \"${t.goalId}\" ended with your session turn, and its result \"${t.result?.status}\" is on its way to the run, so this yield was not recorded`",
+      "class": "non-render/control",
+      "rationale": "Refusal text: names the result (done, blocked or handoff) that an ended turn still owes the run; it is not presence status."
     },
     {
       "path": "extensions/connector-core/src/feedback.ts",
@@ -4312,6 +4333,13 @@
       "rationale": "Doctor renewal authority: records that the repair ran without the mesh lease; not an agent presence status."
     },
     {
+      "path": "implementations/cli/src/commands/update-stay.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "An agent held asleep has no process, so the update leaves it out of the running agents. The state is not displayed."
+    },
+    {
       "path": "implementations/cli/src/commands/who.ts",
       "kind": "status-token",
       "anchor": "t waitingFlag = { name: \"waiting\", type: \"boolean\", descr",
@@ -4512,9 +4540,9 @@
       "rationale": "Connector lifecycle: stores the in-memory turn status field beside the seat status; not a rendered textual progress claim."
     },
     {
-      "path": "extensions/connector-core/src/agent-presence.ts",
+      "path": "extensions/connector-core/src/agent-turns.ts",
       "kind": "derived-output",
-      "anchor": "this.yieldTurn(status, { turn: t.goalId, ...(note !== undefined ? { note } : {}) })",
+      "anchor": "this.yieldTurn(status, { turn: t.goalId, ...rest })",
       "class": "non-render/control",
       "rationale": "Yields each surfaced run turn when the harness turn ends, done or blocked with the failure as its note; the argument is a turn-control token, not a peer's presence, and nothing is rendered here."
     },

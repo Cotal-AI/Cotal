@@ -305,7 +305,7 @@ async function registerStandinManagerEndpoint(
   space: string,
   instanceId: string,
   servePrincipal: string,
-  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  seats: readonly (LocalLegacyCutoverSeat & { status: "exited" | "running" })[],
   opts: {
     version?: string;
     omitVersion?: boolean;
@@ -482,7 +482,7 @@ async function openLiveLegacyStack(
   root: string,
   label: string,
   space: string,
-  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  seats: readonly (LocalLegacyCutoverSeat & { status: "exited" | "running" })[],
   installedEntry: string,
   opts: {
     omitVersion?: boolean;
@@ -718,7 +718,7 @@ async function runCell1(root: string, sharedXdgHome: string): Promise<void> {
   const capOk = LEGACY_BOUNDARY_CUTOVER_CAP_MS === EXPECTED_CAP_MS && MAX_PAUSE_SLICE_MS === EXPECTED_SLICE_MS;
 
   const { seat: liveSeat } = makeWorkspace(root, "cell1-live-seat");
-  const live = await openLiveLegacyStack(root, "cell1-live", "cut_live", [{ ...liveSeat, status: "idle" }], distCli);
+  const live = await openLiveLegacyStack(root, "cell1-live", "cut_live", [{ ...liveSeat, status: "exited" }], distCli);
   let liveOk = false;
   let seedDidNotHold = false;
   let seedFailTail = "";
@@ -789,7 +789,7 @@ async function runCell2(root: string): Promise<void> {
     root,
     "cell2-live",
     "cut_cap",
-    [{ ...idleSeat, status: "idle" }, { ...busySeat, status: "running" }],
+    [{ ...idleSeat, status: "exited" }, { ...busySeat, status: "running" }],
     entryScript(),
   );
   try {
@@ -1158,6 +1158,36 @@ async function runCell5(root: string): Promise<void> {
     "caller-refuses-remote-authority-and-skips-custodied",
     remoteOk && custOk,
     `remote=${remoteOut.kind}:${remoteOut.reason ?? "none"} cust=${custOut.kind}:${custOut.reason ?? "none"}`,
+  );
+}
+
+/** An agent can start between the look at the Manager's agents and the preparation. The Manager's own
+ *  prepared list then names it, and nothing may be stopped. */
+async function runCellAgentStartedMeanwhile(root: string): Promise<void> {
+  const { ws, seat } = makeWorkspace(root, "cell-agent-started");
+  const auth = await createSpaceAuth("cut_started");
+  const attempt = async (agents: readonly string[]) => {
+    const tracker = makeHoldLoopTracker();
+    let commits = 0, aborts = 0;
+    const { deps } = makeBaseDeps(tracker, [seat], {
+      preparePreservation: async () => ({ ok: true, agents }),
+      abortPreservation: async () => { aborts++; return true; },
+      commitPreservation: async () => { commits++; return { ok: true }; },
+    });
+    const out = await runLocalLegacyBoundaryCutover({
+      space: "cut_started", root: ws, servers: "nats://127.0.0.1:4222", mode: "auth", auth,
+      oldVersion: "0.205.1", targetVersion: "0.206.0", capMs: 5_000, stackKind: "controller", seats: [seat], deps,
+    });
+    return { kind: out.kind, line: out.userLine, commits, aborts };
+  };
+  const late = await attempt([seat.name, "late"]);
+  const known = await attempt([seat.name]);
+  record(
+    "caller-stops-nothing-when-an-agent-started-after-the-look",
+    late.kind === "stayed" && late.commits === 0 && late.aborts === 1 &&
+      late.line === "The agent host for cut_started stays on 0.205.1. An agent started on it during the update. Run `cotal update` again." &&
+      known.kind === "moved" && known.commits === 1,
+    `late=${JSON.stringify(late)} known=${JSON.stringify(known)}`,
   );
 }
 
@@ -1557,7 +1587,7 @@ async function runCell14(root: string, sharedXdgHome: string): Promise<void> {
     root,
     "cell14-same-epoch",
     "cut_same_epoch",
-    [{ ...seat, status: "idle" }],
+    [{ ...seat, status: "exited" }],
     distCli,
     { omitVersion: true, keepServingOnStandinExit: true },
   );
@@ -1618,7 +1648,7 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
   const distCli = join(repoRoot, "bin", "dist", "cotal.js");
   const { seat } = makeWorkspace(root, "cell15-seat");
-  const live = await openLiveLegacyStack(root, "cell15-wrong-attempt", "cut_wrong_attempt", [{ ...seat, status: "idle" }], distCli);
+  const live = await openLiveLegacyStack(root, "cell15-wrong-attempt", "cut_wrong_attempt", [{ ...seat, status: "exited" }], distCli);
   let wrongCandidate: ChildProcess | undefined;
   let lastPollErr = "";
   const prevHome = process.env.COTAL_HOME;
@@ -1892,7 +1922,7 @@ async function runCell19(root: string, sharedXdgHome: string): Promise<void> {
     root,
     "cell19-bad-attempt-reply",
     "cut_bad_attempt",
-    [{ ...seat, status: "idle" }],
+    [{ ...seat, status: "exited" }],
     distCli,
   );
   const prevHome = process.env.COTAL_HOME;
@@ -1975,7 +2005,7 @@ async function runCell20(root: string, sharedXdgHome: string): Promise<void> {
     root,
     "cell20-pin-instance",
     "cut_pin_inst",
-    [{ ...seat, status: "idle" }],
+    [{ ...seat, status: "exited" }],
     distCli,
     { addForeignResponder: true },
   );
@@ -2023,7 +2053,7 @@ async function runCell21(root: string, sharedXdgHome: string): Promise<void> {
   const distCli = join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), "bin", "dist", "cotal.js");
   const { seat } = makeWorkspace(root, "cell21-seat");
   const space = "cut_long_wait";
-  const live = await openLiveLegacyStack(root, "cell21-long-wait", space, [{ ...seat, status: "idle" }], distCli);
+  const live = await openLiveLegacyStack(root, "cell21-long-wait", space, [{ ...seat, status: "exited" }], distCli);
   const prevHome = process.env.COTAL_HOME;
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const realNow = Date.now;
@@ -2090,7 +2120,7 @@ async function runCell22(root: string, sharedXdgHome: string): Promise<void> {
   const distCli = join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), "bin", "dist", "cotal.js");
   const { seat } = makeWorkspace(root, "cell22-seat");
   const space = "cut_long_resume";
-  const live = await openLiveLegacyStack(root, "cell22-long-resume", space, [{ ...seat, status: "idle" }], distCli);
+  const live = await openLiveLegacyStack(root, "cell22-long-resume", space, [{ ...seat, status: "exited" }], distCli);
   const prevHome = process.env.COTAL_HOME;
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const realNow = Date.now;
@@ -2170,6 +2200,7 @@ try {
   await runCell("caller-releases-once-when-the-stop-and-the-release-both-reject", () => runCellStopAndReleaseReject(scratchRoot));
   await runCell("caller-reports-non-missing-resume-failure", () => runCell4(scratchRoot));
   await runCell("caller-refuses-remote-authority-and-skips-custodied", () => runCell5(scratchRoot));
+  await runCell("caller-stops-nothing-when-an-agent-started-after-the-look", () => runCellAgentStartedMeanwhile(scratchRoot));
   await runCell("mover-outside-custody-leaves-legacy-manager-zero-mints-zero-holds", () => runCell6(scratchRoot));
   await runCell("open-mode-broker-mismatch-and-unprovable-host-refuses-zero-holds", () => runCell7(scratchRoot));
   await runCell("caller-refuses-unverified-entry-or-unfinished-seed-or-stuck-journal", () => runCell8(scratchRoot));

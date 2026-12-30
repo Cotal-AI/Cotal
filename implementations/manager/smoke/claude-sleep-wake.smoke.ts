@@ -394,12 +394,11 @@ try {
   check("the woken launch resumes the same transcript by path and does not fork",
     flagOf(wokenArgv, "--resume") === transcript && !(wokenArgv ?? []).includes("--fork-session") && !(wokenArgv ?? []).includes("--session-id"),
     { launched: wokenArgv !== undefined, resumesTranscript: flagOf(wokenArgv, "--resume") === transcript, forks: (wokenArgv ?? []).includes("--fork-session"), pinsSession: (wokenArgv ?? []).includes("--session-id") });
-  // Only the relaunched program counts: a seat that never slept would take the same message itself. A
-  // message waiting when the session starts rides the SessionStart reply, one that arrives later the
-  // next UserPromptSubmit; either hands it to the relaunched program.
+  // Only the relaunched program counts: a seat that never slept would take the same message itself. The
+  // message waits for the turn its wake starts, because a session start begins none.
   const relayed = woken === undefined ? undefined : await until(() => logEntries().find((e) =>
-    e.pid === woken.pid && (e.hook === "SessionStart" || e.hook === "UserPromptSubmit") && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
-  check("the message sent while the seat slept reaches the relaunched program", relayed !== undefined,
+    e.pid === woken.pid && e.reply?.includes("DM_WHILE_CLAUDE_SLEPT")), 30_000);
+  check("the message sent while the seat slept starts a turn of the relaunched program", relayed?.hook === "UserPromptSubmit",
     { woken: woken !== undefined, carriedBy: relayed === undefined ? "none" : kindOf(relayed), ...shape(logEntries(), "DM_WHILE_CLAUDE_SLEPT") });
   // The Manager appends the notice to the woken seat's persona, which Claude Code receives as the
   // system-prompt file its argv names; the seat is running, so the launch's file is still there.
@@ -484,6 +483,22 @@ try {
   check("control: that refusal comes no later than 40 s after the woken program began (its 30 s budget and a 10 s exit proof)",
     stuckFromLaunch !== undefined && stuckFromLaunch <= 40_000, { fromLaunchMs: stuckFromLaunch ?? null, elapsedMs: stuckMs });
 
+  // Claude Code shortens the name it makes from a path this long, so the connector doesn't guess where the conversation lies.
+  const far = join(root, "f".repeat(229 - root.length)), farLog = join(far, "claude-log.jsonl");
+  mkdirSync(far, { recursive: true, mode: 0o700 });
+  writeFileSync(join(far, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["seat.cjs"] } } }));
+  writeFileSync(join(root, ".cotal", "agents", "far-dozer.md"), "---\nname: far-dozer\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n");
+  const away = await manager.startAgent({ name: "far-dozer", agent: "claude", events: false, cwd: far });
+  assert.ok(away.ok, away.error);
+  assert.ok(await until(() => rowOf("far-dozer")?.status === "idle", 30_000));
+  await peer.unicastAttributed(rowOf("far-dozer")!.card.id, "TURN_FAR_AWAY");
+  assert.ok(await until(() => existsSync(farLog) && readFileSync(farLog, "utf8").includes('"hook":"Stop"'), 20_000));
+  assert.ok(await until(() => rowOf("far-dozer")?.status === "idle", 15_000));
+  const unfound = await manager.sleep("far-dozer");
+  check("an agent whose conversation a wake would not find keeps running, and the answer says why",
+    !unfound.ok && /more than 200 characters/.test(unfound.error ?? "") && !unfound.error!.includes(far) && manager["agents"].get("far-dozer")?.handle.status() === "running",
+    { slept: unfound.ok, wakes: unfound.ok ? (await manager.wake("far-dozer")).ok : undefined });
+
   type Stop = (args: Record<string, unknown>, caller: string, admin: boolean) => Promise<{ ok: boolean; error?: string }>;
   const stopped = await (manager as unknown as { opStop: Stop }).opStop({ name: "dozer", graceful: true }, "operator", true);
   check("the woken seat stops cleanly", stopped.ok === true, { ok: stopped.ok === true });
@@ -498,7 +513,7 @@ try {
   if (root) rmSync(root, { recursive: true, force: true });
 }
 
-const EXPECTED_CHECKS = 27 - skipped;
+const EXPECTED_CHECKS = 28 - skipped;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE: ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

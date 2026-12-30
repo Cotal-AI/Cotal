@@ -12,6 +12,7 @@ import type { ConnectionState } from "./endpoint-connection-state.js";
 import { OBSERVER_CONN_NAME_PREFIX, type EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { requireBrokerFloor } from "./broker-floor.js";
+import { ownsDescribeSentinelReadRefusal } from "./endpoint-caller.js";
 import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
@@ -790,6 +791,7 @@ export class EndpointConnection {
           continue;
         }
         if (s.type !== "error") continue;
+        if (ownsDescribeSentinelReadRefusal(s.error)) continue;
         if (s.error instanceof PermissionViolationError && this.parts.consumers.ownsChatSubRefusal(s.error)) continue;
         // A refused principal-route request publish or subscription belongs to the call that throws
         // it or the serve that ends on it (SPEC 13.21). A refused reply publish has no owner, so it

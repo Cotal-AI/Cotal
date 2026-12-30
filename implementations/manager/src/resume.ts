@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
@@ -420,6 +420,19 @@ function checkEndedRelease(root: string, path: string, record: SeatRecord): void
 
 function releasedSeatReferencePath(root: string, space: string, name: string): string {
   return join(root, ".cotal", "seat-records", space, `${name}.runtime-ref`);
+}
+
+/** The names of the seats a default stop released. Only a missing folder means there are none. */
+export function releasedSeatNames(root: string, space: string): string[] {
+  let files: string[];
+  try {
+    files = readdirSync(join(root, ".cotal", "seat-records", space));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  const ending = ".runtime-ref";
+  return files.filter((file) => file.endsWith(ending) && file !== ending).map((file) => file.slice(0, -ending.length)).sort();
 }
 
 export function writeReleasedSeatReference(root: string, space: string, name: string, reference: ReleasedSeatReference): void {

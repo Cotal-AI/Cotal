@@ -20,7 +20,7 @@ import { createClaudeHandle, createWakePolicy, type WakePolicy } from "./hooks.j
 import { armManagedWakeReport, managedWake, watchManagedWake } from "./managed-wake.js";
 import { claudeNaming } from "./naming.js";
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
-import { claudeLocalStore } from "./saved-session-record.js";
+import { claudeLocalStore, assertClaudeSessionInReach } from "./saved-session-record.js";
 import { claudeSessionCommands } from "./session-commands.js";
 import { createSessionGate } from "./session-gate.js";
 import { terminalSkills } from "./terminal-skills.js";
@@ -108,6 +108,14 @@ function createWorkerToolCaller(
   };
 }
 
+/** Whether the Claude Code process that started this one still runs. Its end gives this process another parent, except
+ *  on Windows, where the number itself is looked up. */
+function runsUnder(pid: number): boolean {
+  if (process.platform !== "win32") return process.ppid === pid;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
 export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: ClaudeHandoffState): ClaudeWorkerHandle {
   const { env, config, warn } = surface;
   let channelActive = handoff ? handoff.negotiated.claudeChannel : surface.negotiated.claudeChannel;
@@ -125,6 +133,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     surfaced: (items) => wake?.surfaced(items),
     orientation: async () => (agent.connected ? orientationCard(agent, config, "claude-code", env) : undefined),
     idle: () => turns.idle(),
+    running: () => surface.claudePid === undefined || runsUnder(surface.claudePid),
     ...(handoff ? { initial: { turnOpen: handoff.turnOpen, lastDelivery: handoff.lastDelivery } } : {}),
   });
 
@@ -160,11 +169,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),
   });
-  const gate = createSessionGate(
-    agent,
-    hooks.handle,
-    handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined,
-  );
+  const gate = createSessionGate(agent, hooks.handle, handoff ? { session: handoff.session, turnOpen: handoff.turnOpen } : undefined, (session) => assertClaudeSessionInReach(session, realpathSync(process.cwd()), env));
 
   wake = createWakePolicy(agent, (params) => surface.notifyChannel(params), warn, managed.commandWake);
   wake.setChannelActive(channelActive);
@@ -216,7 +221,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
       managed.report();
       return channelActive;
     },
-    hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || agent.inboxPreview().some((i) => i.id === ""),
+    hasActiveLatch: () => agent.queuedCommands > 0 || agent.quiesced || claude.carrying() || agent.inboxPreview().some((i) => i.id === ""),
     async beginSwapDrain(): Promise<void> { swapDraining = true; },
     cancelSwapDrain(): void { swapDraining = false; },
     async suspendForHandoff(): Promise<ClaudeHandoffState> {

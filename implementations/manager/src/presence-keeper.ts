@@ -47,6 +47,9 @@ export const PRESENCE_KEEPER_HEARTBEAT_MS = 2_000;
 /** Renew a keeper credential 5 minutes before its 1-hour JWT expires. */
 const KEEPER_RENEW_LEAD_MS = 5 * 60 * 1_000;
 
+/** The pause before another new credential, and the longest one before another sign-in with the same credential. */
+const KEEPER_RETRY_MS = 30_000;
+
 const enc = new TextEncoder();
 
 export interface KeeperTarget {
@@ -213,6 +216,10 @@ export async function fencePresenceKeepers(
 /** Active standalone presence keeper for one sleeping seat. */
 export class PresenceKeeper {
   private nc?: NatsConnection;
+  /** The newest credential. It is used for every sign-in until it is about to expire. */
+  private held?: MintedKeeper;
+  /** Sign-ins with the held credential that failed since the last one that worked. */
+  private failedSignIns = 0;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private renewTimer?: ReturnType<typeof setTimeout>;
   private renewal?: Promise<void>;
@@ -230,6 +237,13 @@ export class PresenceKeeper {
   /** Mint + persist the keeper credential and dial the standalone connection WITHOUT publishing `asleep` yet. */
   async prepare(): Promise<void> {
     if (this.closed) throw new Error("keeper is already closed");
+    await this.issue();
+    await this.signIn();
+    this.armRenewal();
+  }
+
+  /** Mint and persist a new credential, before anything signs in with it. */
+  private async issue(): Promise<void> {
     const minted = await issuePresenceKeeperCredential(this.deps, {
       owner: this.target.owner,
       actor: this.target.actor,
@@ -239,16 +253,28 @@ export class PresenceKeeper {
     const next = [...this.keepers.filter((k) => k.exp > nowSec), minted.entry];
     this.keepers.splice(0, this.keepers.length, ...next);
     this.deps.persistKeepers(next);
-    this.nc = await this.deps.dial({
-      ...standaloneConnectOpts({ creds: minted.creds, tls: false }),
-      maxReconnectAttempts: -1,
-    });
-    this.armRenewal(minted.entry.exp);
+    this.held = minted;
+  }
+
+  /** Sign in with the held credential, in place of the present connection. */
+  private async signIn(): Promise<void> {
+    const previous = this.nc;
+    this.nc = await this.deps.dial({ ...standaloneConnectOpts({ creds: this.held!.creds, tls: false }), maxReconnectAttempts: -1 });
+    if (!previous) return;
+    try { await drainAndClose(previous); } catch { try { await previous.close(); } catch { /* ignore */ } }
+  }
+
+  /** Go on showing the seat as asleep after a fence that did not complete, with the credential the keeper holds. */
+  async resume(): Promise<void> {
+    this.closed = false;
+    this.renewal = this.signIn().then(() => this.armRenewal(), (error: unknown) => this.tryAgain(error));
+    await this.renewal;
+    await this.startHeartbeat();
   }
 
   /** Write the initial `asleep` presence record and start the 2 s heartbeat timer. */
   async startHeartbeat(): Promise<void> {
-    if (this.closed || !this.nc) return;
+    if (this.closed) return;
     this.heartbeatTimer = setInterval(() => {
       void this.writeAsleep().catch((err) => {
         if (!this.closed) console.error(`! presence keeper ${this.target.card.name}: ${rejectionText(err)}`);
@@ -307,59 +333,50 @@ export class PresenceKeeper {
   /** Close the keeper connection and verify-fence every non-expired keeper credential minted for this seat. */
   async closeAndFence(opts?: { deleteKey?: boolean }): Promise<{ ok: true } | { ok: false; remaining: PersistedKeeperEntry[]; error: string }> {
     await this.closeConnection(opts);
-    const result = await fencePresenceKeepers(this.deps, this.keepers);
-    if (!result.ok) {
-      this.keepers.splice(0, this.keepers.length, ...result.remaining);
-      return result;
-    }
-    this.keepers.length = 0;
-    return { ok: true };
+    return fencePresenceKeepers(this.deps, this.keepers);
   }
 
-  private armRenewal(expSec: number): void {
+  /** How long the held credential is still good. */
+  private heldForMs(): number { return (this.held?.entry.exp ?? 0) * 1_000 - Date.now(); }
+
+  private armRenewal(): void {
+    this.failedSignIns = 0;
+    this.renewIn(Math.max(5_000, this.heldForMs() - KEEPER_RENEW_LEAD_MS), true);
+  }
+
+  /** After a failed sign-in or renewal. A credential that is not about to expire is used again, so an outage adds no
+   *  ledger row for each try. */
+  private tryAgain(error: unknown): void {
+    if (this.closed) return;
+    console.error(`! presence keeper renewal ${this.target.card.name}: ${rejectionText(error)}`);
+    const fresh = this.heldForMs() <= KEEPER_RENEW_LEAD_MS;
+    this.renewIn(fresh ? KEEPER_RETRY_MS : Math.min(KEEPER_RETRY_MS, 1_000 * 2 ** this.failedSignIns++), fresh);
+  }
+
+  private renewIn(delayMs: number, fresh: boolean): void {
     if (this.closed) return;
     if (this.renewTimer) clearTimeout(this.renewTimer);
-    const delayMs = Math.max(5_000, expSec * 1_000 - Date.now() - KEEPER_RENEW_LEAD_MS);
     this.renewTimer = setTimeout(() => {
-      this.renewal = this.renewCredential().catch((err) => {
-        if (this.closed) return;
-        console.error(`! presence keeper renewal ${this.target.card.name}: ${rejectionText(err)}`);
-        this.armRenewal(Math.min(expSec, Math.floor(Date.now() / 1000) + KEEPER_RENEW_LEAD_MS / 1000 + 30));
-      });
+      this.renewal = this.renewCredential(fresh).catch((error: unknown) => this.tryAgain(error));
     }, delayMs);
     this.renewTimer.unref?.();
   }
 
-  private async renewCredential(): Promise<void> {
+  private async renewCredential(fresh = true): Promise<void> {
     if (this.closed) return;
-    const minted = await issuePresenceKeeperCredential(this.deps, {
-      owner: this.target.owner,
-      actor: this.target.actor,
-      lifecycleUid: this.target.lifecycleUid,
-    });
-    const nowSec = Math.floor(Date.now() / 1_000);
-    const next = [...this.keepers.filter((k) => k.exp > nowSec), minted.entry];
-    this.keepers.splice(0, this.keepers.length, ...next);
-    this.deps.persistKeepers(next);
+    if (fresh) await this.issue();
     if (this.closed) return;
-    const oldNc = this.nc;
-    const nextNc = await this.deps.dial({
-      ...standaloneConnectOpts({ creds: minted.creds, tls: false }),
-      maxReconnectAttempts: -1,
-    });
-    this.nc = nextNc;
-    if (oldNc) {
-      try { await drainAndClose(oldNc); } catch { try { await oldNc.close(); } catch { /* ignore */ } }
-    }
+    await this.signIn();
     // Fence superseded keeper entries once the replacement connection is up.
-    const prior = this.keepers.filter((k) => k.credentialId !== minted.entry.credentialId);
+    const { entry } = this.held!;
+    const prior = this.keepers.filter((k) => k.credentialId !== entry.credentialId);
     if (prior.length > 0) {
       const fenced = await fencePresenceKeepers(this.deps, prior);
-      const kept = fenced.ok ? [minted.entry] : [...fenced.remaining, minted.entry];
+      const kept = fenced.ok ? [entry] : [...fenced.remaining, entry];
       this.deps.persistKeepers(kept);
       this.keepers.splice(0, this.keepers.length, ...kept);
     }
-    this.armRenewal(minted.entry.exp);
+    this.armRenewal();
   }
 }
 
@@ -393,10 +410,12 @@ export async function callControlQuiesce(endpoint: ControlEndpoint): Promise<
   }
 }
 
-export async function callControlUnquiesce(endpoint: ControlEndpoint): Promise<void> {
+/** Lift the sleep gate that a `quiesce` raised. True once the connector confirmed it. */
+export async function callControlUnquiesce(endpoint: ControlEndpoint): Promise<boolean> {
   try {
-    await controlCall(endpoint, { op: "unquiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
-  } catch { /* best-effort unquiesce on pre-stop abort */ }
+    const raw = await controlCall(endpoint, { op: "unquiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
+    return (JSON.parse(raw) as { ok?: unknown }).ok === true;
+  } catch { return false; }
 }
 
 /** Read the exact seat's retained root expiry before quiescing or stopping it. */

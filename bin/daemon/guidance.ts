@@ -1,4 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debuglog } from "node:util";
@@ -7,6 +8,7 @@ import type { AccountComputerStatus } from "./account-state.js";
 import { EndpointRefusal, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { system32 } from "./install-win32.js";
+import { unitReceiptFile } from "./install-receipt.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
@@ -62,10 +64,7 @@ const serviceOfTheApp = (): boolean => process.platform === "win32" && existsSyn
 /** A default install whose shell home the service will not resolve. An unreadable or uncertain
  *  service environment changes nothing: the install keeps the refusal it already had. */
 export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAccount: WindowsAccountReader = readWindowsAccount, ofTheApp = serviceOfTheApp()): CommandFailure | undefined {
-  if (process.platform !== "linux" && process.platform !== "win32") return undefined;
-  // Linux checks only a shell COTAL_HOME. Windows always checks: clearing LOCALAPPDATA still
-  // leaves the service on the account value, which is the reported mismatch.
-  if (process.platform === "linux" && !env.COTAL_HOME) return undefined;
+  if (process.platform !== "linux" && process.platform !== "darwin" && process.platform !== "win32") return undefined;
   const environment = readServiceEnvironment(env, readAccount);
   if (environment === undefined) return undefined;
   if (ofTheApp) environment.delete("COTAL_HOME");
@@ -77,13 +76,21 @@ export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAc
     const accountLocal = windowsProfileLocal(environment);
     // Compare the parents first: realpath cannot resolve a Cotal child that does not exist yet.
     if (shellLocal && accountLocal && sameDirectory(shellLocal, accountLocal)) return undefined;
-  }
+  } else if (process.platform !== "win32" && !env.COTAL_HOME && !environment.has("COTAL_HOME") && sameAccountHome(environment)) return undefined;
   if (sameDirectory(shellHome, serviceHome)) return undefined;
   const remedy = serviceHomeRemedy(environment, env);
   if (!remedy) return undefined;
-  return new CommandFailure("refused", "CONFLICT", `this shell resolves the daemon home to ${shellHome}, but the background service resolves it to ${serviceHome}. Nothing was registered.`, {
-    remedy,
+  // With the other home every command refuses a service that was set up from this one, so it has to go first.
+  const recorded = process.platform !== "win32" && serviceRecorded(join(shellHome, "daemon"));
+  return new CommandFailure("refused", "CONFLICT", `this shell resolves the daemon home to ${shellHome}, but the background service resolves it to ${serviceHome}. Nothing was registered.${recorded ? " An earlier service was set up from this shell, and it can be removed only from here. Remove it first." : ""}`, {
+    remedy: recorded ? `cotal daemon stop && cotal daemon uninstall; ${remedy}` : remedy,
   });
+}
+
+/** Whether a daemon folder holds the record of a service. One that can't be looked at counts as there. */
+function serviceRecorded(state: string): boolean {
+  try { lstatSync(unitReceiptFile({ state })); return true; }
+  catch (error) { return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""); }
 }
 
 /** `NODE_DEBUG=cotal` prints why the service home check made no decision. */
@@ -94,6 +101,7 @@ const debug = debuglog("cotal");
 function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAccountReader): Map<string, string> | undefined {
   try {
     if (process.platform === "linux") return linuxServiceEnvironment(env);
+    if (process.platform === "darwin") return macosServiceEnvironment(env);
     if (process.platform === "win32") {
       const environment = windowsServiceEnvironment(readAccount(env));
       if (environment === undefined) debug("service home check made no decision: the account read gave no usable profile");
@@ -104,6 +112,22 @@ function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAcco
     throw error;
   }
   return undefined;
+}
+
+/** launchd starts a LaunchAgent with the account's own home, whatever `HOME` this shell has, and with the `COTAL_HOME` that
+ *  `launchctl setenv` gave every program of the account. Without both answers the environment is unknown. */
+export function macosServiceEnvironment(env: NodeJS.ProcessEnv, account: () => { readonly homedir: string } = userInfo, read = serviceRead): Map<string, string> | undefined {
+  const values = new Map<string, string>();
+  try { values.set("HOME", account().homedir); }
+  catch (error) {
+    debug("service home check made no decision: the account could not be looked up: %s", (error as Error).message);
+    return undefined;
+  }
+  const out = read("/bin/launchctl", ["getenv", "COTAL_HOME"], env);
+  if (out === undefined || out.status !== 0) return undefined;
+  const cotalHome = out.stdout.replace(/\n$/u, "");
+  if (cotalHome) values.set("COTAL_HOME", cotalHome);
+  return values;
 }
 
 /** `HOME` and `COTAL_HOME` of the systemd user manager. */
@@ -185,7 +209,7 @@ function windowsLiteralPath(value: string): boolean {
 function serviceResolvedHome(environment: ReadonlyMap<string, string>): string | undefined {
   const override = environment.get("COTAL_HOME");
   if (override !== undefined) return absoluteServicePath(override) ? override : undefined;
-  if (process.platform === "linux") {
+  if (process.platform !== "win32") {
     const home = environment.get("HOME");
     return home && absoluteServicePath(home) ? join(home, ".cotal") : undefined;
   }
@@ -256,14 +280,21 @@ function sameDirectory(left: string, right: string): boolean {
   return key(left) === key(right);
 }
 
+/** This shell's home folder is the one the service starts with, on Linux and macOS. */
+function sameAccountHome(environment: ReadonlyMap<string, string>): boolean {
+  const home = environment.get("HOME");
+  return home !== undefined && sameDirectory(homedir(), home);
+}
+
 /** A shell change that resolves the same directory the service will use.
  *  The step names no flag. Removing a shell `COTAL_HOME` is the whole Windows step only when
  *  `LOCALAPPDATA` is already the account value and the account has no `COTAL_HOME` of its own. */
 function serviceHomeRemedy(environment: ReadonlyMap<string, string>, env: NodeJS.ProcessEnv): string | undefined {
   if (process.platform === "win32") return windowsHomeRemedy(environment, env);
-  if (env.COTAL_HOME && !environment.has("COTAL_HOME")) return "unset COTAL_HOME";
-  const serviceHome = serviceResolvedHome(environment);
-  return serviceHome ? `export COTAL_HOME=${shellPath(serviceHome)}` : "unset COTAL_HOME";
+  const serviceHome = environment.get("COTAL_HOME");
+  if (serviceHome !== undefined) return `export COTAL_HOME=${shellPath(serviceHome)}`;
+  const steps = [...(env.COTAL_HOME ? ["unset COTAL_HOME"] : []), ...(sameAccountHome(environment) ? [] : [`export HOME=${shellPath(environment.get("HOME")!)}`])];
+  return steps.join("; ");
 }
 
 function powershellLiteral(value: string): string {

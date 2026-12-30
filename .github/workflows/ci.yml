@@ -13,24 +13,24 @@ on:
         type: choice
         options: [validators-0155]
 
-# A new push to a PR supersedes the run already going; a merge to main does not.
+# A new push to a PR supersedes the run already going. On main the run in progress finishes and only
+# the newest waiting push is kept.
 #
-# Deliberately not unconditional: a main commit's CI result is the record for that commit, not a
-# preview of the next, and a cancelled run leaves a merge ungradable, neither red nor green.
-# Superseding is only right where the earlier answer has stopped being interesting, which is true
-# of a PR revision and false of a merge.
+# Main used to queue every push (`queue: max`), so that each merged commit kept a result of its own.
+# The group runs one run at a time and a run takes one to two hours, which is about 15 runs a day.
+# From 26 to 29 December 2026 main took 100 to 145 merges a day. The queue fell three days behind,
+# and at 100 waiting runs GitHub refuses every further one: each later push got a run that failed in
+# a second with no job. The newest waiting push contains every push before it, so its run is a
+# result for the main that exists now.
 #
-# `cancel-in-progress: false` on its own does not deliver that, which is what #976 measured. A
-# group holds one pending run by default, so when a third push arrives the queued run is evicted
-# rather than made to wait: it is cancelled with zero jobs, and that commit ends up with no CI
-# result of any kind. It happened to 13 of 29 consecutive main runs. `queue: max` is the part that
-# actually makes them wait, FIFO, up to 100 deep.
+# A waiting run that a later push replaces ends cancelled with no job. That is the eviction #976
+# measured, and it is accepted here on purpose: at this rate the choice is a result for the newest
+# commit or a result for a commit that is three days old.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-r2${{ github.event_name == 'workflow_dispatch' && format('-acquire-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-  # `queue: max` with `cancel-in-progress: true` is a validation error, so this tracks the line
-  # above: a PR keeps the default single slot and supersedes, main queues instead of evicting.
-  queue: ${{ github.event_name == 'pull_request' && 'single' || 'max' }}
+  # The default, written out so that the concurrency check reads a declared value.
+  queue: single
 
 # Linux x64 jobs run on GitHub-hosted runners (`ubuntu-latest`). They moved to Tenki runners on
 # 2026-09-11 (#1454) to escape the org's 20-concurrent-job cap; on 2026-09-15 the Tenki app started

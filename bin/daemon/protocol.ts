@@ -262,9 +262,13 @@ export interface DaemonStatus {
   readonly hostedHandoff?: true;
   /** This daemon serves the acknowledgement of a final result. */
   readonly acknowledgement?: 1;
+  /** The process that was started takes any copy of Node that Cotal made for the service as its own, not only the one it runs on. */
+  readonly anyServiceNode?: 1;
   /** Requests that asked for an acknowledgement: still awaiting one, and ended without one. Counts only. */
   readonly handoff?: { readonly unsettled: number; readonly unacknowledged: number };
   readonly runtimeNotice?: string;
+  /** Why the service of the app from a Linux package goes on starting with the Node of another version of the app. */
+  readonly serviceNodeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager/vitals").ComputerVitals;
   readonly vitalsError?: string;
   readonly computer?: string;

@@ -182,13 +182,31 @@ workspace with the same instance ID, tries the retirement again. A file that is 
 the manager logs its path. No seat is taken back from such a file, and a released seat isn't taken back
 while the retirement of its lifecycle is pending.
 
-A manager that stopped before it could prove an agent's exit leaves both the file and the seat record,
-and the next one can't prove that exit either. The same happens with a terminal runtime that can't
-report the end of a process. Once the service has confirmed the retirement, the
-refusal of a same-name spawn says that only the exit is missing and names the lifecycle. Use another
-name, or do this when you know that the process of that lifecycle ended. While the refusal says
-anything else, the retirement itself is unfinished: leave the files, since the manager still needs
-them.
+A manager can stop or be killed before it proves that an agent's process ended. It therefore also
+writes `.cotal/stopped-agents/<space>/<lifecycle uid>.json`. That file names the agent's process with its
+start time, this computer and its current boot, and holds no secret, path or command. For an agent in
+tmux, Herdr, Orca or cmux that was stopped on purpose, it names the agent's terminal too. The next
+manager reads it:
+
+- The process has ended, or the computer has started again since then: the exit is proved. An agent in
+  the manager's own terminal loses that terminal with the manager, so its process normally ends too.
+- The process still runs and the file names its terminal: the manager ends the process, closes its tab
+  and logs that. In tmux it closes no window, since tmux closes the pane itself and a pane of yours in
+  the same window stays.
+- The process still runs and the file names no terminal, or only a process that it started is left: the
+  manager ends nothing and looks again, with pauses that grow to five minutes. The name is free at the
+  first look after the last of them ended.
+
+It also ends nothing when an agent that it runs or takes back has the same process. The file goes with
+the retirement.
+
+In every other case the next manager can't prove the exit: the runtime can't tell which process the
+agent has, an earlier version stopped the agent, or the file is missing, damaged or from another
+computer. Windows records no process, so this holds for every agent there. The retirement and the seat
+record then stay. Once the service has confirmed the retirement, the refusal of a same-name spawn says
+that only the exit is missing and names the lifecycle. Use another name, or do this when you know that
+the process of that lifecycle ended. While the refusal says anything else, the retirement itself is
+unfinished: leave the files, since the manager still needs them.
 
 1. Stop the manager and keep it stopped.
 2. Delete `<lifecycle uid>.retirement`.
@@ -764,7 +782,11 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 `connect-check`, `register`, `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
-`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. If a start fails, a service you had stopped has its automatic start turned off again. A service you hadn't stopped keeps automatic start on when it was on. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, and asks first. If it can't read which agents are running, it says so and asks. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
+On Linux and macOS, `cotal daemon install` and setup refuse when this terminal's `HOME` isn't the one that the service starts with, because `cotal daemon status` would then look in another folder. On macOS the service starts with the account's own home folder. On Linux it starts with the `HOME` of the systemd user manager, which is nearly always the same folder. They also refuse when this terminal and the service don't have the same `COTAL_HOME`. The service gets one only from the systemd user manager, or on macOS from `launchctl setenv`, and not from a terminal. The refusal names both folders and the line that puts this terminal right, and nothing is set up. That line is written for bash and zsh.
+
+A service that an older version set up from such a terminal can be removed only from there. Run `cotal daemon stop` first, then `cotal daemon uninstall`, and change `HOME` after that. When the refusal finds such a service, it names these steps in this order.
+
+`cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. If a start fails, a service you had stopped has its automatic start turned off again. A service you hadn't stopped keeps automatic start on when it was on. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, and asks first. If it can't read which agents are running, it says so and asks. A service that runs and doesn't answer in this terminal counts as one it can't read, for example when `XDG_RUNTIME_DIR` is another folder here. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
 A confirmed stop always goes ahead. It doesn't depend on the list of agents, on an answer from the service, or on another change that is still running. It also goes ahead while other accounts can change a folder that leads to the service's file, as long as the file itself is the one Cotal recorded, and when the list of installed extensions can't be read. A service that hasn't ended by itself after 15 seconds has its process ended. A Manager that hasn't stopped by then is ended through its service manager, once that confirms that it is the recorded one. With `--json`, `result.autostart` is `off` when automatic start is off. If it is `on` or `unknown`, the service may start again by itself, and the output says so. `result.unconfirmed` lists the spaces whose Manager wasn't confirmed gone. An update never stops a service this way.
 
@@ -799,11 +821,11 @@ On macOS and Windows, setting up the background service also takes over one that
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
 this shell resolves a different directory from the one the background service resolves.
-The service environment supplies that directory: the systemd user manager on Linux, and the
-account profile and machine and user environment on Windows. The refusal names both directories
+The service environment supplies that directory: the systemd user manager on Linux, the account's
+home folder on macOS, and the account profile and machine and user environment on Windows. The refusal names both directories
 and says nothing was registered. Change this shell as instructed, then run the same command again.
 On Linux, unset `COTAL_HOME` when the manager has no `COTAL_HOME` of its own.
-Unsetting it does not fix the mismatch if the shell's `HOME` differs from the systemd user manager's `HOME`.
+If the shell's `HOME` differs from the manager's as well, set `HOME` to the manager's too. The refusal prints both steps.
 When the manager has its own `COTAL_HOME`, set the shell's `COTAL_HOME` to that directory.
 On Windows, a user `COTAL_HOME` takes precedence over the machine value. If either registry scope
 sets `LOCALAPPDATA`, the home check adds no refusal because the service may use a different logon
@@ -856,7 +878,10 @@ service finds the installed agent applications, the agent app connectors are set
 runs, no old registration of
 this computer's agent host is left, and no account needs sign-in again. It changes nothing and
 prints a plan digest. `cotal daemon repair --apply <digest>` runs that plan and nothing else, and refuses
-`CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed.
+`CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed. The background service
+starts a stopped space again by itself. If it has done that with a space of the plan, or is doing it, the plan
+still runs and leaves that space alone. If many spaces have started again since then, Cotal may ask you to
+check again.
 
 While another Cotal process is changing the background service, its record can't be read. Repair waits up to
 10 seconds for that change, then reads again. If the change is still running, the plan is one line that says so,
