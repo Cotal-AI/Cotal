@@ -50,7 +50,7 @@ export async function runWatchStream(
       } else if (type === "end") console.error(oneLine(`[${space}] Observer ended. No agent stop request was sent.`));
     } catch (error) { outputFailed(error as NodeJS.ErrnoException); outputClosed(); }
   };
-  const presence = (rows: readonly Presence[]) => rows.map((row) => ({ id: row.card.id, name: row.card.name, role: row.card.role ?? null, kind: row.card.kind, reportedStatus: row.status, activity: row.activity ?? null, heartbeatAt: row.ts }));
+  const presence = (rows: readonly Presence[]) => rows.map((row) => ({ id: row.card.id, name: row.card.name, role: row.card.role ?? null, kind: row.card.kind, reportedStatus: row.status, condition: row.condition ?? null, activity: row.activity ?? null, heartbeatAt: row.ts }));
   const changed = (snapshot: MeshSnapshot) => {
     if (stopped) return;
     currentSnapshot = snapshot;

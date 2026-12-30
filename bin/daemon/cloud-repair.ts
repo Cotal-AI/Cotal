@@ -29,8 +29,10 @@
  *   own words never leave this computer.
  */
 import { dirname, join } from "node:path";
-import { closeSync, constants, fsyncSync, openSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { REPAIR_RECORD } from "./account-identity.js";
+import { flushRecord } from "./own-file.js";
 import { REPAIR_CONSENTS, scopePlan, type AppliedStep, type ApprovedRepair, type RepairConsent, type RepairPlan, type RepairResult, type RepairScope, type RepairStep } from "./repair.js";
 
 export const REPAIR_CAPABILITY = "repair-v1";
@@ -221,15 +223,6 @@ type Pending = CloudRepairRequest | { readonly revision: number; readonly reques
 type Outcome = { readonly ack: Omit<RepairAck, "revision" | "completedAt">; readonly keep: boolean };
 const applyKey = (request: Extract<CloudRepairRequest, { request: "apply" }>) => `${request.digest}:${[...request.consent].sort().join(",")}`;
 
-/** Flush a written record and its folder, so a power cut can't bring back the record before it.
- *  The file opens read-write: Windows flushes a file only through a handle that can write to it.
- *  A folder can be opened only read-only, and only off Windows, whose rename is written through. */
-export function flushRecord(file: string): void {
-  const sync = (path: string, flags: number) => { const fd = openSync(path, flags); try { fsyncSync(fd); } finally { closeSync(fd); } };
-  sync(file, constants.O_RDWR);
-  if (process.platform !== "win32") sync(dirname(file), constants.O_RDONLY);
-}
-
 /** Each account's `repair.json`, read once and kept in memory. A run this service started and never
  *  finished (it restarted) is handed to `interrupted` once, to be answered and never run again. */
 function repairRecords(log: ((line: string) => void) | undefined, interrupted: (key: string, revision: number) => void) {
@@ -239,7 +232,7 @@ function repairRecords(log: ((line: string) => void) | undefined, interrupted: (
     load(account: RepairAccount) {
       let found = records.get(account.key);
       if (!found) {
-        const file = join(account.dir, "repair.json");
+        const file = join(account.dir, REPAIR_RECORD);
         const { record, known } = readRecord(file);
         found = { ...record, file, known };
         records.set(account.key, found);
@@ -258,6 +251,7 @@ function repairRecords(log: ((line: string) => void) | undefined, interrupted: (
       records.set(key, { ...stored, file, known: true });
       return true;
     },
+    drop(key: string) { records.delete(key); },
   };
 }
 
@@ -271,8 +265,7 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
 }) {
   const pending = new Map<string, Pending>();
   const store = repairRecords(opts.log, (key, revision) => pending.set(key, { revision, request: "interrupted" }));
-  const records = { get: store.get };
-  const record = store.load, save = store.save;
+  const records = { get: store.get }, record = store.load, save = store.save;
   const listeners = new Set<(key: string) => void>();
   let work: Promise<void> | undefined;
   let again = false;
@@ -400,6 +393,14 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
     },
     /** The latest ack for this account. Once it has handled any revision, every heartbeat carries it. */
     ack(account: RepairAccount): RepairAck | undefined { return record(account).ack; },
+    /** The account's records leave with its computer identity. `move` moves them, and it isn't called while a request of this account is being
+     *  worked on, because its end would write the old answer again. What is known in memory goes only after the files. */
+    forget(account: RepairAccount, move: () => boolean): boolean {
+      if (work && pending.has(account.key) || !move()) return false;
+      pending.delete(account.key);
+      store.drop(account.key);
+      return true;
+    },
     /** Called with an account's key when it has a new ack to send. */
     onAck(listener: (key: string) => void) { listeners.add(listener); },
     async close() { stopped = true; await work; },

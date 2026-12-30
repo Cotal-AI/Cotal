@@ -438,6 +438,9 @@ manager process that answers. `admitted` then carries a `reason`: it is not know
 started or can still start. A repeated `run-start-keyed` is refused and names
 `run-submission-status`. It never starts the run again.
 
+A start sent with `run-start`, as `cotal run start` does, has no submission ID. When its answer is
+lost, `run-submission-status` cannot be asked what became of it.
+
 The receiving manager or issuing host measures the request budget on its own monotonic clock,
 and checks the caller's authority expiry on the wall clock. Wall-clock changes do not extend or
 spend the monotonic request budget. Authority expiry remains a wall-clock check. The callback

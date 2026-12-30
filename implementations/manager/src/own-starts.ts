@@ -12,6 +12,8 @@ const NAME_RETRY_STEPS_MS = RELEASED_RETRY_STEPS_MS.slice(0, 6);
 export interface OwnStart {
   /** What the person named it by. The reply can carry another name, the persona's own. */
   ref: string;
+  /** The owner it is started for. Another owner is not told that its name waits. */
+  owner?: string;
   /** Ask the Manager to start it. `name` is the mesh name an earlier try was refused for: with it, a name that is taken
    *  by now is refused instead of numbered, so nothing starts beside an agent the person started in between. A start that
    *  waits for an agent outside this Manager to leave the name tells `onNameHeld` who has it. */
@@ -37,7 +39,7 @@ export function keepTeamStart(root: string, runId: string, name: string, reply: 
 export function teamStart(root: string, launch: Pick<MeshLaunchSpec, "runId" | "owner">, agent: MeshLaunchAgent, startAgent: (opts: StartAgentOpts, hooks: SpawnHooks | undefined) => Promise<ControlReply>): OwnStart {
   const first = !personaMaterialized(root, launch.runId, agent.name);
   return {
-    ref: agent.name, stagger: true,
+    ref: agent.name, owner: launch.owner, stagger: true,
     start: async (_name, onNameHeld) => {
       let configPath: string;
       try { configPath = materializePersona(root, launch.runId, agent); }
@@ -63,11 +65,15 @@ function retiring(reply: ControlReply): { name: string; by: string } | undefined
  *  A Manager that starts again soon after a stop with its agents is still retiring them, so their names are held for a
  *  moment. An agent outside this Manager can hold one too ({@link teamStart}). Such a start is asked for again after the
  *  others, each time as a new start, until its name is free or the pauses are used up. Any other answer ends that, and so does
- *  another agent that had the name in between. */
+ *  another agent that had the name in between.
+ *
+ *  `waitingNames` holds the names that are waited for, each with its owner, so a stop by name can say that the agent still
+ *  comes ({@link ManagerConfig.waitingStarts}). */
 export async function startOwnAgents(
   starts: readonly OwnStart[],
   waitForPresence: (name: string) => Promise<boolean>,
   pauses: readonly number[] = NAME_RETRY_STEPS_MS,
+  waitingNames: Map<string, string | undefined> = new Map(),
 ): Promise<void> {
   /** `by` is the retirement or the agent on the mesh that holds the name. */
   interface Waiting { entry: OwnStart; name: string; by: string; onMesh: boolean; error: string | undefined }
@@ -100,6 +106,7 @@ export async function startOwnAgents(
     const held = await ask(entry);
     if (!held) continue;
     waiting.push(held);
+    waitingNames.set(held.name, entry.owner);
     console.log(c.dim(held.onMesh ? `• ${entry.ref}: another agent on the mesh still has this name; it starts once that agent has left`
       : `• ${entry.ref}: the agent that had this name before is still being retired; it starts once the name is free`));
   }
@@ -112,8 +119,11 @@ export async function startOwnAgents(
     for (const before of again) {
       const held = await ask(before.entry, before);
       if (held) waiting.push(held);
+      else waitingNames.delete(before.name);
     }
   }
-  for (const { entry, error, onMesh } of waiting)
+  for (const { entry, name, error, onMesh } of waiting) {
+    waitingNames.delete(name);
     console.error(c.red(`✗ ${entry.refused(error)}`) + c.dim(`\n  ${entry.ref} was not started. ${onMesh ? "Close the other agent that has this name, then" : "Once this log says that the name is free,"} start this Manager again, and it starts ${entry.ref} with it.`));
+  }
 }

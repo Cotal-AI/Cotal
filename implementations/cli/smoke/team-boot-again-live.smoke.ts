@@ -243,6 +243,23 @@ async function onAnOpenSpace(): Promise<void> {
   await stop("--with-agents");
   rmSync(kept, { recursive: true, force: true });
 
+  // The same start still waits for the old tab, and the operator stops the agent by its name.
+  const sat = boot("--yes"), present = await ready("observer"), leaving = programs(), ends = [await stop(), cotal("up", "--detach", "--json"), await stop("--with-agents")];
+  const since = Date.now(), waits = boot("--yes"), early = cotal("stop", "observer", "--space", SPACE, "--json"), still = programs();
+  const place = tmux("list-panes", "-a", "-F", "#{pane_pid} #{window_id}").stdout.split("\n").find((line) => line.startsWith(`${leaving} `))?.split(" ")[1];
+  if (place) tmux("kill-window", "-t", place);
+  const later = await ready("observer"), then = cotal("stop", "observer", "--space", SPACE, "--json");
+  // On an open space a stop answers at once, and the program in the tab then has some seconds for a clean end.
+  let rest = programs();
+  for (const until = Date.now() + 30_000; rest && Date.now() < until; rest = programs()) await sleep(200);
+  check("while its start waits, a stop by name says that the agent still comes and how to end the wait; once it has started, the same stop ends it",
+    booted(sat) && onMesh(present) && onlyOne(leaving) && ends.every((run) => run.status === 0) && booted(waits) && place !== undefined && still === leaving
+      && early.status === 2 && early.out.includes('no agent \\"observer\\" yet: it starts by itself once its name is free, and `cotal down` ends that wait')
+      && onMesh(later) && then.status === 0 && rest === "",
+    { leaving, still, early, later, then, rest, logs: JSON.stringify(logsAbout("observer", since), null, 1) });
+  await stop("--with-agents");
+  rmSync(kept, { recursive: true, force: true });
+
   // A sleeping agent leaves such a record. An open space has none today, so the file is written here.
   const back = cotal("up", "--detach", "--json");
   mkdirSync(kept, { recursive: true, mode: 0o700 });

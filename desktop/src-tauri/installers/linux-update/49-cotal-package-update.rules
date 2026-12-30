@@ -12,7 +12,10 @@ polkit.addRule(function (action, subject) {
         return polkit.Result.YES;
     }
     if (present && (unit === "cotal-package-update@admin-install.service" ||
-        unit === "cotal-package-update@enable.service" || unit === "cotal-package-update@disable.service")) {
+        unit === "cotal-package-update@enable.service" || unit === "cotal-package-update@disable.service" ||
+        // Each of these starts one of the three above and does nothing else. The app uses them, because the question for the password names the unit.
+        unit === "cotal-install-the-update.service" ||
+        unit === "cotal-turn-on-automatic-updates.service" || unit === "cotal-turn-off-automatic-updates.service")) {
         return polkit.Result.AUTH_ADMIN;
     }
 });

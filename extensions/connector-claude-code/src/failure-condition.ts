@@ -22,3 +22,10 @@ export function claudeFailure(kind: unknown, status?: unknown): ReturnType<typeo
   const code = typeof kind === "string" && Object.hasOwn(CLAUDE_FAILURE_CONDITIONS, kind) ? CLAUDE_FAILURE_CONDITIONS[kind] : statusCondition(status);
   return reportedCondition(code ?? "failed", { source: kind, status });
 }
+
+/** The HTTP status in the sentence Claude Code writes in place of a refused answer, such as `API Error: 402 …`.
+ *  Its hook has no field for the status. The number is all that is taken: the rest can be the provider's text. */
+export function refusedStatus(sentence: unknown): number | undefined {
+  const status = typeof sentence === "string" ? /^(?:Failed to authenticate\. )?API Error: (\d{3})\b/.exec(sentence)?.[1] : undefined;
+  return status === undefined ? undefined : Number(status);
+}

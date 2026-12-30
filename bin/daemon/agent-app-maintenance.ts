@@ -2,7 +2,7 @@
  * command and removable path comes from its checked install declaration. */
 import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, dirname, join, posix, sep, win32 } from "node:path";
 import { fileReplacer, writeSecretFileAtomic, type HarnessInstall, type HarnessRemove, type HarnessUpdate } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { cancelled, stopIfCancelled, unlessStopped } from "./cancelled.js";
@@ -111,10 +111,20 @@ function removalPath(raw: string): string {
   return join(parent, parts.at(-1)!);
 }
 
-/** These fixed paths cover only the maker's default standalone installation. */
+/** Whether the program that PATH finds lies in what the removal deletes, and so does what it leads to. */
+function inDeclaredPaths(paths: readonly string[], program: string): boolean {
+  const fold = (path: string) => system === "win32" ? path.toLowerCase() : path;
+  const own = paths.flatMap(raw => { try { return [fold(removalPath(raw))]; } catch { return []; } });
+  const within = (path: string) => own.some(item => fold(path) === item || fold(path).startsWith(item + sep));
+  try { return within(join(realpathSync.native(dirname(program)), basename(program))) && within(realpathSync.native(program)); }
+  catch { return false; }
+}
+
+/** These fixed paths cover only the maker's default standalone installation. OpenCode's own copy is removed although another one comes first on PATH. */
 function matchesRemovalProgram(app: string, paths: readonly string[], program: string | undefined): boolean {
-  if (app !== "codex" && app !== "claude") return true;
+  if (app === "opencode") return true;
   if (!program || !paths[0]) return false;
+  if (app !== "codex" && app !== "claude") return inDeclaredPaths(paths, program);
   try {
     const first = accountPath(paths[0]);
     const expected = app === "codex" && system === "win32" ? join(first, "codex.exe") : first;
@@ -290,8 +300,8 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   // The last moment at which a stop means that nothing was changed.
   stopIfCancelled(host.signal);
   await runDeclared(app, operation, declaration, host);
-  // Nothing before the removal says which copy of OpenCode the PATH finds, so its own paths say whether Cotal's copy is gone.
-  if (operation === "remove" && app.name === "opencode" && declaration.kind === "paths") {
+  // PATH can find another copy afterwards, so the declared paths say whether Cotal's own is gone.
+  if (operation === "remove" && declaration.kind === "paths") {
     if (!declaredPathsGone(declaration.paths)) throw unknownOutcome();
     try {
       rmSync(agentAppReceiptFile(host.paths, app.name));

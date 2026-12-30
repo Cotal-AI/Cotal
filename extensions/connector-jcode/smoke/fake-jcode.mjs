@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 
@@ -76,7 +76,17 @@ if (process.argv.includes("--resume")) {
     jcodeHome: process.env.JCODE_HOME ?? null,
     runtimeDir: process.env.JCODE_RUNTIME_DIR ?? null,
   });
-  process.on("SIGTERM", () => process.exit(0));
+  // With FAKE_JCODE_TUI_LAST_PROMPT_FILE a person sends a prompt just before the first close.
+  const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+  // A bridge named in FAKE_JCODE_TUI_ENDS_BRIDGE_FILE dies while this terminal closes.
+  const endsBridge = process.env.FAKE_JCODE_TUI_ENDS_BRIDGE_FILE;
+  process.on("SIGTERM", () => {
+    if (lastPrompt && !existsSync(lastPrompt)) writeFileSync(lastPrompt, "running");
+    if (!endsBridge || !existsSync(endsBridge)) process.exit(0);
+    process.kill(Number(readFileSync(endsBridge, "utf8")), "SIGKILL");
+    rmSync(endsBridge);
+    setTimeout(() => process.exit(0), 200);
+  });
   setInterval(() => {}, 1_000);
   const quitFile = process.env.FAKE_JCODE_TUI_QUIT_FILE;
   if (quitFile) setInterval(() => { if (existsSync(quitFile)) process.exit(0); }, 50).unref();
@@ -142,6 +152,7 @@ let createdFresh = false;
 let sessionWorkingDir;
 let orientationTurns = 0;
 let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
+let failNext = 0; // after that failure, the next FAKE_JCODE_FAIL_FOLLOWING turns fail too, without the turn delay
 let heldSteer = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
 // behaviour. What it encodes was measured with real Jcode, not invented: a plain send against a busy
@@ -331,8 +342,10 @@ function runTurn(frame, socket) {
   // The delay knob keeps a failure-path test observable: a host that tears down on the
   // refusal is faster than a 100ms poll, so the turn must outlast the observer's window.
   setTimeout(() => {
-    if (failOnceOn && String(frame.content).includes(failOnceOn)) {
+    if (failNext > 0 || (failOnceOn && String(frame.content).includes(failOnceOn))) {
+      failNext = failOnceOn ? Number(process.env.FAKE_JCODE_FAIL_FOLLOWING ?? "0") : failNext - 1;
       failOnceOn = undefined;
+      log({ ev: "turn_refused", at: Date.now() });
       turnBusy = false;
       event({ ev: "error", session_id: frame.session_id, code: "internal", message: "synthetic turn failure" });
       return;
@@ -435,7 +448,7 @@ function runTurn(frame, socket) {
       }, foldDelay);
     foldJournal();
     completeTurn();
-  }, Number(process.env.FAKE_JCODE_TURN_DELAY_MS ?? "10"));
+  }, failNext > 0 ? 10 : Number(process.env.FAKE_JCODE_TURN_DELAY_MS ?? "10"));
 }
 
 let helloCount = 0;
@@ -844,9 +857,22 @@ const server = createServer((socket) => {
           runTurn(frame, socket);
           break;
         }
-        case "get_history":
+        case "get_history": {
+          // The turn of the terminal's last prompt: Jcode reports its phase, never a session_status. It ends when the
+          // smoke writes "finished".
+          const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+          const prompt = () => existsSync(lastPrompt) ? readFileSync(lastPrompt, "utf8") : "";
+          if (lastPrompt && prompt() === "running") {
+            event({ ev: "connection_phase", session_id: frame.session_id, phase: "sending request" });
+            const ended = setInterval(() => {
+              if (prompt() !== "finished") return;
+              clearInterval(ended);
+              event({ ev: "turn_done", session_id: frame.session_id });
+            }, 50);
+          }
           reply({ ev: "history", session_id: frame.session_id, messages: history });
           break;
+        }
         default:
           reply({ ev: "ok" });
       }

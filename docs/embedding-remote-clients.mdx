@@ -222,8 +222,9 @@ the connection's own grant decides.
   even if the tool has not stopped, and the log names the tool and the time limit.
 - `meta` becomes the declaration's `_meta`, for a chat app that reads something there. The gateway does not read it.
 
-To send a file from such a tool, call `sendFile` with bytes the service holds. It does what
-`cotal_artifact_send` does, with the same checks and answers, as the connection's agent:
+To send a file from such a tool, call `sendFile` with bytes the service holds. It sends as the connection's agent,
+with the same rights checks on the target and the same answers as `cotal_artifact_send`. Two checks of that tool
+do not apply here: the bytes come from your service, so no workspace path is checked, and an empty file is accepted.
 
 ```ts
 import { endFileShare, sendFile } from "@cotal-ai/connector-core";
@@ -240,7 +241,8 @@ await endFileShare(connection, { digest, ref }, tools.unshare);
   points to it.
 - `read(offset, length)` returns that many bytes. The file is read at least twice, first for its digest, and again if the
   upload has to be repeated. What `read` throws is not shown to the caller.
-- `signal` ends the send while the file is read. A message that is going out by then is not taken back.
+- `signal` is checked before each `read`. It does not end a `read` that never returns, so give yours a time limit. A
+  message that is going out by then is not taken back.
 
 ### Stdio adapter
 

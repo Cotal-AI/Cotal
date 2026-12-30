@@ -206,7 +206,8 @@ The share gives access by itself, sent or not, so an error of the tool gives its
 
 In each, `cotal_artifact_unshare` with the digest and the `ref` ends the share. When it says that nothing is
 shared with you under the `ref`, it found no share of yours at that moment. One that is still being made can
-complete after it. Sending the file again makes a new share and another message.
+complete after it, but the file service begins none once its request's own time limit has passed. Sending the
+file again makes a new share and another message.
 
 In `@cotal-ai/core`, `giveArtifact` uploads the file, shares it and returns the `artifact` part for the
 direct message. `putArtifact` and `shareArtifact` are its two steps, and `unshareArtifact` ends the share. Every

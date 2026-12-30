@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardSeatArtifacts } from "./artifacts.js";
-import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, writePrivate, type SeatRecord, readRecord } from "./record.js";
+import { assertSeatId, capabilityToken, exitPath, processStartToken, processStatFields, recordPath, seatId, socketPath, statRuns, writePrivate, type SeatRecord, readRecord } from "./record.js";
 import { unattendedMs, assertSocketPathFits, unsupportedTransport } from "./protocol.js";
 import { assignmentOf } from "./controller-fence.js";
 import { holdLifecycleOf } from "./hold.js";
@@ -149,8 +149,8 @@ export function runMarkerOf(pid: number): string | undefined {
 
 function pidLive(pid: number | undefined): boolean {
   if (typeof pid !== "number" || pid <= 0) return false;
-  const state = processStatFields(pid)?.[0];
-  return state !== undefined && state !== "Z";
+  const fields = processStatFields(pid);
+  return fields !== undefined && statRuns(fields);
 }
 
 export function launchSeat(opts: LaunchSeatOpts): SeatRecord {

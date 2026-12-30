@@ -1029,6 +1029,9 @@ On Linux, **Fix folder permissions** can remove unsafe group or other write acce
 Where there is no button, for example because two folders are open, one is a link or one belongs to another account, the app names each folder. When one command puts it right, the app shows that command. The app looks for this by itself when a sign-in, a space or another change fails with `PERMISSION_DENIED`. `cotal daemon repair`, `start` and `setup` name the folder and the command too.
 
 On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
+
+Cotal prepares the connections to your agent apps in its settings folder, on Windows `%APPDATA%\Cotal`, and only while no other account can change that folder or one above it. When one of them is open to others, no agent can start in your spaces. The app then names the folder and says which right to take away from whom. There is no button for it, because that folder isn't Cotal's own. Cotal tries again by itself from time to time, and **Try again** on the space's row does it at once. On the command line, `cotal daemon status` names the folder.
+
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
 result says whether the service is recorded and, if it is, whether it belongs to this installation. Another
 installation's owner is identified only as `app` or `cli`.
@@ -1068,8 +1071,10 @@ or `systemctl` on PATH, `status` names `cotal daemon serve` as a foreground opti
 service does not start, inspect it with the `systemctl --user status` command shown in Next.
 A service receipt does not prove its unit file exists.
 
-If the Linux background service could not start its worker, `cotal daemon status` gives the
-reason and a `journalctl` command for the service. The JSON output includes the same reason
+If the Linux background service does not start or cannot start its worker, `cotal daemon install`,
+`setup`, `start` and `status` give the reason that the service recorded. Next is a `journalctl`
+command for the service, or the command that fixes the problem, such as a `chmod` when other
+accounts can change Cotal's program files. The JSON output includes the same reason
 and command. The service retries on its own. If the worker starts on a later attempt,
 human status reports that recovery alongside the running service until its next clean start.
 Linux worker and hosted Manager units receive their environment through private files, including
@@ -1135,6 +1140,9 @@ To connect directly to a user-auth participant space, use `cotal daemon setup --
 If setup cannot find the space, use `cotal daemon spaces` on the same daemon to check the name
 and account access before retrying. If the catalog refresh failed, check it with
 `cotal daemon spaces --refresh` instead.
+If the space or its sign-in provider does not answer, setup in a terminal asks again until an answer
+comes, then goes on by itself. Press Ctrl+C to stop. Without a terminal, or with `--json`, it ends with
+`DEPENDENCY_UNAVAILABLE` (`UNREACHABLE`) and turns nothing on.
 For a local static-auth or open space, run `cotal up` in the folder that hosts it. The local stack
 runs its Manager. For these local spaces, `daemon setup` and `daemon connect-check` report
 `UNSUPPORTED` (`NOT_USER_AUTH`) and point to `cotal up`, even if the stack is not running.
@@ -1298,7 +1306,9 @@ when that save fails. With no readable record, the first `apply` seen is answere
 does not run. So a repeated request, an unchanged poll, a restart, a power cut or a lost record
 never runs a revision again. A digest stays valid whenever the computer is back in the same state,
 so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
-handled a revision, every heartbeat for it carries the latest ack. A newer revision replaces an
+handled a revision, every heartbeat for it carries the latest ack. When a sign-out replaces a damaged
+computer identity, `repair.json` is moved aside with it, so the new identity starts with no handled
+revision. A newer revision replaces an
 older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
 accounts ask in the same poll, one read of the computer answers every plan request, identical
 applies share one run, and each account gets its own ack.
@@ -1313,6 +1323,9 @@ reported beside it in `machineService`, for example `connected`, `disconnected`,
 `registering` or `refused`. The daemon connects it again after a restart where it was connected before. It never
 changes how the space reads, and the account neither asks for its approval again nor removes it. `service-connect`
 connects it, and `service-disconnect` or turning the space off closes it.
+While this computer's identity record for an account can't be used, the account isn't asked. Its status then has no computer
+identity, and `reason` says why: `computer-record-damaged` when signing out and in again solves it, `computer-record-newer` when a
+newer Cotal may have written the record, and `computer-record-unreadable` when the file is a link, is open to others or can't be read. The daemon log names the file.
 A host without the route reports account computers unsupported and keeps per-space behavior.
 A short refusal keeps the last good mode and asks again after a random wait up to 5 seconds, then after 5, 10 and 20 seconds, each plus or minus half. For the first ten minutes each later wait is a random 15 to 45 seconds. After ten minutes each wait is a random 150 to 450 seconds. For HTTP 429, the wait uses the `Retry-After` header plus a random share of that step, capped at 45 seconds during the first ten minutes and 450 seconds after that. Once the host answers, the computer waits out the current step, so the return can take up to 45 seconds during the first ten minutes and up to 450 seconds after that. Turning a space on or off from this computer ends the current wait: the list is read once after the write, and a host that refuses that read sets the next step. Status carries `cloud` with `state: "retrying"`, `since`, `reason` (`refused`, `unreachable` or `rate-limited`) and, after the first quiet minute, `notice`. A status read reports the held state and does not ask the host. A dropped connection or a timeout uses `unreachable` and says "Can't reach Cotal Cloud." A refusal says "Cotal Cloud answered with an error." A rate limit says "Cotal Cloud asked this computer to wait." For another server, the sentence names its address, for example "Can't reach cotal.example.com." Each adds " Running agents keep running." while a space of that account is connected on this computer, then " Cotal asks again by itself." While the token route confirms the session, a bare 401 or 403 keeps retrying. A 429, a 5xx, a timeout or a dropped connection from the token route is unknown, so the session stays and the read is asked again. Only a token answer that rejects the session, or a reply whose code is `computer-removed`, asks for a sign-in and stops. A removed computer says "This computer was removed from your account. Sign in to add it back." and sets `reason` to `computer-removed`, even when the token route also rejects its session. Without the removal code, a rejected session says "sign in again." Network failures retain existing connections.
 When another account holds a local space connection, the daemon does not transfer it automatically.
@@ -1340,6 +1353,9 @@ After a restart, the daemon reads the account's current desired spaces before re
 hosting and service connections. A space removed while this computer was off does not start
 again. If the account request fails, saved connection intents still resume. The local daemon
 endpoint remains available while this startup check runs.
+
+A space counts as turned on from the moment its start begins. When the daemon restarts during that start, it starts the space again
+afterwards. A start whose request got no answer in time goes on too, and `status` shows how it ended. Turning the space off takes it back.
 
 When a space is removed, the daemon also asks its governing authority to remove the recorded
 Manager registration after its child has exited. The authority checks ownership, requires the

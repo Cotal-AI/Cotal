@@ -166,6 +166,7 @@ const hasToolLead = (instructions: string) =>
   /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(instructions.slice(0, 512));
 let forged: ReturnType<typeof createServer> | undefined;
 let complete = false;
+const recoveryCounts: number[] = [];
 try {
   const installed = plugin("plugin", true);
   for (const kind of ["open", "static"] as const) {
@@ -252,6 +253,35 @@ try {
     const unread = await codeB.call("cotal_inbox", { connection_id: idB });
     check("the inbox returns both long messages, which got one notice", unread.includes(large) && unread.includes(secondLarge) && !unread.includes(later) &&
       readB.lines.filter((line) => line === wakeFor(idB)).length === 1, unread);
+
+    // A native reader heard the pull notice, but its turn finished without reading the inbox.
+    const notices = () => readB.lines.filter(line => line === wakeFor(idB)).length;
+    const baseline = notices();
+    const pending = `RECEIPT_ONLY_${kind}_${"y".repeat(7_000)}`;
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: pending });
+    check("a new head gets its initial notice", await until(() => notices() === baseline + 1));
+    const receiptTurn = () => {
+      for (const hook_event_name of ["UserPromptSubmit", "Stop"])
+        run([HOOK], JSON.stringify({ hook_event_name, session_id: sessionB, transcript_path: join(dir, `${sessionB}.jsonl`), cwd: root }));
+    };
+    receiptTurn();
+    await until(() => notices() > baseline + 1, 2_500);
+    receiptTurn();
+    await sleep(350);
+    recoveryCounts.push(notices() - baseline - 1);
+    console.log(`receipt-only ${kind}: recovery notices=${recoveryCounts.at(-1)}`);
+    const recovered = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("only the normal inbox read consumes the held item", recovered.split(pending).length === 2);
+    const empty = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the next inbox read does not repeat the held item", !empty.includes(pending));
+    const next = `NEXT_${pending}`;
+    const afterRead = notices();
+    await codeA.call("cotal_dm", { connection_id: idA, to: "claude_b", text: next });
+    check("the next head gets its own notice", await until(() => notices() === afterRead + 1));
+    receiptTurn();
+    check("the reminder follows the new head", await until(() => notices() === afterRead + 2, 2_500));
+    const resumed = await codeB.call("cotal_inbox", { connection_id: idB });
+    check("the new head is still delivered once", resumed.split(next).length === 2);
 
     // Channel selection: A joins and posts on its selected channel and cannot post beyond it.
     check("A joins its selected channel", /general/.test(await codeA.call("cotal_join", { connection_id: idA, channel: "general" })));
@@ -394,6 +424,7 @@ try {
   unrecorded.p.stdin!.end();
   check("an uninstalled plugin's server closes cleanly", await within(unrecorded.exited) === 0);
   complete = true;
+  check("one ordinary wake per unread head after a read-free turn", recoveryCounts.length === 2 && recoveryCounts.every(n => n === 1), JSON.stringify(recoveryCounts));
   console.log(`CLAUDE LOCAL SERVER SMOKE PASSED (${pass} checks; signed-in acceptance is separate)`);
 } finally {
   forged?.close();

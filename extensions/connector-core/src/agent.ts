@@ -95,7 +95,7 @@ export type { AttentionMode, ChannelMode };
  * redelivers, so a push layer can apply its normal delivery policy again; `"mention-wake"`
  * (InboxItem) when a `focus`-mode agent is @-mentioned on a channel — the body was
  * acked-and-dropped (not buffered), so this
- * only asks the push layer to *wake* the agent to pull it; `"wake"` (no payload) to ask that
+ * only asks the push layer to *wake* the agent to pull it; `"wake"` (optionally `"turn-end"` after a normal turn) to ask that
  * layer to wake the session now (the Stop→idle flush of held messages); `"command"` (no payload)
  * when a command waits for {@link MeshAgent.dispatchNextCommand}; `"stopping"` (no payload)
  * once, when {@link MeshAgent.stop} begins, whatever the transport's state; `"error"` (Error) for
@@ -1025,9 +1025,9 @@ export class MeshAgent extends EventEmitter {
    *  to deliver a batch of held messages. Emits `"wake"`; a no-op if nothing listens. Never acks
    *  or drains. Ack sites are now two: {@link drainInbox} (surfaced items) and the focus ingest
    *  ack-drop (ambient/@mentions a focus agent chose not to receive into context). */
-  requestWake(): void {
+  requestWake(boundary?: "turn-end"): void {
     if (this.quiesced) return;
-    this.emit("wake");
+    this.emit("wake", boundary);
   }
 
   // ---- attention ------------------------------------------------------------

@@ -7,6 +7,7 @@ import { authDir, codeSpan, CommandFailure, findPreparedSpace, hasUserAuthState,
 import type { AccountComputerStatus } from "./account-state.js";
 import { EndpointRefusal, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
+import { appInstallation, repairMovesFrom } from "./installation-version.js";
 import { system32 } from "./install-win32.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import { nativeRun } from "./install-native-run.js";
@@ -325,8 +326,10 @@ export function missingSpaceRemedy(home?: string, output: Presentation = "rich")
 export const NON_USER_AUTH_MESSAGE = "this space does not use user sign-in. The machine service hosts Managers only for user-auth participant spaces";
 export const NON_USER_AUTH_REMEDY = "run `cotal up` in the folder that hosts the local space. Its stack runs the Manager";
 
+/** Where Repair can move the service here, the sentence says how. A service of the app stays with the app, so there it says nothing about moving. */
 export function foreignDaemonUpdateReport(entry: string): string {
-  return `machine daemon: the background service belongs to another Cotal installation (${entry}). This update did not start or stop it.`;
+  const move = !appInstallation(entry) && repairMovesFrom(entry) ? ` To run it from this installation, use ${codeSpan("cotal daemon repair")}.` : "";
+  return `machine daemon: the background service belongs to another Cotal installation (${entry}). This update did not start or stop it.${move}`;
 }
 
 export const windowsDaemonHomeAccess = "its owner must be you, SYSTEM or Administrators, and its Windows ACL may grant access only to those accounts";

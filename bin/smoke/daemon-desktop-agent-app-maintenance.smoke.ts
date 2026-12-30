@@ -49,12 +49,35 @@ function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
   writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude/versions"\ncat > "$HOME/.local/share/claude/versions/1.0.0" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/share/claude/versions/1.0.0"\nln -sf "$HOME/.local/share/claude/versions/1.0.0" "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
   // As OpenCode 2.6.7: its own uninstall empties the cache, leaves the program in place and still ends with 0.
   writeFileSync(join(dir, "installers", "opencode.ai"), `set -e\nmkdir -p "$HOME/.opencode/bin" "$HOME/.opencode/agents" "$HOME/.cache/opencode"\ntouch "$HOME/.opencode/agents/mine.md"\ncat > "$HOME/.opencode/bin/opencode" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) echo 'opencode v2.6.7';;\n  uninstall) rm -rf "$HOME/.cache/opencode";;\nesac\nSTUB\nchmod +x "$HOME/.opencode/bin/opencode"\nprintf '#!/bin/sh\\nexec opencode "$@"\\n' > "$HOME/.opencode/bin/opencode2"\nchmod +x "$HOME/.opencode/bin/opencode2"\n`, { mode: 0o600 });
+  // As pi's and Jcode's installers leave them: a command, the versions behind it, and the person's own files around both.
+  writeFileSync(join(dir, "installers", "pi.dev"), `set -e
+mkdir -p "$HOME/.pi/agent/bin" "$HOME/.pi/agent/install/releases/1.0.0"
+for file in auth.json settings.json bin/fd; do printf keep > "$HOME/.pi/agent/$file"; done
+echo 1.0.0 > "$HOME/.pi/agent/install/current-version"
+cat > "$HOME/.pi/agent/bin/pi" <<'STUB'
+#!/bin/sh
+case "$1" in
+  --version) cat "$HOME/.pi/agent/install/current-version";;
+  update) echo 1.1.0 > "$HOME/.pi/agent/install/current-version";;
+esac
+STUB
+chmod +x "$HOME/.pi/agent/bin/pi"
+`);
+  writeFileSync(join(dir, "installers", "jcode.sh"), `set -e
+builds="$HOME/.jcode/builds"
+mkdir -p "$builds/versions/1.0.0" "$builds/stable" "$HOME/.local/bin"
+printf keep > "$HOME/.jcode/config.toml"
+printf '#!/bin/sh\\necho "jcode v1.0.0"\\n' > "$builds/versions/1.0.0/jcode"
+chmod +x "$builds/versions/1.0.0/jcode"
+ln -sfn "$builds/versions/1.0.0/jcode" "$builds/stable/jcode"
+ln -sfn "$builds/stable/jcode" "$HOME/.local/bin/jcode"
+`);
   const paths = daemonPaths(env, env.COTAL_HOME);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   const unitPath = join(env.XDG_CONFIG_HOME!, "systemd", "user", "cotal-daemon.service");
   mkdirSync(join(env.XDG_CONFIG_HOME!, "systemd", "user"), { recursive: true, mode: 0o700 });
   // With the folders the installers use, so that an install does not have to restart the service.
-  const servicePath = `${[".local", ".opencode"].map(folder => join(env.HOME!, folder, "bin")).join(":")}:${env.PATH}`;
+  const servicePath = `${[".local", ".opencode", ".pi/agent"].map(folder => join(env.HOME!, folder, "bin")).join(":")}:${env.PATH}`;
   const unit = `[Service]\nEnvironment=PATH="${servicePath}"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${node}" "${cli}" daemon serve\nRestart=always\n`;
   writeFileSync(unitPath, unit, { mode: 0o600 });
   writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath,
@@ -149,7 +172,7 @@ async function codexStandaloneRemoval(): Promise<void> {
     writeFileSync(first, "first");
     symlinkSync(external, join(home, "redirected"));
     recordAgentAppInstall(paths, "fixture", "1.0.0");
-    await assert.rejects(maintainAgentApp(partial, "remove", { ...host, fresh: async () => ({ state: "installed", version: "1.0.0" }) }), /could not confirm its current state/); checks++;
+    await assert.rejects(maintainAgentApp(partial, "remove", { ...host, program: first, fresh: async () => ({ state: "installed", version: "1.0.0" }) }), /could not confirm its current state/); checks++;
     assert.ok(!existsSync(first) && existsSync(join(external, "standalone")) && existsSync(agentAppReceiptFile(paths, "fixture"))); checks++;
   } finally {
     for (const [key, value] of Object.entries(previous)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -318,6 +341,37 @@ async function openCodeRemoval(): Promise<void> {
   } finally { await target.stop(); }
 }
 
+/** pi and Jcode: only what their installers wrote goes, and only where PATH finds that copy. */
+async function piAndJcode(): Promise<void> {
+  const target = fixture("pi-and-jcode");
+  const home = (...parts: string[]) => join(target.env.HOME!, ...parts), text = (file: string) => existsSync(file) ? readFileSync(file, "utf8") : undefined;
+  // pi's installer needs Node and npm on PATH.
+  symlinkSync(node, join(target.dir, "native", "node")); writeFileSync(join(target.dir, "native", "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  await ready(target);
+  const row = async (name: string) => (last(await request(target, "agent-apps", name, { name: undefined })).result as { apps?: { name: string; version?: string; update?: boolean; remove?: boolean }[] } | undefined)?.apps?.find(item => item.name === name);
+  try {
+    for (const { name, gone, kept } of [
+      { name: "pi", gone: [home(".pi", "agent", "bin", "pi"), home(".pi", "agent", "install")], kept: ["auth.json", "settings.json", "bin/fd"].map(file => home(".pi", "agent", file)) },
+      { name: "jcode", gone: [home(".local", "bin", "jcode"), home(".jcode", "builds")], kept: [home(".jcode", "config.toml")] },
+    ]) {
+      const installed = last(await request(target, "agent-app-install", name)), offered = await row(name);
+      assert.deepEqual([installed.ok, offered?.version, offered?.update, offered?.remove], [true, "1.0.0", true, true], `${name}: an installed copy offers both: ${JSON.stringify([installed, offered])}`); checks++;
+      const updated = last(await request(target, "agent-app-update", name)), version = name === "pi" ? "1.1.0" : "1.0.0";
+      assert.deepEqual([updated.ok, updated.result?.app?.version, updated.result?.app?.remove], [true, version, true], `${name}: an update through Cotal keeps Remove: ${JSON.stringify(updated)}`); checks++;
+      // Somebody's own copy of the same version comes first on PATH.
+      const command = gone[0]!, own = join(target.dir, "native", name);
+      copyFileSync(realpathSync(command), own);
+      assert.deepEqual([(await row(name))?.version, (await row(name))?.remove], [version, undefined], `${name}: no Remove for a copy that Cotal didn't install`); checks++;
+      const refused = last(await request(target, "agent-app-remove", name));
+      assert.deepEqual([refused.error?.code, [own, ...gone, ...kept].every(existsSync)], ["UNSUPPORTED", true], `${name}: and nothing is removed: ${JSON.stringify(refused)}`); checks++;
+      rmSync(own);
+      const removed = last(await request(target, "agent-app-remove", name));
+      assert.deepEqual([removed.ok, removed.result?.app?.state, gone.filter(existsSync), kept.map(text), existsSync(agentAppReceiptFile(target.paths, name))], [true, "missing", [], kept.map(() => "keep"), false],
+        `${name}: its program and versions go, the person's files stay: ${JSON.stringify(removed)}`); checks++;
+    }
+  } finally { await target.stop(); }
+}
+
 /** The list on disk is still the one 0.244.0 wrote: it names the whole folder around the versions. */
 async function olderListOnDisk(): Promise<void> {
   const target = fixture("older-list"); await ready(target);
@@ -353,7 +407,7 @@ async function removalRefusals(): Promise<void> {
     const noReceipt = await request(target, "agent-app-remove");
     assert.equal(last(noReceipt).error?.code, "UNSUPPORTED", "remove without Cotal's receipt is refused"); checks++;
     assert.equal(readFileSync(join(target.env.HOME!, ".local", "bin", "claude"), "utf8"), "keep\n", "remove without a receipt leaves the app intact"); checks++;
-    const unsupported = await request(target, "agent-app-remove", "jcode");
+    const unsupported = await request(target, "agent-app-remove", "hermes");
     assert.equal(last(unsupported).error?.code, "UNSUPPORTED", "an app with no remove declaration is refused as unsupported"); checks++;
     assert.match(last(unsupported).error?.message ?? "", /no declared remove/, "an app with no remove declaration answers unsupported for that reason"); checks++;
     await request(target, "agent-app-install");
@@ -605,6 +659,7 @@ esac
 try {
   await installedLifecycle();
   await openCodeRemoval();
+  await piAndJcode();
   await signOutThroughBridge();
   await signOutWithAnotherFolder();
   await lookEndsWithItsRequest();

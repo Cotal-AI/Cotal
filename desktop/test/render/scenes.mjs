@@ -59,6 +59,9 @@ const UNREAD = "Cotal couldn't read C:\\Users\\ada\\.cotal\\auth\\accounts.json,
 const lapsed = account([connected], { mode: "sign-in-required", message: "sign in again" });
 const GONE = "http://127.0.0.1:4780/api/auth", gone = { idpUrl: GONE, sub: "Kq3VtTn8XyRz5WbLm2PdHs7JcGf4Ue9A", mode: "account", hostSupport: "unknown", cloud: { state: "retrying" }, message: "Can't reach 127.0.0.1:4780. Cotal asks again by itself.", spaces: [] };
 const accountsUnread = { ...working, spaces: [], status: { ...working.status, account: { mode: "unavailable", hostSupport: "unknown", message: UNREAD, unread: UNREAD }, managers: [], agents: [] } };
+const RECORD = "Cotal couldn't read this computer's record for this account, so changes from this account don't reach this computer.";
+const unrecorded = (reason, more) => ({ ...working, status: { ...working.status, account: account([], { hostSupport: "unknown", reason: `computer-record-${reason}`, message: `${RECORD} ${more}` }), managers: [], agents: [] } });
+const damagedRecord = { ...unrecorded("damaged", "Sign out and sign in again to list this computer anew."), replies: { "logout-review": { kind: "logout-review", idp: CLOUD, mode: "ordinary", account: { kind: "signed-in", owner: "a".repeat(64) }, spaces: [] }, logout: { serverRevoked: true, localLoginCleared: true, removedRegistrations: [], computerRecord: "set-aside" } } };
 const damagedSignIn = { kind: "damaged", digest: "a".repeat(64), names: ["Ada", "Grace"] };
 const damagedWindow = { ...working, status: { ...working.status, account: { ...working.status.account, unread: "Cotal couldn't read idp-sessions.json." }, signInFile: damagedSignIn } };
 const damagedRefusal = { code: "SCHEMA_INVALID", detail: { signInFile: damagedSignIn } };
@@ -130,6 +133,11 @@ export const scenes = [
   { name: "signing-in-no-browser", native: { ...fresh, refusals: { open_browser: "No browser." }, status: { agents: [] }, hold: ["login"], events: { login: [prompt] } }, act: press("button", "Sign in"), expect: waitForText("Your browser didn't open") },
   { name: "sign-in-declined", native: { ...fresh, status: { agents: [] }, refusals: {}, replies: { login: { outcome: "refused", reason: "denied", message: "No." } } }, act: press("button", "Sign in"), expect: waitForText("Sign-in was declined") },
   { name: "opened-link", native: { ...fresh, status: { agents: [] }, refusals: {}, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` } },
+  { name: "opened-link-accounts-unread", native: { ...accountsUnread, link: `cotal://connect?idp=${encodeURIComponent(SELF)}&space=acme` }, expect: async page => {
+    await waitForText("You can sign in once Cotal can read your saved accounts.")(page);
+    if (await page.getByRole("button", { name: "Sign in", exact: true }).count()) throw new Error("a sign-in is offered that can't be saved");
+    await page.getByRole("button", { name: "Not now" }).waitFor();
+  } },
   // Using it
   { name: "connected", native: working, expect: waitForText("This computer is") },
   { name: "account-away", native: { ...working, status: { ...working.status, account: account([connected], { cloud: { state: "retrying", notice: "Can't reach Cotal Cloud. Running agents keep running. Cotal asks again by itself." } }) } }, expect: waitForText("Can't reach Cotal Cloud. Running agents keep running.") },
@@ -144,6 +152,11 @@ export const scenes = [
     if (await page.getByRole("button", { name: /^Show again: / }).count() !== 2) throw new Error("both hidden spaces can be put back");
   } },
   { name: "no-agent-app", native: { ...working, apps: none, status: { state: "ready", account: account([connected]), managers: [host("acme", [])], agents: [] } }, expect: waitForText("Install an") },
+  { name: "folder-keeps-agent-apps", native: { ...working, platform: "win32", status: { ...working.status, agents: [], managers: [{ ...host("acme"), state: "refused", hostingIntent: true, startupFailure: "folder-protection" }] }, replies: plan({ step: "cotal-home", outcome: "needs-you",
+    found: "C:\\Users\\Ada\\AppData\\Roaming lets another account delete its contents. Take that right away from Users (S-1-5-32-545) there and on the folders above it, then try again. Cotal can't set up your agent apps until that is changed." }) }, expect: async page => {
+    await page.getByRole("region", { name: "What Cotal found" }).getByText(/Take that right away from Users/).waitFor();
+    await page.locator('#spaces [data-row="acme"], #spaces li').filter({ hasText: "Cotal can't use a folder it needs on this computer." }).getByRole("button", { name: /^Try again/ }).waitFor();
+  } },
   { name: "trying-agent-apps-again", native: { ...working, status: { ...working.status, agents: [], managers: [host("acme", [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }])] }, hold: ["manager-start"] }, act: press("button", "Try again: Acme Research"), expect: waitForText("Trying to get your agent apps ready") },
   { name: "agent-apps-wait-for-a-workflow", native: { ...working, status: { ...working.status, agents: [], managers: [host("acme", [{ agent: "claude", state: "unavailable", reason: "Claude wake channel setup failed: no channel" }])] }, replies: { "manager-start": { ...host("acme"), reason: "The new Cotal version is waiting for a hosted workflow in space acme to finish." } } }, act: press("button", "Try again: Acme Research"), expect: waitForText("A workflow is running in this space") },
   { name: "no-space-yet", native: { ...working, status: { account: account(), managers: [], agents: [] } } },
@@ -321,6 +334,13 @@ export const scenes = [
     await waitForText("so it can't check the accounts")(page);
     if (await page.locator("#recover").count()) throw new Error("a sign-in is offered that can't be saved");
   } },
+  { name: "home-computer-record", native: damagedRecord, expect: waitForText("Sign out and sign in again to list this computer anew.") },
+  { name: "home-computer-record-newer", native: unrecorded("newer", "A newer version of Cotal may have written it. Update Cotal."), expect: async page => {
+    await waitForText("Update Cotal.")(page);
+    if (await page.locator("#recover").count()) throw new Error("a sign-out is offered that keeps the record");
+  } },
+  { name: "settings-computer-record-asks", native: damagedRecord, act: pressRecovery("Sign out"), expect: async page => page.locator("main").getByRole("button", { name: "Sign out", exact: true }).waitFor(), waits: true },
+  { name: "settings-computer-record-done", native: damagedRecord, act: steps(pressRecovery("Sign out"), page => page.locator("main").getByRole("button", { name: "Sign out", exact: true }).click()), expect: page => page.getByText("You can remove the old one on the Computers page.").first().waitFor() },
   { name: "settings-add-account", native: { ...working, status: { ...working.status, account: account([connected], { idpUrl: SELF }) } }, act: steps(settings, press("button", "Add account")), expect: async page => {
     if (await page.evaluate(() => document.activeElement?.textContent) !== "Cotal Cloud") throw new Error("the next press could start a sign-in");
   } },

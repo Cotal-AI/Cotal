@@ -61,6 +61,10 @@ import {
   readRunRecord,
   newTakeoverId,
   EpEnvelopeError,
+  lifecycleBlocked,
+  parseEndpointReply,
+  parseEpSubject,
+  replyRefusedBeforeEffect,
   BIND_SPLIT_REISSUES,
   type EpCommandDef,
   type ResolvedService,
@@ -68,7 +72,7 @@ import {
   type EpCaller,
   type GoalRef,
 } from "@cotal-ai/core";
-import { Cancelled, EffectError, digest, type JournalEntry } from "@cotal-ai/lang";
+import { Cancelled, EffectError, digest, type EffectContext, type JournalEntry } from "@cotal-ai/lang";
 import { MeshHandler, EpfSettleWatcher, startRun, driveRun, migrateRun, commitMigration, canonicalCwd } from "../src/index.js";
 import { SPAWN_ACCEPT_DEADLINE_MS, SPAWN_CWD_LOOKUP_ATTEMPTS, SPAWN_CWD_TIMEOUT_BUDGET_MS } from "../src/mesh-handler-shared.js";
 // Package imports, not sibling source paths: this package's typecheck pins rootDir to its own tree,
@@ -281,6 +285,7 @@ const gone = new Set<string>();                          // despawned lifecycleU
 /** Scripted per-persona outcome; default is a prompt `succeeded`. `readinessMs` narrows the
  *  accepted window (an uncertain settle is refused before the window elapses, SPEC 13.6). */
 const OUTCOME: Record<string, { state: "succeeded" | "failed" | "uncertain"; error?: string; reason?: string; delayMs?: number; readinessMs?: number; floorUid?: string }> = {};
+const spawnRefusals = new Map<string, () => void>();
 const terminals: Promise<void>[] = [];
 let seat = 0;
 
@@ -304,6 +309,7 @@ const spawnHandler = async (ctx: EpServeContext): Promise<unknown> => {
   const persona = String(args.name);
   const goalId = ctx.request.id;
   spawnInvokes.push(goalId);
+  spawnRefusals.get(goalId)?.();
   if (args.persona !== undefined) spawnPersonas.set(goalId, args.persona);
   if (args.persona !== undefined && receiptRun !== undefined) journalAtReceipt.set(goalId, await journalEntries(receiptRun, "spawn"));
   const { fingerprint } = submissionFingerprint(ctx.request as unknown, ctx.subject);
@@ -416,7 +422,7 @@ const defs: EpCommandDef[] = [
   { command: "despawn", contract: COMPILED.despawn, handler: despawnHandler },
   { command: "resolve-cwd", contract: COMPILED["resolve-cwd"], handler: resolveCwdHandler },
 ];
-const serve = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
+const serveMain = () => serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
   resolveTarget: (t) => {
     const m = mappings.get(`${t.owner}.${t.actor}`);
     // A despawned seat keeps no current mapping: the target check answers `expired`, which the
@@ -424,6 +430,7 @@ const serve = serveEndpoint(nc, SPACE, grant, defs, { public: true }, {
     return m !== undefined && !gone.has(m.lifecycleUid) ? m : undefined;
   },
 });
+let serve = serveMain();
 
 /**
  * A SECOND (or third) live instance of the same endpoint, served from this process under its own
@@ -1295,6 +1302,155 @@ for (const phase of ["first", "between", "second", "timeout", "malformed"] as co
   c("a refuse-at-accept allocated no seat and bound no goal", allocations.length === before, allocations.length - before);
 }
 
+{
+  for (const scenario of ["held", "cancelled", "other-barrier"] as const) {
+    const goalId = token(`retirement-${scenario}`);
+    const handler = mk(`sp-retirement-${scenario}`);
+    const step = stepCtx(goalId);
+    const before = allocations.length;
+    let waitBegan = 0;
+    let cancelledAt = 0;
+    let now = 0;
+    let calls = 0;
+    let waiting = false;
+    const message = scenario === "other-barrier" ? "another retirement op froze the issuance gate" : "the name is reserved pending retirement";
+    const error = lifecycleBlocked("failed-precondition", message, {
+      blockedOp: "retirement", remedy: "retry", opId: "retirement-op",
+      ...(scenario === "other-barrier" ? { gateState: "frozen" as const } : {}),
+    }, scenario === "other-barrier" ? undefined : "not-executed");
+    handler["spawnComponent"]["retirementNow"] = () => {
+      if (!waiting) {
+        waiting = true;
+        waitBegan = performance.now();
+        if (scenario === "cancelled") setImmediate(() => {
+          cancelledAt = performance.now();
+          step.cancel("cancelled while the name was held");
+        });
+      }
+      return now;
+    };
+    spawnRefusals.set(goalId, () => {
+      calls++;
+      if (calls === 2) now = 30_000;
+      throw error;
+    });
+    try {
+      const end = await withDeadline(handler.spawn({ persona: "builder", placement: PLACE }, step.ctx)
+        .then(() => undefined, (e: unknown) => e), 5_000, `retirement ${scenario}`);
+      const endedAt = performance.now();
+      // Give a stale backoff callback time to fire before counting again.
+      if (scenario === "cancelled") await wait(600);
+      const diagnostic = end instanceof Error ? end.message : null;
+      console.log(`RUN_SPAWN_RETIREMENT ${JSON.stringify({ cell: scenario, tries: calls, error: diagnostic })}`);
+      const unchanged = allocations.length === before && step.bound.goalId === undefined;
+      if (scenario === "held") {
+        c("a held name keeps the same goal and fails with the original refusal when the wait expires", unchanged && calls === 2
+          && end instanceof EffectError && end.code === "L4000" && diagnostic?.includes(`${message} Waited 30000 ms`) === true);
+      } else if (scenario === "cancelled") {
+        c("cancelling during the retirement wait stops before a second submission", unchanged && calls === 1
+          && end instanceof Cancelled && end.reason === "cancelled while the name was held"
+          && cancelledAt >= waitBegan && endedAt - cancelledAt < 400);
+      } else {
+        c("a foreign retirement barrier with unknown outcome does not repeat the spawn", unchanged && calls === 1
+          && end instanceof EffectError && end.code === "L4000" && diagnostic?.endsWith(message) === true);
+      }
+    } finally {
+      spawnRefusals.delete(goalId);
+    }
+  }
+}
+
+{
+  for (const scenario of ["narrow", "cancel", "split"] as const) {
+    const tag = scenario === "narrow" ? "retirement-files" : `retirement-files-${scenario}`;
+    const goalId = token(tag);
+    const handler = mk(`sp-${tag}`);
+    const step = stepCtx(goalId);
+    const ctx: EffectContext = step.ctx;
+    const priorFilesRecord = filesRecord;
+    const publish = nc.publish;
+    const before = allocations.length;
+    const cancelled = "cancelled while recording the narrowed file grant";
+    let now = 0;
+    let calls = 0;
+    let servingMain = true;
+    let sibling: ExtraManager | undefined;
+    let siblingStopped: Promise<void> | undefined;
+    let splitCode: string | undefined;
+    handler["spawnComponent"]["retirementNow"] = () => now;
+    filesRecord = step.bound;
+    spawnRefusals.set(goalId, () => {
+      calls++;
+      if (calls === 1) throw lifecycleBlocked("failed-precondition", "the name is reserved pending retirement", {
+        blockedOp: "retirement", remedy: "retry", opId: "retirement-files-op",
+      }, "not-executed");
+      if (calls === 2) now = 30_000;
+    });
+    try {
+      if (scenario === "split") {
+        nc.publish = (subject, data, options) => {
+          publish.call(nc, subject, data, options);
+          const route = parseEpSubject(subject);
+          if (sibling === undefined || siblingStopped !== undefined || route?.plane !== "reply"
+            || route.instanceId !== sibling.instanceId || !(data instanceof Uint8Array)) return;
+          const reply = parseEndpointReply(JSON.parse(new TextDecoder().decode(data)));
+          if (reply.id !== goalId || reply.ok || !replyRefusedBeforeEffect(reply.error)) return;
+          splitCode = reply.error.code;
+          siblingStopped = sibling.stop();
+          serve = serveMain();
+          servingMain = true;
+        };
+      }
+      const end = await withDeadline(handler.spawn({ persona: "filed_narrowed", ...(scenario === "split" ? {} : { placement: PLACE }) }, {
+        ...ctx,
+        bind: async (external) => {
+          await ctx.bind(external);
+          if (external.files === undefined) return;
+          if (scenario === "cancel") step.cancel(cancelled);
+          if (scenario === "split" && sibling === undefined) {
+            // Give the sibling the class queue only after the narrowed grant is on record.
+            await serve.stop();
+            servingMain = false;
+            sibling = await extraManager("f".repeat(26), "mesh-spawn-smoke-host-files");
+            await nc.flush();
+          }
+        },
+      }).then((handle) => ({ handle }), (error: unknown) => ({ error })), 10_000, `retirement files (${scenario})`);
+      const asks = filesAsked.filter((ask) => ask.goalId === goalId);
+      const files = step.bound.files as { callerCapabilities?: string[]; notice?: string } | undefined;
+      const diagnostic = { calls, asks, bound: step.bound, end };
+      const error = end && "error" in end ? end.error : undefined;
+      console.log(`RUN_SPAWN_RETIREMENT ${JSON.stringify({ cell: `files-${scenario}`, calls, splitCode, allocations: allocations.length - before,
+        error: error instanceof Error ? error.message : null })}`);
+      if (scenario === "cancel") {
+        c("cancelling while recording the narrower grant stops before that spawn is sent", calls === 2
+          && asks.length === 1 && asks[0]?.asked === undefined && allocations.length === before
+          && step.bound.goalId === undefined && error instanceof Cancelled && error.reason === cancelled, diagnostic);
+      } else {
+        const startedOnce = end !== undefined && "handle" in end
+          && calls === 3 && allocations.length === before + 1 && allocations.at(-1)?.goalId === goalId && step.bound.goalId === goalId
+          && JSON.stringify(asks.map((ask) => ask.asked ?? null)) === JSON.stringify([null, ["artifacts-read"]])
+          && JSON.stringify(asks.at(-1)?.recorded) === JSON.stringify(["artifacts-read"])
+          && JSON.stringify(files?.callerCapabilities) === JSON.stringify(["artifacts-read"])
+          && files?.notice?.includes("permission to send files was not handed on") === true;
+        if (scenario === "split") {
+          c("after retirement a narrowed spawn survives a sibling bind refusal and starts once on the same Manager",
+            startedOnce && splitCode === "failed-precondition" && sibling?.invokes.length === 0, { ...diagnostic, splitCode, siblingInvokes: sibling?.invokes });
+        } else {
+          c("a file refusal at the retirement deadline narrows once and starts the helper", startedOnce, diagnostic);
+        }
+      }
+    } finally {
+      nc.publish = publish;
+      await (siblingStopped ?? sibling?.stop());
+      if (!servingMain) serve = serveMain();
+      filesRecord = priorFilesRecord;
+      spawnRefusals.delete(goalId);
+      if (scenario === "split") await serve.bound();
+    }
+  }
+}
+
 // ── 4b) the run's starter lost its file permission while the run went on ──────────────────────
 {
   console.log("• 4b — a helper whose starter lost the file permission starts with what is left");
@@ -1717,7 +1873,7 @@ log("winner", out.index);
 await serve2.stop();
 await Promise.allSettled(terminals);
 await nc.drain().catch(() => undefined);
-const EXPECTED_CELLS = 123;
+const EXPECTED_CELLS = 129;
 const ran = ok + fail;
 console.log(`mesh-spawn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

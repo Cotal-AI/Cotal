@@ -56,9 +56,9 @@ test("what the window knows about the service follows from how it answers", asyn
   assert.equal(cases.length, 10);
 });
 
-test("the title of the service's row takes a silence for part of a restart", async context => {
+test("the title of the service's row takes a silence, and that it is stopped, for part of a restart", async context => {
   const cases: [string, Stage["status"], string, string][] = [
-    ["it answers", working(), `Running · version ${VERSION}`, `Running · version ${VERSION}`], ["the person stopped it", stoppedByYou(), "Stopped", "Stopped"],
+    ["it answers", working(), `Running · version ${VERSION}`, `Running · version ${VERSION}`], ["the person stopped it", stoppedByYou(), "Stopped", "Background service"],
     ["nothing was ever set up", nothingSetUp(), "No background service is set up.", "No background service is set up."], ["nobody could tell", refused("NOT_RUNNING"), "It isn't running.", "It isn't running."],
     ["it does not answer", silent(), "It isn't answering.", "Background service"],
   ];
@@ -645,6 +645,29 @@ test("Start starts what was stopped, and sets up what never was, and waits until
     assert.equal(service.get().phase, "ready");
     assert.equal(it.state("service"), undefined);
   }
+});
+
+test("while a stopped service starts its row doesn't call it stopped, and does again when the start fails", async context => {
+  const stopped = { availability: "stopped", version: VERSION, kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
+  let seen = 0;
+  for (const status of [stoppedByYou(), refused("NOT_RUNNING", { detail: { installed: true } })]) for (const read of [false, true]) {
+    context.mock.timers.reset();
+    const it = stage(context, status), { service, operations } = it.app;
+    await service.read();
+    it.replies.service = stopped;
+    if (read) await service.look();
+    const title = () => { const operation = operations.of("service"); return serviceTitle(service.get(), operation !== undefined && operation.state !== "failed"); };
+    const before = title();
+    it.replies.start = undefined;
+    void service.start();
+    await settle();
+    assert.deepEqual([it.state("service"), title()], ["running", "Background service"]);
+    it.last("start").answer(refused("OPERATION_FAILED", { message: "No." }));
+    await settle();
+    assert.deepEqual([it.state("service"), title()], ["failed", before]);
+    if (before.startsWith("Stopped")) seen++;
+  }
+  assert.equal(seen, 3, "stopped by the person, with and without what set it up, and stopped by itself once that is read");
 });
 
 test("a service that never answers is a failure after fifteen seconds, not an endless wait", async context => {

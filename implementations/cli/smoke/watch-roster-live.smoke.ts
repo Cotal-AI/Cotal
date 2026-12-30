@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CotalEndpoint, isReachable, setupSpaceStreams } from "@cotal-ai/core";
+import { CotalEndpoint, isReachable, reportedCondition, setupSpaceStreams } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { clean, cotalPty, repoRoot, type Pty } from "./_console-pty.js";
@@ -47,7 +47,7 @@ function cli(name: string, args: string[], childEnv = env, target = { space, ser
   children.push(run);
   return run;
 }
-function snapshots(run: { out: string }): { channels: { channel: string }[]; agents: { name: string; reportedStatus: string }[]; endpoints: { name: string; reportedStatus: string }[] }[] {
+function snapshots(run: { out: string }): { channels: { channel: string }[]; agents: { name: string; reportedStatus: string; condition: { code: string } | null }[]; endpoints: { name: string; reportedStatus: string }[] }[] {
   return run.out.split("\n").slice(0, -1).filter((line) => line.startsWith("{")).map((line) => JSON.parse(line)).filter((record) => record.type === "snapshot").map((record) => record.data);
 }
 try {
@@ -122,6 +122,14 @@ try {
   await service.start();
   check("positive control: JSON carries mixed participants", await until(() => snapshots(json).at(-1)?.agents.some((row) => row.name === "planner") === true && snapshots(json).at(-1)?.endpoints.some((row) => row.name === "inventory") === true));
   check("plain roster retains agents alongside service and chat endpoints", await until(() => /planner.*agent.*reviewer/.test(plain.out) && /inventory.*endpoint.*service/.test(plain.out)), plain.out);
+
+  const conditionOf = () => snapshots(json).at(-1)?.agents.find((row) => row.name === "planner")?.condition;
+  check("JSON says that an agent without a condition has none", conditionOf() === null, snapshots(json).at(-1)?.agents);
+  await agent.setCondition(reportedCondition("billing", { source: "unknown", status: 402 }));
+  check("JSON carries why an agent is blocked", await until(() => conditionOf()?.code === "billing"), snapshots(json).at(-1)?.agents);
+  check("plain roster names the same reason", await until(() => /planner.*idle \(billing/.test(plain.out)), plain.out);
+  await agent.setCondition(null);
+  check("JSON drops the reason when the agent goes on", await until(() => conditionOf() === null), snapshots(json).at(-1)?.agents);
 
   const left = plain.out.length, terminalLeft = terminalOut.length;
   chat.child.stdin.end();

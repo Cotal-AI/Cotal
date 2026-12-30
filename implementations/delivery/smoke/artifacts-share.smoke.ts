@@ -14,7 +14,7 @@
  *  - It keeps the bytes as long as it stands, and a value the daemon did not write opens nothing.
  *  - A credential minted before `share` existed opens a file shared with it, and can neither share nor end one.
  *  - The handlers themselves, held where a running daemon cannot be: a share that waited is judged when its turn
- *    comes, and an attachment or share whose daemon stopped before its last step is no unconfirmed upload to the
+ *    comes and not begun once its request's own limit has passed, and an attachment or share whose daemon stopped before its last step is no unconfirmed upload to the
  *    sweep, however late that one runs.
  *  - The two names of a saved session's transfer (SPEC 13.22) hold a file only while their lifecycles run. What they
  *    held goes with the next sweep, and nothing that anybody else holds does.
@@ -59,7 +59,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 156;
+const EXPECTED_CELLS = 160;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -484,6 +484,24 @@ async function run(kind: Kind) {
     const forTheNewOne = await refusal(fetchArtifact(ben.ep, waited, { ref: unnamed.ref })), again = await refusal(verbs.share(scope)(ctx(ann, unnamed)));
     cell("a share that waited for its file is judged when its turn comes: for a recipient that was replaced nothing is shared, and without a lifecycle named it is for the one that runs then; asked for again once another one runs, the ref is refused",
       replacedMeanwhile.startsWith("failed-precondition not-executed") && nothing === undefined && its === "ok" && forTheNewOne === closed("fetch-begin") && again.startsWith("conflict not-executed"), { replacedMeanwhile, nothing, its, forTheNewOne, again });
+  }
+  {
+    const LIMIT = 300, late = async () => { await wait(2 * LIMIT); };
+    const file = await put(ann, randomBytes(45)), o = op(file, ben);
+    const inTime = (request = o) => refusal(verbs.share(scope)({ ...ctx(ann, request), receivedAtMonotonicMs: performance.now(), request: { args: request, deadlineMs: LIMIT } } as unknown as EpServeContext));
+    const nothing = async () => await index.readShare(sharePlace(o.ref), file) === undefined;
+    const TOO_LATE = "deadline-exceeded not-executed share: the request's time was up before the file could be shared; nothing was shared";
+    at["confirm-locked"] = late;
+    const waited = [await inTime(), await nothing()];
+    at["recipient-read"] = late;
+    const lookedUp = [await inTime(), await nothing()];
+    cell("a share is not begun once its request's own limit has passed, neither when it waited for its file nor when the recipient took that long to read",
+      [waited, lookedUp].every(([answer, none]) => answer === TOO_LATE && none === true), { waited, lookedUp });
+    const { consumeReservation } = index;
+    index.consumeReservation = async (...args) => { await late(); return consumeReservation.apply(index, args); };
+    const begun = await inTime();
+    index.consumeReservation = consumeReservation;
+    cell("one that was begun in time is finished, also when that takes longer", begun === "ok" && !await nothing(), begun);
   }
   {
     const file = await put(ann, randomBytes(42)), o = op(file, ben), ask = () => refusal(verbs.share(scope)(ctx(ann, o))), first = await ask();

@@ -18,7 +18,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { processStatFields } from "./proc-stat.js";
+import { processStatFields, statRuns } from "./proc-stat.js";
 import type { RuntimeKind, RuntimeReference } from "./runtime.js";
 import { hardenPrivate } from "./secret-fs.js";
 
@@ -31,8 +31,9 @@ export interface PinnedProcess {
   readonly boot: string;
 }
 
-/** `ended` only on proof: the pid is free, a zombie, or another process's, and nothing runs in the group any more, or
- *  the computer has booted since. `left`: the process itself has ended, and something still runs in its group. */
+/** `ended` only on proof: the pid is free, a zombie with no thread left running, or another process's, and nothing runs
+ *  in the group any more, or the computer has booted since. `left`: the process itself has ended, and something still
+ *  runs in its group. */
 export type PinnedProcessState = "running" | "left" | "ended" | "unknown";
 
 const PROBE_MS = 2_000;
@@ -80,14 +81,11 @@ function probe(command: string, args: string[]): string {
 
 type Live = { kind: "live"; start: string; group: number };
 type Seen = Live | { kind: "gone" } | { kind: "unknown" };
-type Entry = { state: string; start: string; group: number };
-
-/** A zombie runs nothing. It only waits for its parent to collect it. */
-const runs = (state: string): boolean => !/^[ZX]/.test(state);
+type Entry = { runs: boolean; start: string; group: number };
 
 function look(pid: number): Seen {
   const seen = process.platform === "linux" ? linuxProcess(pid) : darwinProcess(pid);
-  if (seen) return runs(seen.state) ? { kind: "live", start: seen.start, group: seen.group } : { kind: "gone" };
+  if (seen) return seen.runs ? { kind: "live", start: seen.start, group: seen.group } : { kind: "gone" };
   try {
     process.kill(pid, 0);
     return { kind: "unknown" };
@@ -99,7 +97,7 @@ function look(pid: number): Seen {
 function linuxProcess(pid: number): Entry | undefined {
   const fields = processStatFields(pid);
   const start = fields?.[19];
-  return start !== undefined && /^\d+$/.test(start) ? { state: fields![0]!, start, group: Number(fields![2]) } : undefined;
+  return start !== undefined && /^\d+$/.test(start) ? { runs: statRuns(fields!), start, group: Number(fields![2]) } : undefined;
 }
 
 function darwinProcess(pid: number): Entry | undefined {
@@ -107,22 +105,22 @@ function darwinProcess(pid: number): Entry | undefined {
   try {
     const match = /^\s*(\S+)\s+(\d+)\s+(\S.*\S)\s*$/.exec(probe("/bin/ps", ["-o", "stat=,pgid=,lstart=", "-p", String(pid)]));
     const start = match ? Date.parse(`${match[3]} UTC`) : NaN;
-    return Number.isNaN(start) ? undefined : { state: match![1]!, start: String(start / 1000), group: Number(match![2]) };
+    return Number.isNaN(start) ? undefined : { runs: !match![1]!.startsWith("Z"), start: String(start / 1000), group: Number(match![2]) };
   } catch {
     return undefined;
   }
 }
 
 /** The processes listed in `group`, zombies too. */
-function groupEntries(group: number): { pid: number; state: string }[] {
+function groupEntries(group: number): { pid: number; runs: boolean }[] {
   if (process.platform === "linux")
     return readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).flatMap((entry) => {
       const fields = processStatFields(Number(entry));
-      return fields && Number(fields[2]) === group ? [{ pid: Number(entry), state: fields[0]! }] : [];
+      return fields && Number(fields[2]) === group ? [{ pid: Number(entry), runs: statRuns(fields) }] : [];
     });
   return probe("/bin/ps", ["-A", "-o", "pid=,pgid=,stat="]).split("\n").flatMap((line) => {
     const [pid, pgid, state] = line.trim().split(/\s+/);
-    return state !== undefined && Number(pgid) === group ? [{ pid: Number(pid), state }] : [];
+    return state !== undefined && Number(pgid) === group ? [{ pid: Number(pid), runs: !state.startsWith("Z") }] : [];
   });
 }
 
@@ -140,7 +138,7 @@ function leftInGroup(pinned: PinnedProcess): number[] | undefined {
   try {
     const entries = groupEntries(pinned.group);
     // The group has a member. When none is listed, this process may not see it.
-    return entries.length ? entries.filter((entry) => runs(entry.state)).map((entry) => entry.pid) : undefined;
+    return entries.length ? entries.filter((entry) => entry.runs).map((entry) => entry.pid) : undefined;
   } catch {
     return undefined;
   }

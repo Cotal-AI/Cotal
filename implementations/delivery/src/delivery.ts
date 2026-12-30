@@ -30,6 +30,7 @@ import { localArtifactGrantReader } from "./artifact-grant.js";
 import type { ArtifactGrantReader } from "./served-endpoints.js";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { startMembership } from "./membership.js";
+import { startConnectionReport } from "./connection-report.js";
 import { mayServeOn, leaseAction } from "./watchdog.js";
 import { DeliveryTransportHealth } from "./transport-health.js";
 import { executeEviction, executeEvictions, executePlaneLiveness, executePrincipalLiveness, validateScanTargetAdmission, type ScanTarget } from "./evict-exec.js";
@@ -193,10 +194,11 @@ export async function startDeliveryService(inputs: DeliveryHostedInputs): Promis
   }
 }
 
-/** Where a delivery context writes its lines: `out` for the lines the CLI prints on stdout, `err` for
- *  every other line. A lane prefixes both with its space; the CLI and hosted entries print as is. */
+/** A delivery context writes `out` to stdout and `err` to stderr. The CLI and hosted entries print
+ *  both as given. A multi-space host prefixes each lane's lines with its space. The hourly connection
+ *  report has no space prefix, with one line per space per hour. */
 export interface DeliveryLog {
-  out(line: string): void;
+  out(line: string, options?: { anonymous?: boolean }): void;
   err(line: string): void;
 }
 
@@ -543,6 +545,7 @@ async function runStartedDelivery(
   /** Set once close() released the lease and proved every connection closed. */
   let closedClean = false;
   let membership: MembershipFeedHandle | undefined;
+  const connectionReport = startConnectionReport((line) => log.out(line, { anonymous: true }));
   /** The endpoints this daemon was asked to serve; built once Plane-3 is about to bind. Declared here
    *  so a close during start-up can read it before it exists. */
   let served: ServedEndpoints | undefined;
@@ -635,6 +638,7 @@ async function runStartedDelivery(
   const close = (): Promise<void> => {
     if (closePromise !== undefined) return closePromise;
     stopping = true;
+    connectionReport.stop();
     clearTimeout(membershipRetry);
     if (renew !== undefined) clearInterval(renew);
     health.stop();
@@ -842,7 +846,7 @@ async function runStartedDelivery(
     // creds, so a wrong root was wrong for both) and a hosted composition has none.
     try {
       const { handle, down } = await startMembership(
-        { space, server, tls, accountId: scanTarget.expectedAccount, root },
+        { space, server, tls, accountId: scanTarget.expectedAccount, root, onConnectionSweep: connectionReport.observe },
         store,
         log,
       );
@@ -935,6 +939,7 @@ async function runStartedDelivery(
     if (stopping) return;
     stopping = true;
     clearTimeout(membershipRetry);
+    connectionReport.stop();
     if (renew !== undefined) clearInterval(renew);
     health.stop();
     stopLeaseWatch?.();

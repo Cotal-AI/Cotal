@@ -83,6 +83,7 @@ const HOSTS: HostCase[] = [
   { name: "the space's owner must allow it", host: ended({ lastRefusal: SPAWN_SCOPE }), word: "Needs you", text: "The space owner needs to allow this computer to start agents in this space. When they have, choose Check again.", label: "Check again" },
   { name: "its sign-in ended", host: ended({ startupFailure: "sign-in-required" }), word: "Needs you", text: "Sign in again to use this space.", label: "Sign in" },
   { name: "its connections to the agent apps failed", host: ended({ startupFailure: "connector-setup-failed" }), word: "Needs you", text: "Cotal couldn't set up the connections to your agent apps.", label: "Set up agent apps again" },
+  { name: "a folder it needs is open to other accounts", host: ended({ startupFailure: "folder-protection" }), word: "Needs you", text: "Cotal can't use a folder it needs on this computer.", label: "Try again" },
   { name: "the system never started it", host: ended({ startupFailure: "service-manager-silent" }), word: "Needs you", text: "This computer took too long to start it.", label: "Try again" },
   { name: "what this computer saved about it can't be used", host: ended({ startupFailure: "local-state-error" }), word: "Needs you", text: "Cotal can't use what this computer saved about this space.", label: "Try again" },
   { name: "an old registration is in its way", host: ended({ startupFailure: "manager-cleanup-repair-required" }), word: "Needs you", text: "This space can't connect while an old registration of this computer is in the way.", label: "Remove old registration" },
@@ -125,7 +126,7 @@ test("every way an agent host can stand has its word, its sentence, its button a
     const { word: is, text: says, fix, since: from, retryAt: next } = view(seen("starting"), host);
     assert.deepEqual([is, says, fix?.label, from, next], [word, text, label, since === undefined ? undefined : NOW + since, retryAt === undefined ? undefined : NOW + retryAt], name);
   }
-  assert.equal(HOSTS.length, 36);
+  assert.equal(HOSTS.length, 37);
 });
 
 test("the agent host decides, and what the space's row says of its own registration changes nothing", () => {
@@ -149,7 +150,7 @@ for (const lastRefusal of ["account-mismatch", "unsupported-by-space"]) test(`a 
     assert.deepEqual(view(other({ windowsActivationDeferred: true }), host), expected, `an update waits, ${JSON.stringify(host)}`);
     assert.equal(view(other({ observed: "removed on this computer" }), host).fix, undefined, `it is off, ${JSON.stringify(host)}`);
   }
-  assert.equal(hosts.length, 43);
+  assert.equal(hosts.length, 44);
 });
 
 test("every part of a start that the service names has a sentence here", () => {
@@ -163,7 +164,7 @@ test("every part of a start that the service names has a sentence here", () => {
 test("a button on a row names what it does and never says only Repair", () => {
   const labels = EVERY.flatMap(({ name, fix }) => fix ? [[name, fix.label]] : []);
   for (const [name, label] of labels) assert.doesNotMatch(label!, /repair/i, name);
-  assert.equal(labels.length, 37);
+  assert.equal(labels.length, 38);
 });
 
 test("each saved refusal has its row word and its one button", () => {

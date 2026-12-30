@@ -352,11 +352,17 @@ test("a space's own agent host says what it needs", async context => {
     ["the space doesn't know it yet", { instanceId: undefined }, ["using", "Reconnecting", "Connected. This computer isn't known in the space yet, so no agent can start here.", "check", "Check again", false]],
     ["it needs a sign-in", { state: "refused", hostingIntent: true, startupFailure: "sign-in-required" }, ["using", "Needs you", "Sign in again to use this space.", "sign-in", "Sign in", false]],
     ["the agent app connections couldn't be set up", { state: "refused", hostingIntent: true, startupFailure: "connector-setup-failed" }, ["using", "Needs you", "Cotal couldn't set up the connections to your agent apps.", "connectors", "Set up agent apps again", false]],
+    ["a folder is open to other accounts", { state: "refused", hostingIntent: true, startupFailure: "folder-protection" }, ["using", "Needs you", "Cotal can't use a folder it needs on this computer.", "start", "Try again", false]],
     ["it stopped", { state: "stopped", hostingIntent: true }, ["using", "Needs you", "Stopped. Choose Try again to connect it.", "start", "Try again", false]],
   ] as const) {
     await it.say({ ...perSpace(host("lab", more)), ...(name === "its other registration is lost" ? { serviceIdentityRepair: [{ space: "lab" }] } : {}) });
     assert.deepEqual(seen(), expected, name);
   }
+  const ended = perSpace(host("lab", { state: "refused", hostingIntent: true, startupFailure: "sign-in-required" })), unread = { ...ended, account: { ...ended.account as object, unread: "They can't be read." } };
+  await it.say(unread);
+  assert.deepEqual(seen(), ["using", "Needs you", "You can sign in once Cotal can read your saved accounts. Settings says what is wrong with them.", undefined, undefined, false], "a sign-in couldn't be saved");
+  await it.say({ ...unread, signInFile: { kind: "damaged", digest: "a".repeat(64), names: [] } });
+  assert.deepEqual(seen().slice(2, 5), ["Sign in again to use this space.", "sign-in", "Sign in"], "a sign-in leads to the question about the damaged file");
   await it.say(perSpace(host("stray", { state: "refused", hostingIntent: true })));
   assert.deepEqual(seen("stray").slice(0, 5), ["using", "Needs you", "Stopped. Choose Try again to connect it.", "start", "Try again"], "no list names it, and it failed here");
 });

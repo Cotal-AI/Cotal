@@ -360,11 +360,13 @@ try {
   const team = async (pauses: number[], rows: (n: number) => Presence[], opts: { again?: boolean } = {}) => {
     answer = "ok"; internal.config.servers = servers; lines.length = 0; granted.length = 0;
     const mesh = endpoint!, launch = { runId: `team${++launches}`, owner }, tries: string[] = [], replies: ControlReply[] = [];
+    const waiting = new Map<string, string | undefined>(), waited: unknown[] = [];
     const entry = (name: string): OwnStart => {
       const agent = { name, agent: "retirement-copy", hash: "retirementcopy", subscribe: [], allowSubscribe: [], allowPublish: [] };
       if (opts.again) materializePersona(workspaceRoot, launch.runId, agent);
       return teamStart(workspaceRoot, launch, agent, async (start, hooks) => {
         tries.push(name);
+        waited.push([...waiting]);
         if (name === "worker") { const now = rows(tries.filter((one) => one === name).length); mesh.getRoster = () => now; }
         const reply = await manager.startAgent({ name, identity: start.name, agent: "retirement-copy", events: false }, `${owner}.cli`, hooks);
         await drain();
@@ -372,9 +374,9 @@ try {
         return reply;
       });
     };
-    try { await startOwnAgents([entry("worker"), entry("second")], async () => true, pauses); }
+    try { await startOwnAgents([entry("worker"), entry("second")], async () => true, pauses, waiting); }
     finally { delete (mesh as { getRoster?: unknown }).getRoster; }
-    return { tries, replies, starts: granted.filter(({ name }) => name === "worker").length, said: lines.filter((line) => line.includes("✗ worker: ")), kept: readTeamStartRefusals(workspaceRoot, launch.runId).find((row) => row.name === "worker")?.reason };
+    return { tries, replies, waited: [...waited, [...waiting]], starts: granted.filter(({ name }) => name === "worker").length, said: lines.filter((line) => line.includes("✗ worker: ")), kept: readTeamStartRefusals(workspaceRoot, launch.runId).find((row) => row.name === "worker")?.reason };
   };
   await cell("a team's agent waits while an agent on the mesh has its name, after the agents whose names are free, and starts once that one has left", async () => {
     const other = namesake(), got = await team([1, 1, 1, 1, 1], (n) => n < 3 ? [other] : []);
@@ -388,6 +390,8 @@ try {
     assert.equal(got.starts, 0);
     assert.equal(got.said.length, 1); assert.match(got.said[0]!, /already held by a live incarnation[^]*worker was not started\. Close the other agent that has this name, then start this Manager again/);
     assert.match(got.kept!, /the name "worker" is hard-pinned/);
+    // While it is asked for again its name and owner are told to a stop by name, and no longer once the wait is over.
+    assert.deepEqual(got.waited, [[], [["worker", owner]], [["worker", owner]], [["worker", owner]], []]);
   });
   await cell("no refusal says who has the name", async () => {
     const other = namesake(), got = await team([], () => [other]);

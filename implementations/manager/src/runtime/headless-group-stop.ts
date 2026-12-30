@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { GRACE_MS, processStatFields } from "@cotal-ai/seat";
+import { GRACE_MS, processStatFields, statRuns } from "@cotal-ai/seat";
 import { processGroupMembers } from "@cotal-ai/workspace";
 import type { AgentHandle } from "@cotal-ai/core";
 
@@ -115,6 +115,6 @@ export class HeadlessGroupStop {
 
   private memberStart(pid: number): string | undefined {
     const fields = processStatFields(pid);
-    return fields && fields[0] !== "Z" && fields[0] !== "X" && fields[2] === String(this.pid) ? fields[19] : undefined;
+    return fields && statRuns(fields) && fields[2] === String(this.pid) ? fields[19] : undefined;
   }
 }

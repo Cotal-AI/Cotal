@@ -239,7 +239,7 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
       ? findSubcommand(cmd, metadataPositionals(cmd, words, recognize && { optionSpelling: (word) => recognize(word)?.spelling }).positionals[0]?.value)?.name
       : undefined;
     const command = subcommand && (cmd.name === "backup" ||
-      (cmd.name === "auth" && subcommand === "mint") || (cmd.name === "doctor" && subcommand === "auth") ||
+      (cmd.name === "auth" && subcommand === "mint") || (cmd.name === "doctor" && (subcommand === "auth" || subcommand === "broker")) ||
       (cmd.name === "endpoint" && (subcommand === "init" || subcommand === "check")))
       ? `${cmd.name} ${subcommand}` : cmd.name;
     const follow = validationArgs?.values.follow === true && validationArgs.values.plain !== true && !plain;

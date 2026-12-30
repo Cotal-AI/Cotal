@@ -169,6 +169,8 @@ export interface FallbackState {
   consecutiveFailures: number;
   /** The #790 bound itself, passed in so this module owns no copy of it. */
   giveUpAfter: number;
+  /** A failed turn's paced retry is scheduled and starts the next turn. */
+  retryPlanned: boolean;
 }
 
 interface FallbackDecision {
@@ -181,6 +183,7 @@ interface FallbackDecision {
     | "reconnecting"
     | "turn-work"
     | "gave-up"
+    | "retry-planned"
     | "mid-turn-handoff"
     | "soft-interrupt-timed-out"
     | "steer-in-flight"
@@ -206,6 +209,9 @@ export function nextFallbackAction(s: FallbackState): FallbackDecision {
     // The #790 bound. It refuses to re-drive; it does NOT discard. The batch stays un-acked, so it
     // redelivers, and the reported connection state stops calling this seat ready.
     if (s.consecutiveFailures >= s.giveUpAfter) return { action: "wait", reason: "gave-up" };
+    // This loop's timer often fires just before the planned retry. If a turn started here failed too,
+    // the planned one would follow at once and use up a second try.
+    if (s.retryPlanned) return { action: "wait", reason: "retry-planned" };
     return { action: "drive", reason: "turn-work" };
   }
   if (s.unserved <= 0) return { action: "wait", reason: "nothing-owed" };

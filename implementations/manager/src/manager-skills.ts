@@ -10,6 +10,7 @@ import type { ManagedAgent } from "./seat-types.js";
 
 const denied = "Only this computer's owner with the skills scope can make this request.";
 const unchecked = "This computer could not check with the sign-in service whether you may make this request. Try again.";
+const signedOut = "This computer is no longer signed in to Cotal, so it could not check whether you may make this request. Sign in again there, in the Cotal app or with `cotal login`.";
 const expired = "This agent lifecycle is no longer held by this computer.";
 const unavailable = "This Manager does not serve skills for an owned computer.";
 const refuse = (code: EpErrorCode, message: string, details?: Record<string, unknown>[], outcome: EpEffectOutcome = "not-executed"): never => {
@@ -117,7 +118,9 @@ export class ManagerSkills {
     catch (error) {
       console.error("The computer could not confirm skills authority:", error);
       // Only the host's own refusal says something about the caller. An outage or a late answer says nothing.
-      if (!(error instanceof EpEnvelopeError && error.code === "permission-denied")) return refuse("unavailable", unchecked);
+      const code = (error as { code?: unknown } | null)?.code;
+      if (!(error instanceof EpEnvelopeError && code === "permission-denied"))
+        return refuse("unavailable", code === "signed-out" || code === "session-rejected" ? signedOut : unchecked);
     }
     if (!allowed) return refuse("permission-denied", denied);
     return `${caller.owner}.${caller.actor}.${caller.uid}`;

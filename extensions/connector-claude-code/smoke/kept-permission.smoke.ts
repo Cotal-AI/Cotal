@@ -41,7 +41,7 @@ console.error = (...args: unknown[]) => { said.push(args.map(String).join(" "));
 
 const STRUCTURED = { "seat-mode": "structured" };
 type Extra = Partial<LaunchOpts>;
-type Started = { mode?: string; skips: boolean; fallback?: string };
+type Started = { mode?: string; skips: boolean; fallback?: string; denies: string };
 /** The mode the launch starts Claude in, or why there is none. */
 async function start(extra: Extra): Promise<Started | string> {
   let spec: LaunchSpec;
@@ -52,7 +52,7 @@ async function start(extra: Extra): Promise<Started | string> {
     const path = spec.env?.[STRUCTURED_PLAN_ENV];
     const plan = path === undefined ? undefined : JSON.parse(readFileSync(path, "utf8")) as { args: string[]; permissionFallback?: string };
     const args = plan?.args ?? spec.args, at = args.indexOf("--permission-mode");
-    return { mode: at < 0 ? undefined : args[at + 1], skips: args.includes("--dangerously-skip-permissions"), ...(plan?.permissionFallback ? { fallback: plan.permissionFallback } : {}) };
+    return { mode: at < 0 ? undefined : args[at + 1], skips: args.includes("--dangerously-skip-permissions"), denies: args.filter((_, i) => args[i - 1] === "--disallowedTools").join(","), ...(plan?.permissionFallback ? { fallback: plan.permissionFallback } : {}) };
   } finally { discardLaunchArtifacts(spec.artifacts); }
 }
 /** The same for an agent whose record says it was last in `last`. */
@@ -75,6 +75,10 @@ try {
     }
     check(`${what}, an agent started in ${named} comes back in it or in the lower mode it was last in`, JSON.stringify(got) === JSON.stringify(want), got);
   }
+
+  const guarded = { terminal: await start({}), structured: await start({ launchOptions: STRUCTURED }) };
+  check("with and without its terminal, an agent's file tools are denied the record of its mode and its Manager's records",
+    Object.values(guarded).every((started) => typeof started !== "string" && ["claude-sessions", "run"].every((folder) => started.denies.includes(`Edit(/${root}/.cotal/${folder}/**)`))), guarded);
 
   const unnamed = { asked: await comesBack(undefined, "default"), older: await comesBack(undefined, undefined) };
   check("an agent whose launch named no mode comes back in Ask when it was last in it, and in Auto when no mode was recorded",

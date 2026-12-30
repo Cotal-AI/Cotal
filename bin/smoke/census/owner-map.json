@@ -508,6 +508,7 @@
   "cli:describe--space": "current:endpoint describe",
   "cli:doctor": "current:doctor auth",
   "cli:doctor auth": "current:doctor auth",
+  "cli:doctor broker": "current:doctor broker",
   "cli:doctor--fix": "current:doctor auth --fix",
   "cli:doctor--json": "current:doctor auth --json",
   "cli:doctor--plain": "current:doctor auth --plain",

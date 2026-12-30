@@ -285,6 +285,30 @@ try {
   peerActivity = "";
   peerPresenceAt = 0;
 
+  // --- Cell A2: a turn that keeps failing is tried once per planned retry, after 1, 2 and 4 seconds ---
+  child = await spawnHost({ FAKE_JCODE_FAIL_ONCE_ON_CONTENT: "REFUSED_FOUR_TIMES", FAKE_JCODE_FAIL_FOLLOWING: "3", FAKE_JCODE_TURN_DELAY_MS: "300" }, join(sockRoot, "retry.sock"));
+  await waitFor("the post-join notice turn completes before the failing turn", () => entries().find(
+    (entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("connected to the Cotal mesh")) ? true : undefined);
+  await sleep(1_000); // a message that arrives while the host still closes that turn is steered into it
+  await waitFor("the seat is idle before the failing turn", () => peerId && peerStatus === "idle" && peerActivity === "" ? true : undefined);
+  await operator.unicast(peerId!, "REFUSED_FOUR_TIMES");
+  await waitFor("the turn that succeeds after four failures", () => {
+    const all = entries();
+    const refused = all.filter((entry) => entry.ev === "turn_refused").length;
+    return refused === 4 && all.slice(all.findLastIndex((entry) => entry.ev === "turn_refused")).some((entry) => entry.ev === "turn_done_emitted") ? true : undefined;
+  });
+  const refusedAt = entries().filter((entry) => entry.ev === "turn_refused").map((entry) => Number(entry.at));
+  const gaps = refusedAt.slice(1).map((at, i) => at - refusedAt[i]!);
+  check("each try of a failing turn waits for its planned time", gaps.every((ms, i) => ms > 900 * 2 ** i), gaps);
+
+  await stopChild(child);
+  child = undefined;
+  writeFileSync(log, "");
+  peerId = undefined;
+  peerStatus = "";
+  peerActivity = "";
+  peerPresenceAt = 0;
+
   // --- Cell B: advisory idle during a still-open Cotal-owned run() ---
   child = await spawnHost({ FAKE_JCODE_TURN_DELAY_MS: String(busyMs), FAKE_JCODE_IDLE_DURING_TURN: "1" }, join(sockRoot, "control-a.sock"));
   // The post-join notice turn (#2001) must complete before the first DM, else presence can interleave (#2055).

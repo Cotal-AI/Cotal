@@ -71,10 +71,11 @@ export function listing(status: Status | undefined): string {
 /** Nothing runs, and nobody could tell whether something is set up, so nothing may be said about that. */
 export const unsureOf = ({ phase, unsure, portrait }: Pick<ServiceState, "phase" | "unsure" | "portrait">): boolean => phase === "not-set-up" && unsure === true && portrait?.availability !== "absent";
 
-/** The title of the service's own row. While it is being started, stopped or restarted, a silence is part of that, and the row says what
- *  runs. So the title only names the service then. */
+/** The title of the service's own row. While it is being started, stopped or restarted, a silence is part of that, and so is that it is
+ *  stopped. The row says what runs, so the title only names the service then. */
 export function serviceTitle(service: Pick<ServiceState, "phase" | "unsure" | "portrait" | "status">, busy: boolean): string {
   const { phase, portrait, status } = service;
+  if (busy && (phase === "stopped" || portrait?.availability === "stopped" && phase !== "ready")) return "Background service";
   if (portrait) return servicePortraitLine(portrait);
   switch (phase) {
     case "ready": return `Running · version ${String(status?.version ?? "unknown")}`;

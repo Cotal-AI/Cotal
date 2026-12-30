@@ -1,5 +1,5 @@
 use crate::{update_receipt::Receipt, updater::UpdateView};
-use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, start_end, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
+use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_problem, setup_view, start_end, unit_to_start, RequestError, ReceiptRevision, DNF_UNSUPPORTED};
 pub use crate::linux_update_decide::{apply_request, check_result, check_skips, resolve_starts};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
@@ -86,7 +86,7 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
     if !packaged() { return Err(request_word(&RequestError::Unpackaged)); }
     let started = tauri::async_runtime::spawn_blocking(move || {
         if let Some(word) = unsupported_word() { return Err(RequestError::Unsupported(word)); }
-        let unit = format!("cotal-package-update@{mode}.service");
+        let unit = unit_to_start(mode);
         let args: &[&str] = if prompts(mode) { &["--system", "start", unit.as_str()] } else { &["--system", "--no-ask-password", "start", unit.as_str()] };
         match Command::new("/usr/bin/systemctl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status() {
             Ok(status) => start_end(status.code()),

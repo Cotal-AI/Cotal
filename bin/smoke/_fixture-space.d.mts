@@ -36,7 +36,8 @@ export function createFixtureSpace(options: {
   node: string;
   env: NodeJS.ProcessEnv;
   seatBearerSeconds?: number;
-  beforeIdpToken?: () => Promise<void>;
+  /** `rejected` answers the token read with 401, as for a session that ended. */
+  beforeIdpToken?: () => Promise<void | "rejected">;
   ownerJwtLifetime?: string;
   signInAs?: () => "owner" | "member";
 }): Promise<FixtureSpace>;

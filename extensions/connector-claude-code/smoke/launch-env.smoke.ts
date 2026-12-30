@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { ownRecordArgs } from "../src/own-records.js";
 import { readRules, skillPluginArgs } from "../src/skill-plugins.js";
 import { UNASKED_TOOLS } from "../src/unasked-tools.js";
 
@@ -320,6 +321,28 @@ if (process.platform !== "win32") {
   check("starting and ending agents, personas, runs, services and files ask", ["spawn", "despawn", "persona", "run", "invoke", "artifact_send", "artifact_fetch", "artifact_unshare"].every((tool) => !rules(managed.args).includes(`mcp__cotal__cotal_${tool}`)), rules(managed.args));
   check("an agent in the person's own terminal gets no such rule", rules(foreground.args).length === 0, rules(foreground.args));
   for (const spec of [managed, foreground]) discardLaunchArtifacts(spec.artifacts ?? []);
+}
+
+// Claude Code doesn't guard Cotal's own records in a project, so each launch denies its file tools there.
+{
+  const denied = (args: readonly string[]) => args.flatMap((a, i) => (a === "--disallowedTools" ? [args[i + 1] ?? ""] : [])).join(",");
+  const wanted = ["run", "claude-sessions", "opencode-sessions", "pi-sessions", "seat-records", "seat-stores", "stopped-agents", "continuity", "host-restart-drops",
+    "manifests", "team-summaries", "nats", "auth", "account-jwts", "maintenance", "space.*"].map((folder) => `${folder}/**`)
+    .concat("stack-*.json", "team-*.json", "update-*.json", "maintenance-journal.json", "broker-policy.json", "*.pid", "*.conf", "*.creds");
+  const rules = (path: string) => wanted.map((name) => `Edit(/${path}/.cotal/${name})`).join(",");
+  const base = { space: "smoke", name: "claude-12", events: false, workspaceRoot: managedRoot };
+  const managed = claudeConnector.buildLaunch({ ...base, cwd: managedCwd } as never), foreground = claudeConnector.buildLaunch(base as never), none = claudeConnector.buildLaunch({ ...base, workspaceRoot: undefined } as never);
+  check("a managed launch denies edits of what Cotal alone writes", denied(managed.args) === ownRecordArgs(managedRoot)[1] && wanted.every((name) => denied(managed.args).includes(`/.cotal/${name})`)), denied(managed.args));
+  check("so does a launch in the person's own terminal", denied(foreground.args) === denied(managed.args), denied(foreground.args));
+  check("a person may still ask for an agent file, a saved attachment or a setting", ["agents", "attachments", "config.json", "channels.json", "telemetry.json"].every((name) => !denied(managed.args).includes(`/.cotal/${name}`)));
+  check("a launch that names no workspace denies nothing", denied(none.args) === "", denied(none.args));
+  for (const spec of [managed, foreground, none]) discardLaunchArtifacts(spec.artifacts ?? []);
+
+  const said = (root: string, platform: NodeJS.Platform = "linux") => ownRecordArgs(root, platform)[1];
+  // Tried with Claude Code 2.1.358: with this folder's name it refused Write, Edit, rm, sed, cp and mv on a record.
+  check("a folder with spaces, a comma, a pair of parentheses and brackets is named as it is", said("/home/a (1), [x] y") === rules("/home/a (1), \\[x\\] y"), said("/home/a (1), [x] y"));
+  check("a Windows folder is named by its drive letter and forward slashes", said("C:\\Users\\Alice Smith\\work", "win32") === rules("/c/Users/Alice Smith/work"), said("C:\\Users\\Alice Smith\\work", "win32"));
+  check("a folder whose name could end its rule and begin another gets none", ["/home/x) Bash Edit(y", "/home/x)", "/home/a*", "/home/a\nb"].every((root) => said(root) === undefined));
 }
 
 // The rule that lets Claude Code read a chosen skill's folder names that folder and no other.

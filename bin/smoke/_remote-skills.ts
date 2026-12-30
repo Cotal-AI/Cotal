@@ -40,9 +40,10 @@ export async function skillsFixture(home: ReturnType<typeof privateSkillsHome>, 
   const { root, cotal, env } = home;
   const connections: Awaited<ReturnType<typeof connect>>[] = [];
   const managers: (() => Promise<void>)[] = [];
-  let gate: (() => Promise<void>) | undefined;
+  const logs: (() => string)[] = [];
+  let gate: (() => Promise<void | "rejected">) | undefined;
   const fixture = await createFixtureSpace({ root: join(root, "space"), machineHome: cotal, runtime, node: process.execPath, env,
-    seatBearerSeconds: undefined, ownerJwtLifetime, beforeIdpToken: async () => { await gate?.(); } });
+    seatBearerSeconds: undefined, ownerJwtLifetime, beforeIdpToken: async () => gate?.() });
   const { space } = fixture;
   const personas = join(fixture.participant, ".cotal", "agents");
   mkdirSync(personas, { recursive: true, mode: 0o700 });
@@ -84,6 +85,7 @@ export async function skillsFixture(home: ReturnType<typeof privateSkillsHome>, 
     let output = "";
     child.stdout.on("data", (value) => { output += String(value); });
     child.stderr.on("data", (value) => { output += String(value); });
+    logs.push(() => output);
     managers.push(async () => { try { await killAndAwaitExit(child, "SIGTERM"); } finally { release(); } });
     await until(() => {
       if (child.exitCode !== null) throw new Error(output);
@@ -115,6 +117,13 @@ export async function skillsFixture(home: ReturnType<typeof privateSkillsHome>, 
       gate = async () => { if (--n !== 0) return; arrive(); await held; };
       return { arrived, release: () => { gate = undefined; release(); } };
     },
+    /** The sign-in service rejects the computer's session until the answer is called. */
+    rejectIdp() {
+      gate = async () => "rejected";
+      return () => { gate = undefined; };
+    },
+    /** What the started Managers printed about the checks and requests that failed. */
+    managerErrors: () => logs.flatMap((log) => skillsErrors(log())),
     async cleanup() {
       for (const nc of connections) await nc.close();
       try { await Promise.all(managers.map((stop) => stop())); }
@@ -124,6 +133,20 @@ export async function skillsFixture(home: ReturnType<typeof privateSkillsHome>, 
       }
     },
   };
+}
+
+/** The errors a Manager printed about its skills requests: name, message and code of each error and of its cause. The rest of
+ *  a printed error, such as its stack and its other fields, is left out, and so is anything that looks like a token. */
+export function skillsErrors(output: string): string[] {
+  const kept: string[] = [];
+  let inside = false;
+  for (const line of output.split("\n").map((text) => text.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z /, ""))) {
+    const first = line.startsWith("The computer could not ");
+    if (first) inside = true;
+    else if (!/^[\s}]/.test(line)) inside = false;
+    if (first || (inside && /^\s+(?:code: '[\w-]{1,40}'|\[cause\]: )/.test(line))) kept.push(line.replace(/\beyJ[\w.-]+/g, "<token>").slice(0, 400));
+  }
+  return kept;
 }
 
 export function successful(reply: Awaited<ReturnType<SkillsView["ask"]>>) {

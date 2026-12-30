@@ -78,7 +78,10 @@ const smokeProofs: Binding[] = [
   },
   {
     proof: { path: "implementations/cli/smoke/watch-output.tsx", anchor: 'assert.match(output, /\\balice\\b[^\\n]*working - progress unknown/, "the real watch stream prints working with unknown progress")' },
-    sites: [{ path: "implementations/cli/src/watch-json.ts", anchors: ['emit("snapshot", data)'] }],
+    sites: [
+      { path: "implementations/cli/src/watch-json.ts", anchors: ['emit("snapshot", data)'] },
+      { path: "implementations/cli/src/watch-data.ts", anchors: ['`${row.status === "working" ? "working · progress unknown" : row.status}${row.condition ? ` (${presenceText(row.condition.code)})` : ""}`'] },
+    ],
   },
   {
     proof: { path: "implementations/cli/smoke/watch-output.tsx", anchor: 'assert.match(frame, /\\balice\\b[^\\n]*working - progress unknown/, "the mounted watch view paints working with unknown progress")' },
