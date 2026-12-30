@@ -77,6 +77,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:personal-codex-local:live": standing("needs an installed codex CLI with native plugins and thread queue APIs; uses an isolated home, local meshes and a local scripted model"),
   "smoke:jcode-live": standing("needs an installed, authenticated jcode CLI (COTAL_E2E_JCODE=1)"),
   "smoke:opencode2-idle:live": standing("needs a qualified OpenCode CLI; uses a private mesh and loopback model"),
+  "smoke:opencode2-live-tools:live": standing("needs a qualified OpenCode CLI (COTAL_OPENCODE_BIN); the hosted fixture and the other connector's cells are gated as smoke:hosted-live-manager"),
   "smoke:opencode2-saved-sessions": standing("needs a qualified OpenCode CLI (COTAL_OPENCODE_BIN) and its background service; uses a private home and a local mock model"),
   "smoke:legacy-opencode-live-243:live": standing("needs a pinned OpenCode 2.4.3 binary on the machine (COTAL_OPENCODE_LIVE_BIN or /var/tmp/core-oc243/bin/opencode); Linux-only live probe"),
   "smoke:claude-live-fork-host": standing("drives two real claude CLIs (COTAL_CLAUDE_FORK_BIN) in terminals on a local broker with a mock Messages endpoint; the fixture arm is gated as smoke:claude-live-fork"),
