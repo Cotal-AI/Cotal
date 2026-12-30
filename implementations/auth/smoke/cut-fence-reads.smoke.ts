@@ -43,7 +43,7 @@ const chainOfD: AgentChainEntry[] = [agentEntry(T), agentEntry(B), agentEntry(A)
 
 const bare = { v: 1, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, agents: {}, registrations: {}, fence: 0, policyVersion: 1, incarnation: "incarnation" };
 const policy = { v: 1, revision: "5", assignments: [] };
-const emptyCut = { rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} };
+const emptyCut = { reservations: {}, intents: {}, changes: {} };
 const { documents, nextToken, keep, intentRow, reserve, install } = policyChangeFixture(space);
 const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
 

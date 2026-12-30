@@ -549,7 +549,7 @@ const exactEdge: Cell = async (broker, account) => {
       assert.equal((await swept(f, keys.map(row => row.person))).status, "landed"); await checkRoom();
       await settleRoots(f, rows.map(row => row.lifecycle)); await checkRoom();
       assert.equal((await f.read()).head.cut?.start?.done, true);
-      await endAllAtEdge(f, count, bytes, size, 0);
+      await endAllAtEdge(f, count, bytes, size);
     } finally { await deleteLedgerStores(f); await f.close(); }
   }
 };

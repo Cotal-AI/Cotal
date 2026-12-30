@@ -10,7 +10,7 @@ import {
   accessInput, addAgent, addAgentFrom, addPerson, addTag, agent, agentId, agentObject, channelId, channelObject, compileInput,
   completeRows, emptyFixture, person, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
-import { INCARNATION, policyChangeFixture, type TestRequest } from "./_policy-change-fixture.js";
+import { emptyRecords, fixtureRecords, INCARNATION, policyChangeFixture, type TestRequest } from "./_policy-change-fixture.js";
 
 type CutReaderCheck = {
   eq(label: string, actual: unknown, expected: unknown): void;
@@ -205,7 +205,7 @@ function directReadersCell(ck: CutReaderCheck): void {
   ck.eq("R2 manage holder control: without the rule the target is granted", evaluateAccess(accessInput(w.f, [itemAt(queriesFor(w, action), 0, "the target query")]))[0]?.reason, "granted");
 }
 
-const emptyCut = (): PolicyHeadState => ({ ...enabledHead().cut, rules: {}, receipts: {}, reservations: {}, intents: {}, changes: {} });
+const emptyCut = (): PolicyHeadState => ({ ...enabledHead().cut, reservations: {}, intents: {}, changes: {} });
 const { documents, nextToken, keep, reserve, install } = policyChangeFixture(SPACE);
 
 function storeHead(w: World): RegistrationHead {
@@ -242,7 +242,7 @@ function commitFor(rule: AccessRule, author: Author, requestId: string): Paramet
 }
 
 function storedRules(head: RegistrationHead): readonly unknown[] {
-  return Object.values(head.cut?.rules ?? {}).map(entry => entry.rule);
+  return [...fixtureRecords(head, documents).rules.values()];
 }
 
 function evaluateStored(w: World, action: ActionCase, rules: readonly unknown[]): ReturnType<typeof evaluateAccess> {
@@ -261,7 +261,7 @@ function roundTripReadersCell(ck: CutReaderCheck): void {
       ck.eq(`R3 ${author.label}, ${action.name} control: the head before open holds no committed rule`, storedRules(before), []);
       ck.eq(`R3 ${author.label}, ${action.name} control: before open the target is granted`, evaluateStored(w, action, storedRules(before))[0]?.reason, "granted");
       ck.eq(`R3 ${author.label}, ${action.name}: the open head holds no committed rule`, storedRules(opened), []);
-      const committed = keep(commitCut(opened, documents, commitFor(rule, author, requestId)));
+      const committed = keep(commitCut(opened, documents, commitFor(rule, author, requestId), emptyRecords()));
       const decoded = decodeRegistrationHead(bytes(committed), SPACE, 2);
       if (decoded === undefined) throw new Error("the committed head does not decode");
       ck.eq(`R3 ${author.label}, ${action.name}: the committed head round-trips the rule`, storedRules(decoded.head), [rule]);

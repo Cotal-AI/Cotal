@@ -1,5 +1,4 @@
-import { isDerivedOwner, isWellFormedUnicode, MAX_CHANNEL_LENGTH } from "@cotal-ai/core";
-import type { AccessRule } from "./access-evaluator.js";
+import { isDerivedOwner, isWellFormedUnicode } from "@cotal-ai/core";
 import { changeKey, endKey, intentKey, KEPT_FINISHED_ENDS, MAX_REVISION_DIGITS, ownerKey, POLICY_HEAD_CAPS,
   policyOf, receiptKey, reservationKey, type PolicyChangeEntry, type PolicyHeadState } from "./channel-tag-policy-head.js";
 import type { RegistrationHead } from "./channel-tag-store.js";
@@ -15,53 +14,27 @@ const requestOf = (n: number) => n.toString().padStart(64, "a");
 const each = <T>(length: number, entry: (n: number) => readonly [string, T]): Record<string, T> =>
   Object.fromEntries(Array.from({ length }, (_, n) => entry(n)));
 
-// Even 16 endpoint tags and 16 call commands together take less room than a full channel pattern.
-const ruleOf = (id: string): AccessRule => ({ v: 1, id, who: agent, action: "read",
-  which: { kind: "channel", pattern: `${"a".repeat(MAX_CHANNEL_LENGTH - 2)}.>` },
-  same: ["a", "b", "c", "d"].map(part => part.repeat(64)), effect: "may-not", author: { kind: "agent", agentUid: agent.id },
-  authorOwner: person, reach: "owner", spaceOwnerTags: false, createdAt: MAX });
-
 const cutReservation = (n: number): Extract<PolicyHeadState["reservations"][string], { kind: "cut" }> => ({ v: 1, kind: "cut", changeId: keyOf(n), attempt,
   receiptKey: receiptKey(agent, requestOf(n)), base: revision, deadline: MAX });
 
 const widestCuts: Omit<PolicyHeadState, "forbidWrite" | "start"> = {
-  rules: each<PolicyHeadState["rules"][string]>(POLICY_HEAD_CAPS.rules, n => {
-    const rule = ruleOf(keyOf(n));
-    return [rule.id, { rule, audit: { v: 1, seq: MAX, op: "write", writer: agent, at: MAX, before: null, after: rule } }];
-  }),
-  receipts: each<PolicyHeadState["receipts"][string]>(POLICY_HEAD_CAPS.receipts, n => {
-    const requestId = requestOf(n);
-    return [receiptKey(agent, requestId), { v: 1, caller: agent, requestId, inputDigest: document.sha256, target: agent.id,
-      ruleId: keyOf(n), revision, changed: false, affected: MAX, at: MAX }];
-  }),
+  records: { n: MAX, changeId: keyOf(0), document, forbids: MAX },
   reservations: each(POLICY_HEAD_CAPS.reservations, n => {
     const row = cutReservation(n + POLICY_HEAD_CAPS.cuts);
     return [reservationKey(row.changeId), row];
   }),
   intents: each<PolicyHeadState["intents"][string]>(POLICY_HEAD_CAPS.intents, n => {
     const row = cutReservation(n + POLICY_HEAD_CAPS.cuts + POLICY_HEAD_CAPS.reservations);
-    return [intentKey(row.changeId), { ...row, plan: document, change: { kind: "cut", rule: ruleOf(row.changeId) } }];
+    return [intentKey(row.changeId), { ...row, plan: document, rule: document.sha256 }];
   }),
   changes: each<PolicyChangeEntry>(POLICY_HEAD_CAPS.cuts, n => [changeKey(keyOf(n)), { kind: "cut", revision, document, open: false }]),
 };
 
-function withRemovalRoom(rules: NonNullable<PolicyHeadState["personReadForbids"]>): NonNullable<PolicyHeadState["personReadForbids"]> {
-  return Object.fromEntries(Object.entries(rules).map(([id, entry]): readonly [string, typeof entry] => [id, entry.removal === undefined ? {
-    ...entry, removal: { v: 1, seq: MAX, op: "remove", writer: "local operator", at: MAX, before: entry.rule, after: null },
-  } : entry]));
-}
-
-/** Projects the head to the serialized size reserved for ends, cuts and stored rule removals. */
+/** Projects the marked head to the serialized size reserved for ends and cuts. */
 export function widestPolicyHead(head: RegistrationHead): RegistrationHead {
-  if (!head.cut) return head;
-  const { start, personReadForbids } = head.cut;
-  const projectedRules = personReadForbids === undefined ? {} : { personReadForbids: withRemovalRoom(personReadForbids) };
-  if (!start) {
-    if (personReadForbids === undefined) return head;
-    const widest = { ...head, auditSeq: MAX, cut: { ...head.cut, ...projectedRules }, policy: { ...policyOf(head), revision } };
-    return widest;
-  }
-  const cut: PolicyHeadState = { ...widestCuts, ...projectedRules, start: { ...start, done: true }, forbidWrite: true,
+  const start = head.cut?.start;
+  if (!head.cut || !start) return head;
+  const cut: PolicyHeadState = { ...widestCuts, start: { ...start, done: true }, forbidWrite: true,
     intents: { ...widestCuts.intents }, changes: { ...widestCuts.changes } };
   const members = { ...head.members };
   const intervals = new Map<string, string>();

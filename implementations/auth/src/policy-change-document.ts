@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { canonicalJson, assertLifecycleToken, isDerivedOwner, parseAgentUid } from "@cotal-ai/core";
 import { isTagPolicyRevision } from "./channel-tag-input.js";
+import type { AccessRule } from "./access-evaluator.js";
+import { parseRule } from "./access-records.js";
 
 export type PolicyEntity = { readonly kind: "person" | "agent"; readonly id: string };
 export type PolicyChangeKind = "cut" | "end-membership" | "start";
@@ -12,12 +15,11 @@ export type PolicyPlanDocument = {
   readonly space: string;
   readonly incarnation: string;
   readonly changeId: string;
-  readonly kind: PolicyChangeKind;
   readonly base: string;
   readonly altered: readonly PolicyEntity[];
   readonly reach: readonly PolicyEntity[];
   readonly unresolved: readonly PolicyEntity[];
-};
+} & ({ readonly kind: "cut"; readonly rule: AccessRule } | { readonly kind: "end-membership" | "start" });
 
 export type ObligationMark =
   | { readonly state: "open" }
@@ -92,6 +94,7 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const CREDENTIAL = /^sha256-[0-9a-f]{64}$/;
 /** Change id, token of the write, number in the document. The change id keeps two changes written with one token apart, the token keeps a repeated write apart from a lost one. */
 export const OBLIGATION_ID = /^[0-9a-f]{32}\.[0-9a-f]{32}\.[1-9][0-9]*$/;
+export const obligationChangeId = (id: string): string => id.slice(0, 32);
 const MAX_REVISION_DIGITS = 20;
 
 const fail = (what: string): never => { throw new Error(`policy-document: ${what}`); };
@@ -237,8 +240,17 @@ function common(value: Record<string, unknown>, kind: PolicyChangeKind): ChangeC
   };
 }
 
+export function parseCutRule(value: unknown): AccessRule {
+  const rule = parseRule(value);
+  if (!isDeepStrictEqual(rule, value) || rule.effect !== "may-not" || !ID32.test(rule.id)
+    || rule.who.kind !== "agent" || !("id" in rule.who) || typeof rule.who.id !== "string") return fail("a cut names one agent with a closed forbid");
+  return rule;
+}
+
 export function parsePolicyPlanDocument(value: unknown): PolicyPlanDocument {
-  const row = exact(value, ["v", "space", "incarnation", "changeId", "kind", "base", "altered", "reach", "unresolved"]);
+  const cut = object(value) && value.kind === "cut";
+  const fields = ["v", "space", "incarnation", "changeId", "kind", "base", "altered", "reach", "unresolved"];
+  const row = exact(value, cut ? [...fields, "rule"] : fields);
   if (row.v !== 1 || (row.kind !== "cut" && row.kind !== "end-membership" && row.kind !== "start")) return fail("plan version or kind is malformed");
   const altered = distinct(row.altered, entity, "altered"), reach = distinct(row.reach, entity, "reach"), unresolved = distinct(row.unresolved, entity, "unresolved");
   if (altered.some(item => hasEntity(unresolved, item))) return fail("altered and unresolved are disjoint");
@@ -246,8 +258,12 @@ export function parsePolicyPlanDocument(value: unknown): PolicyPlanDocument {
   if (row.kind === "end-membership" && unresolved.some(item => hasEntity(reach, item))) return fail("an end narrows every principal in its reach");
   if (row.kind === "start" && (unresolved.length > 0 || !reach.every(item => item.kind === "person")
     || altered.length !== reach.length || !altered.every(item => hasEntity(reach, item)))) return fail("a start plan names the same persons in altered and reach");
-  return { v: 1, space: nonempty(row.space, "space"), incarnation: nonempty(row.incarnation, "incarnation"), changeId: text(row.changeId, ID32, "changeId"),
-    kind: row.kind, base: revision(row.base), altered, reach, unresolved };
+  const common = { v: 1 as const, space: nonempty(row.space, "space"), incarnation: nonempty(row.incarnation, "incarnation"),
+    changeId: text(row.changeId, ID32, "changeId"), base: revision(row.base), altered, reach, unresolved };
+  if (row.kind !== "cut") return { ...common, kind: row.kind };
+  const rule = parseCutRule(row.rule);
+  if (rule.id !== common.changeId) return fail("cut plan names a different rule");
+  return { ...common, kind: "cut", rule };
 }
 
 export function parsePolicyChangeDocument(value: unknown): PolicyChangeDocument {
