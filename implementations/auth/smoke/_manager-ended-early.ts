@@ -104,21 +104,29 @@ export async function checkManagerEndedEarly({ cotal, check, home, root, space, 
     await cotal(["stop", "--name", "early_neighbour", "--space", space]);
     await cotal(["stop", "--name", "early_tmux", "--space", space]);
 
+    // SIGTERM and then SIGKILL is what a service manager or a system shutdown sends to a Manager that takes too long.
+    const inside = await start("early_pty"), stopped = await cutShort("early_pty", (manager) => { process.kill(manager, "SIGTERM"); return undefined; });
+    const wentToo = inside.pid !== undefined && await until(() => !alive(inside.pid!), 20_000);
+    check("control: a Manager is told to end and killed before it is done, with an agent in its own terminal; the program ends with it, and nobody proved it",
+      stopped.written && stopped.stillUnproved && wentToo, { inside, stopped, wentToo });
+    const fourth = await nextManager(), freedInside = await again("early_pty");
+    check("the next Manager sees that this program ended and frees the name, and nobody deletes a file", freedInside.status === 0 && freedInside.pid !== undefined && freedInside.pid !== inside.pid, { fourth, freedInside });
+
     if (!realHerdr) {
       console.log("  • Herdr is not on PATH, so its three checks did not run");
-      return 7;
+      return 9;
     }
     const inHerdr = await start("early_herdr", "--runtime", "herdr"), opened = herdrPanes();
     const cutThere = await cutShort("early_herdr", () => cotal(["stop", "--name", "early_herdr", "--space", space]));
     await sleep(5_000);
     const goesOnThere = inHerdr.pid !== undefined && alive(inHerdr.pid);
     check("control: the same with an agent in Herdr; its tab stays open, the program goes on, and nobody proved its end", cutThere.written && cutThere.stillUnproved && goesOnThere && opened !== "" && herdrPanes() === opened, { inHerdr, cutThere, goesOnThere, opened, panes: herdrPanes() });
-    const fourth = await nextManager(), overThere = inHerdr.pid !== undefined && await until(() => !alive(inHerdr.pid!), 60_000);
-    check("the next Manager finishes that stop too: the program ends and its tab closes", goesOnThere && overThere && await until(() => herdrPanes() !== opened, 10_000), { fourth, overThere, opened, panes: herdrPanes() });
+    const fifth = await nextManager(), overThere = inHerdr.pid !== undefined && await until(() => !alive(inHerdr.pid!), 60_000);
+    check("the next Manager finishes that stop too: the program ends and its tab closes", goesOnThere && overThere && await until(() => herdrPanes() !== opened, 10_000), { fifth, overThere, opened, panes: herdrPanes() });
     const freedThere = await again("early_herdr", "--runtime", "herdr");
     check("and that name is free too, and nobody deletes a file", freedThere.status === 0 && freedThere.pid !== undefined && freedThere.pid !== inHerdr.pid, freedThere);
     await cotal(["stop", "--name", "early_herdr", "--space", space]);
-    return 10;
+    return 12;
   } finally {
     spawnSync(join(bin, "tmux"), ["kill-server"]);
     if (realHerdr) for (const act of ["stop", "delete"]) herdr("session", act, session);

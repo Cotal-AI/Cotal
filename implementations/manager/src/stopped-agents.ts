@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { endPinnedProcess, pinnedProcessState, writeSecretFileAtomic, type AgentHandle, type RuntimeReference } from "@cotal-ai/core";
+import { endPinnedProcess, pinnedProcessState, pinProcess, writeSecretFileAtomic, type AgentHandle, type PinnedProcess, type RuntimeReference } from "@cotal-ai/core";
 import { bootIdentity, isBootIdentity } from "@cotal-ai/workspace";
 import { z } from "zod";
 import { readOwnedPrivateFile } from "./owned-private-file.js";
@@ -23,17 +23,30 @@ const stoppedAgent = z.strictObject({
   host: z.string().min(1).max(256),
   boot,
   program: z.strictObject({ pid, group: pid, start: z.string().regex(/^\d+$/), boot }),
-  /** The agent's terminal, only where the agent was stopped on purpose. Without it nobody ends the program later. */
+  /** The agent's terminal in another program, only where the agent was stopped on purpose. Without it nobody ends the program later. */
   reference: z.strictObject({ kind: z.string().min(1).max(128), id: z.string().min(1).max(512) }).optional(),
 });
 export type StoppedAgent = z.infer<typeof stoppedAgent>;
 
-/** What to write down about an agent whose place is freed, or undefined where its runtime did not pin its program or this
- *  computer can't be told from another one. `ordered` says that the agent was stopped on purpose. */
+/** The program behind a handle. One that this Manager started itself is pinned here, only when it leads its own process group,
+ *  as the program of a terminal does. So a number that the system gave away meanwhile is not taken for the agent. */
+function programOf(handle: AgentHandle): PinnedProcess | undefined {
+  if (handle.program || handle.pid === undefined || handle.exitInfo?.()) return handle.program;
+  try {
+    const pinned = pinProcess(handle.pid);
+    return pinned?.group === pinned?.pid ? pinned : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What to write down about an agent whose place is freed, or undefined where its program can't be pinned or this computer
+ *  can't be told from another one. `ordered` says that the agent was stopped on purpose. A program that this Manager started
+ *  itself gets no terminal written down: that terminal ends with the Manager, and nobody ends the program later. */
 export function stoppedAgentOf(lifecycleUid: string, handle: AgentHandle | undefined, ordered: boolean): StoppedAgent | undefined {
-  const program = handle?.program;
+  const program = handle && programOf(handle);
   if (!program) return undefined;
-  const host = processHost(), current = bootIdentity(), reference = ordered ? handle.reference : undefined;
+  const host = processHost(), current = bootIdentity(), reference = ordered && handle.program ? handle.reference : undefined;
   if (host === undefined || current === undefined) return undefined;
   const parsed = stoppedAgent.safeParse({ version: "cotal-stopped-agent/v1", lifecycleUid, host, boot: current,
     program: { pid: program.pid, group: program.group, start: program.start, boot: program.boot }, ...(reference ? { reference: { kind: reference.kind, id: reference.id } } : {}) });

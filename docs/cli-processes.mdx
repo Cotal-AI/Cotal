@@ -182,30 +182,31 @@ workspace with the same instance ID, tries the retirement again. A file that is 
 the manager logs its path. No seat is taken back from such a file, and a released seat isn't taken back
 while the retirement of its lifecycle is pending.
 
-A manager can stop or be killed before it proves that an agent's process ended. For an agent in tmux,
-Herdr, Orca or cmux it therefore also writes
-`.cotal/stopped-agents/<space>/<lifecycle uid>.json`. That file names the agent's process with its start
-time, this computer and its current boot, and holds no secret, path or command. Where the agent was
-stopped on purpose, it names the agent's terminal too. The next manager reads it:
+A manager can stop or be killed before it proves that an agent's process ended. It therefore also
+writes `.cotal/stopped-agents/<space>/<lifecycle uid>.json`. That file names the agent's process with its
+start time, this computer and its current boot, and holds no secret, path or command. For an agent in
+tmux, Herdr, Orca or cmux that was stopped on purpose, it names the agent's terminal too. The next
+manager reads it:
 
-- The process has ended, or the computer has started again since then: the exit is proved.
-- The process still runs and the agent was stopped on purpose: the manager ends the process, closes its
-  tab and logs that. In tmux it closes no window, since tmux closes the pane itself and a pane of yours in
+- The process has ended, or the computer has started again since then: the exit is proved. An agent in
+  the manager's own terminal loses that terminal with the manager, so its process normally ends too.
+- The process still runs and the file names its terminal: the manager ends the process, closes its tab
+  and logs that. In tmux it closes no window, since tmux closes the pane itself and a pane of yours in
   the same window stays.
-- The process still runs and nobody stopped the agent on purpose, or only a process that it started is
-  left: the manager ends nothing and looks again. The name is free soon after the last of them ended.
+- The process still runs and the file names no terminal, or only a process that it started is left: the
+  manager ends nothing and looks again, with pauses that grow to five minutes. The name is free at the
+  first look after the last of them ended.
 
 It also ends nothing when an agent that it runs or takes back has the same process. The file goes with
 the retirement.
 
-In every other case the next manager can't prove the exit: the agent ran in the manager's own terminal,
-the runtime can't report the end of a process, an earlier version stopped the agent, or the file is
-missing, damaged or from another computer. Windows records no process, so this holds for every agent
-there. The retirement and the seat record then stay. Once the service has confirmed the retirement, the
-refusal of a same-name spawn says that only the exit is missing and names the lifecycle. Use another
-name, or do this when you know that the process of that lifecycle ended. While the refusal says
-anything else, the retirement itself is unfinished: leave the files, since the manager still needs
-them.
+In every other case the next manager can't prove the exit: the runtime can't tell which process the
+agent has, an earlier version stopped the agent, or the file is missing, damaged or from another
+computer. Windows records no process, so this holds for every agent there. The retirement and the seat
+record then stay. Once the service has confirmed the retirement, the refusal of a same-name spawn says
+that only the exit is missing and names the lifecycle. Use another name, or do this when you know that
+the process of that lifecycle ended. While the refusal says anything else, the retirement itself is
+unfinished: leave the files, since the manager still needs them.
 
 1. Stop the manager and keep it stopped.
 2. Delete `<lifecycle uid>.retirement`.

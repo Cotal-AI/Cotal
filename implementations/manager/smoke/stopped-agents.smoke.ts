@@ -20,7 +20,7 @@ import { writeReleasedSeatReference } from "../src/resume.js";
 if (process.platform === "win32") skipSuite("a tab agent's process is not recorded on Windows");
 
 const { check, finish, passed, failed } = createSuite();
-const CELLS = 28;
+const CELLS = 32;
 const space = "stopped-agents", owner = `u_${"a".repeat(26)}`;
 const home = privateUserHome();
 process.env.COTAL_HOME = home.dir;
@@ -79,10 +79,11 @@ class Computer {
       reap: (reference: RuntimeReference) => reapTabAgent(kind, reference, (tab) => { this.closed.push(tab); }) }) as unknown as Awaited<ReturnType<StartedManager["recordedRuntime"]>>;
     return manager;
   }
-  /** An agent in a tab of `kind`. A stop asks nothing of its program here, so the program outlives the Manager that stops it. */
+  /** An agent in a tab of `kind`, or with `pty` in the Manager's own terminal, whose handle has only the process ID. A stop asks
+   *  nothing of its program here, so the program outlives the Manager that stops it. */
   run(manager: StartedManager, name: string, pinned: PinnedProcess | undefined, kind = "herdr"): ManagedAgent {
     const id = kind === "tmux" ? "4242.@1.%1" : `tab-${name}.${pinned?.pid}.${pinned?.group}.${pinned?.start}.${pinned?.boot}`;
-    const handle: AgentHandle = { name, kind, reference: { kind, id }, ...(pinned ? { program: pinned } : {}), status: () => "running", stop: () => {},
+    const handle: AgentHandle = { name, kind, reference: { kind, id }, ...(pinned ? kind === "pty" ? { pid: pinned.pid } : { program: pinned } : {}), status: () => "running", stop: () => {},
       waitForExit: () => new Promise<void>(() => {}), interrupt: () => {}, attach: () => { throw new Error("not attachable"); } };
     const agent = { name, agent: "pi", id: principalKey(owner, name).key, lifecycleUid: mintLifecycleUid(), userOwner: owner, spawner: "operator", startedAt: Date.now(), handle,
       launch: { source: { kind: "persona", ref: name }, allowSubscribe: [] } } as unknown as ManagedAgent;
@@ -137,6 +138,23 @@ try {
     await kill(pinned.pid);
     const next = computer.next();
     check("a program that ended in between is proved without closing a tab", await until(() => !next.holds("builder"), 10_000) && computer.closed.length === 0 && !computer.files().some((file) => file.startsWith(uid)), computer.closed);
+    next.end();
+  }
+  {
+    const computer = new Computer(), pinned = await program(), uid = computer.leave("builder", pinned, { kind: "pty" }), written = computer.read(uid), next = computer.next();
+    check("own terminal: the Manager writes down the program that it started, and no terminal", written.program?.pid === pinned.pid && written.program.start === pinned.start && written.reference === undefined, written);
+    await sleep(LOOKS_MS);
+    check("own terminal: a program that goes on is not ended, and the name stays taken", alive(pinned.pid) && computer.closed.length === 0 && next.holds("builder"));
+    await kill(pinned.pid);
+    check("own terminal: the name is free after it ended, and no file is left", await until(() => !next.holds("builder"), 20_000) && computer.files().length === 0, computer.files());
+    next.end();
+  }
+  {
+    const computer = new Computer(), pinned = await program();
+    computer.leave("builder", pinned, { kind: "pty" });
+    await kill(pinned.pid);
+    const next = computer.next();
+    check("own terminal: a program that ended with its Manager is proved at once, and no file is left", await until(() => !next.holds("builder"), 10_000) && computer.files().length === 0, computer.files());
     next.end();
   }
   {
