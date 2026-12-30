@@ -9,6 +9,7 @@ import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { whileWorkerSwitches } from "./update-switch-wait.js";
 import { processBirth } from "./lifetime.js";
 import { withStartupReceiptForUpdate } from "./startup-recovery.js";
+import { observeService, serviceDownReason } from "./update-service-down.js";
 import { linuxUpdateStopConsent, usesHostedGenerationWatcher, waitForHostedHandoff, waitForLegacySeats } from "./update-watcher-admission.js";
 
 export interface ExecutionPreinstallRequest {
@@ -18,6 +19,8 @@ export interface ExecutionPreinstallRequest {
   readonly daemonArgv: readonly string[];
   readonly retainHosted?: true;
   readonly stopAgents?: true;
+  /** The updater reads what the new version leaves to do for a service that was already down. */
+  readonly serviceDown?: true;
   readonly flags: Record<string, unknown>;
 }
 
@@ -30,8 +33,12 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
   const deferred = (reason: string): Extract<UpdateAdmission, { disposition: "deferred" }> => ({ disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) });
   try {
     const state = { state: join(homeCotalDir(), "daemon") };
-    const recorded = await withStartupReceiptForUpdate(state, () => preflightInstalledDaemon(state, undefined, request.daemonArgv));
-    if (!daemon) {
+    const down = !daemon && !request.stopAgents && process.env.COTAL_AUTO_UPDATE !== "1" ? (await observeService(state, request.daemonArgv)).unitSha256 : undefined;
+    const recorded = down ? undefined : await withStartupReceiptForUpdate(state, () => preflightInstalledDaemon(state, undefined, request.daemonArgv));
+    if (down) {
+      // It didn't start before, so an update that waits for it could never end well. The new version starts it once everything else is done.
+      admission = { ...deferred(serviceDownReason), serviceDown: { unitSha256: down, ...(request.serviceDown ? { parentReports: true as const } : {}) } };
+    } else if (!daemon) {
       // No daemon runs, so nothing is hosted and nothing can be interrupted. The installed lifecycle
       // goes on to start a recorded service, or to report why it stays stopped.
       admission = { disposition: "restart-empty", occupied: 0, hostedSpaces: [] };
