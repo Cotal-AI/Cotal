@@ -256,7 +256,7 @@ A service owned by another user account can't be changed from here, and the row 
 
 ### App presence and login
 
-If `presence.json` contains invalid preferences, Cotal keeps the original bytes in a fresh `presence.json.invalid.<number>` file beside it and opens with defaults. The window reports the saved file's location. Automatic connection refresh does not change Open at login after recovery. Choose Open at login in Settings to set it explicitly.
+If `presence.json` contains invalid preferences, Cotal keeps the original bytes in a fresh `presence.json.invalid.<number>` file beside it and opens with defaults. The window reports the saved file's location. Automatic connection refresh does not change Open at login after recovery. Choose Open at login in Settings to set it explicitly. If this account can't read the file or a folder above it, Cotal opens with defaults too, the window names that folder, and nothing is saved until Cotal is opened again with access.
 
 Close the window and use Cotal in the macOS menu bar or the Windows/Linux system tray. Its menu and tooltip show the same word as the window and the number of running agents, or say that agents are unavailable. Its actions are **Settings…**, **Stop background service**, **Open dashboard** and **Quit app (computer stays connected)**. Stop opens the same question as in Settings and is off only when there is no service to stop. **Open dashboard** opens the same page as in the window. Quitting stops only the app and what still runs in it, not the background service. The status keeps following the service while the window is hidden. The menu item for **Stop background service** has ID `stop-service` on tray `machine`.
 
