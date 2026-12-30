@@ -31,7 +31,7 @@
 import { dirname, join } from "node:path";
 import { closeSync, constants, fsyncSync, openSync, readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { REPAIR_CONSENTS, scopePlan, type AppliedStep, type RepairConsent, type RepairPlan, type RepairResult, type RepairScope, type RepairStep } from "./repair.js";
+import { REPAIR_CONSENTS, scopePlan, type AppliedStep, type ApprovedRepair, type RepairConsent, type RepairPlan, type RepairResult, type RepairScope, type RepairStep } from "./repair.js";
 
 export const REPAIR_CAPABILITY = "repair-v1";
 /** The bounds Cloud reads: at most this many steps, and characters in any string. */
@@ -203,8 +203,8 @@ function readRecord(file: string): { readonly record: StoredRecord; readonly kno
 
 /** What the repair door runs. The service gives it its own Repair. */
 export interface CloudRepairRunner {
-  /** Read this whole computer. The door narrows it to each account. */
-  plan(): Promise<RepairPlan>;
+  /** Read this whole computer. The door narrows it to each account. With `approved` it is that plan, if it still holds. */
+  plan(approved?: ApprovedRepair): Promise<RepairPlan>;
   /** Run the account's plan with this digest. `failure` is why a step stopped, when one did. */
   apply(digest: string, consent: readonly RepairConsent[], scope: RepairScope): Promise<{ readonly result: RepairResult; readonly failure?: unknown }>;
   /** A local change holds the agent-app gate. */
@@ -295,7 +295,7 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
     const [key, first] = runs[0]!;
     const scope = opts.scope(key);
     let plan: RepairPlan;
-    try { plan = scopePlan(await runner.plan(), scope); } catch { return { ack: { state: "failed", repaired: false }, keep: false }; }
+    try { plan = scopePlan(await runner.plan({ digest, scope }), scope); } catch { return { ack: { state: "failed", repaired: false }, keep: false }; }
     const refused = (reason: NonNullable<RepairAck["reason"]>): Outcome => ({ ack: { state: "refused", reason, digest: plan.digest, steps: ackSteps(key, plan.steps) }, keep: false });
     if (plan.digest !== digest) return refused("plan-changed");
     const why = remoteRefusal(plan, consent);
