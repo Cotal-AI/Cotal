@@ -1,23 +1,28 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { contractDigest, EpEnvelopeError, eventChannel, mintGeneration, mintLifecycleUid, type IssuedCaller } from "@cotal-ai/core";
+import { acquireLock, contractDigest, EpEnvelopeError, eventChannel, mintGeneration, mintLifecycleUid, type IssuedCaller } from "@cotal-ai/core";
 import { currentDisplayLabelGrant } from "../src/display-label-authority.js";
 import {
-  actorLedgerDir, assertWithinRunDelegation, exchangeScope, findManagedActor, grantActor, InteractiveGrantNotWidened, ledgerRowFilename, revokeActor,
-  StoredGrantChanged, widenInteractiveGrant, withManagedGrantTransaction, type ActorRow,
+  actorLedgerDir, assertWithinRunDelegation, confirmGrantOccurrence, exchangeScope, findManagedActor, grantActor, grantOccurrenceConfirmed,
+  InteractiveGrantNotWidened, ledgerRowFilename, revokeActor, revokeManagedActor, StoredGrantChanged, widenInteractiveGrant, withManagedGrantTransaction, type ActorRow,
 } from "../src/ledger.js";
 import { captureManagedParent } from "../src/managed-parent-edge.js";
-import { captureGrantOccurrence, clearGrantOccurrence } from "../src/managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "../src/managed-parent-admission.js";
 
 /** A person's grant that only gets wider keeps its occurrence, and with it the tag right of the agents that person started. */
-export function checkWidenInteractiveGrant(space: string, dir: string, check: (label: string, passed: boolean) => void): void {
+export async function checkWidenInteractiveGrant(space: string, dir: string, check: (label: string, passed: boolean) => void): Promise<void> {
   const owner = `u_${"w".repeat(26)}`;
   let names = 0;
   const rights = { scope: ["spawn", "run", "tags"], allowSubscribe: ["general"], allowPublish: ["general"] };
   const issued = (row: ActorRow): IssuedCaller => ({ owner, actor: row.actor, uid: row.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) });
   const occurrence = (row: ActorRow) => captureGrantOccurrence(dir, issued(row))?.grantOccurrence;
   const file = (row: ActorRow) => join(actorLedgerDir(dir), ledgerRowFilename(owner, row.actor));
+  const record = (row: ActorRow) => join(dir, "parent-evidence", `grant.${contractDigest([owner, row.actor]).slice(7)}.json`);
   const person = (over: Partial<ActorRow> = {}) => grantActor(dir, { owner, actor: `person${++names}`, label: "Person", ...rights, ...over });
   const next = ({ grantedAt: _grantedAt, ...row }: ActorRow, change: Partial<ActorRow>) => ({ ...row, ...change });
   const start = (parent: ActorRow, run = false): ActorRow => {
@@ -128,5 +133,92 @@ export function checkWidenInteractiveGrant(space: string, dir: string, check: (l
     writeFileSync(file(parent), JSON.stringify({ ...stored, scope: withRole }));
     check("widen: a wider row whose occurrence was not written yet confirms none, and the agent's tag right ends",
       occurrence(parent) === undefined && !mayTag(agent));
+    const wider = { ...parent, scope: withRole }, asked = grantOccurrenceConfirmed(dir, wider), answer = confirmGrantOccurrence(dir, wider);
+    check("confirm: such a row is written again with a new occurrence, and the agent from before stays without the right",
+      !asked && answer === "written" && grantOccurrenceConfirmed(dir, wider) && !mayTag(agent) && mayTag(start(wider)));
+  }
+
+  {
+    const parent = person(), agent = start(parent), kept = occurrence(parent), bytes = readFileSync(file(parent), "utf8"), stored = readFileSync(record(parent), "utf8");
+    const untouched = () => readFileSync(file(parent), "utf8") === bytes && kept !== undefined && occurrence(parent) === kept && mayTag(agent);
+    check("confirm: a confirmed grant is left as it is", grantOccurrenceConfirmed(dir, parent) && confirmGrantOccurrence(dir, parent) === "confirmed" && untouched());
+    check("confirm: another lifecycle than the stored one is not confirmed, and its grant is refused as changed", !grantOccurrenceConfirmed(dir, { ...parent, lifecycleUid: mintLifecycleUid() }) &&
+      !grantOccurrenceConfirmed(dir, { ...parent, lifecycleUid: undefined }) &&
+      thrown(() => confirmGrantOccurrence(dir, { ...parent, lifecycleUid: mintLifecycleUid() })) instanceof StoredGrantChanged && untouched());
+    const faults = () => [() => grantOccurrenceConfirmed(dir, parent), () => confirmGrantOccurrence(dir, parent),
+      () => widenInteractiveGrant(dir, next(parent, { scope: withRole }), parent)].map(thrown);
+    const noAnswer = (errors: unknown[]) => errors.length === 3 && errors.every(error => error instanceof Error && !/not-a-record/.test(error.message) &&
+      !(error instanceof InteractiveGrantNotWidened) && !(error instanceof StoredGrantChanged)) && readFileSync(file(parent), "utf8") === bytes;
+    rmSync(record(parent));
+    mkdirSync(record(parent));
+    const unreadable = noAnswer(faults());
+    rmdirSync(record(parent));
+    writeFileSync(record(parent), "{ not-a-record", { mode: 0o600 });
+    const malformed = noAnswer(faults());
+    writeFileSync(record(parent), stored, { mode: 0o600 });
+    check("confirm: an occurrence record that can't be read is not a missing one: nothing is written, and the agent holds the right when it is back",
+      unreadable && malformed && untouched());
+  }
+  for (const [what, lose] of [
+    ["without a record", (row: ActorRow) => clearGrantOccurrence(dir, owner, row.actor)],
+    ["whose record names a file that is gone, as after a moved folder", (row: ActorRow) =>
+      writeFileSync(record(row), JSON.stringify({ ...JSON.parse(readFileSync(record(row), "utf8")), file: `${file(row)}.gone` }), { mode: 0o600 })],
+  ] as const) {
+    const parent = person(), agent = start(parent), first = occurrence(parent);
+    lose(parent);
+    const asked = grantOccurrenceConfirmed(dir, parent), answer = confirmGrantOccurrence(dir, parent);
+    const { ver: _ver, ...row } = JSON.parse(readFileSync(file(parent), "utf8")) as ActorRow & { ver: number };
+    check(`confirm: a grant ${what} is written again, unchanged and with a new occurrence`, !asked && answer === "written" &&
+      isDeepStrictEqual(next(row, {}), next(parent, {})) && occurrence(row) !== undefined && occurrence(row) !== first);
+    check(`confirm: after a grant ${what}, only agents started from now on hold the tag right`, !mayTag(agent) && mayTag(start(row)));
+  }
+  {
+    const parent = person(), changed = grantActor(dir, next(parent, { allowPublish: [] }), parent), bytes = readFileSync(file(parent), "utf8");
+    clearGrantOccurrence(dir, owner, parent.actor);
+    check("confirm: a grant changed in between is refused as changed and stays as it is",
+      thrown(() => confirmGrantOccurrence(dir, parent)) instanceof StoredGrantChanged && readFileSync(file(parent), "utf8") === bytes && occurrence(changed) === undefined);
+    revokeActor(dir, owner, changed.actor);
+    check("confirm: a revoked grant is not written again", thrown(() => confirmGrantOccurrence(dir, changed)) instanceof StoredGrantChanged &&
+      thrown(() => readFileSync(file(parent))) !== undefined);
+  }
+  {
+    const parent = person(), agent = start(parent), blocked = [parent, agent].map(record);
+    for (const path of blocked) { rmSync(path); mkdirSync(path); }
+    const unremovable = blocked.every(path => thrown(() => rmSync(path, { force: true })) !== undefined);
+    const cut = thrown(() => grantActor(dir, next(parent, { scope: ["run"] }), parent));
+    check("cut: an occurrence record that can't be removed holds up no cut of a person's grant", unremovable && cut === undefined &&
+      isDeepStrictEqual(JSON.parse(readFileSync(file(parent), "utf8")).scope, ["run"]) && occurrence(parent) === undefined);
+    const revoked = [() => revokeManagedActor(dir, owner, agent.actor), () => revokeActor(dir, owner, parent.actor)].map(thrown);
+    check("cut: nor a revoke of the grant or of an agent", revoked.every(error => error === undefined) &&
+      findManagedActor(dir, owner, agent.actor) === undefined && thrown(() => readFileSync(file(parent))) !== undefined);
+    const starter = person(), child = `agent${names + 1}`;
+    blocked.push(record({ ...starter, actor: child }));
+    mkdirSync(blocked[2]!);
+    check("cut control: a start that can't get its own record still stops with nothing written",
+      thrown(() => start(starter)) !== undefined && names === Number(child.slice(5)) && findManagedActor(dir, owner, child) === undefined);
+    for (const path of blocked) rmdirSync(path);
+  }
+  {
+    const parent = person(), agent = start(parent), stored = captureGrantOccurrence(dir, issued(parent))!, wider = { ...parent, scope: withRole };
+    const child = fork(fileURLToPath(new URL("./_confirm-grant-occurrence.child.ts", import.meta.url)), [dir]), ended = once(child, "exit");
+    try {
+      await once(child, "message");
+      const lock = acquireLock(join(dir, "managed-grant.lock"));
+      let asked: unknown, answered: Promise<unknown[]> | undefined;
+      try {
+        writeFileSync(file(parent), JSON.stringify({ ...JSON.parse(readFileSync(file(parent), "utf8")), scope: withRole }));
+        child.send(wider);
+        [asked] = await once(child, "message");
+        answered = once(child, "message");
+        await delay(300);
+        recordGrantOccurrence(dir, stored, file(parent));
+      } finally { lock.release(); }
+      const [answer] = await answered ?? [];
+      check("confirm: another process between the two writes of a wider grant is waited for, and the grant keeps its occurrence",
+        asked === false && answer === "confirmed" && occurrence(parent) === stored.grantOccurrence && mayTag(agent));
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await ended;
+    }
   }
 }

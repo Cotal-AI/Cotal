@@ -17,7 +17,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager, type FreeSlotCause, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
-import { inlinePersonaDir, inlineSnapshotPath } from "../src/launch.js";
+import { inlinePersonaDir, inlineSnapshotPath, launchAgentToStartOpts, materializePersona } from "../src/launch.js";
 import { readSeatRecord } from "../src/resume.js";
 import type { SeatLaunch } from "../src/seat-launch.js";
 import {
@@ -48,7 +48,7 @@ import {
 } from "@cotal-ai/core";
 import {
   acquireMaintenanceLock, agentLifecycleSecretFilePaths, beginMaintenanceCut, DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, LEGACY_STARTER_DEFAULT_AGENT, LEGACY_WILDCARD_DEFAULT_AGENT, migrateDefaultPersonaFile,
-  recordPreservationManagerCommit, releaseMaintenanceLock, seatCheckpointDir, userAuthStateDir, workspaceSecretStore, writeMaintenanceResumeDocument,
+  recordPreservationManagerCommit, releaseMaintenanceLock, seatCheckpointDir, stackJournalPath, userAuthStateDir, workspaceSecretStore, writeMaintenanceResumeDocument,
 } from "@cotal-ai/workspace";
 import { captureSeatCheckpoints } from "../../cli/src/commands/down-preserve.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
@@ -925,7 +925,7 @@ try {
   {
     // The ledger is the bound on a user-auth mesh, and it runs inside the grant: the real provider,
     // with the spawner's row reading review only and the record asking for general.
-    const { ensureCalloutAuth, findActorUnified, grantActor, grantManagedActor, newActorToken, saveServiceKeys } = await import("@cotal-ai/auth");
+    const { actorLedgerDir, ensureCalloutAuth, findActorUnified, grantActor, grantManagedActor, ledgerRowFilename, newActorToken, revokeActor, saveServiceKeys } = await import("@cotal-ai/auth");
     const root = join(scratch, "user");
     mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
     const U = managerAt(root, { auth: true });
@@ -1077,6 +1077,62 @@ try {
     const unread = await starts(person);
     (U.mgr as unknown as { config: { remoteAuthority?: unknown } }).config.remoteAuthority = undefined;
     check("where a hosted Manager cannot read the person's grant, the agent starts without files", unread === undefined, unread);
+    // A team's agent, each time a Manager starts it from the launch file: the lesser of what the file says and what the
+    // grant that the permission came from holds now.
+    const teamed = async (filesFromStarter: string | undefined, capabilities: string[], of = owner) => {
+      const got = await launch.teamCapabilities({ name: "teamed", agent: "smoke-inline", subscribe: [], allowSubscribe: [], allowPublish: [], hash: "h", capabilities, ...(filesFromStarter ? { filesFromStarter } : {}) }, of, { enabled: false });
+      return [(got.capabilities ?? []).join(), got.lost ?? ""] as const;
+    };
+    const began = holds(["spawn", "artifacts"]).lifecycleUid!, readOnly = ["spawn", "artifacts-read"];
+    const same = { sends: await teamed(began, report), opens: await teamed(began, readOnly) };
+    check("a team's agent keeps its file permission while the person's grant is the same one, and gets no more than the file says",
+      same.sends.join() === "spawn,artifacts," && same.opens.join() === "spawn,artifacts-read,", same);
+    // The same through the start that a launch file takes. What the agent is enrolled with is what it gets.
+    const enrolledWith = new Map<string, string | undefined>(), enrols = U.mgr as unknown as { provisionUserAgent: (name: string, opts: { capabilities?: string[]; lifecycleUid: string }) => Promise<unknown> }, before = enrols.provisionUserAgent;
+    enrols.provisionUserAgent = async (name, opts) => {
+      enrolledWith.set(name, opts.capabilities?.join());
+      return { owner, lifecycleUid: opts.lifecycleUid, files: agentLifecycleSecretFilePaths(root, space, name, opts.lifecycleUid), launch: { owner, actor: name, sentinelCredsPath: join(root, "sentinel.creds"), bearerCmd: ["true"] } };
+    };
+    const fromFile = async (name: string, filesFromStarter: string) => {
+      const agent: Parameters<typeof materializePersona>[2] = { name, agent: "smoke-inline", body: "x", events: false, subscribe: [], allowSubscribe: ["review"], allowPublish: [], hash: "h", capabilities: report, filesFromStarter };
+      const r = await U.mgr.startAgent(launchAgentToStartOpts(agent, materializePersona(root, "teamrun", agent), owner));
+      if (!r.ok) return `refused: ${r.error}`;
+      U.seats.get(name)!.exit();
+      await until(() => seatOf(U.M, name) === undefined);
+      return enrolledWith.get(name);
+    };
+    const started = { same: await fromFile("team_same", began), another: await fromFile("team_another", mintLifecycleUid()) };
+    enrols.provisionUserAgent = before;
+    check("a Manager that starts a team's agent from its launch file enrols it with the file permission while the person's grant is the same one, and without it when the file names another grant",
+      started.same === "spawn,artifacts" && started.another === "spawn", started);
+    // The grant as another writer of the ledger would leave it: the same lifecycle with less in it.
+    const rowPath = join(actorLedgerDir(ledger), ledgerRowFilename(owner, "cli")), savedRow = readFileSync(rowPath, "utf8"), narrowed = (scope: string[]) => writeFileSync(rowPath, JSON.stringify({ ...JSON.parse(savedRow), scope }), { mode: 0o600 });
+    narrowed(["spawn", "artifacts-read"]); const opensNow = await teamed(began, report);
+    narrowed(["spawn", "admin"]); const adminOnly = await teamed(began, report), listsReading = await teamed(began, ["artifacts-read", "artifacts"]), listed = await teamed(undefined, report);
+    check("it only opens files when the person can only open them now, and has none when they hold none, `admin` alone included",
+      opensNow[0] === "spawn,artifacts-read" && /not send any/.test(opensNow[1]) && adminOnly[0] === "spawn" && /they hold none now/.test(adminOnly[1]), { opensNow, adminOnly });
+    check("what the manifest or the persona lists stays, beside a permission that is taken back and without one", listsReading[0] === "artifacts-read" && listed.join() === "spawn,artifacts,", { listsReading, listed });
+    writeFileSync(rowPath, "{ not a row", { mode: 0o600 }); const unreadable = await teamed(began, report);
+    writeFileSync(rowPath, savedRow, { mode: 0o600 });
+    check("a grant that cannot be read gives none and says that a later restart helps (control: the same grant, readable again)",
+      unreadable[0] === "spawn" && /could not be read/.test(unreadable[1]) && /later restart/.test(unreadable[1]) && !/they hold none now/.test(unreadable[1]) && (await teamed(began, report))[0] === "spawn,artifacts", unreadable);
+    revokeActor(ledger, owner, "cli"); const left = await teamed(began, report);
+    holds(["spawn", "artifacts"]); const rejoined = await teamed(began, report), foreign = await teamed(began, report, owner.replace("smoke", "other"));
+    check("a person who left hands on nothing any more, also after they came back with the same permission, and nobody else's grant counts",
+      [left, rejoined, foreign].every(([capabilities, lost]) => capabilities === "spawn" && /has ended or was replaced/.test(lost)), { left, rejoined, foreign });
+    // `cotal up -f` refuses in a folder that holds a controller stack, so the advice there names another way.
+    writeFileSync(stackJournalPath(root), "{}", { mode: 0o600 }); const inStack = await teamed(began, report); rmSync(stackJournalPath(root));
+    check("the Manager's log names a way to go on that this folder allows",
+      /`cotal up -f`/.test(rejoined[1]) && !/team boot/.test(rejoined[1]) && /`cotal down` and `cotal team boot`/.test(inStack[1]) && !/up -f/.test(inStack[1]) && inStack[0] === "spawn", { rejoined, inStack });
+    // A live removal names an agent, never a person. One on the person's own grant is written here as its record would look.
+    const { writeLiveRightsLedger } = await import("../../auth/src/live-rights-records.js"), { captureGrantOccurrence } = await import("../../auth/src/managed-parent-admission.js");
+    const cutFrom = holds(["spawn", "artifacts"]).lifecycleUid!, baseOccurrence = captureGrantOccurrence(ledger, { owner, actor: "cli", uid: cutFrom })!.grantOccurrence;
+    const removals = (...capabilities: "artifacts"[]) => writeLiveRightsLedger(ledger, { v: 1, space, owner, actor: "cli", lifecycleUid: cutFrom, baseOccurrence, revision: 1, asks: [], receipts: [],
+      grants: capabilities.map((capability) => ({ id: "a".repeat(32), approver: owner, approverActor: "cli", approverLifecycleUid: cutFrom, rights: [{ kind: "capability", capability }], revision: 1, grantedAt: Date.now(), effect: "restriction" })) });
+    removals("artifacts"); const cut = await teamed(cutFrom, report);
+    removals(); const uncut = await teamed(cutFrom, report);
+    check("a live removal of the person's files takes them from the team's agent at its next start (control: the same grant without the removal)",
+      cut[0] === "spawn" && /they hold none now/.test(cut[1]) && uncut.join() === "spawn,artifacts,", { cut, uncut });
     // A workflow's helper: the lesser of what the run's admission records and what the starter holds now.
     const inRun = (actor: string, scope?: string[], asked?: string[]) => launch.runFileCapability({ caller: { owner, actor, uid: mintLifecycleUid() }, ...(scope ? { delegation: { scope, allowSubscribe: [], allowPublish: [] } } : {}) } as RunAdmission, { kind: "exempt" }, { enabled: false }, asked);
     const run = { both: await inRun("files_all", report), admittedLess: await inRun("files_all", open), holdsLess: await inRun("files_open", report), lost: await inRun("files_none", report), never: await inRun("files_all", ["spawn"]), unrecorded: await inRun("files_all"), person: await inRun("cli", report) };

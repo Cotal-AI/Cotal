@@ -1018,6 +1018,41 @@ if (!placedHostOnly) {
   c("a deadline the remaining wall clock holds proceeds", isTurnResult(within) && within.status === "done", JSON.stringify(within));
 }
 
+// ── 17b) a turn the host died under is submitted again with its handoff ───────────────────────
+{
+  console.log("• 17b — a successor submits a turn that was accepted and not yet recorded with the same handoff");
+  const handler = mk("tn-17b");
+  const a = await spawnSeat(handler, "hoA");
+  const b = await withDeadline(safe(handler.spawn({ persona: "reviewer" }, stepCtx(token("hoB")).ctx)), 20_000, "the second spawn") as { agent: string; persona: string };
+  const sent = (tag: string) => turnInvokes.filter((i) => i.goalId === token(tag));
+  // The host dies after the Manager accepted the turn and before the turn is bound to its entry.
+  // Its successor submits the turn again, and only the same content is the same request.
+  turnEndings.push({ state: "succeeded", status: "handoff", to: b.agent.split("#")[0]!, delayMs: 100 });
+  await withDeadline(safe(handler.turn({ agent: a!, deadline: "5m" }, stepCtx(token("hoF")).ctx)), 20_000, "the handoff");
+  const dying = stepCtx(token("hoG"));
+  (dying.ctx as unknown as { bind: () => Promise<void> }).bind = async () => { throw new Error("the host died here"); };
+  turnEndings.push({ state: "succeeded", status: "done", delayMs: 100 });
+  const died = await withDeadline(safe(handler.turn({ agent: b, deadline: "5s" }, dying.ctx)), 20_000, "the turn the host died under");
+  const row = (seq: number, kind: string, name: string, goal: string, more: Record<string, unknown>) =>
+    ({ v: 1, seq, run: "tn-17b", scope: "", kind, name, occurrence: 0, inputHash: "sha256:0", requestId: token(goal), ...more });
+  const seatOf = (handle: string, goal: string) => {
+    const s = allocations.find((x) => `${x.name}#${x.uid}` === handle)!;
+    return { goalId: token(goal), name: s.name, owner: s.owner, actor: s.actor, uid: s.uid };
+  };
+  const successor = mk("tn-17b");
+  await successor.adopted([
+    row(1, "spawn", "a", "hoA", { state: "settled", status: "ok", result: a, external: seatOf(a!.agent, "hoA") }),
+    row(2, "spawn", "b", "hoB", { state: "settled", status: "ok", result: b, external: seatOf(b.agent, "hoB") }),
+    row(3, "turn", "hand", "hoF", { state: "settled", status: "ok", result: { status: "handoff", to: b, at: 1 }, external: { ...seatOf(a!.agent, "hoF"), deadlineAt: 1, noticeIds: [] } }),
+    row(4, "turn", "", "hoG", { state: "pending" }),
+  ] as unknown as JournalEntry[]);
+  const resumed = await withDeadline(safe(successor.turn({ agent: b, deadline: "5s" }, stepCtx(token("hoG")).ctx)), 20_000, "the resumed turn");
+  c("a turn that was accepted but not yet recorded is submitted again with its handoff, as the same request",
+    String((died as { message?: string })?.message).includes("the host died here") && isTurnResult(resumed) && resumed.status === "done"
+      && sent("hoG").length === 2 && sent("hoG").every((i) => i.handoffFrom === token("hoF")),
+    JSON.stringify({ died, resumed, sent: sent("hoG") }));
+}
+
 // ── 18) a budget this host cannot meter is refused at spawn, before anything is submitted ─────
 {
   console.log("• 18 — permits this host has no meter for are refused loudly at spawn");
@@ -1583,7 +1618,7 @@ if (!placedHostOnly) {
 await Promise.allSettled(terminals);
 await serve.stop().catch(() => { /* teardown */ });
 await nc.close();
-const EXPECTED_CELLS = placedHostOnly ? 21 : 131;
+const EXPECTED_CELLS = placedHostOnly ? 21 : 132;
 const ran = ok + fail;
 console.log(`mesh-turn.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

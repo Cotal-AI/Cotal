@@ -41,6 +41,11 @@ export interface MeshLaunchAgent {
    *  `false` is the manifest equivalent of `--no-events`. */
   events?: boolean;
   capabilities?: string[];
+  /** Local launch file only, user-auth meshes only. The file permission in `capabilities` came from the grant that the
+   *  person who started the team held, and this is that grant's lifecycle. The manager reads the grant again at each
+   *  start: what it holds then can only narrow the permission, and another lifecycle gives none. Absent for a
+   *  permission that the manifest or the persona lists. */
+  filesFromStarter?: string;
   /** Effective merged read set — the sole creds authority (not re-read from any file). */
   subscribe: string[];
   /** Effective merged read ACL. */

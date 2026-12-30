@@ -32,6 +32,8 @@ export class CodexTurnLoop {
   private pendingPullHint: string | undefined;
   private steerSettled: Promise<unknown> = Promise.resolve();
   private boundaryGen: number;
+  /** Aborts when the turn that runs now ends, also one that the connector did not start. */
+  private turnOver = new AbortController();
   private errorRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private errorRetryMs: number;
   private lastTurnWasCommand = false;
@@ -256,6 +258,7 @@ export class CodexTurnLoop {
 
   /** `failure` is why a failed turn failed. */
   completeTurn(status: string, owned: boolean, failure?: string): void {
+    this.endTurnSignal();
     if (!owned) { this.completeUnownedTurn(failure); return; }
     const settle = this.steerSettled;
     void settle.finally(() => {
@@ -306,6 +309,16 @@ export class CodexTurnLoop {
     if (directed || this.agent.attention === "open") void this.drive();
   }
 
+  /** While a turn runs that the connector did not start, such as one typed in Codex: a signal that aborts when it ends. */
+  get personsTurn(): AbortSignal | undefined {
+    return this.surface.driver.busy && !this.driving && !this.awaitingTurnEnd ? this.turnOver.signal : undefined;
+  }
+
+  private endTurnSignal(): void {
+    this.turnOver.abort();
+    this.turnOver = new AbortController();
+  }
+
   bumpBoundaryGen(): void { this.boundaryGen++; }
   resume(): void { void this.drive(this.pendingPullHint); }
   surfacedIds(): readonly string[] { return this.surfaced; }
@@ -341,6 +354,7 @@ export class CodexTurnLoop {
 
   /** The app-server died. The turn it ran ends here, so its run turns yield `blocked`. */
   resetForCrash(activity = "restarting codex"): void {
+    this.endTurnSignal();
     this.driving = false;
     this.awaitingTurnEnd = false;
     this.dropSurfaced();

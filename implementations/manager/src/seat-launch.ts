@@ -2,10 +2,10 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, holdsNoPresenceKey, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { agentFilePath, ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, heldFileCapability, holdsNoPresenceKey, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, mayFetchArtifacts, parsePersonaEndpoints, parsePersonaTags, parsePrincipalKey, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveAuthProvider, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type MeshLaunchAgent, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { decideFullAccess, type LaunchCaller } from "./full-access.js";
 import type { ChannelMode } from "./plugin-channel-mode.js";
-import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, userAuthStateDir } from "@cotal-ai/workspace";
+import { CLI_USER_ACTOR, loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, migrateDefaultPersonaFile, PersonaSourceError, resolveAgentType, stackJournalPath, userAuthStateDir } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
 import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
@@ -319,6 +319,11 @@ export class SeatLaunch {
       managedStaticInstanceReads: (...args) => this.managedStaticInstanceReads(...args),
       defaultCapabilities: (...args) => this.defaultCapabilities(...args),
       runFileCapability: (...args) => this.runFileCapability(...args),
+      teamCapabilities: async (agent, ...starter) => {
+        const { capabilities, lost } = await this.teamCapabilities(agent, ...starter);
+        if (lost !== undefined) console.error(`! ${agent.name}: ${lost}`);
+        return capabilities;
+      },
     }, state);
   }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
@@ -775,14 +780,38 @@ export class SeatLaunch {
    *  signed-in one. Undefined where it holds none, where the grant cannot be read, and for a managed agent that
    *  bears the name of the person's own row. */
   private async currentFileCapability(starter: { owner: string; actor: string }, channelMode: ChannelMode): Promise<string | undefined> {
+    try { return (await this.readFileCapability(starter, channelMode)).held; } catch { return undefined; }
+  }
+
+  /** {@link currentFileCapability} with the lifecycle of the grant it read. Throws where the grant cannot be read. */
+  private async readFileCapability(starter: { owner: string; actor: string }, channelMode: ChannelMode): Promise<{ held?: string; grant?: string }> {
     const hosted = this.config.remoteAuthority, { space } = this.config;
-    if (hosted && starter.owner !== hosted.owner) return undefined;
-    try {
-      if (hosted) return heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []);
-      const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor,
-        standing: { space, pluginChannelsEnabled: channelMode.enabled } });
-      return starter.actor === CLI_USER_ACTOR && grant?.kind !== "interactive" ? undefined : heldFileCapability(grant?.scope ?? []);
-    } catch { return undefined; }
+    if (hosted && starter.owner !== hosted.owner) return {};
+    if (hosted) return { held: heldFileCapability((await hostedInteractiveGrant(space, hosted))?.scope ?? []) };
+    const grant = await resolveAuthProvider().actorGrant({ dir: userAuthStateDir(this.config.workspaceRoot, space), owner: starter.owner, actor: starter.actor,
+      standing: { space, pluginChannelsEnabled: channelMode.enabled } });
+    if (!grant || (starter.actor === CLI_USER_ACTOR && grant.kind !== "interactive")) return {};
+    return { held: heldFileCapability(grant.scope), ...(grant.lifecycleUid !== undefined ? { grant: grant.lifecycleUid } : {}) };
+  }
+
+  /** The capabilities of a team's agent whose file permission came from the person who started the team (`filesFromStarter`):
+   *  the smaller of what its launch file says and what that same grant holds now. A list that names the permission itself
+   *  carries no such mark and is not read here. `lost` says why the agent starts with less. */
+  async teamCapabilities(agent: MeshLaunchAgent, owner: string | undefined, channelMode: ChannelMode): Promise<{ capabilities: string[] | undefined; lost?: string }> {
+    const { capabilities, filesFromStarter } = agent, given = heldFileCapability(capabilities ?? []);
+    if (filesFromStarter === undefined || given === undefined) return { capabilities };
+    const others = capabilities!.filter((c) => c !== given), without = (lost: string) => ({ capabilities: others.length ? others : undefined, lost });
+    let now: { held?: string; grant?: string };
+    try { now = owner === undefined ? {} : await this.readFileCapability({ owner, actor: CLI_USER_ACTOR }, channelMode); }
+    catch (e) { return without(`it starts without the file permission it had from the person who started the team: their grant could not be read (${rejectionText(e)}). A later restart reads it again`); }
+    // In a folder that holds a controller stack, as after `cotal team boot`, `cotal up -f` refuses.
+    if (now.grant !== filesFromStarter)
+      return without(`it starts without the file permission it had from the person who started the team: the grant they started it with has ended or was replaced. ${existsSync(stackJournalPath(this.config.workspaceRoot))
+        ? "Start the team again with `cotal down` and `cotal team boot` with its file to hand on what they hold now"
+        : "Start the team again with `cotal down` and `cotal up -f` to hand on what they hold now"}`);
+    if (now.held === undefined) return without("it starts without the file permission it had from the person who started the team: they hold none now");
+    if (now.held === given || now.held === ARTIFACTS_CAPABILITY) return { capabilities };
+    return { capabilities: [...new Set([...others, now.held])], lost: "it can open files and not send any: the person who started the team can only open them now" };
   }
 
   /** What a person who starts an agent holds: the operator of a static mesh everything, anyone else what their

@@ -517,8 +517,10 @@ export class TurnAsk {
       try {
         await this.arm(ref, deadlineAt);
       } catch (e) {
-        if (e instanceof PauseOverdue) throw expired();
-        throw e;
+        if (!(e instanceof PauseOverdue)) throw e;
+        if (!ctx.signal.cancelled) throw expired();
+        await this.withdrawCancelledRelay(token);
+        throw new Cancelled(ctx.signal.reason ?? "cancelled");
       }
       const settled = await this.settle(ref, ctx.signal, true);
       if (settled.settle === "expired") throw expired();

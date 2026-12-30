@@ -765,7 +765,7 @@ export function cotalToolSpecs(
         try {
           const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo, newConversation });
           const dup = ack.duplicate ? " duplicate publication." : "";
-          const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
+          const who = shownParticipant(recipient.name, recipient.id);
           const receipt = `Sent to ${who}.${awayNotice(who, recipientStatusAtSend)} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
           return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {

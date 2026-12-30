@@ -13,6 +13,7 @@ import { PeerStartedAgain } from "./agent-messaging.js";
 import { logicPortOf } from "./agent-port-held.js";
 import { channelAccessNotice, outsideChannelAccess } from "./channel-access.js";
 import type { AgentConfig } from "./config.js";
+import { shownParticipant } from "./framing.js";
 import { sessionUsesMediatedArtifacts } from "./session-capabilities.js";
 import { awayNotice, err, type ToolResult } from "./tool-specs-shared.js";
 
@@ -54,7 +55,7 @@ async function sendToPeer(agent: MeshAgent, endpoint: ArtifactsCaller, to: strin
       return [...(text === undefined ? [] : [{ kind: "text" as const, text }]), part];
     } });
     const { digest, ref, expiresAt } = shared!;
-    const who = recipient.name.trim() || recipient.id, notice = awayNotice(who, recipientStatusAtSend);
+    const who = shownParticipant(recipient.name, recipient.id), notice = awayNotice(who, recipientStatusAtSend);
     return { text: `Sent ${digest} to ${who} (ref ${ref}, until ${new Date(expiresAt).toISOString()}).${notice}`,
       structured: { to: recipient.id, digest, ref, expiresAt, ...(notice ? { notice: notice.trim() } : {}) } };
   } catch (e) {

@@ -277,6 +277,8 @@ interface StandinCallCounts {
   readonly resumes: number;
   readonly commits: number;
   readonly finalizes: number;
+  /** The sign-ins that sent the resume requests, and those that sent the closing ones. */
+  readonly signIns?: { readonly resume: readonly string[]; readonly closing: readonly string[] };
 }
 
 interface LiveLegacyStackFixture {
@@ -377,6 +379,7 @@ async function registerStandinManagerEndpoint(
   let prepares = 0;
   let commits = 0;
   let resumes = 0;
+  const resumedBy = new Set<string>(), closedBy = new Set<string>();
   let commitResumes = 0;
   let finalizeResumes = 0;
   const defs: EpCommandDef[] = [
@@ -436,6 +439,7 @@ async function registerStandinManagerEndpoint(
       contract: { input: objContract, output: objContract },
       handler: async (ctx) => {
         resumes++;
+        resumedBy.add(ctx.subject.caller.uid);
         await opts.resuming?.();
         const attemptId = opts.spoofAttemptId ?? String((ctx.request.args as { attemptId?: unknown } | null | undefined)?.attemptId ?? "");
         return { attemptId, state: "awaitingCommit", ok: true, agents: [] };
@@ -446,6 +450,7 @@ async function registerStandinManagerEndpoint(
       contract: { input: objContract, output: objContract },
       handler: (ctx) => {
         commitResumes++;
+        closedBy.add(ctx.subject.caller.uid);
         const attemptId = opts.spoofAttemptId ?? String((ctx.request.args as { attemptId?: unknown } | null | undefined)?.attemptId ?? "");
         return { attemptId, state: "awaitingFinalize", durableCommitToken: "a".repeat(64) };
       },
@@ -455,6 +460,7 @@ async function registerStandinManagerEndpoint(
       contract: { input: objContract, output: objContract },
       handler: (ctx) => {
         finalizeResumes++;
+        closedBy.add(ctx.subject.caller.uid);
         const attemptId = opts.spoofAttemptId ?? String((ctx.request.args as { attemptId?: unknown } | null | undefined)?.attemptId ?? "");
         return { attemptId, state: "active" };
       },
@@ -468,7 +474,7 @@ async function registerStandinManagerEndpoint(
     prepareCalls: () => prepares,
     commitCalls: () => commits,
     resumePreservedCalls: () => resumes,
-    candidateCalls: () => ({ resumes, commits: commitResumes, finalizes: finalizeResumes }),
+    candidateCalls: () => ({ resumes, commits: commitResumes, finalizes: finalizeResumes, signIns: { resume: [...resumedBy], closing: [...closedBy] } }),
   };
 }
 
@@ -2123,7 +2129,14 @@ async function runCell22(root: string, sharedXdgHome: string): Promise<void> {
     const first = await short.resumeCandidate(attemptId).then(() => "resumed", (e: unknown) => String(e));
     await new Promise((done) => setTimeout(done, 7_000));
     const later = await close(short).catch((e: unknown) => String(e));
-    record("caller-signs-in-again-for-the-closing-requests", first === "resumed" && later === "closed", `resume=${first} close=${later}`);
+    // Every sign-in has a uid of its own. The resume used one and both closing requests another.
+    const used = live.spoofedCandidateCalls().signIns!;
+    const resumedAs = used.resume.slice(calls.signIns!.resume.length), closedAs = used.closing.slice(calls.signIns!.closing.length);
+    record(
+      "caller-signs-in-again-for-the-closing-requests",
+      first === "resumed" && later === "closed" && resumedAs.length === 1 && closedAs.length === 1 && closedAs[0] !== resumedAs[0],
+      `resume=${first} close=${later} signIns=${resumedAs.length}:${closedAs.length} another=${closedAs[0] !== resumedAs[0]}`,
+    );
   } finally {
     Date.now = realNow;
     if (prevHome === undefined) delete process.env.COTAL_HOME;
