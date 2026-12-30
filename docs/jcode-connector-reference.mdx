@@ -187,12 +187,14 @@ connector leaves that turn's inbox batch unacknowledged and opens one bounded re
 private replacement connection to the same session. The window lasts 60 seconds from the close, and
 stopping the broken private tree counts against it. A transient launch or attach failure retries
 inside that window, so a loaded host gets the same result as a fast one without creating an
-unbounded connector relaunch loop. The seat reports `waiting` while it reconnects, then redrives
+unbounded connector relaunch loop. A seat with a terminal stops it first and starts it again once the
+session is attached. The seat reports `waiting` while it reconnects, then redrives
 that unacknowledged batch only after the session attaches. Each failed replacement must be proven
 stopped before another launch. A permanent Harness refusal, including an invalid request, missing
 session, protocol mismatch, missing binary, or socket permission denial, ends the seat immediately;
 another launch cannot change it. An unprovable teardown, the recovery window expiring, or a second
-disconnect after a successful replacement also ends the seat. When a turn failed on a Harness error
+disconnect after a successful replacement also ends the seat. A turn that the second disconnect cuts
+off leaves its batch unacknowledged too, for the seat's next start. When a turn failed on a Harness error
 and no turn has succeeded since, whether the host or the TUI owned it, the connector line that ends
 the seat this way also names that error as `last turn error: <message>`, so the manager's
 `seat reaped:` line carries it without a read of the seat's private log. The connector puts that field
@@ -648,7 +650,10 @@ next turn. A failed turn retains the hint for the connector's bounded retry; rec
 the channel's replay policy.
 
 A run turn rides the message that starts a Cotal-owned turn. It counts as shown once the Harness
-accepts that message, so the seat can `cotal_yield` it during the turn that carries it. A send the
+accepts that message, so the seat can `cotal_yield` it during the turn that carries it. A turn that
+fails yields `blocked`, with the sentence of its condition as the note, and the retry carries only the
+messages. The note is "The turn failed." when Jcode reported no code, such as when the turn ended with
+the connection to Jcode. A send the
 Harness never accepts leaves it unshown, and the next turn carries it again. The connector finishes
 the previous turn's terminal status write before it accepts another goal, so that earlier idle cannot
 complete a goal the next native turn is still processing.
