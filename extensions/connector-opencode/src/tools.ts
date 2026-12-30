@@ -16,7 +16,7 @@
  */
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { currentToolConfig, cotalToolSpecs, parseToolArgs, type MeshAgent, type AgentConfig } from "@cotal-ai/connector-core";
-import { CODE_MODE_WITHHELD, type OpenCode2ToolEditor } from "./opencode2-types.js";
+import { CODE_MODE_WITHHELD, type OpenCode2Context, type OpenCode2ToolEditor } from "./opencode2-types.js";
 
 export const INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn, except one you answer with cotal_dm and its message_id as replyTo.";
@@ -122,4 +122,51 @@ export function buildCotalTools2(
     });
   }
   return defs;
+}
+
+/** One context's tool list. `queue` runs its registration and its renewals one at a time. */
+interface SeatToolList {
+  tool: OpenCode2Context["tool"];
+  queue: Promise<void>;
+  /** A renewal that has not started yet. It reads the newest rights, so further changes need no other. */
+  waiting: boolean;
+}
+
+/** Register a seat's cotal_* tools on an OpenCode 2.x context, from the SAME specs {@link buildCotalTools} renders for 1.x.
+ *  OpenCode builds the list again when the agent's rights change, on the newest context whose registration didn't fail.
+ *  Every context has its own queue, so a build that hangs on a closed context doesn't hold up the one that takes the seat
+ *  over. */
+export function seatTools2(
+  agent: MeshAgent,
+  config: AgentConfig,
+  opts: { signal: AbortSignal; succeeded: (tool: string) => void; log: (message: string) => void },
+): (target: OpenCode2Context) => Promise<void> {
+  /** The contexts that are registering or registered, oldest first. One that has registered replaces all before it. */
+  let lists: SeatToolList[] = [];
+  const renew = () => {
+    const list = lists.at(-1);
+    if (!list || list.waiting) return;
+    list.waiting = true;
+    list.queue = list.queue.then(async () => {
+      list.waiting = false;
+      if (opts.signal.aborted || list !== lists.at(-1)) return;
+      try { await list.tool.reload(); }
+      catch (error) { opts.log(`the tool list could not be renewed: ${(error as Error).message}`); }
+    });
+  };
+  if (config.userAuth) agent.on("capabilities-changed", renew);
+  return async ({ tool }) => {
+    const registered = Promise.resolve().then(() => tool.transform((ed) => {
+      for (const t of buildCotalTools2(agent, config, opts.succeeded)) ed.add(t);
+    }));
+    const list: SeatToolList = { tool, queue: registered.catch(() => {}), waiting: false };
+    lists.push(list);
+    try { await registered; }
+    catch (error) {
+      lists = lists.filter((other) => other !== list);
+      renew(); // the rights may have changed while the failed context was the newest one
+      throw error;
+    }
+    lists = lists.slice(Math.max(lists.indexOf(list), 0)); // not found: a newer context has registered already
+  };
 }
