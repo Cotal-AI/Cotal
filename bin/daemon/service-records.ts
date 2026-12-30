@@ -84,13 +84,13 @@ export function hasDaemonServiceRegistrationRecords(space: string, home: string)
     .some(path => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
 }
 
-/** The spaces with a connection that `service-connect` made and an uninstall removes. */
-export function serviceConnectedSpaces(home: string): string[] {
+/** The spaces that this computer registered its service with, whether or not it is approved or connected. An uninstall removes these records. */
+export function registeredServiceSpaces(home: string): string[] {
   const root = join(home, "daemon");
   try {
     return readdirSync(root).flatMap(entry => {
       const space = spaceFromSegment(entry);
-      return space !== undefined && lstatSync(join(root, entry, "service-connect.json"), { throwIfNoEntry: false }) ? [space] : [];
+      return space !== undefined && hasDaemonServiceRegistrationRecords(space, home) ? [space] : [];
     });
   } catch { return []; }
 }

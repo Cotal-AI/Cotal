@@ -93,9 +93,14 @@ try {
   check.ok(broken?.remedy.endsWith("`cotal daemon uninstall --yes && cotal daemon install`."), broken?.remedy);
   const hand = join(state, "daemon", spaceSegment("acme"));
   mkdirSync(hand, { recursive: true, mode: 0o700 });
-  writeFileSync(join(hand, "service-connect.json"), "{}\n", { mode: 0o600 });
-  const connected = brokenServiceNode(state, receipt, state)?.remedy;
-  check.ok(connected?.includes("Make it again with `cotal daemon service-connect") && connected.includes("--space acme"), connected);
+  writeFileSync(join(hand, "service-identity.json"), "{}\n", { mode: 0o600 });
+  const alone = brokenServiceNode(state, receipt, state)?.remedy;
+  check.ok(alone && !alone.includes("registration"), `an identity that nothing was registered with isn't mentioned: ${alone}`);
+  for (const record of ["register-request.json", "service-connect.json"]) {
+    writeFileSync(join(hand, record), "{}\n", { mode: 0o600 });
+    const said = brokenServiceNode(state, receipt, state)?.remedy;
+    check.match(said ?? "", /That also removes this computer's registration in acme\. To get it back, run `cotal daemon register [^`]*--space acme[^`]*`, have it approved again, then run `cotal daemon service-connect [^`]*--space acme[^`]*`\.$/, record);
+  }
   rmSync(join(state, "daemon"), { recursive: true });
   const running = (brokenNode?: string) => planFrom({ status: undefined, statusUnknown: false, service: { kind: "this" }, ...(brokenNode ? { brokenNode } : {}) }, "1.2.3").steps.find(step => step.step === "service-running");
   check.deepEqual([running()?.outcome, running("It can't.")?.outcome, running("It can't.")?.found], ["fix", "cannot", "It can't."], "Repair names the reason and offers no start that can't work");
