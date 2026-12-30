@@ -170,6 +170,11 @@ test("a verified Linux install already running in the service only needs the app
   assert.notEqual(view({ app, receipt }, linux, phase("silent")).state, "reopen-app", "a service that doesn't answer may still run the old version");
   assert.notEqual(view({ app, receipt }, linux, phase("not-set-up", { unsure: true })).state, "reopen-app", "nobody could tell whether a service is set up");
   const noReceipt = view({ app }, linux, ready({ version: NEXT }));
+  assert.equal(noReceipt.summary, expected, "the install is told before anybody read how it ended");
+  assert.equal(view({ app }, linux, ready({ version: OLD })).summary, expected, "the service still runs the version before");
+  assert.equal(view({ app, receipt }, linux, phase("silent")).summary, expected, "the service doesn't answer");
+  assert.equal(view({ app: { ...app, version: VERSION } }, linux).summary, `Cotal ${VERSION} is installed.`, "control: this window runs it already");
+  assert.doesNotMatch(view({ app: { ...app, installPause: "running" } }, linux, ready({ version: NEXT })).summary, /open this app again/, "control: another install still runs");
   assert.equal(noReceipt.older?.text, `The background service runs Cotal ${NEXT}, which is newer than this app.`);
   assert.equal(noReceipt.older?.action?.step, "check");
   for (const version of [OLD, "nightly-7"]) {
