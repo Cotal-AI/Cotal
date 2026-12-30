@@ -1,5 +1,5 @@
 name: The released app updates itself on a Mac (trial)
-on: { push: { branches: [lane/probe-mac-updates-2500] } }
+on: { push: { branches: ['lane/probe-mac-updates-2501'] } }
 permissions: { contents: read }
 env: { DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' }
 jobs:
@@ -23,12 +23,12 @@ jobs:
           echo "19981a9c7234fc1182c913f4590c2feb8704eb67dae0d7682c9aeba3b524cc8f  $RUNNER_TEMP/n.tgz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/n.tgz" -C "$RUNNER_TEMP"; echo "$RUNNER_TEMP/nats-server-v2.12.12-darwin-arm64" >> "$GITHUB_PATH"
           swiftc -O -o "$RUNNER_TEMP/ax" probe/ax.swift
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/c.dmg" https://github.com/Cotal-AI/Cotal/releases/download/v0.249.2/Cotal_0.249.2_aarch64.dmg
-          echo "b05569ac57859d5597da396a3d0b405f9b1d5b39a14f9353eb0d5fcd90153ab4  $RUNNER_TEMP/c.dmg" | shasum -a 256 -c -
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/c.dmg" https://github.com/Cotal-AI/Cotal/releases/download/v0.250.0/Cotal_0.250.0_aarch64.dmg
+          echo "2e891f090f68a69a2ace08814404afffd2f9022923ac5ba4c3fb02dc26c3b7bf  $RUNNER_TEMP/c.dmg" | shasum -a 256 -c -
           hdiutil attach -nobrowse -quiet -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/c.dmg"; ditto "$RUNNER_TEMP/dmg/Cotal.app" /Applications/Cotal.app; hdiutil detach -quiet "$RUNNER_TEMP/dmg"
           codesign --verify --deep --strict /Applications/Cotal.app && echo "signature ok"; chmod go-w "$HOME"
       - timeout-minutes: 25
-        env: { CASE: '${{ matrix.case }}', NEW: 0.250.0 }
+        env: { CASE: '${{ matrix.case }}', NEW: 0.250.1 }
         run: node probe/auto.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
