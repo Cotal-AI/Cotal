@@ -32,7 +32,7 @@ else console.log(["Id=cotal-daemon.service", "LoadState=loaded", "FragmentPath="
 process.execArgv = [];
 const { giveServiceOwnNode, removeOldServiceNodes, serviceNodeTooOld } = await import("../daemon/service-own-node.js");
 const { supportedNode } = await import("../cotal.js");
-const { appNode } = await import("../daemon/app-node.js");
+const { appNode, broughtNode } = await import("../daemon/app-node.js");
 const { readExecutionPreinstall } = await import("../daemon/execution-preinstall.js");
 const { resumeSourceEdit, unitReceiptFile } = await import("../daemon/install.js");
 const { daemonPaths } = await import("../daemon/endpoint.js");
@@ -202,6 +202,8 @@ check("the package's Node is the one that the app names", found?.path === brings
 check("a file of this account isn't the package's", appNode(appRoot, "2.0.0", place) === undefined);
 check("an app in another folder has none", appNode(join(root, "app"), "2.0.0", place, theirs) === undefined && appNode(appRoot, "2.0.0") === undefined);
 check("while another version of the app is installed there is none", appNode(appRoot, "1.9.0", place, theirs) === undefined);
+check("another version has a worker of its own, so nothing is said", JSON.stringify(broughtNode(appRoot, "1.9.0", place, theirs)) === "{}");
+check("a Node that can be used comes without a reason", JSON.stringify(broughtNode(appRoot, "2.0.0", place, theirs)) === JSON.stringify({ node: found }));
 for (const [what, change] of [
   ["it names another version than the app does", () => writeFileSync(brings, says("24.22.2"), { mode: 0o755 })],
   ["it doesn't start", () => writeFileSync(brings, "#!/bin/sh\nexit 127\n", { mode: 0o755 })],
@@ -211,6 +213,8 @@ for (const [what, change] of [
   ["the app's list can't be read", () => names("{")],
 ] as const) {
   change(); check(`${what}: there is none`, appNode(appRoot, "2.0.0", place, theirs) === undefined);
+  const { node, said } = broughtNode(appRoot, "2.0.0", place, theirs);
+  check(`${what}: the reason is said, and that the service tries again`, node === undefined && said?.includes("keeps its copy of Node.js") === true && said.includes("tries it again by itself"), said);
   writeFileSync(brings, says("24.22.3"), { mode: 0o755 }); fs.chmodSync(brings, 0o755); names({ version: "2.0.0", node: "24.22.3" });
 }
 /** One look of the app's worker at a service with a copy of `had`, whose package brought `has`. `serves` is the installation it runs from. */
