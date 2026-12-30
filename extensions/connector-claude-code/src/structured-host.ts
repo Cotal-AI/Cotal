@@ -19,7 +19,7 @@ import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
-import { checkClaudeSleep, quiesceClaudeSession, unquiesceClaudeSession, type ClaudeBackground } from "./session-gate.js";
+import { checkClaudeSleep, quiesceClaudeSession, unquiesceClaudeSession, type ClaudeBackground, type ClaudeHeldSession } from "./session-gate.js";
 import { reopenArgs } from "./session-reopen.js";
 import { claudeProjectStore } from "./saved-session-record.js";
 
@@ -143,13 +143,13 @@ async function runStructuredHost(): Promise<void> {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   agent.on("error", () => {});
-  const savedConversation = (): { id: string; transcript?: string } => {
+  const savedConversation = (): ClaudeHeldSession => {
     const cwd = process.cwd();
     const store = claudeProjectStore(cwd, childEnv);
     if (!store) throw new Error("Claude conversation folder could not be verified");
     const file = lstatSync(join(store.project, `${threadId}.jsonl`), { throwIfNoEntry: false });
-    // Like the terminal connector, report the session without a file before the first turn.
-    if (!file || (file.isFile() && file.size === 0)) return { id: threadId };
+    // Like the terminal connector, report the session without a file before the first turn. A reopened one has had turns.
+    if (!file || (file.isFile() && file.size === 0)) return { id: threadId, unused: plan.sessionId === undefined && !seat?.used };
     // The Manager checks who else may write the folder and the file before it stops the quiesced seat, and names what it finds.
     const [, transcript] = reopenArgs({ name: config.name, space: config.space, lifecycleUid: config.lifecycleUid,
       cwd, reopenSession: threadId, folderWriterGap: () => undefined }, childEnv, true);

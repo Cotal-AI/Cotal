@@ -30,6 +30,8 @@ export interface SessionGateState {
   readonly turnOpen: boolean;
   /** Absent in the state of an earlier worker, which did not follow this work. */
   readonly background?: ClaudeBackground;
+  /** Whether the session began empty and has had no turn. Absent in the state of an earlier worker. */
+  readonly unused?: boolean;
 }
 
 /** The agent object itself carries its running resume, under a name every bundle knows. A live connector upgrade replaces the worker's bundle and
@@ -46,6 +48,8 @@ export function unquiesceClaudeSession(agent: MeshAgent, resume?: () => void): P
 
 const OPENS_TURN = new Set(["UserPromptSubmit", "PreToolUse"]);
 const ENDS_TURN = new Set(["Stop", "StopFailure", "SessionEnd"]);
+/** How a SessionStart names a session that begins empty. A resumed or forked one has a history. */
+const BEGINS_EMPTY = new Set(["startup", "clear"]);
 
 export function createSessionGate(
   agent: MeshAgent,
@@ -58,16 +62,21 @@ export function createSessionGate(
   let current: { id: string; transcript: string } | undefined = initial?.session ? { ...initial.session } : undefined;
   let turnOpen = initial?.turnOpen ?? false;
   let background = initial?.background ?? "unknown";
+  let unused = initial?.unused ?? false;
   const handle: HookHandle = async (seat, ev, ctx) => {
     const main = ev.agent_id === undefined;
     const event = ev.hook_event_name ?? "";
-    if (main && event === "SessionStart") current = sessionOf(ev) ?? current;
-    const before = turnOpen;
-    if (main && OPENS_TURN.has(event)) turnOpen = true;
+    if (main && event === "SessionStart") {
+      const started = sessionOf(ev);
+      if (started && started.id !== current?.id) unused = BEGINS_EMPTY.has(String(ev.source));
+      current = started ?? current;
+    }
+    const before = { turnOpen, unused };
+    if (main && OPENS_TURN.has(event)) { turnOpen = true; unused = false; }
     try {
       const reply = await next(seat, ev, ctx);
       // A prompt the seat refuses starts no turn.
-      if (main && event === "UserPromptSubmit" && reply.decision === "block") turnOpen = before;
+      if (main && event === "UserPromptSubmit" && reply.decision === "block") ({ turnOpen, unused } = before);
       return reply;
     } finally {
       if (main && ENDS_TURN.has(event)) turnOpen = false;
@@ -78,7 +87,7 @@ export function createSessionGate(
   const busy = () => turnOpen ? "Claude turn is active" : undefined;
   const held = () => background === "schedule" && schedulesReturn(claudeVersion?.()) ? "none" : background;
   const checked = () => {
-    const session = current;
+    const session = current && { ...current, unused };
     return session && assertInReach ? () => { assertInReach(session); return session; } : session;
   };
   return {
@@ -88,7 +97,7 @@ export function createSessionGate(
     sleepCheck: () => checkClaudeSleep(agent, checked(), busy(), held()),
     // Work an earlier turn reported goes on. What the interrupted turn started is not known.
     interrupted: () => { turnOpen = false; if (background === "none") background = "unknown"; },
-    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen, background }),
+    exportState: () => ({ session: current ? { ...current } : undefined, turnOpen, background, unused }),
   };
 }
 
@@ -114,7 +123,9 @@ const BACKGROUND_WORK: Partial<Record<ClaudeBackground, string>> = {
   schedule: "a repeating wake-up is scheduled",
 };
 
-type HeldSession = { id: string; transcript?: string } | (() => { id: string; transcript?: string }) | undefined;
+/** `unused`: the conversation has had no turn, so Claude has not written its transcript. */
+export type ClaudeHeldSession = { id: string; transcript?: string; unused?: boolean };
+type HeldSession = ClaudeHeldSession | (() => ClaudeHeldSession) | undefined;
 
 /** Both Claude seat modes use the same inbox gate and session checkpoint reply. */
 export function quiesceClaudeSession(agent: MeshAgent, session: HeldSession, busy?: string, background?: ClaudeBackground): QuiesceReply {
@@ -136,13 +147,13 @@ function sleepAnswer(agent: MeshAgent, session: HeldSession, busy?: string, back
     const refused = refusal(agent, busy) ?? (background && BACKGROUND_WORK[background]);
     if (refused) return { ok: false, reason: refused };
   }
-  let held: { id: string; transcript?: string };
+  let held: ClaudeHeldSession;
   try {
     held = typeof session === "function" ? session() : session;
     const file = held.transcript === undefined ? undefined : lstatSync(held.transcript, { throwIfNoEntry: false });
-    if (!file?.isFile() || file.size === 0) held = { id: held.id };
+    if (!file?.isFile() || file.size === 0) held = { id: held.id, unused: held.unused };
   } catch (error) { return { ok: false, reason: error instanceof ClaudeSessionOutOfReach ? error.message : FILE_UNAVAILABLE }; }
-  return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : {}) };
+  return { ok: true, sessionId: held.id, ...(held.transcript !== undefined ? { sessionFile: held.transcript } : held.unused ? { unused: true } : {}) };
 }
 
 /** The main session a SessionStart names, when its transcript path is that session's own file. */

@@ -8,6 +8,8 @@ export interface ClaudeHandoffState {
   readonly turnOpen: boolean;
   /** Absent from an earlier worker. */
   readonly background?: ClaudeBackground;
+  /** Absent from an earlier worker. */
+  readonly unused?: boolean;
   readonly lastDelivery: { count: number; event: string } | undefined;
   readonly negotiated: ClaudeNegotiatedCapabilities;
 }

@@ -49,6 +49,7 @@ import { quiesceClaudeSession, unquiesceClaudeSession } from "../src/session-gat
 const require = createRequire(import.meta.url);
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const SESSION = "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+const UNUSED = "2b7d9e10-3c4f-4a5b-8d6e-7f8091a2b3c4";
 
 async function child(): Promise<void> {
   const { check, finish } = createSuite();
@@ -379,11 +380,26 @@ async function child(): Promise<void> {
     const beforeStart = await call({ op: "session" });
     check("3d before SessionStart, the seat names no session", beforeStart.ok === false, beforeStart);
     await hook({ hook_event_name: "SessionStart", source: "startup" });
+    const check3 = async () => (await call({ op: "session" })).sleep as Record<string, unknown> | undefined;
+    // The transcript file stands from the cells above. A path with no file is what Claude names before the first turn.
+    const before = { session_id: UNUSED, transcript_path: transcript.replace(SESSION, UNUSED) };
+    const resumedEmpty = async (source: string) => { await hook({ hook_event_name: "SessionStart", source, ...before }); return check3(); };
+    const reopened = await resumedEmpty("resume");
+    check("3p a reopened session without its file is not called unused", reopened?.ok === true && reopened.sessionId === UNUSED && !("unused" in reopened) && !("sessionFile" in reopened), reopened);
+    await hook({ hook_event_name: "SessionStart", source: "startup" });
+    const cleared = await resumedEmpty("clear");
+    check("3q a session that began empty is called unused until its first turn", cleared?.ok === true && cleared.sessionId === UNUSED && cleared.unused === true, cleared);
+    await hook({ hook_event_name: "UserPromptSubmit", prompt: "first", ...before });
+    await hook({ hook_event_name: "Stop", ...before });
+    const had = await check3();
+    check("3r and not after it, also when its file is missing", had?.ok === true && had.sessionId === UNUSED && !("unused" in had) && !("sessionFile" in had), had);
+    await hook({ hook_event_name: "SessionStart", source: "startup" });
+    const withFile = await check3();
+    check("3s a session whose file stands names the file", withFile?.ok === true && withFile.sessionFile === transcript && !("unused" in withFile), withFile);
     await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" });
     const busy = await call({ op: "quiesce" });
     // Without a handler the control server refuses every quiesce as unsupported; this cell needs the turn's own reason.
     check("3a quiesce during a turn refuses for the turn, not as unsupported", busy.ok === false && typeof busy.reason === "string" && !/not supported/.test(busy.reason), busy);
-    const check3 = async () => (await call({ op: "session" })).sleep as Record<string, unknown> | undefined;
     const inTurn = await check3();
     check("3e the session reply says during a turn what quiesce says", inTurn?.ok === false && inTurn.reason === busy.reason, { inTurn, busy });
     await hook({ hook_event_name: "Stop" });
