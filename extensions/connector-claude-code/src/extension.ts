@@ -24,6 +24,7 @@ import { readClaudeSavedSessionProfile, stoppedClaudeRevision } from "./saved-se
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
 import { buildStructuredLaunch, claudeNeedsFullAccess, claudeSeatMode, claudeSeatModes, firstRunStructured, PERMISSION_MODE_ID } from "./structured-launch.js";
 import { applyPin } from "./session-state.js";
+import { launchedMode, withKeptPermission } from "./kept-permission.js";
 import { managedReopenArgs, reopenArgs } from "./session-reopen.js";
 
 export { CLAUDE_PROVIDER_KEYS };
@@ -230,12 +231,12 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   fixedOptions: [PERMISSION_MODE_ID],
   needsFullAccess: claudeNeedsFullAccess,
   chooseClaudeSeatMode: opts => firstRunStructured(opts) ? "first-run-structured" : undefined,
-  buildLaunch: (opts) => buildClaudeLaunch(opts, false),
+  buildLaunch: (opts) => buildClaudeLaunch(withKeptPermission(opts), false),
   buildManagedLaunch(opts) {
     const saved = opts.resumeFromHandle === true && !opts.validateOnly && opts.resumeSource !== undefined &&
       (/^[a-f0-9]{64}$/.test(opts.resumeSource.store) || isReceivedClaudeSession(opts.resumeSource));
     const reopen = opts.reopenSession !== undefined || opts.continueSession !== undefined;
-    return saved || reopen ? buildClaudeLaunch(opts, true) : this.buildLaunch(opts);
+    return saved || reopen ? buildClaudeLaunch(withKeptPermission(opts), true) : this.buildLaunch(opts);
   },
 };
 
@@ -472,7 +473,7 @@ function finishClaudeLaunch(state: {
       // Publish only after launch setup has succeeded. Reopen the already-created native copy.
       const finish = (fork?: { path: string; ref: string }): LaunchSpec => {
         const nativePath = fork?.path ?? retainedPath;
-        const pin = applyPin(opts, nativePath, env);
+        const pin = applyPin(opts, launchedMode(opts), nativePath, env);
         args.push(...pin.args);
 
         return {

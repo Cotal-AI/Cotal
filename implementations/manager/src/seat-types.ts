@@ -1,6 +1,6 @@
 import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentHandle } from "./runtime/index.js";
-import type { ContinuityAssignment } from "./launch.js";
+import type { ClaudePermissionMode, ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
 import type { StartFailureCause } from "./start-failure.js";
 import type { OnceStopper } from "./turn-relay.js";
@@ -184,6 +184,9 @@ export interface ManagedLaunch {
   seatMode?: NonNullable<import("@cotal-ai/core").LaunchSpec["claudeSeatMode"]>;
   /** Other imperative option values are opaque and may be secrets. */
   unresolvedLaunchOptionKeys?: string[];
+  /** The permission mode this Claude Code seat was started in. Its record lists the file that names it
+   *  (claude-permission-mode.ts). */
+  claudePermissionMode?: ClaudePermissionMode;
 }
 
 export interface ManagedAgent {

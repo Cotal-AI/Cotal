@@ -102,15 +102,22 @@ export function claudeNeedsFullAccess(opts: FullAccessLaunch, platform: NodeJS.P
   return opts.launchOptions?.[PERMISSION_MODE_ID] === FULL_ACCESS_MODE && claudeSeatMode(opts, platform) === "structured";
 }
 
+/** The permission mode a structured launch names, or the one it starts in when it names none, and whether nobody chose it. */
+export function structuredStartMode(opts: LaunchOpts): { mode: string; unchosen: boolean } {
+  const named = opts.launchOptions?.[PERMISSION_MODE_ID];
+  // A managed terminal seat starts in Auto, so a seat that is structured only because of its system does too.
+  const unchosen = named === undefined && !opts.askPermissions && (opts.launchOptions?.["seat-mode"] === undefined || opts.claudeSeatMode === "first-run-structured");
+  return { mode: named === undefined ? unchosen ? "auto" : "default" : String(named), unchosen };
+}
+
 function permission(opts: LaunchOpts): Pick<StructuredLaunchPlan, "permissionMode" | "permissionFallback"> {
   const named = opts.launchOptions?.[PERMISSION_MODE_ID];
   if (opts.askPermissions && named !== undefined) throw new Error("Use askPermissions or a structured Claude Code permission-mode, not both.");
   if (named === FULL_ACCESS_MODE && opts.fullAccess !== true) {
     throw new Error("This computer hasn't allowed Full access for this launch, and the seat has no terminal where Claude Code could ask. Choose Auto, Ask or Auto-approve edits.");
   }
-  // A managed terminal seat starts in Auto, so a seat that is structured only because of its system does too.
-  const unchosen = named === undefined && !opts.askPermissions && (opts.launchOptions?.["seat-mode"] === undefined || opts.claudeSeatMode === "first-run-structured");
-  const value = readMode(named ?? (unchosen ? "auto" : "default"));
+  const { mode, unchosen } = structuredStartMode(opts);
+  const value = readMode(mode);
   const modes = STRUCTURED_PERMISSION_MODES.join(", ");
   if (!value) throw new Error(`Structured Claude Code starts in one of these permission modes: ${modes}.`);
   const fixed = opts.fixedOptions?.[PERMISSION_MODE_ID];
@@ -217,7 +224,7 @@ function materializeStructuredLaunch(opts: LaunchOpts, controller: string, env: 
   const artifacts: string[] = [];
   try {
     const control = controlEndpoint(opts.space, opts.name, artifacts);
-    const pin = pinSession(opts, plan.sessionId);
+    const pin = pinSession(opts, plan.permissionMode, plan.sessionId);
     plan.args.push(...pin.args);
     const agentFile = opts.configPath && resolve(opts.configPath);
     const persona = agentFile ? loadAgentFile(agentFile).persona : undefined;

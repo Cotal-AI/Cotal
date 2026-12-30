@@ -329,6 +329,14 @@ The agent's owner can answer each tool permission from another session while Cla
 See [Tool permissions](claude-connector-reference.mdx#tool-permissions).
 Native `--opt` values carry host-launch authority. See [Launch agents](launch-agents.mdx#set-launch-options).
 
+An agent that Cotal starts again, with `cotal wake`, after a crash or under another Manager, starts in
+the mode of its launch. If you changed it to a mode that asks more, it starts in that one. If Cotal
+can't read which mode it was last in, it starts in `default`, and the Manager's log says so.
+Where the launcher's policy leaves that mode out, it starts in the next allowed one that asks more, or
+else in the allowed one that asks most. If the policy allows only Auto, that is Auto.
+If you changed the mode in its terminal just before it stopped, it may start in the earlier one.
+See [The mode after a stop](claude-connector-reference.mdx#permissions-after-a-stop).
+
 In a mode that asks, a managed terminal agent still answers you. It uses these Cotal tools without a prompt:
 
 - **Read:** `cotal_inbox`, `cotal_roster`, `cotal_overview`, `cotal_orientation`, `cotal_docs`, `cotal_channels`, `cotal_channel_info`, `cotal_personas`, `cotal_endpoints`, `cotal_describe`, `cotal_connection_status`

@@ -49,6 +49,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
 - **Tool permissions.** Managed terminal launches use `--permission-mode auto` unless you pass
   `permission-mode` or `dangerously-skip-permissions`. Claude checks actions in Auto. A foreground
   launch keeps Claude's own mode. For normal prompts, pass `--opt permission-mode=default`.
+  An agent that is started again keeps its mode: see [The mode after a stop](#permissions-after-a-stop).
   The owner can answer [tool permissions](#tool-permissions) from another session.
   Cotal never accepts Full access in Claude Code or changes your personal Auto preference for you.
   A session without a terminal can't ask you, so this computer's
@@ -938,6 +939,39 @@ no decision before it reads the control endpoint, and the connector warns once a
 endpoint itself is still served for the agent's commands, so the seat's presence still carries
 `prompts`, with `open` at 0. A structured seat, the default there, serves them through its own prompt
 path.
+
+### The mode after a stop [#permissions-after-a-stop]
+
+An agent that Cotal starts again comes back in the mode of its first launch or in the one it was last
+in, whichever asks more. From the one that asks for most, the order is `default`,
+`acceptEdits`, `auto`, `bypassPermissions`. `plan` and any mode Cotal doesn't know count as `default`.
+A new agent that takes a copy of the conversation starts in its own launch's mode.
+
+The Manager's record of an agent names the `permission-mode` of its launch by listing the file
+`.cotal/run/inline/<lifecycle-uid>.claude-permission-mode.<mode>`, which goes with the agent. What is in
+that file, or lies beside it, changes nothing. Without the file the agent isn't started again. Cotal keeps
+the four modes above. An agent launched with another one, or with any other `--opt` beside it except
+`seat-mode=structured`, can't be put to sleep and isn't kept after a crash. The refusal names those
+options.
+
+An agent launched with a mode can be started again after `cotal sleep`, after a crash, after a restart of
+its computer and under a Manager that took it over. `cotal down --preserve-state` still refuses while it
+runs.
+
+The connector records the last mode beside the conversation's ID, in
+`.cotal/claude-sessions/<name>-<lifecycle-uid>.json`. For an agent in its terminal it does so with each
+hook of a turn, so a change right before the agent stops can be missed. For a structured session it
+records each change as it is made. An agent whose Auto was paused when it stopped may come back in
+`default`.
+
+Through these two files an agent can't get above the mode of its launch. It can undo a mode that you
+lowered, because the files belong to the user the agent runs as. So does the Manager's record, so this is
+no protection from an agent that rewrites Cotal's own records. One that runs shell commands without
+asking can. So can one in `acceptEdits` whose working folder holds the `.cotal` folder, because Claude
+Code lets it change files there without asking. In `default` an agent needs your yes.
+
+A structured session launched with Full access starts again only where this computer still allows that,
+even if you lowered its mode since.
 
 ### A linked conversation's permissions [#linked-permissions]
 
