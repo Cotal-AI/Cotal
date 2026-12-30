@@ -64,6 +64,10 @@ export const jcodeConnector: Connector = {
       darwin: { script: "https://jcode.sh/install", shell: "bash", binDir: "~/.local/bin" },
       linux: { script: "https://jcode.sh/install", shell: "bash", binDir: "~/.local/bin" },
     },
+    update: { darwin: { kind: "installer" }, linux: { kind: "installer" } },
+    // The folder around `builds` holds the person's settings and sessions. On macOS the installer also adds a helper
+    // outside these two, so no removal is declared there.
+    remove: { linux: { kind: "paths", paths: ["~/.local/bin/jcode", "~/.jcode/builds"] } },
   },
   unmanagedOn: { win32: "never" },
   launchUnavailable: () => process.platform === "win32" ? ON_WINDOWS : undefined,

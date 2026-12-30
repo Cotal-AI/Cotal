@@ -19,7 +19,7 @@ const receipt = agentAppReceiptFile(paths, "fixture");
 const app = { name: "fixture", requires: ["fixture"], install: { title: "Fixture", maker: "Fixture", installers: {}, remove: {
   win32: { kind: "paths", paths: ["%USERPROFILE%\\first.exe", "%USERPROFILE%\\second.exe", "%USERPROFILE%\\bin"] } as const,
 } } };
-const host = { paths, path: "", fresh: async () => existsSync(first) ? { state: "installed", version: "1.0.0" } : { state: "missing" },
+const host = { paths, path: "", program: first, fresh: async () => existsSync(first) ? { state: "installed", version: "1.0.0" } : { state: "missing" },
   runningAgents: async () => 0, run: async () => assert.fail("no maker command"), rerunInstaller: async () => assert.fail("no installer") };
 
 const stillOpen = { outcome: "failed", message: "Fixture is still open. Close it, then try again. Nothing was removed." };
@@ -61,7 +61,7 @@ try {
   writeFileSync(open, "installed");
   writeFileSync(sibling, "installed");
   const folderApp = { ...app, install: { ...app.install, remove: { win32: { kind: "paths", paths: ["%USERPROFILE%\\directory"] } as const } } };
-  const folderHost = { ...host, fresh: async () => existsSync(directory) ? { state: "installed", version: "1.0.0" } : { state: "missing" } };
+  const folderHost = { ...host, program: open, fresh: async () => existsSync(directory) ? { state: "installed", version: "1.0.0" } : { state: "missing" } };
   recordAgentAppInstall(paths, "fixture", "1.0.0");
   await whileOpen(open, async () => {
     await assert.rejects(maintainAgentApp(folderApp, "remove", folderHost), stillOpen);
@@ -148,6 +148,20 @@ try {
   assert.equal((await maintainAgentApp(claude, "remove", claudeHost)).state, "missing");
   assert.ok(!existsSync(claudeProgram) && !existsSync(versions));
   assert.deepEqual([readdirSync(around).sort(), kept.map(file => readFileSync(file, "utf8"))], [[".credentials.json", "settings.json"], ["keep", "keep"]], "what lies beside the versions stays, and nothing else is left");
+  // pi as its installer leaves it: four files beside others in one folder, and the versions beside the person's settings.
+  const agent = join(root, ".pi", "agent"), piFiles = ["pi", "pi.cmd", "pi.ps1", "pi-launcher.js"], piProgram = join(agent, "bin", "pi.cmd"), piKept = [join(agent, "settings.json"), join(agent, "bin", "fd.exe")];
+  const pi = { ...app, name: "pi", requires: ["pi"], install: { ...app.install, title: "pi", remove: { win32: {
+    kind: "paths", paths: [...piFiles.map(file => `%USERPROFILE%\\.pi\\agent\\bin\\${file}`), "%USERPROFILE%\\.pi\\agent\\install"],
+  } as const } } };
+  const piHost = { ...host, program: piProgram.toUpperCase(), fresh: async () => existsSync(piProgram) ? { state: "installed", version: "1.0.0" } : { state: "missing" } };
+  mkdirSync(join(agent, "bin"), { recursive: true }); mkdirSync(join(agent, "install", "releases", "1.0.0"), { recursive: true });
+  for (const file of [...piFiles.map(name => join(agent, "bin", name)), join(agent, "install", "current-version")]) writeFileSync(file, "installed");
+  for (const file of piKept) writeFileSync(file, "keep");
+  recordAgentAppInstall(paths, "pi", "1.0.0");
+  assert.equal(maintenanceOffers(pi, paths, "1.0.0", first).remove, undefined, "a pi elsewhere on PATH is not this installation");
+  assert.equal((await maintainAgentApp(pi, "remove", piHost)).state, "missing");
+  assert.deepEqual([readdirSync(agent).sort(), readdirSync(join(agent, "bin"))], [["bin", "settings.json"], ["fd.exe"]], "only pi's own files go");
+  console.log("Windows agent app removal: pi beside other files passed");
   console.log("Windows agent app removal: Claude Code beside other files, a refused deletion and read-only files passed");
   console.log("Windows agent app removal: a folder that a scanner reads for a moment, and for longer, passed");
   console.log("Windows agent app removal: held files, directory, junction, alternate Codex and running Codex controls passed");

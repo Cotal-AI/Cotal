@@ -61,6 +61,12 @@ assert.deepEqual(official.find(connector => connector.name === "claude")?.instal
   linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude/versions"] },
   win32: { kind: "paths", paths: ["%USERPROFILE%\\.local\\bin\\claude.exe", "%USERPROFILE%\\.local\\share\\claude\\versions"] },
 }); checks++;
+// The folder around pi's program holds the person's sign-in, settings and sessions, and so does the one around Jcode's builds.
+const piRemoval = { kind: "paths", paths: ["~/.pi/agent/bin/pi", "~/.pi/agent/install"] };
+assert.deepEqual(official.find(connector => connector.name === "pi")?.install?.remove, { darwin: piRemoval, linux: piRemoval, win32: { kind: "paths", paths: [
+  "%USERPROFILE%\\.pi\\agent\\bin\\pi", "%USERPROFILE%\\.pi\\agent\\bin\\pi.cmd", "%USERPROFILE%\\.pi\\agent\\bin\\pi.ps1", "%USERPROFILE%\\.pi\\agent\\bin\\pi-launcher.js", "%USERPROFILE%\\.pi\\agent\\install",
+] } }); checks++;
+assert.deepEqual(official.find(connector => connector.name === "jcode")?.install?.remove, { linux: { kind: "paths", paths: ["~/.local/bin/jcode", "~/.jcode/builds"] } }); checks++;
 assert.deepEqual(official.map(connector => connector.name).sort(), ["claude", "codex", "hermes", "jcode", "opencode", "pi"]); checks++;
 for (const connector of official) {
   const cached = cacheConnector(connector).install!;
@@ -69,7 +75,7 @@ for (const connector of official) {
   if (["claude", "codex"].includes(connector.name)) {
     for (const os of ["darwin", "linux", "win32"] as const) assert.equal(cached.remove?.[os]?.kind, "paths");
     checks++;
-  } else if (["hermes", "pi", "jcode"].includes(connector.name)) {
+  } else if (connector.name === "hermes") {
     assert.equal(cached.remove, undefined); checks++;
   }
 }
