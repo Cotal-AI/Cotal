@@ -174,7 +174,10 @@ async function enumerateLiveAclRows(
  * list of the committed grant and throws when the grant is gone, retiring or of another lifecycle. The
  * record then gets only what `allowSubscribe` and that list share, and the list is read after the
  * record this write replaces, so a delayed call never writes back a channel that
- * {@link narrowGrantedReads} took away. Where there is no record, a closed one (`[]`) is written first
+ * {@link narrowGrantedReads} took away. The ceiling of an existing record is then kept, and what this
+ * call writes is added to it: it holds what any start of this lifecycle was given, so
+ * {@link restoreGrantedReads} can give a channel back after a repeated start. No reader opens a channel
+ * on the ceiling alone. Where there is no record, a closed one (`[]`) is written first
  * and then replaced, so the list never comes from a read that an edit without a record to narrow could
  * have missed. A call that stops in between leaves the agent closed. `pluginChannelsEnabled` then also
  * says what the two lists share ({@link intersectReadLists}).
@@ -242,8 +245,13 @@ async function writeAcl(
     // Ceiling is writable ONLY by create and by reissueAcl (provision/remint). Plain commitAcl
     // MUST NOT raise it. Legacy rows missing the field treat their then-current allowSubscribe
     // as the ceiling.
+    const first = cur?.record.issuedAllowSubscribe ?? cur?.record.allowSubscribe;
     let issued: string[];
-    if (opts.reissue || !cur) {
+    if (current && isNameList(first)) {
+      // A repeated start of the same lifecycle: an edit in between cut `allowSubscribe` alone, and a
+      // later one may give the channel back.
+      issued = [...first, ...allow.filter((a) => !patternInAllow(first, a, opts.pluginChannelsEnabled))];
+    } else if (opts.reissue || !cur) {
       issued = [...allow];
     } else {
       issued = [...(cur.record.issuedAllowSubscribe ?? cur.record.allowSubscribe)];
