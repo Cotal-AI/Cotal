@@ -1,5 +1,5 @@
 import {
-  EpEnvelopeError, assertCommandToken, assertDerivedOwnerToken, assertLifecycleToken, assertBoundedOwner,
+  EpEnvelopeError, SERVICE_PROPOSAL_MAX_COMMANDS, assertCommandToken, assertDerivedOwnerToken, assertLifecycleToken, assertBoundedOwner,
   endpointToken, isAccountNkey, isContractDigest, isEpAuthzMode, parseEndpointCapabilities, parseServiceRegistrationWitness,
   type EpCapability, type EpCommandAuthority, type ServicePrincipal, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
@@ -399,7 +399,8 @@ function command(raw: unknown): void {
 }
 /** Commands of one proposal: well formed, at most 128, unique and sorted by name. */
 export function parseServiceProposalCommands(raw: unknown): Array<EpCommandAuthority & { name: string }> {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 128) badResult("a proposal carries 1 to 128 commands");
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > SERVICE_PROPOSAL_MAX_COMMANDS)
+    badResult(`a proposal carries 1 to ${SERVICE_PROPOSAL_MAX_COMMANDS} commands`);
   raw.forEach(command);
   const names = raw.map((c) => (c as Rec).name as string);
   if (names.some((n, i) => i > 0 && !(names[i - 1] < n))) badResult("commands must be unique and sorted by name");

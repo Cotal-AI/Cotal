@@ -30,7 +30,7 @@ for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "
   if (found) symlinkSync(found, join(sys, tool));
 }
 
-type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string }; signOut?: unknown }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
+type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string; remove?: boolean }; otherCopy?: boolean; signOut?: unknown }; error?: { code?: string; message?: string; outcome?: string; native?: { code?: string } } };
 /** What the app's main window sets for its own requests. */
 const WINDOW = { COTAL_DESKTOP_MAIN_WINDOW: "1" };
 function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
@@ -47,11 +47,14 @@ function fixture(name: string, more: NodeJS.ProcessEnv = {}) {
   writeFileSync(env.CURL_CALLS!, "");
   writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
   writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude/versions"\ncat > "$HOME/.local/share/claude/versions/1.0.0" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/share/claude/versions/1.0.0"\nln -sf "$HOME/.local/share/claude/versions/1.0.0" "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
+  // As OpenCode 2.6.7: its own uninstall empties the cache, leaves the program in place and still ends with 0.
+  writeFileSync(join(dir, "installers", "opencode.ai"), `set -e\nmkdir -p "$HOME/.opencode/bin" "$HOME/.opencode/agents" "$HOME/.cache/opencode"\ntouch "$HOME/.opencode/agents/mine.md"\ncat > "$HOME/.opencode/bin/opencode" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) echo 'opencode v2.6.7';;\n  uninstall) rm -rf "$HOME/.cache/opencode";;\nesac\nSTUB\nchmod +x "$HOME/.opencode/bin/opencode"\nprintf '#!/bin/sh\\nexec opencode "$@"\\n' > "$HOME/.opencode/bin/opencode2"\nchmod +x "$HOME/.opencode/bin/opencode2"\n`, { mode: 0o600 });
   const paths = daemonPaths(env, env.COTAL_HOME);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   const unitPath = join(env.XDG_CONFIG_HOME!, "systemd", "user", "cotal-daemon.service");
   mkdirSync(join(env.XDG_CONFIG_HOME!, "systemd", "user"), { recursive: true, mode: 0o700 });
-  const servicePath = `${join(env.HOME!, ".local", "bin")}:${env.PATH}`;
+  // With the folders the installers use, so that an install does not have to restart the service.
+  const servicePath = `${[".local", ".opencode"].map(folder => join(env.HOME!, folder, "bin")).join(":")}:${env.PATH}`;
   const unit = `[Service]\nEnvironment=PATH="${servicePath}"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${node}" "${cli}" daemon serve\nRestart=always\n`;
   writeFileSync(unitPath, unit, { mode: 0o600 });
   writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath,
@@ -273,6 +276,45 @@ async function installedLifecycle(): Promise<void> {
     assert.equal(existsSync(join(around, "versions")), false, "receipt-backed removal deletes the second declared path"); checks++;
     assert.deepEqual(kept.map(file => readFileSync(file, "utf8")), ["keep", "keep"], "what lies beside the versions stays"); checks++;
     assert.equal(existsSync(agentAppReceiptFile(target.paths, "claude")), false, "verified removal deletes its install receipt"); checks++;
+  } finally { await target.stop(); }
+}
+
+/** OpenCode, whose own uninstall leaves the program, and removals that another copy outlives. */
+async function openCodeRemoval(): Promise<void> {
+  const target = fixture("opencode"); await ready(target);
+  const home = (...parts: string[]) => join(target.env.HOME!, ...parts);
+  try {
+    assert.equal(last(await request(target, "agent-app-install", "opencode")).ok, true, "OpenCode installs through the real service"); checks++;
+    const removed = last(await request(target, "agent-app-remove", "opencode"));
+    assert.deepEqual([removed.ok, removed.result?.app?.state, removed.result?.otherCopy], [true, "missing", undefined], `removing OpenCode says that it is gone: ${JSON.stringify(removed)}`); checks++;
+    assert.deepEqual([home(".opencode", "bin", "opencode"), home(".opencode", "bin", "opencode2"), home(".cache", "opencode"), home(".opencode", "agents", "mine.md")].map(existsSync), [false, false, false, true],
+      "removing OpenCode deletes its program and its cache and keeps the person's own agents"); checks++;
+    await request(target, "agent-app-install", "opencode");
+    // Another copy of the same version, ahead of Cotal's own on the PATH.
+    const other = home(".local", "bin", "opencode"), receipt = agentAppReceiptFile(target.paths, "opencode"), program = readFileSync(home(".opencode", "bin", "opencode"), "utf8");
+    mkdirSync(home(".local", "bin"), { recursive: true });
+    writeFileSync(other, program, { mode: 0o700 });
+    const row = async () => (last(await request(target, "agent-apps", "opencode", { name: undefined })).result as { apps?: { name: string; version?: string; remove?: boolean }[] } | undefined)?.apps?.find(({ name }) => name === "opencode");
+    assert.equal((await row())?.remove, true, "Remove is offered while Cotal's own copy is there"); checks++;
+    chmodSync(home(".cache"), 0o500);
+    const stuck = last(await request(target, "agent-app-remove", "opencode"));
+    chmodSync(home(".cache"), 0o700);
+    assert.deepEqual([stuck.ok, stuck.error?.code, existsSync(home(".cache", "opencode")), existsSync(receipt)], [false, "OPERATION_UNKNOWN", true, true],
+      `a removal that leaves one of Cotal's own files isn't confirmed and keeps its record: ${JSON.stringify(stuck)}`); checks++;
+    const done = last(await request(target, "agent-app-remove", "opencode"));
+    assert.deepEqual([done.ok, done.result?.app?.version, done.result?.app?.remove, done.result?.otherCopy], [true, "2.6.7", undefined, true],
+      `a removal that another copy outlives is done and says that there is another copy: ${JSON.stringify(done)}`); checks++;
+    assert.deepEqual([home(".opencode", "bin", "opencode"), home(".opencode", "bin", "opencode2"), home(".cache", "opencode"), receipt].map(existsSync), [false, false, false, false],
+      "Cotal's own copy and the record of its install are gone"); checks++;
+    const left = await row();
+    assert.deepEqual([left?.version, left?.remove, readFileSync(other, "utf8")], ["2.6.7", undefined, program], `the other copy is untouched, and no removal is offered for it: ${JSON.stringify(left)}`); checks++;
+    // Another copy that says its version only while Cotal's own is there.
+    rmSync(other);
+    assert.equal(last(await request(target, "agent-app-install", "opencode")).ok, true); checks++;
+    writeFileSync(other, "#!/bin/sh\n[ -e \"$HOME/.opencode/bin/opencode\" ] && echo 'opencode v2.6.7'\n", { mode: 0o700 });
+    const silent = last(await request(target, "agent-app-remove", "opencode"));
+    assert.deepEqual([silent.ok, silent.result?.app?.version, silent.result?.otherCopy, existsSync(receipt)], [true, undefined, true, false],
+      `another copy that names no version doesn't hold the removal up: ${JSON.stringify(silent)}`); checks++;
   } finally { await target.stop(); }
 }
 
@@ -562,6 +604,7 @@ esac
 
 try {
   await installedLifecycle();
+  await openCodeRemoval();
   await signOutThroughBridge();
   await signOutWithAnotherFolder();
   await lookEndsWithItsRequest();

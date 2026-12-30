@@ -114,6 +114,8 @@ async function runCell(opts: CellOptions): Promise<void> {
     DO_NOT_TRACK: "1",
     NO_COLOR: "1",
   };
+  // The app's setup takes the login shell's PATH, and a computer's own start files can replace the one that is handed over.
+  for (const file of [".profile", ".zprofile"]) writeFileSync(join(home, file), `PATH='${env.PATH}'; export PATH\n`);
 
   const paths = daemonPaths(env, cotalHome);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -159,6 +161,8 @@ async function runCell(opts: CellOptions): Promise<void> {
   let catalogRefresh: "ok" | "failed" = "ok";
   /** What the space answers, and whether its agent host runs before setup asks for a start. */
   let spaceAnswer: Record<string, unknown> = { outcome: "ready-to-host" }, hostRuns = true;
+  /** What the agent host says beside that it answers. */
+  let hostSays: Record<string, unknown> = {};
   /** How the agent host stands when it is asked for the first time, where that differs from later. */
   let stoodBefore: Record<string, unknown> | undefined;
   /** The service started before an update, so it doesn't know the question about an agent host, though its worker is of this version. */
@@ -209,7 +213,7 @@ async function runCell(opts: CellOptions): Promise<void> {
         const connectors = opts.refreshWanted && !restarted
           ? [{ agent: "claude", state: "unavailable", reason: "claude harness needs claude on PATH" }]
           : [{ agent: "claude", state: "available" }];
-        const managers = [{ space: "alpha", state: "answering", pid: HOST_PID, instanceId: "mgr_1", connectors }];
+        const managers = [{ space: "alpha", state: "answering", pid: HOST_PID, instanceId: "mgr_1", connectors, ...hostSays }];
         if (req.op === "manager-start") hostRuns = true;
         const stood = req.op === "manager-status" ? stoodBefore : undefined;
         if (stood) stoodBefore = undefined;
@@ -369,6 +373,22 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
           ["manager-status", "space-intent", "manager-status", ...(before ? ["manager-start"] : [])], `the host was ${JSON.stringify(stood)} before`);
       }
       console.log("  ✓ an agent host that ran before is asked to look again, whatever it was doing, and one that setup started isn't");
+      // An agent host that has lost its space keeps the list of agent apps from before.
+      const connection = { state: "unreachable", reason: "the broker did not answer" }, broken = [{ agent: "claude", state: "unavailable", reason: "the manifest is damaged" }];
+      for (const [label, says, line, applications] of [
+        ["lost, with an old failure", { connection, connectors: broken }, "not checked while the space can't be reached", undefined],
+        ["lost, with an agent app", { connection }, "1 available", undefined],
+        ["connected, with the failure", { connectors: broken }, "the manifest is damaged", { outcome: "unavailable", detail: "the manifest is damaged" }],
+      ] as const) {
+        hostSays = says;
+        const done = await setupCli(dir, env, "--space", "alpha", "--json"), result = JSON.parse(done.stdout).result as { state: string; launchReady: boolean; steps: { step: string; outcome: string; detail: string }[] };
+        assert.deepEqual([done.code, result.state, result.launchReady], [0, "connection" in says ? "connecting" : "connected", false], `${label}: ${done.stdout}`);
+        assert.deepEqual(done.stderr.split(/\r?\n/).filter(one => one.startsWith("connectors: ")), [`connectors: ${line}`], `${label}: ${done.stderr}`);
+        const step = result.steps.find(one => one.step === "applications");
+        assert.deepEqual(step && { outcome: step.outcome, detail: step.detail }, applications, label);
+      }
+      hostSays = {};
+      console.log("  ✓ while the space can't be reached, setup shows no old failure of an agent app");
       // The app's Cancel, at each request that turning a space on waits for.
       for (const [at, answer, nothingOn] of [
         ["manager-status", "ok", true],

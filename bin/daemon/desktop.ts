@@ -1079,15 +1079,17 @@ async function desktopRepair(req: Extract<DesktopRequest, { op: "repair-plan" | 
   { paths, home }: ReturnType<DesktopBridgeOptions["resolveTarget"]>, emit: (frame: unknown) => void, signal: AbortSignal) {
   const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
   if (req.op === "repair-plan") {
-    const plan = await planRepair(repair);
     // A lock or a review that can't be opened costs only this question. The rest of the plan still comes.
     const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal).catch((error: unknown) => {
       if (signal.aborted) throw error;
       return undefined;
     }) : undefined;
-    if (!folder || !("digest" in folder)) return plan;
+    if (!folder || !("alone" in folder)) return planRepair(repair);
+    const found = "digest" in folder ? { ...folder.steps[0], digest: folder.digest } : folder.steps[0];
+    if (folder.alone) return { digest: folder.alone, steps: [found] };
+    const plan = await planRepair(repair);
     const steps = process.platform === "win32" ? plan.steps.filter(step => step.step !== "cotal-home") : plan.steps;
-    return { ...plan, steps: [...steps, { ...folder.steps[0], digest: folder.digest }] };
+    return { ...plan, steps: [...steps, found] };
   }
   const folder = opts.daemonHome === undefined ? await desktopFolderPermissions(req, signal) : undefined;
   if (!folder || !("repaired" in folder)) return applyRepair({ ...repair, digest: req.digest, consent: req.consent });

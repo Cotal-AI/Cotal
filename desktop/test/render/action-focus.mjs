@@ -146,4 +146,49 @@ try {
     assert.equal(taken, !pressed, pressed ? "a press on another row had ended the focus on this one" : "the group takes the focus of the row that went");
     console.log(pressed ? "ok a row that lost the focus to a press takes none along" : "control the group's heading takes the focus of the row that went");
   });
+
+  const holder = page => page.evaluate(() => {
+    const at = document.activeElement;
+    return at === document.body ? "nothing" : at.matches("h1") ? "the page's title" : at.matches("h2") ? at.textContent : at.getAttribute("aria-label") ?? `the title of ${at.closest("[data-row]")?.dataset.row}`;
+  });
+  const enter = page => page.keyboard.press("Enter");
+  // What had the focus goes together with what stood around it: the control, the part of the page that goes, and what has the focus then.
+  const gone = [
+    ["Not now on the only update", offered, page => button(page, "Not now"), enter, '[aria-label="Updates"]', "Spaces"],
+    ["the button at the top of Home", { ...scenes.find(scene => scene.name === "service-stopped").native, hold: ["start"] }, page => page.locator("#recover"), enter, "#recover", "the page's title"],
+    ["Check again on Agent apps", working, async page => {
+      await page.getByRole("button", { name: /^Agent apps/ }).click();
+      await page.evaluate(() => window.__hold("agent-apps"));
+      return page.locator("#check-apps");
+    }, enter, "#check-apps", "the page's title"],
+    ["the last agent of the computer", working, page => button(page, "Stop reviewer"), page => page.evaluate(() => window.__status({ agents: [{ space: "acme", state: "read", agents: [] }] })), "#agents", "Spaces"],
+  ];
+  // A press on an empty place in the row ends the focus there. The row changes afterwards, and doesn't take the focus back.
+  const beside = [[false, "Use lab on this computer"], [true, "nothing"]];
+  const wrong = [];
+  const holds = async (what, page, expected) => {
+    const now = await holder(page);
+    console.log(`${now === expected ? "ok " : "BAD"} ${what}: ${now} has the focus${now === expected ? "" : `, not ${expected}`}`);
+    if (now !== expected) wrong.push(what);
+  };
+  if (!baseline) {
+    for (const [what, native, find, go, part, expected] of gone) await scene(native, async page => {
+      const control = await find(page);
+      await control.focus();
+      await go(page);
+      await page.locator(part).waitFor({ state: "detached" });
+      await holds(what, page, expected);
+    });
+    for (const [pressed, expected] of beside) await scene({ ...working, status: { ...working.status, managers: [...working.status.managers, lab] } }, async page => {
+      const row = page.locator('#spaces [data-row="lab"]');
+      await row.getByRole("switch").focus();
+      if (pressed) await row.click({ position: { x: 4, y: 4 } });
+      const before = await row.innerText();
+      await page.evaluate(managers => window.__status({ managers }), [...working.status.managers, { ...lab, state: "restarting" }]);
+      await page.waitForFunction(before => document.querySelector('#spaces [data-row="lab"]').innerText !== before, before);
+      await holds(pressed ? "a press on an empty place in the row" : "control: no press", page, expected);
+    });
+    assert.deepEqual(wrong, [], "what has the focus");
+    console.log(`${gone.length + beside.length} cells about a focus that was left`);
+  }
 } finally { await close(); }

@@ -216,7 +216,7 @@ turn consumes. The seat yields through `cotal_yield` (`done`, `blocked`, or `han
 addressee), and ending its host turn yields `done` for every ordinary turn it was shown. Ending a
 host turn does not yield `done` on a turn that carries an open `ask` or `checkpoint` token, so the
 pending relay stays valid until answered or until its deadline expires. A host turn
-that its connector reports as failed, as the Claude Code, Codex and OpenCode connectors do
+that its connector reports as failed, as the Claude Code, Codex, OpenCode and Jcode connectors do
 when the model provider refuses the request, yields `blocked` instead, with the reason as the note. A
 `cotal_status` call changes presence only, including when it sets `idle`. It does not yield a turn.
 A seat that is still in another host turn when the run's turn arrives may not have been shown it. A yield
@@ -244,9 +244,10 @@ a turn under the same id. A seat yields by goal id alone, so the manager refuses
 a second caller's turn under an id it already holds. On an auth mesh the relay needs no extra grant: every spawned seat's baseline
 credential carries its own pull, yield, and caller-bound answer rows, the run driver's operator instrument carries the
 turn request and the `inspect` read that confirms a lapse, and the manager arms the deadline hold over its own serve grant and expires it
-itself once due. An accept the manager cannot finish is unwound to a failed terminal on the goal
-it bound, and a retry of that submission is refused naming the terminal rather than accepted a
-second time.
+itself once due. If acceptance fails after binding the goal, the manager tries to record a failed
+terminal. If that terminal exists, the manager refuses a retry and names it. On restart, if a
+workflow turn is still unsettled and is missing either deadline checkpoint record, the manager
+logs the reason once and leaves the goal unsettled.
 
 While a turn waits, a NATS client timeout reading its result, deadline or presence is retried
 with bounded backoff. The diagnostic names `readGoalResult`, `expired` or `presenceDeath`.

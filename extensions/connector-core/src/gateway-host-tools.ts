@@ -30,6 +30,8 @@ export interface GatewayHostTool {
   readonly title: string;
   readonly description: string;
   readonly annotations: ToolAnnotations;
+  /** The declaration's `_meta`, for what one chat app wants to know of a tool. The gateway passes it on and reads nothing in it. */
+  readonly meta?: Readonly<Record<string, unknown>>;
   /** The arguments, without `connection_id`, which the gateway adds. Any other argument is refused. */
   readonly schema: Readonly<Record<string, z.ZodType>>;
   /** Runs for a connection the caller owns and whose {@link GatewayConnection.tools} lists this tool, with arguments

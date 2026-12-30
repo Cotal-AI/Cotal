@@ -21,7 +21,8 @@ export interface MaintenanceHost {
   readonly path: string;
   run(command: readonly string[], path: string): Promise<RunResult>;
   rerunInstaller(app: MaintainedApp, path: string): Promise<RunResult>;
-  fresh(app: MaintainedApp, path: string): Promise<FreshApp>;
+  /** Read the app anew. A copy that names no version is a failed read, unless `anyVersion` asks only whether there is one. */
+  fresh(app: MaintainedApp, path: string, anyVersion?: true): Promise<FreshApp>;
   runningAgents(app: string): Promise<number | undefined>;
   /** The person stopped the change. It counts until the change itself begins; `run` and `rerunInstaller` take it from there. */
   readonly signal?: AbortSignal;
@@ -247,8 +248,17 @@ function removeDeclaredPaths(app: MaintainedApp, paths: readonly string[]): void
   }
 }
 
-/** Run one checked declaration and return only after a fresh state/version read confirms it. */
-export async function maintainAgentApp(app: MaintainedApp, operation: "update" | "remove", host: MaintenanceHost): Promise<FreshApp> {
+/** Whether every declared path is really gone. One that can't be looked at isn't. */
+function declaredPathsGone(paths: readonly string[]): boolean {
+  return paths.every(raw => {
+    try { return lstatSync(removalPath(raw), { throwIfNoEntry: false }) === undefined; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  });
+}
+
+/** Run one checked declaration and return only after a fresh state/version read confirms it.
+ *  `otherCopy` says that Cotal's own copy was removed and the app found now is another one. */
+export async function maintainAgentApp(app: MaintainedApp, operation: "update" | "remove", host: MaintenanceHost): Promise<FreshApp & { readonly otherCopy?: true }> {
   if (!system) throw unsupported(app, operation);
   const declaration = app.install?.[operation]?.[system];
   if (!declaration) throw unsupported(app, operation);
@@ -280,6 +290,15 @@ export async function maintainAgentApp(app: MaintainedApp, operation: "update" |
   // The last moment at which a stop means that nothing was changed.
   stopIfCancelled(host.signal);
   await runDeclared(app, operation, declaration, host);
+  // Nothing before the removal says which copy of OpenCode the PATH finds, so its own paths say whether Cotal's copy is gone.
+  if (operation === "remove" && app.name === "opencode" && declaration.kind === "paths") {
+    if (!declaredPathsGone(declaration.paths)) throw unknownOutcome();
+    try {
+      rmSync(agentAppReceiptFile(host.paths, app.name));
+      const left = await host.fresh(app, host.path, true);
+      return left.state === "missing" ? left : { ...left, otherCopy: true };
+    } catch { throw unknownOutcome(); }
+  }
   let fresh: FreshApp;
   try { fresh = await host.fresh(app, host.path); } catch { throw unknownOutcome(); }
   if (operation === "update" ? fresh.state === "missing" || !fresh.version : fresh.state !== "missing") throw unknownOutcome();

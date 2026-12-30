@@ -274,11 +274,12 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
   const existingNode = recordedSystemdArgv(recoveredSource)[0]!;
   const retained = isLinuxServiceNode(state, existingNode) ? existingNode : undefined;
   const rendered = render(retained);
-  if (retained && retained !== linuxServiceNodePath(state)) throw new Error("the retained service runtime does not match this Node");
   if (retained) {
     try { verifyLinuxServiceNode(state, retained); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
+      // A copy that is gone can only be made again from the Node that it was made of.
+      if ((code === "ENOENT" || code === "DIR_WRONG_MODE") && retained !== linuxServiceNodePath(state)) throw new Error("the retained service runtime does not match this Node");
       const lost = () => homeRead !== undefined && classifyHome(state, homeRead) === "lost";
       if (code === "ENOENT" && (homeRead === undefined ? recoveryHomeAbsent(state) : lost())) return rendered;
       if (code === "DIR_WRONG_MODE" && homeRead !== undefined && "dryRun" in homeRead && lost()) return rendered;
@@ -304,7 +305,7 @@ export function verifyStartingLinuxServiceNode(state: string, readRecorded: () =
 function repairLinuxServiceNode(state: string, recordedArgv?: readonly string[]): string | undefined {
   if (!recordedArgv) return linuxServiceNodePath(state);
   const recorded = recordedArgv[0];
-  return recorded && isLinuxServiceNode(state, recorded) && recorded === linuxServiceNodePath(state) ? recorded : undefined;
+  return recorded && isLinuxServiceNode(state, recorded) ? recorded : undefined;
 }
 
 export function repairServiceProgram(paths: DaemonPaths, serveArgv: (node?: string) => string[], recordedArgv?: readonly string[]): { argv: string[]; node?: string } {

@@ -159,7 +159,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
   }
   const absentFromDiscovery = action === "remove" && await refuseUnknownChannel(name!, values, target,
     values.purge && user ? "purge" : "remove");
-  if (action === "remove" && !await confirmRemoval(name!, connection.space, values, presentation)) {
+  if (action === "remove" && !await confirmRemoval(name!, connection.space, values, presentation, absentFromDiscovery)) {
     writeResult(presentation, { command: "channel", target, result: { action: "cancelled", channel: name }, noOp: true }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: ["Channel removal cancelled. Nothing was deleted."] }] }] }));
     return;
   }
@@ -394,10 +394,14 @@ function registryView(result: { action: string; name?: string; space: string; re
   ] };
 }
 
-async function confirmRemoval(name: string, space: string, values: Values, presentation: Presentation): Promise<boolean> {
+/** `absent`: the name has no saved entry and no retained messages. The purge finds out whether it still has display labels,
+ *  and doesn't look again, so it also deletes what is added to that name while the question waits. */
+async function confirmRemoval(name: string, space: string, values: Values, presentation: Presentation, absent: boolean): Promise<boolean> {
   if (values.yes) return true;
   if (presentation === "json" || !canPrompt()) throw new ConfirmationRequired(`${yesRequired("channel removal", presentation === "json")}; --purge also deletes retained history and clears display labels for that channel`, { remedy: `confirm with ${codeSpan(`cotal channel remove ${shellWord(name.startsWith("-") ? `#${name}` : name)}${targetWords(values)}${values.purge ? " --purge" : ""} --yes${presentation === "rich" ? "" : ` --${presentation}`}`)}` });
-  const question = `Remove #${name} from ${space}? ${values.purge ? "Its retained history will be deleted and its display labels cleared." : "Its retained history and display labels will be kept."} Access grants and members are unchanged.`;
+  const act = absent ? `#${name} has no saved entry and no retained messages in ${space}. Purge it anyway? This clears any display labels the name still has, and deletes any message or saved entry added in the meantime.`
+    : `Remove #${name} from ${space}? ${values.purge ? "Its retained history will be deleted and its display labels cleared." : "Its retained history and display labels will be kept."}`;
+  const question = `${act} Access grants and members are unchanged.`;
   if (presentation === "plain") return (await prompts.askLine(`${question}\n1) Cancel\n2) Remove\nChoice [1]: `))?.trim() === "2";
   const answer = await prompts.confirm({ message: question, initialValue: false });
   return !prompts.isCancel(answer) && answer;

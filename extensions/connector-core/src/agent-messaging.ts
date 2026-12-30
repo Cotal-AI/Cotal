@@ -292,14 +292,16 @@ export class AgentMessaging {
     }
   }
 
-  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> {
+  async send(text: string, channel?: string, mentions?: string[], replyTo?: string): Promise<CotalMessage> {
     await this.requireSendConnection();
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
     const access = await this.requireSendConnection();
     const target = channel ?? this.defaultSendTarget(access);
     if (target !== undefined) this.requirePostChannel(target, access);
-    const msg = await this.port.publish.multicast(text, { channel: target, mentions: clean, ...this.stamp().stamp });
+    const { stamp } = this.stamp();
+    const correlation = replyTo === undefined || replyTo === stamp.replyTo ? stamp : { replyTo };
+    const msg = await this.port.publish.multicast(text, { channel: target, mentions: clean, ...correlation });
     this.recordSentExcerpt(msg, text);
     return msg;
   }
@@ -521,7 +523,8 @@ export class AgentMessaging {
     peer?: Presence;
     recipient: { id: string; name: string };
     ack: { seq: number; duplicate: boolean };
-    /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384). */
+    /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384).
+     *  `unobserved`: presence could not be read, or the address came from the space's own records. */
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved";
   }> {
     if (opts.newConversation && opts.replyTo?.trim())
@@ -564,7 +567,8 @@ export class AgentMessaging {
       }
       throw new Error(this.noPeer(target));
     }
-    return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
+    // The status of an earlier read, or the missing row in it, says nothing about the peer now.
+    return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, failure ? "unobserved" : peer?.status ?? "unrostered", peer);
   }
 
   /** What presence shows of a picked peer once the parts are made for it, which can take a while. Refuse when it

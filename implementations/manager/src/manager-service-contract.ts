@@ -45,7 +45,7 @@ import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
 import { CHAT_RECEIVE_INPUT_SCHEMA, CHAT_RECEIVE_OUTPUT_SCHEMA, CHAT_SEND_INPUT_SCHEMA, CHAT_SEND_OUTPUT_SCHEMA } from "./session-transfer-contract.js";
 import { ADD_SKILL_PACKAGE_INPUT, ADD_SKILL_PACKAGE_OUTPUT, AGENT_SKILLS_INPUT, AGENT_SKILLS_OUTPUT, CHANGE_AGENT_SKILLS_INPUT, CHANGE_AGENT_SKILLS_OUTPUT, SKILL_PACKAGES_INPUT, SKILL_PACKAGES_OUTPUT } from "./manager-skills-contract.js";
-import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
+import { SLEEP_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, STOP_KEEP_CHAT_OUTPUT_SCHEMA, WAKE_INPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 import {
   RUN_START_INPUT_SCHEMA,
   RUN_RESUME_INPUT_SCHEMA,
@@ -947,6 +947,7 @@ const ROWS: CommandRow[] = [
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
   { name: "despawn", grantPolicy: "current-grant", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
+  { name: "stop-keep-chat", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: STOP_KEEP_CHAT_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "stopKeepChat" },
   { name: "sleep", grantPolicy: "current-grant", capability: "manager.lifecycle", input: SLEEP_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
   { name: "wake", grantPolicy: "current-grant", capability: "manager.lifecycle", input: WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
   { name: "attach", grantPolicy: "current-grant", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
@@ -1263,9 +1264,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  computers. New served commands cannot fold into 73.
  *
  *  75 = selected Manager commands check the caller's current grant; dedicated live requests use
- *  the same command contracts. */
+ *  the same command contracts.
+ *
+ *  76 = `stop-keep-chat` confirms a terminal stop and can offer a saved conversation to its owner. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 75, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 76, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1337,6 +1340,7 @@ interface ManagerServiceHandlers {
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
+  stopKeepChat(ctx: EpServeContext): unknown | Promise<unknown>;
   sleep(ctx: EpServeContext): unknown | Promise<unknown>;
   wake(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;

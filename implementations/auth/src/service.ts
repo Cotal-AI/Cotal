@@ -768,7 +768,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       return JSON.parse(new TextDecoder().decode(bytes));
     };
     const engine = await openServiceHostOperations({
-      discovery, hold: hold!, accountPublicKey: dataAccount.pub, ledgerDir: opts.dir, startup: opts.serviceEndpoints.startup,
+      discovery, hold: hold!, accountPublicKey: dataAccount.pub, dataAccount, ledgerDir: opts.dir, startup: opts.serviceEndpoints.startup,
       serving: { readContractArtifact },
       evictPrincipal: (principal) => evictPrincipal(principal),
       openEffect: async (scope) => {

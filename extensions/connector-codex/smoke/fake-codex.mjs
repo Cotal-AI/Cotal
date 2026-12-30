@@ -563,7 +563,7 @@ async function runTurn(text) {
     notify("turn/started", { threadId: THREAD, turn: { id: solo, status: "inProgress" } });
     journal({ ev: "soloTuiTurn", id: solo });
     // What the human's agent does mid-turn (#5688): peek at the DM the host will not steer into a
-    // turn it did not start, then a clearing read, which must leave that DM to the turn loop.
+    // turn it did not start, which must leave that DM to the turn loop.
     const started = Date.now();
     let peeked;
     do {
@@ -571,10 +571,36 @@ async function runTurn(text) {
       peeked = await mcpCall("cotal_inbox", { peek: true }).catch((e) => ({ error: String(e) }));
     } while (!JSON.stringify(peeked).includes("stranded-during-tui") && Date.now() - started < 2500);
     journal({ ev: "soloPeek", res: peeked });
-    journal({ ev: "soloPull", res: await mcpCall("cotal_inbox", {}).catch((e) => ({ error: String(e) })) });
     await new Promise((r) => setTimeout(r, 300));
     notify("turn/completed", { threadId: THREAD, turn: { id: solo, status: "completed" } });
     return;
+  }
+  // SOLOREAD: the human's agent peeks until all 16 posts wait, reads them plainly, and reads again.
+  // OWNREAD: the same plain read in a turn the connector started, with one post waiting.
+  if (text.includes("SOLOREAD") || text.includes("OWNREAD")) {
+    const own = text.includes("OWNREAD");
+    const read = async (args) => mcpCall("cotal_inbox", args).catch((e) => ({ error: String(e) }));
+    const solo = `turn_read_${turnSeq}`;
+    if (!own) {
+      activeTurn = undefined;
+      notify("turn/completed", { threadId: THREAD, turn: { id: turnId, status: "completed" } });
+      await new Promise((r) => setTimeout(r, 200));
+      notify("turn/started", { threadId: THREAD, turn: { id: solo, status: "inProgress" } });
+    }
+    journal({ ev: own ? "ownReadTurn" : "soloReadTurn" });
+    const started = Date.now();
+    let peeked;
+    do {
+      await new Promise((r) => setTimeout(r, 100));
+      peeked = JSON.stringify(await read({ peek: true }));
+    } while (!peeked.includes(own ? "post-in-own-turn" : "handled-post-16.") && Date.now() - started < 5000);
+    journal({ ev: own ? "ownRead" : "soloRead", res: await read({}) });
+    if (!own) {
+      journal({ ev: "soloReadAgain", res: await read({}) });
+      await new Promise((r) => setTimeout(r, 1000));
+      notify("turn/completed", { threadId: THREAD, turn: { id: solo, status: "completed" } });
+      return;
+    }
   }
   if (text.includes("FOREIGN") && !foreignUsed) {
     // A turn this host did NOT start — what the attached TUI produces when a human types. The

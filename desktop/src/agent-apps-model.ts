@@ -46,19 +46,12 @@ export function orderedApps(apps: readonly AgentApp[]): AgentApp[] {
   return [...apps].sort((a, b) => rank(a.name) - rank(b.name) || a.title.localeCompare(b.title));
 }
 
-/** OpenCode's own uninstaller can leave its program behind, so no removal is offered for Cotal's own OpenCode connector. */
-function offered(app: AgentApp): AgentApp {
-  if (app.name !== "opencode" || app.package) return app;
-  const { remove: _remove, removeAfterUpdate: _afterUpdate, ...kept } = app;
-  return kept;
-}
-
 export function parseApps(result: Record<string, unknown>): AgentApp[] {
   if (!Array.isArray(result.apps)) throw new Error("The agent app list is unsupported.");
   return result.apps.map(raw => {
     const app = raw as AgentApp;
     if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "auth-unknown", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
-    return offered(app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app);
+    return app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app;
   });
 }
 
@@ -172,15 +165,17 @@ export interface Done {
   readonly version?: string;
   /** The file that its folder was added to PATH in. */
   readonly pathAdded?: string;
+  /** Cotal's own copy was removed, and the app that is there now is another one. */
+  readonly otherCopy?: true;
   /** The space that the person's chats were set up for. */
   readonly space?: string;
 }
 
 /** What a row says for as long as the app stays what it was when the change ended. */
-export function finishedMessage(app: AgentApp, { did, pathAdded, space, version }: Done, { management, owner, usable }: { management?: AppManagement; owner?: ServiceOwner; usable?: boolean } = {}): string {
+export function finishedMessage(app: AgentApp, { did, pathAdded, otherCopy, space, version }: Done, { management, owner, usable }: { management?: AppManagement; owner?: ServiceOwner; usable?: boolean } = {}): string {
   const { title } = app, uv = usesUv(app);
   if (did === "maintenance-update") return `${title} is now at version ${version}.`;
-  if (did === "removed") return `${title} was removed from this computer.`;
+  if (did === "removed") return otherCopy ? `Cotal's copy of ${title} was removed. Another copy is still on this computer.` : `${title} was removed from this computer.`;
   // The setup's own rows say that it is there. Whether the space lets those chats in shows only in one of them.
   if (did === "chats") return `${title} is set up for your chats.${space ? ` Open a new chat to see whether it reaches ${space}.` : ""}`;
   if (did !== "signed in" && management === "other-copy" && owner) return otherCopyMessage(owner, { title, uv });

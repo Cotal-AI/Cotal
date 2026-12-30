@@ -58,7 +58,7 @@ pub mod setup_state;
 #[cfg(any(test, windows))]
 pub mod started_by;
 #[cfg(all(windows, feature = "desktop"))]
-mod setup_finish;
+pub mod setup_finish;
 #[cfg(any(test, all(windows, feature = "desktop", cotal_updater)))]
 mod setup_start;
 
@@ -1201,6 +1201,8 @@ mod tests {
         for key in [
             "COTAL_TOKEN",
             "COTAL_SPACE",
+            // Setup looks for the service's files in the person's own Cotal folder.
+            "COTAL_HOME",
             "COTAL_MANAGED_HANDOFF_FILE",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",

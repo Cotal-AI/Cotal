@@ -187,12 +187,14 @@ connector leaves that turn's inbox batch unacknowledged and opens one bounded re
 private replacement connection to the same session. The window lasts 60 seconds from the close, and
 stopping the broken private tree counts against it. A transient launch or attach failure retries
 inside that window, so a loaded host gets the same result as a fast one without creating an
-unbounded connector relaunch loop. The seat reports `waiting` while it reconnects, then redrives
+unbounded connector relaunch loop. A seat with a terminal stops it first and starts it again once the
+session is attached. The seat reports `waiting` while it reconnects, then redrives
 that unacknowledged batch only after the session attaches. Each failed replacement must be proven
 stopped before another launch. A permanent Harness refusal, including an invalid request, missing
 session, protocol mismatch, missing binary, or socket permission denial, ends the seat immediately;
 another launch cannot change it. An unprovable teardown, the recovery window expiring, or a second
-disconnect after a successful replacement also ends the seat. When a turn failed on a Harness error
+disconnect after a successful replacement also ends the seat. A turn that the second disconnect cuts
+off leaves its batch unacknowledged too, for the seat's next start. When a turn failed on a Harness error
 and no turn has succeeded since, whether the host or the TUI owned it, the connector line that ends
 the seat this way also names that error as `last turn error: <message>`, so the manager's
 `seat reaped:` line carries it without a read of the seat's private log. The connector puts that field
@@ -552,8 +554,8 @@ stored in its event write-ahead log and does not republish records already ackno
 If Jcode checkpoints its journal, the connector validates the saved session snapshot and ends the
 interrupted event observations with `RUN_ERROR`. Open tool observations end before this error; this
 does not claim that their executions completed. The seat stays up while the next journal is absent,
-including during a long tool call. The reader keeps its previous cursor until it can read the new
-journal from its beginning. It does not reconstruct missing output from the snapshot. A tool result
+including during a long tool call. The reader then stands at the beginning of the next journal and
+reads it once Jcode writes it. It does not reconstruct missing output from the snapshot. A tool result
 whose start was not observed also ends the run with `RUN_ERROR`, not an invented tool start or an
 unpaired end. Like every published run error, both carry only the fixed message `run failed`: the
 connector's codes `jcode_journal_fold` and `jcode_tool_start_missing` do not leave the seat. On restart, open tools are restored from the event WAL.
@@ -579,9 +581,11 @@ block Jcode stores it in, Anthropic's signed thinking included. When the saved r
 continue what streamed, as after a provider retry, the streamed message ends and the saved text
 publishes as a message of its own. A provider call that fails after it streamed leaves no saved
 reply, so the turn's end ends its streamed message. A turn's run ends with `RUN_FINISHED`, or with
-`RUN_ERROR` when Jcode failed the turn, whether the seat or the attached TUI started it. A failure
+`RUN_ERROR` when Jcode failed the turn, whether the seat or the attached TUI started it. A turn that
+fails before any output, as when the model provider refuses the sign-in, publishes `RUN_STARTED` and
+`RUN_ERROR` at the failure. A failure
 that Jcode reports for the terminal's session counts even if Jcode never reported the session as busy.
-A delta that arrives while a checkpoint has left no journal waits until Jcode writes the next one. A delta journaled before a checkpoint is placed
+A delta that arrives while a checkpoint has left no journal streams at once. A delta journaled before a checkpoint is placed
 before it, also when the journal Jcode writes next has the inode number of the one it replaced, as
 ext4 can give it. Tool activity arrives when Jcode persists the
 tool-use and result blocks. User prompt text is not republished onto the event channel. The launcher sets
@@ -646,7 +650,10 @@ next turn. A failed turn retains the hint for the connector's bounded retry; rec
 the channel's replay policy.
 
 A run turn rides the message that starts a Cotal-owned turn. It counts as shown once the Harness
-accepts that message, so the seat can `cotal_yield` it during the turn that carries it. A send the
+accepts that message, so the seat can `cotal_yield` it during the turn that carries it. A turn that
+fails yields `blocked`, with the sentence of its condition as the note, and the retry carries only the
+messages. The note is "The turn failed." when Jcode reported no code, such as when the turn ended with
+the connection to Jcode. A send the
 Harness never accepts leaves it unshown, and the next turn carries it again. The connector finishes
 the previous turn's terminal status write before it accepts another goal, so that earlier idle cannot
 complete a goal the next native turn is still processing.

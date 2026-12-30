@@ -240,7 +240,7 @@ export class Apps extends Store<AppsState> {
       if (chats === "not-set-up") throw new DaemonRefusal("OPERATION_FAILED", `The setup ended, but ${title} still says that it isn't set up.`);
       if (chats === "unknown") throw new DaemonRefusal("OPERATION_UNKNOWN", `The setup ran, but Cotal can't tell whether ${title} is set up for your chats now.`);
       // Only what the list says of the very thing that was done is said. Another copy of Codex says nothing about the update.
-      if (!row || (row.state === "missing") !== (done.did === "removed")) return;
+      if (!row || (row.state === "missing") !== (done.did === "removed" && !done.otherCopy)) return;
       if ((done.did === "maintenance-update" && row.version !== done.version) || (done.did === "updated" && row.selectedByUpdate !== true)) return;
       if ((done.did === "signed in" && row.state !== "signed-in") || (done.did === "chats" && chatsState(row) !== "set-up")) return;
       if (done.did === "signed in" && signInGeneration !== this.signInGeneration) return;
@@ -329,6 +329,7 @@ export class Apps extends Store<AppsState> {
         const row = this.row(answer);
         if (updating && row?.state !== "missing" && row?.version) return { did: "maintenance-update", version: row.version };
         if (!updating && row?.state === "missing") return { did: "removed" };
+        if (!updating && row && answer.otherCopy === true) return { did: "removed", otherCopy: true };
         throw new DaemonRefusal("OPERATION_UNKNOWN", `Cotal couldn't confirm the ${updating ? "update" : "removal"}. Choose Check again.`);
       });
   }

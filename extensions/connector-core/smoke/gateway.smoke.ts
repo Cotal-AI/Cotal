@@ -706,13 +706,13 @@ const observer = new CotalEndpoint({ space, servers, card: { name: "observer", k
   description: "Owns build checks.\nRoute build failures to this peer." }, channels: ["lobby", "incidents"], lifecycleUid: mintLifecycleUid() });
 observer.on("error", () => {});
 const heard: string[] = [];
-const heardOn = new Map<string, string>();
+const channelPosts = new Map<string, CotalMessage>();
 let helloPostId: string | undefined;
 observer.on("message", (m: CotalMessage, d: Delivery) => {
   const text = m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("");
   if (text === "hello-from-claude") helloPostId = m.id;
   heard.push(text);
-  if (m.channel) heardOn.set(text, m.channel);
+  if (m.channel) channelPosts.set(text, m);
   d.ack();
 });
 
@@ -945,6 +945,10 @@ try {
   check("a connection sends under its own identity", !sent.isError, sent);
   for (let i = 0; i < 30 && !heard.includes("hello-from-claude"); i++) await sleep(100);
   check("the send reached the mesh", heard.includes("hello-from-claude"), heard);
+  const plainPost = channelPosts.get("hello-from-claude");
+  assert(plainPost, "observer received the original channel post");
+  check("an unscoped channel send without replyTo carries no reply link or context id",
+    plainPost.replyTo === undefined && plainPost.contextId === undefined, plainPost);
   check("refused sends reached nothing", !heard.includes("from-unknown") && !heard.includes("from-foreign") && !heard.includes("from-anon"), heard);
   // lobby.** is no channel name. Before the refusal the endpoint rewrote it to lobby.__, which a
   // follower of lobby.> received while the receipt named #lobby.**.
@@ -973,8 +977,9 @@ try {
   check("the advertised send channel names both ways to reach a family", channelText.includes("post once to one channel it matches") && channelText.includes("cotal_channels lists the existing ones"), channelText);
   const inc = await call(a, "cotal_connect", { name: "inc_watch" });
   const incSent = await call(a, "cotal_send", { connection_id: idOf(inc), text: "default-channel-probe" });
-  for (let i = 0; i < 30 && !heardOn.has("default-channel-probe"); i++) await sleep(100);
-  check("an omitted channel uses that connection's own default", !incSent.isError && heardOn.get("default-channel-probe") === "incidents", { incSent, channel: heardOn.get("default-channel-probe") });
+  for (let i = 0; i < 30 && !channelPosts.has("default-channel-probe"); i++) await sleep(100);
+  const defaultChannel = channelPosts.get("default-channel-probe")?.channel;
+  check("an omitted channel uses that connection's own default", !incSent.isError && defaultChannel === "incidents", { incSent, channel: defaultChannel });
 
   for (let i = 0; i < 30; i++) {
     const roster = await call(a, "cotal_roster", { connection_id: id1 });
@@ -999,6 +1004,22 @@ try {
   const inbox1 = await call(a, "cotal_inbox", { connection_id: id1, peek: true });
   check("the sender's own inbox did not receive it", !inbox1.text.includes("dm-for-the-second"), inbox1);
   await checkReplyToOwnMessage(a, id1, id2, sent);
+  const replyText = "channel reply to hello-from-claude";
+  const reply = await call(a, "cotal_send", { connection_id: id2, channel: "lobby", text: replyText, replyTo: plainPost.id });
+  for (let i = 0; i < 30 && !channelPosts.has(replyText); i++) await sleep(100);
+  const deliveredReply = channelPosts.get(replyText);
+  check("another channel member receives the explicit reply link",
+    !reply.isError && deliveredReply?.replyTo === plainPost.id && reply.text.includes(`message_id: ${deliveredReply.id}`),
+    { reply, deliveredReply });
+  const emptyReplyText = "channel reply with an empty id";
+  const emptyReply = await call(a, "cotal_send", { connection_id: id2, channel: "lobby", text: emptyReplyText, replyTo: "" })
+    .catch((e: unknown) => ({ isError: true, text: String(e) }));
+  const channelHistory = await observer.channelHistory("lobby", { limit: 20 });
+  const storedReply = channelHistory.find((m) => m.id === deliveredReply?.id);
+  check("channel history keeps the explicit reply link", storedReply?.replyTo === plainPost.id, storedReply);
+  check("the tool refuses an empty replyTo before publishing",
+    emptyReply.isError && emptyReply.text.includes("replyTo must contain at least one character.") &&
+      !channelHistory.some((m) => m.parts.some((p) => p.kind === "text" && p.text === emptyReplyText)), emptyReply);
   await sleepingTools(a, id1);
 
   const card = await call(a, "cotal_orientation", { connection_id: id2 });

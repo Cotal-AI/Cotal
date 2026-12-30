@@ -29,7 +29,7 @@
 import { AuthorizationError, ProtocolError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
 import { encodeUser, type ClaimsData, type User } from "@nats-io/jwt";
 import { encode, fromPublic } from "@nats-io/nkeys";
-import { decodeNatsJwt, ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
+import { decodeNatsJwt, MAX_MINTED_JWT_BYTES, ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
 import { SESSION_TRANSFER_SIDES, armRenewal, jitteredBackoffMs, nativeNkeySigner, epRequestObservationFilter, EpEnvelopeError, admissionBucket, dialerFor, sessionsBucket, assertInboxConnId, endpointToken, epAuthBucket, epcStreamName, epfStreamName, newIdentity, recordsBucket, retirementFrontierStreams, spacePrefix, assertPoolToken, principalTags, principalKey, remoteManagerRegistrationProof, assertLifecycleToken, epcredFamilyPrefix, epgateKey, eprepairKey, GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey, recordStatusKey, BASELINE_LIFECYCLE_ENDPOINT, epCallerGrantRows, instanceOnlyManagerCapabilities, type EpCaller, type PlaneConnTuple } from "@cotal-ai/core";
 import { chatAuthorityWriteSubjects } from "./chat-session-store.js";
 import { authConnectReaderGrants, openConnectReader, type ConnectReader } from "./connect-reader.js";
@@ -658,6 +658,23 @@ export interface AuthorityRenewalProbe {
   onAttempt?: (expiresAt: number) => void;
 }
 
+/** Use the CONNECT credential encoding for both the live mint and registration preflight. */
+export function encodeAuthorityUserJwt(
+  { label, dataAccount, principal }: Pick<AuthorityClientOpts, "label" | "dataAccount" | "principal">,
+  id: string, grants: { publish: string[]; subscribe: string[] }, signer: ReturnType<typeof nativeNkeySigner>, exp?: number,
+): Promise<string> {
+  return encodeUser(label, fromPublic(id), fromPublic(dataAccount.pub),
+    { pub: { allow: grants.publish }, sub: { allow: grants.subscribe },
+      ...(principal ? { tags: principalTags(principal.owner, principal.actor) } : {}) },
+    exp === undefined ? { signer } : { signer, exp });
+}
+
+/** Return the encoded JWT's byte size only if it cannot be used for a service host effect. */
+export function oversizedServiceHostEffectJwtBytes(jwt: string): number | undefined {
+  const bytes = Buffer.byteLength(jwt, "utf8");
+  return bytes > MAX_MINTED_JWT_BYTES ? bytes : undefined;
+}
+
 export async function openAuthorityClientInternal(opts: AuthorityClientOpts, probe?: AuthorityRenewalProbe): Promise<AuthorityClient> {
   if (opts.toolResultCustody && (opts.planeCandidate || !["cotal:tool-result-snapshot", "cotal:tool-result-revocation"].includes(opts.label)))
     throw new Error("tool-result custody requires its dedicated internal reader or writer profile");
@@ -667,19 +684,15 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
   const identity = newIdentity();
   const grants = opts.grants(identity.id);
   const signer = nativeNkeySigner(new TextEncoder().encode(opts.dataAccount.signingSeed));
+  // Plane scanners and the separate custody profile require uninterrupted identities. A service
+  // host effect expires at its invocation's original deadline. Other connections renew.
   const mint = async (expiry = Math.floor(Date.now() / 1000) + (probe?.ttlSeconds ?? AUTHORITY_CLIENT_TTL_SEC)): Promise<string> =>
-    encodeUser(
-      opts.label,
-      fromPublic(identity.id),
-      fromPublic(opts.dataAccount.pub),
-      { pub: { allow: grants.publish }, sub: { allow: grants.subscribe },
-        ...(opts.principal ? { tags: principalTags(opts.principal.owner, opts.principal.actor) } : {}) },
-      // Plane scanners and the separate custody profile require uninterrupted identities. A
-      // service host effect expires at its invocation's original deadline. Every other authority
-      // connection keeps short expiry and renews before it.
-      uninterrupted ? { signer } : { signer, exp: invocation?.exp ?? expiry },
-    );
+    encodeAuthorityUserJwt(opts, identity.id, grants, signer, uninterrupted ? undefined : invocation?.exp ?? expiry);
   let currentJwt = await mint().catch((e: unknown) => { throw new AuthorityMintFailure(e instanceof Error ? e.message : String(e), { cause: e }); });
+  if (invocation) {
+    const oversized = oversizedServiceHostEffectJwtBytes(currentJwt);
+    if (oversized !== undefined) refuseServiceHostEffect(`is ${oversized} bytes, above the ${MAX_MINTED_JWT_BYTES}-byte JWT limit`);
+  }
   const renew = async (): Promise<string> => {
     if (opts.probeRenewal?.fail) throw new Error("probe-forced renewal failure");
     return probe?.expireRenewedJwt ? mint(Math.floor(Date.now() / 1000) - 1) : mint();

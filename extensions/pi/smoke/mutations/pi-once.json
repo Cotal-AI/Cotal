@@ -51,7 +51,7 @@
     {
       "name": "M4 the continuation resends a held batch without retaking the permit",
       "file": "extensions/pi/src/driver.ts",
-      "find": "    if (batch.turnIds && !this.mesh.claimTurns(batch.turnIds)) return;\n",
+      "find": "    if (!batch.confirmed && batch.turnIds && !this.mesh.claimTurns(batch.turnIds)) return;\n",
       "replace": "",
       "expectRed": "the automatic continuation does not send the batch again"
     },

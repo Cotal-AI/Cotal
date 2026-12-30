@@ -118,6 +118,18 @@ async function keptUpload(view: SkillsView) {
   assert.deepEqual(successful(await view.ask("add-skill-package", { ...mine, files: mine.files.slice(1) })), { state: "stored", have: 3 });
 }
 
+/** A stored package that was damaged is left out, the others stay in the list, and the Manager's log names it. */
+async function damagedCopy(view: SkillsView, log: () => string) {
+  const pkg = buildPackage("damaged-copy");
+  assert.equal(successful(await view.ask("add-skill-package", pkg)).state, "stored");
+  const stored = storedPackageDir({ package: pkg.name, version: pkg.version, checksum: pkg.checksum });
+  rmSync(join(stored, "plugin.json"));
+  const names = successful(await view.ask("skill-packages")).packages.map(({ name }: { name: string }) => name);
+  assert.ok(names.includes("coding-skills") && !names.includes(pkg.name), names.join(", "));
+  await until(() => log().includes(`${stored} is not a skill package Cotal can use`) ? true : undefined, "the damaged package in the log");
+  console.log("catalog: a damaged package is left out and named in the log");
+}
+
 async function pageCases(view: SkillsView, another: SkillsView) {
   const stage = join(home.root, "import");
   for (let i = 0; i < 50; i++) {
@@ -334,6 +346,7 @@ try {
   await releasedUploadSlot(await fixture.view("skills", id), "already-exists");
   await keptUpload(await fixture.view("skills", id));
   console.log("uploads: stored and already-exists both free the caller's slot");
+  await damagedCopy(await fixture.view("skills", id), manager.log);
   const uploader = await fixture.view("skills", id);
   await uploadCases(uploader);
   writeFileSync(clockSignal, "elapsed");

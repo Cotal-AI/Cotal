@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { linuxServiceNodePath, retainLinuxServiceNode, verifyLinuxServiceNode } from "../daemon/service-node.js";
+import { renderRecoveredLinuxUnit, repairServiceProgram } from "../daemon/install-service-node.js";
+import { recordedSourceIdentity } from "../daemon/install-identity.js";
+import type { DaemonPaths } from "../daemon/endpoint.js";
+import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode, verifyLinuxServiceNode } from "../daemon/service-node.js";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 
 if (process.platform !== "linux") skipSuite("private Linux service Node: Linux only");
@@ -30,5 +34,33 @@ try {
   writeFileSync(node, "wrong executable", { mode: 0o700 });
   check.throws(() => retainLinuxServiceNode(state, node), /digest changed/);
   check.equal(readFileSync(node, "utf8"), "wrong executable");
+
+  // The service was set up with an earlier Node than the one that runs these commands.
+  const earlier = join(dirname(node), `${createHash("sha256").update("an earlier Node").digest("hex")}-node`), ours = (path: string) => matchingLinuxServiceNode(state, path);
+  writeFileSync(earlier, "an earlier Node", { mode: 0o700 });
+  check.ok(ours(earlier), "the copy of an earlier Node is still Cotal's own");
+  check.ok(!ours(process.execPath), "the person's own Node is not");
+  const entry = join(state, "cotal.js"), other = join(state, "other.js"), unitPath = join(state, "cotal-daemon.service");
+  for (const file of [entry, other]) writeFileSync(file, "");
+  writeFileSync(unitPath, `ExecStart="${earlier}" "${entry}" "daemon" "serve"\n`, { mode: 0o600 });
+  const receipt = { v: 1 as const, unit: "cotal-daemon.service", unitPath, unitSha256: "", installedAt: "" }, serves = (cli: string) => (runtime = process.execPath) => [runtime, cli, "daemon", "serve"];
+  check.ok(recordedSourceIdentity(receipt, "systemd-user", serves(entry)(), ours).same, "after a Node upgrade the service is still this installation's");
+  check.ok(!recordedSourceIdentity(receipt, "systemd-user", serves(other)(), ours).same, "a service of another Cotal is not");
+  const recorded = serves(entry)(earlier);
+  check.deepEqual(repairServiceProgram({ state } as DaemonPaths, serves(entry), recorded), { argv: recorded, node: earlier }, "a newer Node finishes a repair that an earlier one began");
+  check.throws(() => repairServiceProgram({ state } as DaemonPaths, serves(other), recorded), /recorded Cotal installation/);
+  check.equal(renderRecoveredLinuxUnit(state, unitPath, copy => copy), earlier, "a lost service record comes back with the earlier copy");
+  writeFileSync(earlier, "changed since");
+  check.throws(() => ours(earlier), /digest changed/, "a copy with other content is refused");
+  check.throws(() => recordedSourceIdentity(receipt, "systemd-user", serves(entry)(), ours), /digest changed/);
+  check.throws(() => repairServiceProgram({ state } as DaemonPaths, serves(entry), recorded), /digest changed/);
+  writeFileSync(earlier, "an earlier Node");
+  chmodSync(earlier, 0o755);
+  check.throws(() => ours(earlier), /owned private executable/, "one that others may read is refused");
+  chmodSync(earlier, 0o700);
+  linkSync(earlier, join(state, "second-name"));
+  check.throws(() => ours(earlier), /owned private executable/, "one with a second name is refused");
+  rmSync(earlier);
+  check.throws(() => renderRecoveredLinuxUnit(state, unitPath, copy => copy), /does not match this Node/, "a copy that is gone isn't made from another Node");
 } finally { rmSync(state, { recursive: true, force: true }); }
 emitSentinel({ passed: counted.cells(), failed: 0 });

@@ -1,12 +1,12 @@
 import { ARTIFACTS_CAPABILITY, ARTIFACTS_READ_CAPABILITY, mayFetchArtifacts, TAGS_CAPABILITY, type CotalEndpoint } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
-import { watchOwnLiveRights, type LiveRightsResult } from "./live-rights-client.js";
+import { rightsQuestionPace, watchOwnLiveRights, type LiveRightsResult } from "./live-rights-client.js";
 import { err, type CotalToolSpec } from "./tool-specs-shared.js";
 
 // Supervisor and worker bundles can load separate connector copies for a running seat.
 const sessionCapabilities = Symbol.for("cotal.session-capabilities");
-type SessionState = { mediatedArtifacts: boolean; bearer?: readonly string[]; rights?: LiveRightsResult; ask?: boolean };
+type SessionState = { mediatedArtifacts: boolean; bearer?: readonly string[]; rights?: LiveRightsResult; tagsInGap?: boolean; ask?: boolean };
 type Session = MeshAgent & { [sessionCapabilities]?: SessionState };
 const fileWrite = "cotal_artifact_send", fileRead = "cotal_artifact_fetch";
 const spawnTools = new Set(["cotal_spawn", "cotal_persona", "cotal_personas"]);
@@ -25,6 +25,8 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
   const checkedLive = endpoint.mediatedArtifacts || agent.config.mediatedCapabilityIngress === true || agent.config.mediatedManagerIngress === true;
   // A host without live rights never answers. A session whose calls are not checked live then keeps what its sign-in grants.
   const unread = (): LiveRightsResult => checkedLive || answered ? "unavailable" : undefined;
+  // Such a session asks ever more rarely. The pause outlives the connection, because each sign-in renewal opens a new one.
+  const idlePace = rightsQuestionPace(300_000);
   const change = () => {
     onChange();
     agent.emit("capabilities-changed");
@@ -42,13 +44,14 @@ export function trackSessionCapabilities(agent: MeshAgent, endpoint: CotalEndpoi
     watching = true;
     const { signal } = active;
     let askRevision: number | undefined;
-    void watchOwnLiveRights(endpoint, signal, async (rights) => {
+    void watchOwnLiveRights(endpoint, signal, checkedLive ? rightsQuestionPace(5_000) : idlePace, async (rights) => {
       if (signal.aborted) return;
       const before = currentCapabilities(agent);
       const wasUnavailable = state.rights === "unavailable";
       if (rights && rights !== "unavailable") {
         answered = true;
         state.rights = { ...rights, scope: [...new Set(rights.scope)].sort() };
+        state.tagsInGap = rights.scope.includes(TAGS_CAPABILITY);
       } else state.rights = rights === undefined && !agent.config.mediatedManagerIngress ? undefined : unread();
       const current = currentCapabilities(agent);
       if (!sameCapabilities(before, current) || wasUnavailable !== (state.rights === "unavailable")) change();
@@ -120,9 +123,10 @@ function currentCapabilities(agent: MeshAgent, config = agent.config): readonly 
   const native = state.bearer ?? [];
   const canUse = (capability: string) => (state.mediatedArtifacts && isFileCapability(capability)) || native.includes(capability);
   if (config?.mediatedManagerIngress) return live.filter(capability => isStartCapability(capability) || canUse(capability));
-  // Sessions on native Manager routes keep the start tools their standing bearer grants, and the tags tool while no answer comes.
+  // Sessions on native Manager routes keep the start tools their standing bearer grants, and while no answer comes the tags tool,
+  // unless the last answer was without it.
   return [...live.filter(capability => !isStartCapability(capability) && canUse(capability)),
-    ...native.filter(capability => isStartCapability(capability) || (state.rights === "unavailable" && capability === TAGS_CAPABILITY))];
+    ...native.filter(capability => isStartCapability(capability) || (state.rights === "unavailable" && state.tagsInGap !== false && capability === TAGS_CAPABILITY))];
 }
 
 export function currentToolConfig(agent: MeshAgent, config: AgentConfig): AgentConfig {

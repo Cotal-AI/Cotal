@@ -142,6 +142,12 @@ export function spaceFromSegment(name: string): string | undefined {
   return spaceFromKey(name.slice(SPACE_SEGMENT_PREFIX.length));
 }
 
+/** The private folder a hosted Manager runs in, by its space's segment in the machine daemon's `home`. */
+export const daemonManagerFolder = (segment: string, home: string): string => join(home, "daemon", segment, "manager");
+
+/** The private folder a hosted Manager runs in for `space`, under the machine daemon's `home`. */
+export const daemonManagerRoot = (space: string, home: string): string => daemonManagerFolder(spaceSegment(space), home);
+
 /** The SPACE-SCOPED user-auth state dir (`<root>/.cotal/auth/space.<hex>`) — the one layout fact
  *  the workstation layer owns about user auth: the auth provider persists its material under this
  *  dir (opaque to us). A regular provider pin inside the real directory marks user-auth state.

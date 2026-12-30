@@ -18,6 +18,8 @@ A package is an [Agent Plugins](https://agent-plugins.org) folder with a `plugin
 | `cotal library remove <name[@version]>` | Remove an added package from the library. Agents using it keep their copy. |
 | `cotal library export <name[@version]> <folder>` | Write a copy under the destination folder. |
 
+`cotal library` also names a package that cannot be used, with its problems. `--json` lists those under `refused`. The other packages stay usable. An agent that asks for a package that cannot be used is refused at its start, and the refusal gives the reason.
+
 ## One agent's selection
 
 Run `cotal agent selection <agent>` on the computer that runs the agent. It shows the requested revision and the application's report, including any personal copy it still offers.

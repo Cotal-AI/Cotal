@@ -761,7 +761,7 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. If a start fails, a service you had stopped has its automatic start turned off again. A service you hadn't stopped keeps automatic start on when it was on. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, and asks first. If it can't read which agents are running, it says so and asks. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
-A confirmed stop always goes ahead. It doesn't depend on the list of agents, on an answer from the service, or on another change that is still running. A service that hasn't ended by itself after 15 seconds has its process ended. A Manager that hasn't stopped by then is ended through its service manager, once that confirms that it is the recorded one. With `--json`, `result.autostart` is `off` when automatic start is off. If it is `on` or `unknown`, the service may start again by itself, and the output says so. `result.unconfirmed` lists the spaces whose Manager wasn't confirmed gone. An update never stops a service this way.
+A confirmed stop always goes ahead. It doesn't depend on the list of agents, on an answer from the service, or on another change that is still running. It also goes ahead while other accounts can change a folder that leads to the service's file, as long as the file itself is the one Cotal recorded, and when the list of installed extensions can't be read. A service that hasn't ended by itself after 15 seconds has its process ended. A Manager that hasn't stopped by then is ended through its service manager, once that confirms that it is the recorded one. With `--json`, `result.autostart` is `off` when automatic start is off. If it is `on` or `unknown`, the service may start again by itself, and the output says so. `result.unconfirmed` lists the spaces whose Manager wasn't confirmed gone. An update never stops a service this way.
 
 After a start request, the CLI prints a status command to check readiness. If you passed `--daemon-home`, the status command keeps that home.
 
@@ -805,6 +805,8 @@ sets `LOCALAPPDATA`, the home check adds no refusal because the service may use 
 value. If the service has a `COTAL_HOME`, the PowerShell step sets the shell's `COTAL_HOME`
 to that directory. Otherwise, it uses `Remove-Item Env:COTAL_HOME` if set and assigns `LOCALAPPDATA`
 to the service's directory if it differs. Paths in these assignments are in single quotes.
+The background service of the Cotal app on Windows never gets `COTAL_HOME`. For the app's own
+`cotal`, the service's directory is therefore always `%LOCALAPPDATA%\Cotal`.
 A value that names a variable is left unknown, except for a leading `%SystemDrive%` in the profile
 path. When the service environment is unknown, the home check adds no refusal.
 On Linux without systemd, run `cotal daemon serve` under your own supervisor, such as OpenRC,
@@ -992,7 +994,9 @@ needs it, and asking changes nothing. It shows what was found and one button tha
 **Use this app**, **Start background service** or **Register again**. Where agents stop or file access changes, the button
 asks first and lists them. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
-On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it blocks agent app startup. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. Other folder problems still need to be fixed outside the app.
+On Linux, **Fix folder permissions** can remove unsafe group or other write access from one folder you own when it keeps the background service or agent apps from starting. It looks at the folder with Cotal's settings, the folder systemd reads the service from, and every folder above them up to your home folder. A folder that only your account's own private group can write is fine, which is what `mkdir` makes on Ubuntu. This button is separate from other repairs. Cotal shows which folder and who loses access, asks first, and tells you how to restore the old permissions. While the service's folder is open, the plan holds this step alone, because Cotal changes nothing about the service until it is fixed.
+
+Where there is no button, for example because two folders are open, one is a link or one belongs to another account, the app names each folder. When one command puts it right, the app shows that command. The app looks for this by itself when a sign-in, a space or another change fails with `PERMISSION_DENIED`. `cotal daemon repair`, `start` and `setup` name the folder and the command too.
 
 On Windows, **Fix folder permissions** can limit access to Cotal's own home folder and items that inherit its permissions. Other accounts lose read and write access there, except where a file or folder has its own entry. Cotal asks first, saves the old access list locally, and shows the PowerShell command to restore it. It does not check the folder's contents.
 The bridge's private `about` request with `ownership: true` reads the native service and its receipt once. The
@@ -1421,6 +1425,7 @@ The desktop app uses these same controls. Its source and native build instructio
 [desktop README](../desktop/README.md). Closing its tray UI does not stop the installed daemon.
 If desktop preferences cannot be parsed, the app keeps the original file beside `presence.json`
 with a fresh `.invalid.<number>` suffix, opens with defaults, and reports the saved file's location.
+If your account can't read them at all, the app opens with defaults too, names the folder, and saves nothing until you open it again with access.
 Recovery leaves Open at login unchanged until the person chooses that setting explicitly.
 On Windows, Open at login applies only to the current user, even when the desktop app runs as an administrator.
 Its window has three pages, **Home**, **Agent apps** and **Settings**, which open at any time. On a new computer

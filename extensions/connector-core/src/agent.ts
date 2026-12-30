@@ -1087,10 +1087,14 @@ export class MeshAgent extends EventEmitter {
   }
 
   /** The channels of a `recallAmbient` result a reader has not been warned about yet this focus
-   *  episode, marking them warned. Only a caller about to render the warning calls this; see
-   *  {@link AgentInbox.takeUnshownDropped}. */
-  takeUnshownDropped(channels: readonly string[]): string[] {
-    return this.inboxState.takeUnshownDropped(channels);
+   *  episode; see {@link AgentInbox.unshownDropped}. */
+  unshownDropped(channels: readonly string[]): string[] {
+    return this.inboxState.unshownDropped(channels);
+  }
+
+  /** The reader was warned about these channels; see {@link AgentInbox.noteDroppedShown}. */
+  noteDroppedShown(channels: readonly string[]): void {
+    this.inboxState.noteDroppedShown(channels);
   }
 
   /** The live holders of `role` on a fresh roster read, or undefined when the read failed. */
@@ -1401,7 +1405,7 @@ export class MeshAgent extends EventEmitter {
   withCorrelation<T>(correlation: Correlation, fn: () => T): T { return this.messaging.withCorrelation(correlation, fn); }
   answersQuestion(item: InboxItem): boolean { return this.messaging.answersQuestion(item); }
   private noteDirected(item: InboxItem): void { return this.messaging.noteDirected(item); }
-  async send(text: string, channel?: string, mentions?: string[]): Promise<CotalMessage> { return this.messaging.send(text, channel, mentions); }
+  async send(text: string, channel?: string, mentions?: string[], replyTo?: string): Promise<CotalMessage> { return this.messaging.send(text, channel, mentions, replyTo); }
   async sendChatParts(channel: string, text: string, parts: Part[]): Promise<number> { return this.messaging.sendChatParts(channel, text, parts); }
   async describeSendChannel(channel: string): Promise<{ known: boolean; hints: string[]; unchecked?: string }> { return this.messaging.describeSendChannel(channel); }
   async anycast(role: string, text: string): Promise<{

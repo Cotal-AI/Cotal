@@ -69,6 +69,10 @@ function messageId(threadId: string, cursor: string, messageIndex: number, partI
   return `${threadId}:${position}`;
 }
 
+/** What the seat journals when Jcode reports that a turn failed. Jcode saves nothing for a turn that
+ *  fails before its first output, so no other record tells of one. */
+export const TURN_FAILED = "turn_failed";
+
 interface JcodeMapState {
   threadId: string;
   mintRunId: () => string;
@@ -247,19 +251,19 @@ function mapMessages(s: JcodeMapState, cursor: string, record: JcodeJournalRecor
 }
 
 /** A journal line: the parts it streams, opening the turn's run at its first delta, and the end of
- *  each part Jcode abandoned. */
+ *  each part Jcode abandoned. A failed turn that has no run yet opens one, which the turn's end then
+ *  closes as failed. */
 function mapDeltas(s: JcodeMapState, line: Extract<Merged<PositionedJcodeJournalRecord>, { deltas: unknown }>): Mapped {
   const events = line.deltas.flatMap((d) => {
     s.current[d.kind] = d.key;
     return s.streams.delta(d, line.timestamp);
   });
   events.push(...s.streams.end(line.ends ?? [], line.timestamp));
-  if (events.length === 0) return null;
-  if (s.open === null) {
+  if (s.open === null && (events.length > 0 || line.records?.includes(TURN_FAILED))) {
     s.open = s.mintRunId();
     events.unshift(runStarted({ threadId: s.threadId, runId: s.open, timestamp: line.timestamp, cotal: { runIdSource: "connector" } }));
   }
-  return { runId: s.open, events };
+  return s.open === null || events.length === 0 ? null : { runId: s.open, events };
 }
 
 /** `seed` is the stream state {@link streamSeed} rebuilt for a restarted emitter. */

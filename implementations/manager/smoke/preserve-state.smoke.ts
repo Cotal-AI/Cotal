@@ -2946,6 +2946,38 @@ function timeRelease(manager: Manager): { ms: number | undefined } {
           loadSeatWriterGeneration(workspace, "restore-space", "seat") === undefined);
     }
 
+    {
+      const workspace = join(destRoot, "folder-workspace");
+      const control = join(workspace, ".cotal");
+      const marker = join(control, "maintenance-marker");
+      const attempt = "folder-cut";
+      const directory = join(seatCheckpointDir(workspace, attempt), "seat");
+      mkdirSync(control, { recursive: true });
+      writeFileSync(marker, "preserved cut\n");
+      const config = launchConfigOf(control);
+      const checkpoint = captureSeatCheckpoint(directory, { name: "seat" }, {
+        cwd: workspace, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
+        workspaceRoot: workspace, profile: { configSha256: config.configSha256 }, connector: undefined,
+      });
+      check("a workspace without a Git repository seals a folder-only checkpoint",
+        "kind" in checkpoint.repository && checkpoint.repository.kind === "none", checkpoint.repository);
+      const record = join(directory, "checkpoint.json");
+      const recordedBytes = readFileSync(record, "utf8");
+
+      let restoreError: unknown;
+      try {
+        admitAndRestoreSeatCheckpoints(workspace, "restore-space", attempt, {},
+          retainedSeatInventory("restore-space", workspace, uid, config));
+      } catch (error) { restoreError = error; }
+      const writer = loadSeatWriterGeneration(workspace, "restore-space", "seat");
+      check("a folder-only checkpoint at the workspace root restores and claims custody",
+        restoreError === undefined && writer?.generation === 1 && writer.lifecycleUid === uid, restoreError ?? writer);
+      check("a folder-only restore keeps the existing control files in place without moving the workspace",
+        existsSync(marker) && readFileSync(marker, "utf8") === "preserved cut\n" &&
+          existsSync(record) && readFileSync(record, "utf8") === recordedBytes &&
+          !existsSync(`${workspace}.incoming`) && !readdirSync(destRoot).some((entry) => entry.startsWith("folder-workspace.superseded.")));
+    }
+
     // THE INCARNATION MISMATCH, through the shipped resume helper rather than a copy of its logic.
     // A checkpoint whose lifecycle uid is not the one the retained inventory carries describes a
     // different incarnation, and the refusal has to land before the restore moves a tree and before

@@ -198,7 +198,36 @@ if (process.platform === "linux") {
   const beforeChanged = operations().length;
   const changedFile = run("stop", ["--yes"]);
   check("a changed service file refuses the stop before any step, without a step name", changedFile.status === 2 && changedFile.doc?.error !== undefined && changedFile.doc.error.cause === undefined && !operations().slice(beforeChanged).some((op) => op === "disable" || op === "stop"), { status: changedFile.status, error: changedFile.doc?.error });
+  // Other accounts can change a folder on the way to the service file. That refuses a start, and it never keeps the service running.
+  const natives = (from: number) => operations().slice(from).filter((op) => op === "enable" || op === "start" || op === "disable" || op === "stop").join(" ");
+  for (const [where, folder] of [["the config folder", config], ["the service file's own folder", unitDir]] as const) {
+    chmodSync(folder, 0o777);
+    const open = operations().length;
+    check(`a changed service file still refuses the stop while others can change ${where}`, run("stop", ["--yes"]).status === 2 && natives(open) === "", natives(open));
+    writeFileSync(unitPath, unitBytes);
+    const refused = run("start");
+    check(`a start is refused while others can change ${where}, and says which one with the command that fixes it`, refused.status === 2 && natives(open) === ""
+      && refused.doc?.error?.message?.includes(`${folder} is writable by every local account`) === true && refused.doc.error.remedy === `chmod go-w ${folder}`, { doc: refused.doc, natives: natives(open) });
+    rmSync(marker, { force: true });
+    const terminal = run("stop", ["--yes"]);
+    check(`the terminal's stop goes ahead while others can change ${where}`, terminal.status === 0 && terminal.doc?.result?.state === "stopped" && terminal.doc.result.autostart === "off" && natives(open) === "disable stop" && existsSync(marker), { doc: terminal.doc, natives: natives(open) });
+    writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
+    rmSync(marker, { force: true });
+    const window = desktop({ op: "stop", confirm: true, agents: [] });
+    check(`the app's stop goes ahead while others can change ${where}`, window.frame?.result?.state === "stopped" && natives(open) === "disable stop disable stop" && existsSync(marker), { frame: window.frame, natives: natives(open) });
+    chmodSync(folder, 0o700);
+    writeFileSync(contextFile, `${JSON.stringify({ ...settled, unitFileState: "enabled" })}\n`);
+    writeFileSync(unitPath, `${unitBytes}# changed\n`);
+  }
   writeFileSync(unitPath, unitBytes);
+  const extensions = join(config, "cotal", "extensions");
+  mkdirSync(extensions, { recursive: true, mode: 0o700 });
+  writeFileSync(join(extensions, "extensions.json"), "{", { mode: 0o600 });
+  const beforeList = operations().length;
+  const listRefused = run("start");
+  const listStopped = run("stop", ["--yes"]);
+  check("an extension list that can't be read refuses a start and not a stop", listRefused.status !== 0 && listStopped.status === 0 && listStopped.doc?.result?.state === "stopped" && natives(beforeList) === "disable stop", { start: listRefused.text, stop: listStopped.doc, natives: natives(beforeList) });
+  rmSync(join(extensions, "extensions.json"));
   writeFileSync(contextFile, `${JSON.stringify(settled)}\n`);
   check("the fixture recorded one service", saved.units?.length === 1 && saved.units[0] === unitName && saved.unitFileState === "disabled" && units.every((unit) => unit === unitName), saved);
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);

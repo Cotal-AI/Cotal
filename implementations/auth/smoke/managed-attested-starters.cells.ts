@@ -105,7 +105,7 @@ export function managedAttestedStarterCells(r: Rig): Cell[] {
         ["taken from both: the rest stays", () => { holds(both, "read", "chan.b"); holds(both, "post", "chan.a"); }],
       ]);
     } },
-    { id: "L3", label: "a record of a removal that cannot be read refuses the helper, for the current starter and for an ended one, and only while it is there", run: async () => {
+    { id: "L3", label: "a record of a removal that cannot be read refuses the helper, for the current starter and for an ended one", run: async () => {
       const current = tree(r), ended = tree(r), other = tree(r);
       const currentFile = takeFrom(current, current.child, right("read", "chan.a"));
       const readable = await signIn(grandOf(current));

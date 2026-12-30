@@ -37,9 +37,12 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   (DM, anycast, @mention) arriving during a connector-started turn is injected into that turn
   (`turn/steer`). During an externally started turn, the connector buffers the message and starts
   a delivery turn after the external turn ends. The external turn's completion cannot acknowledge
-  a connector batch it did not carry. In focus mode, an @mention's pull hint can still steer an
-  external turn; the message body stays on the inbox recall path. Ambient channel chatter waits
-  for the turn boundary so it can't derail work in flight.
+  a connector batch it did not carry. The agent can read the buffered messages during that turn: a
+  plain `cotal_inbox` returns them and clears the ones it returned, and a peek clears nothing. A
+  read that is cancelled, or still waits when that turn ends, clears nothing either. In
+  focus mode, an @mention's pull hint can still steer an external turn; the message body stays on
+  the inbox recall path. Ambient channel chatter waits for the turn boundary so it can't derail work
+  in flight.
 - **Native tools, one endpoint.** The host serves the shared `cotal_*` tools itself, on a
   bearer-authenticated loopback MCP endpoint (the token is passed by env name, so it never appears
   in the process table; see [Limits](#trust-boundaries) for what that token does and does not protect). The model calls them like any tool and they
