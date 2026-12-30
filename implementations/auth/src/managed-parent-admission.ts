@@ -20,7 +20,7 @@ function validCeiling(value: unknown): value is RunDelegation {
   }));
 }
 
-function path(dir: string, family: string, coordinates: unknown[]) {
+export function parentEvidencePath(dir: string, family: string, coordinates: unknown[]) {
   return join(dir, "parent-evidence", `${family}.${contractDigest(coordinates).slice(7)}.json`);
 }
 
@@ -38,13 +38,25 @@ function readOccurrence(file: string): ParentAdmissionEvidence | undefined {
 }
 
 export function clearGrantOccurrence(dir: string, owner: string, actor: string): void {
-  rmSync(path(dir, "grant", [owner, actor]), { force: true });
+  rmSync(parentEvidencePath(dir, "grant", [owner, actor]), { force: true });
 }
 
 /** Remove the record of a grant file that is about to be replaced or removed. It stands for that file alone, so a record
  *  that can't be removed attests nothing afterwards and must not hold up a cut or a revoke. */
 export function dropGrantOccurrence(dir: string, owner: string, actor: string): void {
   try { clearGrantOccurrence(dir, owner, actor); } catch { /* See above. */ }
+}
+
+/** Remove the start record of a local Manager's agent. It names one lifecycle, so one that can't be removed proves nothing
+ *  for the next. */
+export function dropLocalStart(dir: string, owner: string, actor: string): void {
+  try { rmSync(parentEvidencePath(dir, "start", [owner, actor]), { force: true }); } catch { /* See above. */ }
+}
+
+/** Remove what is kept beside a grant that is removed. */
+export function dropGrantRecords(dir: string, owner: string, actor: string): void {
+  dropGrantOccurrence(dir, owner, actor);
+  dropLocalStart(dir, owner, actor);
 }
 
 export function grantFileIdentity(stat: BigIntStats): string {
@@ -54,11 +66,11 @@ export function grantFileIdentity(stat: BigIntStats): string {
 export function recordGrantOccurrence(dir: string, row: GrantOccurrence, file: string): void {
   try {
     mkSecretDir(join(dir, "parent-evidence"));
-    writeSecretFileAtomic(path(dir, "grant", [row.owner, row.actor]), JSON.stringify({ ...row, file, fileIdentity: grantFileIdentity(statSync(file, { bigint: true })) }));
+    writeSecretFileAtomic(parentEvidencePath(dir, "grant", [row.owner, row.actor]), JSON.stringify({ ...row, file, fileIdentity: grantFileIdentity(statSync(file, { bigint: true })) }));
   } catch { /* The grant is already written; without its occurrence it cannot attest an edge. */ }
 }
 
-function unlessMissing<T>(read: () => T): T | undefined {
+export function unlessMissing<T>(read: () => T): T | undefined {
   try { return read(); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -70,7 +82,7 @@ function unlessMissing<T>(read: () => T): T | undefined {
  *  another lifecycle or another file: an older writer or a restored row cannot inherit the original occurrence. A record or
  *  grant file that cannot be read says neither, so it throws. */
 export function readGrantOccurrence(dir: string, caller: EpCaller, readIdentity?: string): GrantOccurrence | undefined {
-  const text = unlessMissing(() => readFileSync(path(dir, "grant", [caller.owner, caller.actor]), "utf8"));
+  const text = unlessMissing(() => readFileSync(parentEvidencePath(dir, "grant", [caller.owner, caller.actor]), "utf8"));
   if (text === undefined) return undefined;
   const { owner, actor, lifecycleUid, grantOccurrence, file, fileIdentity } = parseOccurrence(text) as GrantOccurrence & { file?: string; fileIdentity?: string };
   if (owner !== caller.owner || actor !== caller.actor || lifecycleUid !== caller.uid || !file ||
@@ -91,26 +103,26 @@ export function generationKey(caller: IssuedCaller): string {
 export function recordParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string, row: ParentAdmissionEvidence | undefined): void {
   try {
     mkSecretDir(join(dir, "parent-evidence"));
-    writeSecretFileCreateOnly(path(dir, `${kind}-seen`, [space, key]), "1");
-    if (row) writeSecretFileCreateOnly(path(dir, kind, [space, key]), JSON.stringify(row));
+    writeSecretFileCreateOnly(parentEvidencePath(dir, `${kind}-seen`, [space, key]), "1");
+    if (row) writeSecretFileCreateOnly(parentEvidencePath(dir, kind, [space, key]), JSON.stringify(row));
   } catch { /* No retry may fill an earlier admission's missing association. */ }
 }
 
 export function readParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string): ParentAdmissionEvidence | undefined {
-  return readOccurrence(path(dir, kind, [space, key]));
+  return readOccurrence(parentEvidencePath(dir, kind, [space, key]));
 }
 
 /** The root credential an issued generation was signed in with. Its evidence names only the actor grant, so a request that
  *  must prove the root reads it here. Written once, before the accepted row; a failed write fails the sign-in. */
 export function recordGenerationRoot(dir: string, space: string, caller: IssuedCaller, credentialId: string): void {
   mkSecretDir(join(dir, "parent-evidence"));
-  writeSecretFileCreateOnly(path(dir, "generation-root", [space, generationKey(caller)]), JSON.stringify({ v: 1, generation: caller.generation, credentialId }));
+  writeSecretFileCreateOnly(parentEvidencePath(dir, "generation-root", [space, generationKey(caller)]), JSON.stringify({ v: 1, generation: caller.generation, credentialId }));
 }
 
 /** Undefined when no root was recorded. A record that cannot be read or names another generation throws. */
 export function readGenerationRoot(dir: string, space: string, caller: IssuedCaller): string | undefined {
   let text: string;
-  try { text = readFileSync(path(dir, "generation-root", [space, generationKey(caller)]), "utf8"); }
+  try { text = readFileSync(parentEvidencePath(dir, "generation-root", [space, generationKey(caller)]), "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   const row = JSON.parse(text) as Record<string, unknown> | null;
   if (!row || Object.keys(row).sort().join(",") !== "credentialId,generation,v" || row.v !== 1 || row.generation !== caller.generation)

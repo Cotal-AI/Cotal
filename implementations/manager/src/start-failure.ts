@@ -1,5 +1,7 @@
 import { contractDigest, rejectionText, type AgentHandle, type GoalResultFact } from "@cotal-ai/core";
+import { EndingNote } from "@cotal-ai/seat";
 import { withTimeout } from "./manager-timeout.js";
+import { seatEndingOf, stopSeatRun } from "./seat-ending.js";
 
 /** Why an accepted agent start ended `failed`, as far as the Manager saw it. */
 export type StartFailureCause =
@@ -32,7 +34,7 @@ export function failedStartData(fact: Omit<GoalResultFact, "outcomeDigest" | "da
  *  the name with them. A process that is not proved to have ended is named in the log. */
 export async function endFailedStart(name: string, { handle, lifecycleUid }: { handle: AgentHandle; lifecycleUid: string }, ended: (handle: AgentHandle) => Promise<void>): Promise<void> {
   try {
-    handle.stop({ graceful: false });
+    stopSeatRun(handle, EndingNote.requested(seatEndingOf(handle), "failed-start"), false);
     await ended(handle);
   } catch (e) {
     console.error(`! ${name}: the process of the failed start is not proved to have ended (lifecycle ${lifecycleUid}): ${rejectionText(e)}`);

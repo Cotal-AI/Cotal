@@ -61,7 +61,7 @@ export const scopeOf = (got: Issued): string => got.ok ? `issued [${(got.token.a
 const issuedWithoutTags = (got: Issued): boolean => got.ok && !(got.token.act.scope ?? []).includes(TAGS_CAPABILITY);
 const sorted = (list: readonly string[]): string[] => [...list].sort();
 const withoutTags = (list: readonly string[]): string[] => list.filter(token => token !== TAGS_CAPABILITY);
-const LABEL_WRITES = [DISPLAY_LABEL_COMMANDS.add, DISPLAY_LABEL_COMMANDS.remove, DISPLAY_LABEL_COMMANDS.set];
+const LABEL_WRITES = [DISPLAY_LABEL_COMMANDS.add, DISPLAY_LABEL_COMMANDS.remove, DISPLAY_LABEL_COMMANDS.set, DISPLAY_LABEL_COMMANDS.claim];
 
 function allowOf(permissions: Record<string, unknown>, side: "pub" | "sub"): string[] {
   const held = permissions[side];

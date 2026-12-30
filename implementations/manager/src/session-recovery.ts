@@ -10,6 +10,8 @@ import { decideLaunchConsent, isTrustedProject, prepareSeatSkills } from "@cotal
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
+import { EndingNote } from "@cotal-ai/seat";
+import { beginSeatEnding, bindSeatEnding, observedSeatEndAt, runEnding, seatEndingOf, stopSeatRun, type EndingLaunch } from "./seat-ending.js";
 import { launchEvidence } from "./runtime/stopped-processes.js";
 import { writeSeatRecord } from "./resume.js";
 import { writeContinuityAssignment } from "./launch.js";
@@ -407,6 +409,7 @@ export class SessionRecovery {
     const stillWanted = () => this.deps.agentFor(a.name) === a && !a.terminalizing && !fenced();
     void (async () => {
       const predecessor = a.handle;
+      const firstEndAt = observedSeatEndAt(predecessor, Date.now());
       const previousControl = a.control;
       const previousStatePath = restart.sessionStatePath;
       let replacement: AgentHandle | undefined;
@@ -454,9 +457,15 @@ export class SessionRecovery {
           return;
         }
         launchingReplacement = true;
+        const ending = beginSeatEnding(this.config.workspaceRoot, this.config.space, this.managerInstanceId, a.lifecycleUid, false);
+        const endingLaunch: EndingLaunch = spec;
+        endingLaunch[runEnding] = ending;
         spec[beforeWorkScopeLaunch] = (reference, pid) => {
           replacementWork = reference;
-          if (a.keepAfterHostRestart) this.recordReplacement(a, reference, pid, continueSession, authority);
+          if (a.keepAfterHostRestart) {
+            this.recordReplacement(a, reference, pid, continueSession, authority);
+            bindSeatEnding(ending, this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
+          }
         };
         const handle = await this.deps.spawnCustodied(runtime, a.name, spec, a.launch.cwd, custody, a.agent);
         replacement = handle;
@@ -484,7 +493,8 @@ export class SessionRecovery {
           this.recordContinuity(a, continueSession);
         }
         if (this.deps.agentFor(a.name) !== a || a.terminalizing) {
-          try { handle.stop({ graceful: false }); } catch { /* terminal path owns cleanup */ }
+          const note = EndingNote.unasked(seatEndingOf(handle), "unexplained", "failed-replacement", firstEndAt);
+          try { stopSeatRun(handle, note, false); } catch { /* terminal path owns cleanup */ }
           return;
         }
         a.handle = handle;
@@ -511,7 +521,8 @@ export class SessionRecovery {
         let unconfirmedReplacement: true | undefined = launchingReplacement && !(error instanceof SpawnRefused) ? true : undefined;
         if (replacement) {
           try {
-            replacement.stop({ graceful: false });
+            const note = EndingNote.unasked(seatEndingOf(replacement), "unexplained", "failed-replacement", firstEndAt);
+            stopSeatRun(replacement, note, false);
             if (!replacement.waitForWorkExit) throw new Error("the replacement has no work exit proof");
             await withTimeout(replacement.waitForWorkExit(), RESTART_WORK_EXIT_MS, "the replacement did not prove exit");
           } catch { unconfirmedReplacement = true; }

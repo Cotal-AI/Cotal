@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { canonicalJson, retryAfterSeconds, type ConversationSelection, type ConversationSuggested } from "@cotal-ai/core";
+import { canonicalJson, checkConversationResumeGrant, retryAfterSeconds, type ConversationGrant, type ConversationSelection, type ConversationSuggested } from "@cotal-ai/core";
 import { conversationResumeToken, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import type { ConversationMaterial } from "./conversation-identity.js";
 
@@ -46,17 +46,31 @@ export function resumeToken(r: ConversationBinding & { token: string; proof: Con
 
 /** Only a lifecycle-bound answer from the pinned exchange decides the saved approval. A transport
  * error or malformed answer leaves the saved approval untouched for exact retry. */
-export async function confirmConversationResume(m: ConversationMaterial, actorToken: string): Promise<boolean> {
+export async function confirmConversationResume(m: ConversationMaterial, actorToken: string): Promise<{ grant?: ConversationGrant } | false> {
   const url = new URL(m.exchangeUrl);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/exchange`;
   url.search = "";
   const response = await fetch(url, {
     redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(15_000),
     method: "POST", headers: { "content-type": "application/json", "Cotal-Conversation-Resume": "1" },
-    body: JSON.stringify({ owner: m.owner, actor: m.actor, actorToken, conversationResume: { v: 1, lifecycleUid: m.lifecycleUid, grant: m.grant } }),
+    body: JSON.stringify({ owner: m.owner, actor: m.actor, actorToken, conversationResume: { v: 1, lifecycleUid: m.lifecycleUid, grant: m.grant }, conversationResumeGrant: true }),
   });
   const body: unknown = await response.json().catch(() => undefined);
-  if (response.status === 200 && canonicalJson(body ?? null) === canonicalJson({ v: 1, lifecycleUid: m.lifecycleUid, status: "resumed" })) return true;
+  const resumed = { v: 1, lifecycleUid: m.lifecycleUid, status: "resumed" };
+  if (response.status === 200 && body && typeof body === "object" && !Array.isArray(body)) {
+    const { grant: live, ...reply } = body as Record<string, unknown>;
+    if (canonicalJson(reply) === canonicalJson(resumed)) {
+      if (!Object.hasOwn(body, "grant")) return {};
+      try {
+        const grant = checkConversationResumeGrant(live);
+        if (grant.role === m.grant.role) {
+          const changed = (["scope", "allowSubscribe", "allowPublish"] as const).some(field =>
+            canonicalJson([...grant[field]].sort()) !== canonicalJson([...m.grant[field]].sort()));
+          return changed ? { grant } : {};
+        }
+      } catch { /* An unknown answer never proves a refusal. */ }
+    }
+  }
   if (response.status === 401 && canonicalJson(body ?? null) === canonicalJson({ v: 1, lifecycleUid: m.lifecycleUid, status: "refused" })) return false;
   const retryable = response.status === 429 || response.status >= 500;
   const seconds = response.status === 429 ? retryAfterSeconds(response.headers.get("retry-after")) : undefined;

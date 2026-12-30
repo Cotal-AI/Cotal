@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { toNodeHandler } from "better-auth/node";
@@ -47,7 +47,7 @@ const dir = userAuthStateDir(root, space);
 const store = workspaceSecretStore(root);
 const channel = "labels.shared";
 const deadlineMs = 4000;
-const commands = ["label-add", "label-remove", "label-set", "label-list", "label-list-many"];
+const commands = ["label-add", "label-remove", "label-set", "label-claim", "label-list", "label-list-many"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
 const unreadableGrant = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 const backupCase = process.env.COTAL_SMOKE_DISPLAY_LABEL_BACKUP;
@@ -138,6 +138,37 @@ async function checkEdits(alpha: Awaited<ReturnType<typeof connectAs>>, beta: Aw
     { channel: "labels.other", labelVersion: 1, status: "stored" });
   await check("other channel leaves the original version alone", alpha.call("label-list", { channel }),
     { channel, labelVersion: 4, labels: ["status:new"] });
+}
+
+async function checkClaims(alpha: Awaited<ReturnType<typeof connectAs>>, beta: Awaited<ReturnType<typeof connectAs>>) {
+  const name = "labels.claims", ROUNDS = 20;
+  const seeded = await cli("channel", "set", name, "--desc", "Claim fixture", "--plain");
+  assert.equal(seeded.code, 0, seeded.out);
+  const send = async (person: typeof alpha, command: string, tag: string) => (await person.call(command, { channel: name, tag })).reply;
+  const listed = async () => (await alpha.call("label-list", { channel: name })).reply.data as { labels: string[]; labelVersion: number };
+  const answers = [];
+  for (const [person, tag] of [[alpha, "owner:alpha"], [beta, "owner:beta"], [alpha, "owner:alpha"]] as const) answers.push((await send(person, "label-claim", tag)).data);
+  suite.check("the first person's claim is saved, the second person learns who has it, and the repeated claim changes nothing", isDeepStrictEqual(answers, [
+    { channel: name, labelVersion: 1, status: "stored" }, { channel: name, labelVersion: 1, status: "taken", held: ["owner:alpha"] },
+    { channel: name, labelVersion: 1, status: "unchanged" }]) && isDeepStrictEqual((await listed()).labels, ["owner:alpha"]), answers);
+  const rounds = async (command: string, category: string) => {
+    const replies = [];
+    for (let round = 0; round < ROUNDS; round++) {
+      const tags = [`${category}${round}:alpha`, `${category}${round}:beta`] as const;
+      replies.push({ tags, data: (await Promise.all([send(alpha, command, tags[0]), send(beta, command, tags[1])]))
+        .map(reply => reply.ok ? reply.data as { status: string; held?: string[] } : undefined) });
+    }
+    return replies;
+  };
+  const claimed = await rounds("label-claim", "claim"), after = (await listed()).labels;
+  const winners = claimed.map(({ tags, data }) => tags.find((_, i) => data[i]?.status === "stored"));
+  suite.check(`${ROUNDS} times two people claim at the same moment: one is saved, and the other is told who has it`, claimed.length === ROUNDS &&
+    claimed.every(({ data }, i) => winners[i] !== undefined && data.map(row => row?.status).sort().join() === "stored,taken" &&
+      isDeepStrictEqual(data.find(row => row?.status === "taken")?.held, [winners[i]])) &&
+    isDeepStrictEqual(after.filter(label => label.startsWith("claim")), [...winners].sort()), { claimed, after });
+  const replaced = await rounds("label-set", "set");
+  suite.check(`${ROUNDS} times two people set at the same moment: both are saved, and neither is told`, replaced.length === ROUNDS &&
+    replaced.every(({ data }) => data.every(row => row?.status === "stored")), replaced);
 }
 
 type LabelCall = ReturnType<Awaited<ReturnType<typeof connectAs>>["call"]>;
@@ -431,7 +462,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 19 : backupCase === "lost" ? 13 : backupCase ? 4 : 207;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 19 : backupCase === "lost" ? 13 : backupCase ? 4 : 213;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -474,7 +505,8 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   suite.check("signed-in built CLI lists in plain", list.code === 0 && list.out.includes(`#${channel} (label version 1)`) && /^\s*triage$/m.test(list.out), list);
   suite.check("built CLI reports a no-op in JSON", duplicate.code === 0 && /"outcome":"no-op"/.test(duplicate.out), duplicate);
   suite.check("built CLI lists in JSON", json.code === 0 && /"labels":\["triage"\]/.test(json.out), json);
-  suite.check("invalid target and bare set are usage errors", (await cli("tags", "list", "labels.*")).code === 1 && (await cli("tags", "set", channel, "triage")).code === 1);
+  suite.check("an invalid target, a bare set and a bare claim are usage errors", (await cli("tags", "list", "labels.*")).code === 1 &&
+    (await cli("tags", "set", channel, "triage")).code === 1 && (await cli("tags", "claim", channel, "triage")).code === 1);
   const first = await connectAs(alpha, a);
   const b = grant(beta, "cli", ["tags"], [">"]);
   const second = await connectAs(beta, b);
@@ -482,6 +514,7 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   const noTags = await connectAs(beta, grant(beta, "no_tags", [], [">"]));
   await checkEdits(first, second);
   await checkHistory([a, a, b, b]);
+  await checkClaims(first, second);
   await checkPrivateNamespace(first.nc);
   const purger = grant(beta, "purge_admin", ["admin"], ["elsewhere"]);
   await checkPurgerNamespace(beta, purger, () => { grant(beta, "purge_admin", [], ["elsewhere"], purger.uid); });

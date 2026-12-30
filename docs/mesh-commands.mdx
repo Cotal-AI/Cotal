@@ -7310,7 +7310,7 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 5. 7 commands.
+Cluster `ai.cotal.auth`, revision 6. 8 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
@@ -7318,6 +7318,7 @@ Cluster `ai.cotal.auth`, revision 5. 7 commands.
 | [`label-add`](#auth-label-add)               | `tags`       | ephemeral | untargeted   |
 | [`label-remove`](#auth-label-remove)         | `tags`       | ephemeral | untargeted   |
 | [`label-set`](#auth-label-set)               | `tags`       | ephemeral | untargeted   |
+| [`label-claim`](#auth-label-claim)           | `tags`       | ephemeral | untargeted   |
 | [`label-list`](#auth-label-list)             | `tags`       | ephemeral | untargeted   |
 | [`label-list-many`](#auth-label-list-many)   | `tags`       | ephemeral | untargeted   |
 | [`label-purge`](#auth-label-purge)           | `admin`      | ephemeral | untargeted   |
@@ -7662,6 +7663,118 @@ Output schema:
         "stored",
         "unchanged"
       ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-claim
+
+Registered declaration:
+
+```json
+{
+  "name": "label-claim",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:45bfd2d8be4bc13ea57fa0765552d0dee2ee99b89e244f4f4e2aef73fe1e0a81",
+  "outputDigest": "sha256:ff8d6be1372c249d5f5508dba1a8feca88b8a9b3e9893b2c63fdbb5c59af9e41"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "type": "string",
+      "maxLength": 129,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged",
+        "taken"
+      ]
+    },
+    "held": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "maxLength": 129,
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+      },
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true
+    }
+  },
+  "if": {
+    "properties": {
+      "status": {
+        "const": "taken"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "held"
+    ]
+  },
+  "else": {
+    "properties": {
+      "held": false
     }
   }
 }

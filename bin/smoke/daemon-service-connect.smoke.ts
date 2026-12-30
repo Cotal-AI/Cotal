@@ -2747,7 +2747,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
       const original = findMesh(ON)!;
       const published = await (await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as { server: string; tlsRequired?: boolean; userAuth: NonNullable<MeshEntry["userAuth"]> };
-      if (terminalProbe || managerUpdateRepro || liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
+      if (terminalProbe || process.argv.includes("--local-stop-disconnected") || managerUpdateRepro || liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
       const deliveryStore = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${ON}` });
       const composition = { injected: true } as const;
       await deliveryStore.put(deliveryCredsKey(ON, composition), await mintCreds(ctx[0]!.auth, newIdentity(), "delivery"));
@@ -5427,6 +5427,62 @@ process.stdin.once('data', () => {
                 await killAndAwaitExit(child, "SIGTERM");
                 for (const unit of readdirSync(join(root, "native")).filter(name => /^cotal-manager-.*\.service$/.test(name)))
                   try { process.kill(Number(readFileSync(join(root, "native", unit), "utf8")), "SIGKILL"); } catch { /* it has ended */ }
+                return;
+              }
+              if (process.argv.includes("--local-stop-disconnected")) {
+                const target = inventory.agents[0];
+                assert.equal(count, 1);
+                assert.equal(typeof target.lifecycleUid, "string");
+                assert.equal(findMesh(ON)?.server, brokerPathUrl);
+                assert.ok(pathSockets.size > 0 && await isReachable(brokerPathUrl));
+                cutBrokerPath();
+                try {
+                  assert.equal(await isReachable(brokerPathUrl), false);
+                  assert.ok(await isReachable(`nats://127.0.0.1:${port}`));
+                  await sleep(2500);
+                  const seatView = async () => {
+                    const s = await observed();
+                    const row = s.agents?.find((r: any) => r.space === ON);
+                    const seats = row?.agents?.filter((a: any) => a.lifecycleUid === target.lifecycleUid) ?? [];
+                    return { state: row?.state, count: seats.length, sameStart: seats[0]?.startedAt === target.startedAt,
+                      manager: s.managers?.find((r: any) => r.space === ON)?.state, running: seats[0]?.state === "running" };
+                  };
+                  if (process.argv.includes("--refresh-offline")) {
+                    const refreshed = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
+                    console.log("offline refresh", JSON.stringify({ state: refreshed.state, sameInstance: refreshed.instanceId === manager.instanceId }));
+                    assert.equal(refreshed.state, "starting");
+                    assert.equal(refreshed.instanceId, manager.instanceId);
+                    assert.equal(await isReachable(brokerPathUrl), false);
+                  }
+                  const before = await seatView();
+                  console.log("offline inventory", JSON.stringify(before));
+                  check("local inventory keeps the same running seat during broker loss", before.state === "read" && before.count === 1 && before.sameStart && before.running, before);
+                  const wrong = await exchangeDesktopRequest({ paths }, { op: "agent-stop", space: ON, lifecycleUid: "unlisted-lifecycle" });
+                  const retained = await seatView();
+                  check("offline Stop refuses another lifecycle and leaves the original running", !wrong.ok && wrong.error.code === "TARGET_NOT_FOUND" && retained.sameStart && retained.running);
+                  const request = { op: "agent-stop", space: ON, lifecycleUid: target.lifecycleUid } as const;
+                  const original = loadIdpSession(home, idpUrl);
+                  assert.ok(original?.sub);
+                  try {
+                    for (const sub of [undefined, "other-local-owner"]) {
+                      if (sub) saveIdpSession(home, idpUrl, { ...original, sub });
+                      else deleteIdpSession(home, idpUrl);
+                      const denied = await exchangeDesktopRequest({ paths }, request);
+                      const still = await seatView();
+                      check(`offline Stop refuses ${sub ? "a different" : "a missing"} owner`,
+                        !denied.ok && denied.error.code === "TARGET_UNAVAILABLE" && still.sameStart && still.running);
+                    }
+                    saveIdpSession(home, idpUrl, { ...original, expiresAt: Math.floor(Date.now() / 1000) - 60 });
+                    assert.equal(await isReachable(brokerPathUrl), false);
+                    const reply = await exchangeDesktopRequest({ paths }, request);
+                    const code = reply.ok ? "OK" : reply.error.code;
+                    console.log("offline stop", code);
+                    let after = await seatView();
+                    for (let i = 0; reply.ok && i < 20 && after.count; i++) { await sleep(250); after = await seatView(); }
+                    console.log("offline after", JSON.stringify(after));
+                    check("local Stop confirms removal while the broker is disconnected", reply.ok && after.state === "read" && after.count === 0, { code, after });
+                  } finally { saveIdpSession(home, idpUrl, original); }
+                } finally { brokerPathUp = true; }
                 return;
               }
               if (process.argv.includes("--desktop-agent-stop")) {

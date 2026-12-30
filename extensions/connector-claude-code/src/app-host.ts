@@ -80,7 +80,7 @@ async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, 
   }
 }
 
-type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
+type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string; accessChanged?: true }
   | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
@@ -417,7 +417,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (images) tools.add(TURN_IMAGES_TOOL);
       // Only a Code conversation has a folder of its own. Claude Desktop's is no project, and it is not bound.
       const files = binding && env.COTAL_WORKSPACE_ROOT ? { save: env.COTAL_WORKSPACE_ROOT, send: o.cwd } : undefined;
-      const conn: GatewayConnection = { id: randomUUID(), agent, config, tools, ...(files ? { files } : {}) };
+      const conn: GatewayConnection = { id: randomUUID(), agent, config, tools, ...(files ? { files } : {}),
+        ...(reply.accessChanged === true ? { accessChanged: true } : {}) };
       id = conn.id;
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });

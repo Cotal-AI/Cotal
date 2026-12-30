@@ -546,14 +546,14 @@ function retirePeer(peer: Peer, generations: Map<string, Generation>, retiring: 
   }
 }
 
-async function closeWorkers(retiring: Set<Peer>, generations: Map<string, Generation>, retain: () => boolean, paths: DaemonPaths, committed = false): Promise<void> {
+async function closeWorkers(retiring: Set<Peer>, generations: Map<string, Generation>, retain: () => boolean, paths: DaemonPaths, committed = false, requested?: boolean): Promise<void> {
   const retiringStops = [...retiring].map(peer => {
     peer.channel.close();
     return linuxDaemonWorkerHost.stop(peer.generation.ticket.unit, workerEnvironmentFolder(paths));
   });
   const stops = [...generations.values()].map(async generation => {
     const peer = generation.current;
-    if (peer) { await peer.calls.call("close", [retain()]).catch(() => {}); peer.channel.close(); }
+    if (peer) { await peer.calls.call("close", [retain(), requested ?? null]).catch(() => {}); peer.channel.close(); }
     await linuxDaemonWorkerHost.stop(generation.ticket.unit, workerEnvironmentFolder(paths));
   });
   if (!committed) void Promise.allSettled(retiringStops);
@@ -620,11 +620,11 @@ function ownerLifecycle(deps: {
       });
     },
     settled: () => activateTask,
-    async close(retain, committed) {
+    async close(retain, committed, requested) {
       markClosed();
       for (const generation of generations.values()) generation.failed?.(new Error("The daemon owner is stopping"));
       await getReplacement()?.catch(() => {});
-      await closeWorkers(retiring, generations, retain, opts.paths, committed);
+      await closeWorkers(retiring, generations, retain, opts.paths, committed, requested);
       for (const socket of sockets) socket.destroy();
       closeListener();
       reapUnixManagerSocket(path);

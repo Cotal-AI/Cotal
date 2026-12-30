@@ -10,7 +10,7 @@
  * Run: pnpm smoke:tool-specs-port
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { DISPLAY_LABEL_BATCH_LIMIT, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EpEnvelopeError, type DisplayLabelBatchData, type DisplayLabelEditData, type EndpointReply, type EpAttributedReply } from "@cotal-ai/core";
+import { DISPLAY_LABEL_BATCH_LIMIT, EP_UNANSWERED, EP_UNBOUND_RESPONDER, EpEnvelopeError, type DisplayLabelBatchData, type DisplayLabelClaimData, type DisplayLabelEditData, type EndpointReply, type EpAttributedReply } from "@cotal-ai/core";
 import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import type { LogicPort } from "../src/agent-port.js";
@@ -62,7 +62,7 @@ const text = (reply: unknown): string => (typeof reply === "string" ? reply : (r
 
 const tagsConfig = { ...cfg, capabilities: ["tags"] };
 const tagTool = tool("cotal_tags", tagsConfig);
-const success = (data: DisplayLabelBatchData | DisplayLabelEditData): EndpointReply => ({ v: 1, id: "reply", ok: true, data });
+const success = (data: DisplayLabelBatchData | DisplayLabelEditData | DisplayLabelClaimData): EndpointReply => ({ v: 1, id: "reply", ok: true, data });
 const failure = (error: Extract<EndpointReply, { ok: false }>["error"]): EndpointReply => ({ v: 1, id: "reply", ok: false, error });
 
 async function checkTags(name: string, input: Record<string, unknown>, answer: EndpointReply | Error | undefined,
@@ -124,13 +124,33 @@ async function tagEdits() {
   await checkTags("edit unimplemented with an unknown outcome", input, failure({ code: "unimplemented", message: "unknown", outcome: "unknown" }), unknown, call, true);
 }
 
+async function tagClaims() {
+  const channel = "team.one", tag = "owner:ana", input = { action: "claim", channel: `#${channel}`, tag };
+  const call: TagCall = ["label-claim", { channel, tag }];
+  await checkTags("claim saved", input, success({ channel, labelVersion: 4, status: "stored" }), "You have it: saved owner:ana on #team.one (label version 4).", call);
+  await checkTags("claim of a tag that is there", input, success({ channel, labelVersion: 4, status: "unchanged" }),
+    "owner:ana is already on #team.one (label version 4). If you did not put it there, somebody else uses the same tag.", call);
+  await checkTags("claim of a taken category names every holder", input, success({ channel, labelVersion: 4, status: "taken", held: ["owner:ben", "owner:cy"] }),
+    "Taken: #team.one already has owner:ben, owner:cy (label version 4). Nothing was changed.", call);
+  await checkTags("claim on a service without it", input, new EpEnvelopeError("unimplemented", "missing command", undefined, "not-executed"),
+    "This mesh's auth service does not offer `claim` yet. Nothing was changed.", call, true);
+  await checkTags("claim the broker refuses", input, new EpEnvelopeError("permission-denied", "the call for auth.label-claim was REFUSED BY THE BROKER, fixture",
+    undefined, "not-executed"), "Nothing was changed. This session may have signed in before `claim` was offered: call `cotal_reconnect` once and claim again. " +
+    "If that is refused too, this session may not use channel tags.", call, true);
+  await checkTags("claim the service refuses", input, failure({ code: "permission-denied", message: "Auth refused this edit.", outcome: "not-executed" }),
+    "permission-denied: Auth refused this edit.", call, true);
+  await checkTags("claim with an unknown outcome", input, failure({ code: "internal", message: "unknown", outcome: "unknown" }),
+    "The tag change may have been made. Do not send it again. Check the channel's tags first, with `list` if you may read them.", call, true);
+}
+
 async function refusedTagInputs() {
   const list = { action: "list", channels: ["team.one"] };
   const add = { action: "add", channel: "team.one", tag: "triage" };
-  const actionHelp = "Pass action `list` with `channels`, or action `add`, `remove` or `set` with `channel` and `tag`.";
+  const actionHelp = "Pass action `list` with `channels`, or action `add`, `remove`, `set` or `claim` with `channel` and `tag`.";
   const listHelp = `Pass only action \`list\` and \`channels\`, with 1 to ${DISPLAY_LABEL_BATCH_LIMIT} distinct concrete channel names.`;
   const editHelp = "Pass only the edit action, one concrete `channel`, and a lowercase `tag` such as `triage` or `status:ready`.";
   const setHelp = "Pass only action `set`, one concrete `channel`, and a `category:value` tag such as `status:ready`.";
+  const claimHelp = "Pass only action `claim`, one concrete `channel`, and a `category:value` tag that names you, such as `owner:ana`.";
   const cases: [string, Record<string, unknown>, string][] = [
     ["missing action", {}, actionHelp], ["invalid action", { ...add, action: "purge" }, actionHelp],
     ["list with channel", { ...list, channel: add.channel }, listHelp], ["list with tag", { ...list, tag: add.tag }, listHelp],
@@ -145,6 +165,7 @@ async function refusedTagInputs() {
     ["edit a pattern", { ...add, channel: "team.*" }, editHelp], ["edit an invalid name", { ...add, channel: "team/one" }, editHelp],
     ["invalid tag", { ...add, tag: "Status:Ready" }, editHelp], ["set a bare tag", { ...add, action: "set" }, setHelp],
     ["set an invalid tag", { ...add, action: "set", tag: "status:bad:value" }, setHelp],
+    ["claim a bare tag", { ...add, action: "claim" }, claimHelp], ["claim without a tag", { action: "claim", channel: add.channel }, claimHelp],
   ];
   for (const [name, input, expected] of cases) await checkTags(name, input, undefined, expected, undefined, true);
 }
@@ -177,6 +198,7 @@ try {
   check("tags has no open-mode exception", !cotalToolSpecs(cfg, "smoke").some(spec => spec.name === "cotal_tags"));
   await tagLists();
   await tagEdits();
+  await tagClaims();
   await refusedTagInputs();
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);

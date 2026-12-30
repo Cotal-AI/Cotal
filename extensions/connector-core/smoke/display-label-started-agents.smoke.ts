@@ -1,7 +1,7 @@
 /** Hosted Auth/Manager and real broker, with the launched connector on an in-memory MCP transport. Pins what display labels do for started agents today. */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -22,11 +22,12 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import {
   actorLedgerDir, cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, findActorUnified, findInteractiveActor, findManagedActor,
-  grantActor, ledgerRowFilename, loadOwnerSecret, managedActorLedgerDir, narrowAttestedManagedChild, newActorToken,
+  grantActor, ledgerRowFilename, loadOwnerSecret, managedActorLedgerDir, narrowAttestedManagedChild, narrowManagedActor, newActorToken,
   restoreAttestedManagedChannels, revokeActor, revokeManagedActor, startAuthService, type ActorRow, type AuthServiceHandle,
 } from "../../../implementations/auth/src/index.js";
 import { runAgentBearerEntry } from "../../../implementations/auth/src/agent-bearer.js";
 import { chatHolderHash } from "../../../implementations/auth/src/chat-session-authority.js";
+import { currentDisplayLabelGrant } from "../../../implementations/auth/src/display-label-authority.js";
 import { assertWithinRunDelegation, SpawnerGrantRefusal, withManagedGrantTransaction } from "../../../implementations/auth/src/ledger.js";
 import { captureGrantOccurrence } from "../../../implementations/auth/src/managed-parent-admission.js";
 import { assertManagedParentContinuity, captureManagedParent, type ManagedParentEdge } from "../../../implementations/auth/src/managed-parent-edge.js";
@@ -50,8 +51,9 @@ const channels = ["labels.person", "labels.control", "labels.started", "labels.l
   "labels.readtags", "labels.readheld", "labels.unreadlistchild", "labels.unreadlistparent", "labels.batchfirst", "labels.batchsecond",
   "labels.hiddenvisible", "labels.hiddenexisting", "labels.adminsecond", "labels.midtagsecond", "labels.midreadsecond",
   "labels.cutownx", "labels.cutowny", "labels.cutchainx", "labels.cutchainy", "labels.restorex", "labels.restorey",
-  "labels.cutscopex", "labels.cutscopey", "labels.cutfilex", "labels.cutfiley"];
+  "labels.cutscopex", "labels.cutscopey", "labels.cutfilex", "labels.cutfiley", "labels.localstart", "labels.localcut"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
+const unrecorded = { ...denial, message: "This agent can't use channel tags: there is no record of who started it. A signed-in person, or an agent with such a record, must start it through a Manager." };
 const unreadableGrant = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 const tag = "status:ready";
 const harness = "label-fixture";
@@ -226,9 +228,9 @@ async function startFixture() {
 type Principal = { caller: EpCaller; token: string };
 
 // A started agent that starts another uses its own bearer command with the manager-caller view.
-async function managerCaller(actor: string, uid: string, bearerCmd?: string[]) {
+async function managerCaller(actor: string, uid: string, bearerCmd?: string[], actorToken?: string) {
   const token = bearerCmd ? await runAgentBearer([...bearerCmd, "--manager-call", "--manager-instance", state.instanceId])
-    : (await post<{ token: string }>("/exchange", { idpToken, actor, view: "manager-caller", managerInstanceId: state.instanceId })).token;
+    : (await post<{ token: string }>("/exchange", { ...(actorToken === undefined ? { idpToken } : { owner, actorToken }), actor, view: "manager-caller", managerInstanceId: state.instanceId })).token;
   const nonce = mintLifecycleUid();
   const nc = await connect({ servers, authenticator: [credsAuthenticator(new TextEncoder().encode(sentinelCreds)), tokenAuthenticator(token)],
     name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000 });
@@ -280,7 +282,8 @@ async function labelConnection(token: string) {
   return { nc, connId: String(opts.name) };
 }
 
-type EditAction = "add" | "remove" | "set";
+type AuditAction = "add" | "remove" | "set";
+type EditAction = AuditAction | "claim";
 
 // The label call as the shipped client makes it, on a connection that carries the principal's own bearer.
 async function prepareLabelCall({ caller, token }: Principal, action: EditAction) {
@@ -356,7 +359,7 @@ async function checkRefused(send: Send, channel: string, { value = tag, nonEmpty
   return JSON.stringify(reply.error);
 }
 
-const checkDenied = (who: Principal, channel: string, options: { value?: string; nonEmpty?: boolean } = {}) =>
+const checkDenied = (who: Principal, channel: string, options: { value?: string; nonEmpty?: boolean; expected?: typeof denial } = {}) =>
   checkRefused(value => addLabel(who, channel, "add", value), channel, options);
 
 async function assertUnchanged(channel: string, before: { labels: string[]; version: number; audit: unknown } | undefined) {
@@ -377,7 +380,7 @@ async function storedRecord(channel: string) {
   return { ...record, audit: { ...record.audit, principal } };
 }
 
-async function assertStored(who: { caller: EpCaller }, channel: string, version: number, operation: EditAction, value: string, labels: string[]) {
+async function assertStored(who: { caller: EpCaller }, channel: string, version: number, operation: AuditAction, value: string, labels: string[]) {
   assert.deepEqual(await storedRecord(channel), { kind: "channel-display-labels", v: 1, space, channel, version, labels,
     audit: { operation, tag: value, principal: { kind: "agent", ...who.caller } } });
   checked++;
@@ -716,9 +719,159 @@ async function legacy(channel: string) {
   assert.deepEqual(row.scope, ["tags"]);
   assert.deepEqual(row.allowSubscribe, [channel]);
   const who = await startedPrincipal(seat, actor, row.lifecycleUid);
-  await checkDenied(who, channel);
+  await checkDenied(who, channel, { expected: unrecorded });
   await seed(channel);
-  return listsRefusedWithControl(who, channel, "legacy");
+  return listsRefusedWithControl(who, channel, "legacy", unrecorded);
+}
+
+const localInstance = mintLifecycleUid();
+const startFile = (actor: string) => join(stateDir, "parent-evidence", `start.${contractDigest([owner, actor]).slice(7)}.json`);
+let localStarts = 0;
+
+// The grant that the Manager of `cotal up --user-auth` writes for a served spawn. The caller is the starter's own, as the broker named it.
+async function localGrant(starter: EpCaller, actor: string, read: string[], { uid = mintLifecycleUid(), scope = ["tags"], started = true, parent = starter.actor, custody = "local-manager" as "local-manager" | "foreground" } = {}) {
+  const { actorToken } = await cotalAuthProvider.grantAgent({ store, dir: stateDir, space, broker: { server: servers }, owner, actor, lifecycleUid: uid,
+    scope, allowSubscribe: read, allowPublish: [], parent: `${owner}.${parent}`,
+    custody: custody === "foreground" ? { kind: custody } : { kind: custody, instanceId: localInstance },
+    ...(started ? { start: { caller: starter, subject: `local-start.${++localStarts}` } } : {}) });
+  return { caller: { owner, actor, uid }, actorToken };
+}
+
+async function localAgent(...args: Parameters<typeof localGrant>): Promise<Principal & { actorToken: string }> {
+  const { caller, actorToken } = await localGrant(...args);
+  return { caller, actorToken, token: (await post<{ token: string }>("/exchange", { owner, actor: caller.actor, actorToken })).token };
+}
+
+// The caller that a Manager sees when this agent asks it to start another one.
+const asStarter = async ({ caller, actorToken }: { caller: EpCaller; actorToken: string }) =>
+  (await managerCaller(caller.actor, caller.uid, undefined, actorToken)).caller;
+
+// The label service's own check of the live grant, without a sign-in of the agent.
+const liveGrant = (caller: EpCaller) => currentDisplayLabelGrant(space, stateDir, { ...caller, generation: "0".repeat(32) } as IssuedCaller, false);
+const isUnrecorded = (error: unknown) => error instanceof EpEnvelopeError && error.code === "permission-denied" && error.message === unrecorded.message;
+
+async function localStart(channel: string) {
+  const starter = await managerCaller("local_parent", grant("local_parent", parentScope, [channel]));
+  const first = await localAgent(starter.caller, "local_child", [channel], { scope: parentScope });
+  assert.equal(findManagedActor(stateDir, owner, "local_child")?.originalDelegation, undefined);
+  await firstEdit(first, channel);
+  await bothLists(await prepareCommands(first, listCommands), channel, tag);
+  const second = await localAgent(await asStarter(first), "local_grandchild", [channel]);
+  const reply = await addLabel(second, channel, "set", "status:done");
+  assert.ok(reply.ok, JSON.stringify(reply));
+  await assertStored(second, channel, 2, "set", "status:done", ["status:done"]);
+  const plain = await localAgent(starter.caller, "local_plain", [channel], { started: false });
+  await checkDenied(plain, channel, { nonEmpty: true, expected: unrecorded });
+  return "the agent and the one it started edit on their records; the same grant without a start is refused by name";
+}
+
+async function localKeeps() {
+  const channel = "labels.localkeep";
+  const starter = await managerCaller("keep_parent", grant("keep_parent", parentScope, [channel]));
+  const first = await localGrant(starter.caller, "keep_child", [channel], { scope: parentScope });
+  const second = await localGrant(await asStarter(first), "keep_grandchild", [channel]);
+  assert.ok(liveGrant(first.caller)?.canRead(channel) && liveGrant(second.caller)?.canRead(channel));
+  const before = readFileSync(startFile("keep_child"), "utf8");
+  const sameLife = { uid: first.caller.uid, scope: parentScope };
+  await localGrant(starter.caller, "keep_child", [channel], { ...sameLife, started: false });
+  await localGrant(starter.caller, "keep_child", [channel], sameLife);
+  assert.equal(readFileSync(startFile("keep_child"), "utf8"), before);
+  assert.ok(liveGrant(first.caller)?.canRead(channel));
+  assert.throws(() => liveGrant(second.caller), /no longer names the original parent grant/);
+  const next = await localGrant(starter.caller, "keep_child", [channel], { scope: parentScope, started: false });
+  assert.equal(existsSync(startFile("keep_child")), false);
+  assert.throws(() => liveGrant(next.caller), isUnrecorded);
+  return "the same lifecycle keeps its first record byte for byte; the agent below a rewritten grant is refused; a new lifecycle without a start has none";
+}
+
+async function localProof() {
+  const channel = "labels.localproof";
+  const uid = grant("proof_parent", parentScope, [channel]);
+  const { caller } = await managerCaller("proof_parent", uid);
+  const recorded = async (name: string, starter: EpCaller, options: Parameters<typeof localGrant>[3] = {}) => {
+    await localGrant(starter, name, [channel], options);
+    return existsSync(startFile(name));
+  };
+  assert.equal(await recorded("proof_control", caller), true);
+  const other = await managerCaller("proof_other", grant("proof_other", parentScope, [channel]));
+  const { generation, ...legacy } = caller;
+  assert.match(generation, /^[0-9a-f]{32}$/);
+  const refused = {
+    "a caller without a generation": await recorded("proof_legacy", legacy),
+    "a generation that no sign-in was given": await recorded("proof_generation", { ...caller, generation: randomBytes(16).toString("hex") } as IssuedCaller),
+    "another lifecycle of the starter": await recorded("proof_lifecycle", { ...caller, uid: mintLifecycleUid() } as IssuedCaller),
+    "a caller who is not the agent's starter": await recorded("proof_starter", other.caller, { parent: "proof_parent" }),
+    "a foreground start": await recorded("proof_foreground", caller, { custody: "foreground" }),
+    "a starter without a record": await (async () => {
+      const plain = await localGrant(caller, "proof_plain", [channel], { scope: parentScope, started: false });
+      return recorded("proof_below_plain", await asStarter(plain));
+    })(),
+    "a sign-in under a grant that was replaced since": await (async () => {
+      grant("proof_parent", ["spawn", "run"], [channel], uid);
+      grant("proof_parent", parentScope, [channel], uid);
+      return recorded("proof_replaced", caller);
+    })(),
+  };
+  assert.deepEqual(Object.values(refused), Object.values(refused).map(() => false), JSON.stringify(refused));
+  const again = await managerCaller("proof_parent", uid);
+  assert.equal(await recorded("proof_again", again.caller), true);
+  return `no record for ${Object.keys(refused).join(", ")}; a new sign-in under the same grant gets one`;
+}
+
+async function localUnwritten(channel: string) {
+  const starter = await managerCaller("unwritten_parent", grant("unwritten_parent", parentScope, [channel]));
+  // A folder at the record's own path: the record can't take that name, and every other file can still be written.
+  mkdirSync(startFile("unwritten_child"));
+  const agent = await localAgent(starter.caller, "unwritten_child", [channel]);
+  rmdirSync(startFile("unwritten_child"));
+  assert.equal(findManagedActor(stateDir, owner, "unwritten_child")?.lifecycleUid, agent.caller.uid);
+  await checkDenied(agent, channel, { nonEmpty: true, expected: unrecorded });
+  await localGrant(starter.caller, "unwritten_control", [channel]);
+  assert.ok(existsSync(startFile("unwritten_control")));
+  return "the agent starts and signs in, and its label call is refused by name; the starter's next agent gets its record";
+}
+
+async function localRecords() {
+  const channel = "labels.localrecord", actor = "record_child";
+  const starter = await managerCaller("record_parent", grant("record_parent", parentScope, [channel]));
+  const { caller } = await localGrant(starter.caller, actor, [channel]);
+  const file = startFile(actor), saved = readFileSync(file, "utf8");
+  type Stored = { space: string; child: { lifecycleUid: string }; parent: { actor: string; generation: string }; occurrence: { kind: string } };
+  const withRecord = <T>(text: string, run: () => T): T => {
+    writeFileSync(file, text);
+    try { return run(); } finally { writeFileSync(file, saved); }
+  };
+  const edited = (change: (row: Stored) => void) => { const row = JSON.parse(saved) as Stored; change(row); return JSON.stringify(row); };
+  assert.ok(liveGrant(caller)?.canRead(channel));
+  const none = [edited(row => { row.space = "another"; }), edited(row => { row.child.lifecycleUid = mintLifecycleUid(); }), edited(row => { row.parent.actor = "proof_other"; })];
+  for (const text of none) withRecord(text, () => assert.throws(() => liveGrant(caller), isUnrecorded));
+  const damaged = ["{", "null", edited(row => { Object.assign(row, { ceiling: {} }); })];
+  for (const text of damaged) withRecord(text, () => assert.throws(() => liveGrant(caller), /start record is malformed/));
+  for (const text of [edited(row => { row.occurrence.kind = "manifest"; }), edited(row => { row.parent.generation = "x"; })])
+    withRecord(text, () => assert.throws(() => liveGrant(caller), (error: unknown) => error instanceof Error && !isUnrecorded(error)));
+  assert.ok(liveGrant(caller)?.canRead(channel));
+  assert.equal(revokeManagedActor(stateDir, owner, actor), true);
+  assert.equal(existsSync(file), false);
+  return "a record of another space, lifecycle or starter is none; a damaged one is an error and never counts as missing; it goes with the grant";
+}
+
+async function localCut(channel: string) {
+  const uid = grant("local_cut_parent", parentScope, [channel]);
+  const starter = await managerCaller("local_cut_parent", uid);
+  const first = await localAgent(starter.caller, "local_cut_child", [channel], { scope: parentScope });
+  const second = await localAgent(await asStarter(first), "local_cut_grandchild", [channel]);
+  const send = await heldSend(second, channel);
+  await firstEdit(second, channel, send);
+  const row = findManagedActor(stateDir, owner, "local_cut_child");
+  assert.ok(row);
+  narrowManagedActor(stateDir, { owner, actor: row.actor, lifecycleUid: first.caller.uid }, row, { scope: row.scope.filter(right => right !== "tags") });
+  await checkRefused(send, channel, { value: "status:cut", nonEmpty: true });
+  const control = await localAgent(starter.caller, "local_cut_control", [channel]);
+  const kept = await heldSend(control, channel);
+  assert.ok((await kept("status:control")).ok);
+  assert.equal(revokeActor(stateDir, owner, "local_cut_parent"), true);
+  await checkRefused(kept, channel, { value: "status:gone", nonEmpty: true });
+  return "the agent below loses tags with its starter, on the connection it holds; revoking the person's grant ends the other one too";
 }
 
 async function missingTags(channel: string) {
@@ -737,6 +890,10 @@ async function missingTags(channel: string) {
   assert.deepEqual({ code: error.code, outcome: error.outcome, message: error.message }, { code: "permission-denied", outcome: "not-executed", message: reason });
   assert.equal(await audit(channel), undefined);
   checked++;
+  // The tool reads this same opening to say that a session from before the command needs a new sign-in.
+  const claim = await addLabel(who, channel, "claim").then(reply => assert.fail(`expected a refusal: ${JSON.stringify(reply)}`), (e: unknown) => e);
+  assert.ok(claim instanceof EpEnvelopeError && claim.code === "permission-denied" && claim.outcome === "not-executed" &&
+    claim.message.startsWith("the call for auth.label-claim was REFUSED BY THE BROKER,"), String(claim));
   return error.message;
 }
 
@@ -845,7 +1002,16 @@ async function toolEdits(channel: string) {
       checked++;
     }
   }
-  return "Auth saved add, set and remove at versions 1, 2 and 3 with the child in the audit; the duplicate add kept version 1";
+  const own = `owner:${actor}`;
+  const claim = async (value: string) => { const reply = await seat.editTag("claim", channel, value); assert.ok(!reply.isError, showReply(reply)); return showReply(reply); };
+  assert.equal(await claim(own), `You have it: saved ${own} on #${channel} (label version 4).`);
+  await assertStored(who, channel, 4, "add", own, [own]);
+  const held = await audit(channel);
+  assert.equal(await claim(own), `${own} is already on #${channel} (label version 4). If you did not put it there, somebody else uses the same tag.`);
+  assert.equal(await claim("owner:somebody_else"), `Taken: #${channel} already has ${own} (label version 4). Nothing was changed.`);
+  assert.deepEqual(await audit(channel), held, "a repeated and a refused claim must not change the stored record");
+  checked++;
+  return "Auth saved add, set, remove and claim at versions 1 to 4 with the child in the audit; the duplicate add, the repeated claim and the taken claim changed nothing";
 }
 
 async function toolWithdrawn(channel: string) {
@@ -1340,8 +1506,8 @@ async function runEdge(channel: string) {
     [row.parent, row.scope, row.allowSubscribe, row.allowPublish, row.custody]);
   const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
   const control = { caller: { owner, actor, uid }, token };
-  await checkDenied(control, channel, { value: "no-edge", nonEmpty: true });
-  await listsRefusedAtEntry(await prepareCommands(control, listCommands), channel);
+  await checkDenied(control, channel, { value: "no-edge", nonEmpty: true, expected: unrecorded });
+  await listsRefusedAtEntry(await prepareCommands(control, listCommands), channel, undefined, unrecorded);
   return "the supplied run edge permits an edit and both lists; the equivalent grant without an edge is refused";
 }
 
@@ -1359,10 +1525,10 @@ async function foreignRoot(channel: string) {
   return listsRefusedWithControl(who, channel, "foreign_root");
 }
 
-async function listsRefusedWithControl(who: Principal, channel: string, name: string) {
+async function listsRefusedWithControl(who: Principal, channel: string, name: string, expected = denial) {
   const { seat, row } = await hostedPair(`${name}_control_parent`, `${name}_control_child`, channel);
   await bothLists(await startedLists(seat, row), channel, personTag);
-  return listsRefusedAtEntry(await prepareCommands(who, listCommands), channel);
+  return listsRefusedAtEntry(await prepareCommands(who, listCommands), channel, undefined, expected);
 }
 
 // STAND-IN control: the same supplied row with an issued-spawn occurrence reaches the walk and is admitted.
@@ -1426,7 +1592,7 @@ async function chatSession(channel: string) {
     const control = await person(command, argsFor(command));
     assert.ok("reply" in control && control.reply.ok, `${command}: ${JSON.stringify(control)}`);
   }
-  return "the broker refused all six chat label commands and the person's own connection ran all six";
+  return `the broker refused all ${commands.length} chat label commands and the person's own connection ran them all`;
 }
 
 async function ownRevoke(channel: string) {
@@ -1519,9 +1685,15 @@ try {
   await cell("REFUSAL a connected personal conversation cannot edit or list", () => foreground("labels.foreground"));
   // The edge is supplied by the test. The ledger writer refuses it, so no row exists and the label service is not reached.
   await cell("REFUSAL a supplied edge on a foreground row is refused by the ledger writer", () => foregroundWithEdge("labels.supplied"));
-  await cell("REFUSAL the broker refuses a chat session on all six label commands", () => chatSession("labels.chat"));
+  await cell("REFUSAL the broker refuses a chat session on every label command", () => chatSession("labels.chat"));
   await cell("REFUSAL the child's own grant is revoked and granted again; the new credential is refused at exchange", () => ownRevoke("labels.ownrevoke"));
   await cell("REFUSAL an alias-only child from an agent file cannot edit or list", () => legacy("labels.legacy"));
+  await cell("An agent of a local Manager edits and lists on its recorded start, and so does the agent it started", () => localStart("labels.localstart"));
+  await cell("REFUSAL a local start whose record can't be written still starts its agent", () => localUnwritten("labels.localstart"));
+  await cell("A local start is recorded once and is not renewed by a later write of the grant", localKeeps);
+  await cell("A local start is recorded only for a checked caller whose sign-in belongs to its current grant", localProof);
+  await cell("A local start record counts only for its own space, lifecycle and starter, and ends with the grant", localRecords);
+  await cell("An agent of a local Manager loses tags with its starter's right and with its starter's grant", () => localCut("labels.localcut"));
   // The broker answers this one: the child holds no label publish right, and the client throws its refusal. The label service is not reached.
   await cell("REFUSAL a child whose own grant lacks tags is refused by the broker, not by the label service", () => missingTags("labels.scope"));
   await cell("REFUSAL a parent that holds tags but not the channel read cannot hand it on", () => missingRead("labels.read"));
@@ -1539,5 +1711,5 @@ try {
 console.log(`STARTED AGENT DISPLAY LABELS: ${JSON.stringify(counts)}; ${checked} stored-record comparisons`);
 emitSentinel({ passed: counts.PASS, failed: counts.FAIL + counts.NOT_REACHED });
 if (counts.FAIL || counts.NOT_REACHED) process.exitCode = 1;
-assert.deepEqual(counts, { PASS: 48, FAIL: 0, NOT_REACHED: 0 });
-assert.equal(checked, 101);
+assert.deepEqual(counts, { PASS: 54, FAIL: 0, NOT_REACHED: 0 });
+assert.equal(checked, 110);

@@ -190,7 +190,7 @@ function turnOffAutostart(service: NativeService | undefined, receipt: UnitRecei
   } catch { return "unknown"; }
 }
 
-/** Ask the running service to end. Windows ends a task without letting its process finish, so Cotal asks first. */
+/** Deliver the person's request on the owning service's verified control channel before native stop. */
 async function askServiceToEnd(paths: DaemonPaths): Promise<void> {
   const socket = await openVerified({ paths, timeoutMs: 5000 });
   socket.on("error", () => {});
@@ -199,13 +199,12 @@ async function askServiceToEnd(paths: DaemonPaths): Promise<void> {
     // The service may close the connection as its answer.
     await requestInstalledDaemon(socket, "daemon-stop", true).catch(() => undefined);
   } finally { socket.destroy(); }
-  await serviceEnded(paths, STOP_GRACE_MS);
 }
 
 async function endNatively(paths: DaemonPaths, service: NativeService | undefined, receipt: UnitReceipt): Promise<void> {
+  await askServiceToEnd(paths).catch(() => undefined);
   if (service) {
     // A service that cannot be asked is ended without its answer.
-    if (service.mechanism === "scheduled-task") await askServiceToEnd(paths).catch(() => undefined);
     await service.finishStop(receipt);
     return;
   }

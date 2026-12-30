@@ -101,6 +101,10 @@ If the file is missing, reaping uses that retained record and the existing kerne
 checks. An unknown reference without either record refuses cleanup. Reused process ids
 are never signalled on the strength of the old record.
 
+A signed-in Manager can take back a Linux custodied seat that keeps running after its Manager's
+process has ended, on the same boot. It verifies the recorded lifecycle, the live process and the current grant before it claims
+the seat. This keeps the same running process and does not start a new conversation.
+
 ```mermaid
 flowchart TB
   accTitle: Manager seat supervision and Linux PTY custody lifecycle

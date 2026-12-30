@@ -261,7 +261,16 @@ export const linuxManagerHost: ManagerHost = {
   async reap(where) { reapUnixManagerSocket(where.socket); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
   verify: (where, id) => nativeInvocation(where.unit, id, "hosted Manager"),
   async signal(where, signal) { await native("systemctl", ["kill", "--kill-who=main", `--signal=${signal}`, where.unit]); },
-  async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
+  async stop(where, id, invocation, _ticket, beforeForce) {
+    if (beforeForce && linuxManagerAlive(id)) {
+      try {
+        if (await nativeInvocation(where.unit, id, "hosted Manager") !== invocation) throw new Error("The hosted Manager invocation changed before stop");
+      } catch (error) { if (linuxManagerAlive(id)) throw error; }
+    }
+    beforeForce?.();
+    await native("systemctl", ["stop", where.unit], undefined, 90_000);
+    await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {});
+  },
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => linuxManagerAlive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
   ownIdentity: () => ({ invocation: process.env.INVOCATION_ID }),

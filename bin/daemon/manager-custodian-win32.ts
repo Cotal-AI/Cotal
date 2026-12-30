@@ -1,7 +1,8 @@
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { writeSecretFile, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock } from "@cotal-ai/workspace";
+import { bootIdentity, managerMachineId, seatRecordPath, spaceSegment, win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock } from "@cotal-ai/workspace";
+import { recordObservedManagerEnd } from "@cotal-ai/seat";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { readManagerFrame, readWindowsManagerRecord, windowsManagerHost, windowsManagerLaunch } from "./manager-host-win32.js";
 import { managerTask } from "./manager-host-win32-task.js";
@@ -56,7 +57,16 @@ async function run(): Promise<void> {
     console.error(`Windows Manager job started PID ${child.pid}`);
     let exit;
     while (!drained && (exit = native.rootExit()) === undefined) await delay(250);
-    if (!drained && native.drain(20_000) !== "drained") throw new Error("The Manager job did not drain");
+    if (!drained) {
+      try {
+        const boot = bootIdentity();
+        if (boot) recordObservedManagerEnd({
+          recordsDir: dirname(seatRecordPath(launch.root, space, "agent")), endingsDir: join(launch.root, ".cotal", "seat-endings", spaceSegment(space)),
+          boot, host: managerMachineId(), manager: { pid: child.pid, start: child.token },
+        }, "unexplained", "windows-manager-root-exit", Date.now());
+      } catch { /* The job remains owned and must drain. */ }
+      if (native.drain(20_000) !== "drained") throw new Error("The Manager job did not drain");
+    }
     if (exit) throw new Error(`The hosted Manager exited with Windows code ${exit}; read ${log}`);
   } finally { close(); }
 }

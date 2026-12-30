@@ -89,6 +89,8 @@ export interface GatewayConnection {
    *  computer the conversation works on. Without it those tools are not offered, whatever `tools`
    *  lists: a hosted embedder's disk is not the person's. */
   readonly files?: AttachmentFolders;
+  /** The resumed connection uses a current grant different from its saved approval. */
+  readonly accessChanged?: true;
   /** What the host reports about the request it opened this connection for. Display only: the
    *  connect result shows it beside what the call asked for and what the configuration holds, and it
    *  cannot add, hide or change either. `approved` is the selection the host reports approved, with
@@ -823,9 +825,11 @@ export function registerCotalGatewayTools(
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
               const access = c.agent.channelAccess();
-              const missing = leftOut(selection, c.config, access);
+              const missing = c.accessChanged ? [] : leftOut(selection, c.config, access);
+              const details = c.accessChanged ? "\nYour access changed since this conversation was approved."
+                : renderLeftOut(missing, annotate(missing, selection, c.outcome));
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${channelAccessLine(c.agent.joinedChannels?.() ?? c.config.subscribe, access)}${renderLeftOut(missing, annotate(missing, selection, c.outcome))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${channelAccessLine(c.agent.joinedChannels?.() ?? c.config.subscribe, access)}${details}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;

@@ -12,7 +12,8 @@ import { encodeLogEvent, transitionHeader } from "../src/channel-tag-log-records
 import { checkCutAgentRequest } from "../src/cut-agent-request.js";
 import { issuanceFenceRead } from "../src/cut-fence-reads.js";
 import { activateLifecycleAtUid, registryStores } from "../src/lifecycle-registry.js";
-import { policyDocumentName } from "../src/policy-change-document.js";
+import { encodePolicyChangeDocument, policyDocumentName, readPolicyChangeDocument } from "../src/policy-change-document.js";
+import { ensureRootCredential } from "../src/root-credential.js";
 import { writePolicyHead, type PolicyWriteBuild, type PolicyWriteResult } from "../src/policy-head-write.js";
 import { readActiveRoots, readObligationOwners } from "../src/policy-root-reading.js";
 import { widestPolicyHead } from "../src/policy-head-room.js";
@@ -381,7 +382,7 @@ const openKeys = onSpace(async f => {
 });
 
 function missingOwner(person: string, n: number): Obligation {
-  return { principal: personOf(person), lifecycle: mintLifecycleUid(), superseded: [`sha256-${hex(n, 64)}`], replace: false, readSteps: true };
+  return { principal: personOf(person), lifecycle: mintLifecycleUid(), superseded: [hex(n)], replace: false, readSteps: true };
 }
 
 const missingReservation = onSpace(async f => {
@@ -650,7 +651,29 @@ const cutGate = onSpace(async f => {
   assert.equal(checkCutAgentRequest(body, done.head).ok, true);
 });
 
+const rootIdInDocument = onSpace(async f => {
+  assert.equal(f.tagged.inspector.nc.info?.version, "2.15.1");
+  assert.notEqual(f.tagged.writer.nc, f.tagged.inspector.nc);
+  const actor = "document_root", lifecycleUid = mintLifecycleUid();
+  const credentialId = await ensureRootCredential(f.registry, { owner: A, actor, lifecycleUid, managerInstance: "policy-start" });
+  const { space, incarnation } = f.store.log.placement, changeId = hex(995), token = hex(996);
+  const encode = (id: string) => encodePolicyChangeDocument({ v: 1, space, incarnation, changeId, kind: "cut", base: "1", revision: "2", at: 1,
+    affected: 1, obligations: [{ id: `${changeId}.${token}.1`, principal: personOf(A), lifecycle: lifecycleUid, superseded: [id],
+      replace: true, readSteps: false, from: "commit", mark: { state: "open" } }], decisions: [], decisionsServed: true, unresolved: [], waits: { records: [], unresolved: [] } }, token);
+  assert.match(credentialId, /^[a-z0-9]{26,32}$/);
+  const encoded = encode(credentialId);
+  assert.equal(await f.store.policy.putDocument(encoded.name, encoded.bytes), "stored");
+  const back = await f.observer.policy.readDocuments([encoded.name]);
+  assert(back.status === "read");
+  const read = readPolicyChangeDocument(back.documents, encoded.locator, { space, incarnation, changeId, kind: "cut", revision: "2" });
+  assert(read.status === "read");
+  assert.deepEqual(read.document.obligations[0]?.superseded, [credentialId]);
+  for (const id of [`a.${"a".repeat(24)}`, `A${"a".repeat(25)}`, "a".repeat(25), `sha256-${hex(1, 64)}`])
+    assert.throws(() => encode(id), /policy-document: credential id/);
+});
+
 export const policyStartCells: readonly (readonly [string, Cell])[] = [
+  ["change documents name real root credentials and refuse malformed IDs", rootIdInDocument],
   ["1 the first mark wins a race and survives its lost acknowledgement", markRace],
   ["3 zero, one and 300 keys have the same head entry size", startSizes],
   ["4 selects only nonmembers with active roots and rereads on a moved head", selectKeys],

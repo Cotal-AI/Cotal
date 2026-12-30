@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { constants } from "node:os";
 import type { Readable } from "node:stream";
-import { SpawnRefused, type AgentHandle, type LaunchSpec } from "@cotal-ai/core";
-import { ConnectorDiagnosticReader, GRACE_MS, preferSeatForOomKill } from "@cotal-ai/seat";
+import { SpawnRefused, type AgentHandle } from "@cotal-ai/core";
+import { ConnectorDiagnosticReader, EndingNote, GRACE_MS, preferSeatForOomKill } from "@cotal-ai/seat";
+import { markProcessBound, runEnding, type EndingLaunch } from "../seat-ending.js";
 import { WindowsSeatStop } from "./windows-stop.js";
 import { withOriginalGroup } from "./stopped-processes.js";
 import { headlessGroupStop, HeadlessGroupStop } from "./headless-group-stop.js";
@@ -14,7 +15,7 @@ const OUTPUT_GRACE_MS = 1_000;
 
 /** The direct runtime owns one connector controller. On Linux its native child inherits this process
  *  group; on Windows its whole process tree is ended through the handles {@link WindowsSeatStop} holds. */
-export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scopes?: PtyWorkScopes): AgentHandle {
+export function spawnHeadless(name: string, spec: EndingLaunch, cwd: string, scopes?: PtyWorkScopes): AgentHandle {
   const windows = process.platform === "win32";
   if ((!windows && process.platform !== "linux" && process.platform !== "darwin") || spec.confirm !== undefined) {
     throw new SpawnRefused("A headless connector needs the direct runtime and cannot answer terminal prompts.");
@@ -24,10 +25,14 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
   if (work) {
     child.once("error", () => {});
     try { work.record(child.pid); }
-    catch (error) { child.kill("SIGKILL"); throw error; }
+    catch (error) {
+      EndingNote.requested(spec[runEnding], "failed-placement");
+      child.kill("SIGKILL");
+      throw error;
+    }
   }
   const closeWork = work && scopes?.closesOnStop ? () => scopes.close(work.reference) : undefined;
-  if (windows && !closeWork) return windowsHandle(name, child);
+  if (windows && !closeWork) return markProcessBound(windowsHandle(name, child, spec));
   const diagnostic = new ConnectorDiagnosticReader();
   let exit: ReturnType<NonNullable<AgentHandle["exitInfo"]>>;
   const group = child.pid === undefined || process.platform !== "linux" ? undefined : new HeadlessGroupStop(child.pid);
@@ -65,7 +70,7 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
     pipe.setEncoding("utf8");
     pipe.on("data", (data: string) => diagnostic.push(data));
   }
-  return withOriginalGroup<AgentHandle & { [headlessGroupStop]?: HeadlessGroupStop }>({
+  return markProcessBound(withOriginalGroup<AgentHandle & { [headlessGroupStop]?: HeadlessGroupStop }>({
     name, kind: "pty", headless: true, pid: child.pid,
     [headlessGroupStop]: group,
     ...(work ? { workReference: work.reference } : {}),
@@ -93,7 +98,7 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string, scope
       void attempt.catch(() => {}).finally(() => { if (stopping === attempt) stopActive = false; });
     },
     ...NO_TERMINAL,
-  }, child.pid);
+  }, child.pid));
 }
 
 const NO_TERMINAL: Pick<AgentHandle, "interrupt" | "attach"> = {
@@ -105,7 +110,7 @@ const NO_TERMINAL: Pick<AgentHandle, "interrupt" | "attach"> = {
  *  own request on its control socket, then ends every process it started. A controller that ends by
  *  itself can leave some of them behind, and they get the same grace and the same end. Either way the
  *  exit is reported only once each of them is proven gone. */
-function windowsHandle(name: string, child: ChildProcessByStdio<null, Readable, Readable>): AgentHandle {
+function windowsHandle(name: string, child: ChildProcessByStdio<null, Readable, Readable>, spec: EndingLaunch): AgentHandle {
   const diagnostic = new ConnectorDiagnosticReader();
   let exit: ReturnType<NonNullable<AgentHandle["exitInfo"]>>;
   const seatStop = new WindowsSeatStop(() => child.pid ?? 0);
@@ -137,6 +142,7 @@ function windowsHandle(name: string, child: ChildProcessByStdio<null, Readable, 
     return next;
   };
   child.once("exit", (code) => {
+    EndingNote.unasked(spec[runEnding], "unexplained", "windows-seat-root-exit", Date.now());
     seatStop.onProcessExit();
     // A process the controller left behind can hold its output open.
     setTimeout(() => ended(code), OUTPUT_GRACE_MS).unref();

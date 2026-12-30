@@ -6,12 +6,14 @@ import {
   ConnectorDiagnosticReader,
   DEFAULT_COLS,
   DEFAULT_ROWS,
+  EndingNote,
   GRACE_MS,
   SCROLLBACK_ROWS,
   StartupConfirmGate,
   unsupportedTransport,
   preferSeatForOomKill,
 } from "@cotal-ai/seat";
+import { markProcessBound, runEnding, stopSeatRun, type EndingLaunch } from "../seat-ending.js";
 import { preparePtyLaunch } from "./windows-launch.js";
 import { WindowsSeatStop } from "./windows-stop.js";
 import { LinuxSeatStop, type RecordedStopHandle } from "./linux-stop.js";
@@ -23,28 +25,31 @@ import { setTimeout as delay } from "node:timers/promises";
 
 type Terminal = Pick<pty.IPty, "pid" | "write" | "resize" | "kill" | "onData" | "onExit">;
 
-function recordTerminal(work: PreparedPtyWork, proc: Terminal): void {
+function recordTerminal(work: PreparedPtyWork, proc: Terminal, spec: EndingLaunch): void {
   try { work.record(proc.pid); }
   catch (error) {
+    EndingNote.requested(spec[runEnding], "failed-placement");
     // ConPTY takes no signal name.
     try { proc.kill(process.platform === "win32" ? undefined : "SIGKILL"); } catch { /* launcher already exited */ }
     throw error;
   }
 }
 
-async function recordWindowsTerminal(work: PreparedPtyWork, proc: Terminal): Promise<void> {
+async function recordWindowsTerminal(work: PreparedPtyWork, proc: Terminal, spec: EndingLaunch): Promise<void> {
   // ConPTY publishes the launcher's PID asynchronously.
   const until = performance.now() + 5_000;
   while (!(proc.pid > 0) && performance.now() < until) await delay(10);
-  recordTerminal(work, proc);
+  recordTerminal(work, proc, spec);
 }
 
-function startTerminal(spec: LaunchSpec, cwd: string, workScopes: PtyWorkScopes): {
+function startTerminal(spec: EndingLaunch, cwd: string, workScopes: PtyWorkScopes): {
   proc: Terminal; confirmGate: StartupConfirmGate | undefined; work?: PreparedPtyWork; ready?: Promise<void>;
 } {
   if (workScopes.terminal === "slave") {
     const confirmGate = prepareConfirmation(spec);
-    return { ...startDarwinTerminal((terminal) => workScopes.prepare(spec, cwd, terminal)!), confirmGate };
+    return { ...startDarwinTerminal((terminal) => workScopes.prepare(spec, cwd, terminal)!, () => {
+      EndingNote.requested(spec[runEnding], "failed-placement");
+    }), confirmGate };
   }
   // POSIX resolves the bare command through the launch environment. On Windows, resolve the file
   // and adapt command scripts before starting the terminal.
@@ -69,8 +74,8 @@ function startTerminal(spec: LaunchSpec, cwd: string, workScopes: PtyWorkScopes)
     // pass unrelated credentials to it.
     env: work?.env ?? spec.env ?? {},
   });
-  if (work && workScopes.terminal === "conpty") return { proc, confirmGate, work, ready: recordWindowsTerminal(work, proc) };
-  if (work) recordTerminal(work, proc);
+  if (work && workScopes.terminal === "conpty") return { proc, confirmGate, work, ready: recordWindowsTerminal(work, proc, spec) };
+  if (work) recordTerminal(work, proc, spec);
   return { proc, confirmGate, work };
 }
 
@@ -91,7 +96,7 @@ export class LegacyPtyRuntime implements Runtime {
   get workScope() { return this.workScopes.support; }
   closeWorkScope(reference: RuntimeReference): Promise<void> { return this.workScopes.close(reference); }
 
-  spawn(name: string, spec: LaunchSpec, cwd: string): AgentHandle {
+  spawn(name: string, spec: EndingLaunch, cwd: string): AgentHandle {
     if (spec.headless) return spawnHeadless(name, spec, cwd, this.workScopes);
     const { proc, confirmGate, work, ready } = startTerminal(spec, cwd, this.workScopes);
     void ready?.catch(() => {});
@@ -309,11 +314,14 @@ export class LegacyPtyRuntime implements Runtime {
         const b = Buffer.from(line, "utf8");
         for (const fn of dataSubs) fn(b);
       },
-      stop: () => handle.stop(),
+      stop: () => {
+        stopSeatRun(handle, EndingNote.requested(spec[runEnding], "startup-confirmation"), true);
+      },
     }, {
       read: () => alive ? Array.from({ length: term.rows }, (_, row) => term.buffer.active.getLine(term.buffer.active.baseY + row)?.translateToString(true) ?? "").join("\n") : undefined,
       key: (key) => proc.write(key === "Down" ? "\x1b[B" : "\r"),
     });
+    markProcessBound(handle);
     // A Mac's relay leads no process group. Its work is in the launch's own container.
     return this.workScopes.terminal === "slave" ? handle : withOriginalGroup(handle, proc.pid);
   }

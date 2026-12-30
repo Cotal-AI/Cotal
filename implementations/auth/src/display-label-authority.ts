@@ -8,11 +8,12 @@ import type { JetStreamManager } from "@nats-io/jetstream";
 import { DISPLAY_LABELS_OFF_OWED } from "@cotal-ai/workspace";
 import { authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
 import {
-  assertGrantRowAsRead, assertWithinRunDelegation, findActorUnified, ledgerActorSourceIsLive, SpawnerGrantRefusal, withManagedGrantTransaction,
+  assertGrantRowAsRead, assertWithinRunDelegation, findActorUnified, ledgerActorSourceIsLive, SpawnerGrantRefusal, withManagedGrantTransaction, type ActorRow,
 } from "./ledger.js";
 import { observeGate, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { isMediatedChannelProfile } from "./live-channel-admission.js";
 import type { LiveChannelReads } from "./live-rights.js";
+import { recordedStart } from "./local-start-record.js";
 import { captureGrantOccurrence, readGenerationRoot } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, isIndependentDelegationRoot } from "./managed-parent-edge.js";
 import type { DisplayLabelAccess } from "./display-labels.js";
@@ -33,6 +34,11 @@ export interface DisplayLabelAuthorityDeps {
 }
 
 export const labelPermissionDenied = "You are not authorized to use display labels on that channel.";
+/** The refusal of a Manager's agent whose own live row holds `tags` and has no recorded start. */
+const labelStartUnrecorded = "This agent can't use channel tags: there is no record of who started it. A signed-in person, or an agent with such a record, must start it through a Manager.";
+
+/** The one sentence a permission refusal carries. Only the caller's own missing start record is named. */
+export const labelRefusalText = (error: EpEnvelopeError) => error.message === labelStartUnrecorded ? labelStartUnrecorded : labelPermissionDenied;
 
 /** Run after a caller is authorized and before any label read or write: while the journal marks the seal as owed, the label
  *  stream is not the proved sealed one, so the request is refused by name. A mark that cannot be read refuses as a broken store does. */
@@ -138,10 +144,13 @@ function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, ena
       if (found) assertGrantRowAsRead(found);
       return found;
     };
+    const startOf = (link: ActorRow) => recordedStart(dir, space, link);
     const row = read(caller.owner, caller.actor);
-    const edge = row?.originalDelegation;
-    if (row?.kind !== "managed-agent" || !edge || row.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY) ||
-      captureGrantOccurrence(dir, caller)?.grantOccurrence !== edge.grantOccurrence) return undefined;
+    if (row?.kind !== "managed-agent" || row.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY)) return undefined;
+    const edge = startOf(row);
+    if (!edge && row.custody?.kind !== "foreground")
+      throw new EpEnvelopeError("permission-denied", labelStartUnrecorded, undefined, "not-executed");
+    if (!edge || captureGrantOccurrence(dir, caller)?.grantOccurrence !== edge.grantOccurrence) return undefined;
     const readGrants: (readonly string[])[] = [row.allowSubscribe];
     assertManagedParentContinuity(read, space, edge, enabled, (grantOccurrence, starter, parent, child, pluginChannelsEnabled) => {
       if (starter.owner !== caller.owner) throw refusal();
@@ -149,7 +158,7 @@ function startedAgentGrant(space: string, dir: string, caller: IssuedCaller, ena
       catch (error) { throw error instanceof SpawnerGrantRefusal ? refusal() : error; }
       if (!parent.scope.includes(TAGS_CAPABILITY) || !child.scope.includes(TAGS_CAPABILITY)) throw refusal();
       readGrants.push(parent.allowSubscribe, child.allowSubscribe);
-    }, dir);
+    }, dir, false, startOf);
     if (live) {
       const readable = live.reads(tx.read, live.channels);
       return { principalKind: "agent" as const, allowSubscribe: readable, canRead: (name: string) => readable.includes(name) };

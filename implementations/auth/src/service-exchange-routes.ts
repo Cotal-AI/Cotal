@@ -173,6 +173,20 @@ async function selectExchangeManagerInstance(
   }
 }
 
+interface ExchangeBody {
+  idpToken?: unknown;
+  actor?: unknown;
+  actorToken?: unknown;
+  owner?: unknown;
+  ttlSec?: unknown;
+  view?: unknown;
+  managerInstanceId?: unknown;
+  sessionGrant?: unknown;
+  transferWriter?: unknown;
+  conversationResume?: unknown;
+  conversationResumeGrant?: unknown;
+}
+
 /** The exchange body, shared by every face; `policy` says how this face proves and attributes the
  *  caller, and whether authenticated manager-selection refusals use the public face's two
  *  per-principal class windows (`pinned` and `unpinned`) or the loopback face's existing
@@ -215,18 +229,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const reason = "exchange body must be a JSON object";
     return refuseExchange(res, ctx, policy, peer, peerThrottled, `refused an exchange: ${reason}`, 400, { error: reason });
   }
-  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume } = body as {
-    idpToken?: unknown;
-    actor?: unknown;
-    actorToken?: unknown;
-    owner?: unknown;
-    ttlSec?: unknown;
-    view?: unknown;
-    managerInstanceId?: unknown;
-    sessionGrant?: unknown;
-    transferWriter?: unknown;
-    conversationResume?: unknown;
-  };
+  const { idpToken, actor, actorToken, owner, ttlSec, view, managerInstanceId, sessionGrant, transferWriter, conversationResume, conversationResumeGrant } = body as ExchangeBody;
   if ((view === "session-caller") !== (sessionGrant !== undefined))
     return send(res, 400, { error: 'view "session-caller" and sessionGrant come together or not at all' });
   if ((view === "transfer-writer") !== (transferWriter !== undefined))
@@ -258,7 +261,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
     const readRouting = () => ctx.resolvePluginChannelState(ctx.space);
     if (req.headers["cotal-conversation-resume"] === "1") {
       if (view !== undefined || ttlSec !== undefined) return send(res, 400, { error: "conversation resume cannot mint a bearer" });
-      const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting);
+      const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting, conversationResumeGrant === true);
       if (answer.status === 401) return refuseExchange(res, ctx, policy, peer, peerThrottled, "refused an agent exchange: conversation resume was refused", 401, answer.body);
       if (answer.status === 503) console.error("auth-service: could not complete a verified conversation resume check");
       return send(res, answer.status, answer.body);
@@ -267,7 +270,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       const grant = await ledgerAuthorizeAgentExchange(ctx.dir, owner, actor, actorToken, readRouting);
       if (typeof grant.lifecycleUid !== "string" || !grant.lifecycleUid)
         throw new Error(`actor "${actor}" has no lifecycleUid on its ledger row - respawn it (bearers are lifecycle-bound from v0.4)`);
-      ctx.connectLimiter.check({ owner, actor });
+      ctx.connectLimiter.checkVerified({ owner, actor });
       let selectedManagerInstanceId: string | undefined;
       if (view === "manager-caller") {
         selectedManagerInstanceId = await selectExchangeManagerInstance(
@@ -285,7 +288,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       // Credential-BIND the bearer (SPEC 13.1, R1): the incarnation's live root credential is
       // ensured (minted release-last on first exchange) BEFORE the bearer bytes are signed,
       // and rides act.credentialId — the connect arm requires it against the LIVE cred row.
-      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid });
+      const credentialId = await ctx.mintConnectCredential({ owner, actor, lifecycleUid: grant.lifecycleUid }).catch(error => ctx.connectLimiter.rememberFence({ owner, actor }, error));
       const token = await ctx.issuer.issue({
         owner,
         space: ctx.space,

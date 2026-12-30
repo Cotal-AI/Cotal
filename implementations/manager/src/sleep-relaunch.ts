@@ -64,6 +64,8 @@ import type { TeardownTarget } from "./retirement.js";
 import { removeOwned } from "./runtime/index.js";
 import { originalProcessGroup, processHost } from "./runtime/stopped-processes.js";
 import { beforeWorkScopeLaunch, type ScopedLaunchSpec } from "./runtime/work-scope.js";
+import { EndingNote } from "@cotal-ai/seat";
+import { beginSeatEnding, runEnding, seatEndingOf, stopSeatRun, type EndingLaunch } from "./seat-ending.js";
 
 type WakeRelaunchFailure = { ok: false; error: string } & (
   | { code: "DEPENDENCY_UNAVAILABLE"; outcome: "not-executed" }
@@ -637,6 +639,8 @@ async function spawnWokenProcess(
   const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody } = prepared;
   let handle;
   try {
+    const endingLaunch: EndingLaunch = spec;
+    endingLaunch[runEnding] = beginSeatEnding(deps.config.workspaceRoot, deps.config.space, record.instanceId, record.agent.identity.lifecycleUid, false);
     journalWakeWorkScope(deps, spec);
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody, wakeEntry.launch.connector);
   } catch (error) {
@@ -654,7 +658,8 @@ async function spawnWokenProcess(
     });
     else if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, host: processHost(), start, workReference: handle.workReference });
   } catch (error) {
-    try { handle.stop({ graceful: false }); } catch { /* The durable wake intent remains held. */ }
+    const ending = EndingNote.unasked(seatEndingOf(handle), "unexplained", "failed-wake", Date.now());
+    try { stopSeatRun(handle, ending, false); } catch { /* The durable wake intent remains held. */ }
     return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${wakeEntry.name}'s wake process; custody was kept (${wakeFailureCause(hideWakeFile(error, record.sleep.sessionFile))})` };
   }
   const idObj = record.agent.identity;
@@ -784,7 +789,7 @@ async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, caus
   const shown = ownedText ? `${managed.name}'s wake did not finish (the recorded conversation could not be reopened)`
     : wakeFailureCause(managed.launch.sessionId ? detail.replaceAll(managed.launch.sessionId, "the recorded conversation") : detail);
   try {
-    managed.handle.stop({ graceful: false });
+    stopSeatRun(managed.handle, EndingNote.unasked(seatEndingOf(managed.handle), "unexplained", "failed-wake", Date.now()), false);
     await deps.m["awaitHandleExit"](managed.handle);
     deps.m["agents"].delete(managed.name);
     const reply = { ok: false, code: "OPERATION_FAILED", error: `${shown}; its process has exited and it stays asleep` } as const;

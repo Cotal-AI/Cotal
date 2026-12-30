@@ -186,7 +186,7 @@ function workerControl(worker: Worker, version: string, startUpdates: () => void
       case "hold-admission": return worker.holdServiceAdmission(String(args[0]), () => false);
       case "prepare-restart": return worker.prepareGenerationRestart(String(args[0]));
       case "abort-restart": return worker.abortGenerationRestart(String(args[0]));
-      case "close": await pauseUpdates(); await worker.close(() => args[0] === true); return;
+      case "close": await pauseUpdates(); await worker.close(() => args[0] === true, undefined, typeof args[1] === "boolean" ? args[1] : undefined); return;
       default: throw new Error(`Unknown daemon owner call ${method}`);
     }
   };

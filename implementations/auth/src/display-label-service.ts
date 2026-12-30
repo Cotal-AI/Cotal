@@ -8,7 +8,7 @@ import type { AuthorityClientOpts } from "./authority-client.js";
 import { openAuthorityClient, registrationExecutorGrants } from "./authority-client.js";
 import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues } from "./auth-service-contract.js";
 import type { AuthServiceHandlers } from "./auth-service-contract.js";
-import { assertLabelsOn, labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { assertLabelsOn, labelPermissionDenied, labelRefusalText, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import { channelExists, labelChannelNotFound, labelListHandler, labelReadFailure } from "./display-label-list.js";
 import { labelPurgeHandler } from "./display-label-purge.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
@@ -27,7 +27,7 @@ export function displayLabelStoreGrants(space: string, connId: string) {
 }
 
 function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnType<typeof openDisplayLabels>>,
-  action: "add" | "remove" | "set") {
+  action: "add" | "remove" | "set" | "claim") {
   return async (ctx: EpServeContext) => {
     const caller = labelRequestCaller(ctx);
     const { channel, tag } = ctx.request.args as { channel: string; tag: string };
@@ -49,7 +49,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     if (result.kind === "conflict")
       throw new EpEnvelopeError("conflict", "Concurrent display label edits prevented the change.", undefined, "not-executed");
     if (!("version" in result)) throw new Error("display labels: invalid edit result");
-    const data = { channel, labelVersion: result.version, status: result.kind };
+    const data = { channel, labelVersion: result.version, status: result.kind, ...(result.kind === "taken" ? { held: result.held } : {}) };
     if (!ctx.replyFits?.(data, 16_384)) throw new EpEnvelopeError("resource-exhausted", "The display label reply would exceed the broker limit.", undefined, disposition);
     return data;
   };
@@ -57,7 +57,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
 
 function namedAuthorityError(error: unknown, outcome: "executed" | "not-executed" | "unknown"): EpEnvelopeError {
   if (error instanceof EpEnvelopeError && error.code === "permission-denied")
-    return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, outcome);
+    return new EpEnvelopeError("permission-denied", labelRefusalText(error), undefined, outcome);
   return new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, outcome);
 }
 
@@ -86,6 +86,7 @@ export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsC
       [DISPLAY_LABEL_COMMANDS.add]: labelHandler(deps, labels, "add"),
       [DISPLAY_LABEL_COMMANDS.remove]: labelHandler(deps, labels, "remove"),
       [DISPLAY_LABEL_COMMANDS.set]: labelHandler(deps, labels, "set"),
+      [DISPLAY_LABEL_COMMANDS.claim]: labelHandler(deps, labels, "claim"),
       [DISPLAY_LABEL_COMMANDS.list]: labelListHandler(deps, labels, false),
       [DISPLAY_LABEL_LIST_MANY]: labelListHandler(deps, labels, true),
       [DISPLAY_LABEL_PURGE]: labelPurgeHandler(deps, client.nc),

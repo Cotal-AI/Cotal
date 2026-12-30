@@ -152,10 +152,14 @@ export const windowsManagerHost: ManagerHost = {
     } finally { pin.close(); }
   },
   async signal(where, _signal, id, _invocation, ticket) { await custodianRequest(where, id, ticket, "drain"); },
-  async stop(where, id, _invocation, ticket) {
+  async stop(where, id, invocation, ticket, beforeForce) {
     const deadline = Date.now() + 60_000;
     while (windowsManagerHost.alive(id) && Date.now() < deadline) await delay(250);
-    if (windowsManagerHost.alive(id)) await custodianRequest(where, id, ticket, "drain");
+    if (windowsManagerHost.alive(id)) {
+      if (beforeForce && await windowsManagerHost.verify(where, id, ticket) !== invocation) throw new Error("The hosted Manager invocation changed before stop");
+      beforeForce?.();
+      await custodianRequest(where, id, ticket, "drain");
+    }
     for (let attempt = 0; attempt < 20; attempt++) {
       if (await windowsManagerHost.inactive(where, ticket)) { await windowsManagerHost.reap(where, ticket); return; }
       await delay(250);

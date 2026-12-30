@@ -19,6 +19,7 @@ import { displayLabelStoreGrants } from "../src/display-label-service.js";
 import { drainApplierGrants, drainCancellerGrants, drainReconcilerGrants } from "../src/drain-repair.js";
 import { authorityScannerGrants } from "../src/ledger-scanner.js";
 import { managerTransferStoreGrants } from "../src/manager-transfer-store.js";
+import { readRemovalGrants } from "../src/policy-read-steps.js";
 import { recordsScannerGrants } from "../src/records-scanner.js";
 import { retirementExecutorClientGrants } from "../src/retirement-cleaner.js";
 import { serviceCallerPayloadBootstrapGrants } from "../src/service-caller-payload-bootstrap.js";
@@ -113,6 +114,7 @@ function hostLogins(): [string, Permissions][] {
     "tool result revocation writer": toolResultRevocationWriterGrants(space, connId),
     "tool result store creation": toolResultStoreCreationGrants(space, connId),
     "manager transfer store": managerTransferStoreGrants(space, iid, connId, true),
+    "policy read removal": readRemovalGrants(space, connId, { ...FOREIGN, lifecycleUid: SWEEP_UID }),
     "manager transfer store check": managerTransferStoreGrants(space, iid, connId, false),
     "service caller payload bootstrap": serviceCallerPayloadBootstrapGrants(space, connId),
     "spawn routing observation": spawnRoutingObservationGrants(space, connId),
@@ -191,6 +193,7 @@ const AUTHORITY_CALLERS: readonly string[] = [
   "openAuthorityClient @ implementations/auth/src/drain-repair.ts in function makeDrainRepairers: drainCancellerGrants",
   "openAuthorityClient @ implementations/auth/src/ledger-scanner.ts in function openAuthLedgerScannerCandidate: authorityScannerGrants",
   "openAuthorityClient @ implementations/auth/src/manager-transfer-store.ts in function provisionManagerTransferStore: Boolean, managerTransferStoreGrants",
+  "openAuthorityClient @ implementations/auth/src/policy-read-steps.ts in function withClient: readRemovalGrants",
   "openAuthorityClient @ implementations/auth/src/records-scanner.ts in function openRecordsScannerCandidate: recordsScannerGrants",
   "openAuthorityClient @ implementations/auth/src/registry-host.ts in function startRegistryLane: registrationExecutorGrants",
   "openAuthorityClient @ implementations/auth/src/retirement-cleaner.ts in function makeRetirementCleaners: retirementCleanerGrants, retirementExecutorClientGrants",

@@ -1,7 +1,7 @@
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { bearerExpiryMs, decodeBearerPrincipal } from "./endpoint-dial.js";
 import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, DISPLAY_LABEL_SERVICE_UPDATE, TAGS_CAPABILITY } from "./display-label-commands.js";
-import { DISPLAY_LABEL_CONTRACTS, type DisplayLabelBatchData, type DisplayLabelCommand, type DisplayLabelEditData, type DisplayLabelListData } from "./display-label-contract.js";
+import { DISPLAY_LABEL_CONTRACTS, type DisplayLabelBatchData, type DisplayLabelClaimData, type DisplayLabelCommand, type DisplayLabelEditData, type DisplayLabelListData } from "./display-label-contract.js";
 import type { EpAttributedReply } from "./endpoint-call.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { invokeCommand, resolveService } from "./endpoint-invoke.js";
@@ -93,7 +93,8 @@ export type SessionDisplayLabelCommand = Exclude<DisplayLabelCommand, typeof DIS
 /** Successful replies have passed the pinned stock output contract. */
 export type SessionDisplayLabelReply<Command extends SessionDisplayLabelCommand> = EpAttributedReply & {
   reply: { ok: false } | { ok: true; data: Command extends typeof DISPLAY_LABEL_LIST_MANY ? DisplayLabelBatchData
-    : Command extends typeof DISPLAY_LABEL_COMMANDS.list ? DisplayLabelListData : DisplayLabelEditData };
+    : Command extends typeof DISPLAY_LABEL_COMMANDS.list ? DisplayLabelListData
+    : Command extends typeof DISPLAY_LABEL_COMMANDS.claim ? DisplayLabelClaimData : DisplayLabelEditData };
 };
 
 /** Resolve the label contract and the caller this connection may use on its class rail. */
@@ -128,10 +129,14 @@ export async function prepareDisplayLabelCall(nc: NatsConnection, space: string,
   return { service, caller, resolve, remaining };
 }
 
+type DisplayLabelActionReply<Action extends keyof typeof DISPLAY_LABEL_COMMANDS> = EpAttributedReply & {
+  reply: { data?: Action extends "list" ? DisplayLabelListData : Action extends "claim" ? DisplayLabelClaimData : DisplayLabelEditData };
+};
+
 /** Prepare a single bound call on the ordinary user credential's accepted generation. */
 export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLAY_LABEL_COMMANDS>(nc: NatsConnection, space: string,
   credential: { bearer: string; connId: string; caller: EpCaller }, action: Action, deadlineMs = 10_000): Promise<
-    (args: Record<string, unknown>) => Promise<EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } }>
+    (args: Record<string, unknown>) => Promise<DisplayLabelActionReply<Action>>
   > {
   const command = DISPLAY_LABEL_COMMANDS[action];
   const { service, caller, remaining } = await prepareDisplayLabelCall(nc, space, {
@@ -139,5 +144,5 @@ export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLA
     caller: credential.caller, connId: credential.connId, get exp() { return bearerExpiryMs(credential.bearer) / 1000; },
   }, command, deadlineMs);
   return async (args) => await invokeCommand(nc, space, service, command, args, { caller, deadlineMs: remaining(), noInstanceRepair: true }) as
-    EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } };
+    DisplayLabelActionReply<Action>;
 }

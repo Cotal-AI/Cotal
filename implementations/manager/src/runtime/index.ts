@@ -17,7 +17,7 @@ import { CustodialPtyRuntime } from "./custodial-pty.js";
 import { LegacyPtyRuntime } from "./pty.js";
 import { ptyPlatformRefusal } from "./pty-platform.js";
 import { HostedPtyRuntime } from "./hosted-pty.js";
-import { unsupportedTransport } from "@cotal-ai/seat";
+import { unsupportedTransport, type EndingNote } from "@cotal-ai/seat";
 import { manifestExtensionNames, materializeFromManifest, runtimeInstallHint } from "@cotal-ai/workspace";
 
 export type { Runtime, RuntimeKind, AgentHandle, AttachSession } from "@cotal-ai/core";
@@ -112,6 +112,7 @@ export function isCustodialRuntime(runtime: ExecutionRuntime): boolean {
 export async function requireRuntimeReap(
   runtime: ExecutionRuntime,
   reference: RuntimeReference,
+  ending: EndingNote,
 ): Promise<{ outcome: "reaped"; detail: string }> {
   if (typeof (runtime as Partial<CustodialRuntime>).reap !== "function")
     throw new Error(`runtime "${runtime.kind}" does not support reap; the orphaned process for ${reference.kind}:${reference.id} cannot be proved gone`);
@@ -121,6 +122,8 @@ export async function requireRuntimeReap(
   // instead left each one free to describe an unread record as a reaped process, which is what both
   // of them did.
   if (evidence.outcome === "absent") throw new RuntimeReapUnproven(runtime.kind, reference);
+  if (!ending.confirmed && ending.kind === "requested")
+    throw new Error("the seat ended, but its ending could not be saved and it may start again after a computer restart");
   return evidence;
 }
 

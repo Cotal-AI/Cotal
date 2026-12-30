@@ -23,6 +23,9 @@ export { connectPipe, darwinLaunchdJob, darwinUserCacheDir, execCurrentProcess, 
 export { runCustodian, type CustodianLaunch } from "./custodian.js";
 export { SEAT_OOM_SCORE_ADJ, preferSeatForOomKill, type OomPreference } from "./oom.js";
 export { readRecordedSeatExit } from "./reap.js";
+export { endingBytes, EndingNote, flushEndingDirectory, readRunEnding, retireRunEnding, updateRunEnding, type EndingState, type RunEnding, type RunEndingTarget } from "./ending-file.js";
+export { hostShutdownObserved } from "./host-shutdown.js";
+export { recordObservedManagerEnd } from "./ending-observer.js";
 export { ConnectorDiagnosticReader } from "./diagnostic.js";
 export { hasWorkScope, prepareWorkScope, probeWorkScopes, reapWorkScope, reserveWorkScope, type WorkScopeRunner } from "./work-scope.js";
 export { StartupConfirmGate, StartupConfirmMatcher, StartupConfirmSequence, type StartupReply, type StartupBlocker, type StartupOutcome, type StartupWatchOutcome, normalizeConfirmText, unmatchedConfirmMessage } from "./startup-confirm.js";

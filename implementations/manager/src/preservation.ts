@@ -1,6 +1,6 @@
-import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
+import { copyPersonaEndpoints, describeCleanupFailures, EpEnvelopeError, principalKey, realDirNoSymlink, rejectionText, removeSeatStore, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CleanupFailure, CotalEndpoint, RemoteRetainedAgentRefusalReason, RuntimeReference } from "@cotal-ai/core";
-import { bootToken, identityVerdict, parseSeatRecord, readRecord, recordPath, socketPath } from "@cotal-ai/seat";
+import { bootToken, EndingNote, identityVerdict, parseSeatRecord, readRecord, recordPath, socketPath, type SeatRecord as CustodyRecord } from "@cotal-ai/seat";
 import { agentLifecycleSecretFilePaths, isBootIdentity, LEGACY_MANAGER_RESUME_MAX_AGENTS, shippedPersonaReplaced } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -16,10 +16,13 @@ import { readInlineOpenCodePermission, usesInlineOpenCodePermission } from "./in
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 import { RELEASED_LIMIT_STEPS_MS, RELEASED_REFUSAL_STEPS_MS, RELEASED_RETRY_STEPS_MS, retainedRetry, retryDelay, type ReleasedAdoptionOutcome } from "./released-adoption-retry.js";
-import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readOwnedPrivateFile, readPrivateSeatRecord, readReleasedSeatReference, releasedSeatNames, removeProvedReleasedSeatReference, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference, type SeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, parseSeatRecordText, readOwnedPrivateFile, readPrivateSeatRecord, readReleasedSeatReference, releasedSeatNames, releasedSeatReferencePath, removeProvedReleasedSeatReference, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord, type ReleasedSeatReference, type SeatRecord } from "./resume.js";
 import { custodyRoot, custodyStopWasRequested, observedCustodyExit } from "./runtime/custodial-pty.js";
 import { launchEvidence, processHost, processHostRefusal, recordedProcessExited, stoppedProcessRefusal } from "./runtime/stopped-processes.js";
 import { RetainedAgentRefusalError } from "./remote-authority.js";
+import { HostedPtyRuntime } from "./runtime/hosted-pty.js";
+import { runningCustody } from "./running-custody.js";
+import { beginSeatEnding, bindSeatEnding, matchingSeatEnding, seatEndingOf, stopSeatRun, trackSeatEnding, UNSAVED_STOP } from "./seat-ending.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { ReleaseOutcome } from "@cotal-ai/seat";
 import { requireRuntimeReap } from "./runtime/index.js";
@@ -51,8 +54,15 @@ interface ReleasedAdoption {
   error?: string;
 }
 
-function custodyDirsBySeatName(space: string, managerInstanceId: string): Map<string, string[]> {
-  const byName = new Map<string, string[]>();
+interface TakeoverCandidate {
+  reference: RuntimeReference;
+  lifecycleUid: string;
+  custody: readonly CustodyRecord[];
+  running?: CustodyRecord;
+}
+
+function custodyBySeatName(space: string, managerInstanceId: string): Map<string, CustodyRecord[]> {
+  const byName = new Map<string, CustodyRecord[]>();
   if (process.platform !== "linux") return byName;
   const root = custodyRoot();
   let entries: string[];
@@ -60,16 +70,18 @@ function custodyDirsBySeatName(space: string, managerInstanceId: string): Map<st
   for (const dirId of entries) {
     if (!SEAT_DIR_ID.test(dirId)) continue;
     let file: string;
-    try { file = recordPath(root, dirId); } catch { continue; }
+    try {
+      if (!realDirNoSymlink(root, dirId)) continue;
+      file = recordPath(root, dirId);
+    } catch { continue; }
     const rawText = readOwnedPrivateFile(file);
     if (rawText === undefined) continue;
     try {
-      const rec = JSON.parse(rawText) as { id?: unknown; name?: unknown; socket?: unknown; space?: unknown; managerInstanceId?: unknown };
+      const rec = parseSeatRecord(rawText);
       if (rec.id !== dirId || rec.socket !== socketPath(root, dirId)) continue;
       if (rec.space !== space || rec.managerInstanceId !== managerInstanceId) continue;
-      if (typeof rec.name !== "string" || rec.name.length === 0) continue;
       const list = byName.get(rec.name) ?? [];
-      list.push(dirId);
+      list.push(rec);
       byName.set(rec.name, list);
     } catch { continue; }
   }
@@ -156,6 +168,7 @@ export interface PreservationDeps {
   onAgentExit: (...args: Parameters<Manager["onAgentExit"]>) => ReturnType<Manager["onAgentExit"]>;
   recordContinuityAtStop: (...args: Parameters<Manager["recordContinuityAtStop"]>) => ReturnType<Manager["recordContinuityAtStop"]>;
   recordedRuntime: (...args: Parameters<Manager["recordedRuntime"]>) => ReturnType<Manager["recordedRuntime"]>;
+  runtimeFor: (...args: Parameters<Manager["runtimeFor"]>) => ReturnType<Manager["runtimeFor"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   resumeEntry: (...args: Parameters<Manager["resumeEntry"]>) => ReturnType<Manager["resumeEntry"]>;
   resumeEntryOf: (...args: Parameters<Manager["resumeEntryOf"]>) => ReturnType<Manager["resumeEntryOf"]>;
@@ -210,6 +223,7 @@ export function preservationDeps(m: Manager): PreservationDeps {
     onAgentExit: (...args) => m["onAgentExit"](...args),
     recordContinuityAtStop: (...args) => m["recordContinuityAtStop"](...args),
     recordedRuntime: (...args) => m["recordedRuntime"](...args),
+    runtimeFor: (...args) => m["runtimeFor"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     resumeEntry: (...args) => m["resumeEntry"](...args),
     resumeEntryOf: (...args) => m["resumeEntryOf"](...args),
@@ -560,9 +574,11 @@ export class Preservation {
     for (const a of [...this.agents.values()]) a.suppressCleanup = true;
     await Promise.all(
       [...this.agents.values()].map(async (a) => {
+        const ending = seatEndingOf(a.handle);
+        const note = EndingNote.requested(ending, "preservation");
         try {
           // A preservation cut must not run the connector's logical leave/cleanup hooks.
-          a.handle.stop({ graceful: false });
+          stopSeatRun(a.handle, note, false);
         } catch (e) {
           failures.push({ name: a.name, id: a.id, error: `stop failed: ${rejectionText(e)}` });
           return;
@@ -570,6 +586,7 @@ export class Preservation {
         try {
           await this.awaitHandleExit(a.handle);
           if (this.agents.get(a.name) === a) this.agents.delete(a.name);
+          if (ending && !note.confirmed) failures.push({ name: a.name, id: a.id, error: "the agent ended, but its ending could not be saved and it may start again after a computer restart" });
         } catch (e) {
           failures.push({ name: a.name, id: a.id, error: rejectionText(e) });
         }
@@ -699,11 +716,10 @@ export class Preservation {
       if (a.suppressCleanup || this.deps.recordPendingRetirement(this.parts.seatStop.teardownTarget(a), false, a.handle, true)) mayGo.add(a);
       if ((process.platform !== "win32" || a.handle.kind !== "pty") && !recordsItsStop(a.handle)) {
         this.agents.delete(a.name);
-        if (mayGo.has(a)) this.dropSeatRecord(a);
       }
       const refused = this.stopHandle(a, true, { kind: "stopped-shutdown" });
-      if (refused === undefined) stopped.push(a);
-      else failures.push(`${a.name}: stop failed: ${refused}`);
+      if (refused === undefined || refused === UNSAVED_STOP) stopped.push(a);
+      if (refused !== undefined) failures.push(`${a.name}: ${refused}`);
     }
     // A runtime stop request is not exit proof. Do not release the manager lease or registration
     // while any seat may still hold this instance's broker rails: that creates the exact orphan
@@ -717,8 +733,8 @@ export class Preservation {
         await this.awaitHandleExit(a.handle);
         if ((process.platform === "win32" && a.handle.kind === "pty") || recordsItsStop(a.handle)) {
           this.agents.delete(a.name);
-          if (mayGo.has(a)) this.dropSeatRecord(a);
         }
+        if (mayGo.has(a)) this.dropSeatRecord(a);
         this.deps.seatExited(a);
         this.logSeatReaped(a, { kind: "stopped-shutdown" });
       } catch (e) {
@@ -798,8 +814,10 @@ export class Preservation {
         try {
           // A static manager records an adoptable seat at launch and keeps that record current. A
           // user-mode manager records nothing until here.
-          if (this.userMode)
+          if (this.userMode) {
             writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [], lastStoppedAt: a.lastStoppedAt, ...(a.handle.workReference ? launchEvidence(a.handle) : {}), agent: this.resumeEntryOf(a) });
+            bindSeatEnding(seatEndingOf(a.handle), this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
+          }
           writeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, { version: "cotal-released-seat/v1", lifecycleUid: a.lifecycleUid, kind: reference.kind, id: reference.id });
         } catch (e) {
           if (e instanceof HeldSeatRecordError) {
@@ -874,7 +892,7 @@ export class Preservation {
     return { ok, counts: { held, notHeld, noReply }, words };
   }
 
-  /** Take back user-mode seats a previous manager released while they were still running. A seat
+  /** Take back user-mode seats that outlived their Manager. A seat
    *  the runtime adopts is watched, and retired when that watch proves it gone. A seat the runtime
    *  has already reaped is retired now. Every other seat has its own backoff, which is slower after the
    *  service refused to validate it. A call during a scan joins it, and the directory is read once more after
@@ -911,10 +929,12 @@ export class Preservation {
   /** Try each released seat that is due. Returns when the next one is, or Infinity. */
   private async scanReleasedSeats(quiet: boolean): Promise<number> {
     if (Date.now() < this.adoptionLimitUntil) return this.adoptionLimitUntil;
-    let names: string[], custodyDirs: Map<string, string[]>;
+    let names: string[], custody: Map<string, CustodyRecord[]>;
     try {
       names = releasedSeatNames(this.config.workspaceRoot, this.config.space);
-      custodyDirs = names.length ? custodyDirsBySeatName(this.config.space, this.managerInstanceId) : new Map();
+      const hosted = this.runningTakeoverAvailable();
+      custody = names.length || hosted ? custodyBySeatName(this.config.space, this.managerInstanceId) : new Map();
+      if (hosted) names = [...new Set([...names, ...custody.keys()])].sort();
     } catch (e) {
       return this.failedAdoption("", "the released seats could not be listed", e);
     }
@@ -931,22 +951,22 @@ export class Preservation {
     this.adoptionLimitedAt = undefined;
     for (const name of [...names.slice(start), ...names.slice(0, start)]) {
       try {
-        const pointer = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name, true);
-        if (!pointer) continue;
+        const candidate = this.adoptionCandidate(name, custody.get(name) ?? []);
+        if (!candidate) continue;
         // A pending retirement owns the lifecycle. Keep checking while its pointer stays, so an
         // old journal that cannot account for the pointer does not stop custody recovery when it settles.
-        if (this.deps.retirementPending(pointer.lifecycleUid)) {
-          next = Math.min(next, Date.now() + RELEASED_RETRY_STEPS_MS[0]);
+        if (this.deps.retirementPending(candidate.lifecycleUid)) {
+          if (!candidate.running) next = Math.min(next, Date.now() + RELEASED_RETRY_STEPS_MS[0]);
           continue;
         }
-        const key = JSON.stringify([pointer.lifecycleUid, pointer.kind, pointer.id]);
+        const key = JSON.stringify([candidate.lifecycleUid, candidate.reference.kind, candidate.reference.id]);
         let attempt = this.releasedAdoptions.get(name);
         if (attempt?.key !== key) {
           attempt = { key, retryAt: 0, failures: 0, refused: false };
           this.releasedAdoptions.set(name, attempt);
         }
         if (attempt.retryAt <= Date.now()) {
-          const outcome = await this.adoptReleasedSeat(name, custodyDirs.get(name), quiet);
+          const outcome = await this.adoptReleasedSeat(name, candidate, quiet);
           if (outcome === "done") {
             this.releasedAdoptions.delete(name);
             continue;
@@ -997,25 +1017,45 @@ export class Preservation {
     attempt.retryAt = Date.now() + retryDelay(refused ? RELEASED_REFUSAL_STEPS_MS : RELEASED_RETRY_STEPS_MS, attempt.failures++);
   }
 
-  private async adoptReleasedSeat(name: string, matchingCustodyDirs?: readonly string[], quiet = false): Promise<ReleasedAdoptionOutcome> {
-    const pointerRef = readReleasedSeatReference(this.config.workspaceRoot, this.config.space, name, true);
-    if (!pointerRef) return "done";
-    if (this.deps.retirementPending(pointerRef.lifecycleUid)) return "retry";
-    if (matchingCustodyDirs) {
-      for (const dirId of matchingCustodyDirs) {
-        if (dirId === pointerRef.id) continue;
-        reportHeldSeatRecord(this.state, new HeldSeatRecordError(recordPath(custodyRoot(), dirId), "a stale custody record matches this seat name"));
-      }
+  private adoptionCandidate(name: string, custody: readonly CustodyRecord[]): TakeoverCandidate | undefined {
+    const root = this.config.workspaceRoot, space = this.config.space;
+    const released = readReleasedSeatReference(root, space, name, true);
+    if (released) return { reference: { kind: released.kind, id: released.id }, lifecycleUid: released.lifecycleUid, custody };
+    if (!this.runningTakeoverAvailable() || !custody.some((seat) => seat.lifecycleUid)) return;
+    const record = readPrivateSeatRecord(root, space, name);
+    if (!record || record.agent.name !== name || record.agent.space !== space || record.instanceId !== this.managerInstanceId) return;
+    const running = runningCustody(record, custody);
+    if (running) return { reference: { kind: "pty", id: running.id }, lifecycleUid: record.agent.identity.lifecycleUid, custody, running };
+  }
+
+  private runningTakeoverAvailable(): boolean {
+    return this.config.remoteAuthority !== undefined && this.config.execution === "runtime" &&
+      this.deps.runtimeFor(undefined) instanceof HostedPtyRuntime;
+  }
+
+  private async adoptReleasedSeat(name: string, candidate: TakeoverCandidate, quiet: boolean): Promise<ReleasedAdoptionOutcome> {
+    const { reference, running } = candidate;
+    const { workspaceRoot: root, space } = this.config;
+    if (running && !this.runningTakeoverAllowed()) return "done";
+    const pointerRef = readReleasedSeatReference(root, space, name, true);
+    if (!running && !pointerRef) return "done";
+    if (pointerRef && (running || pointerRef.lifecycleUid !== candidate.lifecycleUid ||
+        pointerRef.kind !== reference.kind || pointerRef.id !== reference.id)) return "retry";
+    if (this.deps.retirementPending(candidate.lifecycleUid)) return "retry";
+    for (const seat of candidate.custody) {
+      if (seat.id === reference.id) continue;
+      reportHeldSeatRecord(this.state, new HeldSeatRecordError(recordPath(custodyRoot(), seat.id), "a stale custody record matches this seat name"));
     }
-    const seatPath = seatRecordPath(this.config.workspaceRoot, this.config.space, name);
-    const record = readPrivateSeatRecord(this.config.workspaceRoot, this.config.space, name);
-    if (!record) {
+    const seatPath = seatRecordPath(root, space, name);
+    const text = readOwnedPrivateFile(seatPath);
+    if (text === undefined) {
       reportHeldSeatRecord(this.state, new HeldSeatRecordError(seatPath, "the seat record could not be read as an owner-private regular file"));
       return "retry";
     }
+    const record = parseSeatRecordText(seatPath, space, name, text);
     const identity = record.agent.identity;
     if (identity.mode !== "user") return "done";
-    if (identity.lifecycleUid !== pointerRef.lifecycleUid) {
+    if (identity.lifecycleUid !== candidate.lifecycleUid) {
       if (!quiet) console.error(`! ${name}: custody record and seat record disagree on space, instance, or lifecycle; leaving the seat untouched`);
       return "done";
     }
@@ -1029,11 +1069,14 @@ export class Preservation {
       reportHeldSeatRecord(this.state, new HeldSeatRecordError(seatPath, hostRefusal));
       return record.state === "ended" ? "retry" : "done";
     }
-    if (record.state === "ended") return this.retireEndedRelease(record, identity, pointerRef, seatPath);
-    return this.adoptLiveReleasedSeat(record, identity, { kind: pointerRef.kind, id: pointerRef.id }, seatPath, quiet);
+    if (record.state === "ended") return pointerRef ? this.retireEndedRelease(record, identity, pointerRef, seatPath) : "done";
+    return this.adoptLiveReleasedSeat(record, identity, reference, seatPath, quiet, running, text);
   }
 
-  private async adoptLiveReleasedSeat(record: SeatRecord, identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>, reference: RuntimeReference, seatPath: string, quiet: boolean): Promise<ReleasedAdoptionOutcome> {
+  private async adoptLiveReleasedSeat(
+    record: SeatRecord, identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>,
+    reference: RuntimeReference, seatPath: string, quiet: boolean, running: CustodyRecord | undefined, text: string,
+  ): Promise<ReleasedAdoptionOutcome> {
     const { name } = record.agent;
     if (record.version === "cotal-seat-record/v2")
       checkV2SeatRecordLaunch(seatPath, record, identity.lifecycleUid);
@@ -1049,7 +1092,8 @@ export class Preservation {
     try {
       // The process already exists. Keep every identity, integrity, authority and ACL check, but do
       // not require its launch form to be replayable until a path actually starts a new process.
-      const { access, role } = await this.validateRetainedAuthority(record.agent, "adopt-running");
+      const { access, role } = await (running ? withTimeout(this.validateRetainedAuthority(record.agent, "adopt-running"), 8_000,
+        "the sign-in service did not confirm the retained agent") : this.validateRetainedAuthority(record.agent, "adopt-running"));
       current = { ...record, agent: { ...record.agent, role: role || undefined, launch: { ...record.agent.launch, ...access } } };
     } catch (e) {
       // The validation names the agent in an error of its own and carries the service's refusal as the cause.
@@ -1065,6 +1109,7 @@ export class Preservation {
     if (held && !(refused && held.lifecycleUid !== identity.lifecycleUid)) return "done";
     const runtime = await this.deps.recordedRuntime(reference.kind);
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "done";
+    if (running) return this.takeBackRunningSeat(runtime, current, identity, running, text, refused?.reason);
     let handle: AgentHandle;
     try {
       handle = await runtime.adopt(reference);
@@ -1077,7 +1122,9 @@ export class Preservation {
       if (!refused && current.launchBoot && !custodyStopWasRequested(reference) &&
           await (exited ? this.deps.keepAdoptedExit(current, exited) : this.deps.recoverStoppedLaunch(current))) return "done";
       try {
-        await requireRuntimeReap(runtime, reference);
+        const ending = matchingSeatEnding(this.config.workspaceRoot, this.config.space, name, this.managerInstanceId, identity.lifecycleUid);
+        const note = exited ? EndingNote.alreadyEnded() : ending ? EndingNote.requested(ending.target, "released-custody-reap") : EndingNote.unrecordedRequest();
+        await requireRuntimeReap(runtime, reference, note);
       } catch {
         // The runtime could not prove the seat gone. Leave the record for a later start.
         return "retry";
@@ -1113,13 +1160,52 @@ export class Preservation {
     return "done";
   }
 
+  private async takeBackRunningSeat(
+    runtime: ReturnType<PreservationDeps["runtimeFor"]>,
+    current: SeatRecord, identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>,
+    running: CustodyRecord, text: string, refused: RemoteRetainedAgentRefusalReason | undefined,
+  ): Promise<ReleasedAdoptionOutcome> {
+    if (!(runtime instanceof HostedPtyRuntime) || !this.runningTakeoverAllowed()) return "done";
+    const { workspaceRoot: root, space } = this.config;
+    const { name } = current.agent;
+    if (!realDirNoSymlink(root, ".cotal", "seat-records", space)) return "done";
+    const path = seatRecordPath(root, space, name);
+    const pointer = releasedSeatReferencePath(root, space, name);
+    const pointerStillAbsent = () => lstatSync(pointer, { throwIfNoEntry: false }) === undefined;
+    const exactCustody = () => {
+      const observed = runningCustody(current, custodyBySeatName(space, this.managerInstanceId).get(name) ?? []);
+      return observed?.id === running.id && observed.custodianPid === running.custodianPid &&
+        observed.custodianStart === running.custodianStart && observed.token === running.token;
+    };
+    if (readOwnedPrivateFile(path) !== text || this.deps.retirementPending(identity.lifecycleUid) || !exactCustody() || !pointerStillAbsent()) return "retry";
+    const handle = await runtime.claimRunning(running);
+    let superseded = false;
+    const unsubscribe = handle.onSuperseded(() => { superseded = true; });
+    try {
+      return await this.finishReleasedSeatAdoption(current, identity, handle, refused, () => {
+        if (superseded || !this.runningTakeoverAllowed() || this.deps.retirementPending(identity.lifecycleUid) || this.agents.has(name)) return false;
+        return handle.status() === "running" && exactCustody() && Boolean(realDirNoSymlink(root, ".cotal", "seat-records", space)) &&
+          pointerStillAbsent() && readOwnedPrivateFile(path) === text;
+      });
+    } finally {
+      unsubscribe();
+      if (this.agents.get(name)?.handle !== handle) handle.close();
+    }
+  }
+
+  private runningTakeoverAllowed(): boolean {
+    return !this.adoptionRetryStopped && !this.config.shutdownReadiness.signal.aborted && this.maintenanceState === "active";
+  }
+
   private async finishReleasedSeatAdoption(
     record: SeatRecord,
     identity: Extract<ManagerResumeAgent["identity"], { mode: "user" }>,
     handle: AgentHandle,
     refused: RemoteRetainedAgentRefusalReason | undefined,
+    canPlace?: () => boolean,
   ): Promise<ReleasedAdoptionOutcome> {
     const { name, launch } = record.agent;
+    const root = this.config.workspaceRoot, space = this.config.space;
     // Both connector moves and stopping a live adopted conversation require its control proof.
     const adoptedControl = refused ? undefined : await adoptRetainedControlEndpoint({
       root: this.config.workspaceRoot,
@@ -1129,6 +1215,14 @@ export class Preservation {
       instanceId: this.managerInstanceId,
       expectedSessionId: launch.sessionId,
     });
+    if (canPlace && !canPlace()) return "done";
+    const currentEnding = matchingSeatEnding(root, space, name, this.managerInstanceId, identity.lifecycleUid);
+    if (currentEnding?.row.state === "requested") {
+      stopSeatRun(handle, EndingNote.requested(currentEnding.target, "takeover-stop"), true);
+      await this.awaitHandleExit(handle);
+      return "done";
+    }
+    if (canPlace && currentEnding && currentEnding.row.state !== "running") return "done";
     const controlPath = agentLifecycleSecretFilePaths(this.config.workspaceRoot, this.config.space, name, identity.lifecycleUid).control;
     const agent: ManagedAgent = {
       name,
@@ -1177,11 +1271,16 @@ export class Preservation {
         ...recordedKeptLaunch(this.config.workspaceRoot, this.managerInstanceId, record.agent),
       },
     };
+    const ending = currentEnding?.row.state === "running" ? currentEnding.target : (handle.status() === "running" && !currentEnding
+      ? beginSeatEnding(root, space, this.managerInstanceId, identity.lifecycleUid, false) : undefined);
+    trackSeatEnding(handle, ending);
     if (refused) return this.endRefusedSeat(agent, refused);
     this.agents.set(name, agent);
     const { state: _state, ...live } = record;
-    try { writeSeatRecord(this.config.workspaceRoot, { ...live, version: "cotal-seat-record/v1" }); }
-    catch (error) {
+    try {
+      writeSeatRecord(root, { ...live, version: "cotal-seat-record/v1" });
+      bindSeatEnding(ending, root, space, name, identity.lifecycleUid);
+    } catch (error) {
       if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
       else console.error(`! ${name}: its adopted seat record could not be refreshed (${rejectionText(error)})`);
     }

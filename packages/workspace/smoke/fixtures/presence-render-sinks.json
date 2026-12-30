@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1356,
+    "total": 1357,
     "honest-text": 78,
     "presence-only-glyph/count": 146,
     "command-ack": 27,
-    "non-render/control": 1105
+    "non-render/control": 1106
   },
   "grantOutputs": {
     "extensions/connector-core/src/tool-specs-manager.ts": "A live start reports acceptance without claiming the helper has joined.",
@@ -6769,6 +6769,13 @@
       "anchor": "`its discovery document answered HTTP ${response.status}`",
       "class": "non-render/control",
       "rationale": "Conversation identity discovery failure: the discovery document's HTTP status; not agent presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/conversation-resume.ts",
+      "kind": "derived-output",
+      "anchor": "canonicalJson(resumed)",
+      "class": "non-render/control",
+      "rationale": "Serializes the expected lifecycle-bound resume envelope solely for an equality check. The serialized value is never rendered."
     },
     {
       "path": "implementations/cli/src/lib/conversation-resume.ts",

@@ -313,16 +313,19 @@ async function addAndCheckLabel(session: LabelSession, actor: string, uid: strin
   return stored;
 }
 
-function expectLabelRefusal(reply: EndpointReply): void {
+const labelsDenied = "You are not authorized to use display labels on that channel.";
+const startUnrecorded = "This agent can't use channel tags: there is no record of who started it. A signed-in person, or an agent with such a record, must start it through a Manager.";
+
+function expectLabelRefusal(reply: EndpointReply, message: string): void {
   assert.equal(reply.ok, false);
-  assert.deepEqual(reply.error, { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." });
+  assert.deepEqual(reply.error, { code: "permission-denied", outcome: "not-executed", message });
   assert.equal(reply.data, undefined);
 }
 
-async function checkLabelRefusals(session: LabelSession, channel: string, tag: string, stored?: StoredLabel) {
-  expectLabelRefusal(await session.ask("label-add", channel, tag));
+async function checkLabelRefusals(session: LabelSession, channel: string, tag: string, stored?: StoredLabel, message = labelsDenied) {
+  expectLabelRefusal(await session.ask("label-add", channel, tag), message);
   assert.deepEqual(await session.read(channel), stored);
-  expectLabelRefusal(await session.ask("label-list", channel));
+  expectLabelRefusal(await session.ask("label-list", channel), message);
   assert.deepEqual(await session.read(channel), stored);
 }
 
@@ -1864,7 +1867,7 @@ try {
       assert.equal(row.originalDelegation, undefined);
       await withLabelSession(managerRoot, actor, row.lifecycleUid, ["label-add", "label-list"], async session => {
         assert.equal(await session.read(channel), undefined);
-        await checkLabelRefusals(session, channel, "unproved");
+        await checkLabelRefusals(session, channel, "unproved", undefined, startUnrecorded);
       });
     });
   });

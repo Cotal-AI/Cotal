@@ -42,12 +42,20 @@ redirect following. The body is:
 }
 ```
 
-`grant` is the exact grant from issuance, not an empty object or a new selection. The authority compares
-the grant as canonical JSON after sorting the `scope`, `allowSubscribe` and `allowPublish` lists without removing duplicates. The
-authority verifies the actor secret in constant time, checks the exact live lifecycle and
-grant, and applies current approval and revocation policy. It MUST NOT issue a bearer,
-recreate a retired lifecycle, or extend an approval. It returns HTTP 200 with
-`{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed" }` only if that approval still holds.
+`grant` is the exact grant from issuance, not an empty object or a new selection. A client that
+accepts the current grant in a resume response MAY add `"conversationResumeGrant": true` at the
+top level of the request body. The authority compares grants as canonical JSON after sorting the
+`scope`, `allowSubscribe` and `allowPublish` lists without removing duplicates. The authority
+verifies the actor secret in constant time, checks the exact live lifecycle, and applies current
+approval and revocation policy. It MUST NOT issue a bearer, recreate a retired lifecycle, or
+extend an approval. If the approval still holds and the grants match, it returns HTTP 200 with
+`{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed" }`. If the approval still holds, the request
+opts in, and the only differences in a well-formed grant are in `scope`, `allowSubscribe` or
+`allowPublish`, it returns HTTP 200 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "resumed", "grant": <current-grant> }`.
+The `grant` contains the live exchange `scope`, the live `role` or `null`, the current
+`allowSubscribe` and `allowPublish` lists, and empty `subscribe` and `endpoints` lists. It describes
+current access and does not change or replace the saved approval. Without the opt-in, any mismatch
+is refused. With it, a mismatch in any other field is refused.
 The refusal is HTTP 401 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "refused" }`.
 Before it verifies the secret, the authority uses the same refusal and refusal budget for a missing
 row, a wrong secret, or a failed row read. After it verifies the secret, it returns HTTP 503 for a
@@ -6887,9 +6895,9 @@ An issued credential without that row has no listing generation either. A client
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
 
 For channel display labels (§13.24), a user-auth credential that has a ledger row and holds `tags`
-also holds the five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and
+also holds the six `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and
 `label-list-many` on that listing generation. A principal with no ledger row, such as a chat session,
-receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
+receives none of these rows. A credential of an interactive grant with `admin` also holds the seventh
 row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
 grant and root credential. Reuse requires matching sources as well as an identical ceiling.
 An agent that signs in with its own issued generation holds them on that generation. At that sign-in the auth service
@@ -6906,7 +6914,7 @@ chat sessions and static credentials do not receive it.
 A user-auth credential of an interactive ledger row also holds, on its listing generation, the two `auth` request
 rows of `access-outgoing` and `access-incoming` (§15.9), whatever its scope. Its generation binds the exact actor
 grant and the root credential whatever its scope, including when the scope holds neither `tags` nor `admin`. In
-revision 6 of `ai.cotal.auth`, no other credential receives these two rows: static credentials and elevated user-auth
+revision 7 of `ai.cotal.auth`, no other credential receives these two rows: static credentials and elevated user-auth
 views, `channel-purger` included, do not.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
@@ -10267,22 +10275,28 @@ Display labels are shared metadata for one concrete channel name in one user-aut
 are stored separately from access policy. No access rule reads a display label. Open and static
 credential spaces do not serve display labels.
 
-From revision 5, `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
+`ai.cotal.auth` serves seven untargeted, ephemeral display label commands with a reply expected, `label-claim` from revision 6 and the others from revision 5:
 
 | Command | Input | Success data |
 | --- | --- | --- |
 | `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-claim` | `{channel, tag}` | `{channel, labelVersion, status, held?}` |
 | `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
 | `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
 | `label-purge` | `{channel}` | `{channel, result}` |
 
-Revision 6 of `ai.cotal.auth` adds `cut-agent` (§15.8), `access-outgoing` and `access-incoming` (§15.9), and changes none of these commands.
+Revision 7 of `ai.cotal.auth` adds `cut-agent` (§15.8), `access-outgoing` and `access-incoming` (§15.9), and changes none of these commands.
 
 The shapes are closed. A display label, the `tag` field, is `name` or `name:value`. It is not an
 access tag (§15). Each component matches `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the
-valued form and replaces all valued labels with the same name. A bare label of that name remains independent. `label-list` returns distinct
+valued form and replaces all valued labels with the same name. A bare label of that name remains independent. `label-claim` also
+requires the valued form. It stores the label only while the channel holds no other valued label with the same name. If the channel holds
+one or more others and not the requested one, it changes nothing and answers `status: "taken"` with `held`, those labels in lexical order; no
+other status carries `held`. The write is conditional on the labels it was decided on, so of two claims for one
+name at the same time at most one is stored. A claim is not a lease: it does not expire, any caller that may edit can replace or remove the label, and it gives no access. The
+label is the only identity a claim has, so two callers that claim the same label both succeed. `label-list` returns distinct
 labels in lexical order and refuses an absent channel. A label record alone does not make a
 channel exist.
 
@@ -10310,8 +10324,8 @@ restore that an earlier release began and owes the label seal, every label comma
 says labels are off for the space until the mesh is stopped and started once.
 
 `labelVersion` starts at zero. It changes when a channel's labels change and when a purge writes its fence, including for an empty set. A mutation
-reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
-unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
+reports `stored` or `unchanged`, and a claim also `taken`. Adding or claiming an existing label and removing an absent label are
+unchanged. The audit of a stored claim records `add`, so an earlier Auth service reads the record. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
 label limit. Display label records do not expire. A channel removed without purge and created
 again under the same name shows its labels. On a user-auth space, the Auth service checks the
 signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both, except that `cotal channel remove --purge` skips the second clearing when the channel was absent at discovery and the purge purged and removed nothing. The web dashboard and the console do no discovery, so they always clear twice.
@@ -10328,17 +10342,18 @@ unconfirmed before the removal, a user-auth purge MUST leave history and registr
 Neither operation modifies access assignments.
 Deleting a space removes its display label store, including its purge fences.
 
-The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
-`label-set`, `label-list` and `label-list-many` on the credential's issued
+The ordinary user-auth callout grants the six request subjects of `label-add`, `label-remove`,
+`label-set`, `label-claim`, `label-list` and `label-list-many` on the credential's issued
 listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
-It grants the sixth, `label-purge`,
+It grants the seventh, `label-purge`,
 when the credential belongs to an interactive grant whose signed scope includes `admin`; the
 `channel-purger` view holds only that one.
 A person may use these commands from their own signed-in web or terminal session.
-A Manager-started agent may also use `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, when every start in its chain is an issued spawn or a start by an admitted workflow run whose recorded parent is the run's starter (§14.8), the chain reaches a live interactive root of the same owner, and the agent and each link above it hold `tags` and channel read on that channel in their current grant. For `label-list-many`, a chain that does not verify or a link without `tags` refuses the whole call, and a name that the agent or a link above it cannot read is omitted like any unreadable name. A started agent cannot call `label-purge`, which still needs `admin`.
+A Manager-started agent may also use `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many`, when every start in its chain is an issued spawn or a start by an admitted workflow run whose recorded parent is the run's starter (§14.8), the chain reaches a live interactive root of the same owner, and the agent and each link above it hold `tags` and channel read on that channel in their current grant. For `label-list-many`, a chain that does not verify or a link without `tags` refuses the whole call, and a name that the agent or a link above it cannot read is omitted like any unreadable name. A started agent cannot call `label-purge`, which still needs `admin`.
+A Manager that runs beside the Auth service and writes its agents' grants itself records, together with such a grant, the issued spawn that the grant answers. It records one only when the caller of that spawn is the grant's recorded parent and has the same owner, the caller's sign-in was issued under that parent's current grant, and that parent is an interactive root or has a recorded start itself. The record counts as an issued spawn for these commands and for nothing else. A grant without a record stays valid, and its agent is refused these commands. A later write of the same lifecycle does not change the record, and it is removed with the grant.
 The end or revocation of a run (§14.8) does not by itself end this for an agent of that run that is still running. The agent may go on using these commands until it is stopped, its grant is revoked, or it or a link above it no longer passes these checks.
 A connected chat cannot call any label command, even if granted `tags`.
-For `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`, the handler checks the broker-authenticated caller, its live grant with `tags`, and channel read against both the current grant and the issued subscribe permissions. An agent whose channel access the host checks on each use signs in with no channel in its issued permissions. For such an agent the handler takes channel read from that same check, made at that moment for the agent and each link above it, in place of the current grant's channel lists and the issued subscribe permissions. A person's grant must be a proved interactive delegation root, and a started agent's chain must verify as above. The handler checks all of this before an admission and again before the reply.
+For `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many`, the handler checks the broker-authenticated caller, its live grant with `tags`, and channel read against both the current grant and the issued subscribe permissions. An agent whose channel access the host checks on each use signs in with no channel in its issued permissions. For such an agent the handler takes channel read from that same check, made at that moment for the agent and each link above it, in place of the current grant's channel lists and the issued subscribe permissions. A person's grant must be a proved interactive delegation root, and a started agent's chain must verify as above. The handler checks all of this before an admission and again before the reply.
 Revocation blocks new admissions; an edit already admitted may still commit afterward.
 If the final check refuses, a committed label and its audit entry remain.
 
@@ -12883,7 +12898,7 @@ deployment MUST:
 ### 15.8 Cutting an agent
 
 `cut-agent` writes a cut (§15.2) and runs its boundary (§15.5). It is an untargeted, ephemeral
-command with a reply expected on the reserved `auth` endpoint, added by Revision 6 of
+command with a reply expected on the reserved `auth` endpoint, added by Revision 7 of
 `ai.cotal.auth`. No other interface writes a cut. Every client that offers one, a person's
 terminal or browser and an agent's tools included, sends this command over the caller's own
 credential, and every path stores the same rule and audit record apart from `id`, `author`, `at`
@@ -13041,7 +13056,7 @@ A later revision defines the commands that read and remove a cut (§15.2).
 
 ### 15.9 Access read
 
-Revision 6 of `ai.cotal.auth` serves two untargeted, ephemeral commands with a reply expected, each with capability
+Revision 7 of `ai.cotal.auth` serves two untargeted, ephemeral commands with a reply expected, each with capability
 `auth.access-read`. They report effective access (§15.3) at one committed policy revision and write nothing. They
 are not the record interface of §15, do not read the audit trail (§15.6), and do not change the rule-read rules of
 §15.2 or the `see` decision of §15.7.
@@ -13060,7 +13075,7 @@ decision is never a row. A row source is `{rule, inherited}` or `{grant, which, 
 ID, `grant` is `standing` or `launch`, and `which` is the grant's selector. A pattern entry is
 `{action, pattern, effect, sources}`, where `action` is `read`, `post` or `tags`, `effect` is `may` or `may-not`,
 and each source is `{rule}` or `{grant, which}`. `revision` is a decimal string, `complete` a boolean, and `next` a
-cursor string or `null`. Revision 6 reports no `see`, `call` or `manage` decision.
+cursor string or `null`. Revision 7 reports no `see`, `call` or `manage` decision.
 
 In this revision, only an active member acting as a person from their own signed-in session may call these
 commands. The service checks that the caller's credential belongs to an interactive ledger row that is an
@@ -13240,9 +13255,9 @@ narrows the Observer and Admin rows for a governed person.
   in a space where `see` is activated also `P.ep.v1.one.registry.resolve.<owner>.<actor>.<uid>.<g>.*`
   (§13.7, §15.7),
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
-  `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
-  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24) and, on a user-auth
+  the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the six
+  `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-claim|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
+  rows, and from an interactive grant with `admin` the seventh, `label-purge` (§13.24) and, on a user-auth
   mint of an interactive ledger row, the two `P.ep.v1.one.auth.<access-outgoing|access-incoming>.<owner>.<actor>.<uid>.<g>.*`
   rows (§15.9)
 - in a policy-enabled space, minted by the user-auth callout from a ledger row of either kind
@@ -13702,6 +13717,8 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-30 | **Agents of a Manager beside the Auth service can use channel display labels (§13.24), additive.** Such a Manager records the issued spawn that its agent's grant answers. The same chain check authorizes `label-add`, `label-remove`, `label-set`, `label-claim`, `label-list` and `label-list-many` for that agent. No command, subject, schema or service revision changes. An agent started before this has no such record and stays refused. |
+| 2026-12-30 | **A channel display label can be claimed (§13.15, §13.24, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `label-claim`, with the capability, checks and audit of `label-add`. It stores a `name:value` label only while the channel holds no other value of that name, and otherwise answers `taken` with the labels that are there. An earlier service does not offer the command, and a credential minted before carries no request row for it. The commands of §15.8 and §15.9, which no release has served, move from Revision 6 to Revision 7. |
 | 2026-12-30 | **A person can read which conversation an agent holds (§9, §13.21), additive.** Manager revision 79 adds `agent-session`, which gives the harness's own session ID of one agent to a person who may stop that agent. `ps`, `inspect` and presence are unchanged. A connector that cannot observe every change of conversation confirms no ID. Earlier Managers do not advertise the command; a caller then shows no ID. |
 | 2026-12-30 | **A caller can ask whether an agent could sleep now (§9), additive.** Manager revision 78 adds `check: true` to `sleep`. It answers with the refusal that `sleep` would give, or says what the connector knows about work outside a turn, how many terminals are attached and which running agents it started. It changes nothing. Plain `sleep` refuses while the connector reports work outside a turn that sleep would end; `now: true` is unchanged. Earlier Managers refuse the field before they act. |
 | 2026-12-30 | **What the issued read list holds after a repeated start (§4, §7.1), clarification.** The list belongs to the agent's lifecycle and not to one credential. When the same lifecycle is issued again and the issuer reads its current grant, the list keeps what earlier credentials were minted with, so a channel taken away before that can be given back to the same agent. A reader still requires that the live `allowSubscribe` covers the channel. No subject, schema, digest or service revision changes. |

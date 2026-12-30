@@ -676,9 +676,9 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     await ensureRootCredential(registry, { owner, actor, lifecycleUid: uid, managerInstance: deps.managerInstance }, undefined, policyFor(owner, "chat-session"))
       .catch(error => undoRefusedChat(error, () => settleHolder(owner, holderHash, "rollback"), deps.log));
     await deps.provisionFootprint({ owner, actor, lifecycleUid: uid, read });
-    // a8
-    await readBackActivation(owner, actor, uid, pin.digest);
-    // a9, read back
+    await readBackActivation(owner, actor, uid, pin.digest); // a8
+    if (releasePolicy) await releasePolicy.release({ kind: "chat-session", owner })
+      .catch(error => undoRefusedChat(error, () => settleHolder(owner, holderHash, "rollback"), deps.log));
     idx = await casIndex(owner, holderHash, idx, { ...idx.value, state: "active" });
     const back = await store.readHolder(owner, holderHash);
     if (back === undefined || back.value.state !== "active" || back.value.lifecycleUid !== uid)

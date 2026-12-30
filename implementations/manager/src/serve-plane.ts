@@ -109,7 +109,7 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
     withOpenServeConnection: (...args) => m["withOpenServeConnection"](...args),
     boundedReconnect: (...args) => m["boundedReconnect"](...args),
     renewRemoteBeforeRedial: (...args) => m["renewRemoteBeforeRedial"](...args),
-    stop: (...args) => m["stop"](...args),
+    stop: () => m["stop"]({ unasked: "lost-service" }),
     healFrozenRegistrationGate: (...args) => m["healFrozenRegistrationGate"](...args),
     mintAndStageGoalWriter: (...args) => m["mintAndStageGoalWriter"](...args),
     retireConnection: (...args) => m["retireConnection"](...args),

@@ -196,7 +196,7 @@ const byteEdge: Cell = (broker, account) => worldCell(broker, account, async wor
 
 /** Each credential adds the same byte count; bounded lifecycle spelling accounts for the remainder. */
 function encodingAt(world: Opened, size: number) {
-  const seed = change(world, 13), credential = (n: number) => `sha256-${hex(n, 64)}`;
+  const seed = change(world, 13), credential = (n: number) => hex(n);
   const source = (count: number, extra: number) => ({ ...seed, obligations: seed.obligations.map((work, index) => ({ ...work,
     lifecycle: lifecycle(index).slice(0, 26 + Math.max(0, Math.min(6, extra - index * 6))),
     superseded: index === 0 ? Array.from({ length: count }, (_, n) => credential(n)) : [],
@@ -265,7 +265,7 @@ const interrupted: Cell = async (broker, account) => {
 };
 
 const boundedStrings: Cell = (broker, account) => worldCell(broker, account, async world => {
-  const bounds = room(world), source = change(world, 0), credential = (n: number) => `sha256-${hex(n, 64)}`;
+  const bounds = room(world), source = change(world, 0), credential = (n: number) => hex(n);
   const atLeastTwenty = Math.ceil(20 * bounds.line / pieceRowWidth({ kind: "credential", value: credential(0) }));
   const large = { ...source, obligations: [{ ...obligation(1), id: `${id}.${token}.1`, from: "commit", mark: { state: "open" },
     superseded: Array.from({ length: atLeastTwenty }, (_, n) => credential(n)) }] };
@@ -318,7 +318,8 @@ const growsOnSweep: Cell = (broker, account) => worldCell(broker, account, async
   const committed = await snapshot(world), entry = committed.head.cut!.changes[changeKey(request.changeId)]!;
   assert(!isPolicyPiece(committed.documents[policyDocumentName(request.changeId, entry.document)]!));
   const principal = request.unresolved[0]!;
-  const payload = Array.from({ length: 5_000 }, (_, n) => `sha256-${hex(n, 64)}`);
+  const credentialWidth = Buffer.byteLength(JSON.stringify(hex(0))) + 1;
+  const payload = Array.from({ length: Math.floor(room(world).body / credentialWidth) + 1 }, (_, n) => hex(n));
   const resolve = (duplicate: boolean): PolicyWriteBuild => (head, docs) => {
     const item = { ...obligation(10, principal), superseded: payload };
     return sweepOrdinary(head, docs, { changeId: request.changeId, token: hex(74),
@@ -396,7 +397,7 @@ const largeStart: Cell = (broker, account) => worldCell(broker, account, async w
   const before = await snapshot(world), base = policyOf(before.head).revision;
   const people = Array.from({ length: 5_000 }, (_, n) => member(n + 10));
   const keys = people.map((who, n) => ({ person: who.id, open: n === 0,
-    obligations: [{ ...obligation(n, who), superseded: [`sha256-${hex(n, 64)}`] }] }));
+    obligations: [{ ...obligation(n, who), superseded: [hex(n)] }] }));
   const roots = new Map(keys.map(row => [row.person, [{ lifecycle: row.obligations[0]!.lifecycle, credentialId: row.obligations[0]!.superseded[0]! }]]));
   const owners = { lifecycles: new Map(keys.map(row => [row.obligations[0]!.lifecycle, row.person])), agents: new Map<string, string>() };
   const request: TestRequest = { changeId: id, attempt: "large-start", receiptKey: endKey(id), base, change: { kind: "start" }, altered: people, reach: people, unresolved: [] };

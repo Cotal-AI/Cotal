@@ -49,6 +49,8 @@ export interface StopLocalProcessOptions {
     target: { pid: number; token: string } | { pid: number; token?: undefined };
     stopper: { pid: number; marker: string };
   }) => void;
+  /** After the grace period, while this caller still owns the verified process reservation. */
+  beforeForce?: (target: ProcessIdentityRecord) => void;
   /** Runs, still under the reservation, when a stop that entered `beforeSignal` ends without a
    * confirmed stop. It undoes what `beforeSignal` published: done after the reservation is released,
    * the undo could remove what the next stop to take the reservation published. */
@@ -253,7 +255,10 @@ export async function stopLocalProcess(
     while (state() !== "dead" && Date.now() < graceDeadline) await sleep(100);
     const afterGrace = state();
     if (afterGrace === "alive" || (!stoppedPin && afterGrace === "unknown")) {
-      try { process.kill(pid, "SIGKILL"); } catch { /* raced to exit */ }
+      if (stoppedPin) options.beforeForce?.(stoppedPin);
+      if (state() === "alive" || (!stoppedPin && state() === "unknown")) {
+        try { process.kill(pid, "SIGKILL"); } catch { /* raced to exit */ }
+      }
       const hardDeadline = Date.now() + 3_000;
       while (state() !== "dead" && Date.now() < hardDeadline) await sleep(100);
     }

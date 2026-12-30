@@ -19,7 +19,7 @@ export type PolicyStorePins = Readonly<{ documents: string; runs: string }>;
 export type PolicyStores = Awaited<ReturnType<typeof openPolicyStores>>;
 export type DocumentPut = "stored" | "unproved" | "too-large";
 export type DocumentRead = { status: "read"; documents: BoundedDocumentBytes } | { status: "unavailable" };
-export type RunRead = { status: "read"; run: PolicyLifecycleRun; position: number } | { status: "none" } | { status: "unreadable" } | { status: "unavailable" };
+export type RunRead = { status: "read"; run: PolicyLifecycleRun; position: number } | { status: "none" } | { status: "unreadable"; position: number } | { status: "unavailable" };
 export type RunPut = "stored" | "moved" | "unknown";
 
 const NAME = /^[0-9a-f]{32}\.[0-9a-f]{32}\.[0-9a-f]{64}$/;
@@ -147,13 +147,13 @@ export async function openPolicyStores(options: PolicyStoreConnection & { create
         if (!message) return { status: "none" };
         try {
           const run = parsePolicyLifecycleRun(JSON.parse(decoder.decode(message.data)));
-          return run.lifecycle === lifecycle ? { status: "read", run, position: message.seq } : { status: "unreadable" };
-        } catch { return { status: "unreadable" }; }
+          return run.lifecycle === lifecycle ? { status: "read", run, position: message.seq } : { status: "unreadable", position: message.seq };
+        } catch { return { status: "unreadable", position: message.seq }; }
       } catch (error) { return absent(error) ? { status: "none" } : { status: "unavailable" }; }
     },
-    async putRun(value: PolicyLifecycleRun, position: number): Promise<RunPut> {
+    async putRun(value: PolicyLifecycleRun, position: number, admitted?: () => boolean): Promise<RunPut> {
       const run = parsePolicyLifecycleRun(value), subject = runSubject(run.lifecycle), bytes = encoder.encode(canonicalJson(run));
-      if (await inspect("runs") === "unavailable") return "unknown";
+      if (await inspect("runs") === "unavailable" || admitted?.() === false) return "unknown";
       try {
         const ack = await connection.manager.jetstream().publish(subject, bytes, { expect: { lastSubjectSequence: position }, retries: 1 });
         return ack.stream === runs.stream ? "stored" : "unknown";
