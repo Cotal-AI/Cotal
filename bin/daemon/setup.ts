@@ -766,13 +766,16 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     if (manager.state !== "answering") throw managerNotAnswering(manager, unit, opts.space, opts.daemonHome);
     const available = manager.connectors?.filter(connector => connector.state === "available") ?? [];
     const known = installableApplications(manager);
+    // While the space can't be reached, the list of agent apps may be older than the loss.
+    const unread = lost !== undefined && !available.length;
     // A computer without an agent app connects all the same. Only its agents wait for the app.
-    const missing = available.length || isWorkflowUpdateWait(manager.reason) ? undefined
+    const missing = available.length || unread || isWorkflowUpdateWait(manager.reason) ? undefined
       : agentAppFailure(manager.connectors)
         ?? noAgentAppYet(known);
-    const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : "unavailable", detail: missing ?? `${available.length} available`, applications: known };
+    const said = missing ?? (unread ? "not checked while the space can't be reached" : `${available.length} available`);
+    const inventory: SetupStep = { step: "applications", outcome: available.length ? "available" : unread ? "unknown" : "unavailable", detail: said, applications: known };
     if (missing) steps.push(inventory);
-    opts.report(`connectors: ${missing ?? `${available.length} available`}`, inventory);
+    opts.report(`connectors: ${said}`, inventory);
     const state = lost ? "connecting" : "connected";
     steps.push({ step: "connect", outcome: state, detail: lost ?? "the agent host is connected to the space" });
     opts.report(`connect: ${state}`, steps.at(-1));
