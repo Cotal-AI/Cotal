@@ -110,7 +110,7 @@ If you have already installed the new version, first install the version the man
 `npm install -g cotal-ai@<earlier version>`, then start with step 1. `cotal update` prints these commands
 with both versions filled in when all of this is true:
 
-- The stack was started with plain `cotal up`, not from a file with `cotal up -f`.
+- The stack was started with plain `cotal up` or `cotal team boot`, not with `cotal up -f`.
 - It runs on Linux and its agents sign in with a key on this computer. `cotal down --dry-run` then shows
   the mode `static auth`.
 - Every running agent is a Claude Code agent in the manager's own terminal (`pty`).

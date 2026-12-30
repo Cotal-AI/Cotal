@@ -107,33 +107,36 @@ export async function hasEligibleLocalLegacyCutover(target: Record<string, unkno
 /** The Managers a person was told about before the connectors were updated. Each gets an answer later. */
 const announced = new Set<string>();
 
-/** A Manager this update has to move, as it answered. `silent` when it gave no answer, undefined when it
- *  has the version already or is held elsewhere. */
+/** A Manager this update has to move, as it answered. `silent` when it gave no answer, `current` when it
+ *  has the version already, undefined when it is held elsewhere. */
 async function managerToMove(
   manager: OwnUpdateManager,
   targetVersion: string,
-): Promise<{ controlTarget: ControlTarget; oldVersion: string; sourceEpoch: number | undefined } | "silent" | undefined> {
+): Promise<{ controlTarget: ControlTarget; oldVersion: string; sourceEpoch: number | undefined } | "silent" | "current" | undefined> {
   const controlTarget = await signIn(manager);
   const reply = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
   if (!reply.ok) return "silent";
   const status = (reply.data ?? {}) as { version?: unknown; custody?: unknown };
   const oldVersion = typeof status.version === "string" ? status.version : "unknown";
-  if (oldVersion === targetVersion || status.custody === "custodied") return undefined;
+  if (oldVersion === targetVersion) return "current";
+  if (status.custody === "custodied") return undefined;
   return { controlTarget, oldVersion, sourceEpoch: reply.managerEpoch };
 }
 
-/** Whether {@link cutoverLocalLegacyManagers} is going to move this Manager or say why it stays. A
- *  person who gets that answer needs no restart command before it. */
-export async function updateMovesManager(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string): Promise<boolean> {
+/** Why a person needs no restart command for this Manager before the update goes on. `answered-later`:
+ *  {@link cutoverLocalLegacyManagers} is going to move it or say why it stays. `current`: it has the
+ *  version already. Undefined when neither is known. */
+export async function noRestartNeededYet(manager: OwnUpdateManager, target: Record<string, unknown>, targetVersion: string): Promise<"answered-later" | "current" | undefined> {
   try {
-    if (!await hasEligibleLocalLegacyCutover(target)) return false;
+    if (!await hasEligibleLocalLegacyCutover(target)) return undefined;
     const own = (await selectUpdateManagers(target)).managers;
-    if (!own.some(m => m.instanceId === manager.instanceId)) return false;
+    if (!own.some(m => m.instanceId === manager.instanceId)) return undefined;
     const found = await managerToMove(manager, targetVersion);
-    if (!found || found === "silent") return false;
+    if (!found || found === "silent") return undefined;
+    if (found === "current") return found;
     announced.add(manager.instanceId);
-    return true;
-  } catch { return false; }
+    return "answered-later";
+  } catch { return undefined; }
 }
 
 function isOwnedLoopbackBroker(root: string, space: string, servers: string): boolean {
@@ -547,7 +550,7 @@ export async function cutoverLocalLegacyManagers(
       stayed = true;
       continue;
     }
-    if (!found || found === "silent") continue;
+    if (!found || typeof found === "string") continue;
     const { controlTarget, oldVersion, sourceEpoch } = found;
     const temp = unusableTempFolder();
     if (temp) {

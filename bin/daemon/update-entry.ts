@@ -23,7 +23,7 @@ import { reportIndependentUpdateService } from "./update-service-owner.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
 import { independentServiceAdmissionReason } from "./execution-preinstall.js";
 import { connectorConfigDir, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
-import { hasUnreadMappedUpdateManager, reportRunningManagers, restartStep, UpdateCensusRefusal, updateMovesManager } from "@cotal-ai/cli/update";
+import { hasUnreadMappedUpdateManager, noRestartNeededYet, reportRunningManagers, restartStep, UpdateCensusRefusal } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
@@ -795,10 +795,9 @@ const composed: Command = { ...command, async run(args) {
     for (const manager of managers) {
       if (manager.ownership === "foreign" || hasUnreadMappedUpdateManager(flags, manager)) continue;
       // A command given here would end agents that the update's own answer can keep.
-      if (await updateMovesManager(manager, flags, updateRuntime.version())) {
-        console.log(`Manager ${manager.instanceId} comes after the connectors.`);
-        continue;
-      }
+      const known = await noRestartNeededYet(manager, flags, updateRuntime.version());
+      if (known === "answered-later") console.log(`Manager ${manager.instanceId} comes after the connectors.`);
+      if (known) continue;
       console.log(`Manager ${manager.instanceId} keeps its agents on the previous version and takes the installed version at its next restart. When their work is finished, restart from its recorded folder: ${restartStep(manager)}`);
     }
   }, onOfflineVersionCheckSkipped() { packageCheck = "offline"; }, isCurrent() {

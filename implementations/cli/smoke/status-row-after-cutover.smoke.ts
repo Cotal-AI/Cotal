@@ -93,7 +93,7 @@ import {
   writePidPair,
 } from "@cotal-ai/workspace";
 import type { LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
-import { cutoverLocalLegacyManagers, updateMovesManager } from "../src/commands/update-legacy-cutover-live.js";
+import { cutoverLocalLegacyManagers, noRestartNeededYet } from "../src/commands/update-legacy-cutover-live.js";
 import { runningAgentsLines, type StayingManager } from "../src/commands/update-stay.js";
 import { updateRuntime } from "../src/commands/update.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
@@ -659,7 +659,7 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
     const before = await cut();
     const asked = async (reports: string, custody: ReportedStatus["custody"]) => {
       Object.assign(live.reported, { version: reports, custody });
-      return own.length === 1 && await updateMovesManager(own[0]!, { space: SPACE }, version);
+      return String(await noRestartNeededYet(own[0]!, { space: SPACE }, version));
     };
     const early = [await asked(SOURCE_VERSION, "custodied"), await asked(version, "legacy"), await asked(SOURCE_VERSION, "legacy")];
     const after = await cut();
@@ -667,7 +667,7 @@ async function runAgentCells(live: ControllerStackFixture, distCli: string, shar
     return [own.length, ...early];
   });
   Object.assign(live.reported, { version: SOURCE_VERSION, custody: "legacy" });
-  record("the-update-knows-early-which-managers-it-will-answer-for", answers.join(",") === "1,false,false,true", `own,held-elsewhere,current,legacy=${answers.join(",")}`);
+  record("the-update-knows-early-which-managers-it-will-answer-for", answers.join(",") === "1,undefined,current,answered-later", `own,held-elsewhere,current,legacy=${answers.join(",")}`);
   const said = String(silent.pop());
   record(
     "a-manager-the-update-announced-gets-an-answer-when-it-stops-answering",

@@ -121,7 +121,7 @@ import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./upd
 import { enterUpdateFolder, updateServices } from "./update-services.js";
 import { preflightDetail, recordUpdateStop, standingUpdateRefusal, takeStandingStop, updateCheckRefusal, updateStopReason } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
-export { updateMovesManager } from "./update-legacy-cutover-live.js";
+export { noRestartNeededYet } from "./update-legacy-cutover-live.js";
 export { restartStep } from "./update-stay.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
