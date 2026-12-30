@@ -305,7 +305,9 @@ async function runAuthServiceHost(args: { manifest: string; server: string; root
     open: (space, entry) => openAuthServiceLane({
       space, server, root, secrets, hostedStore: store !== undefined, publicFace: entry.publicFace,
       serviceEndpoints: entry.serviceEndpoints, admitServiceRequests: entry.admitServiceRequests,
-      registry: entry.registry === true, runtime: args.runtime, log: (l) => log(`[${space}] ${l}`),
+      registry: entry.registry === true, runtime: args.runtime,
+      // The line of an answered connect names its space itself, in the one format operators parse.
+      log: (l) => log(l.startsWith("auth callout: ") ? l : `[${space}] ${l}`),
       ...(args.limits !== undefined ? { limits: args.limits } : {}),
     }),
     label: "auth service host",
@@ -681,6 +683,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       ...(serviceCallout !== undefined ? { serviceAuthority: serviceCallout } : {}),
       connectLimiter,
       ...(o.calloutLimits !== undefined ? { limits: o.calloutLimits } : {}),
+      log,
     });
     // The subscription must be ON the broker before readiness is signaled — an `up` that recorded a
     // usable user mesh while the SUB was still in flight would intermittently deny first connects.

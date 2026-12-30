@@ -233,7 +233,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
     calloutService = serveCallout(calloutNc as never, { space, dir, callout, dataAccount, issuer, hooks, beforeRelease: () => {
       currentReader();
       if (!storesProved) throw new EpEnvelopeError("unavailable", "the callout stores are not currently bound and shape-proved");
-    }, eventPayloadsWithheld: options.eventPayloadsWithheld, ...(options.limits !== undefined ? { limits: options.limits } : {}) });
+    }, eventPayloadsWithheld: options.eventPayloadsWithheld, log, ...(options.limits !== undefined ? { limits: options.limits } : {}) });
     await calloutNc.flush();
     if (startupLoss) throw new Error(`auth callout lane lost ${startupLoss} during startup`);
     stopSessionSweep = startSessionConnectionSweep({

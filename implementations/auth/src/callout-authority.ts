@@ -388,6 +388,8 @@ export function serveCallout(nc: CalloutConnection, args: {
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
    *  its own at the defaults, as a replica does. */
   connectLimiter?: ConnectLimiter;
+  /** Where the line of each answered connect goes: the host's own log. */
+  log: (line: string) => void;
 }): { done: Promise<void>; drain(): Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
   const resolveLedgerAcl = ledgerAclResolver(dir, hooks.links);
@@ -428,7 +430,7 @@ export function serveCallout(nc: CalloutConnection, args: {
       },
       hooks.authorizeManagerCaller, hooks.verifySession, hooks.issueUserCaller, hooks.resolveEndpointCaller, hooks.issueListing, hooks.resolvePluginChannelState,
     ),
-    log: (l) => console.error(l),
+    log: args.log,
     ...(args.limits !== undefined ? { limits: args.limits } : {}),
     ...(args.connectLimiter !== undefined ? { connectLimiter: args.connectLimiter } : {}),
   });

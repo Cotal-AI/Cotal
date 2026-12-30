@@ -173,7 +173,8 @@ The client sees `Authorization Violation` for this denial as for any other, beca
 not pass a callout's reason to the client. The broker logs the reason after
 `Auth callout service returned an error`, and the callout logs it on its own line.
 
-Each answered request writes one line to the auth service's standard error:
+Each answered request writes one line to the auth service's standard error. A program that starts the
+service itself with `startAuthService` and a `log` gets the line there instead:
 
 ```
 auth callout: level=info outcome=minted space=<space> req=<user nkey> cid=<broker client id> owner=<owner> actor=<actor> queue_ms=0 verify_ms=1 ledger_ms=2 policy_ms=0 sign_ms=1 total_ms=4
