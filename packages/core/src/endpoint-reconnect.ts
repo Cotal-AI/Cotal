@@ -36,6 +36,12 @@ export class EndpointReconnect {
 
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
 
+  rotateUserInbox(): void {
+    // A new broker connection has its own history reader grants. Reusing the inbox can ask
+    // the issuer to reuse an accepted generation under a different ceiling (SPEC §13.15).
+    this.deps.rotateUserInbox();
+  }
+
   async reconnect(): Promise<void> {
     if (this.lifecycle.stopped) throw new Error("endpoint stopped - cannot reconnect");
     this.kickBackoff();
@@ -130,9 +136,7 @@ export class EndpointReconnect {
       // handshake after it: a terminal credential may already have expired in that window.
       // Keep old-epoch and late-epoch close failures outside this dial-only catch.
       if (this.lifecycle.stopped) return;
-      // A new broker connection has its own history reader grants. Reusing the inbox and
-      // bearer expiry would ask for the old listing generation under a different ceiling (§13.15).
-      this.deps.rotateUserInbox();
+      this.rotateUserInbox();
       try {
         await this.parts.connection.connectAndBind(drainRequests);
       } catch (error) {

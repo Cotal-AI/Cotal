@@ -36,6 +36,7 @@ and rebuilt. A clean connector stop clears both states locally.
 
 If a binding fails after transport connection, the endpoint closes the partial
 connection. Both states become false before the connector retries.
+In user mode, a retry of the initial bind uses a fresh connection name.
 
 `EndpointOptions.beforeBind` is an optional asynchronous admission check. Each bind awaits it before
 presence registration, consumers and readiness. A rejection closes the partial connection.
