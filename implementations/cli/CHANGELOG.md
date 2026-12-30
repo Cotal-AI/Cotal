@@ -1,5 +1,23 @@
 # @cotal-ai/cli
 
+## 0.250.2
+
+### Patch Changes
+
+- 6587c8e: The `cotal` command that comes with the desktop app can ask you things in a terminal again. After you answered a question, such as which space to use or whether to delete something, it stopped with an error such as `p.isCancel is not a function` instead of going on. The guided `cotal setup` stopped with such an error too. This began with version 0.241.0. The command from npm wasn't affected.
+- 9ad7b20: A full backup of an authenticated space can now be restored after recorded revocations of the same account. The root records revocations from `cotal auth revoke-credential` and from the files service taking over a registration when a space starts. It keeps the last 64 records per space. Restore reports how many records link the backup's trust to current trust. It refuses a backup that needs an older record or has an unrecorded step in that chain. A backup taken before a revocation that an earlier release did not record still cannot be restored. System-account rotation, account signing-key rotation, changes to sign-in trust or to the services the account imports, and a different space or account still block full restore. The backup fingerprint format is unchanged.
+- b29a6f1: A call to an endpoint that nobody serves now says that nothing ran. The call still waits up to its deadline for an instance to start. If the broker confirms by then that nobody received any of its contract reads, the answer is `unavailable` with the outcome `not-executed`, instead of `deadline-exceeded`.
+- c86775c: When agents run on a local stack's manager, `cotal update` now says so within seconds. It names them, leaves them and the manager as they are, and exits 1. Before, it waited ten minutes, then said only that the agent host stays on its old version, and exited 0. Where Claude Code agents on Linux can sleep, it also prints the commands that finish the update and keep their conversations. The line about the manager at the start of the update no longer gives a restart command when a later line covers that manager, or when a manager of a local stack has the new version already. Agents that are asleep no longer hold the update up. `cotal update --self` still exits 0 when a manager stays on its version.
+- Updated dependencies [9ad7b20]
+- Updated dependencies [1078a6e]
+- Updated dependencies [2edca8a]
+- Updated dependencies [0a5b394]
+- Updated dependencies [b29a6f1]
+  - @cotal-ai/workspace@0.250.2
+  - @cotal-ai/core@0.250.2
+  - @cotal-ai/owner-session@0.250.2
+  - @cotal-ai/seat@0.250.2
+
 ## 0.250.1
 
 ### Patch Changes
