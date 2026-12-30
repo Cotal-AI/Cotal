@@ -2319,7 +2319,7 @@ function applyPrintedPowershell(shell: NodeJS.ProcessEnv, line: string): NodeJS.
 }
 
 /** The home decision for one shell, restored afterwards. The stand-in supplies the account. */
-function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues | undefined): CommandFailure | undefined {
+function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues | undefined, ofTheApp = false): CommandFailure | undefined {
   const keys = ["COTAL_HOME", "LOCALAPPDATA"] as const;
   const saved = keys.map((key) => [key, process.env[key]] as const);
   try {
@@ -2328,7 +2328,7 @@ function decideHome(shell: NodeJS.ProcessEnv, account: WindowsAccountValues | un
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    return serviceHomeMismatch(process.env, () => account);
+    return serviceHomeMismatch(process.env, () => account, ofTheApp);
   } finally {
     for (const [key, value] of saved) {
       if (value === undefined) delete process.env[key];
@@ -2423,6 +2423,11 @@ function windowsRegistryLayers(base: string, profile: string, redirected: NodeJS
   const userAccount = parseWindowsHome(windowsHomeJson(profile, machine, user));
   check("N10 user home overrides the machine home", userAccount?.cotalHome === user.COTAL_HOME
     && decideHome(userShell, userAccount) === undefined && decideHome(machineShell, userAccount)?.message.includes(user.COTAL_HOME) === true);
+  const local = join(profile, "AppData", "Local"), terminal = { ...userShell, LOCALAPPDATA: local }, fromTheApp = decideHome(terminal, userAccount, true);
+  check("N10 the app's service never gets the account's home, so its command refuses there", decideHome(terminal, userAccount) === undefined
+    && fromTheApp?.code === "CONFLICT" && fromTheApp.message.includes(user.COTAL_HOME) && fromTheApp.message.includes(join(local, "Cotal")));
+  check("N10 the step it prints is the shell's own", fromTheApp?.remedy === "Run `Remove-Item Env:COTAL_HOME` in PowerShell, then run the same command again."
+    && decideHome({ LOCALAPPDATA: local }, userAccount, true) === undefined);
 }
 
 /** Both parents exist, but neither spelling has a Cotal child to resolve. */
