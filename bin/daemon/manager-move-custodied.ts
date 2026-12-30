@@ -65,7 +65,7 @@ export async function probeReplacementManagerBoot(home: string, version: string,
 /** What a move takes from this computer: the trial start of the replacement, and the way to put agents to sleep. */
 export const hostedMovePorts = (home: string, version: string): Pick<MoverDeps, "probeReplacementBoot" | "rest"> => ({
   probeReplacementBoot: space => probeReplacementManagerBoot(home, version, space),
-  rest: { ask: hostedAsker(home), reopens: reopensAfterSleep },
+  rest: { asker: hostedAsker(home), reopens: reopensAfterSleep },
 });
 
 /** Whether on-disk seat records block a custodied move. Live, ended, and durable asleep seats do not block; waking or unreadable records do. */

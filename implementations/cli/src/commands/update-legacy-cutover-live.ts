@@ -54,7 +54,7 @@ import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import { unusableTempFolder } from "./update-services.js";
-import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
+import { readRestRecord, reopensAfterSleep, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestHost, type WakeDeps } from "./update-rest.js";
 import { finishLaterLines, listedAgents, managerStack, runningAgentsLines, silentManagerLine, uncheckedAgentsLine, type ListedAgents, type StayingManager } from "./update-stay.js";
 import {
   cutoverRefusal,
@@ -621,6 +621,12 @@ export async function cutoverLocalLegacyManagers(
     });
     if (found === "silent" && told) {
       userLines.push(silentManagerLine(manager, failure));
+      stayed = true;
+      continue;
+    }
+    const moving = found && found !== "silent" ? serviceMovesLine({ space: manager.space, root: manager.root, targetVersion }) : undefined;
+    if (moving) {
+      userLines.push(moving);
       stayed = true;
       continue;
     }

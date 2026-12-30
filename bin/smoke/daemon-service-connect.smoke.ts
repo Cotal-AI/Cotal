@@ -2793,15 +2793,7 @@ ep.on('message', (message, delivery) => {
   const text = partsToText(message.parts);
   if (!text.startsWith('retain-hosted:')) { delivery.ack(); return; }
   void ep.unicast(message.from.id, process.pid + ':' + text, { replyTo: message.id }).then(() => delivery.ack());
-});` : ""}
-await ep.start();
-${starterRunWitness ? `if (process.env.COTAL_NAME === 'run_default') {
-  const permitted = async channel => { try { await ep.multicast('starter grant smoke', { channel }); return true; } catch { return false; } };
-  appendFileSync(${JSON.stringify(starterRunWitness)}, JSON.stringify({
-    channels: JSON.parse(process.env.COTAL_SMOKE_CHANNELS),
-    post: [await permitted('general'), await permitted('newly_granted')],
-  }));
-}` : ""}${idleMoveAgents ? `
+});` : ""}${idleMoveAgents ? `
 const { control, state, session } = JSON.parse(process.env.COTAL_SMOKE_REST);
 const { writeFileSync } = await import('node:fs');
 const { startControlServer } = await import(${JSON.stringify(connectorCoreUrl)});
@@ -2811,6 +2803,15 @@ say('running');
 startControlServer({}, control, async () => ({}), { onShutdown: end, onSession: () => session, onUnquiesce: () => ({ ok: true }),
   onSleepCheck: () => ({ ok: true, sessionId: session, background: 'none' }), onQuiesce: () => ({ ok: true, sessionId: session }) });
 process.on('SIGTERM', end);
+` : ""}
+await ep.start();
+${starterRunWitness ? `if (process.env.COTAL_NAME === 'run_default') {
+  const permitted = async channel => { try { await ep.multicast('starter grant smoke', { channel }); return true; } catch { return false; } };
+  appendFileSync(${JSON.stringify(starterRunWitness)}, JSON.stringify({
+    channels: JSON.parse(process.env.COTAL_SMOKE_CHANNELS),
+    post: [await permitted('general'), await permitted('newly_granted')],
+  }));
+}` : ""}${idleMoveAgents ? `
 if (process.env.COTAL_NAME === 'rest_seat') appendFileSync(evidence + '.rest', process.pid + ' ' + session + '\\n');` : ""}`);
       // A self-update rebinds the extension's core peer to the generation importing it.
       const registryImport = retainHostedRepro || retainedSelfUpdate || deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
@@ -8755,7 +8756,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                   let woken = await restSeat();
                   // The agent writes its line once it is on the mesh, a moment after its process runs.
                   const started = () => readFileSync(join(root, "seat-processes.log.rest"), "utf8").trimEnd().split("\n").map(line => line.split(" "));
-                  for (const until = Date.now() + 90_000; (woken?.status !== "running" || started().length < 2) && Date.now() < until; woken = await restSeat()) await sleep(500);
+                  for (const until = Date.now() + 90_000; (woken?.status !== "running" || started().length < 2) && Date.now() < until; woken = await restSeat()) await sleep(3_000);
                   const starts = started();
                   console.log("RH rest", JSON.stringify({ secondsToAwake: Math.round((Date.now() - endedAt) / 1000), before: resting, after: woken, starts }));
                   assert.equal(woken?.status, "running", "the agent is awake again");

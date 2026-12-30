@@ -1,5 +1,6 @@
 ---
 "@cotal-ai/cli": patch
+"@cotal-ai/workspace": patch
 "cotal-ai": patch
 ---
 

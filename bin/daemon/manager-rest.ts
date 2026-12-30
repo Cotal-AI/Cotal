@@ -6,7 +6,7 @@ import { dirname } from "node:path";
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { readRestRecord, restAgents, wakeRested, type Holder, type RestDeps, type RestHost } from "@cotal-ai/cli/update-rest";
 import { resolveControlTarget, seatRecordPath, type ControlTarget } from "@cotal-ai/workspace";
-import { askManager } from "@cotal-ai/workspace/control";
+import { askManager, sharedConnection, type SharedConnection } from "@cotal-ai/workspace/control";
 import type { Live } from "./manager.js";
 import type { MoverDeps, QuietPeriod } from "./manager-move.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
@@ -22,30 +22,59 @@ const AGAIN_MS = 300_000;
 const ASLEEP_MS = 120_000;
 /** How long the rollback of a failed move goes before the wake. The Manager may refuse a wake until it is confirmed. */
 const ROLLBACK_MS = 30_000;
+/** The first tries again after a wake that did not come about, before one every {@link AGAIN_MS}. */
+const WAKE_AGAIN_MS = [15_000, 60_000];
 /** After agents slept for a move that did not come about. */
 const AFTER_FAILED_MOVE_MS = 3_600_000;
 /** How long status names a reason: until the next look has had its idle minute. */
 const NOTE_MS = AGAIN_MS + 90_000;
 const NAMED_REASONS = 3;
 
+/** The requests of one rest or one wake. `end` closes their connection. */
+export interface ManagerAsker {
+  readonly ask: RestDeps["ask"];
+  readonly end: () => void;
+}
+
 /** How the service talks to a hosted Manager about its agents. */
 export interface RestPorts {
-  readonly ask: (space: string, instanceId: string) => RestDeps["ask"];
+  readonly asker: (space: string, instanceId: string) => ManagerAsker;
   readonly reopens: RestDeps["reopens"];
 }
 
-/** Asks one hosted Manager as the account this service is signed in with. */
-export function hostedAsker(home: string): RestPorts["ask"] {
+interface SignIn {
+  readonly at: number;
+  readonly target: Promise<ControlTarget>;
+  readonly connection: SharedConnection;
+  inUse: number;
+}
+
+/** Asks one hosted Manager as the account this service is signed in with. A space admits 60 connects a minute from that
+ *  account's CLI, which the person uses as well, so the requests about many agents go over one connection. */
+export function hostedAsker(home: string): RestPorts["asker"] {
   return (space, instanceId) => {
-    let target: Promise<ControlTarget> | undefined, signedInAt = 0;
-    return (command, args, timeoutMs) => withIdpSessionDir(home, async () => {
-      if (!target || Date.now() - signedInAt >= SIGN_IN_USED_MS) {
-        signedInAt = Date.now();
-        target = resolveControlTarget({ space }, "control-caller-admin", instanceId, { onRefusal: "throw", readOnly: true });
+    let current: SignIn | undefined;
+    /** A connection closes once its last request has its answer. */
+    const end = (): void => {
+      const last = current;
+      current = undefined;
+      if (last?.inUse === 0) void last.connection.close().catch(() => {});
+    };
+    return { end, ask: (command, args, timeoutMs) => withIdpSessionDir(home, async () => {
+      if (current && Date.now() - current.at >= SIGN_IN_USED_MS) end();
+      const signIn = current ??= {
+        at: Date.now(), connection: sharedConnection(), inUse: 0,
+        target: resolveControlTarget({ space }, "control-caller-admin", instanceId, { onRefusal: "throw", readOnly: true }),
+      };
+      signIn.inUse++;
+      try {
+        const { server, auth } = await signIn.target.catch((error: unknown) => { if (current === signIn) current = undefined; throw error; });
+        return await askManager({ versionSkew: text => text, roster: async () => [] }, space, server, command, args, auth, auth.bearer ? "owner" : "any", timeoutMs, { instanceId, connection: signIn.connection });
+      } finally {
+        signIn.inUse--;
+        if (current !== signIn && signIn.inUse === 0) void signIn.connection.close().catch(() => {});
       }
-      const signedIn = await target.catch((error: unknown) => { target = undefined; throw error; });
-      return await askManager({ versionSkew: text => text, roster: async () => [] }, space, signedIn.server, command, args, signedIn.auth, signedIn.auth.bearer ? "owner" : "any", timeoutMs, { instanceId });
-    });
+    }) };
   };
 }
 
@@ -60,6 +89,8 @@ interface Resting {
   tried?: number | undefined;
   lookAt?: number;
   wakeAt?: number;
+  /** How often in a row a wake left an agent asleep. */
+  wakeMisses?: number;
 }
 
 export type AgentRest = ReturnType<typeof createAgentRest>;
@@ -95,6 +126,7 @@ export function createAgentRest(d: MoverDeps, clock: () => number, makeQuiet: ()
   const run = (l: Live, state: Resting, work: () => Promise<void>): void => {
     state.task = work().catch((error: unknown) => {
       state.lookAt = clock() + AGAIN_MS;
+      state.wakeAt = clock() + WAKE_AGAIN_MS[0]!;
       console.log(`machine daemon: hosted Manager for ${l.view.space} could not rest its agents. ${d.reason(error)}`);
     }).finally(() => { state.task = undefined; d.notify(); });
   };
@@ -105,19 +137,23 @@ export function createAgentRest(d: MoverDeps, clock: () => number, makeQuiet: ()
     const more = reasons.length - NAMED_REASONS;
     note(l, child, "custodied", `The Manager moves to the installed version when its agents can sleep for a moment. It waits, because: ${reasons.slice(0, NAMED_REASONS).join("; ")}${more > 0 ? `; and ${more} more` : ""}.`);
   };
-  const recordLeft = (space: string): boolean => {
+  /** Whether a record names agents that sleep for the service, or what a person reads when that cannot be told. */
+  const recordLeft = (space: string): boolean | string => {
     try { return readRestRecord(hostOf(space)) !== undefined; }
-    catch { return false; }
+    catch (error) { return `Agents that an update put to sleep may still be asleep: ${d.reason(error)}. \`cotal ps\` lists them, and \`cotal wake <name>\` wakes one. Remove the file when they are awake.`; }
   };
 
   const wake = async (l: Live, state: Resting, ask: RestDeps["ask"]): Promise<void> => {
     const { space } = l.view, host = hostOf(space);
     state.asleepSince = undefined;
     const { awake, asleep } = await wakeRested(host, { ask, pause, sleepStart: async uid => sleepStart(host, uid) });
-    console.log(`machine daemon: ${awake.length} agent(s) on the hosted Manager for ${space} are awake again${asleep.length > 0 ? `, ${asleep.length} still asleep` : ""}`);
-    if (asleep.length === 0) return;
-    state.wakeAt = clock() + AGAIN_MS;
-    note(l, state.child, "asleep", `Still asleep: ${asleep.slice(0, NAMED_REASONS).map(({ reason }) => reason).join("; ")}. \`cotal wake <name>\` wakes one. The background service tries again in ${AGAIN_MS / 60_000} minutes.`);
+    const reasons = asleep.slice(0, NAMED_REASONS).map(({ reason }) => reason).join("; ");
+    console.log(`machine daemon: ${awake.length} agent(s) on the hosted Manager for ${space} are awake again${asleep.length > 0 ? `, ${asleep.length} still asleep: ${reasons}` : ""}`);
+    if (asleep.length === 0) { state.wakeMisses = 0; return; }
+    const misses = state.wakeMisses ?? 0;
+    state.wakeMisses = misses + 1;
+    state.wakeAt = clock() + (WAKE_AGAIN_MS[misses] ?? AGAIN_MS);
+    note(l, state.child, "asleep", `Still asleep: ${reasons}. \`cotal wake <name>\` wakes one. The background service tries again by itself.`);
   };
 
   const sleep = async (l: Live, state: Resting, ask: RestDeps["ask"], seatUids: readonly string[], current: () => boolean): Promise<void> => {
@@ -155,7 +191,7 @@ export function createAgentRest(d: MoverDeps, clock: () => number, makeQuiet: ()
     if (outcome.kind === "older") older.add(child);
     else waits(l, child, "holders" in outcome ? outcome.holders.map(({ reason }: Holder) => reason) : ["the list of its agents could not be read"]);
     // Those that sleep already do not wait for the others.
-    if (!ended() && recordLeft(space)) await wake(l, state, ask);
+    if (!ended() && recordLeft(space) === true) await wake(l, state, ask);
   };
 
   return {
@@ -169,19 +205,22 @@ export function createAgentRest(d: MoverDeps, clock: () => number, makeQuiet: ()
       if (d.attempts.has(child) && state.tried !== undefined && now - state.tried < ROLLBACK_MS) return false;
       const due = state.asleepSince !== undefined && now - state.asleepSince < ASLEEP_MS && now >= (l.moveRetryAt ?? 0);
       if (!moved && due) return false;
-      if (!recordLeft(space)) { state.asleepSince = undefined; return false; }
+      const left = recordLeft(space);
+      if (typeof left === "string") note(l, child, "asleep", left);
+      if (left !== true) { state.asleepSince = undefined; return false; }
       if (!moved) state.lookAt = now + (state.tried !== undefined || state.asleepSince !== undefined ? AFTER_FAILED_MOVE_MS : AGAIN_MS);
       state.tried = undefined;
-      const ask = d.rest.ask(space, instanceId);
-      run(l, state, () => wake(l, state, ask));
+      const { ask, end } = d.rest.asker(space, instanceId);
+      run(l, state, () => wake(l, state, ask).finally(end));
       return true;
     },
     /** Put the agents of a Manager to sleep that would end with it, once all of them have been idle for a minute. */
     begin(l: Live, child: ManagerChild, seatUids: readonly string[], current: () => boolean): void {
       const state = stateOf(l, child), { space, instanceId } = l.view;
       if (!d.rest || state.task || older.has(child) || !instanceId || !current() || clock() < Math.max(state.lookAt ?? 0, l.moveRetryAt ?? 0)) return;
-      const ask = d.rest.ask(space, instanceId);
-      run(l, state, () => sleep(l, state, ask, seatUids, current));
+      if (typeof recordLeft(space) === "string") return;
+      const { ask, end } = d.rest.asker(space, instanceId);
+      run(l, state, () => sleep(l, state, ask, seatUids, current).finally(end));
     },
     /** Whether the agents sleep for the move, which then needs no quiet minute. */
     asleep: (l: Live, child: ManagerChild): boolean => stateOf(l, child).asleepSince !== undefined,

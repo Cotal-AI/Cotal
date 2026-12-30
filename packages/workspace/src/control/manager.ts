@@ -61,8 +61,8 @@ import { CommandFailure, isCommandFailure, nativeEndpointRefusal, type RefusalCo
 import { codeSpan } from "../text-wrap.js";
 import { presenceSeat } from "./seat-presence.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "./dial-retry.js";
-import { RosterDialFailure, withControlConnection, withRosterConnection } from "./connection.js";
-export { withControlConnection } from "./connection.js";
+import { RosterDialFailure, withControlConnection, withRosterConnection, type SharedConnection } from "./connection.js";
+export { sharedConnection, withControlConnection, type OpenConnection, type SharedConnection } from "./connection.js";
 
 /** What the surface making control calls supplies, because only it knows. */
 export interface ControlClient {
@@ -174,14 +174,15 @@ async function askManagerEp(
   if (selected) args = { ...args, name: selected.name };
   // Each attempt is a new connection, so a user bearer's connection nonce is minted afresh with it.
   let connectOpts: Record<string, unknown> = {};
-  const nc = await dialWithRetry(() => {
+  const dial = async () => ({ nc: await dialWithRetry(() => {
     connectOpts = standaloneConnectOpts(auth.creds ? { creds: auth.creds, tls: auth.tls === true } : auth.bearer ? { bearer: auth.bearer, sentinelCreds: auth.sentinelCreds, tls: auth.tls === true } : { tls: auth.tls === true });
     return dialerFor(server)({ servers: server, ...connectOpts, timeout: DIAL_TIMEOUT_MS, maxReconnectAttempts: 0 });
   }).catch((e: unknown) => {
     if (!(e instanceof DialNotAdmitted)) throw e;
     throw notAdmittedRefusal(e, instanceId === undefined ? "this space's manager" : `manager instance ${instanceId}`, "nothing was sent to the manager",
       { space, ...(instanceId === undefined ? {} : { managerInstanceId: instanceId }) }, auth.bearer !== undefined);
-  });
+  }), name: String(connectOpts.name) });
+  const { nc, name: connectionName } = await (pin?.connection?.use(dial) ?? dial());
   let request: ManagerRequestReceipt | undefined;
   let intent: ManagerRequestIntent | undefined;
   let observationCause: { code?: string; outcome?: string } | undefined;
@@ -191,7 +192,7 @@ async function askManagerEp(
     // A logged-in user's manager view is issued at the callout (SPEC 13.15): read its generation
     // back from this connection's accepted row; a missing row refuses, never a legacy-rail retry.
     caller = auth.bearer !== undefined && auth.managerInstanceId !== undefined
-      ? await issuedUserCaller(nc, space, String(connectOpts.name), auth.epCaller!)
+      ? await issuedUserCaller(nc, space, connectionName, auth.epCaller!)
       : auth.epCaller!;
     // P2 item 3 `--on <instance>`: pin the resolve to the exact manager instance's `inst` route so a
     // multi-manager space addresses the intended manager, never whichever wins the class anycast.
@@ -306,7 +307,7 @@ async function askManagerEp(
     if (unread !== undefined) return unreadTarget(failure, unread);
     return { ...failure, ...(refusing !== undefined ? { managerInstanceId: refusing } : {}), ...(observationCause ? { observationCause } : {}), ...(intent ? { intent } : {}), ...(request ? { request, managerInstanceId: request.managerInstanceId, managerEpoch: request.managerEpoch } : {}) };
   } finally {
-    await drainAndClose(nc, 2_000);
+    if (!pin?.connection) await drainAndClose(nc, 2_000);
   }
 }
 
@@ -441,6 +442,8 @@ export interface ManagerPin {
   };
   /** Stops the resolve and the request waiting, for a caller that no longer needs the answer. */
   signal?: AbortSignal;
+  /** The connection this request shares with others of the same sign-in. Whoever made it closes it. */
+  connection?: SharedConnection;
 }
 
 /** Render an ep-rail failure for the operator. Three outcomes, told apart by core's markers and never

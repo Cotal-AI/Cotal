@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { REST_RECORD, type RestDeps } from "@cotal-ai/cli/update-rest";
 import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { localProcessPath, seatRecordPath } from "@cotal-ai/workspace";
+import { sharedConnection, type OpenConnection } from "@cotal-ai/workspace/control";
 import { createIdleMover, type MoverDeps } from "../daemon/manager-move.js";
 import { moveNote } from "../daemon/manager-move-note.js";
 import { ManagerUnit } from "../daemon/manager-unit.js";
@@ -18,11 +19,12 @@ const OLD = "0.252.0", NEW = "0.253.0", TICK = 5_000;
 type Agent = { uid: string; state: "running" | "asleep"; busy?: string; sleepAt?: number; blind?: true; hidden?: true };
 type Reply = Awaited<ReturnType<RestDeps["ask"]>>;
 
-function fixture(agents: Record<string, Agent>, over: { preflight?: () => Promise<void>; launch?: () => boolean; keepsOld?: false; older?: true; unbound?: true; refusesChanges?: true; onSleep?: (name: string) => void } = {}) {
+function fixture(agents: Record<string, Agent>, over: { preflight?: () => Promise<void>; launch?: () => boolean; keepsOld?: false; older?: true; unbound?: true; refusesChanges?: true; onSleep?: (name: string) => void; onRefused?: (name: string) => void } = {}) {
   const root = mkdtempSync(join(tmpdir(), "cotal-rest-move-")), intent = join(root, "intent.json");
   writeFileSync(intent, "{}");
   let time = Date.now();
   const calls: string[] = [], ended: string[] = [], logged: string[] = [];
+  let asking = 0;
   const unit = (version: string, pid: number) => new ManagerUnit({ alive: () => true } as never, {} as never, { v: 1, nonce: "n", version } as never, { pid, birth: `b-${pid}`, launch: `l-${pid}` } as never);
   const old = unit(OLD, 5101), next = unit(NEW, 5102);
   for (const child of [old, next]) child.observations = async () => [{ kind: "manager-supervisor", state: over.unbound ? "unpinned" : "pinned" }];
@@ -35,8 +37,13 @@ function fixture(agents: Record<string, Agent>, over: { preflight?: () => Promis
     writeFileSync(path, JSON.stringify({ version: "cotal-seat-record/v2", state: agent.state === "asleep" ? "asleep" : "live", agent: { identity: { lifecycleUid: agent.uid } }, ...(agent.sleepAt === undefined ? {} : { sleep: { at: agent.sleepAt } }) }));
   };
   for (const name of Object.keys(agents)) record(name);
+  const asleep = (name: string): void => {
+    const { busy: _turn, ...rest } = agents[name]!;
+    agents[name] = { ...rest, state: "asleep", sleepAt: Date.now() };
+    record(name);
+  };
   const ok = (data: unknown): Reply => ({ ok: true, answered: true, data }) as Reply;
-  const no = (code: string, error: string): Reply => ({ ok: false, answered: true, code, error }) as Reply;
+  const no = (code: string, error: string): Reply => ({ ok: false, answered: true, code, error, outcome: "not-executed" }) as Reply;
   const ask: RestDeps["ask"] = async (command, args) => {
     const name = String(args?.name ?? ""), agent = agents[name];
     if (command === "ps") return ok(Object.entries(agents).filter(([, a]) => !a.hidden).map(([n, a]) => ({ name: n, agent: "claude", mode: "pty", status: a.state, lifecycleUid: a.uid })));
@@ -49,10 +56,13 @@ function fixture(agents: Record<string, Agent>, over: { preflight?: () => Promis
     }
     if (command === "sleep") {
       if (agent.state === "asleep") return ok({ name, lifecycleUid: agent.uid, asleepAt: agent.sleepAt });
-      if (agent.busy) return no("failed-precondition", `${name} ${agent.busy}`);
+      if (agent.busy) {
+        const refused = no("failed-precondition", `${name} ${agent.busy}`);
+        over.onRefused?.(name);
+        return refused;
+      }
       calls.push(`sleep ${name}`);
-      Object.assign(agent, { state: "asleep", sleepAt: Date.now() });
-      record(name); over.onSleep?.(name);
+      asleep(name); over.onSleep?.(name);
       return ok({ name, lifecycleUid: agent.uid, asleepAt: agent.sleepAt });
     }
     if (command === "wake") {
@@ -75,7 +85,7 @@ function fixture(agents: Record<string, Agent>, over: { preflight?: () => Promis
     launchRetainedOld: over.keepsOld === false ? undefined : async (l: Live) => { calls.push("launch old"); l.child = old; l.view = { ...l.view, state: "answering" }; return l.view; },
     failed: (l: Live) => l.view, schedule: () => {}, refresh: async () => {}, notify: () => {}, root: () => root, intent: () => intent,
     mismatch: () => undefined, reason: (error: unknown) => String(error), prerequisites: over.preflight ?? (async () => {}), probeReplacementBoot: async () => {},
-    rest: { ask: () => ask, reopens: async () => true },
+    rest: { asker: () => { asking++; return { ask, end: () => void asking-- }; }, reopens: async () => true },
   } as unknown as MoverDeps;
   let mover = createIdleMover(deps);
   const log = console.log;
@@ -94,7 +104,12 @@ function fixture(agents: Record<string, Agent>, over: { preflight?: () => Promis
     note: () => moveNote(live, time).next,
     recordLeft: () => existsSync(localProcessPath(REST_RECORD, { root, space: "demo" })),
     states: () => Object.values(agents).map(({ state }) => state).join(" "),
-    close: () => rmSync(root, { recursive: true, force: true }),
+    /** A person puts an agent to sleep and ends what it was doing. */
+    person: asleep,
+    close: () => {
+      assert.equal(asking, 0, "every rest and every wake ended its requests");
+      rmSync(root, { recursive: true, force: true });
+    },
   };
 }
 const two = (): Record<string, Agent> => ({ first: { uid: "uid-first", state: "running" }, second: { uid: "uid-second", state: "running" } });
@@ -243,5 +258,69 @@ const slept = (calls: readonly string[]) => calls.filter(call => call.startsWith
   } else assert.equal(g.live.child, g.next, "only Linux binds a Manager to its service");
   console.log("PASS R9 agents wake after a move whose rollback is never confirmed, and do not sleep for a Manager that takes no changes from this service");
   g.close();
+}
+for (const [ending, launch] of [["succeeds", undefined], ["fails", () => false]] as const) {
+  const f = fixture(two(), { onSleep: name => { if (name === "first") f.agents.second!.busy = "has a turn in progress"; }, ...(launch ? { launch } : {}) });
+  await f.ticks(75);
+  assert.equal(f.states(), "asleep running", "one waits asleep for the other's turn");
+  f.person("second");
+  await f.tick(TICK, 3_600);
+  await f.ticks(20);
+  assert.equal(f.live.child, launch ? f.old : f.next);
+  assert.equal(f.states(), "running asleep", `the agent a person stopped meanwhile stays asleep when the move ${ending}`);
+  assert.deepEqual([f.ended, f.recordLeft()], [[], false]);
+  f.close();
+}
+{
+  const f = fixture(two(), { onSleep: name => { if (name === "first") f.agents.second!.busy = "has a turn in progress"; } });
+  await f.ticks(75);
+  delete f.agents.second!.busy;
+  await f.tick(TICK, 3_600);
+  await f.ticks(20);
+  assert.equal(f.live.child, f.next);
+  assert.deepEqual(slept(f.calls), ["sleep first", "sleep second"]);
+  assert.equal(f.states(), "running running", "an agent that ended its turn by itself slept for the move and is awake again");
+  f.close();
+  const g = fixture(two(), { onSleep: name => { if (name === "first") g.agents.second!.busy = "has a turn in progress"; }, onRefused: name => g.person(name) });
+  await g.ticks(120);
+  assert.equal(g.live.child, g.next);
+  assert.equal(g.states(), "running asleep", "a refused sleep is not the service's when a person stops that agent right after it");
+  console.log("PASS R10 an agent that a person puts to sleep while the service waits for it stays asleep, and one that the service puts to sleep wakes");
+  g.close();
+}
+{
+  let dials = 0;
+  const dial = async (): Promise<OpenConnection> => {
+    if (++dials === 2) throw new Error("not admitted");
+    let closed = false;
+    const end = async () => { closed = true; };
+    return { name: `c${dials}`, nc: { isClosed: () => closed, closed: () => new Promise(() => {}), drain: end, close: end } as unknown as OpenConnection["nc"] };
+  };
+  const shared = sharedConnection(), [one, other] = await Promise.all([shared.use(dial), shared.use(dial)]);
+  assert.equal(one, other, "requests that start together share one connection");
+  assert.equal(await shared.use(dial), one);
+  assert.equal(dials, 1);
+  await one!.nc.close();
+  await assert.rejects(shared.use(dial), /not admitted/);
+  assert.equal((await shared.use(dial)).name, "c3", "a closed connection and a failed dial are dialled again");
+  const last = await shared.use(dial);
+  await shared.close();
+  assert.equal(last.nc.isClosed(), true);
+  console.log("PASS R11 the requests of one sign-in share a connection");
+}
+{
+  const f = fixture(two()), record = localProcessPath(REST_RECORD, { root: f.root, space: "demo" });
+  writeFileSync(record, "{");
+  await f.ticks(200);
+  assert.equal(f.live.child, f.old);
+  assert.equal(slept(f.calls).length, 0, "nobody sleeps while the record of an earlier rest cannot be read");
+  assert.match(f.note() ?? "", /may still be asleep: .*could not be read: .*update-rest/);
+  assert.equal(f.logged.some(line => /awake again/.test(line)), false, "nobody is reported awake");
+  rmSync(record);
+  await f.ticks(120);
+  assert.equal(f.live.child, f.next, "the Manager moves once the file is gone");
+  assert.equal(f.states(), "running running");
+  console.log("PASS R12 a record that cannot be read shows in status, and nobody sleeps or is reported awake until it is gone");
+  f.close();
 }
 emitSentinel({ passed: counted.cells(), failed: 0 });
