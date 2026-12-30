@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { skillPluginArgs } from "./skill-plugins.js";
+import { ownRecordArgs } from "./own-records.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type AgentDef, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
@@ -363,7 +364,7 @@ function buildClaudeLaunch(opts: LaunchOpts, managed: boolean): LaunchSpec | Pro
       : ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT];
 
     // Keep the parent on the command line so a reload can discover packages added after launch.
-    args.push(...skillPluginArgs(opts.skills));
+    args.push(...skillPluginArgs(opts.skills), ...ownRecordArgs(opts.workspaceRoot));
 
     // Pre-allow fetching the public Cotal docs so a doc-grounded persona (e.g. david)
     // can look something up under `npx` (no repo on disk) without prompting the operator

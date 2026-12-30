@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { skillPluginArgs } from "./skill-plugins.js";
+import { ownRecordArgs } from "./own-records.js";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { join, resolve } from "node:path";
 import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type FullAccessLaunch, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
@@ -178,7 +179,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.variant) args.push("--effort", opts.variant);
   if (opts.mcpServersExclusive || opts.claudeSeatMode === "first-run-structured" && !folderSettings) args.push("--strict-mcp-config");
   if (!folderSettings) args.push("--setting-sources", "user");
-  args.push(...skillPluginArgs(opts.skills));
+  args.push(...skillPluginArgs(opts.skills), ...ownRecordArgs(opts.workspaceRoot));
   if (opts.resume !== undefined) args.push("--resume", opts.resume, "--fork-session");
   const sessionId = opts.reopenSession ?? opts.continueSession;
   return { bin, args, permissionMode, ...(permissionFallback ? { permissionFallback } : {}), sharedServers: opts.mcpServers ?? {}, childEnvAllow: opts.envAllow ?? [],
