@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 
@@ -78,9 +78,14 @@ if (process.argv.includes("--resume")) {
   });
   // With FAKE_JCODE_TUI_LAST_PROMPT_FILE a person sends a prompt just before the first close.
   const lastPrompt = process.env.FAKE_JCODE_TUI_LAST_PROMPT_FILE;
+  // A bridge named in FAKE_JCODE_TUI_ENDS_BRIDGE_FILE dies while this terminal closes.
+  const endsBridge = process.env.FAKE_JCODE_TUI_ENDS_BRIDGE_FILE;
   process.on("SIGTERM", () => {
     if (lastPrompt && !existsSync(lastPrompt)) writeFileSync(lastPrompt, "running");
-    process.exit(0);
+    if (!endsBridge || !existsSync(endsBridge)) process.exit(0);
+    process.kill(Number(readFileSync(endsBridge, "utf8")), "SIGKILL");
+    rmSync(endsBridge);
+    setTimeout(() => process.exit(0), 200);
   });
   setInterval(() => {}, 1_000);
   const quitFile = process.env.FAKE_JCODE_TUI_QUIT_FILE;

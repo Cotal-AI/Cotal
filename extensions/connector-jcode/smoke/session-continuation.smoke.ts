@@ -192,10 +192,11 @@ async function checkExitCheckpoints(sessionId: string): Promise<void> {
 
 const running = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-/** Sleep and unquiesce a seat whose terminal is open, the first time with a prompt sent as the terminal closes. Returns
- *  the last terminal's process. */
-async function sleepWithTerminal(seat: Seat, sessionId: string, lastPrompt: string): Promise<number> {
-  const terminals = () => seat.rows().flatMap((row) => row.ev === "tui" && row.pid ? [row.pid] : []);
+const terminalsOf = (seat: Seat): number[] => seat.rows().flatMap((row) => row.ev === "tui" && row.pid ? [row.pid] : []);
+
+/** Sleep and unquiesce a seat whose terminal is open, the first time with a prompt sent as the terminal closes. */
+async function sleepWithTerminal(seat: Seat, sessionId: string, lastPrompt: string): Promise<void> {
+  const terminals = () => terminalsOf(seat);
   const opened = (count: number) => waitFor(`terminal ${count}`, () => terminals()[count - 1], seat);
   const first = await opened(1);
   const refused = await waitFor("a sleep that meets the last prompt", async () => {
@@ -211,7 +212,25 @@ async function sleepWithTerminal(seat: Seat, sessionId: string, lastPrompt: stri
   await sleep(350);
   check("the terminal stays closed while the seat is quiesced", terminals().length === 2 && seat.child.exitCode === null);
   check("an unquiesce opens the terminal again", (await control(seat.control, "unquiesce")).ok && running(await opened(3)));
-  return opened(3);
+}
+
+/** Lose the bridge while a sleep closes the terminal, and sleep at once when the recovery has ended. Returns the last
+ *  terminal's process. */
+async function sleepRightAfterRecovery(seat: Seat, endsBridge: string): Promise<number> {
+  const before = terminalsOf(seat).length;
+  writeFileSync(endsBridge, String(seat.rows().findLast((row) => row.ev === "listening")!.pid));
+  const refused = await control(seat.control, "quiesce");
+  check("a bridge lost as the terminal closes refuses the sleep", !refused.ok && /bridge is recovering|did not answer|not ready/.test(refused.reason ?? ""), refused);
+  let accepted = refused;
+  for (const deadline = Date.now() + 15_000; !accepted.ok && Date.now() < deadline; ) accepted = await control(seat.control, "quiesce");
+  await sleep(700);
+  const live = () => terminalsOf(seat).slice(before).filter(running);
+  check("a sleep right after the recovery stays without a terminal", accepted.ok && live().length === 0, { accepted, live: live().length });
+  assert((await control(seat.control, "unquiesce")).ok);
+  const last = await waitFor("the terminal after the unquiesce", () => live()[0], seat);
+  await sleep(400);
+  check("the unquiesce opens one terminal", live().length === 1 && live()[0] === last, live().length);
+  return last;
 }
 
 async function recoveryGate(sessionId: string): Promise<void> {
@@ -264,12 +283,13 @@ try {
   await refuses({ ...base, reopenSession: session }, { FAKE_JCODE_REFUSE_MODEL: base.model }, /model_refused/, true);
   await refuses({ ...base, continueSession: session }, { FAKE_JCODE_REFUSE_EFFORT: base.variant }, /reasoning effort|effort refused/i, true);
 
-  const lastPrompt = join(root, "last-prompt");
-  const unnamed = launch(base, { COTAL_JCODE_TUI: "1", FAKE_JCODE_TUI_LAST_PROMPT_FILE: lastPrompt, FAKE_JCODE_SESSIONS: JSON.stringify([
+  const lastPrompt = join(root, "last-prompt"), endsBridge = join(root, "ends-bridge");
+  const unnamed = launch(base, { COTAL_JCODE_TUI: "1", FAKE_JCODE_TUI_LAST_PROMPT_FILE: lastPrompt, FAKE_JCODE_TUI_ENDS_BRIDGE_FILE: endsBridge, FAKE_JCODE_SESSIONS: JSON.stringify([
     candidate("small", cwd, false, 1), candidate("largest", cwd, false, 50), candidate("foreign", root, false, 100), candidate("retired", cwd, true, 200),
   ]) });
   check("the untargeted launch still chooses the largest eligible transcript", await ready(unnamed) === "largest");
-  const terminal = await sleepWithTerminal(unnamed, "largest", lastPrompt);
+  await sleepWithTerminal(unnamed, "largest", lastPrompt);
+  const terminal = await sleepRightAfterRecovery(unnamed, endsBridge);
   process.kill(terminal, "SIGKILL");
   check("a terminal killed by a signal exits nonzero and keeps the session restartable",
     await stopped(unnamed) === 1 && checkpointIs(unnamed, "largest", "running"));

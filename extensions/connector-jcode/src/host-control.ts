@@ -8,16 +8,22 @@ import { storedSessionsPath } from "./stored-sessions.js";
 const SETTLE_MS = 1_000, REOPEN_RETRY_MS = 250;
 
 /** The terminal view this host started: a sleep closes it, a refused sleep or an unquiesce opens it again. */
-export function jcodeView(state: HostTurnState, close: () => Promise<void>, launch: () => void) {
+export function jcodeView(agent: MeshAgent, state: HostTurnState, close: () => Promise<void>, launch: () => void) {
+  let again: ReturnType<typeof setTimeout> | undefined;
   const view = {
     /** Whether the terminal's process still runs. */
     get open(): boolean { return state.tui !== undefined && state.tui.exitCode === null && state.tui.signalCode === null; },
-    close,
-    /** Start the terminal again after `close`. A host that never had one gets none. */
+    /** Close the terminal. A reopen that still waits belongs to an earlier sleep and is dropped. */
+    close(): Promise<void> {
+      clearTimeout(again);
+      return close();
+    },
+    /** Start the terminal again after `close`, never while the agent is quiesced. A host that never had one gets none. */
     reopen(): void {
-      if (state.tui === undefined || view.open || state.stopping) return;
+      clearTimeout(again);
+      if (state.tui === undefined || view.open || state.stopping || agent.quiesced) return;
       // A recovery that replaces Jcode's server opens the terminal itself, once the session is attached.
-      if (state.reconnecting) setTimeout(view.reopen, REOPEN_RETRY_MS).unref();
+      if (state.reconnecting) again = setTimeout(view.reopen, REOPEN_RETRY_MS).unref();
       else launch();
     },
   };
@@ -65,7 +71,7 @@ export function jcodeHostControl(
     }
   };
   const latch = (): QuiesceReply => {
-    const reason = refusal();
+    const reason = view.open ? "the Jcode terminal view opened again" : refusal();
     if (reason) return { ok: false, reason };
     // Checkpoint and latch in the same event-loop turn as the queue and turn checks.
     persistJcodeSession(checkpoint, state.sessionId, "running");
