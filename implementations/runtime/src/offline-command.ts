@@ -254,6 +254,53 @@ function callSites(ast: ReturnType<typeof validate>["ast"]): { call: string; lin
   return sites.sort((a, b) => a.offset - b.offset).map(({ call, line }) => ({ call, line }));
 }
 
+type AstNode = Record<string, unknown>;
+
+/** The lines on which a program itself asks that an agent may edit channel tags: a `spawn` whose
+ *  persona is written in the program, in the call or in a constant, and lists `tags` in its
+ *  `capabilities`. A saved persona's permissions are in its own file, which this does not read. A
+ *  program this version cannot parse has no lines; whether it may start is the Manager's answer. */
+export function channelTagRequests(source: string): number[] {
+  let ast: ReturnType<typeof validate>["ast"];
+  try { ast = validate(source).ast; }
+  catch (error) {
+    if (error instanceof LangErrors) return [];
+    throw error;
+  }
+  const nodes: AstNode[] = [];
+  const pending: unknown[] = [ast];
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== "object") continue;
+    if (!Array.isArray(value) && typeof (value as AstNode).type === "string") nodes.push(value as AstNode);
+    pending.push(...Object.values(value));
+  }
+  const named = (node: unknown, name: string): boolean => {
+    const { type, name: own, value } = node as AstNode;
+    return type === "Identifier" ? own === name : type === "Literal" && value === name;
+  };
+  const asks = (persona: unknown): boolean => {
+    const { type, properties } = persona as AstNode;
+    return type === "ObjectExpression" && (properties as AstNode[]).some((property) => {
+      const list = property.value as AstNode | undefined;
+      return property.type === "Property" && property.computed === false && named(property.key, "capabilities")
+        && list?.type === "ArrayExpression" && (list.elements as (AstNode | null)[]).some((item) => item?.type === "Literal" && item.value === "tags");
+    });
+  };
+  const constants = nodes.filter((node) => node.type === "VariableDeclarator" && node.init && asks(node.init)).map((node) => node.id as AstNode);
+  const lines = nodes.filter((node) => {
+    if (node.type !== "CallExpression" || !named(node.callee, "spawn")) return false;
+    const persona = (node.arguments as AstNode[])[0];
+    return persona !== undefined && (asks(persona) || (persona.type === "Identifier" && constants.some((id) => named(id, persona.name as string))));
+  }).map((node) => (node as unknown as { loc: { start: { line: number } } }).loc.start.line);
+  return [...new Set(lines)].sort((a, b) => a - b);
+}
+
+/** What a person reads before or after they start such a program. */
+export function channelTagRequestText(lines: readonly number[]): string {
+  return `Asks for channel tag edits for an agent, on line${lines.length === 1 ? "" : "s"} ${lines.join(", ")}. The agent gets them only if you can edit channel tags yourself.`;
+}
+
 /** A language error's message as its paragraphs: the first is its code and title, the second its
  *  cause, and a later one may start with "Fix: ". */
 function faultParts(error: unknown): { title: string; cause?: string; fix?: string } {
@@ -350,8 +397,9 @@ export async function offlineWorkflow(mode: "validate" | "plan" | "simulate", fi
   }
   if (mode === "plan") {
     const calls = callSites(checked.ast);
-    writeResult(presentation, { command: "run", target: { file }, result: { kind: "workflow-plan", scope: "validated static call sites", calls }, warnings }, (result): Report => ({ sections: [
-      { title: "Workflow plan", blocks: [{ kind: "fields", rows: [["File", file], ["Scope", result.scope]] }, result.calls.length ? { kind: "table", columns: [{ key: "line", label: "Line" }, { key: "call", label: "Call" }], rows: result.calls.map((item) => ({ line: String(item.line), call: { text: item.call, tone: "command" } })) } : { kind: "lines", lines: ["No call sites in this program."] }, { kind: "lines", lines: [{ text: "Source order, not an execution schedule. Branches, loop counts and runtime outcomes were not evaluated. No broker was contacted.", tone: "hint" }] }] },
+    const channelTagEdits = channelTagRequests(source);
+    writeResult(presentation, { command: "run", target: { file }, result: { kind: "workflow-plan", scope: "validated static call sites", calls, channelTagEdits }, warnings }, (result): Report => ({ sections: [
+      { title: "Workflow plan", blocks: [{ kind: "fields", rows: [["File", file], ["Scope", result.scope]] }, result.calls.length ? { kind: "table", columns: [{ key: "line", label: "Line" }, { key: "call", label: "Call" }], rows: result.calls.map((item) => ({ line: String(item.line), call: { text: item.call, tone: "command" } })) } : { kind: "lines", lines: ["No call sites in this program."] }, ...(channelTagEdits.length ? [{ kind: "lines" as const, lines: [channelTagRequestText(channelTagEdits)] }] : []), { kind: "lines", lines: [{ text: "Source order, not an execution schedule. Branches, loop counts and runtime outcomes were not evaluated. No broker was contacted.", tone: "hint" }] }] },
     ] }));
     return;
   }
