@@ -243,6 +243,19 @@ async function onAnOpenSpace(): Promise<void> {
   await stop("--with-agents");
   rmSync(kept, { recursive: true, force: true });
 
+  // The same start still waits for the old tab, and the operator stops the agent by its name.
+  const sat = boot("--yes"), present = await ready("observer"), leaving = programs(), ends = [await stop(), cotal("up", "--detach", "--json"), await stop("--with-agents")];
+  const since = Date.now(), waits = boot("--yes"), ordered = cotal("stop", "observer", "--space", SPACE, "--json"), still = programs();
+  const place = tmux("list-panes", "-a", "-F", "#{pane_pid} #{window_id}").stdout.split("\n").find((line) => line.startsWith(`${leaving} `))?.split(" ")[1];
+  if (place) tmux("kill-window", "-t", place);
+  const later = await ready("observer"), rest = programs();
+  const set = booted(sat) && onMesh(present) && onlyOne(leaving) && ends.every((run) => run.status === 0) && booted(waits) && place !== undefined;
+  console.log(`  the stop by name while the start waits: ${JSON.stringify({ status: ordered.status, said: ordered.out.slice(-900), tabLeftOpen: still === leaving, then: later ?? "not on the mesh", programs: rest === "" ? "none" : rest === leaving ? "the old one" : "a new one" }, null, 1)}`);
+  check("an agent that the operator stops by name while its start waits does not start afterwards", set && !onMesh(later) && rest === "",
+    { set, later, rest, leaving, logs: JSON.stringify(logsAbout("observer", since), null, 1) });
+  await stop("--with-agents");
+  rmSync(kept, { recursive: true, force: true });
+
   // A sleeping agent leaves such a record. An open space has none today, so the file is written here.
   const back = cotal("up", "--detach", "--json");
   mkdirSync(kept, { recursive: true, mode: 0o700 });
