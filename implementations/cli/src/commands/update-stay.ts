@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { findMesh, shellPath } from "@cotal-ai/workspace";
+import type { ManagerAsker } from "@cotal-ai/workspace/control";
 import { isValidSemver } from "../seed/paths.js";
 import { compareSemver } from "../seed/reconcile.js";
 import { controllerStackRecorded } from "./stack-down.js";
@@ -99,6 +101,24 @@ export function uncheckedAgentsLine(manager: StayingManager): string {
  *  is why it could not even be asked, such as a sign-in that failed. */
 export function silentManagerLine(manager: LocalManager, failure?: string): string {
   return `The agent host for ${manager.space} ${failure === undefined ? "did not answer" : `could not be asked (${failure})`} when the update came to it, so it stays on its earlier version. Run \`cotal update\` again. To restart it instead, which ends its agents: ${restartStep(manager)}`;
+}
+
+/** Whether this sign-in may not move the Manager. In a space with sign-in the move needs the `admin` scope, and the
+ *  broker alone can tell. So the update asks to take back a move that nobody began: that changes nothing, and it is
+ *  refused where the move itself would be. */
+export async function mayNotMove(ask: ManagerAsker["ask"]): Promise<boolean> {
+  const reply = await ask("abortPreservation", { attemptId: randomUUID() }, 10_000).catch(() => undefined);
+  return reply?.ok === false && reply.code === "permission-denied";
+}
+
+/** What a person reads when their sign-in may not move the Manager. No agent was put to sleep for it. After
+ *  `cotal update --self` the Manager still starts agents. */
+export function mayNotMoveLines(manager: StayingManager, startsAgents: boolean): string[] {
+  return [
+    `${legacyStayLine(manager.space, manager.oldVersion)} Moving it needs the \`admin\` scope in this space, which your grant does not have. Its agents keep working${startsAgents ? "" : ", but no new agent can start there until it restarts"}.`,
+    "To finish the update, add `admin` to the `--scope` of your grant with `cotal auth grant`, then run `cotal update` again.",
+    `To restart it instead, which ends its agents: ${restartStep(manager, manager.stack)}`,
+  ];
 }
 
 /** The agents that run on the Manager, by name. */

@@ -9,7 +9,7 @@ import { daemonManagerRoot, homeCotalDir, localProcessPath, stackJournalPath } f
 import type { ManagerReply } from "@cotal-ai/workspace/control";
 import { readRestRecord, REST_RECORD, restAgents, restingLines, restStayLines, serviceMovesLine, wakeRested, wokenLines, type RestDeps, type RestHost } from "../src/commands/update-rest.js";
 import { updateServices } from "../src/commands/update-services.js";
-import { managerStack, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
+import { managerStack, mayNotMove, mayNotMoveLines, silentManagerLine, type StayingManager } from "../src/commands/update-stay.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
 
 const counted = countedAssert(nodeAssert);
@@ -426,6 +426,16 @@ try {
     assert.match(silentManagerLine(at, "the sign-in was refused"), /^The agent host for lab could not be asked \(the sign-in was refused\) when the update came to it, so it stays on its earlier version\./);
     assert.match(silentManagerLine(at), /^The agent host for lab did not answer when the update came to it,/);
     check("a sign-in that failed is not reported as silence");
+    const asked: string[] = [], answering = (reply: ManagerReply | Error) => async (command: string): Promise<ManagerReply> => { asked.push(command); if (reply instanceof Error) throw reply; return reply; };
+    assert.equal(await mayNotMove(answering({ ok: false, error: "refused by the broker", code: "permission-denied" })), true);
+    assert.equal(await mayNotMove(answering({ ok: false, error: "preservation attempt 1 is not the active manager attempt", code: "internal" })), false);
+    assert.equal(await mayNotMove(answering(new Error("no answer"))), false);
+    assert.deepEqual(new Set(asked), new Set(["abortPreservation"]));
+    check("only a refused right counts as a sign-in that may not move the Manager");
+    const lines = mayNotMoveLines({ ...at, oldVersion: "0.253.0", stack: "recorded", localKey: false, packaged: false }, false);
+    assert.match(lines[0]!, /^The agent host for lab stays on 0\.253\.0\. Moving it needs the `admin` scope in this space, which your grant does not have\./);
+    assert.match(lines[1]!, /`cotal auth grant`, then run `cotal update` again\.$/);
+    check("such a person reads which scope is missing");
   }
   {
     process.env.COTAL_HOME = join(folder, "home");

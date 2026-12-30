@@ -1864,8 +1864,7 @@ async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: Mapp
       if (unanswered) {
         assert.equal(output.split(recoveryNotice(manager.instanceId)).length, 2, output);
       } else {
-        assert.ok(output.includes(`Standalone Manager ${manager.instanceId} in `), output);
-        assert.doesNotMatch(output, /restart from its recorded folder/, "a Manager on the installed version gets no restart command");
+        assert.doesNotMatch(output, /Manager .* (?:keeps|comes after)|restart from its recorded folder/, "a Manager on the installed version is not named");
       }
       assert.equal(localUpdateManagers({ space }, entry).find(manager => manager.pid === pid)?.instanceId, manager.instanceId, "update leaves the same Manager in custody");
       assert.deepEqual(identityRecord(pid), pin, "update leaves the same process running");
