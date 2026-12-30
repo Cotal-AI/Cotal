@@ -6,11 +6,12 @@ import { mkSecretDir } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
 
+const SELF = "/proc/self/exe";
 const store = (state: string) => join(state, "service-node");
 const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
 
-export function linuxServiceNodePath(state: string): string {
-  return join(store(state), `${digest("/proc/self/exe")}-node`);
+export function linuxServiceNodePath(state: string, program = SELF): string {
+  return join(store(state), `${digest(program)}-node`);
 }
 
 export function isLinuxServiceNode(state: string, path: string): boolean {
@@ -57,9 +58,10 @@ export interface ServiceNodeProblem {
 
 /** Why a copy of Node doesn't run by itself, or nothing when it does. conda's Node, for one, loads libraries that lie beside the original.
  *  It runs without an environment, so the person's shell can't make the copy look better than the service manager finds it. */
-export function serviceNodeProblem(path: string, timeout = 20_000): ServiceNodeProblem | undefined {
+export function serviceNodeProblem(path: string, timeout = 20_000, supported = (_version: string) => true): ServiceNodeProblem | undefined {
   const run = spawnSync(path, ["--version"], { cwd: "/", env: {}, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", windowsHide: true });
-  if (run.status === 0 && /^v\d+\.\d+\.\d+/.test(run.stdout)) return undefined;
+  const version = run.status === 0 ? /^v(\d+\.\d+\.\d+)/.exec(run.stdout)?.[1] : undefined;
+  if (version) return supported(version) ? undefined : { said: `This Cotal needs a newer Node.js than ${version}.`, sure: true };
   const library = /error while loading shared libraries: ([^\s:]+):/.exec(run.stderr ?? "")?.[1], code = (run.error as NodeJS.ErrnoException | undefined)?.code;
   if (library) return { said: `It needs the file ${library}, which wasn't found.`, sure: true };
   if (code === "ETIMEDOUT") return { said: `A copy of it didn't answer in ${timeout / 1000} seconds.`, sure: false };
@@ -70,8 +72,8 @@ function refuseServiceNode(problem: ServiceNodeProblem | undefined): void {
   if (problem) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `This Node.js can't run the background service. ${problem.said} The background service was not changed.`, { remedy: `${OTHER_SERVICE_NODE}, then run the command again.` });
 }
 
-/** Publish from the running inode. A previous unit or live child may still use any published copy. */
-export function retainLinuxServiceNode(state: string, path: string, problemOf: (copy: string) => ServiceNodeProblem | undefined = serviceNodeProblem): void {
+/** Publish from the running inode, or from another opened program. A previous unit or live child may still use any published copy. */
+export function retainLinuxServiceNode(state: string, path: string, problemOf: (copy: string) => ServiceNodeProblem | undefined = serviceNodeProblem, program = SELF): void {
   checkDir(state);
   if (realpathSync(state) !== state || !isLinuxServiceNode(state, path)) throw new Error("the retained service Node needs a canonical daemon directory");
   const first = !existsSync(store(state));
@@ -86,9 +88,9 @@ export function retainLinuxServiceNode(state: string, path: string, problemOf: (
   const staging = mkdtempSync(join(store(state), ".node-"));
   try {
     const candidate = join(staging, "node");
-    copyFileSync("/proc/self/exe", candidate, constants.COPYFILE_EXCL);
+    copyFileSync(program, candidate, constants.COPYFILE_EXCL);
     chmodSync(candidate, 0o700);
-    if (digest(candidate) !== basename(path).slice(0, 64)) throw new Error("the copied service Node differs from the running executable");
+    if (digest(candidate) !== basename(path).slice(0, 64)) throw new Error("the copied service Node differs from the program it was made of");
     const fd = openSync(candidate, constants.O_RDONLY | constants.O_NOFOLLOW);
     try { fsyncSync(fd); } finally { closeSync(fd); }
     refuseServiceNode(problemOf(candidate));
