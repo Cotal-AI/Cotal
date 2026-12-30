@@ -54,7 +54,7 @@ writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { c
 // Its first setup is finished, so each seat gets a terminal.
 writeFileSync(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true }), { mode: 0o600 });
 const MODES = ["default", "acceptEdits", "auto", "bypassPermissions"] as const;
-for (const name of ["asked", ...MODES.map((mode) => `starts-${mode.toLowerCase()}`), "full", "two-options", "never-asks", "with-options", "store-fails"])
+for (const name of ["asked", ...MODES.map((mode) => `starts-${mode.toLowerCase()}`), "full", "two-options", "never-asks", "with-options", "store-fails", "no-options", "late-store", "no-file"])
   writeFileSync(join(root, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nrole: worker\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n---\nClaude seat.\n`);
 Object.assign(process.env, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: profile, COTAL_HOME: join(root, "cotal-home"), PATH: [bin, process.env.PATH ?? ""].join(delimiter) });
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_HOME") delete process.env[key];
