@@ -1125,6 +1125,19 @@ try {
     check("down --yes then stops the other members", stopped.status === 0 && gone(space, "stack-delivery") && gone(space, "stack-broker"), shown(stopped));
   }
 
+  // 3h3. A file-size limit too small for the endpoint contracts, so the manager cannot store them and does not start.
+  {
+    const space = "sizeshort";
+    const root = prepare(space);
+    const short = spawnSync("/bin/sh", ["-c", 'ulimit -f 200 && exec "$@"', "sh", process.execPath, "--import", TSX_IMPORT, CLI, "up", "--server", `nats://127.0.0.1:${await freePort()}`, "--json"], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
+    track(space);
+    const error = (JSON.parse(short.stdout) as { error?: { message?: string; remedy?: string } }).error;
+    check("an up whose broker cannot store the contracts names the failed write, its cause and the way out",
+      short.status === 4 && /; the broker logged a store write failure at \d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d: write .+: file too large\)/.test(error?.message ?? "")
+        && (error?.remedy ?? "").startsWith(`from ${root}, run \`cotal down\`; fix what failed the write to `) && (error?.remedy ?? "").endsWith("file too large, then run `cotal up`"), { status: short.status, error });
+    check("down --yes stops what it left", cli(root, "down", "--yes", "--json").status === 0);
+  }
+
   // 3e. A journal removed after `down` dropped the registration, as the way out of a damaged one
   // says. The saved broker definition names the address; with none, a root that ran refuses.
   {

@@ -798,7 +798,10 @@ until there is room, the delivery daemon's lease included. Its next step is `cot
 `cotal up --max-file-store <bytes>` with a larger cap, which keeps the store's history, after
 `kill -TERM <pid>` for a manager that still runs, as a full store refuses the manager's stop. It
 does not name `cotal history clear`: a purge frees only the channel history's bytes, so it can leave
-the store over its cap, as on a new space whose cap is below the stack's own first writes.
+the store over its cap, as on a new space whose cap is below the stack's own first writes. When the
+broker's log shows another store write that failed since this `up` began, such as one over a file-size
+limit, `up` names its time and cause. Its next step is `cotal down`, then the repair of that
+cause, then `cotal up`.
 
 When the stack's broker process is stopped by a signal, such as SIGSTOP, it accepts connections and
 never answers, so `up` refuses `TARGET_UNAVAILABLE` before it writes anything or records the broker's
