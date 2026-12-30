@@ -48,6 +48,7 @@ import {
   readinessTurnTimeoutMs,
   requestTimeoutOverrideMs,
   probeJcodeRelease,
+  typedTurnEndNotice,
   privateAgentHome,
   assertNoProjectMcpConfig,
   inboundQueueActivity,
@@ -514,6 +515,8 @@ export async function runJcodeHost(): Promise<void> {
     const perRequestMs = remaining() ?? requestTimeoutMs;
     const client = await connectSteerClient(hostState.instance.socketPath, perRequestMs);
     hostState.jcodeRelease = await release;
+    const notice = typedTurnEndNotice(hostState.jcodeRelease);
+    if (notice) writeJcodeDiagnostic(notice);
     hostState.historyPoints = hostState.jcodeRelease === "0.99.0" || hostState.jcodeRelease === "1.3.2";
     return client;
   };

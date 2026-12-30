@@ -48,6 +48,15 @@ export function probeJcodeRelease(binary: string, remaining?: number): Promise<s
   }, (error, stdout) => resolve(error ? undefined : /^jcode v(\d+\.\d+\.\d+)(?: \([0-9a-f]+\))?$/.exec(stdout.trim())?.[1])));
 }
 
+/** What a person should know about a Jcode release from before 0.85.0. It does not tell other clients that a turn typed
+ *  in its terminal has ended. */
+export function typedTurnEndNotice(release: string | undefined): string | undefined {
+  const [major, minor] = (release ?? "").split(".").map(Number);
+  return major === 0 && minor! < 85
+    ? `[cotal-jcode] Jcode ${release} does not tell Cotal when a turn typed in its terminal has ended. The agent then stays "working", and messages can wait until the next typed turn. Update Jcode to 0.85.0 or later and start the agent again.\n`
+    : undefined;
+}
+
 export function readinessTurnTimeoutMs(): number {
   const raw = process.env.COTAL_JCODE_READINESS_TIMEOUT_MS?.trim();
   if (!raw) return JCODE_READINESS_TIMEOUT_MS;
