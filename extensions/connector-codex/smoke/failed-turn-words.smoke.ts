@@ -9,7 +9,7 @@
 import type { AnycastTakeOutcome, CotalMessage, Delivery } from "@cotal-ai/core";
 import { MeshAgent, takeShowable, type InboxItem } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
-import { AppServerRpcError } from "../src/app-server.js";
+import { AppServerDriver, AppServerRpcError } from "../src/app-server.js";
 import type { CodexSupervisorSurface } from "../src/host-surface.js";
 import { hostPresence } from "../src/host-presence.js";
 import { CodexTurnLoop, type TurnLoopDeps } from "../src/host-turn-loop.js";
@@ -20,8 +20,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Codex starts a turn at most this long after a failed one, on the loop's first retry. */
 const RETRY_MS = 1_300;
 
-/** With `relay` the seat writes its presence as shipped, and its Manager can hand it a workflow's steps. */
-function seat(initial?: TurnLoopDeps["initial"], handoff?: unknown, relay = false) {
+/** With `relay` the seat writes its presence as shipped, and its Manager can hand it a workflow's steps. `wired` is the
+ *  shipped driver in place of the stand-in. */
+function seat(initial?: TurnLoopDeps["initial"], handoff?: unknown, relay = false, wired?: AppServerDriver) {
   const agent = new MeshAgent({
     name: "coder", space: "main", connector: "codex", kind: "agent", servers: "nats://127.0.0.1:4222", tls: false,
     subscribe: [], allowSubscribe: [], allowPublish: [], ...(relay ? { managerInstanceId: "m".repeat(26) } : {}),
@@ -42,7 +43,7 @@ function seat(initial?: TurnLoopDeps["initial"], handoff?: unknown, relay = fals
   };
   let busy = false;
   const { safeStatus, safeCondition } = relay ? hostPresence(agent) : { safeStatus: async () => {}, safeCondition: async () => {} };
-  const driver = {
+  const driver = wired ?? {
     get busy() { return busy; },
     thread: "thread-1",
     startTurn: async (text: string) => {
@@ -73,7 +74,7 @@ function seat(initial?: TurnLoopDeps["initial"], handoff?: unknown, relay = fals
   const surface = { driver, isStopping: () => false, isReady: () => true, log: (line: string) => log.push(line), onLatchCleared: () => {} } as unknown as CodexSupervisorSurface;
   const loop = new CodexTurnLoop({ agent, surface, safeStatus, safeCondition, ...(initial ? { initial } : {}) });
   agent.on("incoming", (item: InboxItem) => loop.onIncoming(item));
-  if (relay) agent.on("wake", () => { if (!busy) void loop.drive(); });
+  if (relay) agent.on("wake", () => { if (!driver.busy) void loop.drive(); });
   const arrive = async (id: string, kind: "dm" | "anycast", count = 1, take = async (): Promise<AnycastTakeOutcome> => ({ taken: true })): Promise<void> => {
     const message = { id, ts: Date.now(), space: "main", from: { id: "peer", name: "Peer" }, ...(kind === "dm" ? { to: agent.id } : { toService: "coder" }), parts: [{ kind: "text", text: `text of ${id}` }] } as CotalMessage;
     const delivery: Delivery = {
@@ -92,8 +93,8 @@ function seat(initial?: TurnLoopDeps["initial"], handoff?: unknown, relay = fals
   return { agent, loop, safeStatus, turns, prompts, steers, acked, taken, pages, next, log, arrive, dm, end, crash, ownerTurn };
 }
 /** A seat of a workflow run. `away` cuts its mesh connection and brings it back, `yields` is what the Manager is told. */
-function relaySeat() {
-  const s = seat(undefined, undefined, true);
+function relaySeat(wired?: AppServerDriver) {
+  const s = seat(undefined, undefined, true, wired);
   const inner = s.agent as unknown as { _connected: boolean; managerInvoke: unknown; pollTurns(): Promise<void>; ep: object };
   const yields: string[] = [];
   let open: string | undefined;
@@ -111,6 +112,34 @@ function relaySeat() {
   const away = async (gone: boolean): Promise<void> => { inner._connected = !gone; if (!gone) await sleep(700); };
   const carried = (goalId: string): number[] => s.prompts.flatMap((text, i) => text.includes(`work of ${goalId}`) ? [i + 1] : []);
   return { ...s, yields, give, away, carried };
+}
+/** A seat of a workflow run with the shipped driver. The test sends what Codex says: `frame` is one frame of it, and the
+ *  words are those of the newest turn that Codex was asked to start. */
+function wiredSeat() {
+  const driver = new AppServerDriver({ cwd: "/", codexHome: "/nonexistent", configOverrides: [], log: () => {} });
+  const starts: { id: number; text: string }[] = [], reasons: string[] = [];
+  const inner = driver as unknown as { onData(frame: string): void };
+  const send = (line: string): void => {
+    const asked = JSON.parse(line) as { id: number; method: string; params: { input: { text: string }[] } };
+    if (asked.method === "turn/start") starts.push({ id: asked.id, text: asked.params.input[0]!.text });
+  };
+  Object.assign(inner, { threadId: "thread-1", ws: { readyState: 1, send } });
+  const s = relaySeat(driver);
+  driver.on("turnStarted", () => { s.loop.bumpBoundaryGen(); void s.safeStatus("working"); });
+  driver.on("turnCompleted", ({ status, condition, owned }: { status: string; condition?: { message: string }; owned: boolean }) => {
+    if (condition) reasons.push(condition.message);
+    s.loop.completeTurn(status, owned, condition?.message);
+  });
+  const frame = async (...words: object[]): Promise<void> => { inner.onData(words.map((w) => JSON.stringify(w)).join("\n")); await sleep(30); };
+  const turn = (): string => `turn-${starts.length}`;
+  return {
+    ...s, starts, reasons, frame,
+    answer: () => ({ id: starts.at(-1)!.id, result: { turn: { id: turn() } } }),
+    refusal: () => ({ id: starts.at(-1)!.id, error: { code: -32000, message: "transient: try again" } }),
+    started: () => ({ method: "turn/started", params: { threadId: "thread-1", turn: { id: turn() } } }),
+    completed: (status: "completed" | "failed") => ({ method: "turn/completed", params: { threadId: "thread-1",
+      turn: { id: turn(), status, ...(status === "failed" ? { error: { message: "the provider refused it", codexErrorInfo: "badRequest" } } : {}) } } }),
+  };
 }
 const GO_ON = "is already in this conversation, so it is not repeated. Go on where it stopped.";
 const holds = (text: string | undefined, id: string): boolean => text?.includes(`text of ${id}`) === true;
@@ -381,6 +410,42 @@ for (const again of [false, true]) {
   await s.away(false);
   check("a step whose turn completed while the mesh was away is done, also when the next turn failed", s.yields.join() === "step: done", s.yields);
   s.loop.clearErrorRetry();
+}
+for (const order of ["before Codex answers the start", "in one frame with that answer"]) {
+  const s = wiredSeat();
+  await s.give("step");
+  if (order.startsWith("before")) {
+    await s.frame(s.started(), s.completed("failed"));
+    await s.frame(s.answer());
+  } else await s.frame(s.answer(), s.started(), s.completed("failed"));
+  await sleep(50);
+  check(`a step whose turn fails ${order} ends with its reason`, s.reasons.length === 1 && s.yields.join() === `step: blocked: ${s.reasons[0]}`, { reasons: s.reasons, yields: s.yields });
+}
+{
+  const s = wiredSeat();
+  await s.give("step");
+  await s.frame(s.started());
+  await s.away(true);
+  await s.frame(s.completed("failed"));
+  await s.frame(s.answer());
+  await s.dm("second");
+  await s.frame(s.answer(), s.started());
+  await s.away(false);
+  const late = s.yields.join();
+  await s.frame(s.completed("completed"));
+  check("so does one whose failure the mesh hears only after the next turn started",
+    s.starts.length === 2 && s.reasons.length === 1 && late === `step: blocked: ${s.reasons[0]}` && s.yields.length === 1, { starts: s.starts.length, late, yields: s.yields });
+}
+{
+  const s = wiredSeat();
+  await s.give("step");
+  await s.frame(s.refusal());
+  await sleep(RETRY_MS);
+  const refused = [...s.yields];
+  await s.frame(s.answer(), s.started());
+  await s.frame(s.completed("completed"));
+  check("a step that Codex refused to start is not ended and goes into the next turn",
+    refused.length === 0 && s.starts.length === 2 && s.starts.every(({ text }) => text.includes("work of step")) && s.yields.join() === "step: done", { refused, starts: s.starts, yields: s.yields });
 }
 finish();
 process.exit(process.exitCode ?? 0);
