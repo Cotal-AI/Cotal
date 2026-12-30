@@ -320,6 +320,9 @@ export interface SpawnHooks {
    *  On the hosted enrollment arm it fires right after the host enrolls the agent, because the host
    *  picks the uid; a throw there rolls that enrollment back. */
   onAccepted?: (allocated: { name: string; identity: Identity; lifecycleUid: string; agentTriple: { owner: string; actor: string; uid: string } }) => Promise<void> | void;
+  /** Told why a hard-pinned name is refused as in use: the agent on the mesh that has it, or undefined when it is held in
+   *  another way ({@link NamesCapacity.liveHolder}). Only a caller in this process hears it. No reply names that agent. */
+  onNameHeld?: (holder: string | undefined) => void;
   /** Fires once the agent's lifecycle is on record (the "registered" progress edge of a static mesh). A throw here
    *  aborts the spawn and rolls that record back. */
   onRegistered?: () => void;
