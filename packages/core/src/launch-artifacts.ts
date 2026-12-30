@@ -123,9 +123,11 @@ function isLaunchArtifactDir(dir: string, root: string): boolean {
 /** Run by `/bin/sh -c` as `<script> cotal-launch <n> <n dirs> <command> <args...>`. The watcher
  *  ignores the hangup, interrupt and terminate signals a closing terminal or a stop sends to the
  *  child's process group, holds no terminal, and polls the shell's pid, which `exec` hands to the
- *  command. A reused pid only delays the removal. The watcher resolves its utilities once using the
- *  POSIX default path, without changing the child's PATH. It retries failed removal every five
- *  seconds, but stops if it cannot run a utility or sleep. */
+ *  command. An ended command stays listed until its parent collects it, and signal 0 still reaches it
+ *  then. tmux 3.4 sometimes collects one only when another of its programs ends, so on Linux the
+ *  watcher reads the state too. A reused pid only delays the removal. The watcher resolves its utilities
+ *  once using the POSIX default path, without changing the child's PATH. It retries failed removal every
+ *  five seconds, but stops if it cannot run a utility or sleep. */
 const RECLAIM_SCRIPT = `p=$$ n=$1
 shift
 (
@@ -133,7 +135,12 @@ shift
   sleeper=$(command -p -v sleep) && remover=$(command -p -v rm) || exit 1
   case "$sleeper" in /*) ;; *) exit 1 ;; esac
   case "$remover" in /*) ;; *) exit 1 ;; esac
-  while kill -0 "$p" 2>/dev/null; do
+  runs() {
+    kill -0 "$p" 2>/dev/null || return 1
+    [ -r "/proc/$p/stat" ] && read -r stat <"/proc/$p/stat" || return 0
+    case "\${stat##*) }" in [ZX]*) return 1 ;; esac
+  }
+  while runs; do
     "$sleeper" 1 || exit 1
   done
   while :; do
