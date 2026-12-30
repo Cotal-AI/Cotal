@@ -12,7 +12,7 @@ import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, i
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
-import { installedDaemonIdentity, linuxMissingProgram, nativeDaemonPresence, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
+import { installedDaemonIdentity, linuxMissingProgram, nativeDaemonPresence, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, resumeSourceEdit, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForHostedGeneration, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { whileWorkerSwitches } from "./update-switch-wait.js";
@@ -38,6 +38,8 @@ import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
+import { giveServiceOwnNode, type RunningService } from "./service-own-node.js";
+import { readSourceEdit } from "./install-source-edit.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -280,10 +282,23 @@ async function reconcileHostedUpdateStatus(daemon: DaemonStatus, intended: reado
   return daemon;
 }
 
-function reconcileInstalledLinuxPolicy(): void {
+/** The service that runs, or nothing when none does. */
+async function runningService(): Promise<RunningService | undefined> {
+  const reply = await queryDaemon({ paths: daemonPaths(), timeoutMs: 5_000 }).catch((error: unknown) => {
+    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return undefined;
+    throw error;
+  });
+  if (reply && !reply.ok) throw new Error(reply.error.message);
+  return reply?.result;
+}
+
+async function reconcileInstalledLinuxPolicy(): Promise<void> {
   if (process.platform !== "linux" || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_UPDATE_CLOSURE_TRANSACTION || readUpdateRecovery()) return;
-  try { reconcileInstalledSystemdOomPolicy({ state: join(homeCotalDir(), "daemon") }, undefined, line => console.log(line)); }
+  const paths = { state: join(homeCotalDir(), "daemon") };
+  try { reconcileInstalledSystemdOomPolicy(paths, undefined, line => console.log(line)); }
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
+  try { await giveServiceOwnNode(paths, line => console.log(line), runningService); }
+  catch { /* A service that can't be read keeps the Node it has, and the update stands. */ }
 }
 
 function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown }) {
@@ -359,6 +374,14 @@ function canDeferConnectorBootstrap(): boolean {
     if ([unitReceiptFile({ state }), join(state, "daemon.lock")].some(path => lstatSync(path, { throwIfNoEntry: false }))) return false;
   } catch { return false; }
   return updateRuntime.canDeferConnectorBootstrap?.() === true;
+}
+
+/** Before anything here reads the service: finish a change of its start line that systemd didn't read. The unit file is written already, and an update
+ *  that nobody watches must not stop for that. What can't be finished is refused by the steps after this one, with the command that says why. */
+async function finishStartLine(): Promise<void> {
+  const paths = { state: join(homeCotalDir(), "daemon") };
+  try { if (process.platform === "linux" && !process.env.COTAL_UPDATE_PARENT && !readSourceEdit(paths.state)?.retainedMove) await resumeSourceEdit(paths, undefined); }
+  catch { /* The record stays, and with it the refusal. */ }
 }
 
 async function repairUpdateDaemonProgram(): Promise<void> {
@@ -642,6 +665,7 @@ const composed: Command = { ...command, async run(args) {
     }
   };
   try {
+  if (args.values.check !== true && !args.values.auto && !args.values.notify) await finishStartLine();
   if (args.values.self === true && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_AUTO_UPDATE && !process.env.COTAL_UPDATE_PARENT && (process.platform === "darwin" || process.platform === "linux")) {
     await repairUpdateDaemonProgram();
   }
@@ -1028,7 +1052,7 @@ const composed: Command = { ...command, async run(args) {
   }
   if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
-  reconcileInstalledLinuxPolicy();
+  await reconcileInstalledLinuxPolicy();
   if (packageCheck !== "current" && !connectorSetsCollected && !parentOwnsConnectorSnapshot(recoveryAdmission)) await collectConnectorSets(args.values);
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();
   // The daemon started this update and restarts itself once this process has exited. A restart
