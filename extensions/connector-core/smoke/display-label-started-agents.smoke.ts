@@ -52,6 +52,7 @@ const channels = ["labels.person", "labels.control", "labels.started", "labels.l
   "labels.cutownx", "labels.cutowny", "labels.cutchainx", "labels.cutchainy", "labels.restorex", "labels.restorey",
   "labels.cutscopex", "labels.cutscopey", "labels.cutfilex", "labels.cutfiley"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
+const unrecorded = { ...denial, message: "This agent can't use channel tags: there is no record of who started it. Agents started by a Manager that a person runs under their own sign-in can." };
 const unreadableGrant = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 const tag = "status:ready";
 const harness = "label-fixture";
@@ -280,7 +281,8 @@ async function labelConnection(token: string) {
   return { nc, connId: String(opts.name) };
 }
 
-type EditAction = "add" | "remove" | "set";
+type AuditAction = "add" | "remove" | "set";
+type EditAction = AuditAction | "claim";
 
 // The label call as the shipped client makes it, on a connection that carries the principal's own bearer.
 async function prepareLabelCall({ caller, token }: Principal, action: EditAction) {
@@ -356,7 +358,7 @@ async function checkRefused(send: Send, channel: string, { value = tag, nonEmpty
   return JSON.stringify(reply.error);
 }
 
-const checkDenied = (who: Principal, channel: string, options: { value?: string; nonEmpty?: boolean } = {}) =>
+const checkDenied = (who: Principal, channel: string, options: { value?: string; nonEmpty?: boolean; expected?: typeof denial } = {}) =>
   checkRefused(value => addLabel(who, channel, "add", value), channel, options);
 
 async function assertUnchanged(channel: string, before: { labels: string[]; version: number; audit: unknown } | undefined) {
@@ -377,7 +379,7 @@ async function storedRecord(channel: string) {
   return { ...record, audit: { ...record.audit, principal } };
 }
 
-async function assertStored(who: { caller: EpCaller }, channel: string, version: number, operation: EditAction, value: string, labels: string[]) {
+async function assertStored(who: { caller: EpCaller }, channel: string, version: number, operation: AuditAction, value: string, labels: string[]) {
   assert.deepEqual(await storedRecord(channel), { kind: "channel-display-labels", v: 1, space, channel, version, labels,
     audit: { operation, tag: value, principal: { kind: "agent", ...who.caller } } });
   checked++;
@@ -716,9 +718,9 @@ async function legacy(channel: string) {
   assert.deepEqual(row.scope, ["tags"]);
   assert.deepEqual(row.allowSubscribe, [channel]);
   const who = await startedPrincipal(seat, actor, row.lifecycleUid);
-  await checkDenied(who, channel);
+  await checkDenied(who, channel, { expected: unrecorded });
   await seed(channel);
-  return listsRefusedWithControl(who, channel, "legacy");
+  return listsRefusedWithControl(who, channel, "legacy", unrecorded);
 }
 
 async function missingTags(channel: string) {
@@ -737,6 +739,10 @@ async function missingTags(channel: string) {
   assert.deepEqual({ code: error.code, outcome: error.outcome, message: error.message }, { code: "permission-denied", outcome: "not-executed", message: reason });
   assert.equal(await audit(channel), undefined);
   checked++;
+  // The tool reads this same opening to say that a session from before the command needs a new sign-in.
+  const claim = await addLabel(who, channel, "claim").then(reply => assert.fail(`expected a refusal: ${JSON.stringify(reply)}`), (e: unknown) => e);
+  assert.ok(claim instanceof EpEnvelopeError && claim.code === "permission-denied" && claim.outcome === "not-executed" &&
+    claim.message.startsWith("the call for auth.label-claim was REFUSED BY THE BROKER,"), String(claim));
   return error.message;
 }
 
@@ -845,7 +851,16 @@ async function toolEdits(channel: string) {
       checked++;
     }
   }
-  return "Auth saved add, set and remove at versions 1, 2 and 3 with the child in the audit; the duplicate add kept version 1";
+  const own = `owner:${actor}`;
+  const claim = async (value: string) => { const reply = await seat.editTag("claim", channel, value); assert.ok(!reply.isError, showReply(reply)); return showReply(reply); };
+  assert.equal(await claim(own), `You have it: saved ${own} on #${channel} (label version 4).`);
+  await assertStored(who, channel, 4, "add", own, [own]);
+  const held = await audit(channel);
+  assert.equal(await claim(own), `${own} is already on #${channel} (label version 4). If you did not put it there, somebody else uses the same tag.`);
+  assert.equal(await claim("owner:somebody_else"), `Taken: #${channel} already has ${own} (label version 4). Nothing was changed.`);
+  assert.deepEqual(await audit(channel), held, "a repeated and a refused claim must not change the stored record");
+  checked++;
+  return "Auth saved add, set, remove and claim at versions 1 to 4 with the child in the audit; the duplicate add, the repeated claim and the taken claim changed nothing";
 }
 
 async function toolWithdrawn(channel: string) {
@@ -1340,8 +1355,8 @@ async function runEdge(channel: string) {
     [row.parent, row.scope, row.allowSubscribe, row.allowPublish, row.custody]);
   const { token } = await post<{ token: string }>("/exchange", { owner, actor, actorToken });
   const control = { caller: { owner, actor, uid }, token };
-  await checkDenied(control, channel, { value: "no-edge", nonEmpty: true });
-  await listsRefusedAtEntry(await prepareCommands(control, listCommands), channel);
+  await checkDenied(control, channel, { value: "no-edge", nonEmpty: true, expected: unrecorded });
+  await listsRefusedAtEntry(await prepareCommands(control, listCommands), channel, undefined, unrecorded);
   return "the supplied run edge permits an edit and both lists; the equivalent grant without an edge is refused";
 }
 
@@ -1359,10 +1374,10 @@ async function foreignRoot(channel: string) {
   return listsRefusedWithControl(who, channel, "foreign_root");
 }
 
-async function listsRefusedWithControl(who: Principal, channel: string, name: string) {
+async function listsRefusedWithControl(who: Principal, channel: string, name: string, expected = denial) {
   const { seat, row } = await hostedPair(`${name}_control_parent`, `${name}_control_child`, channel);
   await bothLists(await startedLists(seat, row), channel, personTag);
-  return listsRefusedAtEntry(await prepareCommands(who, listCommands), channel);
+  return listsRefusedAtEntry(await prepareCommands(who, listCommands), channel, undefined, expected);
 }
 
 // STAND-IN control: the same supplied row with an issued-spawn occurrence reaches the walk and is admitted.
@@ -1426,7 +1441,7 @@ async function chatSession(channel: string) {
     const control = await person(command, argsFor(command));
     assert.ok("reply" in control && control.reply.ok, `${command}: ${JSON.stringify(control)}`);
   }
-  return "the broker refused all six chat label commands and the person's own connection ran all six";
+  return `the broker refused all ${commands.length} chat label commands and the person's own connection ran them all`;
 }
 
 async function ownRevoke(channel: string) {
@@ -1519,7 +1534,7 @@ try {
   await cell("REFUSAL a connected personal conversation cannot edit or list", () => foreground("labels.foreground"));
   // The edge is supplied by the test. The ledger writer refuses it, so no row exists and the label service is not reached.
   await cell("REFUSAL a supplied edge on a foreground row is refused by the ledger writer", () => foregroundWithEdge("labels.supplied"));
-  await cell("REFUSAL the broker refuses a chat session on all six label commands", () => chatSession("labels.chat"));
+  await cell("REFUSAL the broker refuses a chat session on every label command", () => chatSession("labels.chat"));
   await cell("REFUSAL the child's own grant is revoked and granted again; the new credential is refused at exchange", () => ownRevoke("labels.ownrevoke"));
   await cell("REFUSAL an alias-only child from an agent file cannot edit or list", () => legacy("labels.legacy"));
   // The broker answers this one: the child holds no label publish right, and the client throws its refusal. The label service is not reached.
@@ -1540,4 +1555,4 @@ console.log(`STARTED AGENT DISPLAY LABELS: ${JSON.stringify(counts)}; ${checked}
 emitSentinel({ passed: counts.PASS, failed: counts.FAIL + counts.NOT_REACHED });
 if (counts.FAIL || counts.NOT_REACHED) process.exitCode = 1;
 assert.deepEqual(counts, { PASS: 48, FAIL: 0, NOT_REACHED: 0 });
-assert.equal(checked, 101);
+assert.equal(checked, 103);

@@ -32,6 +32,8 @@ export type DisplayLabelRow = { channel: string; labelVersion: number; labels: s
 export type DisplayLabelListData = DisplayLabelRow & { restore?: DisplayLabelRestore };
 export type DisplayLabelBatchData = { channels: DisplayLabelRow[]; restore?: DisplayLabelRestore };
 export type DisplayLabelEditData = { channel: string; labelVersion: number; status: "stored" | "unchanged" };
+/** `held` lists the tags of the category that the channel has already. */
+export type DisplayLabelClaimData = DisplayLabelEditData | { channel: string; labelVersion: number; status: "taken"; held: string[] };
 
 const restore = closed({
   restored: { const: true }, readOnly: { const: true }, history: { enum: ["snapshot", "empty"] },
@@ -39,12 +41,18 @@ const restore = closed({
 });
 const restoreMember = { restore: { ...restore, if: { properties: { history: { const: "empty" } } }, then: { properties: { cut: { type: "null" } } } } };
 const labelList = { channel, labelVersion, labels: { type: "array", items: tag, maxItems: 64, uniqueItems: true } };
+const editOutput = closed({ channel, labelVersion, status: { type: "string", enum: ["stored", "unchanged"] } });
+const claimOutput = {
+  ...closed({ channel, labelVersion, status: { type: "string", enum: ["stored", "unchanged", "taken"] } },
+    { held: { type: "array", items: valued, minItems: 1, maxItems: 64, uniqueItems: true } }),
+  if: { properties: { status: { const: "taken" } } }, then: { required: ["held"] }, else: { properties: { held: false } },
+};
 const singleRows = (Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DISPLAY_LABEL_COMMANDS>).map((action) => {
   const name = DISPLAY_LABEL_COMMANDS[action];
   return {
     name, handler: name, capability: TAGS_CAPABILITY, targeted: false,
-    input: closed(action === "list" ? { channel } : { channel, tag: action === "set" ? valued : tag }),
-    output: action === "list" ? closed(labelList, restoreMember) : closed({ channel, labelVersion, status: { type: "string", enum: ["stored", "unchanged"] } }),
+    input: closed(action === "list" ? { channel } : { channel, tag: action === "set" || action === "claim" ? valued : tag }),
+    output: action === "list" ? closed(labelList, restoreMember) : action === "claim" ? claimOutput : editOutput,
   };
 });
 
