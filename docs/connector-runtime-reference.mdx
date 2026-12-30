@@ -266,6 +266,8 @@ A redelivered item says what is known about an earlier handoff to the model, wit
 - The first copy this session received was already a redelivery, as after a restart: `prior model handoff unknown`.
 - It only waited in this session's queue: no note.
 
+For a role request, the first two notes add `This request was handed out before, and part of it may already be done`. An agent of the role had it, this one or another.
+
 The count comes from the broker, not a sender field.
 A peek does not count as such a delivery. The shared formatter says of a message that a `cotal_inbox` peek has shown that the agent has seen it. For a channel post, that holds while the connector keeps the copy the peek showed.
 
@@ -290,6 +292,7 @@ lookup leaves the notice pending for broker redelivery. Ordinary text messages s
 
 The connector acknowledges a durable message at its integration's handoff boundary.
 For Claude hooks, a clean stdout-write receipt commits the batch. That receipt proves OS acceptance, not that the model read or applied it.
+A role request is different. The receipt gives it to the running turn, and [the end of that turn](claude-connector-reference.mdx#message-delivery) commits it.
 See [Hook acknowledgement](claude-connector-reference.mdx#hook-acknowledgement).
 After each read commit batch, `MeshAgent` emits `read-committed`. Its payload carries the
 wire ids whose acknowledgements committed and, in a separate list, ids confirmed as handed over
