@@ -1005,6 +1005,51 @@ function stillAsleep(peer: CotalEndpoint, name: string, since: number) {
   return until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep" && row.ts > since + 6_500), 12_000);
 }
 
+/** Agents of a Manager whose installed connector has another version: one sleeps, wakes and then ends by itself, one is stopped. */
+async function checkSleepAfterInstallation(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
+  const name = "sleep-after-installation", stopped = "stopped-after-installation";
+  const shows = (agent: string, status: string) => until(() => peer.getRoster().find((row) => row.card.name === agent && row.status === status));
+  const kept = (agent: string) => manager["sleepComponent"].asleep.get(agent);
+  for (const agent of [name, stopped]) {
+    const text = `a message for ${agent}`;
+    writePersona(workspace, agent);
+    const started = await manager.startAgent({ name: agent, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(started.ok, JSON.stringify(started));
+    assert.ok(await shows(agent, "idle"));
+    await sendPeerDm(peer, agent, text);
+    assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))) && await shows(agent, "idle"));
+  }
+  const loader = manager["resolveConnector"], differs = "smoke: the installed connector has another version";
+  const install = () => { manager["resolveConnector"] = async () => { throw new Error(differs); }; };
+  try {
+    install();
+    const slept = await manager.sleep(name);
+    check("an agent can sleep after a new version was installed", slept.ok && Boolean(await shows(name, "asleep")), slept);
+    const early = await manager.wake(name);
+    check("its wake waits for a Manager of the installed version", !early.ok && early.error?.includes(differs) === true && Boolean(kept(name)), early);
+    manager["resolveConnector"] = loader;
+    const woken = await manager.wake(name);
+    check("and then it wakes", woken.ok && Boolean(await shows(name, "idle")), woken);
+
+    install();
+    const pid = manager["agents"].get(name)?.handle.pid;
+    if (pid) process.kill(pid, "SIGKILL");
+    await until(() => kept(name));
+    check("an agent that ends by itself after the installation is kept", kept(name)?.record.stopped?.reason === "killed", kept(name)?.record.stopped);
+    manager["resolveConnector"] = loader;
+    const again = await manager.wake(name);
+    check("and wakes in its conversation", again.ok && (again.data as { conversation?: string }).conversation === "same", again);
+
+    install();
+    const ended = await manager["opStop"]({ name: stopped }, "operator", true);
+    check("an agent that is stopped after the installation is not kept", ended.ok && !manager["agents"].has(stopped) && !kept(stopped) &&
+      !readSeatRecord(workspace, manager["config"].space, stopped), ended);
+  } finally {
+    manager["resolveConnector"] = loader;
+    for (const agent of [name, stopped]) await manager["opStop"]({ name: agent }, "operator", true);
+  }
+}
+
 /** Refuse a sleep after the agent paused for it, once while the agent can't be told to go on and once while it can. */
 async function checkRefusedSleep(manager: Manager, peer: CotalEndpoint, workspace: string): Promise<void> {
   const name = "sleep-refused-late", text = `a message after the refused sleep of ${name}`;
@@ -2581,6 +2626,7 @@ try {
 
     await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
     await checkRefusedSleep(mgr, peerA, staticWs);
+    await checkSleepAfterInstallation(mgr, peerA, staticWs);
     await checkTurnDuringSleep(mgr, peerA, staticWs, staticSpace, staticBroker.servers, staticAuth);
     await checkKeeperFenceWords(mgr, peerA, staticWs,
       makeManagerEndpointHolderEvictor({ space: staticSpace, servers: staticBroker.servers, auth: staticAuth, log: () => {} }), (hook) => { onEviction = hook; });
@@ -3783,7 +3829,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 193;
+const EXPECTED_CHECKS = 199;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
