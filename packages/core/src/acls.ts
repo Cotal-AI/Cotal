@@ -156,7 +156,8 @@ async function enumerateLiveAclRows(
 }
 
 /**
- * Raise the mint-time history ceiling (`issuedAllowSubscribe`) to match `allowSubscribe`.
+ * Raise the mint-time history ceiling (`issuedAllowSubscribe`) to match `allowSubscribe`. With
+ * `currentReads` it keeps the stored ceiling and adds to it.
  *
  * CALL PATH: only {@link provisionAgent} (and tests of that path). Ordinary registry writers use
  * {@link commitAcl}, which cannot raise the ceiling — a boolean flag on commitAcl would let any
@@ -199,7 +200,8 @@ export async function reissueAcl(
 /**
  * Write the live read ACL. Never raises the mint-time ceiling: create sets ceiling = allow;
  * updates that exceed the ceiling throw. A retiring row accepts only an empty read list. For a
- * broaden that also remints the JWT, use {@link reissueAcl} from the provisioning path only.
+ * broaden that also remints the JWT, use {@link reissueAcl} from the provisioning path only. That
+ * call replaces the ceiling, or adds to it when it reads the committed grant (`currentReads`).
  */
 export async function commitAcl(
   kv: KV,
@@ -220,8 +222,9 @@ export async function commitAcl(
  * (the reader then DROPS the owner's entries) — distinct from {@link deleteAcl}, which removes the row.
  *
  * The shared write both {@link commitAcl} and {@link reissueAcl} delegate to. Only `opts.reissue`
- * can raise the mint-time ceiling. Both refuse a nonempty write to a retiring row and preserve its
- * marker on an empty write.
+ * can raise the mint-time ceiling: it replaces the ceiling, and with `opts.currentReads` it keeps the
+ * stored one and adds what this write opens. Both refuse a nonempty write to a retiring row and
+ * preserve its marker on an empty write.
  */
 async function writeAcl(
   kv: KV,
