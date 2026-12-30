@@ -127,11 +127,12 @@ const cli = join(repo, "bin/dist/cotal.js");
 const version = (JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")) as { version: string }).version;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "dsr-")));
 
+/** `INVOCATION_ID` is set for everything a systemd unit runs, such as a hosted runner's job. With it, the service under test would take itself for the native one. */
 function cleanBaseEnv(directory: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...Object.fromEntries(
       Object.entries(process.env).filter(
-        ([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key),
+        ([key]) => !key.startsWith("COTAL_") && !["INVOCATION_ID", "NODE_OPTIONS", "NODE_PATH"].includes(key),
       ),
     ),
     USER: process.env.USER || "runner",
