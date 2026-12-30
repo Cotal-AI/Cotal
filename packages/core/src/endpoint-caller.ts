@@ -307,6 +307,8 @@ export async function invokeCommand(
     caller?: IssuedCaller;
     /** Stay on the class rail even if the broker refuses the publish. */
     noInstanceRepair?: boolean;
+    /** Return a verified before-effect epoch bind refusal on the instance rail. Never accept a stale result. */
+    acceptEpochBindRefusal?: boolean;
     /** Ignore reply subjects from epochs strictly below this floor while waiting for the addressed incarnation. */
     minEpoch?: number;
     /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
@@ -381,6 +383,7 @@ export async function invokeCommand(
     ...(opts.id !== undefined ? { id: opts.id } : {}),
   }, {
     deadlineMs: deadline - Date.now(),
+    ...(opts.acceptEpochBindRefusal === true ? { acceptEpochBindRefusal: true } : {}),
     signal: opts.signal,
     ...(opts.minEpoch !== undefined ? { minEpoch: opts.minEpoch } : {}),
     ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),

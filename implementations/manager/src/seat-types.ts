@@ -348,10 +348,12 @@ export interface SpawnHooks {
    *  manufacture a `failed` from the non-ok reply and race the real `cancel`. Without it, a
    *  deliberate stop mid-launch reports the agent as having died on launch. */
   onTerminalDeferred?: () => void;
-  /** Fires right before the first effect this spawn or launch takes: the name reserve, a re-driven
-   *  teardown, or a launch file written to disk. A refusal before it changed nothing, so the
-   *  action path answers it `not-executed` (SPEC 13.3); one after it keeps an unknown outcome. */
+  /** Fires before the first effect of this spawn or launch, such as reserving a name or writing a
+   *  launch file. Without `onRetirementRefusal`, it also fires before re-driving a predecessor's
+   *  teardown. A refusal before it answers `not-executed` (SPEC 13.3); one after it can be unknown. */
   onEffect?: () => void;
+  /** Queue predecessor retirement after the spawn refusal has been handed to its caller. */
+  onRetirementRefusal?: (redrive: () => void) => void;
   /** Fires when a refusal after the first effect left nothing behind: the host refused the agent's
    *  enrollment with `code`, and the spawn removed every secret it had staged. The action path
    *  answers it `not-executed` with that code, as it answers a refusal before the first effect. */

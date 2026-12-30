@@ -19,6 +19,8 @@ export interface ServedStep {
   signal?: CancelSignal;
   /** The step's own deadline on the clock `now` reads, where it has one before it is submitted. */
   until?: number;
+  /** The step must follow an already accepted action rather than retransmit during recovery. */
+  stopOnAccepted?: boolean;
   now: () => number;
 }
 
@@ -94,7 +96,8 @@ export async function whenServed<T extends ResolvedService | EpAttributedReply>(
       landed = await step.accepted() !== undefined;
       none = !landed;
       // A Manager that refused a request on record is asked again, unless the step is cancelled: then its caller withdraws it.
-      if (landed && (answer === undefined || signal?.cancelled)) throw error ?? new Error("the step is cancelled and its request is on record");
+      if (landed && (step.stopOnAccepted || answer === undefined || signal?.cancelled))
+        throw error ?? new Error("the step's request is already on record");
       stopIfCancelled();
     }
     // A repeat needs a second of its own. With less the step waits for its deadline.
