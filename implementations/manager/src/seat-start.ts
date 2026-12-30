@@ -800,8 +800,10 @@ export class SeatStart {
     let name: string;
     for (;;) {
       if (hardPinned) {
-        if (this.namesCapacity.nameInUse(identityName))
+        if (this.namesCapacity.nameInUse(identityName)) {
+          hooks?.onNameHeld?.(this.namesCapacity.liveHolder(identityName, owner));
           return { ok: false, code: "already-exists", error: `the name "${identityName}" is hard-pinned (${opts.resolved ? "manifest-declared" : "--name/identity override"}) but is already held by a live incarnation (managed here, an unmanaged foreground/connector session, or another manager's agent); a pinned same-name collision refuses at accept - pick another name or despawn the existing one` };
+        }
         name = identityName;
       } else {
         try {

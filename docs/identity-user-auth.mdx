@@ -376,7 +376,10 @@ starts later [proves that by itself](cli-processes.mdx#supervise). In tmux, Herd
 finishes a stop that the earlier manager had begun.
 A manager that starts its own agents, from a saved team, a roster or `--spawn`, asks again for each one
 whose name is held, for about two minutes and after the agents whose names are free. It logs an agent
-that it could not start by then.
+that it could not start by then. When `cotal team boot` or `cotal up -f` starts a team, an agent of it
+waits in the same way while another agent of the same owner is still on the mesh under its name, for
+example one whose tab was closed a moment before. A manager that restarts with that team does not wait
+for such an agent.
 **A same-name `cotal spawn` re-drives the whole teardown** at once, unless the service has confirmed
 the retirement and only the process is left. While the name stays held, the
 refused spawn quotes why the latest attempt failed, and the manager logs it. Retrying the despawn has no

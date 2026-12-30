@@ -51,8 +51,8 @@ import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
 import { endpointDeregisterAction } from "./operator-deregister.js";
-import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./launch.js";
-import { keepTeamStart, startOwnAgents, type OwnStart } from "./own-starts.js";
+import { loadLaunchSpec } from "./launch.js";
+import { startOwnAgents, teamStart, type OwnStart } from "./own-starts.js";
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { runStopHeld, validateSeatsFlags } from "./seats-stop-held.js";
@@ -983,17 +983,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     })),
     // Declarative manifest boot (`cotal up -f` / `spawn -f`): materialize each resolved agent's
     // transient persona, then spawn it with its resolved ACLs/identity. Its declared name is never numbered.
-    ...(launchSpec?.agents ?? []).map((la): OwnStart => ({
-      ref: la.name, stagger: true,
-      start: async () => {
-        let configPath: string;
-        try { configPath = materializePersona(managerRoot, launchSpec!.runId, la); }
-        catch (e) { return { ok: false, error: rejectionText(e) }; }
-        return mgr.startAgent(launchAgentToStartOpts(la, configPath, launchSpec!.owner, launchSpec!.runId));
-      },
-      started: (name) => c.green(`✓ launched ${name}`) + c.dim(` (${la.agent})`), refused: (error) => `${la.name}: ${error}`,
-      answered: (reply) => keepTeamStart(managerRoot, launchSpec!.runId, la.name, reply),
-    })),
+    ...(launchSpec?.agents ?? []).map((agent) => teamStart(managerRoot, launchSpec!, agent, (opts, hooks) => mgr.startAgent(opts, undefined, hooks))),
   ], (name) => mgr.waitForPresence(name));
   await new Promise<void>(() => {});
 }
